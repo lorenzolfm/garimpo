@@ -1621,7 +1621,7 @@ impl DomainGauges {
                 .record(count, &[opentelemetry::KeyValue::new(ATTR_SENTINEL_STATE, state.label())]);
         }
         self.sentinel_suggestions_waiting.record(u64::from(status.waiting), &[]);
-        self.sentinel_suggestions_last_day.record(u64::from(status.suggested_last_day), &[]);
+        self.sentinel_suggestions_last_day.record(u64::from(status.suggested_last_day.all), &[]);
         self.sentinel_paused.record(u64::from(status.control.paused()), &[]);
     }
 

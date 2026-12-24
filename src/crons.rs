@@ -106,12 +106,13 @@ fn issue_fetcher(
 
 async fn reflect_on_ci(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {
     let pool = context.database.pool();
-    let summary = features::insights::reflect_once(&pool, issue_fetcher(context)).await?;
+    let reflected = features::insights::reflect_once(&pool, issue_fetcher(context)).await;
     let swept = features::insights::suggest::sweep_all_projects(
         &pool,
         features::insights::BaselineDays::DEFAULT,
     )
     .await?;
+    let summary = reflected?;
     if summary.started_tracking > 0
         || summary.evaluated > 0
         || summary.rechecked > 0
@@ -155,16 +156,21 @@ async fn reflect_on_analyst(context: &crate::cron::Context) -> Result<(), crate:
 
 const SENTINEL_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
 
+const SENTINEL_SWEEP_REMEMBERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+const SENTINEL_SWEEP_TIMEOUT: std::time::Duration =
+    crate::sentinel::service::SWEEP_TIMEOUT.checked_add(SENTINEL_SWEEP_REMEMBERED_WITHIN).unwrap();
+
 const _: () = assert!(
-    crate::sentinel::service::SWEEP_TIMEOUT.as_secs() < SENTINEL_SWEEP_EVERY.as_secs(),
+    SENTINEL_SWEEP_TIMEOUT.as_secs() < SENTINEL_SWEEP_EVERY.as_secs(),
     "a sweep ends before the next one is due"
 );
 
 pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     "sentinel-sweep",
     SENTINEL_SWEEP_EVERY,
-    crate::sentinel::service::SWEEP_TIMEOUT,
-    database::Budget::of(6),
+    SENTINEL_SWEEP_TIMEOUT,
+    database::Budget::of(7),
     |context, _stop| {
         Box::pin(async move {
             let Some(runtime) = context.sentinel else {

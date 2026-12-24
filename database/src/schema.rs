@@ -142,6 +142,10 @@ pub mod sql_types {
     pub struct CapacityUnitId;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "check_source"))]
+    pub struct CheckSource;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ci_config_toml"))]
     pub struct CiConfigToml;
 
@@ -2512,6 +2516,7 @@ diesel::table! {
     use super::sql_types::NonEmptyText;
     use super::sql_types::SentinelRepo;
     use super::sql_types::PositiveBigint;
+    use super::sql_types::InboxGrade;
 
     sentinel_actions (id) {
         id -> Int8,
@@ -2528,6 +2533,7 @@ diesel::table! {
         completed_at -> Nullable<Timestamptz>,
         explained_at -> Nullable<Timestamptz>,
         target_repo -> Nullable<SentinelRepo>,
+        grade -> Nullable<InboxGrade>,
     }
 }
 
@@ -2703,6 +2709,20 @@ diesel::table! {
         updated_at -> Timestamptz,
         shard_index -> Nullable<MutationShardIndex>,
         shard_count -> Nullable<MutationShardCount>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CheckSource;
+    use super::sql_types::NonEmptyText;
+
+    source_checks (source) {
+        source -> CheckSource,
+        checked_at -> Nullable<Timestamptz>,
+        failing_since -> Nullable<Timestamptz>,
+        error -> Nullable<NonEmptyText>,
+        report_json -> Nullable<Jsonb>,
     }
 }
 

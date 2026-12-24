@@ -16,6 +16,7 @@ service LoopsService {
   rpc ArchiveInboxItem(ArchiveInboxItemRequest) returns (ArchiveInboxItemResponse);
   rpc SetInboxHeart(SetInboxHeartRequest) returns (SetInboxHeartResponse);
   rpc SnoozeInboxItem(SnoozeInboxItemRequest) returns (SnoozeInboxItemResponse);
+  rpc UnmuteInboxItem(UnmuteInboxItemRequest) returns (UnmuteInboxItemResponse);
   rpc CheckFixNow(CheckFixNowRequest) returns (CheckFixNowResponse);
   rpc OverruleFix(OverruleFixRequest) returns (OverruleFixResponse);
   rpc AnswerFixIssue(AnswerFixIssueRequest) returns (AnswerFixIssueResponse);
@@ -441,6 +442,7 @@ message InboxRow {
   string reason = 4;
   google.protobuf.Timestamp started_at = 5;
   repeated InboxMember members = 6;
+  uint32 problems = 7;
 }
 
 message InboxGroup {
@@ -466,6 +468,23 @@ message ListInboxRequest {
   uint32 skip = 9;
 }
 
+enum InboxCheckSource {
+  INBOX_CHECK_SOURCE_UNSPECIFIED = 0;
+  INBOX_CHECK_SOURCE_SENTINEL = 1;
+  INBOX_CHECK_SOURCE_INSIGHTS = 2;
+}
+
+message InboxCheckFailure {
+  google.protobuf.Timestamp since = 1;
+  string error = 2;
+}
+
+message InboxCheck {
+  InboxCheckSource source = 1;
+  optional google.protobuf.Timestamp checked_at = 2;
+  optional InboxCheckFailure failure = 3;
+}
+
 message ListInboxResponse {
   reserved 1, 2;
   reserved "items", "has_more";
@@ -480,12 +499,13 @@ message ListInboxResponse {
   repeated InboxKind missing = 11;
   bool is_cut = 12;
   bool sentinel_paused = 13;
+  repeated InboxCheck checks = 14;
 }
 
 message CountActNowRequest {}
 
 message CountActNowResponse {
-  uint32 rows = 1;
+  uint32 problems = 1;
   bool is_partial = 2;
 }
 
@@ -574,6 +594,12 @@ message GetInboxItemRequest {
   InboxRef item = 1;
 }
 
+message InboxSameProblem {
+  InboxRef item = 1;
+  string title = 2;
+  bool is_under_way = 3;
+}
+
 message GetInboxItemResponse {
   InboxMember member = 1;
   string goal = 2;
@@ -596,6 +622,9 @@ message GetInboxItemResponse {
   optional InboxNeighbour next = 17;
   optional FixPlan plan = 18;
   optional InboxFix fix = 19;
+  bool can_unmute = 20;
+  repeated InboxSameProblem same_problem = 21;
+  optional string covering_fingerprint = 22;
 }
 
 message StartInboxItemRequest {
@@ -641,6 +670,12 @@ message SnoozeInboxItemRequest {
 }
 
 message SnoozeInboxItemResponse {}
+
+message UnmuteInboxItemRequest {
+  InboxRef item = 1;
+}
+
+message UnmuteInboxItemResponse {}
 
 enum FixVerdict {
   FIX_VERDICT_UNSPECIFIED = 0;

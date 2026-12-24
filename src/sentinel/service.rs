@@ -228,6 +228,7 @@ impl Planner<'_> {
             };
             active_items.push(features::sentinel::PlannedActiveItem {
                 finding: item.finding.clone(),
+                grade: item.grade,
                 decision,
                 explanation: explanation.map(Box::new),
             });
@@ -428,6 +429,7 @@ impl SentinelRuntime {
             Err(_) => Err(features::sentinel::SweepError::AlreadyRunning),
         };
         features::metrics::record_sentinel_sweep(trigger, &outcome);
+        remember_check(pool, &outcome).await;
         outcome
     }
 
@@ -506,6 +508,12 @@ impl SentinelRuntime {
 
         let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
         let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
+        let failed_probes = observed
+            .failures
+            .iter()
+            .take(features::checks::FAILED_PROBES_MAX)
+            .map(|(probe, error)| features::checks::FailedProbe::new(probe, error))
+            .collect();
         let mut unswept_probes = observed.skipped;
         unswept_probes.extend(loaded.skipped);
         unswept_probes.extend(observed.failures.into_iter().map(|(probe, _)| probe));
@@ -535,7 +543,7 @@ impl SentinelRuntime {
                     )
                     .await
             },
-            None => plan_without_github(now, observed.findings, coverage),
+            None => plan_without_github(now, observed.findings, &tracked, coverage),
         };
         input.study = study;
         let committed = pool
@@ -553,6 +561,7 @@ impl SentinelRuntime {
         Ok(features::sentinel::SweepSummary {
             findings_observed,
             probe_failures,
+            failed_probes,
             tally,
             refusals,
             slow,
@@ -653,6 +662,23 @@ impl features::fixes::Eyes for SentinelRuntime {
     }
 }
 
+async fn remember_check(
+    pool: &database::Pool,
+    outcome: &Result<features::sentinel::SweepSummary, features::sentinel::SweepError>,
+) {
+    let source = database::types::inbox::CheckSource::Sentinel;
+    match outcome {
+        Ok(summary) => {
+            let report = features::checks::SweepReport::of(summary).to_json();
+            features::checks::worked(pool, source, Some(report)).await;
+        },
+        Err(
+            features::sentinel::SweepError::AlreadyRunning | features::sentinel::SweepError::Paused,
+        ) => {},
+        Err(error) => features::checks::failed(pool, source, &error.to_string()).await,
+    }
+}
+
 async fn reflect(
     pool: &database::Pool,
     planner: &Planner<'_>,
@@ -705,8 +731,11 @@ async fn find_flaky_tests(
 fn plan_without_github(
     now: time::OffsetDateTime,
     findings: Vec<sentinel::finding::Finding>,
+    tracked: &[sentinel::triage::TrackedFinding],
     coverage: features::sentinel::Coverage,
 ) -> features::sentinel::CommitSweepInput {
+    let pasts: std::collections::BTreeMap<_, _> =
+        tracked.iter().map(|row| (row.fingerprint, row.past)).collect();
     let mut seen = std::collections::BTreeSet::new();
     features::sentinel::CommitSweepInput {
         ledger: Vec::new(),
@@ -714,6 +743,11 @@ fn plan_without_github(
             .into_iter()
             .filter(|finding| seen.insert(finding.fingerprint()))
             .map(|finding| features::sentinel::PlannedActiveItem {
+                grade: pasts
+                    .get(&finding.fingerprint())
+                    .copied()
+                    .unwrap_or_default()
+                    .grade_now(&finding, now),
                 finding,
                 decision: features::sentinel::PlannedActiveDecision::Held {
                     hold: sentinel::triage::Hold::NoGithub,

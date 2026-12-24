@@ -176,7 +176,12 @@ fn each_decision_names_its_verb_and_only_open_comment_and_reopen_are_suggestions
 
 fn suggested(repo: &str, at: time::OffsetDateTime) -> sentinel::budget::Suggested {
     let repo = sentinel::config::Repo::parse(repo).unwrap_or_else(|error| unreachable!("{error}"));
-    sentinel::budget::Suggested { repo, at }
+    sentinel::budget::Suggested { repo, at, urgency: sentinel::budget::Urgency::Normal }
+}
+
+fn critical(repo: &str, at: time::OffsetDateTime) -> sentinel::budget::Suggested {
+    let urgency = sentinel::budget::Urgency::Critical;
+    sentinel::budget::Suggested { urgency, ..suggested(repo, at) }
 }
 
 #[test]
@@ -187,6 +192,9 @@ fn the_budget_counts_suggestions_of_the_last_hour_and_day_and_of_each_repository
         per_day: 5,
         per_repo_per_hour: 2,
         per_repo_per_day: 3,
+    };
+    let spend = |budget: &mut sentinel::budget::Budget, repo: &sentinel::config::Repo| {
+        budget.try_spend(repo, sentinel::budget::Urgency::Normal)
     };
     let made = [
         suggested("acme/ops", now() - time::Duration::DAY),
@@ -199,23 +207,58 @@ fn the_budget_counts_suggestions_of_the_last_hour_and_day_and_of_each_repository
     let ops = sentinel::config::Repo::parse("acme/ops").unwrap();
     let web = sentinel::config::Repo::parse("acme/web").unwrap();
     let docs = sentinel::config::Repo::parse("acme/docs").unwrap();
-    assert_eq!(budget.try_spend(&web), Ok(()));
+    assert_eq!(spend(&mut budget, &web), Ok(()));
     assert_eq!(
-        budget.try_spend(&web),
+        spend(&mut budget, &web),
         Err(sentinel::triage::Hold::RepoHourBudget { repo: "acme/web".to_owned() })
     );
-    assert_eq!(budget.try_spend(&ops), Ok(()));
-    assert_eq!(budget.try_spend(&docs), Err(sentinel::triage::Hold::DayBudget));
+    assert_eq!(spend(&mut budget, &ops), Ok(()));
+    assert_eq!(spend(&mut budget, &docs), Err(sentinel::triage::Hold::DayBudget));
 
     let roomy = sentinel::budget::Limits { per_day: 50, ..limits };
     let mut budget = sentinel::budget::Budget::new(roomy, &made, now());
-    assert_eq!(budget.try_spend(&ops), Ok(()));
+    assert_eq!(spend(&mut budget, &ops), Ok(()));
     assert_eq!(
-        budget.try_spend(&ops),
+        spend(&mut budget, &ops),
         Err(sentinel::triage::Hold::RepoDayBudget { repo: "acme/ops".to_owned() })
     );
-    assert_eq!(budget.try_spend(&docs), Ok(()));
-    assert_eq!(budget.try_spend(&docs), Err(sentinel::triage::Hold::HourBudget));
+    assert_eq!(spend(&mut budget, &docs), Ok(()));
+    assert_eq!(spend(&mut budget, &docs), Err(sentinel::triage::Hold::HourBudget));
+}
+
+#[test]
+fn a_critical_suggestion_is_checked_only_against_critical_ones_with_the_same_limits() {
+    let limits = sentinel::budget::Limits {
+        per_hour: 2,
+        per_day: 3,
+        per_repo_per_hour: 2,
+        per_repo_per_day: 3,
+    };
+    let (urgent, normal) = (sentinel::budget::Urgency::Critical, sentinel::budget::Urgency::Normal);
+    let ops = sentinel::config::Repo::parse("acme/ops").unwrap();
+    let hour_ago = now() - time::Duration::HOUR;
+
+    let spent = [suggested("acme/ops", now()), suggested("acme/ops", now())];
+    let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
+    let full = Err(sentinel::triage::Hold::HourBudget);
+    assert_eq!(budget.try_spend(&ops, normal), full);
+    assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
+    assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
+    assert_eq!(budget.try_spend(&ops, urgent), full);
+    assert_eq!((budget.hour_used(), budget.critical_hour_used()), (4, 2));
+
+    let spent = [
+        critical("acme/ops", hour_ago),
+        critical("acme/ops", hour_ago),
+        critical("acme/ops", now() - time::Duration::DAY),
+    ];
+    let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
+    assert_eq!((budget.day_used(), budget.critical_day_used()), (2, 2));
+    assert_eq!(budget.try_spend(&ops, normal), Ok(()));
+    let full = Err(sentinel::triage::Hold::DayBudget);
+    assert_eq!(budget.try_spend(&ops, normal), full);
+    assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
+    assert_eq!(budget.try_spend(&ops, urgent), full);
 }
 
 #[test]
@@ -268,7 +311,51 @@ fn tracked(
         mute_reason: None,
         snoozed_until: None,
         waiting: None,
+        past: sentinel::grade::Past::default(),
     }
+}
+
+fn chosen(grade: sentinel::grade::Grade) -> sentinel::grade::Past {
+    let choice = sentinel::grade::Choice { grade, ruled_then: sentinel::grade::Grade::Critical };
+    sentinel::grade::Past { choice: Some(choice), ..Default::default() }
+}
+
+#[test]
+fn the_highest_grade_gets_the_budget_first_and_critical_passes_a_spent_day() {
+    let config = config(1, 1).unwrap();
+    let grades = [
+        ("low", sentinel::grade::Grade::Low),
+        ("high", sentinel::grade::Grade::High),
+        ("critical", sentinel::grade::Grade::Critical),
+        ("medium", sentinel::grade::Grade::Medium),
+    ];
+    let found = grades.map(|(name, _)| alert(&config, name).unwrap());
+    let history: Vec<_> = found
+        .iter()
+        .zip(grades)
+        .map(|(finding, (_, grade))| sentinel::triage::TrackedFinding {
+            past: chosen(grade),
+            ..tracked(finding, now())
+        })
+        .collect();
+    let decide = |made: &[sentinel::budget::Suggested]| {
+        let history =
+            sentinel::triage::History { tracked: &history, suggested: made, unswept_probes: &[] };
+        sentinel::triage::plan_with_history(&found, history, &[], &config, now())
+            .items()
+            .iter()
+            .map(|item| (item.finding.title().to_owned(), item.decision.verb()))
+            .collect::<Vec<_>>()
+    };
+    let order = |verbs: [&'static str; 4]| {
+        ["critical", "high", "medium", "low"].map(str::to_owned).into_iter().zip(verbs).collect()
+    };
+    let nothing_made: Vec<_> = order(["open", "hold", "hold", "hold"]);
+    assert_eq!(decide(&[]), nothing_made);
+    let day_spent: Vec<_> = order(["open", "hold", "hold", "hold"]);
+    assert_eq!(decide(&[suggested("acme/ops", now())]), day_spent);
+    let critical_spent: Vec<_> = order(["hold", "hold", "hold", "hold"]);
+    assert_eq!(decide(&[critical("acme/ops", now())]), critical_spent);
 }
 
 #[test]

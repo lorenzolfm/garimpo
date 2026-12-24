@@ -216,38 +216,119 @@ fn findings_with_one_cause_are_one_row_that_takes_the_highest_grade() {
     assert_eq!(crate::inbox::view::rows(items).len(), 3, "a finding that stopped isn't merged");
 }
 
+fn copy(number: i64, finding: u8, state: crate::inbox::item::State) -> crate::inbox::item::Item {
+    let is_filed = !matches!(
+        state,
+        crate::inbox::item::State::Suggested | crate::inbox::item::State::Dismissed
+    );
+    crate::inbox::item::Item {
+        title: "Resolve metric regression: a title".to_owned(),
+        repeats: Some(fingerprint(finding)),
+        issue_url: is_filed.then(|| "https://github.com/acme/web/issues/1".to_owned()),
+        ..insight(number, sentinel::grade::Grade::Low, state)
+    }
+}
+
 #[test]
-fn an_insight_that_repeats_a_finding_follows_it() {
+fn a_finding_and_its_started_copy_are_one_problem_in_flight() {
     let high = sentinel::grade::Grade::High;
-    let low = sentinel::grade::Grade::Low;
-    let repeats = || crate::inbox::item::Item {
-        repeats: Some(fingerprint(1)),
-        ..insight(1, low, crate::inbox::item::State::Suggested)
+    let choice =
+        sentinel::grade::Choice { grade: sentinel::grade::Grade::Medium, ruled_then: high };
+    let waiting = crate::inbox::item::Item {
+        choice: Some(choice),
+        ..finding(1, high, crate::inbox::item::State::Suggested)
     };
+    let started = copy(1, 1, crate::inbox::item::State::Filed);
+    for items in [vec![waiting.clone(), started.clone()], vec![started.clone(), waiting.clone()]] {
+        let rows = crate::inbox::view::rows(items);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].problems, rows[0].members.len()), (1, 2));
+        assert_eq!(rows[0].tray(), crate::inbox::item::Tray::InFlight);
+        assert_eq!((rows[0].title.as_str(), rows[0].grade), ("a title", choice.grade));
+        assert_eq!(rows[0].head().id, started.id, "the started item leads");
+        assert!(rows[0].members.iter().all(|item| item.choice == Some(choice)));
+        assert_eq!(rows[0].members[1].issue_url, started.issue_url);
+        let shown =
+            crate::inbox::view::view(&rows, &query(crate::inbox::item::Tray::InFlight), NOW);
+        assert_eq!(shown.counts.map(|(_, count)| count), [0, 1, 0, 0]);
+    }
+}
+
+#[test]
+fn a_finished_copy_stays_in_done_while_its_finding_waits_again() {
+    let high = sentinel::grade::Grade::High;
+    for ended in [crate::inbox::item::State::Resolved, crate::inbox::item::State::Dismissed] {
+        let rows = crate::inbox::view::rows(vec![
+            finding(1, high, crate::inbox::item::State::Suggested),
+            copy(1, 1, ended),
+            copy(2, 1, ended),
+        ]);
+        let trays: Vec<_> = rows.iter().map(|row| (row.tray(), row.problems)).collect();
+        assert_eq!(
+            trays,
+            [(crate::inbox::item::Tray::NeedsYou, 1), (crate::inbox::item::Tray::Done, 1)]
+        );
+        assert_eq!(rows[1].members.len(), 2, "two old copies are one problem");
+        assert!(rows.iter().all(|row| row.grade == high));
+    }
     let muted = crate::inbox::view::rows(vec![
         finding(1, high, crate::inbox::item::State::Muted),
-        repeats(),
+        copy(1, 1, crate::inbox::item::State::Resolved),
     ]);
-    assert_eq!((muted.len(), muted[0].members.len()), (1, 2));
-    assert_eq!(muted[0].tray(), crate::inbox::item::Tray::Done);
-    assert_eq!(muted[0].grade, high);
-    let choice = crate::inbox::item::Choice { grade: low, ruled_then: high };
-    let chosen = crate::inbox::item::Item {
-        choice: Some(choice),
-        ..finding(1, low, crate::inbox::item::State::Held)
-    };
-    let together = crate::inbox::view::rows(vec![chosen, repeats()]);
-    assert!(together[0].members.iter().all(|item| item.choice == Some(choice)));
-    let filed = crate::inbox::item::Item {
-        state: crate::inbox::item::State::Filed,
-        issue_url: Some("https://github.com/acme/web/issues/1".to_owned()),
-        ..repeats()
-    };
-    let apart =
-        crate::inbox::view::rows(vec![finding(1, high, crate::inbox::item::State::Held), filed]);
-    assert_eq!(apart.len(), 2);
-    assert!(apart.iter().all(|row| row.grade == high));
-    assert_eq!(crate::inbox::view::rows(vec![repeats()])[0].grade, low);
+    assert_eq!((muted.len(), muted[0].problems), (1, 1));
+}
+
+#[test]
+fn a_copy_whose_fix_failed_keeps_its_problem_in_needs_you_and_raises_it() {
+    let rows = crate::inbox::view::rows(vec![
+        finding(1, sentinel::grade::Grade::Medium, crate::inbox::item::State::Suggested),
+        copy(1, 1, crate::inbox::item::State::NotFixed),
+    ]);
+    assert_eq!((rows.len(), rows[0].problems), (1, 1));
+    assert_eq!(rows[0].tray(), crate::inbox::item::Tray::NeedsYou);
+    assert_eq!(rows[0].grade, sentinel::grade::Grade::High);
+    assert!(rows[0].reason.starts_with("A fix was tried and didn't work."));
+}
+
+#[test]
+fn four_services_with_old_copies_count_as_four_everywhere() {
+    let mut items: Vec<_> = (1..=4)
+        .flat_map(|number| {
+            let subject = format!("service-{number}");
+            let failing = crate::inbox::item::Item {
+                grade: sentinel::grade::Grade::Critical,
+                ruled: sentinel::grade::Graded::new(sentinel::grade::Grade::Critical, "why."),
+                raised_at: NOW,
+                ..restarting(number, &subject, 20)
+            };
+            let not_fixed = crate::inbox::item::Item {
+                raised_at: ago(60 * 24),
+                ..copy(number.into(), number, crate::inbox::item::State::NotFixed)
+            };
+            [failing, not_fixed]
+        })
+        .collect();
+    let rows = crate::inbox::view::rows(items.clone());
+    assert_eq!((rows.len(), rows[0].problems, rows[0].members.len()), (1, 4, 8));
+    assert_eq!(rows[0].title, "4 services restarting");
+    let asked = query(crate::inbox::item::Tray::NeedsYou);
+    let shown = crate::inbox::view::view(&rows, &asked, NOW);
+    assert_eq!((shown.act_now.len(), shown.act_now_total), (1, 4));
+    assert_eq!(shown.counts.map(|(_, count)| count), [4, 0, 0, 0]);
+    assert_eq!(crate::inbox::view::count_problems(crate::inbox::view::act_now(&rows)), 4);
+
+    for item in &mut items {
+        item.grade = sentinel::grade::Grade::High;
+        item.ruled = sentinel::grade::Graded::new(sentinel::grade::Grade::High, "why.");
+        if item.repeats.is_some() {
+            item.state = crate::inbox::item::State::Filed;
+        }
+    }
+    let rows = crate::inbox::view::rows(items);
+    let shown = crate::inbox::view::view(&rows, &query(crate::inbox::item::Tray::InFlight), NOW);
+    assert_eq!((shown.cards.len(), shown.cards[0].rows_total), (1, 1));
+    assert_eq!((shown.cards[0].suggested, shown.cards[0].in_progress), (0, 4));
+    assert_eq!(shown.cards[0].new_by_day[crate::inbox::view::DAYS - 2..], [4, 0]);
 }
 
 #[test]
@@ -263,7 +344,7 @@ fn a_persons_grade_wins_until_the_item_gets_worse() {
         (critical, medium, high, critical, "Someone graded it Critical. By the rules it's High."),
         (high, high, high, high, "why."),
     ] {
-        let choice = crate::inbox::item::Choice { grade: chosen, ruled_then: then };
+        let choice = sentinel::grade::Choice { grade: chosen, ruled_then: then };
         let graded = choice.apply(&sentinel::grade::Graded::new(now, "why."));
         assert_eq!((graded.grade, graded.reason.as_str()), (wanted, reason));
     }
@@ -282,14 +363,14 @@ fn filters_look_at_every_member_and_every_word() {
         change(&mut asked.filter);
         crate::inbox::view::view(&rows, &asked, NOW).counts[0].1
     };
-    assert_eq!(count(&|_| {}), 2);
-    assert_eq!(count(&|filter| filter.search = "WEB services".to_owned()), 1);
+    assert_eq!(count(&|_| {}), 4);
+    assert_eq!(count(&|filter| filter.search = "WEB services".to_owned()), 3);
     assert_eq!(count(&|filter| filter.search = "web missing".to_owned()), 0);
     assert_eq!(count(&|filter| filter.search = "tests".to_owned()), 1, "the loop's name");
-    assert_eq!(count(&|filter| filter.project = Some("lune".to_owned())), 1);
+    assert_eq!(count(&|filter| filter.project = Some("lune".to_owned())), 3);
     assert_eq!(count(&|filter| filter.kind = Some(crate::inbox::item::Kind::Suggestion)), 1);
     assert_eq!(count(&|filter| filter.kind = Some(crate::inbox::item::Kind::Insight)), 0);
-    assert_eq!(count(&|filter| filter.grade = Some(sentinel::grade::Grade::High)), 1);
+    assert_eq!(count(&|filter| filter.grade = Some(sentinel::grade::Grade::High)), 3);
     assert_eq!(count(&|filter| filter.state = Some(crate::inbox::item::State::Held)), 0);
 }
 

@@ -562,7 +562,7 @@ fn the_digest_keeps_probe_names_out_of_a_public_repository() {
         let (public, _) = digest(audience);
         assert!(!public.contains("restarts"), "{public}");
         assert!(public.contains("1. Change the threshold of a noisy probe"), "{public}");
-        assert!(public.contains("https://garimpo.example/sentinel/learning"));
+        assert!(public.contains("https://garimpo.example/inbox/checks#learning"));
     }
     let nothing = sentinel::learn::Scorecard::measure(&[], &[], now());
     assert_eq!(sentinel::learn::digest(&nothing, &[], 0, now()), None);

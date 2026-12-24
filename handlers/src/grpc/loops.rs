@@ -1050,6 +1050,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     const ARCHIVE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const SET_INBOX_HEART_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const SNOOZE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const UNMUTE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const CHECK_FIX_NOW_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const OVERRULE_FIX_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const ANSWER_FIX_ISSUE_TRANSACTIONS: database::Budget = database::Budget::of(4);
@@ -1091,7 +1092,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::CountActNowResponse {
-            rows: found.rows,
+            problems: found.problems,
             is_partial: found.is_partial,
         }))
     }
@@ -1237,6 +1238,28 @@ impl crate::grpc::whole::public::LoopsService for Loops {
                 .map_err(|error| crate::grpc::database_status(&error))?;
             did(outcome)?;
             Ok(crate::proto::SnoozeInboxItemResponse {})
+        })
+        .await
+    }
+
+    async fn unmute_inbox_item(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UnmuteInboxItemRequest>,
+    ) -> Result<tonic::Response<crate::proto::UnmuteInboxItemResponse>, tonic::Status> {
+        let (metadata, _, body) = request.into_parts();
+        let audit_body = serde_json::json!({ "item": audited_ref(&body.item) });
+        self.write_as(&metadata, "UnmuteInboxItem", &audit_body, |by| async move {
+            let features::inbox::item::ItemId::Finding(fingerprint) =
+                crate::grpc::inbox::parse_ref(&body.item)?
+            else {
+                return Err(crate::grpc::analyses::invalid("item", "only a finding can be muted"));
+            };
+            let pool = &self.state.database;
+            let outcome = features::inbox::deeds::unmute(pool, fingerprint, Some(by))
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            did(outcome)?;
+            Ok(crate::proto::UnmuteInboxItemResponse {})
         })
         .await
     }

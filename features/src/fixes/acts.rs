@@ -252,6 +252,9 @@ async fn answerable(
         if crate::fixes::is_paused(connection, &item).await? {
             return Ok(Err(AnswerOutcome::NotNow(crate::inbox::detail::PAUSED)));
         }
+        if crate::inbox::problem::is_started_elsewhere(connection, &id).await? {
+            return Ok(Err(AnswerOutcome::NotNow(crate::inbox::problem::STARTED)));
+        }
         let target = crate::fixes::target(connection, &item).await?;
         let Some((target, number)) =
             target.and_then(|target| target.issue_number.map(|number| (target, number)))

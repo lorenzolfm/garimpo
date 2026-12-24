@@ -8,6 +8,7 @@ pub const SEVERAL_PROJECTS: &str = "several-projects";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub title: String,
+    pub problems: u32,
     pub shares_cause: bool,
     pub grade: sentinel::grade::Grade,
     pub reason: String,
@@ -16,20 +17,24 @@ pub struct Row {
 }
 
 impl Row {
-    fn of(
-        cluster: Option<&sentinel::cause::Cluster>,
-        mut members: Vec<crate::inbox::item::Item>,
-    ) -> Self {
-        members.sort_by(compare_items);
-        let head = members.first().unwrap_or_else(|| unreachable!("a row has a member"));
+    fn of(cluster: Option<&sentinel::cause::Cluster>, mut problems: Vec<Problem>) -> Self {
+        problems.sort_by(|left, right| compare_items(left.head(), right.head()));
+        let first = problems.first().unwrap_or_else(|| unreachable!("a row has a problem"));
+        let head = first.head();
         Self {
-            title: cluster.map_or(&head.title, |cluster| &cluster.title).clone(),
+            title: cluster.map_or_else(|| first.title(), |cluster| &cluster.title).to_owned(),
+            problems: count(problems.len()),
             shares_cause: cluster.is_some(),
             grade: head.grade,
             reason: head.reason.clone(),
             started_at: cluster.map_or(head.started_at, |cluster| cluster.started_at),
-            members,
+            members: problems.into_iter().flat_map(|problem| problem.0).collect(),
         }
+    }
+
+    fn heads(&self) -> impl Iterator<Item = &crate::inbox::item::Item> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.members.iter().filter(move |item| seen.insert(item.problem()))
     }
 
     #[must_use]
@@ -122,59 +127,130 @@ fn compare_rows(left: &Row, right: &Row) -> std::cmp::Ordering {
     compare_rank(first, second).then_with(by_time)
 }
 
-fn follow_findings(items: Vec<crate::inbox::item::Item>) -> Vec<Vec<crate::inbox::item::Item>> {
-    let (findings, others): (Vec<_>, Vec<_>) =
-        items.into_iter().partition(|item| item.id.kind() == crate::inbox::item::Kind::Finding);
+#[derive(Debug)]
+struct Problem(Vec<crate::inbox::item::Item>);
+
+impl Problem {
+    fn head(&self) -> &crate::inbox::item::Item {
+        self.0.first().unwrap_or_else(|| unreachable!("a problem has an item"))
+    }
+
+    fn title(&self) -> &str {
+        let is_finding =
+            |item: &&crate::inbox::item::Item| item.id.kind() == crate::inbox::item::Kind::Finding;
+        &self.0.iter().find(is_finding).unwrap_or_else(|| self.head()).title
+    }
+
+    fn signal(&self) -> Option<&crate::inbox::item::Signal> {
+        self.0.iter().find_map(|item| item.signal.as_ref())
+    }
+}
+
+const fn failed_fix(item: &crate::inbox::item::Item) -> Option<sentinel::grade::FailedFix> {
+    match item.state {
+        crate::inbox::item::State::GotWorse => Some(sentinel::grade::FailedFix::Worse),
+        crate::inbox::item::State::NotFixed => Some(sentinel::grade::FailedFix::NotFixed),
+        _ => None,
+    }
+}
+
+fn follow(finding: &mut crate::inbox::item::Item, started: &crate::inbox::item::Item) {
+    finding.state = started.state;
+    finding.note.clone_from(&started.note);
+    finding.issue_url.clone_from(&started.issue_url);
+    finding.changed_at = finding.changed_at.max(started.changed_at);
+}
+
+fn split_by_tray(
+    finding: Option<crate::inbox::item::Item>,
+    mut copies: Vec<crate::inbox::item::Item>,
+) -> Vec<Problem> {
+    copies.sort_by(compare_items);
+    let Some(mut finding) = finding else {
+        return crate::inbox::item::Tray::ALL
+            .into_iter()
+            .map(|tray| copies.extract_if(.., |copy| copy.state.tray() == tray).collect())
+            .filter(|copies: &Vec<_>| !copies.is_empty())
+            .map(Problem)
+            .collect();
+    };
+    for copy in &mut copies {
+        let ruled = failed_fix(copy)
+            .map_or_else(|| finding.ruled.clone(), |failed| failed.apply(&finding.ruled));
+        copy.grade_by(ruled);
+        copy.goal = finding.goal.clone();
+    }
+    let mut leader = None;
+    if finding.state.tray() == crate::inbox::item::Tray::NeedsYou {
+        let in_flight = |copy: &crate::inbox::item::Item| {
+            copy.state.tray() == crate::inbox::item::Tray::InFlight
+        };
+        leader = copies
+            .iter()
+            .position(|copy| copy.is_started_copy() && in_flight(copy))
+            .or_else(|| copies.iter().position(crate::inbox::item::Item::is_started_copy))
+            .map(|at| copies.remove(at));
+    }
+    if let Some(leader) = &leader {
+        follow(&mut finding, leader);
+    }
+    let tray = finding.state.tray();
+    let mut beside: Vec<_> = copies.extract_if(.., |copy| copy.state.tray() == tray).collect();
+    let worst = leader
+        .iter()
+        .chain(&beside)
+        .filter(|copy| copy.ruled.grade > finding.ruled.grade)
+        .max_by_key(|copy| copy.ruled.grade)
+        .map(|copy| copy.ruled.clone());
+    if let Some(ruled) = worst {
+        finding.grade_by(ruled);
+    }
+    let mut together = Vec::with_capacity(beside.len() + 2);
+    together.extend(leader);
+    let at = together.len();
+    together.append(&mut beside);
+    for copy in &mut together {
+        copy.choice = finding.choice;
+        copy.grade_by(finding.ruled.clone());
+    }
+    together.insert(at, finding);
+    let mut problems = vec![Problem(together)];
+    problems.extend(split_by_tray(None, copies));
+    problems
+}
+
+fn problems(items: Vec<crate::inbox::item::Item>) -> Vec<Problem> {
     let mut found: std::collections::BTreeMap<
         crate::inbox::item::ItemId,
-        Vec<crate::inbox::item::Item>,
-    > = findings.into_iter().map(|item| (item.id.clone(), vec![item])).collect();
-    let mut alone = Vec::new();
-    for mut item in others {
-        let repeated = item.repeats.clone().map(crate::inbox::item::ItemId::Finding);
-        let Some(together) = repeated.and_then(|id| found.get_mut(&id)) else {
-            alone.push(vec![item]);
-            continue;
-        };
-        let finding = &together[0];
-        let is_judged = matches!(
-            item.state,
-            crate::inbox::item::State::GotWorse | crate::inbox::item::State::NotFixed
-        );
-        if !is_judged {
-            item.grade_by(finding.ruled.clone());
-        }
-        item.goal = finding.goal.clone();
-        if item.issue_url.is_none() && item.state == crate::inbox::item::State::Suggested {
-            item.state = finding.state;
-            item.note.clone_from(&finding.note);
-            item.choice = finding.choice;
-            item.grade = finding.grade;
-            item.reason.clone_from(&finding.reason);
-            together.push(item);
+        (Option<crate::inbox::item::Item>, Vec<crate::inbox::item::Item>),
+    > = std::collections::BTreeMap::new();
+    for item in items {
+        let (original, copies) = found.entry(item.problem()).or_default();
+        if item.repeats.is_some() {
+            copies.push(item);
         } else {
-            alone.push(vec![item]);
+            *original = Some(item);
         }
     }
-    found.into_values().chain(alone).collect()
+    found.into_values().flat_map(|(original, copies)| split_by_tray(original, copies)).collect()
 }
 
 #[must_use]
 pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
-    let mut trays: [Vec<Vec<crate::inbox::item::Item>>; 4] = Default::default();
-    for together in follow_findings(items) {
-        let tray = together[0].state.tray();
+    let mut trays: [Vec<Problem>; 4] = Default::default();
+    for problem in problems(items) {
+        let tray = problem.head().state.tray();
         let index = crate::inbox::item::Tray::ALL
             .iter()
             .position(|candidate| *candidate == tray)
             .unwrap_or_else(|| unreachable!("ALL has every tray"));
-        trays[index].push(together);
+        trays[index].push(problem);
     }
     let mut rows = Vec::new();
-    for (tray, groups) in crate::inbox::item::Tray::ALL.into_iter().zip(trays) {
+    for (tray, problems) in crate::inbox::item::Tray::ALL.into_iter().zip(trays) {
         let mut signals = Vec::new();
-        for (index, together) in groups.iter().enumerate() {
-            if let Some(signal) = &together[0].signal
+        for (index, problem) in problems.iter().enumerate() {
+            if let Some(signal) = problem.signal()
                 && tray != crate::inbox::item::Tray::Done
             {
                 signals.push((index, signal));
@@ -189,18 +265,16 @@ pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
             .collect();
         let clusters = sentinel::cause::clusters(&candidates);
         let positions: Vec<usize> = signals.iter().map(|(index, _)| *index).collect();
-        let mut groups: Vec<Option<Vec<crate::inbox::item::Item>>> =
-            groups.into_iter().map(Some).collect();
+        let mut problems: Vec<Option<Problem>> = problems.into_iter().map(Some).collect();
         for cluster in &clusters {
             let members: Vec<_> = cluster
                 .members
                 .iter()
-                .filter_map(|member| groups[positions[*member]].take())
-                .flatten()
+                .filter_map(|member| problems[positions[*member]].take())
                 .collect();
             rows.push(Row::of(Some(cluster), members));
         }
-        rows.extend(groups.into_iter().flatten().map(|members| Row::of(None, members)));
+        rows.extend(problems.into_iter().flatten().map(|problem| Row::of(None, vec![problem])));
     }
     rows.sort_by(compare_rows);
     rows
@@ -318,11 +392,21 @@ fn count(length: usize) -> u32 {
     u32::try_from(length).unwrap_or(u32::MAX)
 }
 
+#[must_use]
+pub fn count_problems<'r>(rows: impl IntoIterator<Item = &'r Row>) -> u32 {
+    rows.into_iter().map(|row| row.problems).fold(0, u32::saturating_add)
+}
+
 fn new_by_day(rows: &[&Row], now: time::OffsetDateTime) -> [u32; DAYS] {
+    let mut raised_at = std::collections::BTreeMap::new();
+    for item in rows.iter().flat_map(|row| &row.members) {
+        let first = raised_at.entry(item.problem()).or_insert(item.raised_at);
+        *first = item.raised_at.min(*first);
+    }
     let mut days = [0; DAYS];
     let today = now.to_offset(time::UtcOffset::UTC).date();
-    for item in rows.iter().flat_map(|row| &row.members) {
-        let raised = item.raised_at.to_offset(time::UtcOffset::UTC).date();
+    for raised_at in raised_at.into_values() {
+        let raised = raised_at.to_offset(time::UtcOffset::UTC).date();
         let Ok(age) = usize::try_from((today - raised).whole_days()) else { continue };
         if let Some(index) = (DAYS - 1).checked_sub(age) {
             days[index] += 1;
@@ -340,7 +424,7 @@ fn card(group: Group, all: &[&Row], query: &Query, now: time::OffsetDateTime) ->
     }
     let (skip, take) = if is_open { (query.skip, ROWS_PER_PAGE) } else { (0, ROWS_PER_CARD) };
     let states = |wanted: &dyn Fn(crate::inbox::item::State) -> bool| {
-        count(all.iter().filter(|row| wanted(row.head().state)).count())
+        count(all.iter().flat_map(|row| row.heads()).filter(|item| wanted(item.state)).count())
     };
     Some(Card {
         suggested: states(&|state| state == crate::inbox::item::State::Suggested),
@@ -357,8 +441,10 @@ fn card(group: Group, all: &[&Row], query: &Query, now: time::OffsetDateTime) ->
 pub fn view(rows: &[Row], query: &Query, now: time::OffsetDateTime) -> View {
     let pinned = act_now(rows);
     let matching: Vec<&Row> = rows.iter().filter(|row| row.matches(&query.filter)).collect();
-    let counts = crate::inbox::item::Tray::ALL
-        .map(|tray| (tray, count(matching.iter().filter(|row| row.tray() == tray).count())));
+    let counts = crate::inbox::item::Tray::ALL.map(|tray| {
+        let rows = matching.iter().copied().filter(|row| row.tray() == tray);
+        (tray, count_problems(rows))
+    });
     let mut groups: std::collections::BTreeMap<Group, Vec<&Row>> =
         std::collections::BTreeMap::new();
     for row in matching {
@@ -373,7 +459,7 @@ pub fn view(rows: &[Row], query: &Query, now: time::OffsetDateTime) -> View {
         rows.iter().flat_map(|row| &row.members).filter_map(|item| item.project.as_ref()).collect();
     View {
         counts,
-        act_now_total: count(pinned.len()),
+        act_now_total: count_problems(pinned.iter().copied()),
         act_now: pinned.into_iter().take(ACT_NOW_MAX).cloned().collect(),
         cards,
         projects: projects.into_iter().cloned().collect(),

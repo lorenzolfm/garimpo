@@ -968,8 +968,11 @@ async fn model_step_cannot_add_actions_sends_no_tools_and_sanitizes_output() {
         (200, anthropic_response(&reply))
     }
 
+    let private = "repo = \"lorenzolfm/garimpo\"\nvisibility = \"private\"";
     let config = sentinel::config::parse(
-        &TRIAGE_CONFIG.replace("max_suggestions_per_hour = 2", "max_suggestions_per_hour = 1"),
+        &TRIAGE_CONFIG
+            .replace("max_suggestions_per_hour = 2", "max_suggestions_per_hour = 1")
+            .replace("repo = \"lorenzolfm/garimpo\"", private),
     )
     .unwrap();
     let backend = Fake::start(homelab).await;

@@ -7,6 +7,8 @@ pub mod signals;
 pub mod suggestions;
 pub mod webhook;
 
+const UNMUTED: &str = "someone unmuted it, and the next sweep decides";
+
 pub const LIST_LIMIT_DEFAULT: u16 = database::queries::sentinel::LIST_LIMIT_DEFAULT;
 pub const LIST_LIMIT_MAX: u16 = database::queries::sentinel::LIST_LIMIT_MAX;
 
@@ -63,10 +65,20 @@ pub enum SentinelWritePayload {
     Quiet { repo: String, number: u64, body: String, close: bool },
 }
 
+impl SentinelWritePayload {
+    const fn starts_work(&self) -> bool {
+        match self {
+            Self::Open { .. } | Self::Reopen { .. } => true,
+            Self::Comment { .. } | Self::Quiet { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepSummary {
     pub findings_observed: u32,
     pub probe_failures: u32,
+    pub failed_probes: Vec<crate::checks::FailedProbe>,
     pub tally: sentinel::triage::Tally,
     pub refusals: std::collections::BTreeMap<&'static str, u32>,
     pub slow: bool,
@@ -154,6 +166,7 @@ pub enum FileIssueOutcome {
     AlreadyOpen(Box<database::queries::sentinel::SentinelFinding>),
     Muted(Box<database::queries::sentinel::SentinelFinding>),
     SuggestionChanged(Box<database::queries::sentinel::SentinelFinding>),
+    StartedElsewhere(Box<database::queries::sentinel::SentinelFinding>),
     Paused,
     CorruptEvidence(String),
     NotFound,
@@ -166,6 +179,14 @@ pub enum MuteOutcome {
         finding: Box<database::queries::sentinel::SentinelFinding>,
         action: Box<database::queries::sentinel::SentinelAction>,
     },
+    NotFound,
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmuteOutcome {
+    Unmuted,
+    NotMuted,
     NotFound,
 }
 
@@ -195,6 +216,7 @@ pub enum PlannedActiveDecision {
 #[derive(Debug, Clone)]
 pub struct PlannedActiveItem {
     pub finding: sentinel::finding::Finding,
+    pub grade: sentinel::grade::Grade,
     pub decision: PlannedActiveDecision,
     pub explanation: Option<Box<sentinel::explain::Explanation>>,
 }
@@ -395,6 +417,7 @@ fn issue_link_from_ledger(
 fn to_tracked(
     row: &database::queries::sentinel::TrackedFindingRow,
     waiting: Option<sentinel::triage::SuggestionKind>,
+    past: sentinel::grade::Past,
 ) -> sentinel::triage::TrackedFinding {
     let fingerprint = sentinel::fingerprint::Fingerprint::parse(row.fingerprint.as_str())
         .unwrap_or_else(|error| {
@@ -423,6 +446,7 @@ fn to_tracked(
         mute_reason,
         snoozed_until: row.snoozed_until,
         waiting,
+        past,
     }
 }
 
@@ -446,6 +470,7 @@ const fn suggestion_kind(
         | database::types::sentinel::SentinelActionKind::Hold
         | database::types::sentinel::SentinelActionKind::FileIssue
         | database::types::sentinel::SentinelActionKind::Mute
+        | database::types::sentinel::SentinelActionKind::Unmute
         | database::types::sentinel::SentinelActionKind::Snooze => None,
     }
 }
@@ -563,6 +588,7 @@ async fn record_action(
             reason,
             issue,
             payload_json: None,
+            grade: None,
             explained: false,
             created_at: now,
             completed_at: Some(now),
@@ -618,6 +644,7 @@ async fn enqueue_github_action(
             reason: None,
             issue,
             payload_json: Some(write.to_json()),
+            grade: None,
             explained: false,
             created_at: now,
             completed_at: None,
@@ -650,9 +677,14 @@ pub async fn load_history(pool: &database::Pool) -> Result<SweepHistory, databas
                 .collect();
         let (suggested, explained_at) =
             suggestions::suggested_since_yesterday(connection, now).await?;
+        let fingerprints: Vec<_> = rows.iter().map(|row| row.fingerprint.clone()).collect();
+        let pasts = crate::inbox::past::Pasts::load(connection, &fingerprints).await?;
         let tracked = rows
             .iter()
-            .map(|row| to_tracked(row, waiting.get(&row.fingerprint).copied()))
+            .map(|row| {
+                let waiting = waiting.get(&row.fingerprint).copied();
+                to_tracked(row, waiting, pasts.of(&row.fingerprint))
+            })
             .collect();
         let changes = learning::accepted(connection).await?;
         Ok(SweepHistory { now, control, tracked, suggested, explained_at, changes })
@@ -812,6 +844,36 @@ pub async fn mute_finding(
     pool.write(async move |connection| mute(connection, &fingerprint, &reason).await).await
 }
 
+pub(crate) async fn unmute(
+    connection: &mut database::WriteConnection<'_>,
+    fingerprint: &database::types::sentinel::SentinelFingerprint,
+) -> Result<UnmuteOutcome, database::Error> {
+    let now = connection.now().get();
+    let Some(muted) =
+        database::queries::sentinel::get_finding_for_update(connection, fingerprint).await?
+    else {
+        return Ok(UnmuteOutcome::NotFound);
+    };
+    let until_decided = non_empty(UNMUTED).unwrap_or_else(|| unreachable!("the reason has text"));
+    let Some(finding) =
+        database::queries::sentinel::unmute_finding(connection, &muted, &until_decided).await?
+    else {
+        return Ok(UnmuteOutcome::NotMuted);
+    };
+    drop(
+        record_action(
+            connection,
+            fingerprint,
+            database::types::sentinel::SentinelActionKind::Unmute,
+            Some(until_decided),
+            finding.issue_ref(),
+            now,
+        )
+        .await?,
+    );
+    Ok(UnmuteOutcome::Unmuted)
+}
+
 pub async fn file_issue(
     pool: &database::Pool,
     config: std::sync::Arc<sentinel::config::Config>,
@@ -873,6 +935,12 @@ pub async fn file_issue(
                 return Ok(FileIssueOutcome::CorruptEvidence(error));
             },
         };
+        if filing.write.write.starts_work() {
+            let id = crate::inbox::item::ItemId::Finding(finding.fingerprint.clone());
+            if crate::inbox::problem::is_started_elsewhere(connection, &id).await? {
+                return Ok(FileIssueOutcome::StartedElsewhere(Box::new(finding)));
+            }
+        }
         let (write, solution) = match &request {
             suggestions::FilingRequest::Written(written) => {
                 let readable = match &reconstructed {
@@ -1093,18 +1161,21 @@ pub async fn commit_plan(
                 issue: None,
                 write,
                 explanation: item.explanation.as_deref(),
+                grade: Some(item.grade),
             }),
             PlannedActiveDecision::Comment { entry, write } => Some(Planned {
                 kind: database::types::sentinel::SentinelActionKind::Comment,
                 issue: issue_ref_from_ledger(entry),
                 write,
                 explanation: item.explanation.as_deref(),
+                grade: Some(item.grade),
             }),
             PlannedActiveDecision::Reopen { entry, write } => Some(Planned {
                 kind: database::types::sentinel::SentinelActionKind::Reopen,
                 issue: issue_ref_from_ledger(entry),
                 write,
                 explanation: item.explanation.as_deref(),
+                grade: Some(item.grade),
             }),
             PlannedActiveDecision::Open { .. }
             | PlannedActiveDecision::Keep { .. }
@@ -1247,6 +1318,7 @@ pub async fn commit_plan(
                     issue: issue_ref_from_ledger(entry),
                     write,
                     explanation: None,
+                    grade: None,
                 };
                 resolve(connection, &fp, planned, waiting.as_ref(), snoozed_until, &mut budget, now)
                     .await?
@@ -1275,6 +1347,7 @@ struct Planned<'p> {
     issue: Option<database::queries::sentinel::IssueRef>,
     write: &'p suggestions::SentinelWrite,
     explanation: Option<&'p sentinel::explain::Explanation>,
+    grade: Option<sentinel::grade::Grade>,
 }
 
 enum Step<'p> {
@@ -1317,7 +1390,8 @@ async fn resolve<'p>(
     if waiting.is_some_and(|row| row.kind == planned.kind) {
         return Ok(Step::Waits(planned));
     }
-    Ok(match budget.try_spend(&planned.write.repo()) {
+    let urgency = sentinel::budget::Urgency::of(planned.grade);
+    Ok(match budget.try_spend(&planned.write.repo(), urgency) {
         Ok(()) => Step::Suggest(planned),
         Err(hold) => Step::Hold(hold),
     })
@@ -1387,6 +1461,7 @@ async fn carry_out(
                     reason: None,
                     issue: planned.issue,
                     payload_json: Some(write.to_json()),
+                    grade: planned.grade.map(crate::inbox::item::to_db),
                     explained: planned.explanation.is_some(),
                     created_at: now,
                     completed_at: None,

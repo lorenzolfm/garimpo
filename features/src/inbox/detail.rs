@@ -149,6 +149,7 @@ struct Found {
     activity: String,
     events: Vec<Event>,
     issue: Option<Issue>,
+    can_unmute: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +183,9 @@ pub struct Detail {
     pub events: Vec<Event>,
     pub people: std::collections::BTreeMap<database::types::AdminUserId, String>,
     pub is_hearted: bool,
+    pub can_unmute: bool,
+    pub same_problem: Vec<crate::inbox::problem::Other>,
+    pub covered_by: Option<database::types::sentinel::SentinelFingerprint>,
     pub previous: Option<Neighbour>,
     pub next: Option<Neighbour>,
 }
@@ -212,6 +216,8 @@ struct Read {
     fix: Option<crate::fixes::view::Fix>,
     is_again: bool,
     is_hearted: bool,
+    same_problem: Vec<crate::inbox::problem::Other>,
+    covered_by: Option<database::types::sentinel::SentinelFingerprint>,
     emails: Vec<(database::types::AdminUserId, database::queries::admin_users::StoredEmail)>,
 }
 
@@ -224,6 +230,7 @@ fn done(done: database::queries::inbox::Done) -> Event {
         database::queries::inbox::Deed::Heart => "Marked as useful".to_owned(),
         database::queries::inbox::Deed::Unheart => "No longer marked as useful".to_owned(),
         database::queries::inbox::Deed::Snooze => "Snoozed".to_owned(),
+        database::queries::inbox::Deed::Unmute => "Unmuted".to_owned(),
     };
     Event {
         text: done.note.map(|note| (*note).to_owned()),
@@ -281,6 +288,16 @@ fn leave_out(found: &mut Found, tried: &[crate::fixes::view::Tried]) {
     }
 }
 
+fn starts_work(start: &Start) -> bool {
+    matches!(
+        start,
+        Start::Ready(ready) if matches!(
+            ready.verb,
+            crate::sentinel::filing::Verb::Open | crate::sentinel::filing::Verb::Reopen
+        )
+    )
+}
+
 fn is_quiet(start: &Start) -> bool {
     matches!(
         start,
@@ -314,6 +331,8 @@ async fn read(
     let Some((stored, items)) = crate::inbox::find(connection, id).await? else {
         return Ok(None);
     };
+    let same_problem = crate::inbox::problem::others_among(connection, &items, id).await?;
+    let covered_by = crate::inbox::problem::covered_by(&items, id);
     let Some(crate::inbox::Picked { item, .. }) = crate::inbox::pick(items, id) else {
         return Ok(None);
     };
@@ -358,9 +377,13 @@ async fn read(
     let again = starts_again(&found, history.fix.as_ref(), around);
     let is_paused = again.is_some() && crate::fixes::is_paused(connection, &stored).await?;
     let again = again.map(|again| if is_paused { Start::Blocked(PAUSED) } else { again });
-    let is_again = again.is_some() && !is_paused;
+    let mut is_again = again.is_some() && !is_paused;
     if let Some(again) = again {
         found.start = again;
+    }
+    if starts_work(&found.start) && same_problem.iter().any(|other| other.is_under_way) {
+        found.start = Start::Blocked(crate::inbox::problem::STARTED);
+        is_again = false;
     }
     let plan = if matches!(found.start, Start::Ready(_)) && !is_quiet(&found.start) {
         let config = around.config.map(std::sync::Arc::as_ref);
@@ -375,7 +398,17 @@ async fn read(
     for id in people {
         emails.push((id, database::queries::admin_users::email(connection, id).await?));
     }
-    Ok(Some(Read { item, found, plan, fix: history.fix, is_again, is_hearted, emails }))
+    Ok(Some(Read {
+        item,
+        found,
+        plan,
+        fix: history.fix,
+        is_again,
+        is_hearted,
+        same_problem,
+        covered_by,
+        emails,
+    }))
 }
 
 pub(crate) async fn plan_of(
@@ -429,9 +462,11 @@ pub async fn get<C: seal::Open>(
         read(connection, &wanted, around).await
     });
     let (detail, inbox) = tokio::join!(detail, crate::inbox::load(pool));
-    let Some(Read { item, found, plan, fix, is_again: _, is_hearted, emails }) = detail? else {
+    let Some(read) = detail? else {
         return Ok(GetOutcome::NotFound);
     };
+    let Read { item, found, plan, fix, is_again: _, is_hearted, same_problem, covered_by, emails } =
+        read;
     let (previous, next) = match inbox {
         Ok((everything, _)) => neighbours(&crate::inbox::view::rows(everything.items), &id),
         Err(error) => {
@@ -468,6 +503,9 @@ pub async fn get<C: seal::Open>(
         events: found.events,
         people,
         is_hearted,
+        can_unmute: found.can_unmute,
+        same_problem,
+        covered_by,
         previous,
         next,
     })))

@@ -178,8 +178,7 @@ fn note_of_finding(
 struct Around {
     projects: Projects,
     waiting: std::collections::BTreeMap<Fingerprint, Option<String>>,
-    completed: std::collections::BTreeMap<Fingerprint, time::OffsetDateTime>,
-    regrades: Vec<database::queries::inbox::Regrade>,
+    pasts: crate::inbox::past::Pasts,
     now: time::OffsetDateTime,
 }
 
@@ -189,12 +188,9 @@ fn item_of_finding(
     around: &Around,
 ) -> crate::inbox::item::Item {
     let is_now = is_finding_now(row, &finding, around.now);
-    let came_back = around
-        .completed
-        .get(&row.fingerprint)
-        .is_some_and(|at| row.last_seen - *at >= sentinel::grade::CAME_BACK_AFTER);
-    let ruled =
-        sentinel::grade::finding(&finding, sentinel::grade::Course { now: is_now, came_back });
+    let past = around.pasts.of(&row.fingerprint);
+    let course = sentinel::grade::Course { now: is_now, came_back: past.came_back(row.last_seen) };
+    let ruled = sentinel::grade::finding(&finding, course);
     let waiting = around.waiting.get(&row.fingerprint);
     let state = state_of_finding(row, waiting.is_some(), is_now, around.now);
     let started_at =
@@ -208,8 +204,6 @@ fn item_of_finding(
         .or_else(|| around.projects.of_repo(&issue_repo?))
         .or_else(|| around.projects.of_repo(waiting?.as_ref()?))
         .or_else(|| around.projects.of_subject(row.subject.as_str()));
-    let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
-    let choice = crate::inbox::item::Choice::of(&around.regrades, &id);
     let mut item = crate::inbox::item::Item {
         id: crate::inbox::item::ItemId::Finding(row.fingerprint.clone()),
         title: row.title.as_str().to_owned(),
@@ -222,7 +216,7 @@ fn item_of_finding(
         grade: ruled.grade,
         reason: String::new(),
         ruled: ruled.clone(),
-        choice,
+        choice: past.choice,
         weight: 0.0,
         started_at,
         raised_at: row.first_seen,
@@ -252,28 +246,16 @@ pub(super) async fn finding_items(
                 )
             })
             .collect(),
-        completed: database::queries::inbox::last_completed(connection, &fingerprints)
-            .await?
-            .into_iter()
-            .map(|row| (row.fingerprint, row.happened_at))
-            .collect(),
-        regrades: database::queries::inbox::last_regrades(
-            connection,
-            database::queries::inbox::Kind::Finding,
-        )
-        .await?,
+        pasts: crate::inbox::past::Pasts::load(connection, &fingerprints).await?,
         now: connection.now().get(),
     };
-    let checked =
-        crate::fixes::view::Checked::load(connection, database::queries::inbox::Kind::Finding)
-            .await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| match crate::sentinel::reconstruct_finding(&row) {
             Ok(finding) => {
                 let mut item = item_of_finding(&row, finding, &around);
                 let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
-                checked.apply(&mut item, &id, row.last_seen);
+                around.pasts.checked.apply(&mut item, &id, row.last_seen);
                 Some(item)
             },
             Err(error) => {
@@ -299,14 +281,6 @@ pub(super) async fn findings(
     Ok(Loaded { items: finding_items(connection, rows).await?, is_cut, read_at })
 }
 
-#[must_use]
-pub(super) fn repeated_finding(fingerprint: &str) -> Option<Fingerprint> {
-    ["logs:sentinel:", "metrics:sentinel:", "traces:sentinel:"]
-        .into_iter()
-        .find_map(|prefix| fingerprint.strip_prefix(prefix))
-        .and_then(|rest| rest.parse().ok())
-}
-
 fn grade_insight(
     insight: &database::queries::insights::Insight,
     came_back: bool,
@@ -314,19 +288,18 @@ fn grade_insight(
     let high = |reason: &str| sentinel::grade::Graded::new(sentinel::grade::Grade::High, reason);
     let medium =
         |reason: &str| sentinel::grade::Graded::new(sentinel::grade::Grade::Medium, reason);
-    let Some(fingerprint) =
-        insight.fingerprint.as_ref().map(database::types::insights::InsightFingerprint::as_str)
-    else {
+    let Some(found) = insight.fingerprint.as_ref() else {
         return medium("Someone wrote it down to fix it.");
     };
+    let fingerprint = found.as_str();
     let is_one_of =
         |prefixes: &[&str]| prefixes.iter().any(|prefix| fingerprint.starts_with(prefix));
     if is_one_of(&["fuzz:crash:"]) {
         high("Fuzzing found an input that crashes the code.")
     } else if came_back {
         high("It was fixed and came back.")
-    } else if repeated_finding(fingerprint).is_some() {
-        medium("Sentinel found it, and doesn't see it now.")
+    } else if found.copied_finding().is_some() {
+        medium("Sentinel found it, and its finding is gone.")
     } else if is_one_of(&["metrics:flaky-check"]) {
         medium("A check passes and fails on the same code.")
     } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work"]) {
@@ -348,10 +321,7 @@ fn goal_of_insight(insight: &database::queries::insights::Insight) -> crate::inb
         .fingerprint
         .as_ref()
         .is_some_and(|found| found.as_str().starts_with("metrics:flaky-check"));
-    let repeats = insight
-        .fingerprint
-        .as_ref()
-        .is_some_and(|found| repeated_finding(found.as_str()).is_some());
+    let repeats = insight.is_copy();
     match insight.signal_kind {
         database::types::insights::InsightSignalKind::Fuzz
         | database::types::insights::InsightSignalKind::Mutation => crate::inbox::item::Goal::Tests,
@@ -374,7 +344,10 @@ fn state_of_insight(
     let resolved = insight.resolution.as_ref().map(|resolution| resolution.reason.to_string());
     match &insight.lifecycle {
         database::types::insights::InsightLifecycle::Dismissed { .. } => {
-            (crate::inbox::item::State::Dismissed, None)
+            match &insight.expiry_reason {
+                Some(reason) => (crate::inbox::item::State::Stopped, Some(reason.to_string())),
+                None => (crate::inbox::item::State::Dismissed, None),
+            }
         },
         database::types::insights::InsightLifecycle::Improved { .. } => {
             (crate::inbox::item::State::Resolved, Some("the metric improved".to_owned()))
@@ -421,7 +394,7 @@ pub(super) async fn insight_items(
             let ruled = grade_insight(&insight, came_back);
             let (state, note) = state_of_insight(&insight);
             let id = database::queries::inbox::Item::Insight(insight.id);
-            let choice = crate::inbox::item::Choice::of(&regrades, &id);
+            let choice = crate::inbox::item::choice_in(&regrades, &id);
             let project = projects.of_id(insight.project_id);
             let issue_url = insight.lifecycle.github_issue_number().and_then(|number| {
                 let found = projects.0.iter().find(|found| found.id == insight.project_id)?;
@@ -450,13 +423,21 @@ pub(super) async fn insight_items(
                 repeats: insight
                     .fingerprint
                     .as_ref()
-                    .and_then(|fingerprint| repeated_finding(fingerprint.as_str())),
+                    .and_then(database::types::insights::InsightFingerprint::copied_finding),
             };
             item.grade_by(ruled);
             checked.apply(&mut item, &id, insight.created_at);
             item
         })
         .collect())
+}
+
+pub(super) async fn copies_of(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprint: &Fingerprint,
+) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
+    let copies = database::queries::insights::shown_copies_of(connection, fingerprint).await?;
+    insight_items(connection, copies).await
 }
 
 pub(super) async fn insights(
@@ -546,7 +527,7 @@ pub(super) async fn suggestion_items(
             let suggestion = &listed.suggestion;
             let ruled = grade_suggestion(suggestion.impact, measured.contains(&suggestion.id));
             let id = database::queries::inbox::Item::Suggestion(suggestion.id);
-            let choice = crate::inbox::item::Choice::of(&regrades, &id);
+            let choice = crate::inbox::item::choice_in(&regrades, &id);
             let weight = match suggestion.impact {
                 database::types::loops::SuggestionLevel::Low => 0.0,
                 database::types::loops::SuggestionLevel::Medium => 1.0,
