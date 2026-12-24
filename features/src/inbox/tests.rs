@@ -173,6 +173,57 @@ fn what_is_done_shows_the_latest_first() {
 }
 
 #[test]
+fn rows_of_every_tray_have_one_order_however_they_arrive() {
+    let medium = sentinel::grade::Grade::Medium;
+    let dismissed = crate::inbox::item::State::Dismissed;
+    let waits = finding(1, medium, crate::inbox::item::State::Held);
+    let just_done = crate::inbox::item::Item {
+        changed_at: ago(1),
+        ..insight(2, sentinel::grade::Grade::Low, dismissed)
+    };
+    let done_before = crate::inbox::item::Item {
+        changed_at: ago(60),
+        ..insight(1, sentinel::grade::Grade::Critical, dismissed)
+    };
+    let wanted = [waits.id.clone(), just_done.id.clone(), done_before.id.clone()];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let items = [&waits, &just_done, &done_before];
+        let items = order.map(|at| items[at].clone()).to_vec();
+        assert_eq!(ids(&crate::inbox::view::rows(items)), wanted, "{order:?}");
+    }
+}
+
+#[test]
+fn many_dismissed_rows_among_waiting_ones_sort_without_a_panic() {
+    let grades = [
+        sentinel::grade::Grade::Low,
+        sentinel::grade::Grade::Medium,
+        sentinel::grade::Grade::High,
+        sentinel::grade::Grade::Critical,
+    ];
+    let items: Vec<_> = (0_u8..100)
+        .map(|number| {
+            let grade = grades[usize::from(number + number / 5) % 4];
+            if number % 2 == 0 {
+                return finding(number, grade, crate::inbox::item::State::Held);
+            }
+            crate::inbox::item::Item {
+                changed_at: ago(i64::from(number) * 17 % 199),
+                ..insight(number.into(), grade, crate::inbox::item::State::Dismissed)
+            }
+        })
+        .collect();
+    let rows = crate::inbox::view::rows(items.clone());
+    assert_eq!(rows.len(), items.len());
+    assert!(rows.is_sorted_by_key(|row| row.tray()));
+    for turn in [1, 50, 99] {
+        let mut turned = items.clone();
+        turned.rotate_left(turn);
+        assert_eq!(ids(&crate::inbox::view::rows(turned)), ids(&rows), "{turn}");
+    }
+}
+
+#[test]
 fn critical_rows_are_pinned_oldest_first_and_no_filter_hides_them() {
     let critical = sentinel::grade::Grade::Critical;
     let high = sentinel::grade::Grade::High;
