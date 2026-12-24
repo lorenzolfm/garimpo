@@ -187,7 +187,7 @@ pub const CI_SCHEDULE_TICK: crate::cron::Cron = crate::cron::Cron::new(
     "ci-schedule-tick",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
-    database::Budget::of(1),
+    database::Budget::of(features::ci_schedules::TICK_TRANSACTIONS_MAX),
     |context, _stop| {
         Box::pin(async move {
             let summary =
