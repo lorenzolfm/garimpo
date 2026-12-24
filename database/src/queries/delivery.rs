@@ -1,6 +1,5 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
-use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
@@ -20,12 +19,22 @@ pub const NETWORK_FAILURE_HOURS: i64 = 24;
 pub const SCHEDULED_SLOTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(4_096).unwrap();
 pub const SCHEDULED_SLOT_DAYS: i64 = 28;
 
-const DEFAULT_BRANCH_PREFIX: &str = "refs/heads/";
+const SLOT_JOB_ENDS_MAX: u16 = 49_152;
+
+const BRANCH_REF_PREFIX: &str = "refs/heads/";
 
 const _: () = assert!(DURATION_SAMPLE_DAYS > 0);
 const _: () = assert!(DEPLOY_DAYS > 0);
 const _: () = assert!(NETWORK_FAILURE_HOURS > 0);
 const _: () = assert!(SCHEDULED_SLOT_DAYS > 0);
+#[expect(
+    clippy::as_conversions,
+    reason = "widening u16 in const assert against slice len where From is not const"
+)]
+const _: () = assert!(
+    SLOT_JOB_ENDS_MAX as usize
+        == SCHEDULED_SLOTS_MAX.get() as usize * crate::types::JobState::ALL.len()
+);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -189,7 +198,9 @@ pub struct FinishedDeploy {
     pub name: crate::types::JobName,
     pub state: crate::types::JobState,
     pub started_at: Option<time::OffsetDateTime>,
-    pub finished_at: Option<time::OffsetDateTime>,
+    #[diesel(select_expression = crate::schema::jobs::finished_at.assume_not_null())]
+    #[diesel(select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::jobs::finished_at>)]
+    pub finished_at: time::OffsetDateTime,
 }
 
 pub async fn list_latest_deploys(
@@ -207,7 +218,7 @@ pub async fn list_latest_deploys(
         .filter(crate::schema::runs::created_at.ge(since))
         .filter(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Push))
         .filter(crate::schema::runs::ref_name.eq(crate::queries::sql_functions::branch_ref_name(
-            DEFAULT_BRANCH_PREFIX,
+            BRANCH_REF_PREFIX,
             crate::schema::projects::default_branch,
         )))
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Step))
@@ -272,6 +283,16 @@ pub enum SlotResult {
     Missed,
 }
 
+impl SlotResult {
+    const fn with_job(self, job: Self) -> Self {
+        match (self, job) {
+            (Self::Failed, _) | (_, Self::Failed) => Self::Failed,
+            (Self::Worked, _) | (_, Self::Worked) => Self::Worked,
+            (Self::Missed, Self::Missed) => Self::Missed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndedSlot {
     pub schedule_id: crate::types::ScheduleId,
@@ -295,6 +316,32 @@ struct EndedSlotRow {
     #[diesel(select_expression = crate::schema::runs::state.nullable())]
     #[diesel(select_expression_type = diesel::dsl::Nullable<crate::schema::runs::state>)]
     run_state: Option<crate::types::RunState>,
+    #[diesel(select_expression = crate::schema::runs::cancel_reason.nullable())]
+    #[diesel(select_expression_type = diesel::dsl::Nullable<crate::schema::runs::cancel_reason>)]
+    run_cancel_reason: Option<crate::types::RunCancelReason>,
+}
+
+impl EndedSlotRow {
+    fn result(&self, failed_runs: &FailedRunResults) -> Option<SlotResult> {
+        if self.status == crate::types::SlotStatus::Missed {
+            return Some(SlotResult::Missed);
+        }
+        match (self.run_state?, self.run_cancel_reason) {
+            (crate::types::RunState::Succeeded, _) => Some(SlotResult::Worked),
+            (crate::types::RunState::Failed, _) => failed_runs.get(&self.run_id?).copied(),
+            (crate::types::RunState::Cancelled, Some(crate::types::RunCancelReason::Timeout)) => {
+                Some(SlotResult::Missed)
+            },
+            (
+                crate::types::RunState::Cancelled
+                | crate::types::RunState::Held
+                | crate::types::RunState::Pending
+                | crate::types::RunState::Waiting
+                | crate::types::RunState::Running,
+                _,
+            ) => None,
+        }
+    }
 }
 
 pub async fn list_ended_scheduled_slots(
@@ -330,19 +377,11 @@ pub async fn list_ended_scheduled_slots(
         .filter(|row| row.run_state == Some(crate::types::RunState::Failed))
         .filter_map(|row| row.run_id)
         .collect();
-    let without_result = list_runs_without_result(connection, &failed_runs).await?;
+    let failed_runs = results_of_failed_runs(connection, &failed_runs).await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let result = match (row.status, row.run_state) {
-                (crate::types::SlotStatus::Missed, _) => SlotResult::Missed,
-                (_, Some(crate::types::RunState::Succeeded)) => SlotResult::Worked,
-                (_, Some(crate::types::RunState::Failed)) => {
-                    let failed = row.run_id.is_some_and(|run| without_result.contains(&run));
-                    if failed { SlotResult::Failed } else { SlotResult::Worked }
-                },
-                _ => return None,
-            };
+            let result = row.result(&failed_runs)?;
             Some(EndedSlot {
                 schedule_id: row.schedule_id,
                 project_slug: row.project_slug,
@@ -353,55 +392,134 @@ pub async fn list_ended_scheduled_slots(
         .collect())
 }
 
-async fn list_runs_without_result(
-    connection: &mut crate::ReadConnection<'_>,
-    failed_runs: &[crate::types::RunId],
-) -> Result<std::collections::BTreeSet<crate::types::RunId>, crate::Error> {
-    if failed_runs.is_empty() {
-        return Ok(std::collections::BTreeSet::new());
-    }
-    assert!(failed_runs.len() <= usize::from(SCHEDULED_SLOTS_MAX.get()));
-    let found: Vec<crate::types::RunId> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::run_id.eq_any(failed_runs))
-        .filter(
-            crate::schema::jobs::state
-                .eq_any([
-                    crate::types::JobState::Failed,
-                    crate::types::JobState::WorkerLost,
-                    crate::types::JobState::Preempted,
-                ])
-                .or(crate::schema::jobs::state
-                    .eq(crate::types::JobState::TimedOut)
-                    .and(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))),
-        )
-        .select(crate::schema::jobs::run_id)
-        .distinct()
-        .load_at_most(connection, SCHEDULED_SLOTS_MAX.get())
-        .await?;
-    Ok(found.into_iter().collect())
+type FailedRunResults = std::collections::BTreeMap<crate::types::RunId, SlotResult>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct SlotJobEnd {
+    run_id: crate::types::RunId,
+    kind: crate::types::JobKind,
+    state: crate::types::JobState,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
-)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+impl SlotJobEnd {
+    const fn result(&self) -> SlotResult {
+        match self.state {
+            crate::types::JobState::Succeeded
+            | crate::types::JobState::Crashed
+            | crate::types::JobState::Incomplete => SlotResult::Worked,
+            crate::types::JobState::TimedOut => match self.kind {
+                crate::types::JobKind::Fuzz => SlotResult::Worked,
+                crate::types::JobKind::Mutation
+                | crate::types::JobKind::NixEval
+                | crate::types::JobKind::NixBuild
+                | crate::types::JobKind::Step => SlotResult::Failed,
+            },
+            crate::types::JobState::Failed
+            | crate::types::JobState::WorkerLost
+            | crate::types::JobState::Preempted => SlotResult::Failed,
+            crate::types::JobState::Queued
+            | crate::types::JobState::Leased
+            | crate::types::JobState::Running
+            | crate::types::JobState::Stopping
+            | crate::types::JobState::Cancelled => SlotResult::Missed,
+        }
+    }
+}
+
+async fn results_of_failed_runs(
+    connection: &mut crate::ReadConnection<'_>,
+    failed_runs: &[crate::types::RunId],
+) -> Result<FailedRunResults, crate::Error> {
+    if failed_runs.is_empty() {
+        return Ok(FailedRunResults::new());
+    }
+    assert!(failed_runs.len() <= usize::from(SCHEDULED_SLOTS_MAX.get()));
+    let ends: Vec<SlotJobEnd> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq_any(failed_runs))
+        .select(SlotJobEnd::as_select())
+        .distinct()
+        .load_at_most(connection, SLOT_JOB_ENDS_MAX)
+        .await?;
+    let mut results = FailedRunResults::new();
+    for end in ends {
+        let result = results.entry(end.run_id).or_insert(SlotResult::Missed);
+        *result = result.with_job(end.result());
+    }
+    assert!(results.len() <= failed_runs.len());
+    Ok(results)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerAvailability {
+    Connected,
+    Gated { kind: crate::types::WorkerGateKind, since: time::OffsetDateTime },
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedBuild {
+    pub build: crate::types::WorkerBuild,
+    pub since: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerStanding {
     pub name: crate::types::WorkerName,
-    pub status: crate::types::WorkerStatus,
     pub last_heartbeat_at: time::OffsetDateTime,
-    pub gate_kind: Option<crate::types::WorkerGateKind>,
-    pub gated_since: Option<time::OffsetDateTime>,
-    pub build: Option<crate::types::WorkerBuild>,
-    pub build_since: Option<time::OffsetDateTime>,
+    pub availability: WorkerAvailability,
+    pub build: Option<ReportedBuild>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct WorkerStandingRow {
+    id: crate::types::WorkerId,
+    name: crate::types::WorkerName,
+    status: crate::types::WorkerStatus,
+    last_heartbeat_at: time::OffsetDateTime,
+    gate_kind: Option<crate::types::WorkerGateKind>,
+    gated_since: Option<time::OffsetDateTime>,
+    build: Option<crate::types::WorkerBuild>,
+    build_since: Option<time::OffsetDateTime>,
+}
+
+impl WorkerStanding {
+    fn from_row(row: WorkerStandingRow) -> Result<Self, crate::Error> {
+        let corrupt = |detail: &str| {
+            crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} {detail}", *row.id).into(),
+            ))
+        };
+        let availability = match (row.status, row.gate_kind, row.gated_since) {
+            (
+                crate::types::WorkerStatus::Online | crate::types::WorkerStatus::Draining,
+                None,
+                None,
+            ) => WorkerAvailability::Connected,
+            (crate::types::WorkerStatus::Offline, None, None) => WorkerAvailability::Offline,
+            (crate::types::WorkerStatus::Gated, Some(kind), Some(since)) => {
+                WorkerAvailability::Gated { kind, since }
+            },
+            _ => return Err(corrupt("has a status that its gate columns contradict")),
+        };
+        let build = match (row.build, row.build_since) {
+            (None, None) => None,
+            (Some(build), Some(since)) => Some(ReportedBuild { build, since }),
+            _ => return Err(corrupt("has a build without its date, or the opposite")),
+        };
+        Ok(Self { name: row.name, last_heartbeat_at: row.last_heartbeat_at, availability, build })
+    }
 }
 
 pub async fn list_worker_standings(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<WorkerStanding>, crate::Error> {
-    crate::schema::workers::table
+    let rows: Vec<WorkerStandingRow> = crate::schema::workers::table
         .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
-        .select(WorkerStanding::as_select())
+        .select(WorkerStandingRow::as_select())
         .order(crate::schema::workers::id.asc())
         .load_at_most(connection, crate::queries::metrics::COUNTED_WORKERS_MAX)
-        .await
+        .await?;
+    rows.into_iter().map(WorkerStanding::from_row).collect()
 }

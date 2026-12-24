@@ -127,7 +127,7 @@ look first, and the issue shows it.
 | --- | --- | --- |
 | `error-logs` | An app logged at least 20 errors in an hour, and none or a quarter of that a day before. | Something new breaks. Line the first error up with deploys. Put known noise in `exclude`, or mute the app. |
 | `database-conflicts` | A serialization failure, a lock timeout or a deadlock reached a client in 15 minutes. | The app doesn't retry the transaction, or holds a lock too long. Find the request in the log line. |
-| `http-server-errors` | 5% of an app's requests, and at least 5, failed with a 5xx in 15 minutes. | Group the metric by `http_route` to find the route. |
+| `http-server-errors` | 5% of an app's requests, and at least 5, failed with a 5xx in 15 minutes. Health checks don't count. | Group the metric by `http_route` to find the route. |
 | `public-site-unreachable` | The tunnel couldn't reach a site's service 10 times in 15 minutes. | The site is down for everyone. Check that a pod is ready behind the service. |
 | `public-sites-server-errors` | The public sites answered 20 requests with a 5xx in 15 minutes. | The tunnel doesn't say which site. Compare the two probes above. |
 
@@ -145,7 +145,7 @@ These read the [delivery gauges](../observability.md#delivery-gauges) of the ser
 | `garimpo-deploy-slow` | The last deploy of a project took 10 minutes. | It builds what an earlier job should have cached, and holds up every other deploy. |
 | `garimpo-deploy-failed` | The last deploy of a default branch failed. | What was merged isn't live. Rerun it after a network failure. |
 | `garimpo-network-failures` | 3 jobs in a day failed on the network. | GitHub, a registry or the worker's network is unreliable. Make the step retry. |
-| `garimpo-schedule-failing` | The last fuzz or mutation slot of a schedule failed or didn't run. | Nobody watches these runs. A crash that fuzzing found isn't a failure. |
+| `garimpo-schedule-failing` | The last fuzz or mutation slot of a schedule failed or didn't run, for example because no worker took it before the slot ended. | Nobody watches these runs. A crash that fuzzing found isn't a failure, and a slot that a person cancelled doesn't count. |
 | `garimpo-no-online-workers` | No worker was online for 15 minutes. | Nothing is built or deployed. |
 | `garimpo-worker-offline` | A `homelab-*` worker was offline for 15 minutes, or another one for 3 days. | Read the worker's logs on that machine. Revoke a worker that is gone. |
 | `garimpo-worker-held-back` | A worker took no job for 30 minutes for lack of disk or memory. | Free it. Jobs that only this worker can run wait. |

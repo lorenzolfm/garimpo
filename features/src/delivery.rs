@@ -226,11 +226,11 @@ fn deploy_readings(deploy: &database::queries::delivery::FinishedDeploy) -> Vec<
     ];
     let failed = deploy.state != database::types::JobState::Succeeded;
     let mut readings = Vec::with_capacity(2);
-    if let (Some(started), Some(finished)) = (deploy.started_at, deploy.finished_at) {
+    if let Some(started) = deploy.started_at {
         readings.push(Reading {
             metric: DEPLOY_LAST_DURATION,
             labels: labels.clone(),
-            value: seconds_between(started, finished),
+            value: seconds_between(started, deploy.finished_at),
         });
     }
     let value = if failed { 1.0 } else { 0.0 };
@@ -269,20 +269,20 @@ fn unavailable(
     worker: &database::queries::delivery::WorkerStanding,
     now: time::OffsetDateTime,
 ) -> Option<Reading> {
-    let (since, gate) = match worker.status {
-        database::types::WorkerStatus::Offline => (worker.last_heartbeat_at, NO_GATE),
-        database::types::WorkerStatus::Gated => {
-            (worker.gated_since?, worker.gate_kind.map_or(NO_GATE, |kind| kind.as_str()))
+    let (status, since, gate) = match worker.availability {
+        database::queries::delivery::WorkerAvailability::Connected => return None,
+        database::queries::delivery::WorkerAvailability::Gated { kind, since } => {
+            (database::types::WorkerStatus::Gated, since, kind.as_str())
         },
-        database::types::WorkerStatus::Online
-        | database::types::WorkerStatus::Draining
-        | database::types::WorkerStatus::Revoked => return None,
+        database::queries::delivery::WorkerAvailability::Offline => {
+            (database::types::WorkerStatus::Offline, worker.last_heartbeat_at, NO_GATE)
+        },
     };
     Some(Reading {
         metric: WORKER_UNAVAILABLE,
         labels: vec![
             (crate::metrics::ATTR_WORKER_NAME, (*worker.name).to_owned()),
-            (crate::metrics::ATTR_WORKER_STATUS, worker.status.as_str().to_owned()),
+            (crate::metrics::ATTR_WORKER_STATUS, status.as_str().to_owned()),
             (ATTR_WORKER_GATE, gate.to_owned()),
         ],
         value: seconds_between(since, now),
@@ -297,11 +297,9 @@ fn builds_behind(
         &database::types::WorkerBuild,
         time::OffsetDateTime,
     > = std::collections::BTreeMap::new();
-    for worker in workers {
-        if let (Some(build), Some(since)) = (&worker.build, worker.build_since) {
-            let earliest = first_seen.entry(build).or_insert(since);
-            *earliest = (*earliest).min(since);
-        }
+    for reported in workers.iter().filter_map(|worker| worker.build.as_ref()) {
+        let earliest = first_seen.entry(&reported.build).or_insert(reported.since);
+        *earliest = (*earliest).min(reported.since);
     }
     let Some((newest, newest_since)) = first_seen.into_iter().max_by_key(|(_, since)| *since)
     else {
@@ -310,15 +308,10 @@ fn builds_behind(
     workers
         .iter()
         .filter(|worker| {
-            matches!(
-                worker.status,
-                database::types::WorkerStatus::Online
-                    | database::types::WorkerStatus::Gated
-                    | database::types::WorkerStatus::Draining
-            )
+            worker.availability != database::queries::delivery::WorkerAvailability::Offline
         })
         .map(|worker| {
-            let current = worker.build.as_ref() == Some(newest);
+            let current = worker.build.as_ref().is_some_and(|reported| reported.build == *newest);
             Reading {
                 metric: WORKER_BUILD_BEHIND,
                 labels: vec![(crate::metrics::ATTR_WORKER_NAME, (*worker.name).to_owned())],
@@ -330,23 +323,35 @@ fn builds_behind(
 
 #[cfg(test)]
 mod tests {
+    const CONNECTED: database::queries::delivery::WorkerAvailability =
+        database::queries::delivery::WorkerAvailability::Connected;
+    const OFFLINE: database::queries::delivery::WorkerAvailability =
+        database::queries::delivery::WorkerAvailability::Offline;
+
     fn at(minutes: i64) -> time::OffsetDateTime {
         time::macros::datetime!(2026-12-22 00:00 UTC) + time::Duration::minutes(minutes)
     }
 
+    fn gated(minutes: i64) -> database::queries::delivery::WorkerAvailability {
+        database::queries::delivery::WorkerAvailability::Gated {
+            kind: database::types::WorkerGateKind::Disk,
+            since: at(minutes),
+        }
+    }
+
     fn worker(
         name: &str,
-        status: database::types::WorkerStatus,
+        availability: database::queries::delivery::WorkerAvailability,
         build: Option<(&str, i64)>,
     ) -> database::queries::delivery::WorkerStanding {
         database::queries::delivery::WorkerStanding {
             name: name.parse().unwrap(),
-            status,
             last_heartbeat_at: at(0),
-            gate_kind: None,
-            gated_since: None,
-            build: build.map(|(build, _)| build.parse().unwrap()),
-            build_since: build.map(|(_, since)| at(since)),
+            availability,
+            build: build.map(|(build, since)| database::queries::delivery::ReportedBuild {
+                build: build.parse().unwrap(),
+                since: at(since),
+            }),
         }
     }
 
@@ -356,13 +361,12 @@ mod tests {
 
     #[test]
     fn a_worker_is_behind_from_when_another_worker_first_ran_the_newest_build() {
-        let online = database::types::WorkerStatus::Online;
         let workers = [
-            worker("homelab-2", online, Some(("newbuild", 60))),
-            worker("desktop", online, Some(("newbuild", 90))),
-            worker("macbook", online, Some(("oldbuild", 10))),
-            worker("before-builds", online, None),
-            worker("asleep", database::types::WorkerStatus::Offline, Some(("oldbuild", 5))),
+            worker("homelab-2", CONNECTED, Some(("newbuild", 60))),
+            worker("desktop", CONNECTED, Some(("newbuild", 90))),
+            worker("macbook", gated(30), Some(("oldbuild", 10))),
+            worker("before-builds", CONNECTED, None),
+            worker("asleep", OFFLINE, Some(("oldbuild", 5))),
         ];
         let readings = super::builds_behind(&workers, at(120));
         assert_eq!(
@@ -378,23 +382,24 @@ mod tests {
 
     #[test]
     fn no_worker_is_behind_until_one_reports_a_build() {
-        let workers = [worker("homelab-2", database::types::WorkerStatus::Online, None)];
+        let workers = [worker("homelab-2", CONNECTED, None)];
         assert_eq!(super::builds_behind(&workers, at(120)), []);
     }
 
     #[test]
     fn a_gated_worker_counts_from_its_gate_and_an_offline_one_from_its_last_heartbeat() {
-        let mut gated = worker("macbook", database::types::WorkerStatus::Gated, None);
-        gated.gate_kind = Some(database::types::WorkerGateKind::Disk);
-        gated.gated_since = Some(at(30));
-        let offline = worker("desktop", database::types::WorkerStatus::Offline, None);
-        let online = worker("homelab-2", database::types::WorkerStatus::Online, None);
-        let label = |reading: &super::Reading| reading.labels[2].1.clone();
+        let gated = worker("macbook", gated(30), None);
+        let offline = worker("desktop", OFFLINE, None);
+        let online = worker("homelab-2", CONNECTED, None);
+        let labels =
+            |reading: &super::Reading| (reading.labels[1].1.clone(), reading.labels[2].1.clone());
 
         let held_back = super::unavailable(&gated, at(60)).unwrap();
-        assert_eq!((label(&held_back).as_str(), held_back.value), ("disk", 1_800.0));
+        assert_eq!(labels(&held_back), ("gated".to_owned(), "disk".to_owned()));
+        assert_eq!(held_back.value, 1_800.0);
         let gone = super::unavailable(&offline, at(60)).unwrap();
-        assert_eq!((label(&gone).as_str(), gone.value), ("none", 3_600.0));
+        assert_eq!(labels(&gone), ("offline".to_owned(), "none".to_owned()));
+        assert_eq!(gone.value, 3_600.0);
         assert_eq!(super::unavailable(&online, at(60)), None);
     }
 

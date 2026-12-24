@@ -54,7 +54,7 @@ impl Ci {
                 "WITH dated AS (SELECT now() - make_interval(mins => $5) AS at)
                  INSERT INTO runs (
                    public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
-                   pr_sender_is_bot, actor, state, version,
+                   pr_sender_is_bot, actor, state, cancel_reason, version,
                    created_at, started_at, finished_at, updated_at, state_since
                  ) SELECT
                    uuidv7(), $1, $2::text::run_trigger_event,
@@ -64,9 +64,15 @@ impl Ci {
                    CASE WHEN $2 = 'pull_request' THEN repeat('b', 40) END,
                    CASE WHEN $2 = 'pull_request' THEN 1 END,
                    CASE WHEN $2 = 'pull_request' THEN TRUE END,
-                   'lorenzolfm', $4::text::run_state, 1, at,
-                   CASE WHEN $4 <> 'held' THEN at END,
-                   CASE WHEN $4 IN ('succeeded', 'failed') THEN at END, at, at
+                   'lorenzolfm',
+                   CASE WHEN $4 IN ('timeout', 'user_requested') THEN 'cancelled'
+                     ELSE $4::text END::run_state,
+                   CASE WHEN $4 IN ('timeout', 'user_requested') THEN $4::text END
+                     ::run_cancel_reason,
+                   1, at,
+                   CASE WHEN $4 NOT IN ('held', 'timeout') THEN at END,
+                   CASE WHEN $4 IN ('succeeded', 'failed', 'timeout', 'user_requested') THEN at END,
+                   at, at
                  FROM dated
                  RETURNING id",
                 &[&project, &event, &branch, &state, &minutes_ago],
@@ -316,7 +322,7 @@ async fn network_failures_count_for_a_day() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_slot_failed_when_its_run_left_no_result_and_a_found_crash_is_a_result() -> TestResult {
+async fn a_slot_counts_by_what_its_run_left_unless_a_person_cancelled_it() -> TestResult {
     let ci = Ci::new().await?;
     let elo = ci.project("elo").await?;
     let schedule: i64 = ci
@@ -333,19 +339,30 @@ async fn a_slot_failed_when_its_run_left_no_result_and_a_found_crash_is_a_result
         )
         .await?
         .get(0);
-    for (days_ago, job_state) in
-        [(1, Some("worker_lost")), (2, None), (3, Some("crashed")), (4, Some("succeeded"))]
-    {
-        let run = match job_state {
+    let failed = database::queries::delivery::SlotResult::Failed;
+    let missed = database::queries::delivery::SlotResult::Missed;
+    let worked = database::queries::delivery::SlotResult::Worked;
+    let slots: [(Option<&str>, &[&str], Option<database::queries::delivery::SlotResult>); 9] = [
+        (Some("failed"), &["worker_lost"], Some(failed)),
+        (None, &[], Some(missed)),
+        (Some("failed"), &["crashed"], Some(worked)),
+        (Some("succeeded"), &["succeeded"], Some(worked)),
+        (Some("timeout"), &["cancelled"], Some(missed)),
+        (Some("failed"), &["cancelled", "cancelled"], Some(missed)),
+        (Some("failed"), &["succeeded", "cancelled"], Some(worked)),
+        (Some("failed"), &["succeeded", "preempted"], Some(failed)),
+        (Some("user_requested"), &["cancelled"], None),
+    ];
+    for (days_ago, (run_state, job_states, _)) in (1..).zip(slots) {
+        let ago = days_ago * 24 * 60;
+        let run = match run_state {
             None => None,
-            Some(state) => {
-                let ago = days_ago * 24 * 60;
-                let run_state = if state == "succeeded" { "succeeded" } else { "failed" };
-                let run = ci.run(elo, ("schedule", "main", run_state), ago).await?;
-                ci.job(run, "fuzz", ("fuzz", "{}", state), (ago, 30)).await?;
-                Some(run)
-            },
+            Some(state) => Some(ci.run(elo, ("schedule", "main", state), ago).await?),
         };
+        for (target, state) in ["parse", "render"].iter().zip(job_states) {
+            let run = run.ok_or("a job belongs to a run")?;
+            ci.job(run, target, ("fuzz", "{}", state), (ago, 30)).await?;
+        }
         ci.client
             .execute(
                 "INSERT INTO slots (
@@ -362,22 +379,16 @@ async fn a_slot_failed_when_its_run_left_no_result_and_a_found_crash_is_a_result
             )
             .await?;
     }
-    let slots = ci
+    let ended = ci
         .read(async |connection| {
             database::queries::delivery::list_ended_scheduled_slots(connection).await
         })
         .await?;
     let results: Vec<database::queries::delivery::SlotResult> =
-        slots.iter().map(|slot| slot.result).collect();
-    assert_eq!(
-        results,
-        [
-            database::queries::delivery::SlotResult::Failed,
-            database::queries::delivery::SlotResult::Missed,
-            database::queries::delivery::SlotResult::Worked,
-            database::queries::delivery::SlotResult::Worked,
-        ]
-    );
+        ended.iter().map(|slot| slot.result).collect();
+    let expected: Vec<database::queries::delivery::SlotResult> =
+        slots.iter().filter_map(|(_, _, result)| *result).collect();
+    assert_eq!(results, expected);
     Ok(())
 }
 
@@ -426,14 +437,17 @@ async fn a_heartbeat_dates_the_build_from_when_the_worker_first_reported_it() ->
             .await?;
         Ok(workers.into_iter().next().ok_or("one worker")?)
     };
+    let reported = |build: &str, since| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(Some(database::queries::delivery::ReportedBuild { build: build.parse()?, since }))
+    };
     let first = beat(Some("aaaaaaaa")).await?;
-    assert_eq!(first.build_since, Some(first.last_heartbeat_at));
+    assert_eq!(first.build, reported("aaaaaaaa", first.last_heartbeat_at)?);
     let again = beat(Some("aaaaaaaa")).await?;
     assert!(again.last_heartbeat_at > first.last_heartbeat_at);
-    assert_eq!(again.build_since, first.build_since);
+    assert_eq!(again.build, first.build);
     let updated = beat(Some("bbbbbbbb")).await?;
-    assert_eq!(updated.build_since, Some(updated.last_heartbeat_at));
+    assert_eq!(updated.build, reported("bbbbbbbb", updated.last_heartbeat_at)?);
     let unknown = beat(None).await?;
-    assert_eq!((unknown.build, unknown.build_since), (None, None));
+    assert_eq!(unknown.build, None);
     Ok(())
 }

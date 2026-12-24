@@ -896,6 +896,25 @@ labels = { service = "garimpo" }
 value = 1
 
 [[case]]
+probe = "http-server-errors"
+name = 'the kubelet asks a server that is stopping whether it is ready'
+at = "60m"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/webhooks/github", http_response_status_code="200"
+}'''
+values = "100x46 120x13"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/readyz", http_response_status_code="503"
+}'''
+values = "_x50 6x9"
+
+[[case]]
 probe = "public-site-unreachable"
 name = 'elo while its pod was evicted'
 

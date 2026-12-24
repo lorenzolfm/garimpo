@@ -546,14 +546,18 @@ round(
     sum by (service) (
       label_replace(
         clamp_min(
-          http_server_request_duration_seconds_count{http_response_status_code=~"5.."}
+          http_server_request_duration_seconds_count{
+            http_response_status_code=~"5..", http_route!~"/healthz|/readyz"
+          }
           - (
             last_over_time(
               http_server_request_duration_seconds_count{
-                http_response_status_code=~"5.."
+                http_response_status_code=~"5..", http_route!~"/healthz|/readyz"
               }[1h] offset 15m
             )
-            or http_server_request_duration_seconds_count{http_response_status_code=~"5.."} * 0
+            or http_server_request_duration_seconds_count{
+              http_response_status_code=~"5..", http_route!~"/healthz|/readyz"
+            } * 0
           ),
           0
         ),
