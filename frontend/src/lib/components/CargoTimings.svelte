@@ -3,24 +3,48 @@
     addCrateNames,
     MAX_CRATES_PER_COMMAND,
     externalWork,
+    filterCargoTimings,
     hasCacheMiss,
     perPackageMisses,
+    sortCargoTimings,
     type CargoTiming,
+    type CargoTimingSort,
   } from "$lib/cargo-log";
   import {
     AlertBanner,
+    CheckboxInput,
     DataTable,
+    SegmentedToggle,
     StatusBadge,
     type DataTableColumns,
+    type SegmentedToggleOption,
     type StatusTone,
   } from "$lib/components/ui";
 
   const MAX_VISIBLE_CRATES = 6;
   const MAX_SUMMARY_CRATES = 8;
 
+  const sortOptions: readonly SegmentedToggleOption<CargoTimingSort>[] = [
+    { value: "rebuilds", label: "Rebuilds" },
+    { value: "slowest", label: "Slowest" },
+    { value: "original", label: "Original" },
+  ];
+
   let { timings }: { timings: CargoTiming[] } = $props();
+  let detailsOpen = $state<boolean | null>(null);
+  let cacheMissesOnly = $state(false);
+  let selectedSort = $state<CargoTimingSort | null>(null);
+
   const rebuilds = $derived(timings.filter(hasCacheMiss));
   const count = $derived(rebuilds.reduce((sum, timing) => sum + timing.external, 0));
+  const isOpen = $derived(detailsOpen ?? count > 0);
+  const effectiveCacheMissesOnly = $derived(cacheMissesOnly && rebuilds.length > 0);
+  const sortOrder = $derived<CargoTimingSort>(
+    selectedSort ?? (count > 0 ? "rebuilds" : "original"),
+  );
+  const visibleTimings = $derived(
+    sortCargoTimings(filterCargoTimings(timings, effectiveCacheMissesOnly), sortOrder),
+  );
   const seconds = $derived(
     rebuilds.reduce<number | null>(
       (sum, timing) => (sum === null || timing.seconds === null ? null : sum + timing.seconds),
@@ -38,6 +62,13 @@
 
   function duration(totalSeconds: number) {
     return `${Number(totalSeconds.toFixed(2))}s`;
+  }
+
+  function handleDetailsToggle(event: Event & { currentTarget: HTMLDetailsElement }) {
+    const nextOpen = event.currentTarget.open;
+    if (nextOpen !== isOpen) {
+      detailsOpen = nextOpen;
+    }
   }
 
   const commandColumns: DataTableColumns = [
@@ -90,10 +121,30 @@
       {/each}
     </AlertBanner>
   {/if}
-  <details>
+  <details open={isOpen} ontoggle={handleDetailsToggle}>
     <summary class="cursor-pointer font-semibold text-fg-primary">
-      Cargo commands ({timings.length})
+      Cargo commands ({effectiveCacheMissesOnly
+        ? `${visibleTimings.length} of ${timings.length}`
+        : timings.length})
     </summary>
+    <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+      <CheckboxInput
+        label="Cache misses only"
+        bind:checked={cacheMissesOnly}
+        disabled={rebuilds.length === 0}
+        class="w-fit py-1.5"
+      />
+      <SegmentedToggle
+        label="Sort Cargo commands"
+        hideLabel
+        layout="wrap"
+        options={sortOptions}
+        value={sortOrder}
+        onchange={(next) => {
+          selectedSort = next;
+        }}
+      />
+    </div>
     <DataTable
       variant="embedded"
       density="compact"
@@ -101,7 +152,7 @@
       columns={commandColumns}
       class="mt-2 rounded-control border border-border-subtle"
     >
-      {#each timings as timing}
+      {#each visibleTimings as timing}
         {@const status = statuses[timing.status]}
         {@const crateSummary = formatCrateList(timing.crates, MAX_VISIBLE_CRATES)}
         {@const missed = hasCacheMiss(timing)}

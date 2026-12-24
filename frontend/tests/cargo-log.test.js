@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { it } from "node:test";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
 import {
   CargoLog,
   MAX_CRATES_PER_COMMAND,
+  filterCargoTimings,
   hasCacheMiss,
   combineCargoTimings,
   externalWork,
   perPackageMisses,
+  sortCargoTimings,
   summarizeRunCargoCache,
 } from "../src/lib/cargo-log.ts";
 
@@ -492,4 +495,160 @@ it("rejects inconsistent command and crate budgets", () => {
   for (const limit of [0, -1, 1.5, Infinity, MAX_CRATES_PER_COMMAND + 1]) {
     assert.throws(() => summarizeRunCargoCache([], {}, limit), /limit/);
   }
+});
+
+it("filters and sorts Cargo timings without mutating the input", () => {
+  /** @type {import("../src/lib/cargo-log").CargoTiming[]} */
+  const timings = [
+    {
+      derivation: "garimpo-deps",
+      command: "cargo check --deps",
+      seconds: 30,
+      external: 40,
+      restoreId: null,
+      status: "finished",
+      crates: ["serde"],
+    },
+    {
+      derivation: "garimpo-clippy",
+      command: "cargo clippy --lib",
+      seconds: 8.5,
+      external: 2,
+      restoreId: 1,
+      status: "finished",
+      crates: ["serde", "criterion"],
+    },
+    {
+      derivation: "garimpo-test",
+      command: "cargo nextest run",
+      seconds: null,
+      external: 8,
+      restoreId: 1,
+      status: "failed",
+      crates: ["tokio", "reqwest"],
+    },
+    {
+      derivation: "garimpo-clippy",
+      command: "cargo clippy --workspace",
+      seconds: 15.1,
+      external: 0,
+      restoreId: 1,
+      status: "finished",
+      crates: [],
+    },
+  ];
+  const snapshot = timings.map((timing) => timing.command);
+
+  assert.deepEqual(
+    filterCargoTimings(timings, false).map((timing) => timing.command),
+    snapshot,
+  );
+  assert.deepEqual(
+    filterCargoTimings(timings, true).map((timing) => timing.command),
+    ["cargo clippy --lib", "cargo nextest run"],
+  );
+
+  assert.deepEqual(
+    sortCargoTimings(timings, "original").map((timing) => timing.command),
+    snapshot,
+  );
+  assert.deepEqual(
+    sortCargoTimings(timings, "slowest").map((timing) => timing.command),
+    ["cargo check --deps", "cargo clippy --workspace", "cargo clippy --lib", "cargo nextest run"],
+  );
+  assert.deepEqual(
+    sortCargoTimings(timings, "rebuilds").map((timing) => timing.command),
+    ["cargo nextest run", "cargo clippy --lib", "cargo check --deps", "cargo clippy --workspace"],
+  );
+  assert.deepEqual(
+    timings.map((timing) => timing.command),
+    snapshot,
+  );
+});
+
+describe("CargoTimings component SSR", () => {
+  /** @type {import("vite").ViteDevServer} */
+  let vite;
+  /** @type {typeof import("svelte/server").render} */
+  let render;
+  /** @type {import("svelte").Component<any>} */
+  let CargoTimings;
+
+  before(async () => {
+    vite = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    ({ render } = await vite.ssrLoadModule("svelte/server"));
+    CargoTimings = (await vite.ssrLoadModule("/src/lib/components/CargoTimings.svelte")).default;
+  });
+
+  after(async () => {
+    await vite.close();
+  });
+
+  it("auto-opens on cache misses with enabled filter and rebuilds sort selected", () => {
+    /** @type {import("../src/lib/cargo-log").CargoTiming[]} */
+    const timings = [
+      {
+        derivation: "garimpo-clippy",
+        command: "cargo clippy --workspace",
+        seconds: 12.4,
+        external: 0,
+        restoreId: 1,
+        status: "finished",
+        crates: [],
+      },
+      {
+        derivation: "garimpo-test",
+        command: "cargo nextest run --workspace",
+        seconds: null,
+        external: 8,
+        restoreId: 1,
+        status: "failed",
+        crates: ["serde", "tokio"],
+      },
+    ];
+
+    const { body } = render(CargoTimings, { props: { timings } });
+    assert.match(body, /Possible dependency cache miss/);
+    assert.match(body, /<details\b[^>]*\bopen(?:=""|\s|>)/);
+    assert.match(body, /Cargo commands \(2\)/);
+    assert.match(body, /Cache misses only/);
+    const checkbox = body.match(/<input\b[^>]*type="checkbox"[^>]*>/)?.[0];
+    assert.ok(checkbox, "expected cache-misses checkbox input");
+    assert.doesNotMatch(checkbox, /\sdisabled=""/);
+    assert.match(body, /<button\b[^>]*aria-pressed="true"[^>]*>\s*Rebuilds\s*<\/button>/);
+    assert.match(body, /<button\b[^>]*aria-pressed="false"[^>]*>\s*Slowest\s*<\/button>/);
+    assert.match(body, /<button\b[^>]*aria-pressed="false"[^>]*>\s*Original\s*<\/button>/);
+    assert.ok(
+      body.indexOf("cargo nextest run --workspace") < body.indexOf("cargo clippy --workspace"),
+      "expected cache-miss command to sort ahead of non-miss command in default rebuilds sort",
+    );
+  });
+
+  it("starts collapsed with disabled cache-miss filter when there are no cache misses", () => {
+    /** @type {import("../src/lib/cargo-log").CargoTiming[]} */
+    const timings = [
+      {
+        derivation: "garimpo-clippy",
+        command: "cargo clippy --workspace",
+        seconds: 12.4,
+        external: 0,
+        restoreId: 1,
+        status: "finished",
+        crates: [],
+      },
+    ];
+
+    const { body } = render(CargoTimings, { props: { timings } });
+    assert.doesNotMatch(body, /Possible dependency cache miss/);
+    assert.doesNotMatch(body, /<details\b[^>]*\bopen(?:=""|\s|>)/);
+    assert.match(body, /Cargo commands \(1\)/);
+    const checkbox = body.match(/<input\b[^>]*type="checkbox"[^>]*>/)?.[0];
+    assert.ok(checkbox, "expected cache-misses checkbox input");
+    assert.match(checkbox, /\sdisabled=""/);
+    assert.match(body, /<button\b[^>]*aria-pressed="true"[^>]*>\s*Original\s*<\/button>/);
+  });
 });

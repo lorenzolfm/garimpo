@@ -41,6 +41,33 @@ export function failureKindLabel(kind: JunitFailureKind): "Error" | "Failure" {
   return Object.hasOwn(FAILURE_KIND_LABELS, kind) ? FAILURE_KIND_LABELS[kind] : "Failure";
 }
 
+export type FilteredJunitFailure = {
+  failure: JunitTestFailure;
+  index: number;
+};
+
+export function filterJunitFailures(
+  failures: readonly JunitTestFailure[],
+  query: string,
+): FilteredJunitFailure[] {
+  const needle = query.trim().toLowerCase();
+  const indexed: FilteredJunitFailure[] = [];
+  for (let index = 0; index < failures.length; index += 1) {
+    const failure = failures[index];
+    if (needle.length === 0) {
+      indexed.push({ failure, index });
+      continue;
+    }
+    const displayName = formatFailureDisplayName(failure).toLowerCase();
+    const suite = failure.suite.toLowerCase();
+    const message = (failure.message ?? "").toLowerCase();
+    if (displayName.includes(needle) || suite.includes(needle) || message.includes(needle)) {
+      indexed.push({ failure, index });
+    }
+  }
+  return indexed;
+}
+
 export function totalTestCount(report: JunitTestReport): number {
   return report.passed + report.failed + report.errored + report.skipped;
 }

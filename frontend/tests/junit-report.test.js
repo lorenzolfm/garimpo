@@ -115,6 +115,51 @@ describe("test-report helpers", () => {
     const warningOnly = makeReport({ warnings: ["Skipped malformed JUnit XML"] });
     assert.equal(testReport.reportHasContent(warningOnly), true);
   });
+
+  it("filters failures case-insensitively across display name, suite, and message", () => {
+    const failures = [
+      makeFailure({
+        suite: "cargo-nextest",
+        classname: "auth::session",
+        name: "rejects_expired_token",
+        message: "expected 401, got 200",
+      }),
+      makeFailure({
+        suite: "pytest",
+        classname: "tests.test_billing",
+        name: "test_invoice_rounding",
+        message: "ZeroDivisionError: division by zero",
+      }),
+      makeFailure({
+        suite: "cargo-nextest",
+        classname: undefined,
+        name: "bare_test",
+        message: undefined,
+      }),
+    ];
+
+    assert.deepEqual(
+      testReport.filterJunitFailures(failures, "   ").map((entry) => entry.index),
+      [0, 1, 2],
+    );
+    assert.deepEqual(
+      testReport.filterJunitFailures(failures, "AUTH::SESSION").map((entry) => entry.index),
+      [0],
+    );
+    assert.deepEqual(
+      testReport.filterJunitFailures(failures, "  pytest ").map((entry) => entry.index),
+      [1],
+    );
+    assert.deepEqual(
+      testReport.filterJunitFailures(failures, "division by zero").map((entry) => entry.index),
+      [1],
+    );
+    assert.deepEqual(
+      testReport.filterJunitFailures(failures, "cargo-nextest").map((entry) => entry.index),
+      [0, 2],
+    );
+    assert.deepEqual(testReport.filterJunitFailures(failures, "nonexistent"), []);
+  });
 });
 
 describe("TestReport component SSR", () => {
@@ -171,7 +216,17 @@ describe("TestReport component SSR", () => {
     assert.match(body, /2 failed/);
     assert.match(body, /1 errored/);
     assert.match(body, /3 skipped/);
-    assert.doesNotMatch(body, /<span[^>]*role="status"/);
+    const statusSpans = [...body.matchAll(/<span\b[^>]*role="status"[^>]*>/g)].map((m) => m[0]);
+    assert.equal(statusSpans.length, 2, "expected one sr-only status span per CopyButton");
+    for (const span of statusSpans) {
+      assert.match(span, /\bsr-only\b/);
+    }
+    const searchInput = body.match(/<input\b[^>]*type="search"[^>]*>/)?.[0];
+    assert.ok(searchInput, "expected failing tests search input");
+    assert.match(searchInput, /placeholder="Filter failing tests\.\.\."/);
+    assert.match(searchInput, /aria-label="Filter failing tests"/);
+    assert.match(body, /aria-label="Copy test name auth::session::rejects_expired_token"/);
+    assert.match(body, /aria-label="Copy test name tests\.test_billing::test_invoice_rounding"/);
     assert.match(body, /Failing tests \(2 of 6\)/);
     assert.match(body, /\+4 more failing/);
     assert.match(body, /Skipped malformed JUnit XML/);
