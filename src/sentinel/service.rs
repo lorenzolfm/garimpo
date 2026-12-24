@@ -275,7 +275,8 @@ impl Planner<'_> {
             coverage,
             ledger_started_at: now,
             limits: self.config.policy().limits(),
-            stale_after: self.config.policy().quiet_after(),
+            withdraw_after: self.config.policy().withdraw_after(),
+            quiet_after: self.config.policy().quiet_after(),
             study: None,
         }
     }
@@ -767,7 +768,8 @@ fn plan_without_github(
             per_repo_per_hour: 0,
             per_repo_per_day: 0,
         },
-        stale_after: time::Duration::DAY,
+        withdraw_after: time::Duration::hours(i64::from(sentinel::config::DEFAULT_WITHDRAW_HOURS)),
+        quiet_after: time::Duration::DAY,
         study: None,
     }
 }

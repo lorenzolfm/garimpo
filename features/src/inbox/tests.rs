@@ -34,6 +34,8 @@ fn plain(
         started_at: ago(60),
         raised_at: ago(60),
         changed_at: ago(60),
+        stopped_at: None,
+        comebacks: 0,
         issue_url: None,
         pull_request_url: None,
         signal: None,
@@ -192,6 +194,41 @@ fn what_is_done_comes_last_when_its_grades_and_times_disagree() {
     done.sort_by_key(|item| std::cmp::Reverse(item.changed_at));
     let wanted: Vec<_> = open.into_iter().chain(done).map(|item| item.id.clone()).collect();
     assert_eq!(ids(&crate::inbox::view::rows(items.clone())), wanted);
+}
+
+#[test]
+fn what_stopped_on_its_own_in_the_last_day_is_listed_beside_what_needs_you() {
+    let high = sentinel::grade::Grade::High;
+    let stopped = |number, minutes| crate::inbox::item::Item {
+        title: format!("finding {number}"),
+        stopped_at: Some(ago(minutes)),
+        ..finding(number, high, crate::inbox::item::State::Stopped)
+    };
+    let day = 24 * 60;
+    let rows = crate::inbox::view::rows(vec![
+        stopped(1, 300),
+        stopped(2, 90),
+        stopped(3, day),
+        stopped(4, day - 1),
+        insight(1, high, crate::inbox::item::State::Stopped),
+        crate::inbox::item::Item {
+            stopped_at: Some(ago(90)),
+            ..finding(5, high, crate::inbox::item::State::Filed)
+        },
+        finding(6, high, crate::inbox::item::State::Suggested),
+    ]);
+    let mut asked = query(crate::inbox::item::Tray::NeedsYou);
+    let listed = |asked: &crate::inbox::view::Query| {
+        let shown = crate::inbox::view::view(&rows, asked, NOW);
+        assert_eq!(usize::try_from(shown.stopped_total).unwrap(), shown.stopped.len());
+        shown.stopped.into_iter().map(|row| row.title).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&asked), ["finding 2", "finding 1", "finding 4"]);
+    asked.filter.search = "finding 1".to_owned();
+    assert_eq!(listed(&asked), ["finding 1"]);
+    asked.group = Some("reliability".to_owned());
+    assert_eq!(listed(&asked), [""; 0], "one group shows only its own rows");
+    assert_eq!(listed(&query(crate::inbox::item::Tray::Done)), [""; 0], "Done has them already");
 }
 
 #[test]

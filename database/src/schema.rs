@@ -2628,6 +2628,8 @@ diesel::table! {
         updated_at -> Timestamptz,
         snoozed_until -> Nullable<Timestamptz>,
         active_since -> Timestamptz,
+        stopped -> Bool,
+        came_back_at -> Array<Nullable<Timestamptz>>,
     }
 }
 

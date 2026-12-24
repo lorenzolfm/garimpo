@@ -51,6 +51,16 @@ crate::types::ci::sql_enum! {
     }
 }
 
+impl SentinelFindingState {
+    #[must_use]
+    pub const fn counts_missed_sweeps(self) -> bool {
+        match self {
+            Self::Held | Self::Open | Self::Quiet | Self::ClosedCompleted => true,
+            Self::ClosedNotPlanned | Self::Muted => false,
+        }
+    }
+}
+
 crate::types::ci::sql_enum! {
     pub SentinelActionKind
         as crate::schema::sql_types::SentinelActionKind, "sentinel_action_kind"

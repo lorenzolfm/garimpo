@@ -228,7 +228,8 @@ fn planned_while_muted(
             per_repo_per_hour: 1,
             per_repo_per_day: 1,
         },
-        stale_after: time::Duration::DAY,
+        withdraw_after: time::Duration::HOUR,
+        quiet_after: time::Duration::DAY,
         ledger: Vec::new(),
         active_items: vec![features::sentinel::PlannedActiveItem {
             finding,

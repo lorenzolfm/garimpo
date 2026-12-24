@@ -20,6 +20,8 @@ fn item(number: i64, title: &str) -> features::inbox::item::Item {
         started_at: AT,
         raised_at: AT,
         changed_at: AT,
+        stopped_at: None,
+        comebacks: 0,
         issue_url: None,
         pull_request_url: None,
         signal: None,
