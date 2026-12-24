@@ -156,10 +156,13 @@ fn state_of_finding(
             crate::inbox::item::State::Held
         }
     });
-    let stopped = if comebacks_of(row, now) >= COMEBACKS_TO_STAY {
-        crate::inbox::item::State::Held
-    } else {
-        crate::inbox::item::State::Stopped
+    let undecided = match reason_held {
+        Some(crate::inbox::item::State::Muted) => Some(crate::inbox::item::State::Muted),
+        _ if row.stopped && comebacks_of(row, now) >= COMEBACKS_TO_STAY => {
+            Some(crate::inbox::item::State::Held)
+        },
+        _ if row.stopped => Some(crate::inbox::item::State::Stopped),
+        held => held,
     };
     match row.state {
         database::types::sentinel::SentinelFindingState::Muted => crate::inbox::item::State::Muted,
@@ -167,23 +170,20 @@ fn state_of_finding(
             crate::inbox::item::State::Closed
         },
         database::types::sentinel::SentinelFindingState::ClosedCompleted => {
-            if row.stopped && course.came_back {
-                stopped
-            } else {
-                reason_held.filter(|_| course.now).unwrap_or(crate::inbox::item::State::Closed)
-            }
+            let is_back = course.now || course.came_back;
+            undecided.filter(|_| is_back).unwrap_or(crate::inbox::item::State::Closed)
         },
         database::types::sentinel::SentinelFindingState::Open
         | database::types::sentinel::SentinelFindingState::Quiet => {
             crate::inbox::item::State::Filed
         },
-        database::types::sentinel::SentinelFindingState::Held => match reason_held {
-            Some(crate::inbox::item::State::Muted) => crate::inbox::item::State::Muted,
-            _ if row.stopped => stopped,
-            Some(held) => held,
-            None if course.now => crate::inbox::item::State::Filing,
-            None => crate::inbox::item::State::Stopped,
-        },
+        database::types::sentinel::SentinelFindingState::Held => undecided.unwrap_or({
+            if course.now {
+                crate::inbox::item::State::Filing
+            } else {
+                crate::inbox::item::State::Stopped
+            }
+        }),
     }
 }
 
@@ -235,7 +235,9 @@ fn item_of_finding(
 ) -> crate::inbox::item::Item {
     let is_now = is_finding_now(row, &finding, around.now);
     let past = around.pasts.of(&row.fingerprint);
-    let course = sentinel::grade::Course { now: is_now, came_back: past.came_back(row.last_seen) };
+    let is_digest = finding.kind() == sentinel::finding::ProbeKind::Digest;
+    let came_back = !is_digest && past.came_back(row.last_seen);
+    let course = sentinel::grade::Course { now: is_now, came_back };
     let ruled = sentinel::grade::finding(&finding, course);
     let waiting = around.waiting.get(&row.fingerprint);
     let state = state_of_finding(row, waiting.is_some(), course, around.now);

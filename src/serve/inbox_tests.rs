@@ -5,6 +5,12 @@ pub(super) const SLOW: &str = "00000000000000d2";
 
 const FILE: &str = "UPDATE insights SET github_issue_number = 7";
 
+const CLOSE: &str = "UPDATE sentinel_findings SET state = 'closed_completed',
+    issue_repo = 'acme/elo', issue_number = 1, issue_url = 'https://github.com/acme/elo/issues/1',
+    issue_created_at = now(), issue_updated_at = now()";
+
+const CLOSED_EARLIER: &str = "UPDATE sentinel_outcomes SET happened_at = now() - INTERVAL '2 days'";
+
 pub(super) async fn add_alert(bench: &Bench, fingerprint: &str, alertname: &str) {
     let evidence = serde_json::json!({
         "kind": "alert", "alertname": alertname, "labels": [], "summary": null,
@@ -258,10 +264,7 @@ async fn grading_an_insight_that_follows_a_finding_grades_the_finding() {
 async fn a_closed_finding_that_nobody_sees_any_more_leaves_act_now() {
     let bench = Box::pin(Bench::start()).await;
     add_alert(&bench, DOWN, "PublicSiteDown").await;
-    let close = "UPDATE sentinel_findings SET state = 'closed_completed', issue_repo = 'acme/elo',
-                     issue_number = 1, issue_url = 'https://github.com/acme/elo/issues/1',
-                     issue_created_at = now(), issue_updated_at = now()";
-    bench.client().execute(close, &[]).await.unwrap();
+    bench.client().execute(CLOSE, &[]).await.unwrap();
     assert_eq!(count(&bench).await, (1, false), "it came back and its reopening is held");
     stop(&bench, "2 hours").await;
     assert_eq!(count(&bench).await, (0, false));
@@ -269,11 +272,52 @@ async fn a_closed_finding_that_nobody_sees_any_more_leaves_act_now() {
     assert_eq!((inbox.needs_you, inbox.act_now_total, inbox.done), (0, 0, 1));
     assert_eq!(titles(&inbox.stopped), [""; 0], "its fix worked, so it didn't stop on its own");
 
-    let fixed = "UPDATE sentinel_outcomes SET happened_at = now() - INTERVAL '2 days'";
-    bench.client().execute(fixed, &[]).await.unwrap();
+    bench.client().execute(CLOSED_EARLIER, &[]).await.unwrap();
     let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
     assert_eq!((inbox.needs_you, inbox.done), (0, 1));
     assert_eq!(titles(&inbox.stopped), ["PublicSiteDown"], "it came back, and stopped again");
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_closed_finding_that_came_back_is_listed_until_it_stops_unless_it_is_muted() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, SLOW, "Slow requests").await;
+    bench.client().execute(CLOSE, &[]).await.unwrap();
+    bench.client().execute(CLOSED_EARLIER, &[]).await.unwrap();
+    let shown = async |change: &str| {
+        let sql = format!("UPDATE sentinel_findings SET {change}");
+        bench.client().execute(&sql, &[]).await.unwrap();
+        let state = async |tray: crate::proto::InboxTray| {
+            let inbox = list(&bench, asks(tray)).await.unwrap();
+            let row = inbox.groups.first().map(|group| group.rows[0].members[0].state());
+            (row, inbox.stopped.len())
+        };
+        let (listed, stopped) = state(crate::proto::InboxTray::NeedsYou).await;
+        (listed, stopped, state(crate::proto::InboxTray::Done).await.0)
+    };
+    let held = crate::proto::InboxState::Held;
+    let missed = "first_seen = now() - INTERVAL '9 days', absent_sweeps = 6,
+                  last_seen = now() - INTERVAL '30 minutes'";
+    assert_eq!(shown(missed).await, (Some(held), 0, None), "it didn't stop yet");
+
+    stop(&bench, "2 hours").await;
+    let stopped = crate::proto::InboxState::Stopped;
+    assert_eq!(shown("updated_at = now()").await, (None, 1, Some(stopped)));
+    let often = "came_back_at = ARRAY[now() - INTERVAL '2 days', now() - INTERVAL '1 day']";
+    assert_eq!(shown(often).await, (Some(held), 0, None));
+    let muted = crate::proto::InboxState::Muted;
+    let mute = "hold_reason = 'muted in sentinel.toml: noise'";
+    assert_eq!(shown(mute).await, (None, 0, Some(muted)), "a rule mutes it");
+
+    let nothing = sentinel::learn::Scorecard::measure(&[], &[], time::OffsetDateTime::UNIX_EPOCH);
+    let digest = serde_json::json!({
+        "kind": "digest", "week": "2026-W51", "scorecard": nothing, "flaky_tests": 0,
+        "improvements": [],
+    });
+    let digest = format!("kind = 'digest', hold_reason = NULL, evidence_json = '{digest}'");
+    let closed = crate::proto::InboxState::Closed;
+    assert_eq!(shown(&digest).await, (None, 0, Some(closed)), "a person closed the summary");
     bench.analyses.signals.closer.close();
 }
 
@@ -348,6 +392,10 @@ async fn a_finding_that_keeps_coming_back_stays_in_the_list_and_says_how_often()
                  SET came_back_at = ARRAY[now() - INTERVAL '8 days', now() - INTERVAL '1 day']";
     bench.client().execute(older, &[]).await.unwrap();
     assert_eq!(shown().await, (None, Some(1)), "only the last 7 days count");
+    come_back(&bench).await;
+    let sql = "SELECT cardinality(came_back_at) FROM sentinel_findings";
+    let kept: i32 = bench.client().query_one(sql, &[]).await.unwrap().get(0);
+    assert_eq!(kept, 2, "what is older than 7 days goes when it comes back");
     bench.analyses.signals.closer.close();
 }
 

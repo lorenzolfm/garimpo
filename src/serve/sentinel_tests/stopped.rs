@@ -202,3 +202,101 @@ async fn a_suggestion_to_reopen_is_withdrawn_when_the_finding_stops_again() {
     assert_eq!(stopped.finding.unwrap().state, i32::from(closed));
     harness.stop().await;
 }
+
+#[tokio::test]
+async fn a_commit_counts_the_notes_that_were_made_since_the_plan() {
+    let alerts = [("DiskFull", "db", "warning"), ("PoolEmpty", "db", "warning")];
+    let alerts = crate::serve::sentinel_tests::alerts_json(&alerts);
+    let mut harness =
+        crate::serve::sentinel_tests::SentinelHarness::start(ALERTS_CONFIG, alerts).await;
+    let raised = harness.sweep().await.actions;
+    assert_eq!(raised.len(), 2);
+    for action in &raised {
+        harness.press(&action.fingerprint, OPEN).await;
+        let open = crate::proto::SentinelFindingState::Open;
+        harness.wait_for_state(&action.fingerprint, open).await;
+    }
+    let db = harness.sql().await;
+    age_findings(&db, 2 * 24 * 60).await;
+    let sql = "UPDATE sentinel_findings SET absent_sweeps = 2, stopped = TRUE";
+    db.execute(sql, &[]).await.unwrap();
+    let sql = "UPDATE sentinel_actions SET created_at = created_at - INTERVAL '2 days'";
+    db.execute(sql, &[]).await.unwrap();
+
+    let mut quieted = Vec::new();
+    for action in &raised {
+        let fingerprint = action.fingerprint.parse().unwrap();
+        let committing = harness.pool.write(async move |connection| {
+            let row = database::queries::sentinel::get_finding(connection, &fingerprint);
+            let input = one_note(&row.await?.unwrap(), connection.now().get());
+            features::sentinel::commit_plan(connection, &input).await
+        });
+        match Box::pin(database::within(database::Budget::of(1), committing)).await.unwrap() {
+            features::sentinel::CommitPlanOutcome::Committed(plan) => {
+                quieted.push((plan.tally.quieted, plan.tally.held));
+            },
+            features::sentinel::CommitPlanOutcome::Paused => panic!("nobody paused it"),
+        }
+    }
+    assert_eq!(quieted, [(1, 0), (0, 1)], "the first note used up the limit of 1");
+    harness.stop().await;
+}
+
+fn one_note(
+    row: &database::queries::sentinel::SentinelFinding,
+    now: time::OffsetDateTime,
+) -> features::sentinel::CommitSweepInput {
+    let fingerprint = sentinel::fingerprint::Fingerprint::parse(row.fingerprint.as_str()).unwrap();
+    let issue = row.issue_link().unwrap();
+    let number = u64::try_from(*issue.reference.number).unwrap();
+    let probe = sentinel::config::ProbeName::parse(row.probe.as_str()).unwrap();
+    let snapshot = sentinel::ledger::IssueSnapshot {
+        repo: &sentinel::config::Repo::parse(issue.reference.repo.as_str()).unwrap(),
+        number,
+        url: &issue.reference.url,
+        author: "garimpo",
+        body: &sentinel::ledger::marker(fingerprint, &probe),
+        has_label: true,
+        is_pull_request: false,
+        state: "open",
+        state_reason: None,
+        created_at: issue.created_at,
+        updated_at: issue.updated_at,
+    };
+    let write = features::sentinel::suggestions::SentinelWrite {
+        audience: sentinel::render::Audience::Public,
+        write: features::sentinel::SentinelWritePayload::Quiet {
+            repo: issue.reference.repo.as_str().to_owned(),
+            number,
+            body: "It stopped.".to_owned(),
+            close: false,
+        },
+    };
+    features::sentinel::CommitSweepInput {
+        ledger_started_at: now,
+        limits: sentinel::budget::Limits {
+            per_hour: 1,
+            per_day: 1,
+            per_repo_per_hour: 1,
+            per_repo_per_day: 1,
+        },
+        withdraw_after: time::Duration::HOUR,
+        quiet_after: time::Duration::DAY,
+        ledger: Vec::new(),
+        active_items: Vec::new(),
+        quiet_items: vec![features::sentinel::PlannedQuietItem {
+            last_seen: row.last_seen,
+            fingerprint,
+            decision: features::sentinel::PlannedQuietDecision::Quiet {
+                entry: Box::new(sentinel::ledger::entry(&snapshot, "garimpo").unwrap()),
+                write: Box::new(write),
+            },
+        }],
+        coverage: features::sentinel::Coverage::Sweep {
+            started_at: now,
+            slow: false,
+            unswept_probes: Vec::new(),
+        },
+        study: None,
+    }
+}

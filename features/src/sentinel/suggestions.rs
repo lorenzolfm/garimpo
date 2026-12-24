@@ -239,6 +239,18 @@ pub(super) async fn withdraw_misfits(
     Ok(())
 }
 
+pub(super) fn urgency(
+    kind: database::types::sentinel::SentinelActionKind,
+    grade: Option<sentinel::grade::Grade>,
+) -> sentinel::budget::Urgency {
+    if kind == database::types::sentinel::SentinelActionKind::Quiet {
+        assert_eq!(grade, None, "a note that a finding stopped has no grade");
+        sentinel::budget::Urgency::Stopped
+    } else {
+        sentinel::budget::Urgency::of(grade)
+    }
+}
+
 pub(super) async fn suggested_since_yesterday(
     connection: &mut database::ReadConnection<'_>,
     now: time::OffsetDateTime,
@@ -251,12 +263,7 @@ pub(super) async fn suggested_since_yesterday(
         .into_iter()
         .filter_map(|row| {
             let repo = sentinel::config::Repo::parse(row.target_repo?.as_str()).ok()?;
-            let quiet = database::types::sentinel::SentinelActionKind::Quiet;
-            let urgency = if row.kind == quiet {
-                sentinel::budget::Urgency::Stopped
-            } else {
-                sentinel::budget::Urgency::of(row.grade.map(crate::inbox::item::from_db))
-            };
+            let urgency = urgency(row.kind, row.grade.map(crate::inbox::item::from_db));
             let withdrawn =
                 row.status == database::types::sentinel::SentinelActionStatus::Withdrawn;
             Some(sentinel::budget::Suggested { repo, at: row.created_at, urgency, withdrawn })

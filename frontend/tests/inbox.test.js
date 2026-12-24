@@ -386,6 +386,7 @@ describe("inbox page", () => {
     inbox.stoppedTotal = 51;
     const { body } = await visit("/inbox?q=disk");
     assert.match(body, /Only the newest 1 are here/);
+    assert.match(body, /Nothing that needs you matches/);
     const [, href = ""] = body.match(/href="([^"]*)"[^>]*>\s*See everything that stopped/) ?? [];
     const { pathname, searchParams } = new URL(href.replaceAll("&amp;", "&"), origin);
     assert.equal(pathname, "/inbox");

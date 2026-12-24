@@ -1347,8 +1347,8 @@ impl DomainGauges {
             .u64_gauge(SENTINEL_SUGGESTIONS_LAST_DAY)
             .with_unit("{suggestion}")
             .with_description(
-                "Sentinel suggestions made in the last 24 hours, which the daily budget counts, \
-                 from the leader alone",
+                "Sentinel suggestions made in the last 24 hours and not withdrawn, which the daily \
+                 budget counts, from the leader alone",
             )
             .build();
         let sentinel_paused = meter

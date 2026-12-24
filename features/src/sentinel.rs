@@ -1404,7 +1404,7 @@ async fn resolve<'p>(
     if waiting.is_some_and(|row| row.kind == planned.kind) {
         return Ok(Step::Waits(planned));
     }
-    let urgency = sentinel::budget::Urgency::of(planned.grade);
+    let urgency = suggestions::urgency(planned.kind, planned.grade);
     Ok(match budget.try_spend(&planned.write.repo(), urgency) {
         Ok(()) => Step::Suggest(planned),
         Err(hold) => Step::Hold(hold),

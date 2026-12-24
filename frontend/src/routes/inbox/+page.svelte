@@ -374,7 +374,7 @@
       <SurfaceCard as="section" ariaLabelledby="empty-inbox" class="space-y-2">
         <h2 id="empty-inbox" class="text-lg font-semibold">
           {#if isFiltered(query) || query.group !== null}
-            Nothing matches
+            {data.stopped.length > 0 ? "Nothing that needs you matches" : "Nothing matches"}
           {:else if missing.length > 0}
             Nothing from the sources that loaded
           {:else if query.tray === "needs-you"}

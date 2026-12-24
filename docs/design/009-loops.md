@@ -231,6 +231,10 @@ stays in **Needs you** when it stops, held with the reason "it stopped for now, 
 back". Its suggestion is withdrawn like any other, and a person can still press **Start**. It leaves
 the list once fewer than 2 of those times are in the last 7 days.
 
+A finding that came back a day or more after its issue was closed as completed follows the same rules.
+Until it stops, it stays in the list. The weekly digest never comes back, and a finding that a rule
+mutes stays in **Done**, however often it comes back.
+
 ### One Problem, One Item
 
 A **problem** is one finding, one insight or one suggestion. The number on each tray, the numbers of a
