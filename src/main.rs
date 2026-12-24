@@ -305,7 +305,14 @@ async fn serve(
             commit,
         })
         .with_signals(grafana_connector.clone())
-        .with_integrations(integration_source.clone());
+        .with_integrations(integration_source.clone())
+        .with_inbox(features::inbox::detail::Surroundings {
+            config: sentinel_config.clone(),
+            base_url: issue_opener
+                .as_ref()
+                .and_then(|opener| opener.details_base_url().map(str::to_owned)),
+            can_file: issue_opener.is_some(),
+        });
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {
         Some(crate::environment::CacheSettings { dir, .. }) => {
