@@ -12,7 +12,7 @@
   import { AlertBanner, Button, SurfaceCard, TabList } from "$lib/components/ui";
   import { pickable, type DesignVersionView } from "$lib/design-canvas";
   import { canCheckNow, planEdit, type PlanEdit } from "$lib/fix-check";
-  import { itemHref } from "$lib/inbox";
+  import { INBOX_KINDS, itemHref, labelIn } from "$lib/inbox";
   import {
     ITEM_TABS,
     STARTED_POLLS_MAX,
@@ -324,6 +324,12 @@
         {:else if item.start.kind === "blocked"}
           <p>You can't start it: {item.start.reason}</p>
         {/if}
+        {#each item.sameProblem as other (`${other.kind}:${other.id}`)}
+          <p>
+            Same problem: <a class={link} href={itemHref(other)}>{other.title}</a>
+            ({labelIn(INBOX_KINDS, other.kind)}{other.isUnderWay ? ", already started" : ""})
+          </p>
+        {/each}
       </div>
       {#if design && suggestion}
         <DesignCanvas

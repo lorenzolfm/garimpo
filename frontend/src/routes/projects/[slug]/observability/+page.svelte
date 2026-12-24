@@ -41,6 +41,7 @@
     type ProjectProbeSeverityName,
     type ProjectProbeView,
   } from "$lib/observability";
+  import { itemHref } from "$lib/inbox";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
   import { tick, untrack } from "svelte";
   import type { PageData, PageProps } from "./$types";
@@ -203,7 +204,6 @@
   const analysisError = $derived(form && "analysisError" in form ? form.analysisError : null);
   const analysisMessage = $derived(form && "analysisMessage" in form ? form.analysisMessage : null);
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
-  const projectInsightsHref = $derived(`/insights?project=${encodeURIComponent(slug)}`);
   const probeReview = $derived(form && "review" in form ? (form.review ?? null) : null);
   const probeError = $derived(form && "probeError" in form ? form.probeError : null);
   const probeSavedMessage = $derived(
@@ -711,8 +711,12 @@
     {#if createdInsight}
       <AlertBanner tone="ok" title="Insight added">
         {#snippet action()}
-          <Button href={projectInsightsHref} variant="secondary" size="sm">
-            Open project insights →
+          <Button
+            href={itemHref({ kind: "insight", id: createdInsight.id })}
+            variant="secondary"
+            size="sm"
+          >
+            Open the insight →
           </Button>
         {/snippet}
         <p class="text-xs text-fg-secondary">

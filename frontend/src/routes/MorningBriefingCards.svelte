@@ -2,6 +2,7 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { kindHref } from "$lib/inbox";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
   import {
@@ -431,7 +432,7 @@
               >
                 Open Insights
               </h3>
-              <a href="/insights" class={linkClass}>Insights</a>
+              <a href={kindHref("insight")} class={linkClass}>All insights</a>
             </div>
 
             {#if alerts.insights.status === "error"}
@@ -482,7 +483,7 @@
               >
                 Sentinel Findings
               </h3>
-              <a href="/sentinel" class={linkClass}>Sentinel</a>
+              <a href={kindHref("finding")} class={linkClass}>All findings</a>
             </div>
 
             {#if alerts.findings.status === "error"}
