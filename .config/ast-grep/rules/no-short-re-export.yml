@@ -10,6 +10,9 @@ note: |
   not after `::`, which makes it a path, nor after `.`, which makes it a field or a method, and
   not in a `use`. A macro's arguments are tokens, so a name in them is read the same way.
   Not checked: database/src/schema.rs, which `diesel print-schema` writes.
+utils:
+  may-hold-re-export:
+    regex: pub(\s|//.*|/\*(?s:.*?)\*/)+use
 ignores:
   - database/src/schema.rs
 rule:
@@ -30,28 +33,32 @@ rule:
   inside:
     kind: source_file
     stopBy: end
-    has:
-      kind: use_declaration
-      stopBy: end
-      all:
-        - has:
-            kind: visibility_modifier
-            regex: ^pub$
-        - has:
-            pattern: $NAME
-            stopBy: end
-            any:
-              - inside:
-                  kind: use_list
-              - inside:
-                  kind: use_as_clause
-                  field: alias
-              - inside:
-                  kind: scoped_identifier
-                  field: name
-                  any:
-                    - inside:
-                        kind: use_list
-                    - inside:
-                        kind: use_declaration
-                        field: argument
+    all:
+      - matches: may-hold-re-export
+      - has:
+          kind: use_declaration
+          stopBy:
+            not:
+              matches: may-hold-re-export
+          all:
+            - has:
+                kind: visibility_modifier
+                regex: ^pub$
+            - has:
+                pattern: $NAME
+                stopBy: end
+                any:
+                  - inside:
+                      kind: use_list
+                  - inside:
+                      kind: use_as_clause
+                      field: alias
+                  - inside:
+                      kind: scoped_identifier
+                      field: name
+                      any:
+                        - inside:
+                            kind: use_list
+                        - inside:
+                            kind: use_declaration
+                            field: argument

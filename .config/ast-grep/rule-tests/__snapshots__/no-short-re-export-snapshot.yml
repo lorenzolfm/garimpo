@@ -68,6 +68,46 @@ snapshots:
       style: secondary
       start: 0
       end: 77
+  "pub // one\n/* two */\nuse crate::lock::Error;\nfn listens() -> Result<(), Error> { Ok(()) }\n":
+    labels:
+    - source: Error
+      style: primary
+      start: 72
+      end: 77
+    - source: pub
+      style: secondary
+      start: 0
+      end: 3
+    - source: |-
+        pub // one
+        /* two */
+        use crate::lock::Error;
+      style: secondary
+      start: 0
+      end: 44
+    - source: crate::lock::Error
+      style: secondary
+      start: 25
+      end: 43
+    - source: Error
+      style: secondary
+      start: 38
+      end: 43
+    - source: |-
+        pub // one
+        /* two */
+        use crate::lock::Error;
+      style: secondary
+      start: 0
+      end: 44
+    - source: |
+        pub // one
+        /* two */
+        use crate::lock::Error;
+        fn listens() -> Result<(), Error> { Ok(()) }
+      style: secondary
+      start: 0
+      end: 90
   "pub use crate::key::KeyId as Id;\nfn reads(id: Id) {}\n":
     labels:
     - source: Id
