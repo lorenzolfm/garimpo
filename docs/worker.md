@@ -456,6 +456,14 @@ run itself may be fine.
 - Any other error, like a missing job, a refused permission or an invalid answer, ends the job at
   once.
 
+Two other requests are repeated with the same waits and the same 5 minutes:
+
+- **Creating the Kubernetes Job.** Its name comes from the garimpo job and its lease, so a repeat
+  can't start a second run. If an earlier request did create it, the worker goes on with that run.
+  A Podman container isn't created again, because Podman may have made it without starting it.
+- **Stopping a run at its time limit.** The results that a mutation run has so far are kept once the
+  stop is answered. After a cancellation, a shutdown, a pause or a lost lease, the worker asks once.
+
 ### Measure how often deploys need the network
 
 Count one night's deploys in the deploy worker's logs. Each deploy with a `flake.lock` logs one
