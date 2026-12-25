@@ -1119,6 +1119,62 @@ async fn k8s_client_does_not_retry_non_idempotent_post_on_transport_error() {
     assert_eq!(post_count, 1);
 }
 
+#[tokio::test]
+async fn k8s_client_submit_finds_the_job_that_an_unanswered_request_created() {
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let list_response = |names: &[&str]| {
+        let items: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| serde_json::json!({ "metadata": { "name": name }, "status": {} }))
+            .collect();
+        let reply = MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": items }).to_string(),
+        };
+        format_http_response(&reply, None)
+    };
+    let before = list_response(&["garimpo-other"]);
+    let after = list_response(&["garimpo-other", handle.as_str()]);
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let first_list = read_http_request(&mut stream).await?.ok_or("missing first list")?;
+        stream.write_all(before.as_bytes()).await?;
+        let create = read_http_request(&mut stream).await?.ok_or("missing create")?;
+        drop(stream);
+
+        let (mut stream, _) = listener.accept().await?;
+        let second_list = read_http_request(&mut stream).await?.ok_or("missing second list")?;
+        stream.write_all(after.as_bytes()).await?;
+        let extra = read_http_request(&mut stream).await?;
+        assert!(extra.is_none(), "the job exists, so nothing must create it again");
+        Ok::<_, TestError>([first_list.method, create.method, second_list.method])
+    });
+
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+    assert!(client.can_repeat_submit());
+
+    let unanswered = client.submit(&spec).await.unwrap_err();
+    assert!(unanswered.is_transient(), "{unanswered:?}");
+    let found = client.submit(&spec).await.unwrap_err();
+    let runner::RunnerError::AlreadyExists { handle: name } = &found else {
+        panic!("expected AlreadyExists, got {found:?}");
+    };
+    assert_eq!(name, handle.as_str());
+    drop(client);
+    assert_eq!(server.await.unwrap().unwrap(), ["GET", "POST", "GET"]);
+}
+
 enum BadServer {
     NeverAnswers,
     HangsUp,

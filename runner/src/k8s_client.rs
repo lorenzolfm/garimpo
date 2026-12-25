@@ -472,7 +472,7 @@ impl K8sClient {
         }
     }
 
-    async fn active_job_count(&self) -> Result<u32, crate::error::RunnerError> {
+    async fn list_jobs(&self) -> Result<Vec<K8sJob>, crate::error::RunnerError> {
         let path = format!(
             concat!(
                 "/apis/batch/v1/namespaces/{}/jobs",
@@ -492,26 +492,7 @@ impl K8sClient {
                 context: "kubernetes job list",
                 message: error.to_string(),
             })?;
-        let mut active = 0_u32;
-        for job in list.items.iter().take(ACTIVE_JOBS_LIST_MAX) {
-            if job.metadata.as_ref().and_then(|meta| meta.deletion_timestamp.as_ref()).is_some() {
-                continue;
-            }
-            let Some(job_status) = &job.status else {
-                active = active.saturating_add(1);
-                continue;
-            };
-            let is_terminal = job_status.conditions.iter().take(JOB_CONDITIONS_MAX).any(|cond| {
-                cond.status == "True"
-                    && matches!(cond.condition_type.as_str(), "Complete" | "Failed")
-            }) || (job_status.active.unwrap_or(0) == 0
-                && job_status.terminating.unwrap_or(0) == 0
-                && (job_status.succeeded.unwrap_or(0) > 0 || job_status.failed.unwrap_or(0) > 0));
-            if !is_terminal {
-                active = active.saturating_add(1);
-            }
-        }
-        Ok(active)
+        Ok(list.items)
     }
 
     async fn list_job_pods(
@@ -552,7 +533,13 @@ impl crate::spec::Runner for K8sClient {
             })?;
 
         let submit_guard = self.submit_lock.lock().await;
-        let active = self.active_job_count().await?;
+        let jobs = self.list_jobs().await?;
+        if has_job(&jobs, &expected_handle) {
+            return Err(crate::error::RunnerError::AlreadyExists {
+                handle: expected_handle.as_str().to_owned(),
+            });
+        }
+        let active = active_job_count(&jobs);
         let max_jobs = self.config.budget.max_concurrent_jobs.get();
         if active >= max_jobs {
             return Err(crate::error::RunnerError::CapacityExceeded { active, max: max_jobs });
@@ -598,6 +585,10 @@ impl crate::spec::Runner for K8sClient {
         }
         drop(submit_guard);
         Ok(handle)
+    }
+
+    fn can_repeat_submit(&self) -> bool {
+        true
     }
 
     async fn poll(
@@ -1017,6 +1008,34 @@ fn parse_submit_error(status: http::StatusCode, body: &[u8]) -> crate::error::Ru
         return crate::error::RunnerError::JobRefused { status: code, reason, message };
     }
     crate::error::RunnerError::KubernetesApi { status: code, reason, message }
+}
+
+fn has_job(jobs: &[K8sJob], handle: &crate::spec::JobHandle) -> bool {
+    jobs.iter()
+        .filter_map(|job| job.metadata.as_ref())
+        .any(|meta| meta.name.as_deref() == Some(handle.as_str()))
+}
+
+fn active_job_count(jobs: &[K8sJob]) -> u32 {
+    let mut active = 0_u32;
+    for job in jobs.iter().take(ACTIVE_JOBS_LIST_MAX) {
+        if job.metadata.as_ref().and_then(|meta| meta.deletion_timestamp.as_ref()).is_some() {
+            continue;
+        }
+        let Some(job_status) = &job.status else {
+            active = active.saturating_add(1);
+            continue;
+        };
+        let is_terminal = job_status.conditions.iter().take(JOB_CONDITIONS_MAX).any(|cond| {
+            cond.status == "True" && matches!(cond.condition_type.as_str(), "Complete" | "Failed")
+        }) || (job_status.active.unwrap_or(0) == 0
+            && job_status.terminating.unwrap_or(0) == 0
+            && (job_status.succeeded.unwrap_or(0) > 0 || job_status.failed.unwrap_or(0) > 0));
+        if !is_terminal {
+            active = active.saturating_add(1);
+        }
+    }
+    active
 }
 
 fn pod_active_state(pods: &[K8sPod]) -> crate::spec::JobState {
