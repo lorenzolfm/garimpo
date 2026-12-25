@@ -922,7 +922,7 @@ fn names(seats: &[&Seat]) -> String {
 }
 
 fn refusal(worker: &crate::queries::ci_workers::Worker, origin: &CommitOrigin) -> String {
-    let why = match &worker.code_rule {
+    let why = match &*worker.code_rule {
         crate::types::ci::CodeRule::AnyRun => unreachable!("any run is never refused"),
         crate::types::ci::CodeRule::PersonPushed => match origin.pusher {
             crate::types::CommitPusher::Bot => "a bot pushed it".to_owned(),

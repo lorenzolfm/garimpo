@@ -12037,7 +12037,7 @@ async fn send_budget_heartbeat(
                 None,
                 headroom.as_ref(),
                 if supports_budget_leasing {
-                    database::queries::ci_workers::WorkerBudgetReport::Supported
+                    database::queries::ci_workers::WorkerBudgetReport::Supported { limit: None }
                 } else {
                     database::queries::ci_workers::WorkerBudgetReport::Unsupported
                 },
@@ -12050,6 +12050,148 @@ async fn send_budget_heartbeat(
         return Err(format!("expected Recorded heartbeat outcome, got {outcome:?}").into());
     };
     Ok(worker)
+}
+
+async fn report_budget_limit(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    limit: Option<(u32, u32)>,
+) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
+    let hw = hardware()?;
+    let limit = limit
+        .map(|(cores, memory)| {
+            database::queries::ci_workers::WorkerBudgetLimit::try_from_raw(cores, memory)
+        })
+        .transpose()?;
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_workers::heartbeat_with_gate_and_budget(
+                connection,
+                worker_id,
+                hw,
+                capabilities(),
+                true,
+                None,
+                None,
+                None,
+                database::queries::ci_workers::WorkerBudgetReport::Supported { limit },
+                None,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) = outcome else {
+        return Err(format!("expected a recorded heartbeat, got {outcome:?}").into());
+    };
+    Ok(worker)
+}
+
+async fn schedule_worker(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate,
+) -> Result<Result<database::queries::ci_workers::Worker, String>, Box<dyn std::error::Error>> {
+    let patch = database::queries::ci_workers::WorkerUpdate { scheduling, ..Default::default() };
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(connection, worker_id, &patch).await
+        })
+        .await?;
+    match outcome {
+        database::queries::ci_workers::UpdateWorkerOutcome::Updated(worker) => Ok(Ok(worker)),
+        database::queries::ci_workers::UpdateWorkerOutcome::InvalidScheduling(reason) => {
+            Ok(Err(reason.into_owned()))
+        },
+        other => Err(format!("expected an update or a refusal, got {other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn a_budget_larger_than_the_node_can_spare_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", Vec::new(), 2).await?;
+    let budget = |cores, memory| {
+        database::queries::ci_workers::WorkerBudget::try_from_raw(cores, memory, None, None)
+    };
+    let set = |budget, enable| database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+        budget,
+        enable: Some(enable),
+    };
+    let enable = database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget;
+
+    let machine_mib = u32::try_from(*worker.hardware.memory_mib)?;
+    let refusal = schedule_worker(pool, worker.id, set(budget(1_000, machine_mib + 1)?, true))
+        .await?
+        .unwrap_err();
+    assert!(refusal.contains("of memory in this worker's machine"), "{refusal}");
+    schedule_worker(pool, worker.id, set(budget(12_000, 12_288)?, false)).await??;
+
+    let reported = report_budget_limit(pool, worker.id, Some((11_055, 9_391))).await?;
+    assert_eq!(reported.budget_limit.unwrap().memory_mib_u32(), 9_391);
+    assert_eq!(reported.scheduling.budget(), Some(budget(12_000, 12_288)?));
+    for (update, asked) in [
+        (enable, "12000m and 12288 MiB"),
+        (set(budget(11_055, 9_392)?, true), "11055m and 9392 MiB"),
+        (set(budget(11_056, 9_391)?, false), "11056m and 9391 MiB"),
+    ] {
+        let refusal = schedule_worker(pool, worker.id, update).await?.unwrap_err();
+        assert_eq!(
+            refusal,
+            format!(
+                "a budget of {asked} is larger than the 11055m and 9391 MiB that this worker's \
+                 node can spare"
+            )
+        );
+    }
+    let updated = schedule_worker(pool, worker.id, set(budget(11_055, 9_391)?, true)).await??;
+    assert!(updated.scheduling.is_budget_enabled());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_leases_by_fixed_slots_once_its_node_can_no_longer_spare_the_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", Vec::new(), 2).await?;
+    let budget =
+        database::queries::ci_workers::WorkerBudget::try_from_raw(6_000, 8_192, Some(4), None)?;
+    let scheduling = database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+        budget,
+        enable: Some(true),
+    };
+    schedule_worker(pool, worker.id, scheduling).await??;
+
+    let same = report_budget_limit(pool, worker.id, Some((6_000, 8_192))).await?;
+    assert!(same.scheduling.is_budget_enabled(), "a budget as large as the limit fits");
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let over = client
+        .execute("UPDATE workers SET budget_limit_memory_mib = 8191 WHERE id = $1", &[&*worker.id])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        over.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("workers_budget_within_limit")
+    );
+
+    let shrunk = report_budget_limit(pool, worker.id, Some((6_000, 8_191))).await?;
+    assert_eq!(
+        *shrunk.scheduling,
+        database::queries::ci_workers::WorkerScheduling::FixedSlots { saved_budget: Some(budget) }
+    );
+    let grown = report_budget_limit(pool, worker.id, Some((6_000, 8_192))).await?;
+    assert!(!grown.scheduling.is_budget_enabled(), "only an operator turns the budget on again");
+    let enable = database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget;
+    assert!(schedule_worker(pool, worker.id, enable).await??.scheduling.is_budget_enabled());
+    let undeclared = report_budget_limit(pool, worker.id, None).await?;
+    assert_eq!(undeclared.budget_limit, None);
+    assert!(undeclared.scheduling.is_budget_enabled());
+    Ok(())
 }
 
 async fn seed_default_branch_job_size(

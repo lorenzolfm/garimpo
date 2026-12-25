@@ -2948,6 +2948,7 @@ describe("machines page", () => {
                 memoryFloorMib: 2048,
               },
               supportsBudgetLeasing: true,
+              budgetLimit: { coresMillicores: 13000, memoryMib: 13312 },
               os: "linux",
               arch: "x86_64",
               cpuCores: 8,
@@ -2969,6 +2970,7 @@ describe("machines page", () => {
       body,
       /Budget leasing active: up to 12\.0 cores, 12\.0 GiB memory, max 8 jobs, 2\.0 GiB floor/,
     );
+    assert.match(body, /Largest budget its node can spare: 13\.0 cores, 13\.0 GiB memory/);
     assert.match(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Switch homelab-2 to fixed slots/);
   });
@@ -2992,6 +2994,10 @@ describe("machines page", () => {
     assert.equal(
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
       `Budget leasing active: ${summary}`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, supportsBudgetLeasing: false }),
+      `Fixed slots, because this worker can't lease by budget (${summary})`,
     );
   });
 

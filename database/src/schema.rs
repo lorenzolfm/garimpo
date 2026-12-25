@@ -2995,6 +2995,8 @@ diesel::table! {
         owner_budget -> Nullable<WorkerOwnerBudget>,
         build -> Nullable<WorkerBuild>,
         build_since -> Nullable<Timestamptz>,
+        budget_limit_cores_millicores -> Nullable<PositiveInteger>,
+        budget_limit_memory_mib -> Nullable<PositiveInteger>,
     }
 }
 

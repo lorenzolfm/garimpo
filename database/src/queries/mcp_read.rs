@@ -165,6 +165,8 @@ pub struct WorkerSummaryRow {
     pub budget_max_jobs: Option<crate::types::PositiveSmallint>,
     pub budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
     pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
+    pub budget_limit_cores_millicores: Option<crate::types::PositiveInteger>,
+    pub budget_limit_memory_mib: Option<crate::types::PositiveInteger>,
     pub code_rule: crate::types::WorkerCodeRule,
     pub code_projects: Option<crate::types::ci::CodeProjects>,
 }
@@ -224,6 +226,16 @@ impl WorkerSummaryRow {
             self.budget_memory_mib,
             self.budget_max_jobs,
             self.budget_memory_floor_mib,
+        )
+    }
+
+    pub fn budget_limit(
+        &self,
+    ) -> Result<Option<crate::queries::ci_workers::WorkerBudgetLimit>, crate::Error> {
+        crate::queries::ci_workers::WorkerBudgetLimit::from_columns(
+            self.id,
+            self.budget_limit_cores_millicores,
+            self.budget_limit_memory_mib,
         )
     }
 }
