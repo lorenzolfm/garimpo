@@ -17,6 +17,52 @@ service ProjectAnalysisService {
   rpc List(ProjectAnalysisServiceListRequest) returns (ProjectAnalysisServiceListResponse);
   rpc SetAnalysisEnabled(SetAnalysisEnabledRequest) returns (SetAnalysisEnabledResponse);
   rpc RequestAnalysis(RequestAnalysisRequest) returns (RequestAnalysisResponse);
+  rpc TryProbe(TryProbeRequest) returns (TryProbeResponse);
+  rpc AcceptProbe(AcceptProbeRequest) returns (AcceptProbeResponse);
+  rpc RejectProbe(RejectProbeRequest) returns (RejectProbeResponse);
+  rpc GetAnalystInsight(GetAnalystInsightRequest) returns (GetAnalystInsightResponse);
+  rpc FileAnalystInsight(FileAnalystInsightRequest) returns (FileAnalystInsightResponse);
+  rpc DismissAnalystInsight(DismissAnalystInsightRequest) returns (DismissAnalystInsightResponse);
+}
+
+enum SuggestionLevel {
+  SUGGESTION_LEVEL_UNSPECIFIED = 0;
+  SUGGESTION_LEVEL_LOW = 1;
+  SUGGESTION_LEVEL_MEDIUM = 2;
+  SUGGESTION_LEVEL_HIGH = 3;
+}
+
+enum ProposedProbeState {
+  PROPOSED_PROBE_STATE_UNSPECIFIED = 0;
+  PROPOSED_PROBE_STATE_OPEN = 1;
+  PROPOSED_PROBE_STATE_ACCEPTED = 2;
+  PROPOSED_PROBE_STATE_REJECTED = 3;
+}
+
+enum AnalystInsightState {
+  ANALYST_INSIGHT_STATE_UNSPECIFIED = 0;
+  ANALYST_INSIGHT_STATE_OPEN = 1;
+  ANALYST_INSIGHT_STATE_DISMISSED = 2;
+  ANALYST_INSIGHT_STATE_FILED = 3;
+  ANALYST_INSIGHT_STATE_MEASURING = 4;
+  ANALYST_INSIGHT_STATE_CLOSED = 5;
+  ANALYST_INSIGHT_STATE_IMPROVED = 6;
+  ANALYST_INSIGHT_STATE_NO_CHANGE = 7;
+  ANALYST_INSIGHT_STATE_WORSE = 8;
+  ANALYST_INSIGHT_STATE_UNCLEAR = 9;
+}
+
+enum InsightDismissal {
+  INSIGHT_DISMISSAL_UNSPECIFIED = 0;
+  INSIGHT_DISMISSAL_WRONG = 1;
+  INSIGHT_DISMISSAL_KNOWN = 2;
+  INSIGHT_DISMISSAL_NOT_WORTH_IT = 3;
+}
+
+enum BetterDirection {
+  BETTER_DIRECTION_UNSPECIFIED = 0;
+  BETTER_DIRECTION_LOWER = 1;
+  BETTER_DIRECTION_HIGHER = 2;
 }
 
 enum AnalysisKind {
@@ -79,6 +125,7 @@ enum AnalysisRejectionReason {
   ANALYSIS_REJECTION_REASON_NO_DATA = 7;
   ANALYSIS_REJECTION_REASON_ALWAYS_FIRING = 8;
   ANALYSIS_REJECTION_REASON_TOO_MANY = 9;
+  ANALYSIS_REJECTION_REASON_LACKS_TEMPLATE_EVIDENCE = 10;
 }
 
 enum AnalysisSpentBudget {
@@ -111,6 +158,7 @@ message AnalystServicePairResponse {
 
 message AnalystServiceLeaseRequest {
   bool renders_pages = 1;
+  bool tours_pages = 2;
 }
 
 message AnalystServiceLeaseResponse {
@@ -135,10 +183,21 @@ message DesignDraft {
   string css = 2;
 }
 
+message TourPage {
+  string url = 1;
+  string label = 2;
+  bool is_competitor = 3;
+}
+
+message Tour {
+  repeated TourPage pages = 1;
+}
+
 message DesignSubject {
   oneof subject {
     string page_url = 1;
     DesignDraft draft = 2;
+    Tour tour = 3;
   }
 }
 
@@ -159,9 +218,16 @@ message RenderedVariant {
   repeated RenderedScreen screens = 2;
 }
 
+message VisitedPage {
+  uint32 page = 1;
+  string facts_json = 2;
+  repeated RenderedScreen screens = 3;
+}
+
 message DesignRendering {
   optional RenderedPage page = 1;
   repeated RenderedVariant variants = 2;
+  repeated VisitedPage visited = 3;
 }
 
 message AnalystServiceRenewRequest {
@@ -212,6 +278,11 @@ message AnalysisBudgets {
   AnalysisSpentBudget spent = 6;
 }
 
+message ChartPoint {
+  int64 unix_seconds = 1;
+  double value = 2;
+}
+
 message ProposedProbe {
   string public_id = 1;
   string name = 2;
@@ -224,6 +295,12 @@ message ProposedProbe {
   uint32 points_evaluated = 9;
   uint32 points_fired = 10;
   google.protobuf.Timestamp created_at = 11;
+  ProposedProbeState state = 12;
+  optional string reject_reason = 13;
+  google.protobuf.Timestamp decided_at = 14;
+  repeated ChartPoint points = 15;
+  optional string feed_name = 16;
+  optional string explore_url = 17;
 }
 
 message AnalystEvidence {
@@ -236,6 +313,18 @@ message AnalystEvidence {
   optional string series = 7;
   double cited_value = 8;
   double observed_value = 9;
+  repeated ChartPoint points = 10;
+  optional string explore_url = 11;
+}
+
+message AnalystDatabaseEvidence {
+  string result_id = 1;
+  optional string saved_query = 2;
+  string query = 3;
+  google.protobuf.Timestamp asked_at = 4;
+  optional string column = 5;
+  double cited_value = 6;
+  double observed_value = 7;
 }
 
 message AnalystInsight {
@@ -246,6 +335,42 @@ message AnalystInsight {
   string action = 5;
   repeated AnalystEvidence evidence = 6;
   google.protobuf.Timestamp created_at = 7;
+  repeated AnalystDatabaseEvidence database_evidence = 8;
+  optional string importance = 9;
+  SuggestionLevel confidence = 10;
+  AnalystInsightState state = 11;
+  InsightDismissal dismissal = 12;
+  optional string dismiss_note = 13;
+  google.protobuf.Timestamp dismissed_at = 14;
+  optional uint32 issue_number = 15;
+  optional string issue_url = 16;
+  google.protobuf.Timestamp filed_at = 17;
+  google.protobuf.Timestamp issue_closed_at = 18;
+  google.protobuf.Timestamp measure_after = 19;
+  optional string harness = 20;
+  optional string model = 21;
+  uint32 similar_dismissed = 22;
+}
+
+message SuggestionOption {
+  string title = 1;
+  string summary = 2;
+  string impact = 3;
+  string scope = 4;
+  string risk = 5;
+  SuggestionLevel risk_level = 6;
+  string issue_title = 7;
+  string issue_body = 8;
+}
+
+message InsightMeasurement {
+  uint32 evidence = 1;
+  BetterDirection better = 2;
+  optional double value = 3;
+  google.protobuf.Timestamp window_start = 4;
+  google.protobuf.Timestamp window_end = 5;
+  google.protobuf.Timestamp measured_at = 6;
+  repeated ChartPoint points = 7;
 }
 
 message AnalysisRejection {
@@ -284,6 +409,10 @@ message ProjectAnalysisServiceListResponse {
   bool enabled = 1;
   AnalysisBudgets budgets = 2;
   repeated Analysis analyses = 3;
+  repeated ProposedProbe open_probes = 4;
+  repeated AnalystInsight insights = 5;
+  google.protobuf.Timestamp runner_last_seen_at = 6;
+  bool runner_online = 7;
 }
 
 message SetAnalysisEnabledRequest {
@@ -306,3 +435,78 @@ message RequestAnalysisResponse {
   string analysis_public_id = 1;
   bool already_open = 2;
 }
+
+message TryProbeRequest {
+  string proposal_public_id = 1;
+  string query = 2;
+  optional ProbeThreshold threshold = 3;
+  uint32 window_seconds = 4;
+}
+
+message TryProbeResponse {
+  uint32 points_evaluated = 1;
+  uint32 points_fired = 2;
+  repeated ChartPoint points = 3;
+}
+
+message AcceptProbeRequest {
+  string proposal_public_id = 1;
+  string name = 2;
+  string query = 3;
+  optional ProbeThreshold threshold = 4;
+  uint32 window_seconds = 5;
+  ProjectProbeSeverity severity = 6;
+}
+
+message AcceptProbeResponse {
+  string probe_public_id = 1;
+  string probe_name = 2;
+}
+
+message RejectProbeRequest {
+  string proposal_public_id = 1;
+  string reason = 2;
+}
+
+message RejectProbeResponse {}
+
+message GetAnalystInsightRequest {
+  string insight_public_id = 1;
+}
+
+message GetAnalystInsightResponse {
+  AnalystInsight insight = 1;
+  string project_slug = 2;
+  repeated SuggestionOption options = 3;
+  optional uint32 recommended_option = 4;
+  optional uint32 chosen_option = 5;
+  optional string issue_title = 6;
+  optional string issue_body = 7;
+  string issue_footer = 8;
+  string repository = 9;
+  bool is_public = 10;
+  bool can_file = 11;
+  bool being_filed = 12;
+  bool filing_was_interrupted = 13;
+  InsightMeasurement measurement = 14;
+}
+
+message FileAnalystInsightRequest {
+  string insight_public_id = 1;
+  optional uint32 option = 2;
+  string issue_title = 3;
+  string issue_body = 4;
+}
+
+message FileAnalystInsightResponse {
+  uint32 issue_number = 1;
+  string issue_url = 2;
+}
+
+message DismissAnalystInsightRequest {
+  string insight_public_id = 1;
+  InsightDismissal dismissal = 2;
+  optional string note = 3;
+}
+
+message DismissAnalystInsightResponse {}

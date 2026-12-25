@@ -1,5 +1,9 @@
 pub mod answer;
 pub mod ask;
+pub mod issue;
+pub mod quotes;
+pub mod reflect;
+pub mod review;
 pub mod verify;
 
 use base64::Engine as _;
@@ -9,6 +13,7 @@ pub const RENEW_EVERY: time::Duration = time::Duration::seconds(20);
 pub const RUN_MAX: time::Duration = time::Duration::minutes(20);
 pub const VERIFY_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 pub const VERIFY_LEASE: time::Duration = time::Duration::minutes(7);
+pub const RUNNER_IS_ONLINE_FOR: time::Duration = time::Duration::minutes(10);
 pub const TURNS_MAX: u32 = 40;
 pub const PER_DAY_MAX: u32 = 20;
 pub const PER_PROJECT_PER_DAY_MAX: u32 = 5;
@@ -23,6 +28,7 @@ const BEARER_PREFIX: &str = "gana_";
 const PAIRING_PREFIX: &str = "gapr_";
 const TOKEN_BYTES_MAX: usize = 256;
 
+const _: () = assert!(VERIFY_LEASE.whole_seconds() < RUNNER_IS_ONLINE_FOR.whole_seconds());
 const _: () = assert!(RENEW_EVERY.whole_seconds() * 2 < LEASE.whole_seconds());
 const _: () = assert!(LEASE.whole_seconds() < RUN_MAX.whole_seconds());
 const _: () = assert!(VERIFY_MAX.as_secs() < VERIFY_LEASE.whole_seconds().unsigned_abs());
@@ -319,7 +325,7 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             .await?;
             due.extend(findings.into_iter().map(|finding| (project.project_id, finding)));
         }
-        due.sort_by_key(|(_, finding)| finding.first_seen);
+        due.sort_by_key(|(_, finding)| (std::cmp::Reverse(finding.severity), finding.first_seen));
         for (project_id, finding) in due {
             let new = database::queries::analyses::NewAnalysis {
                 project_id,
@@ -395,6 +401,18 @@ pub struct Overview {
     pub budgets: Budgets,
     pub analyses: Vec<database::queries::analyses::Analysis>,
     pub results: database::queries::analyses::Results,
+    pub proposals: Vec<database::queries::reviews::ChartedProposal>,
+    pub insights: Vec<review::Ranked>,
+    pub links: Vec<database::queries::reviews::FeedLink>,
+    pub runner_last_seen_at: Option<time::OffsetDateTime>,
+    pub at: time::OffsetDateTime,
+}
+
+impl Overview {
+    #[must_use]
+    pub fn runner_is_online(&self) -> bool {
+        self.runner_last_seen_at.is_some_and(|seen| self.at - seen <= RUNNER_IS_ONLINE_FOR)
+    }
 }
 
 #[must_use]
@@ -418,11 +436,25 @@ pub async fn overview(
             database::queries::analyses::list_for_project(connection, project.id, limit).await?;
         let ids: Vec<database::types::AnalysisId> =
             analyses.iter().map(|analysis| analysis.id).collect();
+        let proposals = database::queries::reviews::open_proposals(connection, project.id).await?;
+        let insights =
+            database::queries::reviews::insights_of_project(connection, project.id).await?;
+        let unwanted =
+            database::queries::reviews::unwanted_citations(connection, project.id).await?;
+        let mut feeds = review::feeds_of(insights.iter());
+        feeds.extend(proposals.iter().map(|charted| charted.proposal.feed_id));
+        feeds.sort_unstable();
+        feeds.dedup();
         Ok(OverviewOutcome::Found(Box::new(Overview {
             enabled_at: database::queries::analyses::opted_in_at(connection, project.id).await?,
             budgets: budgets(connection, project.id).await?,
             results: database::queries::analyses::results_of(connection, &ids).await?,
             analyses,
+            links: database::queries::reviews::feed_links(connection, &feeds).await?,
+            proposals,
+            insights: review::ranked(insights, &unwanted),
+            runner_last_seen_at: database::queries::analysts::last_seen_at(connection).await?,
+            at: connection.now().get(),
         })))
     })
     .await
@@ -635,40 +667,38 @@ async fn begin(
 }
 
 pub async fn complete(
-    garimpo: crate::signals::Garimpo<'_>,
+    sources: verify::Sources<'_>,
     claim: Claim,
     usage: database::queries::analyses::Usage,
     result_json: String,
     rendering: crate::designs::Rendering,
 ) -> Result<EndOutcome, database::Error> {
-    let begun = begin(garimpo.pool, claim, usage, result_json, rendering).await?;
+    let pool = sources.garimpo.pool;
+    let begun = begin(pool, claim, usage, result_json, rendering).await?;
     let (analysis, token_id, answer) = match begun {
         Begun::Ended(outcome) => return Ok(outcome),
         Begun::Verifying { analysis, token_id, answer } => (analysis, token_id, answer),
     };
-    let verifying = verify::verify(garimpo, &analysis, token_id, &answer);
+    let verifying = verify::verify(sources, &analysis, token_id, &answer);
     let verified = match tokio::time::timeout(VERIFY_MAX, verifying).await {
         Ok(verified) => verified?,
         Err(_) => Err(verify::Unavailable),
     };
-    garimpo
-        .pool
-        .write(async move |connection| {
-            let found =
-                database::queries::analyses::verifying(connection, analysis.id, claim.attempt)
-                    .await?;
-            let Some(held) = found else {
-                return Ok(EndOutcome::NotHeld);
-            };
-            let state = if let Ok(verified) = &verified {
-                verify::store(connection, &held, verified).await?;
-                database::types::analyses::AnalysisState::Completed
-            } else {
-                let failure = database::types::analyses::AnalysisFailure::VerificationUnavailable;
-                let why = database::queries::analyses::Return::Failed(failure);
-                database::queries::analyses::give_back(connection, &held, why).await?
-            };
-            Ok(EndOutcome::Ended(state))
-        })
-        .await
+    pool.write(async move |connection| {
+        let found =
+            database::queries::analyses::verifying(connection, analysis.id, claim.attempt).await?;
+        let Some(held) = found else {
+            return Ok(EndOutcome::NotHeld);
+        };
+        let state = if let Ok(verified) = &verified {
+            verify::store(connection, &held, verified).await?;
+            database::types::analyses::AnalysisState::Completed
+        } else {
+            let failure = database::types::analyses::AnalysisFailure::VerificationUnavailable;
+            let why = database::queries::analyses::Return::Failed(failure);
+            database::queries::analyses::give_back(connection, &held, why).await?
+        };
+        Ok(EndOutcome::Ended(state))
+    })
+    .await
 }

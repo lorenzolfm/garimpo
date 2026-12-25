@@ -252,6 +252,10 @@ strategy:
      headroom data. The worker also discards measurements after 10 seconds without
      progress. It reports expired handlers separately when a fresh snapshot contains
      only handlers that finished before the build window.
+   - Scans run on Tokio's blocking pool, one at a time, so a slow scan doesn't delay socket
+     reads or shutdown signals. If a scan panics, the observer logs a warning, drops its
+     handler history and scans again on the next tick. The last snapshot stays readable until
+     it is 10 seconds old. If the first scan panics, there is no snapshot until one succeeds.
    - **Accuracy:** Matches Tier 2 on Linux — peak memory within **~5–10%** for workloads
      lasting >= 150 ms (exact to the page for single-process spikes via `VmHWM`); CPU time
      within one sample tick (**<= 150 ms**, **< 2%** on builds >= 10 s).
@@ -321,7 +325,8 @@ Every job has a computed expected size for its `(project_id, job_name, required_
     tick, **< 0.1% of one core**; ~0.03 ms per tick when reading cgroups).
   - macOS: `ps` every 500 ms (~2–3 ms per tick, **~0.5% of one core**).
 - **Cross-pod Nix daemon observer sidecar (`observe-nix-daemon`):**
-  - Runs on a single-threaded Tokio runtime (`1` thread): measured **~7.5 MiB VmRSS**
+  - Runs on a single-threaded Tokio runtime plus one blocking thread for scans
+    (`2` threads): measured **~7.5 MiB VmRSS**
     (**~5.3 MiB PSS**, **~0.6 MiB private anonymous**) and **< 10 millicores** CPU
     (`16 MiB` / `10m` Kubernetes request, `64 MiB` / `100m` limit).
   - Worker polls the observer over Unix domain socket once per heartbeat and every 1 s
@@ -746,10 +751,11 @@ host's Nix daemon and its operator's budget.
 
 ### 7. Tests
 
-`nixosWorkstationShare` and `nixosWorkstationSteps` boot a VM with the real worker, real Nix builds
-and a fake control plane. They cover the CPU share, priorities, the memory limit, confinement, both
-budgets, one shed job under memory pressure, a game that stops every job within 20 seconds, and
-pauses. The macOS module is evaluated and its scripts run on Linux; its launchd daemon needs a Mac.
+`nixosWorkstationShare`, `nixosWorkstationSteps` and `nixosWorkstationStops` boot a VM with the real
+worker, real Nix builds and a fake control plane. They cover the CPU share, priorities, the memory
+limit, confinement, both budgets, one shed job under memory pressure, a game that stops every job
+within 20 seconds, and pauses. The macOS module is evaluated and its scripts run on Linux; its
+launchd daemon needs a Mac.
 
 ---
 

@@ -18,6 +18,8 @@ pub struct Verified {
     pub suggestions: Vec<database::queries::suggestions::NewSuggestion>,
     pub revision: Option<database::queries::designs::NewVersion>,
     pub design_system: Option<DesignSystem>,
+    pub fix: Option<database::queries::analyses::Fix>,
+    pub solutions: Option<Vec<sentinel::solution::Solution>>,
     pub rejected: Vec<database::queries::analyses::Rejected>,
 }
 
@@ -50,7 +52,7 @@ fn clipped(mut text: String, bytes_max: usize) -> String {
     text
 }
 
-pub(super) fn prose(text: &str) -> Option<database::types::analyses::AnalystProse> {
+pub(crate) fn prose(text: &str) -> Option<database::types::analyses::AnalystProse> {
     let text = printable(text, true);
     clipped(text, database::types::analyses::ANALYST_PROSE_BYTES_MAX).try_into().ok()
 }
@@ -228,6 +230,7 @@ async fn verify_probe(
         points_fired: count(tried.points_fired)
             .try_into()
             .unwrap_or_else(|_| unreachable!("a count isn't negative")),
+        points_json: serde_json::json!(tried.points),
     }))
 }
 
@@ -271,12 +274,12 @@ async fn verify_evidence(
         cited.series.iter().map(|label| (label.name.clone(), label.value.clone())).collect();
     let citation = crate::signals::Citation { result, measure, series: &labels };
     let measured = crate::signals::measure_again(garimpo, project_id, citation).await?;
-    let observed = match measured {
-        crate::signals::Outcome::Read(observed) => observed,
+    let measurement = match measured {
+        crate::signals::Outcome::Read(measurement) => measurement,
         crate::signals::Outcome::Refused(refusal) => return Ok(refused(&refusal)),
     };
-    let Some(observed_value) = observed.filter(|observed| reproduces(cited.value, *observed))
-    else {
+    let crate::signals::Measurement { value, points, feed_id, scoped_query, .. } = measurement;
+    let Some(observed_value) = value.filter(|observed| reproduces(cited.value, *observed)) else {
         return reject(database::types::analyses::AnalysisRejection::ValueNotReproduced);
     };
     let series = match result.kind {
@@ -299,18 +302,99 @@ async fn verify_evidence(
         series,
         cited_value: cited.value,
         observed_value,
+        feed_id,
+        scoped_query: database::types::observability::ObservabilityProbeQuery::parse(scoped_query)
+            .ok(),
+        labels_json: serde_json::json!(labels),
+        points_json: serde_json::json!(points),
+    }))
+}
+
+fn unread<T>(refusal: &crate::integrations::Refusal) -> Verdict<T> {
+    tracing::info!(%refusal, "a database query of an analysis was refused");
+    match refusal {
+        crate::integrations::Refusal::Unread(crate::integrations::Unread::Failed(_)) => {
+            Verdict::Unavailable
+        },
+        crate::integrations::Refusal::NotConfigured(_)
+        | crate::integrations::Refusal::NotAllowed(_) => {
+            Verdict::Rejected(database::types::analyses::AnalysisRejection::OutOfScope)
+        },
+        crate::integrations::Refusal::Unread(crate::integrations::Unread::Refused(_))
+        | crate::integrations::Refusal::NoSavedQuery(_)
+        | crate::integrations::Refusal::Invalid(_)
+        | crate::integrations::Refusal::Spent { .. }
+        | crate::integrations::Refusal::Signal(_)
+        | crate::integrations::Refusal::Value(_) => {
+            Verdict::Rejected(database::types::analyses::AnalysisRejection::Invalid)
+        },
+    }
+}
+
+async fn verify_database_evidence(
+    integrations: Option<crate::integrations::Integrations<'_>>,
+    asker: crate::signals::Asker,
+    reads: &[database::queries::integration_reads::Recorded],
+    cited: &crate::analyses::answer::DatabaseEvidence,
+) -> Result<Verdict<database::queries::analyses::NewDatabaseEvidence>, database::Error> {
+    let reject = |reason| Ok(Verdict::Rejected(reason));
+    let Some(integrations) = integrations else {
+        return reject(database::types::analyses::AnalysisRejection::OutOfScope);
+    };
+    let Ok(column) = cited
+        .column
+        .as_deref()
+        .map(database::types::integrations::DatabaseColumnName::try_from)
+        .transpose()
+    else {
+        return reject(database::types::analyses::AnalysisRejection::Invalid);
+    };
+    let found = reads.iter().find(|read| read.public_id.to_string() == cited.result_id);
+    let Some(read) = found else {
+        return reject(database::types::analyses::AnalysisRejection::UnknownResult);
+    };
+    let name = column.as_ref().map(database::types::integrations::DatabaseColumnName::as_str);
+    let measured =
+        crate::integrations::measure_again(integrations, asker, read, name, cited.value).await?;
+    let observed = match measured {
+        crate::integrations::Outcome::Read(observed) => observed,
+        crate::integrations::Outcome::Refused(refusal) => return Ok(unread(&refusal)),
+    };
+    let Some(observed_value) = observed.filter(|observed| reproduces(cited.value, *observed))
+    else {
+        return reject(database::types::analyses::AnalysisRejection::ValueNotReproduced);
+    };
+    Ok(Verdict::Accepted(database::queries::analyses::NewDatabaseEvidence {
+        result_id: read.public_id,
+        saved_query: read.saved_query.clone(),
+        query: read.request.clone(),
+        asked_at: read.asked_at,
+        column,
+        cited_value: cited.value,
+        observed_value,
     }))
 }
 
 fn fingerprint(
     evidence: &[database::queries::analyses::NewEvidence],
+    database_evidence: &[database::queries::analyses::NewDatabaseEvidence],
 ) -> database::types::Sha256Digest {
+    let from_databases = database_evidence.iter().map(|cited| {
+        let column = cited.column.as_ref().map_or("", |column| column.as_str());
+        [
+            database::types::integrations::IntegrationKind::Postgres.label(),
+            cited.query.as_str(),
+            "value",
+            column,
+        ]
+    });
     let facts: std::collections::BTreeSet<[&str; 4]> = evidence
         .iter()
         .map(|cited| {
             let series = cited.series.as_ref().map_or("", |series| series.as_str());
             [cited.kind.label(), cited.query.as_str(), cited.measure.label(), series]
         })
+        .chain(from_databases)
         .collect();
     let mut hasher = sha2::Sha256::new();
     for text in facts.iter().flatten() {
@@ -321,38 +405,84 @@ fn fingerprint(
     digest.into()
 }
 
+struct Cited {
+    results: Vec<database::queries::signal_queries::Recorded>,
+    reads: Vec<database::queries::integration_reads::Recorded>,
+}
+
+fn tracked(
+    given: &crate::analyses::answer::Tracked,
+    evidence_count: usize,
+) -> Option<database::queries::analyses::Tracked> {
+    let better = database::types::analyses::BetterDirection::ALL
+        .iter()
+        .copied()
+        .find(|better| better.label() == given.better)?;
+    let evidence = given.evidence;
+    (evidence < evidence_count).then_some(database::queries::analyses::Tracked { evidence, better })
+}
+
 async fn verify_insight(
-    garimpo: crate::signals::Garimpo<'_>,
-    project_id: database::types::ProjectId,
+    sources: Sources<'_>,
+    asker: crate::signals::Asker,
     known: &database::queries::analyses::Known,
-    results: &[database::queries::signal_queries::Recorded],
+    cited: &Cited,
     insight: &crate::analyses::answer::Insight,
 ) -> Result<Verdict<database::queries::analyses::NewInsight>, database::Error> {
     let reject = |reason| Ok(Verdict::Rejected(reason));
-    if insight.evidence.is_empty() {
+    if insight.cited() == 0 {
         return reject(database::types::analyses::AnalysisRejection::CitesNothing);
     }
-    let (Some(title), Some(summary), Some(action), Ok(severity)) = (
+    let options: Option<Vec<_>> = insight.options.iter().map(choice).collect();
+    let (
+        Some(title),
+        Some(summary),
+        Some(importance),
+        Some(confidence),
+        Some(options),
+        Ok(tracked),
+        Ok(severity),
+    ) = (
         title(&insight.title),
         prose(&insight.summary),
-        prose(&insight.action),
+        prose(&insight.importance),
+        level(&insight.confidence),
+        options,
+        insight
+            .tracked
+            .as_ref()
+            .map(|given| tracked(given, insight.evidence.len()).ok_or(given))
+            .transpose(),
         insight.severity.parse::<database::types::observability::ProjectProbeSeverity>(),
-    ) else {
+    )
+    else {
         return reject(database::types::analyses::AnalysisRejection::Invalid);
     };
+    if insight.recommended >= options.len() {
+        return reject(database::types::analyses::AnalysisRejection::Invalid);
+    }
     let words = same_words(title.as_str());
     if known.insight_titles.iter().any(|open| same_words(open.as_str()) == words) {
         return reject(database::types::analyses::AnalysisRejection::Duplicate);
     }
     let mut evidence = Vec::with_capacity(insight.evidence.len());
-    for cited in &insight.evidence {
-        match verify_evidence(garimpo, project_id, results, cited).await? {
+    for given in &insight.evidence {
+        let project_id = asker.project_id;
+        match verify_evidence(sources.garimpo, project_id, &cited.results, given).await? {
             Verdict::Accepted(accepted) => evidence.push(accepted),
             Verdict::Rejected(reason) => return reject(reason),
             Verdict::Unavailable => return Ok(Verdict::Unavailable),
         }
     }
-    let fingerprint = fingerprint(&evidence);
+    let mut database_evidence = Vec::with_capacity(insight.database_evidence.len());
+    for given in &insight.database_evidence {
+        match verify_database_evidence(sources.integrations, asker, &cited.reads, given).await? {
+            Verdict::Accepted(accepted) => database_evidence.push(accepted),
+            Verdict::Rejected(reason) => return reject(reason),
+            Verdict::Unavailable => return Ok(Verdict::Unavailable),
+        }
+    }
+    let fingerprint = fingerprint(&evidence, &database_evidence);
     if known.insight_fingerprints.contains(&fingerprint) {
         return reject(database::types::analyses::AnalysisRejection::Duplicate);
     }
@@ -360,34 +490,44 @@ async fn verify_insight(
         severity,
         title,
         summary,
-        action,
+        importance,
+        confidence,
+        options,
+        recommended: insight.recommended,
+        tracked,
         fingerprint,
         evidence,
+        database_evidence,
     }))
 }
 
 fn cited_ids(answer: &crate::analyses::answer::Answer) -> Vec<database::types::Uuidv7> {
-    let evidence: Vec<&crate::analyses::answer::Evidence> = match answer {
+    let result_ids: Vec<&String> = match answer {
         crate::analyses::answer::Answer::Observed(_)
         | crate::analyses::answer::Answer::Designed(..)
         | crate::analyses::answer::Answer::Revised(..) => Vec::new(),
-        crate::analyses::answer::Answer::Investigated(investigated) => {
-            investigated.insights.iter().flat_map(|insight| &insight.evidence).collect()
-        },
-        crate::analyses::answer::Answer::Suggested(suggested) => suggested
+        crate::analyses::answer::Answer::Investigated(investigated) => investigated
+            .insights
+            .iter()
+            .flat_map(|insight| {
+                let from_databases = insight.database_evidence.iter().map(|cited| &cited.result_id);
+                insight.evidence.iter().map(|cited| &cited.result_id).chain(from_databases)
+            })
+            .collect(),
+        crate::analyses::answer::Answer::Suggested(suggested, _) => suggested
             .suggestions
             .iter()
             .flat_map(|suggestion| &suggestion.signals)
-            .map(|signal| &signal.evidence)
+            .map(|signal| &signal.evidence.result_id)
             .collect(),
     };
     let cited: std::collections::BTreeSet<database::types::Uuidv7> =
-        evidence.iter().filter_map(|evidence| evidence.result_id.parse().ok()).collect();
+        result_ids.iter().filter_map(|result_id| result_id.parse().ok()).collect();
     cited.into_iter().collect()
 }
 
 fn cited_run_ids(answer: &crate::analyses::answer::Answer) -> Vec<database::types::Uuidv7> {
-    let crate::analyses::answer::Answer::Suggested(suggested) = answer else {
+    let crate::analyses::answer::Answer::Suggested(suggested, _) = answer else {
         return Vec::new();
     };
     let cited: std::collections::BTreeSet<database::types::Uuidv7> = suggested
@@ -397,6 +537,12 @@ fn cited_run_ids(answer: &crate::analyses::answer::Answer) -> Vec<database::type
         .filter_map(|run| run.run_public_id.parse().ok())
         .collect();
     cited.into_iter().collect()
+}
+
+#[derive(Clone, Copy)]
+pub struct Sources<'a> {
+    pub garimpo: crate::signals::Garimpo<'a>,
+    pub integrations: Option<crate::integrations::Integrations<'a>>,
 }
 
 struct Suggested {
@@ -447,8 +593,15 @@ fn choice(
         scope: prose(&choice.scope)?,
         risk: prose(&choice.risk)?,
         risk_level: level(&choice.risk_level)?,
+        impact_level: optional_level(choice.impact_level.as_deref())?,
+        scope_level: optional_level(choice.scope_level.as_deref())?,
         brief: brief(&choice.brief)?,
     })
+}
+
+#[expect(clippy::option_option, reason = "an older analyst gives no level, which is no mistake")]
+fn optional_level(label: Option<&str>) -> Option<Option<database::types::loops::SuggestionLevel>> {
+    label.map_or(Some(None), |label| level(label).map(Some))
 }
 
 fn level(label: &str) -> Option<database::types::loops::SuggestionLevel> {
@@ -458,16 +611,60 @@ fn level(label: &str) -> Option<database::types::loops::SuggestionLevel> {
         .find(|level| level.label() == label)
 }
 
+struct Grounds<'a> {
+    project_id: database::types::ProjectId,
+    results: &'a [database::queries::signal_queries::Recorded],
+    runs: &'a [database::queries::suggestions::RunRef],
+    tour: &'a database::types::loops::Tour,
+    visited: &'a [crate::tours::Visited],
+    template: Option<&'static crate::loops::templates::Template>,
+}
+
+fn verify_page(
+    grounds: &Grounds<'_>,
+    cited: &crate::analyses::answer::CitedPage,
+) -> Result<database::queries::tours::CitedPage, database::types::analyses::AnalysisRejection> {
+    let viewport = cited.viewport.into();
+    let at = grounds.tour.pages().get(cited.page);
+    let visited = grounds.visited.iter().find(|visited| visited.page() == cited.page);
+    let screen = visited.and_then(|visited| visited.screen(viewport));
+    let (Some(at), Some(visited), Some(screen)) = (at, visited, screen) else {
+        return Err(database::types::analyses::AnalysisRejection::UnknownResult);
+    };
+    let note = prose(&cited.note).ok_or(database::types::analyses::AnalysisRejection::Invalid)?;
+    let finding_json = match &cited.item {
+        None => None,
+        Some(id) => {
+            let item = visited.item(id);
+            Some(item.ok_or(database::types::analyses::AnalysisRejection::UnknownResult)?.json())
+        },
+    };
+    let measured = match &cited.measure {
+        None => None,
+        Some(value) => {
+            let measure = database::types::loops::PageMeasure::ALL
+                .iter()
+                .copied()
+                .find(|measure| measure.label() == value.name)
+                .ok_or(database::types::analyses::AnalysisRejection::Invalid)?;
+            let observed = visited
+                .measure(viewport, measure)
+                .filter(|observed| reproduces(value.value, *observed))
+                .ok_or(database::types::analyses::AnalysisRejection::ValueNotReproduced)?;
+            Some(database::queries::tours::Measured { measure, cited: value.value, observed })
+        },
+    };
+    Ok(database::queries::tours::CitedPage { at: at.clone(), screen, note, finding_json, measured })
+}
+
 async fn verify_suggestion(
     garimpo: crate::signals::Garimpo<'_>,
-    project_id: database::types::ProjectId,
     earlier: &Suggested,
-    results: &[database::queries::signal_queries::Recorded],
-    known_runs: &[database::queries::suggestions::RunRef],
+    grounds: &Grounds<'_>,
     suggestion: &crate::analyses::answer::Suggestion,
 ) -> Result<Verdict<database::queries::suggestions::NewSuggestion>, database::Error> {
     let reject = |reason| Ok(Verdict::Rejected(reason));
-    if suggestion.signals.is_empty() && suggestion.runs.is_empty() {
+    if suggestion.signals.is_empty() && suggestion.runs.is_empty() && suggestion.pages.is_empty() {
         return reject(database::types::analyses::AnalysisRejection::CitesNothing);
     }
     let options: Option<Vec<_>> = suggestion.options.iter().map(choice).collect();
@@ -486,7 +683,8 @@ async fn verify_suggestion(
     }
     let mut runs = Vec::with_capacity(suggestion.runs.len());
     for cited in &suggestion.runs {
-        let found = known_runs.iter().find(|run| run.public_id.to_string() == cited.run_public_id);
+        let found =
+            grounds.runs.iter().find(|run| run.public_id.to_string() == cited.run_public_id);
         let Some(run) = found else {
             return reject(database::types::analyses::AnalysisRejection::UnknownResult);
         };
@@ -495,12 +693,24 @@ async fn verify_suggestion(
         };
         runs.push(database::queries::suggestions::CitedRun { run_id: run.id, note });
     }
+    let mut pages = Vec::with_capacity(suggestion.pages.len());
+    for cited in &suggestion.pages {
+        match verify_page(grounds, cited) {
+            Ok(accepted) => pages.push(accepted),
+            Err(reason) => return reject(reason),
+        }
+    }
+    let Some(comparison_json) = crate::tours::comparison(&suggestion.comparison) else {
+        return reject(database::types::analyses::AnalysisRejection::Invalid);
+    };
     let mut signals = Vec::with_capacity(suggestion.signals.len());
     for cited in &suggestion.signals {
         let Some(note) = prose(&cited.note) else {
             return reject(database::types::analyses::AnalysisRejection::Invalid);
         };
-        let evidence = match verify_evidence(garimpo, project_id, results, &cited.evidence).await? {
+        let verdict =
+            verify_evidence(garimpo, grounds.project_id, grounds.results, &cited.evidence).await?;
+        let evidence = match verdict {
             Verdict::Accepted(evidence) => evidence,
             Verdict::Rejected(reason) => return reject(reason),
             Verdict::Unavailable => return Ok(Verdict::Unavailable),
@@ -514,11 +724,13 @@ async fn verify_suggestion(
             window_end: evidence.window_end,
             measure: evidence.measure,
             series: evidence.series,
+            goal: cited.goal.map(Into::into),
             cited_value: evidence.cited_value,
             observed_value: evidence.observed_value,
+            points_json: evidence.points_json,
         });
     }
-    Ok(Verdict::Accepted(database::queries::suggestions::NewSuggestion {
+    let new = database::queries::suggestions::NewSuggestion {
         title,
         problem,
         impact,
@@ -526,8 +738,31 @@ async fn verify_suggestion(
         recommended: suggestion.recommended,
         signals,
         runs,
+        pages,
+        comparison_json,
         design: None,
-    }))
+    };
+    if grounds.template.is_some_and(|template| !template.proof.is_given(&new)) {
+        return reject(database::types::analyses::AnalysisRejection::LacksTemplateEvidence);
+    }
+    Ok(Verdict::Accepted(new))
+}
+
+fn solutions(
+    answered: &[sentinel::solution::Solution],
+    proven: &std::collections::BTreeSet<&str>,
+) -> Option<Vec<sentinel::solution::Solution>> {
+    if answered.is_empty() {
+        return None;
+    }
+    let hosts = sentinel::explain::AllowedHosts::new(None, None);
+    match sentinel::solution::check(answered, &hosts, |id| proven.contains(id)) {
+        Ok(solutions) => Some(solutions),
+        Err(refusal) => {
+            tracing::warn!(%refusal, "garimpo refused the solutions of an investigation");
+            None
+        },
+    }
 }
 
 fn verify_design(
@@ -561,6 +796,8 @@ fn verify_design(
         recommended: designed.recommended,
         signals: Vec::new(),
         runs: Vec::new(),
+        pages: Vec::new(),
+        comparison_json: serde_json::json!([]),
         design: Some(database::queries::designs::NewDesign {
             url: url.clone(),
             system_json: page.system.json(),
@@ -571,29 +808,53 @@ fn verify_design(
 }
 
 pub(crate) async fn verify(
-    garimpo: crate::signals::Garimpo<'_>,
+    sources: Sources<'_>,
     analysis: &database::queries::analyses::Analysis,
     token_id: database::types::McpTokenId,
     answer: &crate::analyses::answer::Answer,
 ) -> Result<Result<Verified, Unavailable>, database::Error> {
+    let garimpo = sources.garimpo;
+    let unquoted;
+    let answer = if let crate::analyses::answer::Answer::Investigated(found) = answer {
+        match crate::analyses::quotes::left_out(garimpo, analysis, token_id, found).await? {
+            Ok(found) => {
+                unquoted = crate::analyses::answer::Answer::Investigated(found);
+                &unquoted
+            },
+            Err(unavailable) => return Ok(Err(unavailable)),
+        }
+    } else {
+        answer
+    };
     let (project_id, loop_id) = (analysis.project_id, analysis.loop_id);
-    let cited = cited_ids(answer);
-    let cited_runs = cited_run_ids(answer);
-    let (mut known, results, mut earlier, known_runs, now) = garimpo
+    let asker = crate::signals::Asker { token_id, project_id };
+    let wanted = cited_ids(answer);
+    let wanted_runs = cited_run_ids(answer);
+    let (mut known, cited, mut earlier, known_runs, template, now) = garimpo
         .pool
         .read(async move |connection| {
             let known = database::queries::analyses::known(connection, project_id).await?;
             let results =
-                database::queries::signal_queries::list_of_token(connection, token_id, &cited)
+                database::queries::signal_queries::list_of_token(connection, token_id, &wanted)
+                    .await?;
+            let reads =
+                database::queries::integration_reads::answered_to(connection, token_id, &wanted)
                     .await?;
             let earlier = suggested(connection, project_id, loop_id).await?;
             let runs = database::queries::suggestions::runs_of_project(
                 connection,
                 project_id,
-                &cited_runs,
+                &wanted_runs,
             )
             .await?;
-            Ok((known, results, earlier, runs, connection.now().get()))
+            let template = match loop_id {
+                None => None,
+                Some(loop_id) => crate::loops::templates::of(
+                    &database::queries::loops::get_by_id(connection, loop_id).await?,
+                ),
+            };
+            let cited = Cited { results, reads };
+            Ok((known, cited, earlier, runs, template, connection.now().get()))
         })
         .await?;
     let mut verified = Verified {
@@ -605,6 +866,8 @@ pub(crate) async fn verify(
         suggestions: Vec::new(),
         revision: None,
         design_system: None,
+        fix: None,
+        solutions: None,
         rejected: Vec::new(),
     };
     match answer {
@@ -634,11 +897,12 @@ pub(crate) async fn verify(
             }
         },
         crate::analyses::answer::Answer::Investigated(investigated) => {
+            let mut proven = std::collections::BTreeSet::new();
             for insight in &investigated.insights {
                 let verdict = if known.insights >= OPEN_INSIGHTS_MAX {
                     Verdict::Rejected(database::types::analyses::AnalysisRejection::TooMany)
                 } else {
-                    verify_insight(garimpo, project_id, &known, &results, insight).await?
+                    verify_insight(sources, asker, &known, &cited, insight).await?
                 };
                 match verdict {
                     Verdict::Accepted(accepted) => {
@@ -646,6 +910,7 @@ pub(crate) async fn verify(
                         known.insight_titles.push(accepted.title.clone());
                         known.insight_fingerprints.push(accepted.fingerprint);
                         verified.insights.push(accepted);
+                        proven.extend(insight.cited_results());
                     },
                     Verdict::Rejected(reason) => {
                         verified.rejected.push(database::queries::analyses::Rejected {
@@ -656,6 +921,15 @@ pub(crate) async fn verify(
                     },
                     Verdict::Unavailable => return Ok(Err(Unavailable)),
                 }
+            }
+            if analysis.finding_fingerprint.is_some() && !verified.insights.is_empty() {
+                verified.fix = investigated.fix.as_ref().and_then(|fix| {
+                    Some(database::queries::analyses::Fix {
+                        title: title(&fix.title)?,
+                        brief: prose(&fix.brief)?,
+                    })
+                });
+                verified.solutions = solutions(&investigated.solutions, &proven);
             }
         },
         crate::analyses::answer::Answer::Designed(designed, page, versions) => {
@@ -679,17 +953,17 @@ pub(crate) async fn verify(
         crate::analyses::answer::Answer::Revised(_, version) => {
             verified.revision = Some(version.clone());
         },
-        crate::analyses::answer::Answer::Suggested(suggested) => {
+        crate::analyses::answer::Answer::Suggested(suggested, visited) => {
+            let grounds = Grounds {
+                project_id,
+                results: &cited.results,
+                runs: &known_runs,
+                tour: &analysis.tour,
+                visited,
+                template,
+            };
             for suggestion in &suggested.suggestions {
-                let verdict = verify_suggestion(
-                    garimpo,
-                    project_id,
-                    &earlier,
-                    &results,
-                    &known_runs,
-                    suggestion,
-                )
-                .await?;
+                let verdict = verify_suggestion(garimpo, &earlier, &grounds, suggestion).await?;
                 match verdict {
                     Verdict::Accepted(accepted) => {
                         earlier.add(&accepted.title);
@@ -781,7 +1055,22 @@ pub(crate) async fn store(
         .await?;
     }
     database::queries::analyses::insert_rejections(connection, analysis, &rejected).await?;
-    database::queries::analyses::complete(connection, analysis, &verified.summary).await
+    let solutions_json = verified.solutions.as_ref().map(|solutions| {
+        serde_json::to_value(solutions)
+            .unwrap_or_else(|error| unreachable!("a solution always serializes: {error}"))
+    });
+    database::queries::analyses::complete(
+        connection,
+        analysis,
+        &verified.summary,
+        verified.fix.as_ref().filter(|_| solutions_json.is_none()),
+        solutions_json.as_ref(),
+    )
+    .await?;
+    if let Some(fingerprint) = &analysis.finding_fingerprint {
+        crate::sentinel::investigation::attach(connection, fingerprint).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

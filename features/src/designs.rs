@@ -79,7 +79,7 @@ impl std::fmt::Display for Invalid {
 
 impl std::error::Error for Invalid {}
 
-fn tidy(text: &str) -> String {
+pub(crate) fn tidy(text: &str) -> String {
     let mut text: String = sentinel::redact::redact(text.trim())
         .text
         .chars()
@@ -223,10 +223,11 @@ pub struct Rendered {
     pub findings: Vec<Finding>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rendering {
     pub page: Option<Page>,
     pub variants: Vec<Rendered>,
+    pub visited: Vec<crate::tours::Visited>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +239,7 @@ pub struct Page {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subject {
     Page(database::types::loops::ContextUrl),
+    Tour(database::types::loops::Tour),
     Draft { html: database::types::design::DesignCode, css: database::types::design::DesignCode },
 }
 

@@ -1,33 +1,103 @@
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "hold", rename_all = "snake_case")]
 pub enum Hold {
-    Muted { reason: String },
-    MutedInLedger { reason: String },
-    MutedByHuman { repo: String, number: u64 },
+    Muted {
+        reason: String,
+    },
+    MutedByChange {
+        change: String,
+    },
+    MutedInLedger {
+        reason: String,
+    },
+    MutedByHuman {
+        repo: String,
+        number: u64,
+    },
+    Snoozed {
+        #[serde(with = "time::serde::rfc3339")]
+        until: time::OffsetDateTime,
+    },
     WrongRepository,
     BelowSeverity,
-    SweepBudget,
+    HourBudget,
     DayBudget,
-    CommentBudget,
+    RepoHourBudget {
+        repo: String,
+    },
+    RepoDayBudget {
+        repo: String,
+    },
     NoGithub,
+}
+
+impl Hold {
+    #[must_use]
+    pub const fn budget(&self) -> Option<&'static str> {
+        match self {
+            Self::HourBudget => Some("hour"),
+            Self::DayBudget => Some("day"),
+            Self::RepoHourBudget { .. } => Some("repository_hour"),
+            Self::RepoDayBudget { .. } => Some("repository_day"),
+            Self::Muted { .. }
+            | Self::MutedByChange { .. }
+            | Self::MutedInLedger { .. }
+            | Self::MutedByHuman { .. }
+            | Self::Snoozed { .. }
+            | Self::WrongRepository
+            | Self::BelowSeverity
+            | Self::NoGithub => None,
+        }
+    }
+
+    #[must_use]
+    pub fn says_muted(text: &str) -> bool {
+        text.starts_with("muted")
+    }
 }
 
 impl std::fmt::Display for Hold {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Muted { reason } => write!(formatter, "muted in sentinel.toml: {reason}"),
+            Self::MutedByChange { change } => {
+                write!(formatter, "muted by a change someone accepted: {change}")
+            },
             Self::MutedInLedger { reason } => write!(formatter, "muted: {reason}"),
             Self::MutedByHuman { repo, number } => {
                 write!(formatter, "muted: {repo}#{number} was closed as not planned")
             },
-            Self::WrongRepository => formatter.write_str("issue outside the project repository"),
-            Self::BelowSeverity => formatter.write_str("below min_severity"),
-            Self::SweepBudget => formatter.write_str("max_opened_per_sweep reached"),
-            Self::DayBudget => formatter.write_str("max_opened_per_day reached"),
-            Self::CommentBudget => formatter.write_str("max_comments_per_sweep reached"),
-            Self::NoGithub => formatter.write_str("no SENTINEL_CONFIG, so no GitHub to file it on"),
+            Self::WrongRepository => {
+                formatter.write_str("its issue is outside the project's repository")
+            },
+            Self::BelowSeverity => {
+                formatter.write_str("its severity is below the lowest that Sentinel suggests")
+            },
+            Self::Snoozed { until } => {
+                write!(formatter, "snoozed until {}", crate::render::when(*until))
+            },
+            Self::HourBudget => formatter.write_str("this hour's suggestions are used up"),
+            Self::DayBudget => formatter.write_str("today's suggestions are used up"),
+            Self::RepoHourBudget { repo } => {
+                write!(formatter, "this hour's suggestions for {repo} are used up")
+            },
+            Self::RepoDayBudget { repo } => {
+                write!(formatter, "today's suggestions for {repo} are used up")
+            },
+            Self::NoGithub => {
+                formatter.write_str("Sentinel has no sentinel.toml, so it can't file issues")
+            },
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionKind {
+    Open,
+    Comment,
+    Reopen,
+    Quiet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +122,13 @@ impl Decision<'_> {
     }
 
     #[must_use]
-    pub const fn writes(&self) -> bool {
-        matches!(self, Self::Open { .. } | Self::Comment { .. } | Self::Reopen { .. })
+    pub const fn suggestion(&self) -> Option<SuggestionKind> {
+        match self {
+            Self::Open { .. } => Some(SuggestionKind::Open),
+            Self::Comment { .. } => Some(SuggestionKind::Comment),
+            Self::Reopen { .. } => Some(SuggestionKind::Reopen),
+            Self::Keep { .. } | Self::Held(_) => None,
+        }
     }
 }
 
@@ -68,6 +143,22 @@ pub struct TrackedFinding {
     pub absent_sweeps: u32,
     pub quiet_notified_at: Option<time::OffsetDateTime>,
     pub mute_reason: Option<String>,
+    pub snoozed_until: Option<time::OffsetDateTime>,
+    pub waiting: Option<SuggestionKind>,
+    pub past: crate::grade::Past,
+}
+
+impl TrackedFinding {
+    fn snooze(&self, now: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
+        self.snoozed_until.filter(|until| *until > now)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct History<'p> {
+    pub tracked: &'p [TrackedFinding],
+    pub unswept_probes: &'p [crate::config::ProbeName],
+    pub suggested: &'p [crate::budget::Suggested],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,26 +175,24 @@ impl QuietDecision<'_> {
             Self::Held(_) => "hold",
         }
     }
-
-    #[must_use]
-    pub const fn writes(&self) -> bool {
-        matches!(self, Self::Quiet { .. })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuietItem<'p> {
     pub tracked: &'p TrackedFinding,
     pub decision: QuietDecision<'p>,
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanItem<'p> {
     pub finding: &'p crate::finding::Finding,
+    pub grade: crate::grade::Grade,
     pub decision: Decision<'p>,
+    pub waiting: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tally {
     pub opened: u32,
     pub commented: u32,
@@ -111,13 +200,14 @@ pub struct Tally {
     pub quieted: u32,
     pub kept: u32,
     pub held: u32,
+    pub waiting: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan<'p> {
     items: Vec<PlanItem<'p>>,
     quiet: Vec<QuietItem<'p>>,
-    opened_last_day: u32,
+    suggested_last_day: u32,
 }
 
 impl<'p> Plan<'p> {
@@ -132,8 +222,8 @@ impl<'p> Plan<'p> {
     }
 
     #[must_use]
-    pub const fn opened_last_day(&self) -> u32 {
-        self.opened_last_day
+    pub const fn suggested_last_day(&self) -> u32 {
+        self.suggested_last_day
     }
 
     #[must_use]
@@ -141,6 +231,7 @@ impl<'p> Plan<'p> {
         let mut tally = Tally::default();
         for item in &self.items {
             let counter = match item.decision {
+                _ if item.waiting => &mut tally.waiting,
                 Decision::Open { .. } => &mut tally.opened,
                 Decision::Comment { .. } => &mut tally.commented,
                 Decision::Reopen { .. } => &mut tally.reopened,
@@ -151,6 +242,7 @@ impl<'p> Plan<'p> {
         }
         for item in &self.quiet {
             let counter = match item.decision {
+                _ if item.waiting => &mut tally.waiting,
                 QuietDecision::Quiet { .. } => &mut tally.quieted,
                 QuietDecision::Held(_) => &mut tally.held,
             };
@@ -167,36 +259,20 @@ pub fn plan<'p>(
     config: &'p crate::config::Config,
     now: time::OffsetDateTime,
 ) -> Plan<'p> {
-    plan_with_history(findings, &[], &[], ledger, config, now)
+    plan_with_history(findings, History::default(), ledger, config, now)
 }
 
 #[must_use]
 pub fn plan_with_history<'p>(
     findings: &'p [crate::finding::Finding],
-    tracked: &'p [TrackedFinding],
-    failed_probes: &[crate::config::ProbeName],
+    history: History<'p>,
     ledger: &'p [crate::ledger::LedgerEntry],
     config: &'p crate::config::Config,
     now: time::OffsetDateTime,
 ) -> Plan<'p> {
-    let policy = config.policy();
-    let day_ago = now - time::Duration::DAY;
-    let opened_last_day = u32::try_from(
-        ledger.iter().filter(|entry| entry.created_at > day_ago && entry.created_at <= now).count(),
-    )
-    .unwrap_or(u32::MAX);
-    let mut order: Vec<&crate::finding::Finding> = findings.iter().collect();
-    order.sort_by(|left, right| {
-        right.severity.cmp(&left.severity).then_with(|| left.fingerprint.cmp(&right.fingerprint))
-    });
-    let mut seen: std::collections::BTreeSet<crate::fingerprint::Fingerprint> =
-        std::collections::BTreeSet::new();
-    order.retain(|finding| seen.insert(finding.fingerprint));
-    let ledger_index = if order.is_empty() && tracked.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        crate::ledger::index_best(ledger)
-    };
+    let History { tracked, unswept_probes, suggested } = history;
+    let mut budget = crate::budget::Budget::new(config.policy().limits(), suggested, now);
+    let suggested_last_day = budget.day_used();
     let mut tracked_by_fingerprint: std::collections::HashMap<
         crate::fingerprint::Fingerprint,
         &'p TrackedFinding,
@@ -204,140 +280,148 @@ pub fn plan_with_history<'p>(
     for item in tracked {
         tracked_by_fingerprint.entry(item.fingerprint).or_insert(item);
     }
-    let mut opened_this_sweep = 0_u32;
-    let mut comments_this_sweep = 0_u32;
+    let mut order: Vec<(crate::grade::Grade, &crate::finding::Finding)> = findings
+        .iter()
+        .map(|finding| {
+            let known = tracked_by_fingerprint.get(&finding.fingerprint);
+            let past = known.map_or_else(crate::grade::Past::default, |item| item.past);
+            (past.grade_now(finding, now), finding)
+        })
+        .collect();
+    order.sort_by(|(left_grade, left), (right_grade, right)| {
+        (right_grade.cmp(left_grade))
+            .then_with(|| right.severity.cmp(&left.severity))
+            .then_with(|| left.fingerprint.cmp(&right.fingerprint))
+    });
+    let mut seen: std::collections::BTreeSet<crate::fingerprint::Fingerprint> =
+        std::collections::BTreeSet::new();
+    order.retain(|(_, finding)| seen.insert(finding.fingerprint));
+    let ledger_index = if order.is_empty() && tracked.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::ledger::index_best(ledger)
+    };
     let mut items = Vec::with_capacity(order.len());
-    for finding in order {
-        let ledger_mute = tracked_by_fingerprint
-            .get(&finding.fingerprint)
-            .and_then(|item| item.mute_reason.as_deref());
-        let decision = decide(
-            finding,
-            ledger_mute,
-            &ledger_index,
-            config,
-            now,
-            &mut opened_this_sweep,
-            &mut comments_this_sweep,
-            opened_last_day,
-        );
-        items.push(PlanItem { finding, decision });
+    for (grade, finding) in order {
+        let known = tracked_by_fingerprint.get(&finding.fingerprint).copied();
+        let entry = ledger_index.get(&finding.fingerprint).copied();
+        let decision = decide(finding, known, entry, config, now);
+        let Some(kind) = decision.suggestion() else {
+            items.push(PlanItem { finding, grade, decision, waiting: false });
+            continue;
+        };
+        if known.is_some_and(|item| item.waiting == Some(kind)) {
+            items.push(PlanItem { finding, grade, decision, waiting: true });
+            continue;
+        }
+        let repo = match &decision {
+            Decision::Open { route } => route.repo,
+            Decision::Comment { entry, .. } | Decision::Reopen { entry, .. } => &entry.repo,
+            Decision::Keep { .. } | Decision::Held(_) => {
+                unreachable!("only an open, a comment or a reopen is a suggestion")
+            },
+        };
+        let decision = match budget.try_spend(repo, crate::budget::Urgency::of(Some(grade))) {
+            Ok(()) => decision,
+            Err(hold) => Decision::Held(hold),
+        };
+        items.push(PlanItem { finding, grade, decision, waiting: false });
     }
 
-    let failed: std::collections::BTreeSet<&crate::config::ProbeName> =
-        failed_probes.iter().collect();
+    let unswept: std::collections::BTreeSet<&crate::config::ProbeName> =
+        unswept_probes.iter().collect();
     let mut quiet_candidates: Vec<&'p TrackedFinding> = tracked_by_fingerprint
         .values()
         .copied()
         .filter(|item| !seen.contains(&item.fingerprint))
+        .filter(|item| !unswept.contains(&item.probe))
+        .filter(|item| item.probe.as_str() != crate::config::WEEKLY_DIGEST_PROBE)
+        .filter(|item| item.quiet_notified_at.is_none())
+        .filter(|item| item.mute_reason.is_none() && item.snooze(now).is_none())
+        .filter(|item| now - item.last_seen >= config.policy().quiet_after())
+        .filter(|item| {
+            !config
+                .mutes()
+                .iter()
+                .any(|mute| mute.matches_parts(item.fingerprint, &item.probe, &item.subject))
+        })
         .collect();
     quiet_candidates.sort_by_key(|item| item.fingerprint);
 
     let mut quiet = Vec::new();
-    let quiet_after = policy.quiet_after();
     for item in quiet_candidates {
-        if failed.contains(&item.probe) {
-            continue;
-        }
-        if item.quiet_notified_at.is_some() {
-            continue;
-        }
-        if item.mute_reason.is_some()
-            || config
-                .mutes()
-                .iter()
-                .any(|mute| mute.matches_parts(item.fingerprint, &item.probe, &item.subject))
-        {
-            continue;
-        }
         let Some(entry) = ledger_index.get(&item.fingerprint).copied() else {
             continue;
         };
         if entry.state != crate::ledger::IssueState::Open {
             continue;
         }
-        if now - item.last_seen < quiet_after {
-            continue;
-        }
-        let decision = if comments_this_sweep >= policy.max_comments_per_sweep() {
-            QuietDecision::Held(Hold::CommentBudget)
+        let waiting = item.waiting == Some(SuggestionKind::Quiet);
+        let spent = if waiting {
+            Ok(())
         } else {
-            comments_this_sweep += 1;
-            QuietDecision::Quiet { entry, close: policy.close_on_quiet() }
+            budget.try_spend(&entry.repo, crate::budget::Urgency::Stopped)
         };
-        quiet.push(QuietItem { tracked: item, decision });
+        let decision = match spent {
+            Ok(()) => QuietDecision::Quiet { entry, close: config.policy().close_on_quiet() },
+            Err(hold) => QuietDecision::Held(hold),
+        };
+        quiet.push(QuietItem { tracked: item, decision, waiting });
     }
 
-    assert!(opened_this_sweep <= policy.max_opened_per_sweep);
-    assert!(comments_this_sweep <= policy.max_comments_per_sweep);
-    if opened_this_sweep > 0 {
-        assert!(opened_last_day.saturating_add(opened_this_sweep) <= policy.max_opened_per_day);
-    }
     assert_eq!(items.len(), seen.len());
     assert!(quiet.len() <= tracked_by_fingerprint.len());
     assert!(quiet.iter().all(|item| !seen.contains(&item.tracked.fingerprint)));
-    Plan { items, quiet, opened_last_day }
+    Plan { items, quiet, suggested_last_day }
 }
 
 fn decide<'p>(
     finding: &'p crate::finding::Finding,
-    ledger_mute: Option<&str>,
-    ledger_index: &std::collections::HashMap<
-        crate::fingerprint::Fingerprint,
-        &'p crate::ledger::LedgerEntry,
-    >,
+    known: Option<&TrackedFinding>,
+    entry: Option<&'p crate::ledger::LedgerEntry>,
     config: &'p crate::config::Config,
     now: time::OffsetDateTime,
-    opened_this_sweep: &mut u32,
-    comments_this_sweep: &mut u32,
-    opened_last_day: u32,
 ) -> Decision<'p> {
     let policy = config.policy();
     if let Some(mute) = config.mutes().iter().find(|mute| mute.matches(finding)) {
-        return Decision::Held(Hold::Muted { reason: mute.reason().to_owned() });
+        let reason = mute.reason().to_owned();
+        return Decision::Held(if mute.is_accepted_change() {
+            Hold::MutedByChange { change: reason }
+        } else {
+            Hold::Muted { reason }
+        });
     }
-    if let Some(reason) = ledger_mute {
+    if let Some(reason) = known.and_then(|item| item.mute_reason.as_deref()) {
         return Decision::Held(Hold::MutedInLedger { reason: reason.to_owned() });
     }
-    if finding.severity < policy.min_severity() {
+    if let Some(until) = known.and_then(|item| item.snooze(now)) {
+        return Decision::Held(Hold::Snoozed { until });
+    }
+    let digest = finding.kind == crate::finding::ProbeKind::Digest;
+    if finding.severity < policy.min_severity() && !digest {
         return Decision::Held(Hold::BelowSeverity);
     }
     let route = config.route_finding(finding);
-    let mut spend_opening = |decision: Decision<'p>| {
-        if *opened_this_sweep >= policy.max_opened_per_sweep() {
-            return Decision::Held(Hold::SweepBudget);
-        }
-        if opened_last_day.saturating_add(*opened_this_sweep) >= policy.max_opened_per_day() {
-            return Decision::Held(Hold::DayBudget);
-        }
-        *opened_this_sweep += 1;
-        decision
-    };
-    let Some(entry) = ledger_index.get(&finding.fingerprint).copied() else {
-        return spend_opening(Decision::Open { route });
+    let Some(entry) = entry else {
+        return Decision::Open { route };
     };
     if !finding.accepts_repo(entry.repo()) {
         return Decision::Held(Hold::WrongRepository);
     }
-    let entry_route =
+    let route =
         crate::config::ResolvedRoute { evidence: config.evidence_for_repo(&entry.repo), ..route };
     match entry.state {
         crate::ledger::IssueState::ClosedNotPlanned => Decision::Held(Hold::MutedByHuman {
             repo: entry.repo.to_string(),
             number: entry.number,
         }),
-        crate::ledger::IssueState::ClosedCompleted => {
-            spend_opening(Decision::Reopen { entry, route: entry_route })
+        crate::ledger::IssueState::Open | crate::ledger::IssueState::ClosedCompleted if digest => {
+            Decision::Keep { entry }
         },
-        crate::ledger::IssueState::Open => {
-            if now - entry.updated_at < policy.recurrence_after() {
-                return Decision::Keep { entry };
-            }
-            if *comments_this_sweep >= policy.max_comments_per_sweep() {
-                return Decision::Held(Hold::CommentBudget);
-            }
-            *comments_this_sweep += 1;
-            Decision::Comment { entry, route: entry_route }
+        crate::ledger::IssueState::ClosedCompleted => Decision::Reopen { entry, route },
+        crate::ledger::IssueState::Open if now - entry.updated_at < policy.recurrence_after() => {
+            Decision::Keep { entry }
         },
+        crate::ledger::IssueState::Open => Decision::Comment { entry, route },
     }
 }

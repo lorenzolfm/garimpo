@@ -102,7 +102,10 @@ describe("native control semantics", () => {
       props: { label: "Custom expiry", type: "datetime-local", value: "2026-12-20T12:00" },
     });
     assert.match(input.body, /<label for="([^"]+)"[^>]*>.*Name.*<\/label>.*<input\b[^>]*id="\1"/s);
-    assert.match(select.body, /<label for="([^"]+)"[^>]*>State<\/label>.*<select\b[^>]*id="\1"/s);
+    assert.match(
+      select.body,
+      /<label for="([^"]+)"[^>]*>.*State.*<\/label>.*<select\b[^>]*id="\1"/s,
+    );
     assert.match(
       textarea.body,
       /<label for="([^"]+)"[^>]*>.*Secret value.*<\/label>.*<textarea\b[^>]*id="\1"/s,
@@ -116,6 +119,32 @@ describe("native control semantics", () => {
         "s",
       ),
     );
+
+    const unlabeledSelect = render(SelectInput, {
+      props: {
+        name: "mode",
+        children: createRawSnippet(() => ({ render: () => "<option>Gate</option>" })),
+      },
+    });
+    assert.match(unlabeledSelect.body, /<select\b[^>]*name="mode"/);
+    assert.doesNotMatch(unlabeledSelect.body, /<label\b/);
+    assert.doesNotMatch(unlabeledSelect.body, /<div\b/);
+
+    const { default: ChoiceInput } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/ChoiceInput.svelte",
+    );
+    const cardChoice = render(ChoiceInput, {
+      props: {
+        layout: "card",
+        tone: "info",
+        name: "mode",
+        value: "shadow",
+        checked: true,
+        children: createRawSnippet(() => ({ render: () => "<span>Shadow</span>" })),
+      },
+    });
+    assert.match(cardChoice.body, /border-status-info-border/);
+    assert.match(cardChoice.body, /<input\b[^>]*type="radio"[^>]*name="mode"[^>]*value="shadow"/);
   });
 
   it("renders SegmentedToggle with role=group, aria-labelledby, and aria-pressed", async () => {

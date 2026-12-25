@@ -27,7 +27,8 @@ the card was raised on, with its own dates, and follow-up compares against it.
   the time that the check alone held runs open. The card shows how often the check finished last,
   its uncached median and its cached share. It compares the first and last daily p95 with
   samples, and names the longest timed Cargo step found in sampled logs or identifies missing
-  timing data.
+  timing data. Fuzz and mutation runs never count as slow checks, because they use all the time that
+  their slot gives them.
 - **Shared derivations** replace the cards of slow checks that spend most of their time on one
   derivation that another job in the run also needs. See
   [Shared derivations](#shared-derivations).
@@ -155,6 +156,54 @@ only when it ran before the rebuild, because a later one can reuse what the rebu
 When a run has several causes, aligning is recommended only when it accounts for more rebuilt
 crates than the others together.
 
+## Why jobs failed
+
+Each job that failed keeps one cause. The run page and `get_run` in [MCP](mcp.md#get_run) show it with
+the log line that gave it, `garimpo.jobs.completed` has it as the label `failure.cause`, and
+`/performance` shows the failed runs of each day by cause.
+
+| Cause | What it means |
+| --- | --- |
+| `code` | The build, test, lint or check itself failed. |
+| `deploy` | The hand-off of a deploy failed, such as a pull request that didn't merge in time. |
+| `infrastructure` | The worker, its Nix daemon or its machine failed: a lost lease, a preempted slot, no memory or no disk. |
+| `network` | GitHub, a registry, a binary cache or a flake input didn't answer, answered HTTP 5xx, or refused for a rate limit. |
+| `timeout` | The job reached its time limit. |
+| `dependency` | A job, or a derivation in the same build, failed because one that it needs failed. |
+| `unknown` | No pattern matched. The line is the last one of the log that isn't from the worker. |
+
+A run counts once, under the cause of its root: `dependency` only when none of its jobs has another
+cause. When root jobs failed for different causes, the first one in the table counts. A step with
+`allow_failure` never gives the run its cause. A failed run with no cause yet counts as `unknown`.
+
+The state of a job gives its cause when it says enough: lost, preempted, timed out, crashed, refused
+for a missing secret, or cancelled because of a job it needs. For a job that ended as `failed`,
+garimpo reads the summary and the last 64 KiB of the log of that attempt when the job completes. The
+last line that matches a pattern of `ROOTS` decides, then the first pattern of `FALLBACKS` that
+matches any line. The stored line is redacted.
+
+To add a pattern, in `features/src/failures.rs`:
+
+1. Add it to `ROOTS`, or to `FALLBACKS` if the line only says that something failed. Write its parts in
+   lowercase. Use `by_the_job` for lines that the step or Nix prints itself, and `anywhere` for lines
+   that a build prints too. Tests print network errors of their own, so a network pattern is rarely
+   `anywhere`.
+2. Add a real log line to `LINES` in the tests, without names, tokens or addresses. A test fails while
+   a pattern has no line.
+3. Raise `PATTERNS_VERSION`. The `reflect-insights` cron then reads the failures of the last 90 days
+   again, 512 every 5 minutes, newest first. The counter keeps the causes it already counted.
+
+This lists what to add next:
+
+```sql
+SELECT failure_line, count(*)
+FROM jobs
+WHERE failure_cause = 'unknown' AND finished_at >= now() - interval '14 days'
+GROUP BY failure_line
+ORDER BY count(*) DESC
+LIMIT 20;
+```
+
 ## Fuzz targets
 
 Each sweep reads the latest ten finished runs of every fuzz target. A finished run succeeded,
@@ -172,6 +221,13 @@ failed, crashed or timed out.
 Follow-up counts runs by the same rules, so a run that only timed out does not look like a crash.
 It reads the project's latest 500 fuzz jobs, so on a busy project it can cover less than the whole
 follow-up window.
+
+## Findings of Sentinel
+
+The sweep makes no card from a Sentinel finding, because the finding is already in the inbox. It used
+to, and it closes the old cards that nobody started: they expire, so they don't count as dismissed.
+Cards that someone started keep their issue and their follow-up. See
+[One Problem, One Item](design/009-loops.md#one-problem-one-item).
 
 ## History and ownership
 
@@ -223,6 +279,6 @@ removed only when none of those runs has it, so one pull request that deletes a 
 hide it while other refs still run it. Without a complete run, no check counts as removed. Fuzz
 and mutation batch jobs never count as removed because their runs list only scheduled targets.
 
-**Show resolved, expired and dismissed** includes the reason and the original evidence. A recurrence
-links to the previous occurrence. Explicit dismissal keeps suppressing the same problem.
+**Done** in [the inbox](design/009-loops.md#the-inbox) lists the resolved, expired and dismissed cards,
+with the reason and the original evidence. Explicit dismissal keeps suppressing the same problem.
 Manual insights and suggestions linked to GitHub issues never expire, but they can be resolved.

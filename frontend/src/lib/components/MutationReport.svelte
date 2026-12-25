@@ -168,15 +168,17 @@
           value={cluster.exclusion.mutantsTomlSnippet}
           label="Copy .cargo/mutants.toml"
           statusMessage="Copied .cargo/mutants.toml exclude_re snippet"
-          class="rounded-control border border-border-default bg-surface-elevated px-2.5 py-1
-                 font-mono text-xs text-fg-primary transition-colors hover:border-border-strong"
+          variant="secondary"
+          size="sm"
+          class="font-mono"
         />
         <CopyButton
           value={cluster.exclusion.skipAttributeSnippet}
           label="Copy #[mutants::skip]"
           statusMessage="Copied #[mutants::skip] attribute"
-          class="rounded-control border border-border-default bg-surface-elevated px-2.5 py-1
-                 font-mono text-xs text-fg-primary transition-colors hover:border-border-strong"
+          variant="secondary"
+          size="sm"
+          class="font-mono"
         />
         {#if onCreateInsight}
           <Button
@@ -249,9 +251,9 @@
                 value={mutant.mutantsTomlSnippet}
                 label="Copy mutant exclude_re"
                 statusMessage="Copied mutant exclude_re snippet"
-                class="rounded-control border border-border-default bg-surface-elevated px-2 py-0.5
-                       font-mono text-[11px] text-fg-primary transition-colors
-                       hover:border-border-strong"
+                variant="secondary"
+                size="sm"
+                class="font-mono"
               />
             </div>
           </div>

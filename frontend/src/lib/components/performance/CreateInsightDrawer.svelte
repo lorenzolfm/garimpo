@@ -5,7 +5,7 @@
     Button,
     FormField,
     HiddenInput,
-    SelectField,
+    SelectInput,
     TextInput,
     TextareaInput,
   } from "$lib/components/ui";
@@ -232,7 +232,7 @@
 
     <fieldset disabled={submitting} class="min-w-0 space-y-4">
       <FormField for="insight-metric" label="Metric">
-        <SelectField
+        <SelectInput
           bind:element={metricSelectEl}
           id="insight-metric"
           {...fieldAttributes("metric")}
@@ -241,17 +241,16 @@
           {#each metricOptions as m (m)}
             <option value={m}>{metricLabel(m)}</option>
           {/each}
-        </SelectField>
+        </SelectInput>
         {@render fieldError("metric")}
       </FormField>
 
       <FormField for="insight-scope" label="Scope">
-        <SelectField
+        <SelectInput
           id="insight-scope"
           {...fieldAttributes("scope")}
           bind:value={scope}
           disabled={scopeOptions.length === 0}
-          class="font-mono text-xs"
         >
           {#if scopeOptions.length === 0}
             <option value="">No compatible targets available</option>
@@ -260,7 +259,7 @@
               <option value={option.value}>{option.label}</option>
             {/each}
           {/if}
-        </SelectField>
+        </SelectInput>
         {#if scopeOptions.length === 0}
           <AlertBanner tone="warning" class="px-3 py-2 text-xs">
             This metric requires an enrolled machine. Enroll a worker on

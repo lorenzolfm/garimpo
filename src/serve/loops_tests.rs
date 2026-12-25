@@ -19,6 +19,8 @@ pub(super) fn settings(name: &str) -> crate::proto::LoopSettings {
         runs_per_week_max: 2,
         tokens_per_week_max: 100_000,
         page_url: None,
+        template: None,
+        tour: Vec::new(),
     }
 }
 
@@ -120,7 +122,7 @@ impl Bench {
     }
 
     async fn inbox(&self, tray: crate::proto::InboxTray) -> crate::proto::ListInboxResponse {
-        let request = crate::proto::ListInboxRequest { tray: tray.into() };
+        let request = crate::proto::ListInboxRequest { tray: tray.into(), ..Default::default() };
         let request = self.analyses.with_session(request);
         self.loops.clone().list_inbox(request).await.unwrap().into_inner()
     }
@@ -168,7 +170,11 @@ impl Bench {
         last().await
     }
 
-    async fn suggestion(&self) -> (String, String) {
+    pub(super) fn client(&self) -> &tokio_postgres::Client {
+        &self.analyses.signals.client
+    }
+
+    pub(super) async fn suggestion(&self) -> (String, String) {
         let id = self.create("Tests").await.unwrap();
         let run =
             self.work(&id, serde_json::json!([suggestion("Flaky", &EMPTY, &cites(RUN))])).await;
@@ -188,11 +194,12 @@ impl Bench {
         let draft =
             features::loops::brief::Draft::parse(&chosen.issue_title, &chosen.issue_body).unwrap();
         let id = id.parse().unwrap();
-        let starting = features::loops::start(self.pool(), Some(opener), id, option, None, &draft);
+        let starting =
+            features::loops::start(self.pool(), Some(opener), id, option, None, &draft, None);
         database::within(database::Budget::of(2), starting).await.unwrap()
     }
 
-    async fn track(&self, tracker: &FakeTracker) -> features::loops::Tracked {
+    pub(super) async fn track(&self, tracker: &FakeTracker) -> features::loops::Tracked {
         let tracking = features::loops::track(self.pool(), tracker);
         let budget = database::Budget::of(features::loops::TRACK_TRANSACTIONS_MAX);
         database::within(budget, tracking).await.unwrap()
@@ -207,14 +214,34 @@ const EMPTY: serde_json::Value = serde_json::Value::Array(Vec::new());
 
 #[derive(Default)]
 pub(super) struct FakeOpener {
-    fails: Option<features::insights::IssueOpenError>,
-    is_slow: bool,
+    pub(super) fails: Option<features::insights::IssueOpenError>,
+    pub(super) is_slow: bool,
+    pub(super) label: Option<&'static str>,
     pub(super) opened: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl features::insights::IssueOpener for FakeOpener {
     fn details_base_url(&self) -> Option<&str> {
         Some("https://garimpo.test/")
+    }
+
+    fn answer_issue<'a>(
+        &'a self,
+        _: &'a database::types::GithubLogin,
+        _: &'a database::types::GithubRepoName,
+        _: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        answer: features::insights::IssueAnswer<'a>,
+    ) -> features::insights::Answering<'a> {
+        assert_eq!(*issue_number, 7);
+        let said = match answer {
+            features::insights::IssueAnswer::Comment(text) => {
+                ("comment".to_owned(), text.to_owned())
+            },
+            features::insights::IssueAnswer::Reopen => ("reopen".to_owned(), String::new()),
+        };
+        self.opened.lock().unwrap().push(said);
+        Box::pin(std::future::ready(Ok(())))
     }
 
     fn open_issue<'a>(
@@ -237,7 +264,7 @@ impl features::insights::IssueOpener for FakeOpener {
         >,
     > {
         Box::pin(async move {
-            assert_eq!(labels, ["garimpo-loop"]);
+            assert_eq!(labels, [self.label.unwrap_or("garimpo-loop")]);
             if self.is_slow {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
@@ -253,12 +280,13 @@ impl features::insights::IssueOpener for FakeOpener {
     }
 }
 
-struct FakeTracker(Result<features::loops::TrackedIssue, ()>);
+pub(super) struct FakeTracker(Result<features::loops::TrackedIssue, ()>);
 
 impl FakeTracker {
-    fn saw(is_open: bool, closed_by: Option<features::loops::PullRequestState>) -> Self {
+    pub(super) fn saw(is_open: bool, closed_by: Option<features::loops::PullRequestState>) -> Self {
         let closed_by = closed_by
             .map(|state| features::loops::ClosingPullRequest {
+                merge: None,
                 number: 8.try_into().unwrap(),
                 state,
             })
@@ -410,7 +438,7 @@ async fn only_a_start_files_an_issue_and_it_files_one() {
     let bench = Bench::start().await;
     let (_, id) = bench.suggestion().await;
     let needs_you = bench.inbox(crate::proto::InboxTray::NeedsYou).await;
-    assert_eq!((needs_you.items.len(), needs_you.needs_you, needs_you.in_flight), (1, 1, 0));
+    assert_eq!((needs_you.groups.len(), needs_you.needs_you, needs_you.in_flight), (1, 1, 0));
 
     let request = crate::proto::StartSuggestionRequest {
         suggestion_public_id: id.clone(),
@@ -460,14 +488,14 @@ async fn only_a_start_files_an_issue_and_it_files_one() {
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].0, "Flaky");
     assert!(issues[0].1.contains(&format!("<!-- garimpo-suggestion: {id} -->")));
-    assert!(issues[0].1.contains(&format!("https://garimpo.test/suggestions/{id}")));
+    assert!(issues[0].1.contains(&format!("https://garimpo.test/inbox/suggestion/{id}")));
     assert_eq!(
         bench.start_with(&opener, &id, 0).await,
         features::loops::StartOutcome::NotNew(database::types::loops::SuggestionState::Started)
     );
     let refused = bench.dismiss(&id, "Too late").await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(bench.inbox(crate::proto::InboxTray::InFlight).await.items.len(), 1);
+    assert_eq!(bench.inbox(crate::proto::InboxTray::InFlight).await.groups.len(), 1);
     bench.analyses.signals.closer.close();
 }
 
@@ -499,7 +527,7 @@ async fn a_started_suggestion_follows_github_until_a_person_reflects() {
         let tracked = bench.track(&FakeTracker::saw(is_open, closed_by)).await;
         assert_eq!((tracked.moved, bench.state(&id).await), (moved, state));
     }
-    assert_eq!(bench.inbox(crate::proto::InboxTray::NeedsYou).await.items.len(), 1);
+    assert_eq!(bench.inbox(crate::proto::InboxTray::NeedsYou).await.groups.len(), 1);
     bench.reflect(&id).await.unwrap();
     let detail = bench.detail(&id).await;
     let found = detail.item.unwrap().suggestion.unwrap();
@@ -566,4 +594,142 @@ async fn the_next_run_learns_why_a_suggestion_was_dismissed() {
     let logged = "SELECT count(*) FROM admin_logs WHERE method LIKE '%LoopsService/%'";
     assert_eq!(bench.analyses.signals.count(logged).await, 9);
     bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_session_that_is_due_for_a_touch_still_reads() {
+    let bench = Box::pin(Bench::start()).await;
+    let id = bench.create("Tests").await.unwrap();
+    let client = &bench.analyses.signals.client;
+    let earlier = crate::serve::admin_tests::SIGN_IN_WAS_EARLIER;
+    assert!(client.execute(earlier, &[]).await.unwrap() > 0);
+    let age = async || {
+        let aged = "UPDATE admin_sessions SET last_seen_at = created_at";
+        assert!(client.execute(aged, &[]).await.unwrap() > 0);
+    };
+    age().await;
+    bench.get(&id).await;
+    age().await;
+    bench.inbox(crate::proto::InboxTray::NeedsYou).await;
+    age().await;
+    bench.analyses.list().await;
+    age().await;
+    let request = crate::proto::GetProjectLoopsRequest { project_slug: "elo".to_owned() };
+    let request = bench.analyses.with_session(request);
+    let found = bench.loops.clone().get_project_loops(request).await.unwrap().into_inner();
+    assert_eq!(found.templates.len(), features::loops::templates::ALL.len());
+    bench.analyses.signals.closer.close();
+}
+
+struct Cited {
+    bench: Bench,
+    id: features::inbox::item::ItemId,
+}
+
+impl Cited {
+    async fn start(goal: &'static str) -> Self {
+        let bench = Bench::start().await;
+        let matrix = crate::serve::signals_tests::matrix(1, 3);
+        bench.analyses.signals.grafana.answer("/uid/mimir/api/v1/query_range", 200, &matrix);
+        let id = bench.create("Tests").await.unwrap();
+        let router = bench.analyses.signals.router.clone();
+        let (_, harness) = crate::serve::analyses_tests::fake("claude", move |_, token| {
+            let router = router.clone();
+            async move {
+                let own = crate::serve::analyses_tests::result_id(&router, &token).await;
+                let evidence = crate::serve::analyses_tests::evidence(&own, 1.5);
+                let mut signal =
+                    serde_json::json!({ "note": "Errors rise.", "evidence": evidence[0] });
+                if !goal.is_empty() {
+                    signal["goal"] = goal.into();
+                }
+                let signals = serde_json::json!([signal]);
+                suggested(&serde_json::json!([suggestion("Flaky", &signals, &EMPTY)]))
+            }
+        });
+        bench.run(&id).await.unwrap();
+        let run = bench.work_until_ended(&id, harness).await;
+        assert_eq!(run.rejections, [], "{run:?}");
+        let found = bench.get(&id).await.suggestions.remove(0).public_id.parse().unwrap();
+        Self { bench, id: features::inbox::item::ItemId::Suggestion(found) }
+    }
+
+    async fn plan(&self) -> sentinel::check::Plan {
+        let around = features::inbox::detail::Around {
+            config: None,
+            base_url: Some("https://garimpo.test/"),
+            can_file: true,
+        };
+        let preparing =
+            features::fixes::acts::prepare(self.bench.pool(), around, self.id.clone(), None);
+        match Box::pin(database::within(database::Budget::of(1), preparing)).await.unwrap() {
+            features::fixes::acts::PrepareOutcome::Prepared(prepared) => prepared.plan.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn check_now(&self) -> String {
+        let pool = self.bench.pool();
+        let asking = features::fixes::acts::check_now(pool, None, self.id.clone(), None);
+        let asked = Box::pin(database::within(database::Budget::of(1), asking)).await.unwrap();
+        assert_eq!(asked, features::inbox::deeds::DeedOutcome::Done);
+        let (cipher, reader) = (
+            seal::testing::cipher(),
+            garimpo::data_sources::GrafanaConnector::new(
+                garimpo::github::client::SharedTls::default(),
+            ),
+        );
+        let sources = features::fixes::Sources {
+            pool,
+            config: None,
+            eyes: None,
+            github: None,
+            signals: Some(features::signals::Garimpo { pool, cipher: &cipher, reader: &reader }),
+            integrations: None,
+        };
+        let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
+        let looking = features::fixes::watch::look_at_due(sources, || false);
+        let looked = Box::pin(database::within(budget, looking)).await.unwrap();
+        assert_eq!((looked.looked_at, looked.errors), (1, 0));
+        let sql = "SELECT string_agg(concat_ws(' ', stage, outcome, value, note), '; '
+                       ORDER BY stage) FROM fix_readings WHERE position = 0";
+        self.bench.client().query_one(sql, &[]).await.unwrap().get(0)
+    }
+}
+
+#[tokio::test]
+async fn a_cited_signal_is_measured_again_in_the_scope_it_was_cited_from() {
+    let cited = Cited::start("").await;
+    let plan = cited.plan().await;
+    let check = &plan.checks[0];
+    assert_eq!((check.before, check.comparison), (Some(1.5), sentinel::config::Comparison::Above));
+    assert!((check.threshold - 1.2).abs() < 1e-9, "{check:?}");
+    assert!(plan.notes.iter().any(|note| note.contains("lower value as better")), "{plan:?}");
+    let higher = Cited::start("higher").await;
+    let opposite = higher.plan().await;
+    assert_eq!(opposite.checks[0].comparison, sentinel::config::Comparison::Below);
+    assert!((opposite.checks[0].threshold - 1.8).abs() < 1e-9);
+    assert!(!opposite.notes.iter().any(|note| note.contains("lower value as better")));
+    higher.bench.analyses.signals.closer.close();
+
+    let pool = cited.bench.pool();
+    let opening = features::fixes::acts::open(pool, cited.id.clone(), &plan, None, None);
+    let opened = database::within(database::Budget::of(1), opening).await.unwrap();
+    assert_eq!(opened, features::fixes::acts::OpenOutcome::Opened);
+    let read = cited.check_now().await;
+    assert_eq!(read, "before found 1.5; asked found 1.5");
+
+    let change = async |sql: &str| cited.bench.client().batch_execute(sql).await.unwrap();
+    change("UPDATE project_observability SET service_names = ARRAY['elo']").await;
+    let read = cited.check_now().await;
+    assert!(
+        read.contains("asked unreadable the project's scope changed after the start"),
+        "{read}"
+    );
+    change("UPDATE project_observability SET service_names = ARRAY['elo', 'elo-signet']").await;
+    assert!(cited.check_now().await.ends_with("asked found 1.5"));
+    change("UPDATE data_sources SET enabled = false").await;
+    let read = cited.check_now().await;
+    assert!(read.contains("asked unreadable"), "{read}");
+    cited.bench.analyses.signals.closer.close();
 }

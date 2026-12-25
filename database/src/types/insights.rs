@@ -227,6 +227,9 @@ insight_sql_enum! {
     }
 }
 
+pub(crate) const FINDING_COPY_PREFIXES: [&str; 3] =
+    ["logs:sentinel:", "metrics:sentinel:", "traces:sentinel:"];
+
 #[derive(
     Debug,
     Clone,
@@ -263,6 +266,17 @@ impl InsightFingerprint {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    #[must_use]
+    pub fn copied_finding(&self) -> Option<crate::types::sentinel::SentinelFingerprint> {
+        let mut prefixes = FINDING_COPY_PREFIXES.into_iter();
+        prefixes.find_map(|prefix| self.0.strip_prefix(prefix)).and_then(|rest| rest.parse().ok())
+    }
+
+    #[must_use]
+    pub fn copies_of(finding: &crate::types::sentinel::SentinelFingerprint) -> [Self; 3] {
+        FINDING_COPY_PREFIXES.map(|prefix| Self(format!("{prefix}{finding}")))
     }
 }
 

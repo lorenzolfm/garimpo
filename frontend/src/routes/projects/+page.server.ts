@@ -1,22 +1,20 @@
 import {
-  manualRunJobs,
   PROJECTS_LIMIT,
   RUNS_FETCH_MAX,
   getDispatchInputs,
   grpcProblem,
   iso,
+  listHeldRuns,
   listProjects,
   listUndeclaredRepos,
   parseBranch,
-  parseCommit,
   parseId,
   projectMode,
-  resolveCommit,
   resolveGitHubRepoId,
-  runActor,
   runView,
   type ProjectModeName,
 } from "$lib/server/ci";
+import { handleManualRunAction } from "$lib/server/dispatch";
 import {
   DEFAULT_BRANCH_PROJECTS_MAX,
   DEFAULT_BRANCH_RUNS_MAX,
@@ -25,7 +23,7 @@ import {
   type DefaultBranchRunSummary,
 } from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { DISPATCH_INPUT_FIELD_PREFIX, type DispatchInputSpecView, type RunView } from "$lib/runs";
+import { type DispatchInputSpecView, type HeldRunCount, type RunView } from "$lib/runs";
 import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -128,10 +126,30 @@ async function loadRecentRuns(): Promise<RecentRunsResult> {
   }
 }
 
+type HeldRunCountsResult =
+  | { readonly ok: true; readonly counts: ReadonlyMap<string, number>; readonly hasMore: boolean }
+  | { readonly ok: false; readonly problem: string };
+
+async function loadHeldRunCounts(): Promise<HeldRunCountsResult> {
+  try {
+    const { runs, hasMore } = await listHeldRuns(null);
+    const counts = new Map<string, number>();
+    for (const run of runs) {
+      const projectId = run.projectId.toString();
+      counts.set(projectId, (counts.get(projectId) ?? 0) + 1);
+    }
+    return { ok: true, counts, hasMore };
+  } catch (caught) {
+    console.error("ListRuns for held runs overview failed:", caught);
+    return { ok: false, problem: grpcProblem(caught) };
+  }
+}
+
 export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:projects");
   const undeclaredState = loadUndeclaredState();
   const recentRunsPromise = loadRecentRuns();
+  const heldRunCountsPromise = loadHeldRunCounts();
 
   let projects: {
     id: string;
@@ -146,13 +164,15 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     allowForks: boolean;
     enabled: boolean;
     managedInGit: boolean;
+    holdBotPullRequests: boolean;
+    heldRuns: HeldRunCount | null;
     appInstalled: boolean;
     appVisible: boolean;
     lastRunHasX8664LinuxChecks: boolean | null;
     configSyncError: string | null;
     configSyncErrorAt: string | null;
     defaultBranchRun: DefaultBranchRunSummary | null;
-    dispatchInputs: DispatchInputSpecView[];
+    dispatchInputs: DispatchInputSpecView[] | null;
   }[] = [];
   let problem: string | null = null;
   try {
@@ -182,13 +202,15 @@ export const load: PageServerLoad = async ({ depends, url }) => {
         allowForks: project.trustPolicy?.allowForks ?? false,
         enabled: project.enabled,
         managedInGit: project.managedInGit,
+        holdBotPullRequests: project.holdBotPullRequests,
+        heldRuns: null,
         appInstalled,
         appVisible: appInstalled && githubRepoId !== null,
         lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
         configSyncError: project.configSyncError ?? null,
         configSyncErrorAt: iso(project.configSyncErrorAt),
         defaultBranchRun: null,
-        dispatchInputs: [],
+        dispatchInputs: null,
       };
     });
   } catch (caught) {
@@ -197,8 +219,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   }
 
   const DISPATCH_INPUTS_CONCURRENCY_MAX = 8;
-  const loadDispatchInputsForProjects = async (): Promise<DispatchInputSpecView[][]> => {
-    const results: DispatchInputSpecView[][] = projects.map(() => []);
+  const loadDispatchInputsForProjects = async (): Promise<(DispatchInputSpecView[] | null)[]> => {
+    const results: (DispatchInputSpecView[] | null)[] = projects.map(() => null);
     let nextIndex = 0;
     const workerCount = Math.min(DISPATCH_INPUTS_CONCURRENCY_MAX, projects.length);
     const workers = Array.from({ length: workerCount }, async () => {
@@ -225,8 +247,9 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   };
   const dispatchInputsPromise = loadDispatchInputsForProjects();
 
-  const [recentRuns, resolvedDispatchInputs] = await Promise.all([
+  const [recentRuns, heldRunCounts, resolvedDispatchInputs] = await Promise.all([
     recentRunsPromise,
+    heldRunCountsPromise,
     dispatchInputsPromise,
   ]);
   const runsProblem = recentRuns.ok ? null : recentRuns.problem;
@@ -237,8 +260,11 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   if (projects.length > 0) {
     projects = projects.map((project, index) => ({
       ...project,
+      heldRuns: heldRunCounts.ok
+        ? { count: heldRunCounts.counts.get(project.id) ?? 0, hasMore: heldRunCounts.hasMore }
+        : null,
       defaultBranchRun: matchedRuns[project.id] ?? null,
-      dispatchInputs: resolvedDispatchInputs[index] ?? [],
+      dispatchInputs: resolvedDispatchInputs[index],
     }));
   }
 
@@ -246,6 +272,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     projects,
     problem,
     runsProblem,
+    heldRunsProblem: heldRunCounts.ok ? null : heldRunCounts.problem,
     undeclaredState:
       url.searchParams.get("discovery") === "wait" ? await undeclaredState : undeclaredState,
   };
@@ -263,37 +290,6 @@ type UpsertValues = {
   createOnly: boolean;
 };
 
-type RunValues = {
-  branch: string;
-  sha: string;
-  inputs?: Record<string, string>;
-};
-
-function collectDispatchInputs(form: FormData): Record<string, string> {
-  const inputs: Record<string, string> = {};
-  for (const [key, value] of form.entries()) {
-    if (!key.startsWith(DISPATCH_INPUT_FIELD_PREFIX) || typeof value !== "string") {
-      continue;
-    }
-    const name = key.slice(DISPATCH_INPUT_FIELD_PREFIX.length);
-    if (name.length > 0) {
-      inputs[name] = value;
-    }
-  }
-  return inputs;
-}
-
-type RunSubmission = { projectId: string; values: RunValues };
-
-function runFail(status: number, submission: RunSubmission | null, problem: string) {
-  return fail(status, {
-    action: "run" as const,
-    ...(submission ?? { projectId: null, values: null }),
-    advancedNeeded: false,
-    problem,
-  });
-}
-
 function upsertFail(status: number, values: UpsertValues, problem: string, advancedNeeded = false) {
   return fail(status, {
     action: "upsert" as const,
@@ -310,97 +306,7 @@ function text(form: FormData, name: string): string {
 }
 
 export const actions: Actions = {
-  run: async ({ request }) => {
-    const form = await request.formData();
-    const projectId = parseId(text(form, "projectId"));
-    if (projectId === null) {
-      return runFail(400, null, "Choose a project before starting a run.");
-    }
-    const inputs = collectDispatchInputs(form);
-    const values: RunValues =
-      Object.keys(inputs).length > 0
-        ? { branch: text(form, "branch"), sha: text(form, "sha"), inputs }
-        : { branch: text(form, "branch"), sha: text(form, "sha") };
-    const submission: RunSubmission = {
-      projectId: projectId.toString(),
-      values,
-    };
-    const branch = parseBranch(submission.values.branch);
-    if (branch === null) {
-      return runFail(
-        400,
-        submission,
-        "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, " +
-          "or slashes, without '..' or leading/trailing slashes).",
-      );
-    }
-    const pasted = submission.values.sha.trim();
-    let projects;
-    try {
-      projects = await listProjects();
-    } catch (caught) {
-      console.error("ListProjects before TriggerRun failed:", caught);
-      return runFail(502, submission, grpcProblem(caught));
-    }
-    const project = projects.find((candidate) => candidate.id === projectId);
-    if (project === undefined) {
-      return runFail(404, null, "That project could not be found. Refresh the page and try again.");
-    }
-    if (project.installationId === undefined || project.githubRepoId === undefined) {
-      return runFail(
-        400,
-        submission,
-        `GitHub App cannot see ${project.githubOwner}/${project.githubRepo}; ` +
-          "grant App access to run builds.",
-      );
-    }
-    let headSha: string;
-    if (pasted.length > 0) {
-      const parsed = parseCommit(pasted);
-      if (parsed === null) {
-        return runFail(
-          400,
-          submission,
-          "Enter a full 40-character hexadecimal commit SHA, " +
-            "or leave the commit field blank to use the latest commit on the branch.",
-        );
-      }
-      headSha = parsed;
-    } else {
-      const resolved = await resolveCommit(project, branch);
-      if (!resolved.ok) {
-        return runFail(502, submission, resolved.problem);
-      }
-      headSha = resolved.sha;
-    }
-    let runId: string;
-    try {
-      const client = control();
-      const response = await unary(client, client.triggerRun, {
-        projectId,
-        trigger: { oneofKind: "manual", manual: { inputs } },
-        refName: `refs/heads/${branch}`,
-        headSha,
-        actor: runActor(),
-        jobs: manualRunJobs(project),
-      });
-      if (response.run === undefined) {
-        console.error("TriggerRun returned no run in response");
-        return runFail(
-          502,
-          submission,
-          "The run could not be started because the control plane returned " +
-            "an incomplete response. Please try again.",
-        );
-      }
-      runId = response.run.id.toString();
-    } catch (caught) {
-      console.error("TriggerRun failed:", caught);
-      const error = describeGrpcError(caught, { service: "control" });
-      return runFail(grpcStatusToHttp(error.code), submission, error.message);
-    }
-    redirect(303, `/runs/${runId}`);
-  },
+  run: async ({ request }) => handleManualRunAction(request),
 
   upsert: async ({ request }) => {
     const form = await request.formData();

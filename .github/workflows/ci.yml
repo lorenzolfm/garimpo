@@ -480,7 +480,8 @@ jobs:
           deploy_worker=false
           deploy_analyst=false
           if [[ "$status" != "behind" ]]; then
-            worker_inputs='^(worker|runner|artifacts|project_config|proto_build|proto)/'
+            worker_inputs='^(worker|runner|artifacts|json_logging|nix_cache_core'
+            worker_inputs+='|project_config|proto_build|proto)/'
             worker_inputs+="|^($build_files|nix/worker-image\.nix)\$"
             if needs_deploy garimpo-worker apps/garimpo/worker.yaml "$worker_inputs"; then
               deploy_worker=true
@@ -499,13 +500,14 @@ jobs:
             echo "deploy_analyst=$deploy_analyst"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Deploy through a homelab pull request
+      - name: Deploy to homelab
         if: >-
           ${{ steps.compare.outputs.deploy_app == 'true'
           || steps.compare.outputs.deploy_worker == 'true'
           || steps.compare.outputs.deploy_analyst == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          HOMELAB_DEPLOY_KEY: ${{ secrets.HOMELAB_DEPLOY_KEY }}
           DEPLOY_APP: ${{ steps.compare.outputs.deploy_app }}
           DEPLOY_WORKER: ${{ steps.compare.outputs.deploy_worker }}
           DEPLOY_ANALYST: ${{ steps.compare.outputs.deploy_analyst }}

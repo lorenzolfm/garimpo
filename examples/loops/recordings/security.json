@@ -1,0 +1,1082 @@
+{
+  "answer": {
+    "suggestions": [
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** fix RUSTSEC-2099-0001 and stop CI from hiding audit failures.\n\n**Start:** the `audit` job log, which shows `panparser 0.3.1 <- coupons <- panfold`.\n\n- Upgrade panparser to 0.3.4 or later. If `coupons` pins the old version, update that too.\n- Remove `|| true` from the audit command.\n- For any future exception, ignore one advisory by id, with a reason and a date.\n\n**Done when:** `cargo audit` reports no vulnerability, a failing audit fails the run, and coupon tests pass.",
+            "impact": "Removes the known flaw, and the next advisory will be noticed.",
+            "risk": "The upgrade may change how coupons are read. A new advisory will turn CI red until handled.",
+            "risk_level": "low",
+            "scope": "Cargo.lock, possibly the coupons dependency, and the CI audit step. Small.",
+            "summary": "Upgrade panparser to 0.3.4 or later and remove \"|| true\" from the audit step.",
+            "title": "Upgrade and let the audit fail CI"
+          },
+          {
+            "brief": "**Goal:** make RUSTSEC-2099-0001 harder to reach.\n\n**Start:** the coupon code in `src/cart/coupon.rs` and its callers of `coupons`.\n\n- Accept only the length and characters real coupons use.\n- Refuse everything else before parsing.\n- Set a date to upgrade panparser to 0.3.4 or later.\n\n**Done when:** tests show that unexpected input never reaches the parser and real coupons such as PAN10 still work.",
+            "impact": "Makes the flaw harder to reach, but doesn't remove it.",
+            "risk": "The check may miss a bad input, or refuse a real coupon.",
+            "risk_level": "medium",
+            "scope": "Coupon input handling and tests. Small.",
+            "summary": "Check coupon input for length and allowed characters before it reaches the library, until the upgrade is possible.",
+            "title": "Limit what reaches the parser"
+          },
+          {
+            "brief": "**Goal:** record a time-limited exception.\n\n- Ignore only RUSTSEC-2099-0001, with the reason and the date 2027-01-06.\n- Remove `|| true` from the audit command.\n\n**Done when:** the audit passes with that one exception and fails on any other advisory.",
+            "impact": "The flaw stays, but it is a recorded decision.",
+            "risk": "A high-severity flaw stays in code that handles shopper input.",
+            "risk_level": "high",
+            "scope": "Audit settings. Very small.",
+            "summary": "Ignore this one advisory with a written reason and look again on 6 January 2027. Remove \"|| true\" so other advisories still fail.",
+            "title": "Accept it until a set date"
+          }
+        ],
+        "pages": [],
+        "problem": "The audit reports RUSTSEC-2099-0001 (8.1, high) in panparser 0.3.1, which panfold uses through its coupons code. It reads past the end of a buffer. The job still shows as passed because a failing audit is ignored with \"|| true\". I saw this on 16 December and again on 22 December. Shoppers and the shop are exposed, and nobody is warned by CI.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "22 December: the audit job log shows RUSTSEC-2099-0001 and ignores the failure.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000024"
+          },
+          {
+            "note": "16 December: the same advisory, also ignored.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000001"
+          }
+        ],
+        "signals": [],
+        "title": "Known high-severity flaw in the coupon library"
+      },
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** make password guessing slow and visible.\n\n**Start:** the sign-in code and `panfold_sign_ins_total{outcome}`. First check what limits already exist; I couldn't see the code.\n\n- Limit failures per account and overall, not only per address.\n- Alert when refused sign-ins go far above normal (2 to 3 an hour).\n- Review accounts that signed in successfully on 22 December, 06:00 to 12:00 UTC. Reset sessions or passwords if any look wrong.\n- Refusal logs include the client address, which is personal data. Decide how long to keep it, or shorten it.\n\n**Done when:** a test shows repeated failures are slowed, the alert has been tried, and the review is written down.",
+            "impact": "Makes guessing much slower and tells you when it happens.",
+            "risk": "Limits that are too strict can lock out real shoppers. Limits by address alone are easy to get around.",
+            "risk_level": "medium",
+            "scope": "Sign-in handling, logging and an alert rule. Medium.",
+            "summary": "Slow down repeated failures per account and across the whole site, add an alert, and review sign-ins from that period.",
+            "title": "Limit attempts and alert"
+          },
+          {
+            "brief": "**Goal:** let people buy without an account.\n\n**Start:** the checkout page, which says \"Create an account to continue\". Version 1.43.0 logged \"checkout asks for an account first\".\n\n- Make the account optional, offered after payment.\n- Keep order lookup safe for guests.\n- Still review 22 December and protect existing accounts.\n- Write in plain English and natural Brazilian Portuguese with \"você\".\n\n**Done when:** a purchase works with no password, on a phone, in both languages.",
+            "impact": "Fewer passwords to guess or lose over time. It also suits people who buy once.",
+            "risk": "Existing accounts are still open to guessing until limits are added.",
+            "risk_level": "medium",
+            "scope": "Checkout page and order handling. Large.",
+            "summary": "Offer guest checkout, so new buyers don't create a password at all.",
+            "title": "Stop requiring an account to buy"
+          },
+          {
+            "brief": "**Goal:** know when it happens again.\n\n- Alert on refused sign-ins far above 2 to 3 an hour.\n- Record the decision and the review date, 2027-01-06.\n- Review successful sign-ins from 22 December, 06:00 to 12:00 UTC.\n\n**Done when:** the alert is tested and the note is saved.",
+            "impact": "You would notice another burst but not slow it.",
+            "risk": "Accounts can be taken over before anyone reacts.",
+            "risk_level": "high",
+            "scope": "One alert rule. Small.",
+            "summary": "Add only an alert, note why, and look again on 6 January 2027.",
+            "title": "Accept for now, and watch"
+          }
+        ],
+        "pages": [],
+        "problem": "On 22 December, from about 06:00 to 12:00 UTC, refused sign-ins rose from 2 or 3 an hour to as many as 2,280, about 11,000 in all. Log lines from that time show \"wrong password\" from several addresses taking turns. The logs hold far fewer lines than the metric counts. Accepted sign-ins showed no clear rise, but that doesn't rule out some accounts being entered. It has stopped, and it could come back.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [
+          {
+            "evidence": {
+              "measure": "max",
+              "result_id": "01a2a29d-7192-7a47-9f28-c45e1f40fc41",
+              "series": [
+                {
+                  "name": "outcome",
+                  "value": "refused"
+                }
+              ],
+              "value": 2280
+            },
+            "note": "Refused sign-ins peaked at 2,280 in one hour, against a usual 2 or 3."
+          }
+        ],
+        "title": "Burst of refused sign-ins suggests password guessing"
+      },
+      {
+        "comparison": [],
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "**Goal:** no panic on any coupon text, and tested discount rules.\n\n**Start:** `src/cart/coupon.rs:141` (the panic says `byte index 7 is not a char boundary`) and the crash file saved by the `fuzz:parse_coupon` job. Missed mutants include lines 97, 104 and 131.\n\n- Handle non-ASCII text safely; Portuguese speakers may type accents.\n- Add the crash file as a regression test.\n- Test the discount amount, the limit check and stacking.\n\n**Done when:** fuzzing no longer crashes and those mutants are caught.",
+            "impact": "Removes the crash and protects discounts from silent mistakes.",
+            "risk": "New tests may show that current discount behaviour is wrong and needs a decision.",
+            "risk_level": "low",
+            "scope": "src/cart/coupon.rs and its tests. Small to medium.",
+            "summary": "Return a normal \"invalid coupon\" answer for bad text, keep the crash case as a test, and add tests for the discount rules.",
+            "title": "Fix the panic and test the rules"
+          },
+          {
+            "brief": "**Goal:** stop unexpected text before `parse_coupon`.\n\n- Find every caller of the parser.\n- Allow only the real coupon format and answer \"invalid coupon\" otherwise.\n\n**Done when:** the saved crash input is refused by a test on every path.",
+            "impact": "Makes the crash hard to reach, but the weak code and tests remain.",
+            "risk": "Another path to the parser could skip the check.",
+            "risk_level": "medium",
+            "scope": "Input check and tests. Small.",
+            "summary": "Allow only the characters and length real coupons use, before the parser runs.",
+            "title": "Restrict coupon text at the door"
+          },
+          {
+            "brief": "**Goal:** make an informed exception.\n\n- Confirm with a test that the panic fails only its own request and leaks no database connection.\n- Record the reason and the date 2027-01-06.\n\n**Done when:** the test result and note are saved. If more than one request is affected, fix it now.",
+            "impact": "No change for shoppers.",
+            "risk": "The crash and untested discount rules stay.",
+            "risk_level": "medium",
+            "scope": "A short check and a note. Very small.",
+            "summary": "Leave it, after checking that a panic only fails that one request, and look again on 6 January 2027.",
+            "title": "Accept it until a set date"
+          }
+        ],
+        "pages": [],
+        "problem": "The fuzz job for parse_coupon crashed on 21 and 22 December: the code panics on some text at src/cart/coupon.rs:141. A mutation run on 22 December also found that 28 of 31 missed mutants are in that file, including discount and stacking checks. So a mistake in discount rules could slip through tests.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "22 December: fuzz:parse_coupon panicked and saved a crash file.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000031"
+          },
+          {
+            "note": "21 December: the same fuzz job crashed.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000021"
+          },
+          {
+            "note": "Mutation run: 31 missed, 28 of them in coupon.rs.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000032"
+          }
+        ],
+        "signals": [],
+        "title": "Coupon reader crashes, and coupon rules are weakly tested"
+      },
+      {
+        "comparison": [],
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "**Goal:** send security headers on all pages.\n\n**Start:** wherever responses for `/` and `/checkout.html` are served.\n\n- Add `X-Content-Type-Options: nosniff`, a `Referrer-Policy`, and `frame-ancestors`.\n- Add HSTS with a short max-age first, then raise it.\n- Start CSP as report-only, fix what it reports, then enforce.\n- Also check how the card number is sent. It is safer if a payment provider collects it.\n\n**Done when:** both pages send the headers and a purchase still works on a phone.",
+            "impact": "Protects against framing, downgrade to plain HTTP and some injected scripts.",
+            "risk": "A strict policy can break scripts or payment pieces. HSTS is hard to undo quickly.",
+            "risk_level": "medium",
+            "scope": "Server or proxy settings. Small to medium.",
+            "summary": "Set the headers on every response, and enforce the content policy after a short trial.",
+            "title": "Add all the headers, with CSP in report mode first"
+          },
+          {
+            "brief": "**Goal:** close the easy gaps.\n\n- Add `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin` and `X-Frame-Options: DENY` (or `frame-ancestors 'none'`).\n- Set 2027-01-06 to decide on CSP and HSTS.\n\n**Done when:** both pages send these three.",
+            "impact": "Quick gain, with less protection.",
+            "risk": "Script injection and HTTPS downgrade protections stay missing.",
+            "risk_level": "low",
+            "scope": "Server or proxy settings. Small.",
+            "summary": "Set nosniff, Referrer-Policy and framing protection now, and leave CSP and HSTS for later.",
+            "title": "Add only the low-risk headers"
+          },
+          {
+            "brief": "**Goal:** record the exception.\n\n- Note the five missing headers, the reason, and the review date 2027-01-06.\n\n**Done when:** the note is saved.",
+            "impact": "No change.",
+            "risk": "The checkout stays without these protections.",
+            "risk_level": "medium",
+            "scope": "A note. Very small.",
+            "summary": "Record why the headers can wait and look again on 6 January 2027.",
+            "title": "Accept it until a set date"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f49",
+            "measure": null,
+            "note": "Checkout has no Content-Security-Policy.",
+            "page": 1,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f50",
+            "measure": null,
+            "note": "Checkout has no Strict-Transport-Security.",
+            "page": 1,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f51",
+            "measure": null,
+            "note": "Checkout has no X-Content-Type-Options.",
+            "page": 1,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f52",
+            "measure": null,
+            "note": "Checkout has no Referrer-Policy.",
+            "page": 1,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f53",
+            "measure": null,
+            "note": "Checkout can be framed by other sites.",
+            "page": 1,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f26",
+            "measure": null,
+            "note": "Home has no Content-Security-Policy.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f27",
+            "measure": null,
+            "note": "Home has no Strict-Transport-Security.",
+            "page": 0,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "Home and checkout send no Content-Security-Policy, Strict-Transport-Security, X-Content-Type-Options, Referrer-Policy or framing protection. The checkout page asks for a password and a card number, so shoppers have less protection if something else goes wrong.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [],
+        "title": "Shop pages lack basic security headers"
+      }
+    ],
+    "summary": "I found four things worth your time. Fix the vulnerable coupon library first, then slow down password guessing. After those come the coupon crash and the missing security headers. A keyword search of the last 7 days of logs for secrets, cards and emails matched nothing, though that doesn't prove there are none.\n\nOne urgent problem is outside security: checkout is failing with \"no free database connection\". About 296 checkout requests returned a 500 in each of the last two days, compared with about 5 a day before. Please have someone look at it today."
+  },
+  "calls": [
+    {
+      "arguments": {
+        "project": "panfold"
+      },
+      "result_id": null,
+      "tool": "get_project_observability"
+    },
+    {
+      "arguments": {
+        "limit": 30,
+        "project": "panfold"
+      },
+      "result_id": null,
+      "tool": "list_runs"
+    },
+    {
+      "arguments": {
+        "signal": "metrics",
+        "window_seconds": 604800
+      },
+      "result_id": null,
+      "tool": "list_signals"
+    },
+    {
+      "arguments": {
+        "signal": "logs",
+        "window_seconds": 604800
+      },
+      "result_id": null,
+      "tool": "list_signals"
+    },
+    {
+      "arguments": {
+        "limit": 200,
+        "window_seconds": 604800
+      },
+      "result_id": "01a2a29d-6466-7eb8-b5db-e749ccd37d34",
+      "tool": "query_logs"
+    },
+    {
+      "arguments": {
+        "limit": 200,
+        "pipeline": "|= \"sign-in\"",
+        "window_seconds": 604800
+      },
+      "result_id": "01a2a29d-6d22-7419-a302-cc1a6b5f13e2",
+      "tool": "query_logs"
+    },
+    {
+      "arguments": {
+        "limit": 200,
+        "pipeline": "!= \"sign-in refused\" != \"search answered\" != \"no free database connection\" != \"image resize finished\"",
+        "window_seconds": 604800
+      },
+      "result_id": "01a2a29d-6f97-7d9b-948e-57e07e3c42ac",
+      "tool": "query_logs"
+    },
+    {
+      "arguments": {
+        "query": "sum by (outcome) (increase(panfold_sign_ins_total[1h]))",
+        "step_seconds": 3600,
+        "window_seconds": 604800
+      },
+      "result_id": "01a2a29d-7192-7a47-9f28-c45e1f40fc41",
+      "tool": "query_metrics"
+    },
+    {
+      "arguments": {
+        "limit": 50,
+        "query": "sum by (route, status) (increase(http_server_requests_total[1d]))",
+        "step_seconds": 86400,
+        "window_seconds": 604800
+      },
+      "result_id": "01a2a29d-7459-7f8a-92a1-f2342b53f17b",
+      "tool": "query_metrics"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000032"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000031"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000024"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000020"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000241"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000031"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000204"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000242"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000032",
+        "tail_bytes": 8000
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000021"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "limit": 200,
+        "pipeline": "|~ \"(?i)(password=|token|secret|authorization|cookie|card|email|@)\"",
+        "window_seconds": 604800
+      },
+      "result_id": "01a2a29d-944a-7316-a1ce-0c3b13976d0b",
+      "tool": "query_logs"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000011"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    }
+  ],
+  "drawn": [],
+  "input_tokens": 278400,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "Shop pages lack basic security headers",
+      "Coupon reader crashes, and coupon rules are weakly tested",
+      "Burst of refused sign-ins suggests password guessing",
+      "Known high-severity flaw in the coupon library"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 9146,
+  "pages": [
+    {
+      "about": "title: Home\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/pan-3.svg: Image, 26 ms, 0 KB\n- https://shop.example/app.js: Script, 24 ms, 586 KB\n- https://shop.example/: Document, 16 ms, 1 KB\n- https://shop.example/pan-2.svg: Image, 13 ms, 0 KB\n- https://shop.example/pan-1.svg: Image, 13 ms, 0 KB\n- https://shop.example/shop.css: Stylesheet, 12 ms, 1 KB\n",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          ".hint:nth-child(4) <p class=\"hint\">A new paradigm for the modern kitchen journey.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".button <a class=\"button\" href=\"/search.html\">Click here</a>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Shipping and returns are explained after checkout.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-1.svg\"] <img src=\"/pan-1.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-2.svg\"] <img src=\"/pan-2.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-3.svg\"] <img src=\"/pan-3.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "link-name",
+          ".bar > a[href$=\"search.html\"] <a href=\"/search.html\"><svg width=\"18\" height=\"18\"><circle cx=\"8\" cy=\"8\" r=\"6\"></circle></svg></a>",
+          "Links must have discernible text (WCAG 2.4.4, 4.1.2, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "meta-viewport",
+          "meta[name=\"viewport\"] <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\">",
+          "Zooming and scaling must not be disabled (WCAG 1.4.4, critical, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "zoom",
+          "<meta name=\"viewport\">",
+          "blocks zoom (WCAG 1.4.4 AA)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "headings",
+          "<h3> \"Loved by cooks\"",
+          "follows an h1 (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a.button> \"Click here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a> \"here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "10% off your first cart with PAN10"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Reimagining the synergy of heat and home"
+        ],
+        [
+          "element",
+          "seen",
+          "<h3>",
+          "Loved by cooks"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.021
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          308.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          308.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          288.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          16.0
+        ],
+        [
+          "desktop",
+          "requests",
+          7.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          586.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.055
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          220.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          220.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          206.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          4.0
+        ],
+        [
+          "mobile",
+          "requests",
+          6.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          586.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/"
+    },
+    {
+      "about": "title: Checkout\ndescription: none\nlanguage: none\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/checkout.html: Document, 109 ms, 1 KB\n- https://shop.example/shop.css: Stylesheet, 2 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 2 ms, 0 KB\n",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          "p:nth-child(3) <p class=\"hint\">Fields in red are required.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Error 412 may appear if the form is not valid.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "html-has-lang",
+          "html <html>",
+          "<html> element must have a lang attribute (WCAG 3.1.1, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "language",
+          "<html>",
+          "names no language (WCAG 3.1.1 A)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Create an account to continue"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Fields in red are required."
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Full name"
+        ],
+        [
+          "element",
+          "seen",
+          "<button>",
+          "Proceed"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          144.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          144.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          139.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          110.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          28.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          28.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          19.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/checkout.html"
+    }
+  ],
+  "template": "security",
+  "upstream": [
+    {
+      "body": "{\"status\":\"success\",\"data\":[\"ALERTS\",\"http_server_request_duration_seconds_bucket\",\"http_server_request_duration_seconds_count\",\"http_server_requests_total\",\"panfold_checkout_steps_total\",\"panfold_cpu_ratio\",\"panfold_database_connections_in_use\",\"panfold_database_connections_max\",\"panfold_sign_ins_total\",\"panfold_visits_total\"]}",
+      "end": 1798024552,
+      "key": "mimir/api/v1/label/__name__/values 604800 {\"match%5B%5D\":\"{job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\"}\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":[{\"__name__\":\"ALERTS\",\"job\":\"default/panfold\",\"alertname\":\"PanfoldCpuHigh\",\"alertstate\":\"firing\",\"severity\":\"page\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"account\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"basket\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"paid\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"payment\"},{\"__name__\":\"panfold_cpu_ratio\",\"job\":\"default/panfold\"},{\"__name__\":\"panfold_database_connections_in_use\",\"job\":\"default/panfold\"},{\"__name__\":\"panfold_database_connections_max\",\"job\":\"default/panfold\"},{\"__name__\":\"panfold_sign_ins_total\",\"job\":\"default/panfold\",\"outcome\":\"accepted\"},{\"__name__\":\"panfold_sign_ins_total\",\"job\":\"default/panfold\",\"outcome\":\"refused\"},{\"__name__\":\"panfold_visits_total\",\"job\":\"default/panfold\",\"returning\":\"false\"},{\"__name__\":\"panfold_visits_total\",\"job\":\"default/panfold\",\"returning\":\"true\"}]}",
+      "end": 1798024552,
+      "key": "mimir/api/v1/series 604800 {\"limit\":\"5000\",\"match%5B%5D\":\"{job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=~\\\"ALERTS|http_server_request_duration_seconds_bucket|http_server_request_duration_seconds_count|http_server_requests_total|panfold_checkout_steps_total|panfold_cpu_ratio|panfold_database_connections_in_use|panfold_database_connections_max|panfold_sign_ins_total|panfold_visits_total\\\"}\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\": {}}",
+      "end": 0,
+      "key": "mimir/api/v1/metadata 0 {\"limit_per_metric\":\"1\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":[{\"namespace\":\"default\",\"service_name\":\"panfold\"}]}\n",
+      "end": 1798024553,
+      "key": "loki/loki/api/v1/series 604800 {\"match%5B%5D\":\"{namespace=\\\"default\\\", service_name=~\\\"panfold\\\"}\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[{\"stream\":{\"detected_level\":\"error\",\"namespace\":\"default\",\"service_name\":\"panfold\"},\"values\":[[\"1797976960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797976660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797976360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797976060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797975760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797975460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797975160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797974860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797974560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797974260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797973960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797973660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797973360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797973060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797972760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797972460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797972160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797971860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797971560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797971260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797970960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797970660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797970360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797970060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797969760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797969460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797969160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797968860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797968560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797968260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797967960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797967660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797967360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797967060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797966760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797966460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797966160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797965860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797965560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797965260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797964960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797964660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797964360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797964060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797963760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797963460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797963160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797962860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797962560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797962260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797961960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797961660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797961360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797961060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797960760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797960460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797960160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797959860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797959560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797959260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797958960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797958660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797958360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797958060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797957760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797957460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797957160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797956860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797956560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797956260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797955960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797955660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797955360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797955060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797954760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797954460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797954160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797953860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797953560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797953260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797952960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797952660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797952360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797952060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797951760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797951460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797951160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797950860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797950560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797950260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797949960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797949660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797949360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797949060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797948760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797948460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797948160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797947860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797947560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797947260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797946960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797946660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797946360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797946060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797945760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797945460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797945160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797944860000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797944560000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797944260000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797943960000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797943660000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797943360000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797943060000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797942760000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797942460000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"],[\"1797942160000000000\",\"level=error msg=\\\"checkout failed\\\" route=/api/checkout error=\\\"no free database connection after 5 s\\\" in_use=20 max=20\"]]},{\"stream\":{\"detected_level\":\"info\",\"namespace\":\"default\",\"service_name\":\"panfold\"},\"values\":[[\"1798020759000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1798017159000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1798013559000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1798009959000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1798006359000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1798002759000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797999159000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797995559000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797991959000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797988359000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797984759000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797981159000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797977559000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797973959000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797970359000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797966761000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797966759000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797966461000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797966161000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797965861000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797965561000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797965261000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797964961000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797964661000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797964361000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797964061000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797963761000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797963461000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797963161000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797963159000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797962861000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797962561000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797962261000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797961961000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797961661000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797961361000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797961061000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797960761000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797960461000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797960161000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797959861000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797959561000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797959559000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797959261000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797958961000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797958661000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797958361000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797958061000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797957761000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797957461000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797957161000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797956861000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797956561000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797956261000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797955961000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797955959000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797955661000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797955361000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797955061000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797954761000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797954461000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797954161000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797953861000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797953561000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797953261000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797952961000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797952661000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797952361000000000\",\"level=info msg=\\\"image resize finished\\\" note=\\\"expected at the peak\\\"\"],[\"1797952359000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797948759000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797945159000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797941559000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"],[\"1797937959000000000\",\"level=info msg=\\\"search answered\\\" rows_read=48213 ms=2310\"]]},{\"stream\":{\"detected_level\":\"warn\",\"namespace\":\"default\",\"service_name\":\"panfold\"},\"values\":[[\"1797937667000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797937666000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797937665000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797937664000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797937663000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797937662000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797937367000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797937366000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797937365000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797937364000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797937363000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"]]}],\"stats\":{\"summary\":{\"bytesProcessedPerSecond\":35956511,\"linesProcessedPerSecond\":285296,\"totalBytesProcessed\":3531924,\"totalLinesProcessed\":28024,\"execTime\":0.098228,\"queueTime\":0.013946,\"subqueries\":0,\"totalEntriesReturned\":201,\"splits\":25,\"shards\":25,\"totalPostFilterLines\":28024,\"totalStructuredMetadataBytesProcessed\":840720},\"querier\":{\"store\":{\"totalChunksRef\":22,\"totalChunksDownloaded\":22,\"chunksDownloadTime\":2092644,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":3087856,\"decompressedLines\":24518,\"compressedBytes\":190190,\"totalDuplicates\":0,\"postFilterLines\":24518,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":735540},\"chunkRefsFetchTime\":2195472,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"querierExecTime\":0.117939},\"ingester\":{\"totalReached\":4,\"totalChunksMatched\":0,\"totalBatches\":6,\"totalLinesSent\":2,\"store\":{\"totalChunksRef\":3,\"totalChunksDownloaded\":3,\"chunksDownloadTime\":241890,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":444068,\"decompressedLines\":3506,\"compressedBytes\":25935,\"totalDuplicates\":0,\"postFilterLines\":3506,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":105180},\"chunkRefsFetchTime\":275942,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"recvWaitTime\":0.005823},\"cache\":{\"chunk\":{\"entriesFound\":22,\"entriesRequested\":22,\"entriesStored\":0,\"bytesReceived\":197714,\"bytesSent\":0,\"requests\":44,\"downloadTime\":156081,\"queryLengthServed\":0},\"index\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"result\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"statsResult\":{\"entriesFound\":25,\"entriesRequested\":25,\"entriesStored\":0,\"bytesReceived\":5225,\"bytesSent\":0,\"requests\":25,\"downloadTime\":145880,\"queryLengthServed\":87119000000000},\"volumeResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"seriesResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"labelResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"instantMetricResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0}},\"index\":{\"totalChunks\":0,\"postFilterChunks\":0,\"shardsDuration\":0,\"usedBloomFilters\":false,\"totalStreams\":0,\"chunkRefsLookupTime\":0,\"bloomFilterTime\":0}}}}\n",
+      "end": 1798024553,
+      "key": "loki/loki/api/v1/query_range 604800 {\"direction\":\"backward\",\"limit\":\"201\",\"query\":\"{namespace=\\\"default\\\", service_name=~\\\"panfold\\\"}\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[{\"stream\":{\"detected_level\":\"warn\",\"namespace\":\"default\",\"service_name\":\"panfold\"},\"values\":[[\"1797937667000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797937666000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797937665000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797937664000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797937663000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797937662000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797937367000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797937366000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797937365000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797937364000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797937363000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797937362000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797937067000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797937066000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797937065000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797937064000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797937063000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797937062000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797936767000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797936766000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797936765000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797936764000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797936763000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797936762000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797936467000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797936466000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797936465000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797936464000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797936463000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797936462000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797936167000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797936166000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797936165000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797936164000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797936163000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797936162000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797935867000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797935866000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797935865000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797935864000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797935863000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797935862000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797935567000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797935566000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797935565000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797935564000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797935563000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797935562000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797935267000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797935266000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797935265000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797935264000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797935263000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797935262000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797934967000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797934966000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797934965000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797934964000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797934963000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797934962000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797934667000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797934666000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797934665000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797934664000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797934663000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797934662000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797934367000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797934366000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797934365000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797934364000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797934363000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797934362000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797934067000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797934066000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797934065000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797934064000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797934063000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797934062000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797933767000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797933766000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797933765000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797933764000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797933763000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797933762000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797933467000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797933466000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797933465000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797933464000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797933463000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797933462000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797933167000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797933166000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797933165000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797933164000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797933163000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797933162000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797932867000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797932866000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797932865000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797932864000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797932863000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797932862000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797932567000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797932566000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797932565000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797932564000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797932563000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797932562000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797932267000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797932266000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797932265000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797932264000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797932263000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797932262000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797931967000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797931966000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797931965000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797931964000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797931963000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797931962000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797931667000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797931666000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797931665000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797931664000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797931663000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797931662000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797931367000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797931366000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797931365000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797931364000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797931363000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797931362000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797931067000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797931066000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797931065000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797931064000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797931063000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797931062000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797930767000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797930766000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797930765000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797930764000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797930763000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797930762000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797930467000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797930466000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797930465000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797930464000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797930463000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797930462000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797930167000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797930166000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797930165000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797930164000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797930163000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797930162000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797929867000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797929866000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797929865000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797929864000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797929863000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797929862000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797929567000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797929566000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797929565000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797929564000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797929563000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797929562000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797929267000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797929266000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797929265000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797929264000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797929263000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797929262000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797928967000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797928966000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797928965000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797928964000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797928963000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797928962000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797928667000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797928666000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797928665000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797928664000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797928663000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797928662000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797928367000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797928366000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797928365000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797928364000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797928363000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797928362000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797928067000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797928066000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797928065000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"],[\"1797928064000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.2\"],[\"1797928063000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.1\"],[\"1797928062000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.0\"],[\"1797927767000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.5\"],[\"1797927766000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.4\"],[\"1797927765000000000\",\"level=warn msg=\\\"sign-in refused\\\" reason=\\\"wrong password\\\" client=203.0.113.3\"]]}],\"stats\":{\"summary\":{\"bytesProcessedPerSecond\":34313203,\"linesProcessedPerSecond\":271612,\"totalBytesProcessed\":4031231,\"totalLinesProcessed\":31910,\"execTime\":0.117483,\"queueTime\":0.508078,\"subqueries\":0,\"totalEntriesReturned\":201,\"splits\":28,\"shards\":28,\"totalPostFilterLines\":9495,\"totalStructuredMetadataBytesProcessed\":957300},\"querier\":{\"store\":{\"totalChunksRef\":25,\"totalChunksDownloaded\":25,\"chunksDownloadTime\":1476531,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":3587057,\"decompressedLines\":28403,\"compressedBytes\":216125,\"totalDuplicates\":0,\"postFilterLines\":8451,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":852090},\"chunkRefsFetchTime\":5754173,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"querierExecTime\":0.839193},\"ingester\":{\"totalReached\":4,\"totalChunksMatched\":0,\"totalBatches\":4,\"totalLinesSent\":0,\"store\":{\"totalChunksRef\":3,\"totalChunksDownloaded\":3,\"chunksDownloadTime\":2984656,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":444174,\"decompressedLines\":3507,\"compressedBytes\":25935,\"totalDuplicates\":0,\"postFilterLines\":1044,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":105210},\"chunkRefsFetchTime\":1115242,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"recvWaitTime\":0.041116},\"cache\":{\"chunk\":{\"entriesFound\":25,\"entriesRequested\":25,\"entriesStored\":0,\"bytesReceived\":224675,\"bytesSent\":0,\"requests\":50,\"downloadTime\":106320,\"queryLengthServed\":0},\"index\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"result\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"statsResult\":{\"entriesFound\":28,\"entriesRequested\":28,\"entriesStored\":0,\"bytesReceived\":5852,\"bytesSent\":0,\"requests\":28,\"downloadTime\":72750,\"queryLengthServed\":98009000000000},\"volumeResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"seriesResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"labelResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"instantMetricResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0}},\"index\":{\"totalChunks\":0,\"postFilterChunks\":0,\"shardsDuration\":0,\"usedBloomFilters\":false,\"totalStreams\":0,\"chunkRefsLookupTime\":0,\"bloomFilterTime\":0}}}}\n",
+      "end": 1798024555,
+      "key": "loki/loki/api/v1/query_range 604800 {\"direction\":\"backward\",\"limit\":\"201\",\"query\":\"{namespace=\\\"default\\\", service_name=~\\\"panfold\\\"} |= \\\"sign-in\\\"\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[{\"stream\":{\"detected_level\":\"info\",\"namespace\":\"default\",\"service_name\":\"panfold\"},\"values\":[[\"1797851258000000000\",\"level=info msg=\\\"started\\\" version=1.44.0 change=\\\"stock is checked while paying\\\"\"],[\"1797764858000000000\",\"level=info msg=\\\"started\\\" version=1.43.0 change=\\\"checkout asks for an account first\\\"\"],[\"1797678458000000000\",\"level=info msg=\\\"started\\\" version=1.42.0 change=\\\"new search\\\"\"]]}],\"stats\":{\"summary\":{\"bytesProcessedPerSecond\":93332202,\"linesProcessedPerSecond\":775827,\"totalBytesProcessed\":11761634,\"totalLinesProcessed\":97769,\"execTime\":0.126019,\"queueTime\":6.096299,\"subqueries\":0,\"totalEntriesReturned\":3,\"splits\":169,\"shards\":169,\"totalPostFilterLines\":339,\"totalStructuredMetadataBytesProcessed\":2933070},\"querier\":{\"store\":{\"totalChunksRef\":166,\"totalChunksDownloaded\":166,\"chunksDownloadTime\":17216804,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":11317460,\"decompressedLines\":94262,\"compressedBytes\":1435070,\"totalDuplicates\":0,\"postFilterLines\":330,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":2827860},\"chunkRefsFetchTime\":37105375,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"querierExecTime\":7.083838},\"ingester\":{\"totalReached\":4,\"totalChunksMatched\":0,\"totalBatches\":4,\"totalLinesSent\":0,\"store\":{\"totalChunksRef\":3,\"totalChunksDownloaded\":3,\"chunksDownloadTime\":143990,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":444174,\"decompressedLines\":3507,\"compressedBytes\":25935,\"totalDuplicates\":0,\"postFilterLines\":9,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":105210},\"chunkRefsFetchTime\":207061,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"recvWaitTime\":0.01101},\"cache\":{\"chunk\":{\"entriesFound\":166,\"entriesRequested\":166,\"entriesStored\":0,\"bytesReceived\":1491842,\"bytesSent\":0,\"requests\":332,\"downloadTime\":7691306,\"queryLengthServed\":0},\"index\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"result\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"statsResult\":{\"entriesFound\":175,\"entriesRequested\":175,\"entriesStored\":0,\"bytesReceived\":36575,\"bytesSent\":0,\"requests\":175,\"downloadTime\":613120,\"queryLengthServed\":608877000000000},\"volumeResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"seriesResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"labelResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"instantMetricResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0}},\"index\":{\"totalChunks\":0,\"postFilterChunks\":0,\"shardsDuration\":0,\"usedBloomFilters\":false,\"totalStreams\":0,\"chunkRefsLookupTime\":0,\"bloomFilterTime\":0}}}}\n",
+      "end": 1798024556,
+      "key": "loki/loki/api/v1/query_range 604800 {\"direction\":\"backward\",\"limit\":\"201\",\"query\":\"{namespace=\\\"default\\\", service_name=~\\\"panfold\\\"} != \\\"sign-in refused\\\" != \\\"search answered\\\" != \\\"no free database connection\\\" != \\\"image resize finished\\\"\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"outcome\":\"accepted\"},\"values\":[[1797418800,\"15\"],[1797422400,\"19\"],[1797426000,\"22\"],[1797429600,\"25\"],[1797433200,\"28\"],[1797436800,\"29\"],[1797440400,\"31\"],[1797444000,\"31\"],[1797447600,\"29\"],[1797451200,\"28\"],[1797454800,\"27\"],[1797458400,\"23\"],[1797462000,\"20\"],[1797465600,\"17\"],[1797469200,\"14\"],[1797472800,\"11\"],[1797476400,\"11\"],[1797480000,\"10\"],[1797483600,\"10\"],[1797487200,\"11\"],[1797490800,\"10\"],[1797494400,\"11\"],[1797498000,\"10\"],[1797501600,\"13\"],[1797505200,\"16\"],[1797508800,\"18\"],[1797512400,\"23\"],[1797516000,\"25\"],[1797519600,\"27\"],[1797523200,\"29\"],[1797526800,\"31\"],[1797530400,\"30\"],[1797534000,\"30\"],[1797537600,\"28\"],[1797541200,\"26\"],[1797544800,\"24\"],[1797548400,\"20\"],[1797552000,\"17\"],[1797555600,\"14\"],[1797559200,\"11\"],[1797562800,\"11\"],[1797566400,\"10\"],[1797570000,\"10\"],[1797573600,\"11\"],[1797577200,\"10\"],[1797580800,\"11\"],[1797584400,\"10\"],[1797588000,\"13\"],[1797591600,\"15\"],[1797595200,\"20\"],[1797598800,\"21\"],[1797602400,\"25\"],[1797606000,\"28\"],[1797609600,\"29\"],[1797613200,\"31\"],[1797616800,\"30\"],[1797620400,\"30\"],[1797624000,\"28\"],[1797627600,\"27\"],[1797631200,\"23\"],[1797634800,\"20\"],[1797638400,\"17\"],[1797642000,\"14\"],[1797645600,\"11\"],[1797649200,\"10\"],[1797652800,\"11\"],[1797656400,\"10\"],[1797660000,\"11\"],[1797663600,\"10\"],[1797667200,\"11\"],[1797670800,\"10\"],[1797674400,\"13\"],[1797678000,\"15\"],[1797681600,\"19\"],[1797685200,\"23\"],[1797688800,\"24\"],[1797692400,\"28\"],[1797696000,\"30\"],[1797699600,\"30\"],[1797703200,\"30\"],[1797706800,\"30\"],[1797710400,\"28\"],[1797714000,\"26\"],[1797717600,\"24\"],[1797721200,\"20\"],[1797724800,\"17\"],[1797728400,\"14\"],[1797732000,\"11\"],[1797735600,\"11\"],[1797739200,\"10\"],[1797742800,\"10\"],[1797746400,\"11\"],[1797750000,\"10\"],[1797753600,\"11\"],[1797757200,\"10\"],[1797760800,\"13\"],[1797764400,\"15\"],[1797768000,\"20\"],[1797771600,\"21\"],[1797775200,\"26\"],[1797778800,\"27\"],[1797782400,\"29\"],[1797786000,\"31\"],[1797789600,\"30\"],[1797793200,\"30\"],[1797796800,\"28\"],[1797800400,\"26\"],[1797804000,\"24\"],[1797807600,\"20\"],[1797811200,\"17\"],[1797814800,\"14\"],[1797818400,\"11\"],[1797822000,\"10\"],[1797825600,\"11\"],[1797829200,\"10\"],[1797832800,\"11\"],[1797836400,\"10\"],[1797840000,\"11\"],[1797843600,\"10\"],[1797847200,\"13\"],[1797850800,\"15\"],[1797854400,\"19\"],[1797858000,\"23\"],[1797861600,\"25\"],[1797865200,\"27\"],[1797868800,\"30\"],[1797872400,\"30\"],[1797876000,\"30\"],[1797879600,\"30\"],[1797883200,\"28\"],[1797886800,\"27\"],[1797890400,\"23\"],[1797894000,\"20\"],[1797897600,\"17\"],[1797901200,\"14\"],[1797904800,\"11\"],[1797908400,\"11\"],[1797912000,\"10\"],[1797915600,\"10\"],[1797919200,\"11\"],[1797922800,\"10\"],[1797926400,\"11\"],[1797930000,\"10\"],[1797933600,\"13\"],[1797937200,\"15\"],[1797940800,\"19\"],[1797944400,\"22\"],[1797948000,\"26\"],[1797951600,\"27\"],[1797955200,\"29\"],[1797958800,\"31\"],[1797962400,\"30\"],[1797966000,\"30\"],[1797969600,\"28\"],[1797973200,\"26\"],[1797976800,\"24\"],[1797980400,\"20\"],[1797984000,\"17\"],[1797987600,\"14\"],[1797991200,\"11\"],[1797994800,\"11\"],[1797998400,\"10\"],[1798002000,\"10\"],[1798005600,\"11\"],[1798009200,\"10\"],[1798012800,\"11\"],[1798016400,\"10\"],[1798020000,\"13\"],[1798023600,\"15\"]]},{\"metric\":{\"outcome\":\"refused\"},\"values\":[[1797418800,\"3\"],[1797422400,\"2\"],[1797426000,\"3\"],[1797429600,\"2\"],[1797433200,\"2\"],[1797436800,\"3\"],[1797440400,\"2\"],[1797444000,\"3\"],[1797447600,\"2\"],[1797451200,\"2\"],[1797454800,\"3\"],[1797458400,\"2\"],[1797462000,\"3\"],[1797465600,\"2\"],[1797469200,\"2\"],[1797472800,\"3\"],[1797476400,\"2\"],[1797480000,\"3\"],[1797483600,\"2\"],[1797487200,\"2\"],[1797490800,\"3\"],[1797494400,\"2\"],[1797498000,\"3\"],[1797501600,\"2\"],[1797505200,\"2\"],[1797508800,\"3\"],[1797512400,\"2\"],[1797516000,\"3\"],[1797519600,\"2\"],[1797523200,\"2\"],[1797526800,\"3\"],[1797530400,\"2\"],[1797534000,\"3\"],[1797537600,\"2\"],[1797541200,\"2\"],[1797544800,\"3\"],[1797548400,\"2\"],[1797552000,\"3\"],[1797555600,\"2\"],[1797559200,\"2\"],[1797562800,\"3\"],[1797566400,\"2\"],[1797570000,\"2\"],[1797573600,\"3\"],[1797577200,\"2\"],[1797580800,\"3\"],[1797584400,\"2\"],[1797588000,\"2\"],[1797591600,\"3\"],[1797595200,\"2\"],[1797598800,\"3\"],[1797602400,\"2\"],[1797606000,\"2\"],[1797609600,\"3\"],[1797613200,\"2\"],[1797616800,\"3\"],[1797620400,\"2\"],[1797624000,\"2\"],[1797627600,\"3\"],[1797631200,\"2\"],[1797634800,\"3\"],[1797638400,\"2\"],[1797642000,\"2\"],[1797645600,\"3\"],[1797649200,\"2\"],[1797652800,\"3\"],[1797656400,\"2\"],[1797660000,\"2\"],[1797663600,\"3\"],[1797667200,\"2\"],[1797670800,\"3\"],[1797674400,\"2\"],[1797678000,\"2\"],[1797681600,\"3\"],[1797685200,\"2\"],[1797688800,\"3\"],[1797692400,\"2\"],[1797696000,\"2\"],[1797699600,\"3\"],[1797703200,\"2\"],[1797706800,\"3\"],[1797710400,\"2\"],[1797714000,\"2\"],[1797717600,\"3\"],[1797721200,\"2\"],[1797724800,\"3\"],[1797728400,\"2\"],[1797732000,\"2\"],[1797735600,\"3\"],[1797739200,\"2\"],[1797742800,\"3\"],[1797746400,\"2\"],[1797750000,\"2\"],[1797753600,\"3\"],[1797757200,\"2\"],[1797760800,\"3\"],[1797764400,\"2\"],[1797768000,\"2\"],[1797771600,\"3\"],[1797775200,\"2\"],[1797778800,\"3\"],[1797782400,\"2\"],[1797786000,\"2\"],[1797789600,\"3\"],[1797793200,\"2\"],[1797796800,\"3\"],[1797800400,\"2\"],[1797804000,\"2\"],[1797807600,\"3\"],[1797811200,\"2\"],[1797814800,\"3\"],[1797818400,\"2\"],[1797822000,\"2\"],[1797825600,\"3\"],[1797829200,\"2\"],[1797832800,\"3\"],[1797836400,\"2\"],[1797840000,\"2\"],[1797843600,\"3\"],[1797847200,\"2\"],[1797850800,\"3\"],[1797854400,\"2\"],[1797858000,\"2\"],[1797861600,\"3\"],[1797865200,\"2\"],[1797868800,\"3\"],[1797872400,\"2\"],[1797876000,\"2\"],[1797879600,\"3\"],[1797883200,\"2\"],[1797886800,\"3\"],[1797890400,\"2\"],[1797894000,\"2\"],[1797897600,\"3\"],[1797901200,\"2\"],[1797904800,\"3\"],[1797908400,\"2\"],[1797912000,\"2\"],[1797915600,\"3\"],[1797919200,\"2\"],[1797922800,\"1521\"],[1797926400,\"2280\"],[1797930000,\"2280\"],[1797933600,\"2280\"],[1797937200,\"2280\"],[1797940800,\"382\"],[1797944400,\"3\"],[1797948000,\"2\"],[1797951600,\"2\"],[1797955200,\"3\"],[1797958800,\"2\"],[1797962400,\"3\"],[1797966000,\"2\"],[1797969600,\"2\"],[1797973200,\"3\"],[1797976800,\"2\"],[1797980400,\"3\"],[1797984000,\"2\"],[1797987600,\"2\"],[1797991200,\"3\"],[1797994800,\"2\"],[1797998400,\"3\"],[1798002000,\"2\"],[1798005600,\"2\"],[1798009200,\"3\"],[1798012800,\"2\"],[1798016400,\"3\"],[1798020000,\"2\"],[1798023600,\"2\"]]}]},\"stats\":{\"seriesFetched\": \"2\",\"executionTimeMsec\":0}}",
+      "end": 1798024556,
+      "key": "mimir/api/v1/query_range 604800 {\"limit\":\"21\",\"query\":\"sum by (outcome) (increase({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"panfold_sign_ins_total\\\"}[3600000ms]))\",\"step\":\"3600\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"route\":\"/\",\"status\":\"200\"},\"values\":[[1797419757,\"9100\"],[1797506157,\"9102\"],[1797592557,\"9098\"],[1797678957,\"9100\"],[1797765357,\"9097\"],[1797851757,\"9099\"],[1797938157,\"9106\"],[1798024557,\"9068\"]]},{\"metric\":{\"route\":\"/api/checkout\",\"status\":\"200\"},\"values\":[[1797419757,\"2419\"],[1797506157,\"2420\"],[1797592557,\"2419\"],[1797678957,\"2419\"],[1797765357,\"2414\"],[1797851757,\"1013\"],[1797938157,\"720\"],[1798024557,\"716\"]]},{\"metric\":{\"route\":\"/api/checkout\",\"status\":\"500\"},\"values\":[[1797419757,\"4\"],[1797506157,\"5\"],[1797592557,\"5\"],[1797678957,\"5\"],[1797765357,\"5\"],[1797851757,\"3\"],[1797938157,\"296\"],[1798024557,\"296\"]]},{\"metric\":{\"route\":\"/api/search\",\"status\":\"200\"},\"values\":[[1797419757,\"6371\"],[1797506157,\"6371\"],[1797592557,\"6369\"],[1797678957,\"6370\"],[1797765357,\"6368\"],[1797851757,\"6369\"],[1797938157,\"6374\"],[1798024557,\"6348\"]]}]},\"stats\":{\"seriesFetched\": \"4\",\"executionTimeMsec\":0}}",
+      "end": 1798024557,
+      "key": "mimir/api/v1/query_range 604800 {\"limit\":\"51\",\"query\":\"sum by (route, status) (increase({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"http_server_requests_total\\\"}[86400000ms]))\",\"step\":\"86400\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"streams\",\"result\":[],\"stats\":{\"summary\":{\"bytesProcessedPerSecond\":184129091,\"linesProcessedPerSecond\":1453801,\"totalBytesProcessed\":25021802,\"totalLinesProcessed\":197561,\"execTime\":0.135893,\"queueTime\":8.654628,\"subqueries\":0,\"totalEntriesReturned\":0,\"splits\":169,\"shards\":169,\"totalPostFilterLines\":0,\"totalStructuredMetadataBytesProcessed\":5926830},\"querier\":{\"store\":{\"totalChunksRef\":166,\"totalChunksDownloaded\":166,\"chunksDownloadTime\":16273823,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":24577628,\"decompressedLines\":194054,\"compressedBytes\":1435070,\"totalDuplicates\":0,\"postFilterLines\":0,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":5821620},\"chunkRefsFetchTime\":51835648,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"querierExecTime\":9.635998},\"ingester\":{\"totalReached\":4,\"totalChunksMatched\":0,\"totalBatches\":4,\"totalLinesSent\":0,\"store\":{\"totalChunksRef\":3,\"totalChunksDownloaded\":3,\"chunksDownloadTime\":2525585,\"queryReferencedStructuredMetadata\":false,\"queryUsedV2Engine\":false,\"chunk\":{\"headChunkBytes\":0,\"headChunkLines\":0,\"decompressedBytes\":444174,\"decompressedLines\":3507,\"compressedBytes\":25935,\"totalDuplicates\":0,\"postFilterLines\":0,\"headChunkStructuredMetadataBytes\":0,\"decompressedStructuredMetadataBytes\":105210},\"chunkRefsFetchTime\":1864715,\"congestionControlLatency\":0,\"pipelineWrapperFilteredLines\":0,\"dataobj\":{\"prePredicateDecompressedRows\":0,\"prePredicateDecompressedBytes\":0,\"prePredicateDecompressedStructuredMetadataBytes\":0,\"postPredicateRows\":0,\"postPredicateDecompressedBytes\":0,\"postPredicateStructuredMetadataBytes\":0,\"postFilterRows\":0,\"pagesScanned\":0,\"pagesDownloaded\":0,\"pagesDownloadedBytes\":0,\"pageBatches\":0,\"totalRowsAvailable\":0,\"totalPageDownloadTime\":0}},\"recvWaitTime\":0.009471},\"cache\":{\"chunk\":{\"entriesFound\":166,\"entriesRequested\":166,\"entriesStored\":0,\"bytesReceived\":1491842,\"bytesSent\":0,\"requests\":332,\"downloadTime\":838970,\"queryLengthServed\":0},\"index\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"result\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"statsResult\":{\"entriesFound\":175,\"entriesRequested\":175,\"entriesStored\":0,\"bytesReceived\":36575,\"bytesSent\":0,\"requests\":175,\"downloadTime\":462305,\"queryLengthServed\":608868000000000},\"volumeResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"seriesResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"labelResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0},\"instantMetricResult\":{\"entriesFound\":0,\"entriesRequested\":0,\"entriesStored\":0,\"bytesReceived\":0,\"bytesSent\":0,\"requests\":0,\"downloadTime\":0,\"queryLengthServed\":0}},\"index\":{\"totalChunks\":0,\"postFilterChunks\":0,\"shardsDuration\":0,\"usedBloomFilters\":false,\"totalStreams\":0,\"chunkRefsLookupTime\":0,\"bloomFilterTime\":0}}}}\n",
+      "end": 1798024565,
+      "key": "loki/loki/api/v1/query_range 604800 {\"direction\":\"backward\",\"limit\":\"201\",\"query\":\"{namespace=\\\"default\\\", service_name=~\\\"panfold\\\"} |~ \\\"(?i)(password=|token|secret|authorization|cookie|card|email|@)\\\"\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"outcome\":\"accepted\"},\"values\":[[1797418800,\"15\"],[1797422400,\"19\"],[1797426000,\"22\"],[1797429600,\"25\"],[1797433200,\"28\"],[1797436800,\"29\"],[1797440400,\"31\"],[1797444000,\"31\"],[1797447600,\"29\"],[1797451200,\"28\"],[1797454800,\"27\"],[1797458400,\"23\"],[1797462000,\"20\"],[1797465600,\"17\"],[1797469200,\"14\"],[1797472800,\"11\"],[1797476400,\"11\"],[1797480000,\"10\"],[1797483600,\"10\"],[1797487200,\"11\"],[1797490800,\"10\"],[1797494400,\"11\"],[1797498000,\"10\"],[1797501600,\"13\"],[1797505200,\"16\"],[1797508800,\"18\"],[1797512400,\"23\"],[1797516000,\"25\"],[1797519600,\"27\"],[1797523200,\"29\"],[1797526800,\"31\"],[1797530400,\"30\"],[1797534000,\"30\"],[1797537600,\"28\"],[1797541200,\"26\"],[1797544800,\"24\"],[1797548400,\"20\"],[1797552000,\"17\"],[1797555600,\"14\"],[1797559200,\"11\"],[1797562800,\"11\"],[1797566400,\"10\"],[1797570000,\"10\"],[1797573600,\"11\"],[1797577200,\"10\"],[1797580800,\"11\"],[1797584400,\"10\"],[1797588000,\"13\"],[1797591600,\"15\"],[1797595200,\"20\"],[1797598800,\"21\"],[1797602400,\"25\"],[1797606000,\"28\"],[1797609600,\"29\"],[1797613200,\"31\"],[1797616800,\"30\"],[1797620400,\"30\"],[1797624000,\"28\"],[1797627600,\"27\"],[1797631200,\"23\"],[1797634800,\"20\"],[1797638400,\"17\"],[1797642000,\"14\"],[1797645600,\"11\"],[1797649200,\"10\"],[1797652800,\"11\"],[1797656400,\"10\"],[1797660000,\"11\"],[1797663600,\"10\"],[1797667200,\"11\"],[1797670800,\"10\"],[1797674400,\"13\"],[1797678000,\"15\"],[1797681600,\"19\"],[1797685200,\"23\"],[1797688800,\"24\"],[1797692400,\"28\"],[1797696000,\"30\"],[1797699600,\"30\"],[1797703200,\"30\"],[1797706800,\"30\"],[1797710400,\"28\"],[1797714000,\"26\"],[1797717600,\"24\"],[1797721200,\"20\"],[1797724800,\"17\"],[1797728400,\"14\"],[1797732000,\"11\"],[1797735600,\"11\"],[1797739200,\"10\"],[1797742800,\"10\"],[1797746400,\"11\"],[1797750000,\"10\"],[1797753600,\"11\"],[1797757200,\"10\"],[1797760800,\"13\"],[1797764400,\"15\"],[1797768000,\"20\"],[1797771600,\"21\"],[1797775200,\"26\"],[1797778800,\"27\"],[1797782400,\"29\"],[1797786000,\"31\"],[1797789600,\"30\"],[1797793200,\"30\"],[1797796800,\"28\"],[1797800400,\"26\"],[1797804000,\"24\"],[1797807600,\"20\"],[1797811200,\"17\"],[1797814800,\"14\"],[1797818400,\"11\"],[1797822000,\"10\"],[1797825600,\"11\"],[1797829200,\"10\"],[1797832800,\"11\"],[1797836400,\"10\"],[1797840000,\"11\"],[1797843600,\"10\"],[1797847200,\"13\"],[1797850800,\"15\"],[1797854400,\"19\"],[1797858000,\"23\"],[1797861600,\"25\"],[1797865200,\"27\"],[1797868800,\"30\"],[1797872400,\"30\"],[1797876000,\"30\"],[1797879600,\"30\"],[1797883200,\"28\"],[1797886800,\"27\"],[1797890400,\"23\"],[1797894000,\"20\"],[1797897600,\"17\"],[1797901200,\"14\"],[1797904800,\"11\"],[1797908400,\"11\"],[1797912000,\"10\"],[1797915600,\"10\"],[1797919200,\"11\"],[1797922800,\"10\"],[1797926400,\"11\"],[1797930000,\"10\"],[1797933600,\"13\"],[1797937200,\"15\"],[1797940800,\"19\"],[1797944400,\"22\"],[1797948000,\"26\"],[1797951600,\"27\"],[1797955200,\"29\"],[1797958800,\"31\"],[1797962400,\"30\"],[1797966000,\"30\"],[1797969600,\"28\"],[1797973200,\"26\"],[1797976800,\"24\"],[1797980400,\"20\"],[1797984000,\"17\"],[1797987600,\"14\"],[1797991200,\"11\"],[1797994800,\"11\"],[1797998400,\"10\"],[1798002000,\"10\"],[1798005600,\"11\"],[1798009200,\"10\"],[1798012800,\"11\"],[1798016400,\"10\"],[1798020000,\"13\"],[1798023600,\"15\"]]},{\"metric\":{\"outcome\":\"refused\"},\"values\":[[1797418800,\"3\"],[1797422400,\"2\"],[1797426000,\"3\"],[1797429600,\"2\"],[1797433200,\"2\"],[1797436800,\"3\"],[1797440400,\"2\"],[1797444000,\"3\"],[1797447600,\"2\"],[1797451200,\"2\"],[1797454800,\"3\"],[1797458400,\"2\"],[1797462000,\"3\"],[1797465600,\"2\"],[1797469200,\"2\"],[1797472800,\"3\"],[1797476400,\"2\"],[1797480000,\"3\"],[1797483600,\"2\"],[1797487200,\"2\"],[1797490800,\"3\"],[1797494400,\"2\"],[1797498000,\"3\"],[1797501600,\"2\"],[1797505200,\"2\"],[1797508800,\"3\"],[1797512400,\"2\"],[1797516000,\"3\"],[1797519600,\"2\"],[1797523200,\"2\"],[1797526800,\"3\"],[1797530400,\"2\"],[1797534000,\"3\"],[1797537600,\"2\"],[1797541200,\"2\"],[1797544800,\"3\"],[1797548400,\"2\"],[1797552000,\"3\"],[1797555600,\"2\"],[1797559200,\"2\"],[1797562800,\"3\"],[1797566400,\"2\"],[1797570000,\"2\"],[1797573600,\"3\"],[1797577200,\"2\"],[1797580800,\"3\"],[1797584400,\"2\"],[1797588000,\"2\"],[1797591600,\"3\"],[1797595200,\"2\"],[1797598800,\"3\"],[1797602400,\"2\"],[1797606000,\"2\"],[1797609600,\"3\"],[1797613200,\"2\"],[1797616800,\"3\"],[1797620400,\"2\"],[1797624000,\"2\"],[1797627600,\"3\"],[1797631200,\"2\"],[1797634800,\"3\"],[1797638400,\"2\"],[1797642000,\"2\"],[1797645600,\"3\"],[1797649200,\"2\"],[1797652800,\"3\"],[1797656400,\"2\"],[1797660000,\"2\"],[1797663600,\"3\"],[1797667200,\"2\"],[1797670800,\"3\"],[1797674400,\"2\"],[1797678000,\"2\"],[1797681600,\"3\"],[1797685200,\"2\"],[1797688800,\"3\"],[1797692400,\"2\"],[1797696000,\"2\"],[1797699600,\"3\"],[1797703200,\"2\"],[1797706800,\"3\"],[1797710400,\"2\"],[1797714000,\"2\"],[1797717600,\"3\"],[1797721200,\"2\"],[1797724800,\"3\"],[1797728400,\"2\"],[1797732000,\"2\"],[1797735600,\"3\"],[1797739200,\"2\"],[1797742800,\"3\"],[1797746400,\"2\"],[1797750000,\"2\"],[1797753600,\"3\"],[1797757200,\"2\"],[1797760800,\"3\"],[1797764400,\"2\"],[1797768000,\"2\"],[1797771600,\"3\"],[1797775200,\"2\"],[1797778800,\"3\"],[1797782400,\"2\"],[1797786000,\"2\"],[1797789600,\"3\"],[1797793200,\"2\"],[1797796800,\"3\"],[1797800400,\"2\"],[1797804000,\"2\"],[1797807600,\"3\"],[1797811200,\"2\"],[1797814800,\"3\"],[1797818400,\"2\"],[1797822000,\"2\"],[1797825600,\"3\"],[1797829200,\"2\"],[1797832800,\"3\"],[1797836400,\"2\"],[1797840000,\"2\"],[1797843600,\"3\"],[1797847200,\"2\"],[1797850800,\"3\"],[1797854400,\"2\"],[1797858000,\"2\"],[1797861600,\"3\"],[1797865200,\"2\"],[1797868800,\"3\"],[1797872400,\"2\"],[1797876000,\"2\"],[1797879600,\"3\"],[1797883200,\"2\"],[1797886800,\"3\"],[1797890400,\"2\"],[1797894000,\"2\"],[1797897600,\"3\"],[1797901200,\"2\"],[1797904800,\"3\"],[1797908400,\"2\"],[1797912000,\"2\"],[1797915600,\"3\"],[1797919200,\"2\"],[1797922800,\"1521\"],[1797926400,\"2280\"],[1797930000,\"2280\"],[1797933600,\"2280\"],[1797937200,\"2280\"],[1797940800,\"382\"],[1797944400,\"3\"],[1797948000,\"2\"],[1797951600,\"2\"],[1797955200,\"3\"],[1797958800,\"2\"],[1797962400,\"3\"],[1797966000,\"2\"],[1797969600,\"2\"],[1797973200,\"3\"],[1797976800,\"2\"],[1797980400,\"3\"],[1797984000,\"2\"],[1797987600,\"2\"],[1797991200,\"3\"],[1797994800,\"2\"],[1797998400,\"3\"],[1798002000,\"2\"],[1798005600,\"2\"],[1798009200,\"3\"],[1798012800,\"2\"],[1798016400,\"3\"],[1798020000,\"2\"],[1798023600,\"2\"]]}]},\"stats\":{\"seriesFetched\": \"4\",\"executionTimeMsec\":2}}",
+      "end": 1798024556,
+      "key": "mimir/api/v1/query_range 604800 {\"limit\":\"51\",\"query\":\"sum by (outcome) (increase({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"panfold_sign_ins_total\\\"}[3600000ms]))\",\"step\":\"3600\"}"
+    }
+  ]
+}

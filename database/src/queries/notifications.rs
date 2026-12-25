@@ -149,7 +149,6 @@ pub struct NotificationChannelMeta {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::project_notification_channels,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct NotificationChannelMetaRow {
     id: crate::types::NotificationChannelId,
@@ -226,7 +225,6 @@ pub struct StoredNotificationChannel {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::project_notification_channels,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct StoredNotificationChannelRow {
     id: crate::types::NotificationChannelId,
@@ -771,7 +769,7 @@ pub enum RunNotificationContextOutcome {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct RunContextRow {
     id: crate::types::RunId,
     project_id: crate::types::ProjectId,
@@ -783,7 +781,7 @@ struct RunContextRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ProjectContextRow {
     slug: crate::types::ProjectSlug,
     github_owner: crate::types::GithubLogin,
@@ -791,7 +789,7 @@ struct ProjectContextRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct JobNameStateRow {
     name: crate::types::JobName,
     state: crate::types::JobState,
@@ -810,7 +808,6 @@ const FLEET_ALERT_CHANNELS_MAX_NZ: std::num::NonZeroU16 =
 )]
 #[diesel(
     table_name = crate::schema::project_notification_channels,
-    check_for_backend(diesel::pg::Pg)
 )]
 pub struct FleetAlertChannel {
     pub id: crate::types::NotificationChannelId,
@@ -898,7 +895,7 @@ pub struct RunNotificationMeta {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct RunNotificationMetaRow {
     id: crate::types::RunId,
     project_id: crate::types::ProjectId,
@@ -1134,7 +1131,7 @@ fn previous_concluded_state_subquery() -> PreviousConcludedStateSubquery {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct PreviousConcludedRunRow {
     id: crate::types::RunId,
     #[diesel(select_expression = previous_concluded_state_subquery())]

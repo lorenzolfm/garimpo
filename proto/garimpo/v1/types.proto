@@ -128,6 +128,17 @@ enum JobState {
   JOB_STATE_SKIPPED = 13;
 }
 
+enum FailureCause {
+  FAILURE_CAUSE_UNSPECIFIED = 0;
+  FAILURE_CAUSE_CODE = 1;
+  FAILURE_CAUSE_DEPLOY = 2;
+  FAILURE_CAUSE_INFRASTRUCTURE = 3;
+  FAILURE_CAUSE_NETWORK = 4;
+  FAILURE_CAUSE_TIMEOUT = 5;
+  FAILURE_CAUSE_UNKNOWN = 6;
+  FAILURE_CAUSE_DEPENDENCY = 7;
+}
+
 enum JobLogStream {
   JOB_LOG_STREAM_UNSPECIFIED = 0;
   JOB_LOG_STREAM_STDOUT = 1;
@@ -355,6 +366,7 @@ message Project {
   string default_branch = 18;
   optional string config_sync_error = 19;
   optional google.protobuf.Timestamp config_sync_error_at = 20;
+  bool hold_bot_pull_requests = 21;
 }
 
 message ProjectSecretMeta {
@@ -398,9 +410,10 @@ message Run {
   map<string, string> inputs = 21;
   optional bool pr_prior_human_push = 22;
   RunActivity activity = 23;
-  optional string concurrency_group = 24;
-  optional uint32 concurrency_limit = 25;
-  optional bool cancel_in_progress = 26;
+  FailureCause failure_cause = 24;
+  optional string concurrency_group = 25;
+  optional uint32 concurrency_limit = 26;
+  optional bool cancel_in_progress = 27;
 }
 
 message Job {
@@ -432,9 +445,11 @@ message Job {
   optional JobExpectedSize expected_size = 26;
   optional string placement = 27;
   bool network_failure = 28;
-  optional string concurrency_group = 29;
-  optional uint32 concurrency_limit = 30;
-  optional bool cancel_in_progress = 31;
+  FailureCause failure_cause = 29;
+  optional string failure_line = 30;
+  optional string concurrency_group = 31;
+  optional uint32 concurrency_limit = 32;
+  optional bool cancel_in_progress = 33;
 }
 
 message JobLogChunk {

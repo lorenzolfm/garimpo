@@ -37,7 +37,7 @@ const RETENTION_BATCH_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(RETENTION_BATCH
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct JobGroupRow {
     pub id: crate::types::JobId,
     pub target_id: Option<crate::types::TargetId>,
@@ -54,7 +54,7 @@ pub enum CancelRunResult {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct RunRow {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,
@@ -80,6 +80,9 @@ pub struct RunRow {
     pub running_micros: crate::types::NonNegativeBigint,
     pub state_since: time::OffsetDateTime,
     pub released_at: Option<time::OffsetDateTime>,
+    #[diesel(select_expression = crate::queries::sql_functions::run_cause())]
+    #[diesel(select_expression_type = crate::queries::sql_functions::RunCause)]
+    pub failure_cause: Option<crate::types::FailureCause>,
 }
 
 impl RunRow {
@@ -108,7 +111,7 @@ impl RunRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct JobRow {
     pub id: crate::types::JobId,
     pub public_id: crate::types::Uuidv7,
@@ -139,6 +142,8 @@ pub struct JobRow {
     pub finished_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
     pub network_failure: Option<crate::types::Tautology>,
+    pub failure_cause: Option<crate::types::FailureCause>,
+    pub failure_line: Option<crate::types::NonEmptyText>,
 }
 
 impl JobRow {
@@ -180,7 +185,7 @@ impl JobRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_artifacts, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_artifacts)]
 pub struct JobArtifactRow {
     pub id: crate::types::JobArtifactId,
     pub public_id: crate::types::Uuidv7,
@@ -706,14 +711,14 @@ pub enum GetUpstreamStepArtifactPayloadOutcome {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct LeaseJobContextRow {
     run_id: crate::types::RunId,
     depends_on: Vec<Option<String>>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct UpstreamJobRow {
     id: crate::types::JobId,
     name: crate::types::JobName,
@@ -1034,6 +1039,8 @@ pub async fn tick_expired_batch_jobs(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+                    crate::schema::jobs::failure_cause
+                        .eq(Some(crate::types::FailureCause::Infrastructure)),
                     crate::schema::jobs::summary_markdown.eq(Some(summary)),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
@@ -1169,7 +1176,7 @@ type ProtectedArtifactBytesSum = crate::queries::sql_functions::sum_non_negative
 >;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_artifacts, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_artifacts)]
 struct ProtectedArtifactBytesRow {
     #[diesel(
         select_expression = crate::queries::sql_functions::sum_non_negative_bigint(
@@ -1251,7 +1258,7 @@ pub async fn delete_artifacts_by_ids(
 }
 
 #[derive(Debug, Clone, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_artifacts, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_artifacts)]
 pub struct MutationReportPayloadRow {
     pub job_id: crate::types::JobId,
     #[diesel(select_expression = crate::schema::job_artifact_payloads::content)]
@@ -1323,7 +1330,7 @@ pub async fn mutation_report_payload_if_within(
 }
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct TargetOutcome {
     pub run_id: crate::types::RunId,
     pub state: crate::types::JobState,

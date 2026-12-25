@@ -26,7 +26,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::design_pages, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::design_pages)]
 pub struct DesignPage {
     pub url: crate::types::loops::ContextUrl,
     pub system_json: serde_json::Value,
@@ -44,7 +44,7 @@ pub struct DesignPage {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::design_versions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::design_versions)]
 pub struct Improves {
     pub improves_clarity: bool,
     pub improves_conversion: bool,
@@ -65,7 +65,7 @@ impl Improves {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::design_versions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::design_versions)]
 pub struct DesignVersion {
     pub id: crate::types::DesignVersionId,
     pub public_id: crate::types::Uuidv7,
@@ -86,7 +86,7 @@ pub struct DesignVersion {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::design_screens, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::design_screens)]
 pub struct DesignScreen {
     pub public_id: crate::types::Uuidv7,
     pub version_id: Option<crate::types::DesignVersionId>,
@@ -98,7 +98,7 @@ pub struct DesignScreen {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::design_comments, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::design_comments)]
 struct CommentRow {
     public_id: crate::types::Uuidv7,
     version_id: Option<crate::types::DesignVersionId>,
@@ -414,12 +414,16 @@ pub async fn image(
     let owner = crate::schema::suggestions::table
         .filter(crate::schema::suggestions::public_id.eq(suggestion))
         .select(crate::schema::suggestions::id);
-    crate::schema::design_screens::table
+    let drawn: Option<crate::types::design::WebpImage> = crate::schema::design_screens::table
         .filter(crate::schema::design_screens::suggestion_id.eq_any(owner))
         .filter(crate::schema::design_screens::public_id.eq(screen))
         .select(crate::schema::design_screens::image)
         .load_at_most_one(connection)
-        .await
+        .await?;
+    match drawn {
+        Some(image) => Ok(Some(image)),
+        None => crate::queries::tours::image(connection, suggestion, screen).await,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

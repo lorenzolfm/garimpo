@@ -9,6 +9,7 @@
     HiddenInput,
     SelectInput,
     StatusBadge,
+    SurfaceCard,
   } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import {
@@ -27,6 +28,7 @@
     shortSignature,
   } from "$lib/fuzz";
   import { stateTone } from "$lib/runs";
+  import { formatDaysOfWeekSummary, formatMinuteOfDay, formatSliceDuration } from "$lib/schedule";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -48,6 +50,9 @@
   const hasActiveFilters = $derived(selectedTarget !== "" || selectedKind !== "");
   const visibleCrashes = $derived(filterCrashGroups(tabCrashes, selectedTarget, selectedKind));
   const bookFuzzSlotHref = $derived(`/schedule?project=${encodeURIComponent(slug)}&kind=fuzz`);
+  const manageFuzzScheduleHref = $derived(
+    `/schedule?project=${encodeURIComponent(slug)}&kind=fuzz&book=0`,
+  );
 
   const targetColumns: DataTableColumns = [
     { label: "Target" },
@@ -117,6 +122,67 @@
         Acknowledged
       </a>.
     </AlertBanner>
+  {/if}
+
+  {#if data.schedules.length > 0}
+    <section aria-labelledby="fuzz-schedules-heading" class="space-y-3">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2
+          id="fuzz-schedules-heading"
+          class="text-lg font-semibold tracking-tight text-fg-primary"
+        >
+          Scheduled fuzz runs
+        </h2>
+        <a href={manageFuzzScheduleHref} class="font-mono text-xs text-accent hover:underline">
+          Manage schedule →
+        </a>
+      </div>
+      <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        {#each data.schedules as schedule (schedule.publicId)}
+          <SurfaceCard as="div" class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
+                <span class="font-mono font-semibold text-fg-primary">
+                  {schedule.capacityUnit}
+                </span>
+                <span>· {formatDaysOfWeekSummary(schedule.daysOfWeek)}</span>
+                <span class="font-mono">
+                  at {formatMinuteOfDay(schedule.startMinuteOfDay)} ({schedule.timeZone})
+                </span>
+                <span class="font-mono">· {formatSliceDuration(schedule.durationSeconds)}</span>
+              </div>
+              <StatusBadge
+                tone={schedule.enabled ? "ok" : "neutral"}
+                label={schedule.enabled ? "Active" : "Paused"}
+                live={false}
+                size="sm"
+              />
+            </div>
+            {#if schedule.lastRun && schedule.lastRun.state === "failed"}
+              <div
+                class="rounded-control border border-status-error-border bg-status-error-bg px-3
+                       py-2 text-xs text-status-error-text"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2 font-mono">
+                  <span class="font-semibold">Last scheduled run failed</span>
+                  <a
+                    href={`/runs/${schedule.lastRun.runId}`}
+                    class="text-accent underline underline-offset-2 hover:text-accent-hover"
+                  >
+                    Run #{schedule.lastRun.runId} →
+                  </a>
+                </div>
+                {#if schedule.lastRun.failureReason}
+                  <p class="mt-1 wrap-anywhere text-fg-primary">
+                    {schedule.lastRun.failureReason}
+                  </p>
+                {/if}
+              </div>
+            {/if}
+          </SurfaceCard>
+        {/each}
+      </div>
+    </section>
   {/if}
 
   <section aria-labelledby="fuzz-targets-heading" class="space-y-3">
@@ -302,7 +368,7 @@
           name="target"
           aria-label="Filter by target"
           size="sm"
-          class="min-h-9 font-mono"
+          class="min-h-9"
           bind:value={selectedTarget}
         >
           <option value="">Target: All targets</option>
@@ -315,7 +381,7 @@
           name="kind"
           aria-label="Filter by kind"
           size="sm"
-          class="min-h-9 font-mono"
+          class="min-h-9"
           bind:value={selectedKind}
         >
           <option value="">Kind: All kinds</option>

@@ -61,8 +61,9 @@ pub struct PerformanceRun {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_attempt_outcomes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_attempt_outcomes)]
 pub struct AttemptOutcome {
+    pub attempt: crate::types::NonNegativeSmallint,
     pub state: crate::types::JobState,
     pub summary_markdown: Option<crate::types::SummaryMarkdown>,
     pub finished_at: time::OffsetDateTime,
@@ -85,6 +86,7 @@ pub struct PerformanceJob {
     pub attempt: crate::types::NonNegativeSmallint,
     pub worker_id: Option<crate::types::WorkerId>,
     pub summary_markdown: Option<crate::types::SummaryMarkdown>,
+    pub failure_cause: Option<crate::types::FailureCause>,
     pub created_at: time::OffsetDateTime,
     pub started_at: Option<time::OffsetDateTime>,
     pub finished_at: Option<time::OffsetDateTime>,
@@ -99,7 +101,7 @@ pub struct PerformanceJob {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct WorkerRunSlice {
     #[diesel(
         select_expression = crate::schema::jobs::worker_id.assume_not_null(),
@@ -125,7 +127,7 @@ pub struct PerformanceWorker {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct PerformanceRunRow {
     id: crate::types::RunId,
     head_sha: crate::types::Commit,
@@ -148,7 +150,7 @@ type SpecText = diesel::dsl::Nullable<
 >;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct PerformanceJobRow {
     id: crate::types::JobId,
     run_id: crate::types::RunId,
@@ -185,13 +187,14 @@ struct PerformanceJobRow {
     attempt: crate::types::NonNegativeSmallint,
     worker_id: Option<crate::types::WorkerId>,
     summary_markdown: Option<crate::types::SummaryMarkdown>,
+    failure_cause: Option<crate::types::FailureCause>,
     created_at: time::OffsetDateTime,
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_attempt_outcomes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_attempt_outcomes)]
 struct AttemptOutcomeRow {
     job_id: crate::types::JobId,
     #[diesel(embed)]
@@ -199,7 +202,7 @@ struct AttemptOutcomeRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct WorkerRunSliceRow {
     id: crate::types::JobId,
     #[diesel(embed)]
@@ -207,7 +210,7 @@ struct WorkerRunSliceRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct PerformanceWorkerRow {
     id: crate::types::WorkerId,
     name: crate::types::WorkerName,
@@ -319,6 +322,7 @@ pub async fn list_project_jobs_in_window(
             attempt: row.attempt,
             worker_id: row.worker_id,
             summary_markdown: row.summary_markdown,
+            failure_cause: row.failure_cause,
             created_at: row.created_at,
             started_at: row.started_at,
             finished_at: row.finished_at,
@@ -327,7 +331,7 @@ pub async fn list_project_jobs_in_window(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct CompleteRunRow {
     id: crate::types::RunId,
     trigger_event: crate::types::RunTriggerEvent,
@@ -392,7 +396,7 @@ pub async fn list_current_checks(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct SlotOccupant {
     #[diesel(select_expression = crate::schema::projects::slug)]
     #[diesel(select_expression_type = crate::schema::projects::slug)]
@@ -496,7 +500,7 @@ pub async fn list_worker_jobs_in_window(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 pub struct OnlineCapacity {
     pub name: crate::types::WorkerName,
     pub max_concurrency: crate::types::ci::MaxConcurrency,

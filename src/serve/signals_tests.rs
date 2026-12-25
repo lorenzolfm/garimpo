@@ -13,10 +13,13 @@ pub(super) struct FakeGrafana {
     url: String,
     seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
     answers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, Answer>>>,
+    relay: std::sync::Arc<std::sync::Mutex<Option<Relay>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-type Answer = (u16, String);
+pub(super) type Answer = (u16, String);
+type Relayed = std::pin::Pin<Box<dyn Future<Output = Answer> + Send>>;
+type Relay = std::sync::Arc<dyn Fn(String) -> Relayed + Send + Sync>;
 
 impl Drop for FakeGrafana {
     fn drop(&mut self) {
@@ -24,7 +27,7 @@ impl Drop for FakeGrafana {
     }
 }
 
-fn decoded(text: &str) -> String {
+pub(super) fn decoded(text: &str) -> String {
     let mut bytes = Vec::new();
     let mut rest = text.as_bytes();
     while let [first, tail @ ..] = rest {
@@ -47,6 +50,8 @@ impl FakeGrafana {
             std::sync::Mutex<std::collections::BTreeMap<&'static str, Answer>>,
         > = std::sync::Arc::default();
         let (log, given) = (std::sync::Arc::clone(&seen), std::sync::Arc::clone(&answers));
+        let relay: std::sync::Arc<std::sync::Mutex<Option<Relay>>> = std::sync::Arc::default();
+        let relays = std::sync::Arc::clone(&relay);
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
             let path = request.uri().path().to_owned();
             let query = request
@@ -58,6 +63,10 @@ impl FakeGrafana {
                 .map(|(key, value)| (decoded(key), decoded(value)))
                 .collect();
             let with_token = request.headers().contains_key(axum::http::header::AUTHORIZATION);
+            let relayed = relays.lock().unwrap().clone().and_then(|relay| {
+                let target = request.uri().to_string();
+                target.split_once("/datasources/proxy/uid/").map(|(_, rest)| relay(rest.to_owned()))
+            });
             let answer = given
                 .lock()
                 .unwrap()
@@ -67,6 +76,10 @@ impl FakeGrafana {
             let (status, body) = answer.unwrap_or_else(|| standing(&path));
             log.lock().unwrap().push(Seen { path, query, with_token });
             async move {
+                let (status, body) = match relayed {
+                    Some(relayed) => relayed.await,
+                    None => (status, body),
+                };
                 axum::http::Response::builder()
                     .status(status)
                     .body(axum::body::Body::from(body))
@@ -76,11 +89,15 @@ impl FakeGrafana {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Self { url, seen, answers, task }
+        Self { url, seen, answers, relay, task }
     }
 
     pub(super) fn answer(&self, end: &'static str, status: u16, body: &serde_json::Value) {
         self.answers.lock().unwrap().insert(end, (status, body.to_string()));
+    }
+
+    pub(super) fn relay_to(&self, relay: Relay) {
+        *self.relay.lock().unwrap() = Some(relay);
     }
 
     fn take_seen(&self) -> Vec<Seen> {
@@ -673,5 +690,48 @@ async fn read_tools_show_an_analyst_only_its_own_project() {
     }
     let workers = harness.call("list_workers", serde_json::json!({})).await;
     assert_eq!(workers["error"]["code"], -32_003, "{workers}");
+    harness.closer.close();
+}
+
+#[tokio::test]
+async fn a_check_of_a_fix_reads_one_moment_and_nothing_from_before_its_window() {
+    let harness = Harness::start().await;
+    let (cipher, reader) = (
+        seal::testing::cipher(),
+        garimpo::data_sources::GrafanaConnector::new(garimpo::github::client::SharedTls::default()),
+    );
+    let signals =
+        features::signals::Garimpo { pool: &harness.pool, cipher: &cipher, reader: &reader };
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let window = features::signals::Window::ending(None, Some(3_600), now).unwrap();
+    let budget = database::Budget::of(1);
+    let one = features::signals::Outcome::Read(features::signals::Checked::Values(vec![1.5]));
+    harness.grafana.answer("/query_range", 200, &matrix(1, 1));
+
+    let reading = features::signals::check_logs(signals, harness.elo.id, r#"|= "x""#, window);
+    assert_eq!(Box::pin(database::within(budget, reading)).await.unwrap(), one);
+    let reading = features::signals::check_metrics(signals, harness.elo.id, "up", window);
+    assert_eq!(Box::pin(database::within(budget, reading)).await.unwrap(), one);
+    let asked = harness.asked();
+    assert!(asked[0].query["query"].contains("[3599s]"), "{asked:?}");
+    let format = &time::format_description::well_known::Rfc3339;
+    for request in &asked {
+        let at = |name| time::OffsetDateTime::parse(&request.query[name], format).unwrap();
+        assert_eq!((at("start"), at("end")), (now - time::Duration::SECOND, now));
+    }
+
+    let loki = "SELECT f.public_id::text FROM data_source_feeds f WHERE f.uid = 'loki'";
+    let feed: String = harness.client.query_one(loki, &[]).await.unwrap().get(0);
+    let feed = feed.parse().unwrap();
+    for (lines, is_measured) in [(vec![], false), (vec!["started".to_owned()], true)] {
+        harness.grafana.answer("/query_range", 200, &streams("elo", &lines));
+        let kind = features::signals::SignalKind::Logs;
+        let measuring =
+            features::signals::is_zero_measured(signals, harness.elo.id, feed, kind, window);
+        assert_eq!(
+            Box::pin(database::within(budget, measuring)).await.unwrap(),
+            features::signals::Outcome::Read(is_measured)
+        );
+    }
     harness.closer.close();
 }

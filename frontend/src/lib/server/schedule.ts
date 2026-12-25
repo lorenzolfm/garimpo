@@ -1,4 +1,3 @@
-import type { WorkerStatusName } from "$lib/machines";
 import type {
   ListDomainProjectsResponse,
   ProjectWithTargets,
@@ -68,6 +67,13 @@ import {
   schedules,
   unary,
 } from "$lib/server/grpc";
+import {
+  enumName,
+  iso,
+  requireIso,
+  workerBatchLaneView,
+  workerStatusName,
+} from "$lib/server/proto";
 
 const PROJECTS_PAGE_LIMIT = 100;
 const PROJECTS_MAX_PAGES = 20;
@@ -84,21 +90,8 @@ invariant(WORKERS_LIMIT >= 1 && WORKERS_LIMIT <= 500, "WORKERS_LIMIT <= 500");
 invariant(SCHEDULES_LIMIT >= 1 && SCHEDULES_LIMIT <= 256, "SCHEDULES_LIMIT <= 256");
 invariant(SLOTS_LIMIT >= 1 && SLOTS_LIMIT <= 500, "SLOTS_LIMIT <= 500");
 
-function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
-}
-
-function requireIso(timestamp: Timestamp | undefined, field: string): string {
-  const value = iso(timestamp);
-  if (value === null) {
-    throw new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
-  }
-  return value;
-}
-
-function enumName(names: object, value: number): string {
-  const name: unknown = (names as Record<number, unknown>)[value];
-  return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
+function missingScheduleTimestamp(field: string): InvalidResponseError {
+  return new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
 }
 
 function batchKindName(kind: BatchKind): BatchKindName {
@@ -231,23 +224,6 @@ function projectScheduleOption(item: ProjectWithTargets): ProjectScheduleOption 
   };
 }
 
-function workerStatusName(status: WorkerStatus): WorkerStatusName {
-  switch (status) {
-    case WorkerStatus.ONLINE:
-      return "online";
-    case WorkerStatus.GATED:
-      return "gated";
-    case WorkerStatus.OFFLINE:
-      return "offline";
-    case WorkerStatus.DRAINING:
-      return "draining";
-    case WorkerStatus.REVOKED:
-      return "revoked";
-    default:
-      return "unknown";
-  }
-}
-
 function workerOption(worker: Worker): WorkerOption {
   return {
     name: worker.name,
@@ -255,6 +231,7 @@ function workerOption(worker: Worker): WorkerOption {
     arch: enumName(WorkerArch, worker.arch),
     fuzzCapable: worker.capabilities?.fuzz ?? false,
     paused: worker.paused,
+    batchLane: workerBatchLaneView(worker),
   };
 }
 
@@ -454,8 +431,8 @@ export function scheduleView(schedule: Schedule): ScheduleView {
 }
 
 export function slotView(slot: Slot): SlotView {
-  const startsAt = requireIso(slot.startsAt, "starts_at");
-  const endsAt = requireIso(slot.endsAt, "ends_at");
+  const startsAt = requireIso(slot.startsAt, "starts_at", missingScheduleTimestamp);
+  const endsAt = requireIso(slot.endsAt, "ends_at", missingScheduleTimestamp);
   if (Date.parse(endsAt) <= Date.parse(startsAt)) {
     throw new InvalidResponseError(`Slot ${slot.publicId} ends_at is not after starts_at`);
   }
@@ -654,12 +631,13 @@ export async function listCiSchedules(projectPublicId?: string): Promise<CiSched
   return response.schedules.map(ciScheduleView);
 }
 
-export async function listProjectMutationSchedules(
+export async function listProjectSchedulesByKind(
   projectPublicId: string,
+  kind: BatchKindName,
 ): Promise<ScheduleView[]> {
   invariant(
     isValidUuid(projectPublicId),
-    "listProjectMutationSchedules requires a valid project UUID",
+    "listProjectSchedulesByKind requires a valid project UUID",
   );
   const client = schedules();
   const response = await unary(client, client.listSchedules, {
@@ -672,7 +650,7 @@ export async function listProjectMutationSchedules(
       `ListSchedules returned ${response.schedules.length} schedules for limit ${SCHEDULES_LIMIT}`,
     );
   }
-  return response.schedules.map(scheduleView).filter((schedule) => schedule.kind === "mutation");
+  return response.schedules.map(scheduleView).filter((schedule) => schedule.kind === kind);
 }
 
 async function listSlotsRange(

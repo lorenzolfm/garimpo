@@ -25,24 +25,14 @@ let formatConfigSyncErrorPreview;
 let STARTER_CI_TEMPLATES;
 /** @type {typeof import("../src/lib/projects").starterCiTemplate} */
 let starterCiTemplate;
-/** @type {typeof import("../src/lib/projects").starterCiCopyKey} */
-let starterCiCopyKey;
-/** @type {typeof import("../src/lib/projects").starterInitCommandCopyKey} */
-let starterInitCommandCopyKey;
-/** @type {typeof import("../src/lib/projects").createCopyController} */
-let createCopyController;
-/** @type {typeof import("../src/lib/projects").copyAnnouncement} */
-let copyAnnouncement;
-/** @type {typeof import("../src/lib/projects").copyButtonAriaLabel} */
-let copyButtonAriaLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonLabel} */
-let copyButtonLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonVariant} */
-let copyButtonVariant;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
+let projectLayout;
+/** @type {import("svelte").Component<any>} */
 let projectOverviewPage;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
 
 before(async () => {
   vite = await createServer({
@@ -51,6 +41,7 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   ({
     GITHUB_APP_SETTINGS_URL,
     DEFAULT_BRANCH_PROJECTS_MAX,
@@ -61,15 +52,9 @@ before(async () => {
     formatConfigSyncErrorPreview,
     STARTER_CI_TEMPLATES,
     starterCiTemplate,
-    starterCiCopyKey,
-    starterInitCommandCopyKey,
-    createCopyController,
-    copyAnnouncement,
-    copyButtonAriaLabel,
-    copyButtonLabel,
-    copyButtonVariant,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
+  projectLayout = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+layout.svelte")).default;
   projectOverviewPage = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.svelte"))
     .default;
 });
@@ -179,23 +164,6 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
       }),
       { kind: "ready", label: "Ready", tone: "ok" },
     );
-    assert.equal(copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", "primary"), "primary");
-    assert.equal(
-      copyButtonVariant(
-        { kind: "copied", repository: "lorenzolfm/garimpo" },
-        "lorenzolfm/garimpo",
-        "primary",
-      ),
-      "success",
-    );
-    assert.equal(
-      copyButtonVariant(
-        { kind: "copied", repository: "lorenzolfm/other" },
-        "lorenzolfm/garimpo",
-        "primary",
-      ),
-      "primary",
-    );
     assert.equal(normalizeDefaultBranch("  trunk  "), "trunk");
     assert.equal(normalizeDefaultBranch("   "), "main");
   });
@@ -258,7 +226,7 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.equal(truncated, `${"a".repeat(19)}…`);
   });
 
-  it("rejects duplicate IDs, corrupt inputs, oversized slices, and invalid idle variants", () => {
+  it("rejects duplicate IDs, corrupt inputs, and oversized slices", () => {
     const validRun = {
       id: "10",
       projectId: "1",
@@ -322,12 +290,6 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
       () => matchDefaultBranchRuns([{ id: "1", defaultBranch: "main" }], tooManyRuns),
       /runs length/,
     );
-
-    assert.throws(
-      () =>
-        copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", /** @type {any} */ ("success")),
-      /idleVariant must be 'primary' or 'secondary'/,
-    );
   });
 });
 
@@ -342,6 +304,8 @@ describe("projects page server loader with ListRuns", () => {
   let loadProjectsPage;
   /** @type {(req: { limit: number }, cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
   let handleListRuns = (_req, cb) => cb({ code: grpcStatus.UNIMPLEMENTED, details: "unset" });
+  /** @type {(cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
+  let handleListHeldRuns = (cb) => cb(null, Buffer.from(ListRunsResponse.toBinary({ runs: [] })));
   /** @type {typeof import("../src/lib/proto/garimpo/v1/control").ListRunsResponse} */
   let ListRunsResponse;
   /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunPriority} */
@@ -453,6 +417,10 @@ describe("projects page server loader with ListRuns", () => {
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
           const decoded = ListRunsRequest.fromBinary(call.request);
+          if (decoded.state === RunState.HELD) {
+            handleListHeldRuns(callback);
+            return;
+          }
           handleListRuns({ limit: decoded.limit }, callback);
         },
       },
@@ -486,6 +454,58 @@ describe("projects page server loader with ListRuns", () => {
     controlService.forceShutdown();
   });
 
+  it("counts held runs per project and reports a failed count instead of zero", async (t) => {
+    const initial = handleListHeldRuns;
+    t.after(() => {
+      handleListHeldRuns = initial;
+    });
+    handleListRuns = (_req, callback) =>
+      callback(null, Buffer.from(ListRunsResponse.toBinary({ runs: [] })));
+    const visit = () =>
+      loadProjectsPage({ depends() {}, url: new URL("http://localhost/projects") });
+
+    handleListHeldRuns = (callback) =>
+      callback(
+        null,
+        Buffer.from(
+          ListRunsResponse.toBinary({
+            runs: [9n, 8n].map((id) => ({
+              id,
+              projectId: 1n,
+              version: 1n,
+              priority: RunPriority.LOW,
+              triggerEvent: RunTriggerEvent.PULL_REQUEST,
+              refName: "refs/pull/88/head",
+              headSha: "1111111111111111111111111111111111111111",
+              actor: "renovate[bot]",
+              state: RunState.HELD,
+              failureCause: 0,
+              inputs: {},
+            })),
+          }),
+        ),
+      );
+    const counted = await visit();
+    assert.equal(counted.heldRunsProblem, null);
+    assert.deepEqual(
+      counted.projects.map((/** @type {{ heldRuns: unknown }} */ project) => project.heldRuns),
+      [
+        { count: 2, hasMore: false },
+        { count: 0, hasMore: false },
+      ],
+    );
+
+    handleListHeldRuns = (callback) =>
+      callback({ code: grpcStatus.UNAVAILABLE, details: "upstream down" });
+    const failed = await visit();
+    assert.ok(failed.heldRunsProblem);
+    assert.equal(failed.runsProblem, null);
+    assert.deepEqual(
+      failed.projects.map((/** @type {{ heldRuns: unknown }} */ project) => project.heldRuns),
+      [null, null],
+    );
+  });
+
   it("registers garimpo:projects dependency and matches newest default-branch runs", async () => {
     /** @type {string[]} */
     const registeredDeps = [];
@@ -505,6 +525,7 @@ describe("projects page server loader with ListRuns", () => {
             headSha: "1111111111111111111111111111111111111111",
             actor: "lorenzolfm",
             state: RunState.SUCCEEDED,
+            failureCause: 0,
             createdAt: { seconds: 1_765_880_000n, nanos: 0 },
             inputs: {},
           },
@@ -518,6 +539,7 @@ describe("projects page server loader with ListRuns", () => {
             headSha: "deadbeef1234567890abcdef1234567890abcdef",
             actor: "lorenzolfm",
             state: RunState.FAILED,
+            failureCause: 0,
             createdAt: { seconds: 1_765_879_000n, nanos: 0 },
             inputs: {},
           },
@@ -531,6 +553,7 @@ describe("projects page server loader with ListRuns", () => {
             headSha: "0000000000000000000000000000000000000000",
             actor: "lorenzolfm",
             state: RunState.SUCCEEDED,
+            failureCause: 0,
             createdAt: { seconds: 1_765_870_000n, nanos: 0 },
             inputs: {},
           },
@@ -544,6 +567,7 @@ describe("projects page server loader with ListRuns", () => {
             headSha: "cafebabe1234567890abcdef1234567890abcdef",
             actor: "lorenzolfm",
             state: RunState.SUCCEEDED,
+            failureCause: 0,
             createdAt: { seconds: 1_765_869_000n, nanos: 0 },
             inputs: {},
           },
@@ -615,6 +639,7 @@ describe("projects page server loader with ListRuns", () => {
             headSha: "deadbeef1234567890abcdef1234567890abcdef",
             actor: "lorenzolfm",
             state: RunState.FAILED,
+            failureCause: 0,
             inputs: {},
           },
         ],
@@ -759,7 +784,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, /aria-label="Copy garimpo-worker init command for Nix"/);
   });
 
-  it("links no_linux_checks to starter ci.toml and handles starter copy feedback", async () => {
+  it("links no_linux_checks to starter ci.toml and defines starter templates", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -806,39 +831,6 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     const node = starterCiTemplate("node");
     assert.equal(node.ciToml.match(/\[\[steps\]\]/g)?.length, 1);
     assert.match(node.ciToml, /command = "npm ci && npm test"/);
-
-    /** @type {string[]} */
-    const written = [];
-    const controller = createCopyController({
-      getClipboard: () => ({
-        writeText: async (text) => {
-          written.push(text);
-        },
-      }),
-    });
-    const ciKey = starterCiCopyKey("rust");
-    const cmdKey = starterInitCommandCopyKey("rust");
-
-    const ciOutcome = await controller.copy(ciKey, rust.ciToml);
-    assert.equal(ciOutcome, "copied");
-    assert.equal(written[0], rust.ciToml);
-    assert.equal(copyButtonLabel(controller.getState(), ciKey, "Copy ci.toml"), "Copied");
-    assert.equal(
-      copyButtonAriaLabel(controller.getState(), ciKey, "starter ci.toml for Rust"),
-      "Copied starter ci.toml for Rust",
-    );
-    assert.equal(copyButtonVariant(controller.getState(), ciKey, "primary"), "success");
-    assert.equal(copyAnnouncement(controller.getState()), "Copied starter ci.toml (rust).");
-
-    const cmdOutcome = await controller.copy(cmdKey, rust.initCommand);
-    assert.equal(cmdOutcome, "copied");
-    assert.equal(written[1], rust.initCommand);
-    assert.equal(copyButtonLabel(controller.getState(), cmdKey, "Copy command"), "Copied");
-    assert.equal(
-      copyAnnouncement(controller.getState()),
-      "Copied garimpo-worker init command (rust).",
-    );
-    controller.dispose();
   });
 
   it("renders top-level banner, Config sync failed badge, and single-line row preview", () => {
@@ -991,5 +983,364 @@ describe("projects page default-branch health and GitOps sync UI", () => {
 
     assert.match(body, /Could not load CI schedules/);
     assert.doesNotMatch(body, /No declarative CI schedules synced/);
+  });
+
+  it("renders Bot PRs held badge and held links on /projects and /projects/[slug]", () => {
+    const projectsResult = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          projects: [
+            {
+              id: "1",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "100",
+              defaultBranch: "main",
+              visibility: "public",
+              mode: "gate",
+              labels: [],
+              trustedAuthors: [],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              holdBotPullRequests: true,
+              heldRuns: { count: 2, hasMore: false },
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
+              configSyncError: null,
+              configSyncErrorAt: null,
+              defaultBranchRun: null,
+              dispatchInputs: [],
+            },
+          ],
+          problem: null,
+          runsProblem: null,
+          undeclaredState: { kind: "not_configured" },
+        },
+        form: null,
+      },
+    });
+    assert.match(projectsResult.body, /Bot PRs held/);
+    assert.match(
+      projectsResult.body,
+      /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?2 held runs/,
+    );
+
+    const layoutResult = render(projectLayout, {
+      context: new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]),
+      props: {
+        data: {
+          project: {
+            id: "1",
+            publicId: "01950000-0000-7000-8000-000000000001",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "public",
+            mode: "gate",
+            enabled: true,
+            appVisible: true,
+            managedInGit: true,
+            holdBotPullRequests: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: createRawSnippet(() => ({ render: () => "<div>overview</div>" })),
+      },
+    });
+    assert.match(layoutResult.body, /Bot PRs held/);
+
+    const overviewResult = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo", holdBotPullRequests: true },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+          heldRuns: { count: 250, hasMore: true },
+          heldRunsProblem: null,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedulesProblem: null,
+          ciSchedules: [],
+        },
+      },
+    });
+    assert.match(overviewResult.body, /250\+ held bot PR runs are waiting for manual release\./);
+    assert.match(
+      overviewResult.body,
+      /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?Review held runs/,
+    );
+  });
+
+  it("renders streamlined /projects rows with a single Run… button", () => {
+    const { body } = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          problem: null,
+          runsProblem: null,
+          projects: [
+            {
+              id: "1",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "1001",
+              defaultBranch: "main",
+              visibility: "public",
+              mode: "shadow",
+              labels: ["nix", "homelab-2"],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
+              defaultBranchRun: null,
+              dispatchInputs: [],
+            },
+            {
+              id: "2",
+              slug: "elo",
+              repository: "lorenzolfm/elo",
+              githubRepoId: "1002",
+              defaultBranch: "main",
+              visibility: "private",
+              mode: "gate",
+              labels: [],
+              trustedAuthors: [],
+              allowForks: false,
+              enabled: false,
+              managedInGit: false,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: null,
+              defaultBranchRun: null,
+              dispatchInputs: [],
+            },
+          ],
+          undeclaredState: { kind: "listed", repos: [] },
+        },
+        form: null,
+      },
+    });
+
+    assert.doesNotMatch(body, /id="run-branch-1"/);
+    assert.doesNotMatch(body, /id="run-sha-1"/);
+    assert.doesNotMatch(body, /href="\/projects\/garimpo\/fuzzing"/);
+    assert.doesNotMatch(body, /trusted:/);
+    assert.doesNotMatch(body, /labels:/);
+    assert.doesNotMatch(body, /<p[^>]*>[^<]*Shadow mode:/);
+    assert.match(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.match(body, />Shadow</);
+    assert.match(body, /aria-label="Run garimpo"/);
+    assert.match(body, /<button[^>]*disabled[^>]*aria-label="Run elo"/);
+  });
+
+  it("renders /projects/[slug] header Run now button with readiness states", () => {
+    const child = createRawSnippet(() => ({ render: () => "<div>child</div>" }));
+    const context = new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]);
+
+    const ready = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "1",
+            publicId: "prj_01",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "public",
+            mode: "gate",
+            enabled: true,
+            appVisible: true,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(
+      ready.body,
+      /<button[^>]*aria-label="Run now for garimpo"[^>]*>(?:<!--.*?-->|\s)*Run now/,
+    );
+    assert.doesNotMatch(ready.body, /<button[^>]*disabled[^>]*aria-label="Run now for garimpo"/);
+
+    const disabledProject = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "2",
+            publicId: "prj_02",
+            slug: "paused",
+            repository: "lorenzolfm/paused",
+            defaultBranch: "main",
+            visibility: "private",
+            mode: "gate",
+            enabled: false,
+            appVisible: true,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(disabledProject.body, /<button[^>]*disabled[^>]*aria-label="Run now for paused"/);
+
+    const invisibleProject = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "3",
+            publicId: "prj_03",
+            slug: "invisible",
+            repository: "lorenzolfm/invisible",
+            defaultBranch: "main",
+            visibility: "private",
+            mode: "gate",
+            enabled: true,
+            appVisible: false,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(
+      invisibleProject.body,
+      /<button[^>]*disabled[^>]*aria-label="Run now for invisible"/,
+    );
+  });
+});
+
+describe("project detail layout server loader", () => {
+  it("reports appVisible without waiting for the dispatch inputs in ci.toml", async () => {
+    const controlProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
+    const runsProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
+    const typesProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const { GetDispatchInputsResponse } = controlProto;
+    const { GetProjectFuzzSummaryResponse } = runsProto;
+    const { ProjectMode, ProjectVisibility } = typesProto;
+
+    let dispatchInputsCalls = 0;
+    let projectVisible = true;
+    const grpcServer = new Server();
+    grpcServer.addService(
+      {
+        getProjectFuzzSummary: {
+          path: "/garimpo.v1.RunsService/GetProjectFuzzSummary",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+        getDispatchInputs: {
+          path: "/garimpo.v1.ControlService/GetDispatchInputs",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+      },
+      {
+        getProjectFuzzSummary: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          const payload = GetProjectFuzzSummaryResponse.toBinary({
+            project: {
+              id: 7n,
+              publicId: "prj_07",
+              slug: "garimpo",
+              githubOwner: "lorenzolfm",
+              githubRepo: "garimpo",
+              githubRepoId: projectVisible ? 1007n : undefined,
+              installationId: projectVisible ? 42n : undefined,
+              defaultBranch: "main",
+              visibility: ProjectVisibility.PUBLIC,
+              trustedAuthorsOnly: true,
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              defaultLabels: [],
+              enabled: true,
+              managedInGit: true,
+              mode: ProjectMode.GATE,
+            },
+            fuzzTargetCount: 1,
+            unacknowledgedCrashGroupCount: 0,
+          });
+          callback(null, Buffer.from(payload));
+        },
+        getDispatchInputs: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          dispatchInputsCalls += 1;
+          const payload = GetDispatchInputsResponse.toBinary({ inputs: [] });
+          callback(null, Buffer.from(payload));
+        },
+      },
+    );
+
+    const port = await new Promise((resolve, reject) =>
+      grpcServer.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, bound) =>
+        error ? reject(error) : resolve(bound),
+      ),
+    );
+    const previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
+    process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
+    const layoutVite = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    try {
+      const { load } = await layoutVite.ssrLoadModule(
+        "/src/routes/projects/[slug]/+layout.server.ts",
+      );
+      const loaded = await load({ params: { slug: "garimpo" } });
+      assert.equal(loaded.project.appVisible, true);
+
+      projectVisible = false;
+      const invisible = await load({ params: { slug: "garimpo" } });
+      assert.equal(invisible.project.appVisible, false);
+      assert.equal(dispatchInputsCalls, 0);
+    } finally {
+      if (previousGrpcUrl === undefined) {
+        delete process.env.GARIMPO_GRPC_URL;
+      } else {
+        process.env.GARIMPO_GRPC_URL = previousGrpcUrl;
+      }
+      await layoutVite.close();
+      grpcServer.forceShutdown();
+    }
   });
 });

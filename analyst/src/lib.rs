@@ -87,6 +87,10 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
                     environment.clone(),
                     std::sync::Arc::clone(&work_root),
                 );
+                let chrome = match &options.axe_script {
+                    None => chrome,
+                    Some(script) => chrome.with_axe(script).map_err(Error::Browser)?,
+                };
                 let version = chrome.check().await.map_err(Error::Browser)?;
                 tracing::info!(version, "design loops can run here");
                 Some(chrome)

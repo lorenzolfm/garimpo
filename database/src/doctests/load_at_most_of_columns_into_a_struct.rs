@@ -9,7 +9,7 @@ diesel::table! {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = notes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = notes)]
 pub struct Note {
     pub id: i32,
     pub body: String,

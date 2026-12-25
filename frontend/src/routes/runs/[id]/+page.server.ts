@@ -2,7 +2,6 @@ import type { FuzzJobSummaryView } from "$lib/fuzz";
 import type { CreateInsightFieldErrors } from "$lib/performance";
 import type { StepArtifactView } from "$lib/runs";
 import { RerunRunMode } from "$lib/proto/garimpo/v1/control";
-import { RunState } from "$lib/proto/garimpo/v1/types";
 import {
   grpcCode,
   grpcProblem,
@@ -11,14 +10,16 @@ import {
   listProjects,
   listRunStepArtifacts,
   listWorkers,
-  manualRunJobs,
   parseId,
   projectMode,
-  runActor,
+  releaseHeldRun,
   runAnnotationView,
   runJobViews,
   runView,
+  type ReleaseHeldRunOutcome,
 } from "$lib/server/ci";
+import { normalizeDefaultBranch } from "$lib/projects";
+import { handleManualRunAction } from "$lib/server/dispatch";
 import { handleCreateInsightAction } from "$lib/server/insights";
 import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
@@ -69,20 +70,21 @@ export const load: PageServerLoad = async ({ params, url }) => {
       requestedJobId !== null && jobs.some((job) => job.id === requestedJobId.toString())
         ? requestedJobId.toString()
         : null;
-    const mutations = jobs.some((job) => job.kind === "mutation")
-      ? await mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
-          console.error("ListMutationJobs failed", caught);
-          return [];
-        })
-      : [];
     const runPublicId = response.run.publicId ?? null;
-    const stepArtifacts: StepArtifactView[] =
+    const [mutations, stepArtifacts] = await Promise.all([
+      jobs.some((job) => job.kind === "mutation")
+        ? mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
+            console.error("ListMutationJobs failed", caught);
+            return [];
+          })
+        : [],
       runPublicId !== null && runPublicId.length > 0
-        ? await listRunStepArtifacts(runPublicId, jobs).catch((caught) => {
+        ? listRunStepArtifacts(runPublicId, jobs).catch((caught) => {
             console.error("ListArtifacts(step_artifact) failed:", caught);
             return [] as StepArtifactView[];
           })
-        : [];
+        : ([] as StepArtifactView[]),
+    ]);
     return {
       initialJobId,
       mutations,
@@ -102,8 +104,11 @@ export const load: PageServerLoad = async ({ params, url }) => {
         project === undefined
           ? null
           : {
+              id: project.id.toString(),
               slug: project.slug,
               repository: `${project.githubOwner}/${project.githubRepo}`,
+              defaultBranch: normalizeDefaultBranch(project.defaultBranch),
+              enabled: project.enabled,
               mode: projectMode(project.mode),
             },
     };
@@ -120,6 +125,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
 };
 
 export const actions: Actions = {
+  run: async ({ request }) => handleManualRunAction(request),
   cancel: async ({ params }) => {
     const runId = parseId(params.id);
     if (runId === null) {
@@ -142,40 +148,23 @@ export const actions: Actions = {
     if (runId === null) {
       return fail(404, { problem: "No such run." });
     }
-    let startedRunId: bigint;
+    let outcome: ReleaseHeldRunOutcome;
     try {
-      const client = control();
-      const [current, projects] = await Promise.all([
-        unary(client, client.getRun, { runId }),
-        listProjects(),
-      ]);
-      const run = current.run;
-      invariant(run !== undefined, `GetRun returned no run for #${runId}`);
-      if (run.state !== RunState.HELD) {
-        return fail(409, { problem: "This run is no longer held." });
-      }
-      const project = projects.find((candidate) => candidate.id === run.projectId);
-      if (project === undefined) {
-        return fail(404, { problem: "Project not found for this run." });
-      }
-      const response = await unary(client, client.triggerRun, {
-        projectId: run.projectId,
-        trigger: { oneofKind: "manual", manual: { inputs: {} } },
-        refName: run.refName,
-        headSha: run.headSha,
-        actor: runActor(),
-        jobs: manualRunJobs(project),
-      });
-      invariant(response.run !== undefined, `TriggerRun returned no run for #${runId}`);
-      startedRunId = response.run.id;
+      outcome = await releaseHeldRun(runId);
     } catch (caught) {
       console.error("Releasing a held run failed:", caught);
       return fail(502, { problem: grpcProblem(caught) });
     }
-    if (startedRunId !== runId) {
-      redirect(303, `/runs/${startedRunId}`);
+    switch (outcome.kind) {
+      case "released":
+        return { released: true };
+      case "started_another":
+        redirect(303, `/runs/${outcome.startedRunId}`);
+      case "not_held":
+        return fail(409, { problem: "This run is no longer held." });
+      case "project_missing":
+        return fail(404, { problem: "Project not found for this run." });
     }
-    return { released: true };
   },
   rerunRun: async ({ params, request }) => {
     const runId = parseId(params.id);

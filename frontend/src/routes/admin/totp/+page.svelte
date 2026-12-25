@@ -6,7 +6,7 @@
     CopyButton,
     FormField,
     SectionHeading,
-    Select,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -72,9 +72,8 @@
           label="Copy all"
           statusMessage="Recovery codes copied"
           errorMessage="Could not copy recovery codes"
-          class="inline-flex min-h-9 items-center rounded-control border border-status-ok-border
-                 bg-status-ok-bg px-3 py-1.5 text-xs font-medium text-status-ok-text
-                 transition-colors hover:border-status-ok-dot/50"
+          variant="success"
+          size="sm"
         />
       </div>
 
@@ -174,9 +173,9 @@
                     label="Copy secret"
                     statusMessage="Secret key copied"
                     errorMessage="Could not copy secret key"
-                    class="inline-flex min-h-9 items-center rounded-control px-2 font-mono text-xs
-                           font-medium text-accent transition-colors hover:bg-surface-elevated
-                           hover:text-accent-hover"
+                    variant="secondary"
+                    size="sm"
+                    class="font-mono"
                   />
                 </div>
                 <div
@@ -198,9 +197,9 @@
                   label="Copy URI"
                   statusMessage="otpauth URI copied"
                   errorMessage="Could not copy otpauth URI"
-                  class="inline-flex min-h-9 items-center rounded-control px-2 font-mono text-xs
-                         font-medium text-accent transition-colors hover:bg-surface-elevated
-                         hover:text-accent-hover"
+                  variant="secondary"
+                  size="sm"
+                  class="font-mono"
                 />
               </div>
               <div
@@ -308,14 +307,14 @@
 
         <div class="grid gap-4 sm:grid-cols-2">
           <FormField for="removeSecondFactorKind" label="Verification Method">
-            <Select
+            <SelectInput
               id="removeSecondFactorKind"
               name="secondFactorKind"
               bind:value={removeSecondFactorKind}
             >
               <option value="totp">Authenticator code (TOTP)</option>
               <option value="recovery">One-time recovery code</option>
-            </Select>
+            </SelectInput>
           </FormField>
 
           <FormField

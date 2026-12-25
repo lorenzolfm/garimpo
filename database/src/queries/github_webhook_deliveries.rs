@@ -225,7 +225,6 @@ pub struct LatestHead {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct DeliveryIdRow {
     delivery_id: crate::types::NonEmptyText,
@@ -234,7 +233,6 @@ struct DeliveryIdRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct DeliveryCursorRow {
     received_at: time::OffsetDateTime,
@@ -244,7 +242,6 @@ struct DeliveryCursorRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct DeliverySummaryRow {
     delivery_id: crate::types::NonEmptyText,
@@ -300,7 +297,6 @@ impl From<DeliverySummaryRow> for WebhookDeliverySummary {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct DeliveryDetailRow {
     #[diesel(embed)]
@@ -311,7 +307,6 @@ struct DeliveryDetailRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct PayloadBytesRow {
     payload_bytes: Option<i32>,
@@ -320,7 +315,6 @@ struct PayloadBytesRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct DeliveryHeadRow {
     head_sha: Option<String>,
@@ -330,7 +324,6 @@ struct DeliveryHeadRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct DeliveryProjectScopeRow {
     project_id: Option<crate::types::ProjectId>,

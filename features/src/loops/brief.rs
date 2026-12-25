@@ -42,7 +42,7 @@ impl Draft {
     }
 }
 
-fn quiet(text: &str) -> String {
+pub(crate) fn quiet(text: &str) -> String {
     let mut quiet = String::with_capacity(text.len());
     for found in text.chars() {
         quiet.push(found);
@@ -53,11 +53,11 @@ fn quiet(text: &str) -> String {
     quiet.replace("<!--", "&lt;!--")
 }
 
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     quiet(text).replace('\n', " ")
 }
 
-fn section(out: &mut String, heading: &str, text: &str) {
+pub(crate) fn section(out: &mut String, heading: &str, text: &str) {
     if !out.is_empty() {
         out.push_str("\n\n");
     }
@@ -98,6 +98,7 @@ fn evidence(detail: &database::queries::suggestions::Detail, base_url: Option<&s
             sentinel::render::code(&signal.query)
         ));
     }
+    lines.extend(detail.pages.iter().map(|page| cited_page(detail, page, base_url)));
     if let Some(design) = &detail.design {
         lines.push(format!(
             "- <{}>, as it was {}{}",
@@ -109,6 +110,66 @@ fn evidence(detail: &database::queries::suggestions::Detail, base_url: Option<&s
         lines.extend(system.inconsistencies.iter().map(|text| format!("- {}", line(text))));
     }
     lines.join("\n")
+}
+
+fn cited_page(
+    detail: &database::queries::suggestions::Detail,
+    page: &database::queries::tours::PageEvidence,
+    base_url: Option<&str>,
+) -> String {
+    let size = page.viewport.label();
+    let screen = base_url.map_or_else(
+        || size.to_owned(),
+        |base| {
+            let id = *detail.listed.suggestion.public_id;
+            format!("[{size}]({base}/suggestions/{id}/screens/{})", *page.screen_public_id)
+        },
+    );
+    let mut text = format!(
+        "- {}\n  <{}>, {screen}, as it was {}",
+        line(&page.note),
+        page.url.as_str(),
+        sentinel::render::when(page.captured_at)
+    );
+    if let Some(item) = page.finding_json.as_ref().map(crate::tours::Item::stored) {
+        crate::designs::add(
+            &mut text,
+            format_args!(
+                "\n  {}: {}: {}",
+                item.area.label(),
+                sentinel::render::code(&item.element),
+                line(&item.detail)
+            ),
+        );
+    }
+    if let Some(measured) = page.measured() {
+        crate::designs::add(
+            &mut text,
+            format_args!("\n  {} was {}", measured.measure.label(), measured.observed),
+        );
+    }
+    text
+}
+
+fn comparison(detail: &database::queries::suggestions::Detail) -> String {
+    let rows = crate::tours::stored_comparison(&detail.listed.suggestion.comparison_json);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let cell = |text: &str| line(text).replace('|', "\\|");
+    let mut table = String::from("| | This project | Competitors |\n| --- | --- | --- |\n");
+    for row in rows {
+        crate::designs::add(
+            &mut table,
+            format_args!(
+                "| {} | {} | {} |\n",
+                cell(&row.aspect),
+                cell(&row.ours),
+                cell(&row.theirs)
+            ),
+        );
+    }
+    table
 }
 
 fn screens(
@@ -225,30 +286,53 @@ pub fn draft(
     let mut body = String::new();
     section(&mut body, "Problem", &quiet(&suggestion.problem));
     section(&mut body, "Evidence", &evidence(detail, base_url));
-    let plan = format!(
+    let comparison = comparison(detail);
+    if !comparison.is_empty() {
+        section(&mut body, "Compared with competitors", &comparison);
+    }
+    section(&mut body, "What to do", &plan(option, str::to_owned));
+    section(&mut body, "Brief", &quiet(&option.brief));
+    section(&mut body, "Options not taken", &not_taken(&detail.options, chosen, str::to_owned));
+    Draft { title: titled(suggestion.title.as_str()), body }
+}
+
+pub(crate) fn titled(text: &str) -> String {
+    let mut title = line(text);
+    if let Some((end, _)) = title.char_indices().nth(TITLE_CHARS_MAX) {
+        title.truncate(end);
+    }
+    title
+}
+
+pub(crate) fn plan(
+    option: &database::queries::suggestions::SuggestedOption,
+    clean: fn(&str) -> String,
+) -> String {
+    let line = |text: &str| line(&clean(text));
+    format!(
         "**{}**\n\n{}\n\n- Impact: {}\n- Scope: {}\n- Risk ({}): {}",
         line(option.title.as_str()),
-        quiet(&option.summary),
+        quiet(&clean(&option.summary)),
         line(&option.impact),
         line(&option.scope),
         option.risk_level.label(),
         line(&option.risk)
-    );
-    section(&mut body, "What to do", &plan);
-    section(&mut body, "Brief", &quiet(&option.brief));
-    let others: Vec<String> = detail
-        .options
+    )
+}
+
+pub(crate) fn not_taken(
+    options: &[database::queries::suggestions::SuggestedOption],
+    chosen: usize,
+    clean: fn(&str) -> String,
+) -> String {
+    let line = |text: &str| line(&clean(text));
+    let others: Vec<String> = options
         .iter()
         .enumerate()
         .filter(|(index, _)| *index != chosen)
         .map(|(_, other)| format!("- **{}**: {}", line(other.title.as_str()), line(&other.summary)))
         .collect();
-    section(&mut body, "Options not taken", &others.join("\n"));
-    let mut title = line(suggestion.title.as_str());
-    if let Some((end, _)) = title.char_indices().nth(TITLE_CHARS_MAX) {
-        title.truncate(end);
-    }
-    Draft { title, body }
+    others.join("\n")
 }
 
 #[must_use]
@@ -256,7 +340,11 @@ pub fn footer(suggestion: database::types::Uuidv7, base_url: Option<&str>) -> St
     let id = *suggestion;
     let origin = base_url.map_or_else(
         || format!("Started by a person from garimpo suggestion `{id}`."),
-        |base| format!("Started by a person from [a garimpo suggestion]({base}/suggestions/{id})."),
+        |base| {
+            format!(
+                "Started by a person from [a garimpo suggestion]({base}/inbox/suggestion/{id})."
+            )
+        },
     );
     format!("---\n\n{origin}\n\n<!-- garimpo-suggestion: {id} -->")
 }
@@ -293,7 +381,7 @@ mod tests {
         let marker = "<!-- garimpo-suggestion: 0198b2f0-0000-7000-8000-000000000001 -->";
         assert!(super::footer(id, None).ends_with(marker));
         let linked = super::footer(id, Some("https://garimpo.test"));
-        assert!(linked.contains("(https://garimpo.test/suggestions/0198b2f0-"));
+        assert!(linked.contains("(https://garimpo.test/inbox/suggestion/0198b2f0-"));
         assert!(linked.ends_with(marker));
     }
 }

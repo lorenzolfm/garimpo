@@ -40,30 +40,39 @@ let
   '';
 
   spin = pkgs.writeText "garimpo-workstation-spin.py" ''
-    import json, multiprocessing, os, time
+    import json, multiprocessing, time
 
     SECONDS = 10
 
-    def ci_cpu():
-        with open("/sys/fs/cgroup/garimpo.slice/cpu.stat") as stat:
+    fork = multiprocessing.get_context("fork")
+    loops = fork.RawArray("Q", ${toString cores})
+
+    def spin(core):
+        while True:
+            for _ in range(1000):
+                pass
+            loops[core] += 1000
+
+    def cpu(group):
+        with open(f"/sys/fs/cgroup/{group}/cpu.stat") as stat:
             return int(stat.readline().split()[1]) / 1e6
 
-    def spin(_):
-        loops = 0
-        end = time.monotonic() + SECONDS
-        while time.monotonic() < end:
-            for _ in range(1000):
-                loops += 1
-        return loops, time.process_time()
+    def sample():
+        return {
+            "seconds": time.monotonic(),
+            "loops": sum(loops),
+            "owner_cpu": cpu("user.slice"),
+            "ci_cpu": cpu("garimpo.slice"),
+        }
 
-    before = ci_cpu()
-    with multiprocessing.get_context("fork").Pool(${toString cores}) as pool:
-        done = pool.map(spin, range(${toString cores}), chunksize=1)
-    print(json.dumps({
-        "loops": sum(loops for loops, _ in done),
-        "owner_cpu": sum(cpu for _, cpu in done),
-        "ci_cpu": ci_cpu() - before,
-    }))
+    for core in range(${toString cores}):
+        fork.Process(target=spin, args=(core,), daemon=True).start()
+    while not all(loops):
+        time.sleep(0.01)
+    before = sample()
+    time.sleep(SECONDS)
+    after = sample()
+    print(json.dumps({key: after[key] - before[key] for key in before}))
   '';
 
   fillMemory = pkgs.writeText "garimpo-workstation-fill-memory.py" ''
@@ -329,6 +338,10 @@ let
         return [event for event in map(json.loads, lines) if event["event"] == kind]
 
 
+    def ended(job, kind="completed"):
+        return next((event for event in events(kind) if event["job"] == job), None)
+
+
     def running():
         ended = {event["job"] for kind in ("released", "completed") for event in events(kind)}
         return [event["job"] for event in events("leased") if event["job"] not in ended]
@@ -357,6 +370,10 @@ let
         done = json.loads(machine.succeed(f"{command} ${python}/bin/python3 ${spin}"))
         print(done)
         return done
+
+
+    def pace(done):
+        return done["loops"] / done["seconds"]
 
 
     def spin_without_builds():
@@ -397,20 +414,19 @@ in
         assert int(kills) >= 1, kills
 
     with subtest("a build past its time limit ends, and frees its slot and its Nix build"):
-        earlier = builds()
-        stuck = queue("echo waiting; while :; do :; done", timeout_secs=20)
         filler = queue()
-        wait_for("a full worker", lambda: running() == [first, stuck, filler])
-        wait_for("the stuck build", lambda: len(builds()) > len(earlier) + 1)
-        waiting = queue(timeout_secs=20)
-        wait_for("the end of the stuck job", lambda: stuck not in running())
-        done = next(event for event in events("completed") if event["job"] == stuck)
+        wait_for("two builds", lambda: running() == [first, filler] and len(builds()) == 2)
+        stuck = queue("echo waiting; while :; do :; done", timeout_secs=40)
+        waiting = queue(timeout_secs=5)
+        wait_for("the end of the stuck job", lambda: ended(stuck))
+        done = ended(stuck)
         print(done)
         assert done["outcome"] == "timed_out", done
-        assert "time limit of 20.0s" in done["summary"], done
-        assert "waiting" in done["summary"], done
-        wait_for("the next job in its slot", lambda: waiting in running())
-        wait_for("the end of the next job", lambda: waiting not in running())
+        assert "time limit of 40.0s" in done["summary"], done
+        assert "job> waiting" in done["summary"], done
+        wait_for("the end of the next job", lambda: ended(waiting))
+        leased = next(event for event in events("leased") if event["job"] == waiting)
+        assert leased["at"] >= done["at"], (done, leased)
         wait_for("no orphaned build", lambda: len(builds()) == 2, 30)
         assert running() == [first, filler], running()
 
@@ -436,7 +452,7 @@ in
             after = spin_without_builds()
             assert running() == [first, second, third], running()
             cpu_share = beside["owner_cpu"] / (beside["owner_cpu"] + beside["ci_cpu"])
-            speed = beside["loops"] / min(before["loops"], after["loops"])
+            speed = pace(beside) / min(pace(before), pace(after))
             print(f"the owner got {cpu_share:.1%} of the CPU and ran at {speed:.1%} of its speed")
             assert beside["ci_cpu"] > 0, "the builds must want the CPU too"
             assert cpu_share >= 0.9, cpu_share
@@ -483,11 +499,17 @@ in
         assert last["job"] == second and last["shed"], last
         time.sleep(10)
         assert running() == [first], running()
+  '';
+
+  nixosWorkstationStops = boot "garimpo-workstation-stops" machine ''
+    machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("garimpo-worker.service")
 
     with subtest("a game stops every job within seconds"):
-        machine.succeed("rm /run/owner-is-here")
-        fourth = queue()
-        wait_for("two jobs", lambda: running() == [first, fourth])
+        first, second = queue(), queue()
+        wait_for("two jobs", lambda: running() == [first, second])
+        wait_for("two builds", lambda: len(builds()) >= 2)
+        assert events("budget")[-1]["applies"] == "away"
         machine.succeed("cp -L $(command -v bash) /tmp/a-game")
         started = time.monotonic()
         sleep = "${pkgs.coreutils}/bin/sleep"
@@ -503,21 +525,21 @@ in
         def ctl(command):
             return machine.succeed(f"su alice -s /bin/sh -c 'garimpo-worker-ctl {command}'")
 
-        fifth = queue()
-        wait_for("the fifth job", lambda: running() == [fifth])
+        third = queue()
+        wait_for("the third job", lambda: running() == [third])
         ctl("pause 20s")
         wait_for("no jobs", lambda: running() == [], 30)
         assert "until 20" in events("budget")[-1]["reason"]
-        sixth = queue()
-        wait_for("the sixth job after the pause", lambda: running() == [sixth], 60)
+        fourth = queue()
+        wait_for("the fourth job after the pause", lambda: running() == [fourth], 60)
         ctl("pause")
         wait_for("no jobs", lambda: running() == [], 30)
         assert "pause: until resumed" in ctl("status")
-        seventh = queue()
+        fifth = queue()
         time.sleep(10)
         assert running() == [], running()
         ctl("resume")
-        wait_for("the seventh job", lambda: running() == [seventh], 60)
+        wait_for("the fifth job", lambda: running() == [fifth], 60)
   '';
 
   nixosWorkstationBatch = boot "garimpo-workstation-batch" batchMachine ''
@@ -526,10 +548,6 @@ in
 
     def job_log(job):
         return machine.succeed(f"cat /srv/logs/{job} || true")
-
-
-    def ended(job, kind="completed"):
-        return next((event for event in events(kind) if event["job"] == job), None)
 
 
     def tested_two(job):

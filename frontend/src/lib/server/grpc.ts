@@ -7,6 +7,7 @@ import {
   makeBackendConnectedStatus,
   makeBackendErrorStatus,
 } from "$lib/backend-status";
+import { assertInvariant as invariant } from "$lib/invariant";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { DataSourcesServiceClient } from "$lib/proto/garimpo/v1/data_sources.grpc-client";
@@ -39,7 +40,7 @@ const CHANNEL_OPTIONS = {
 };
 
 const TIMEOUT_MS_DEFAULT = 5_000;
-export const SWEEP_TIMEOUT_MS = 125_000;
+export const SWEEP_TIMEOUT_MS = 245_000;
 const TIMEOUT_MS_MAX = SWEEP_TIMEOUT_MS;
 const STATUS_CHECK_TIMEOUT_MS = 2_000;
 const DEV_GARIMPO_GRPC_TARGET = "127.0.0.1:50051";
@@ -111,11 +112,7 @@ let projectAnalysesClient: ProjectAnalysisServiceClient | undefined;
 let loopsClient: LoopsServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
-export function invariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
+export { invariant };
 
 invariant(
   Number.isInteger(STATUS_CHECK_TIMEOUT_MS) &&

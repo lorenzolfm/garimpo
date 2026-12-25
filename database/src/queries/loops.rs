@@ -30,7 +30,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::loops, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::loops)]
 pub struct LoopReads {
     pub reads_runs: bool,
     pub reads_job_logs: bool,
@@ -42,7 +42,7 @@ pub struct LoopReads {
 impl LoopSettings {
     #[must_use]
     pub const fn has_evidence(&self) -> bool {
-        self.page_url.is_some() || self.reads.give_evidence()
+        self.page_url.is_some() || !self.tour.is_empty() || self.reads.give_evidence()
     }
 }
 
@@ -79,7 +79,7 @@ impl LoopReads {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::loops, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::loops)]
 pub struct Loop {
     pub id: crate::types::LoopId,
     pub public_id: crate::types::Uuidv7,
@@ -92,6 +92,9 @@ pub struct Loop {
     pub runs_per_week_max: crate::types::PositiveSmallint,
     pub tokens_per_week_max: crate::types::PositiveBigint,
     pub page_url: Option<crate::types::loops::ContextUrl>,
+    pub template: Option<crate::types::loops::LoopTemplate>,
+    #[diesel(column_name = tour_json)]
+    pub tour: crate::types::loops::Tour,
     pub paused_at: Option<time::OffsetDateTime>,
     pub created_at: time::OffsetDateTime,
 }
@@ -105,6 +108,8 @@ pub struct LoopSettings {
     pub runs_per_week_max: crate::types::PositiveSmallint,
     pub tokens_per_week_max: crate::types::PositiveBigint,
     pub page_url: Option<crate::types::loops::ContextUrl>,
+    pub template: Option<crate::types::loops::LoopTemplate>,
+    pub tour: crate::types::loops::Tour,
 }
 
 #[must_use]
@@ -136,6 +141,7 @@ pub async fn create(
     new: &LoopSettings,
 ) -> Result<SaveLoopOutcome, crate::Error> {
     assert!(new.has_evidence());
+    assert!(new.page_url.is_none() || new.tour.is_empty());
     if is_name_taken(connection, project_id, &new.name, None).await? {
         return Ok(SaveLoopOutcome::NameTaken);
     }
@@ -163,6 +169,8 @@ pub async fn create(
             crate::schema::loops::runs_per_week_max.eq(new.runs_per_week_max),
             crate::schema::loops::tokens_per_week_max.eq(new.tokens_per_week_max),
             crate::schema::loops::page_url.eq(new.page_url.as_ref()),
+            crate::schema::loops::template.eq(new.template.as_ref()),
+            crate::schema::loops::tour_json.eq(&new.tour),
             crate::schema::loops::created_at.eq(now),
             crate::schema::loops::updated_at.eq(now),
         ))
@@ -179,6 +187,7 @@ pub async fn update(
     new: &LoopSettings,
 ) -> Result<SaveLoopOutcome, crate::Error> {
     assert!(new.has_evidence());
+    assert!(new.page_url.is_none() || new.tour.is_empty());
     if is_name_taken(connection, found.project_id, &new.name, Some(found.id)).await? {
         return Ok(SaveLoopOutcome::NameTaken);
     }
@@ -197,6 +206,7 @@ pub async fn update(
                 crate::schema::loops::runs_per_week_max.eq(new.runs_per_week_max),
                 crate::schema::loops::tokens_per_week_max.eq(new.tokens_per_week_max),
                 crate::schema::loops::page_url.eq(new.page_url.as_ref()),
+                crate::schema::loops::tour_json.eq(&new.tour),
                 crate::schema::loops::updated_at.eq(now),
             ))
             .returning(Loop::as_returning())
@@ -295,7 +305,7 @@ pub struct Used {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::analyses, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyses)]
 struct RunUse {
     input_tokens: crate::types::NonNegativeBigint,
     output_tokens: crate::types::NonNegativeBigint,
@@ -339,7 +349,7 @@ pub async fn used_since(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::project_context_items, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_context_items)]
 pub struct ContextItem {
     pub public_id: crate::types::Uuidv7,
     pub kind: crate::types::loops::ContextKind,

@@ -2,10 +2,11 @@ use base64::Engine as _;
 use ed25519_dalek::Signer as _;
 use std::fmt::Write as _;
 
+pub use nix_cache_core::CACHE_NAR_BYTES_MAX;
+pub use nix_cache_core::CACHE_NAR_UNCOMPRESSED_BYTES_MAX;
+
 pub const CACHE_INFO_BYTES_MAX: usize = 1_024;
 pub const CACHE_NARINFO_BYTES_MAX: usize = 1_048_576;
-pub const CACHE_NAR_BYTES_MAX: u64 = 4 * 1024 * 1024 * 1024;
-pub const CACHE_NAR_UNCOMPRESSED_BYTES_MAX: u64 = 16 * 1024 * 1024 * 1024;
 pub const CACHE_NAR_CHUNK_BYTES: usize = 64 * 1024;
 pub const CACHE_HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const CACHE_NAR_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -22,7 +23,9 @@ pub const RUN_UPLOAD_TRACKER_CAPACITY_MAX: usize = 4_096;
 
 const _: () = assert!(CACHE_INFO_BYTES_MAX > 0);
 const _: () = assert!(CACHE_NARINFO_BYTES_MAX > CACHE_INFO_BYTES_MAX);
-const _: () = assert!(CACHE_NAR_BYTES_MAX <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
+const _: () = assert!(
+    nix_cache_core::CACHE_NAR_BYTES_MAX <= nix_cache_core::CACHE_NAR_UNCOMPRESSED_BYTES_MAX
+);
 const _: () = assert!(CACHE_NAR_CHUNK_BYTES > 0);
 const _: () = assert!(!CACHE_HANDLER_TIMEOUT.is_zero());
 const _: () = assert!(!CACHE_NAR_READ_TIMEOUT.is_zero());
@@ -34,7 +37,7 @@ const _: () = assert!(QUERY_MISSING_PATHS_PER_RUN_MAX >= 1_024);
 const _: () = assert!(UPLOAD_NAR_CHUNK_BYTES_MAX > 0);
 const _: () = assert!(UPLOAD_NAR_CHUNKS_MAX > 0);
 const _: () = assert!(UPLOAD_PATHS_PER_RUN_MAX > 0);
-const _: () = assert!(UPLOAD_BYTES_PER_RUN_MAX >= CACHE_NAR_BYTES_MAX);
+const _: () = assert!(UPLOAD_BYTES_PER_RUN_MAX >= nix_cache_core::CACHE_NAR_BYTES_MAX);
 const _: () = assert!(!UPLOAD_NAR_CHUNK_TIMEOUT.is_zero());
 const _: () = assert!(CACHE_NAR_TRANSFER_TIMEOUT.as_secs() >= UPLOAD_NAR_CHUNK_TIMEOUT.as_secs());
 const _: () = assert!(RUN_UPLOAD_TRACKER_CAPACITY_MAX > 0);
@@ -632,30 +635,7 @@ pub fn verify_nix_signature(
 pub fn parse_nix_sha256(
     text: &str,
 ) -> Result<database::types::Sha256Digest, database::types::nix_cache::NixCacheValueError> {
-    if let Some(b64) = text.strip_prefix("sha256-") {
-        let decoded = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| {
-            database::types::nix_cache::NixCacheValueError::new("invalid base64 in SRI sha256")
-        })?;
-        return database::types::Sha256Digest::try_from(decoded).map_err(|_| {
-            database::types::nix_cache::NixCacheValueError::new(
-                "SRI sha256 must decode to 32 bytes",
-            )
-        });
-    }
-    if let Some(rest) = text.strip_prefix("sha256:") {
-        if rest.len() == database::types::nix_cache::NIX_BASE32_SHA256_LEN {
-            return database::types::nix_cache::decode_nixbase32_sha256(rest);
-        }
-        if rest.len() == database::types::nix_cache::NIX_HEX_SHA256_LEN {
-            return database::types::nix_cache::decode_hex_sha256(rest);
-        }
-        return Err(database::types::nix_cache::NixCacheValueError::new(
-            "sha256:<hash> must be 52 Nix base32 chars or 64 hex chars",
-        ));
-    }
-    Err(database::types::nix_cache::NixCacheValueError::new(
-        "hash must start with 'sha256-' or 'sha256:'",
-    ))
+    nix_cache_core::parse_nix_sha256(text).map(database::types::Sha256Digest::from)
 }
 
 fn unseal_signing_key(
@@ -1054,13 +1034,15 @@ pub(crate) async fn open_found_nar(
     };
     let expected_size = u64::try_from(*nar.file_size)
         .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
-    if expected_size > CACHE_NAR_BYTES_MAX {
+    if expected_size > nix_cache_core::CACHE_NAR_BYTES_MAX {
         return Err(Error::Store(NarStoreError::TooLarge {
             size_bytes: expected_size,
-            max_bytes: CACHE_NAR_BYTES_MAX,
+            max_bytes: nix_cache_core::CACHE_NAR_BYTES_MAX,
         }));
     }
-    let opened = reader.open_nar(&nar.nar_sha256, expected_size, CACHE_NAR_BYTES_MAX, mode).await?;
+    let opened = reader
+        .open_nar(&nar.nar_sha256, expected_size, nix_cache_core::CACHE_NAR_BYTES_MAX, mode)
+        .await?;
     drop(guard);
     match opened {
         OpenNarOutcome::Opened(opened) => Ok(NarDownloadOutcome::Found(opened)),

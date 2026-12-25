@@ -158,35 +158,43 @@ fn split_annotation_batches(
     (first, rest)
 }
 
-async fn send_job_check_run(
+#[derive(Clone, Copy)]
+struct SentCheckRun {
+    check_run_id: database::types::PositiveBigint,
+    created: bool,
+    refreshed_installation_id: Option<database::types::PositiveBigint>,
+}
+
+async fn send_check_run(
     github: &crate::github::Client,
-    installation_id: Option<database::types::PositiveBigint>,
-    check_context: &database::queries::ci_runs::JobCheckContext,
+    project: &database::queries::ci_projects::Project,
+    target: features::github::CheckRunTarget,
+    head_sha: &database::types::Commit,
+    existing_check_run_id: Option<database::types::PositiveBigint>,
     request: &crate::github::client::UpdateCheckRunRequest,
-) -> Result<
-    (Option<database::types::PositiveBigint>, Option<database::types::PositiveBigint>),
-    crate::github::client::GithubError,
-> {
-    let owner = &check_context.project.github_owner;
-    let repo = &check_context.project.github_repo;
-    if let Some(check_run_id) = check_context.job.github_check_run_id {
-        return github
-            .update_check_run(installation_id, owner, repo, check_run_id, request)
-            .await
-            .map(|refreshed| (None, refreshed));
+) -> Result<SentCheckRun, crate::github::client::GithubError> {
+    let installation_id = project.installation_id;
+    let owner = &project.github_owner;
+    let repo = &project.github_repo;
+    if let Some(check_run_id) = existing_check_run_id {
+        let refreshed_installation_id =
+            github.update_check_run(installation_id, owner, repo, check_run_id, request).await?;
+        return Ok(SentCheckRun { check_run_id, created: false, refreshed_installation_id });
     }
     let request = crate::github::client::CreateCheckRunRequest {
         name: request.name.clone(),
-        head_sha: check_context.run.head_sha.as_str().to_owned(),
-        external_id: (*check_context.job.id).to_string(),
+        head_sha: head_sha.as_str().to_owned(),
+        external_id: match target {
+            features::github::CheckRunTarget::Job(job_id) => (*job_id).to_string(),
+            features::github::CheckRunTarget::Run(run_id) => format!("run-{}", *run_id),
+        },
         details_url: request.details_url.clone(),
         state: request.state.clone(),
         output: request.output.clone(),
     };
-    github
-        .create_check_run(installation_id, owner, repo, &request)
-        .await
-        .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
+    let crate::github::client::CreatedCheckRun { check_run_id, refreshed_installation_id } =
+        github.create_check_run(installation_id, owner, repo, &request).await?;
+    Ok(SentCheckRun { check_run_id, created: true, refreshed_installation_id })
 }
 
 async fn dispatch_followup_annotation_batches(
@@ -364,7 +372,7 @@ fn terminal_run_info(
         | database::queries::ci_runs::RunLifecycle::Waiting { .. }
         | database::queries::ci_runs::RunLifecycle::Running { .. } => None,
         database::queries::ci_runs::RunLifecycle::Succeeded { started_at, finished_at }
-        | database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => {
+        | database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at, .. } => {
             Some((conclusion, Some(*started_at), *finished_at))
         },
         database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, .. } => {
@@ -624,6 +632,63 @@ fn repo_matches_current(
     current.github_owner == *github_owner && current.github_repo == *github_repo
 }
 
+fn metadata_matches_current(
+    current: &database::queries::projects::ProjectRow,
+    slug: &database::types::ProjectSlug,
+    github_owner: &database::types::GithubLogin,
+    github_repo: &database::types::GithubRepoName,
+    default_branch: &database::types::NonEmptyText,
+) -> bool {
+    current.enabled
+        && current.slug == *slug
+        && repo_matches_current(current, github_owner, github_repo)
+        && current.default_branch == *default_branch
+}
+
+async fn project_repo_is_current(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    github_owner: &database::types::GithubLogin,
+    github_repo: &database::types::GithubRepoName,
+    stale_message: &'static str,
+) -> Result<bool, database::Error> {
+    let Some(current) = database::queries::projects::get_by_id(connection, project_id).await?
+    else {
+        return Ok(false);
+    };
+    assert_eq!(current.id, project_id);
+    let is_current = repo_matches_current(&current, github_owner, github_repo);
+    if !is_current {
+        tracing::info!(project_id = *project_id, slug = &*current.slug, "{stale_message}");
+    }
+    Ok(is_current)
+}
+
+async fn load_project_and_persist_installation_id(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    slug: &database::types::ProjectSlug,
+    github_owner: &database::types::GithubLogin,
+    github_repo: &database::types::GithubRepoName,
+    default_branch: &database::types::NonEmptyText,
+    installation_update: Option<InstallationIdUpdate>,
+    stale_message: &'static str,
+) -> Result<Option<database::queries::projects::ProjectRow>, database::Error> {
+    let Some(current) = database::queries::projects::get_by_id(connection, project_id).await?
+    else {
+        return Ok(None);
+    };
+    assert_eq!(current.id, project_id);
+    if !metadata_matches_current(&current, slug, github_owner, github_repo, default_branch) {
+        tracing::info!(project_id = *project_id, slug = &*current.slug, "{stale_message}");
+        return Ok(None);
+    }
+    if let Some(update) = installation_update {
+        persist_refreshed_installation_id(connection, project_id, update).await?;
+    }
+    Ok(Some(current))
+}
+
 impl crate::outbox::Prepared for features::github::SyncProjectConfig {
     const TRANSACTIONS: database::Budget = database::Budget::of(1);
     type Plan = SyncProjectConfigPlan;
@@ -838,19 +903,16 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 github_repo,
                 expected_installation_id,
             } => {
-                let Some(current) =
-                    database::queries::projects::get_by_id(connection, *project_id).await?
-                else {
-                    return Ok(());
-                };
-                assert_eq!(current.id, *project_id);
-                if !repo_matches_current(&current, github_owner, github_repo) {
-                    tracing::info!(
-                        project_id = **project_id,
-                        slug = &*current.slug,
-                        "project repository changed during config sync; skipping stale \
-                         installation ID clear"
-                    );
+                if !project_repo_is_current(
+                    connection,
+                    *project_id,
+                    github_owner,
+                    github_repo,
+                    "project repository changed during config sync; skipping stale \
+                     installation ID clear",
+                )
+                .await?
+                {
                     return Ok(());
                 }
                 let outcome = database::queries::ci_projects::update_project_installation_id(
@@ -873,19 +935,16 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 github_repo,
                 update,
             } => {
-                let Some(current) =
-                    database::queries::projects::get_by_id(connection, *project_id).await?
-                else {
-                    return Ok(());
-                };
-                assert_eq!(current.id, *project_id);
-                if !repo_matches_current(&current, github_owner, github_repo) {
-                    tracing::info!(
-                        project_id = **project_id,
-                        slug = &*current.slug,
-                        "project repository changed during config sync; skipping stale \
-                         installation ID update"
-                    );
+                if !project_repo_is_current(
+                    connection,
+                    *project_id,
+                    github_owner,
+                    github_repo,
+                    "project repository changed during config sync; skipping stale \
+                     installation ID update",
+                )
+                .await?
+                {
                     return Ok(());
                 }
                 persist_refreshed_installation_id(connection, *project_id, *update).await
@@ -900,27 +959,20 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 error,
                 installation_update,
             } => {
-                let Some(current) =
-                    database::queries::projects::get_by_id(connection, *project_id).await?
+                let Some(current) = load_project_and_persist_installation_id(
+                    connection,
+                    *project_id,
+                    slug,
+                    github_owner,
+                    github_repo,
+                    default_branch,
+                    *installation_update,
+                    "project metadata changed during config sync; skipping stale error write",
+                )
+                .await?
                 else {
                     return Ok(());
                 };
-                assert_eq!(current.id, *project_id);
-                if !current.enabled
-                    || current.slug != *slug
-                    || !repo_matches_current(&current, github_owner, github_repo)
-                    || current.default_branch != *default_branch
-                {
-                    tracing::info!(
-                        project_id = **project_id,
-                        slug = &*current.slug,
-                        "project metadata changed during config sync; skipping stale error write"
-                    );
-                    return Ok(());
-                }
-                if let Some(update) = *installation_update {
-                    persist_refreshed_installation_id(connection, *project_id, update).await?;
-                }
                 if current.synced_config_toml != *expected_previous_config {
                     tracing::info!(
                         project_id = **project_id,
@@ -946,27 +998,20 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 expected_error_at,
                 installation_update,
             } => {
-                let Some(current) =
-                    database::queries::projects::get_by_id(connection, *project_id).await?
+                let Some(current) = load_project_and_persist_installation_id(
+                    connection,
+                    *project_id,
+                    slug,
+                    github_owner,
+                    github_repo,
+                    default_branch,
+                    *installation_update,
+                    "project metadata changed during config sync; skipping stale error clear",
+                )
+                .await?
                 else {
                     return Ok(());
                 };
-                assert_eq!(current.id, *project_id);
-                if !current.enabled
-                    || current.slug != *slug
-                    || !repo_matches_current(&current, github_owner, github_repo)
-                    || current.default_branch != *default_branch
-                {
-                    tracing::info!(
-                        project_id = **project_id,
-                        slug = &*current.slug,
-                        "project metadata changed during config sync; skipping stale error clear"
-                    );
-                    return Ok(());
-                }
-                if let Some(update) = *installation_update {
-                    persist_refreshed_installation_id(connection, *project_id, update).await?;
-                }
                 if current.config_sync_error_at != Some(*expected_error_at) {
                     tracing::info!(
                         project_id = **project_id,
@@ -989,27 +1034,20 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 prepared,
                 installation_update,
             } => {
-                let Some(current) =
-                    database::queries::projects::get_by_id(connection, *project_id).await?
+                let Some(current) = load_project_and_persist_installation_id(
+                    connection,
+                    *project_id,
+                    slug,
+                    github_owner,
+                    github_repo,
+                    default_branch,
+                    *installation_update,
+                    "project metadata changed during config sync; skipping stale config write",
+                )
+                .await?
                 else {
                     return Ok(());
                 };
-                assert_eq!(current.id, *project_id);
-                if !current.enabled
-                    || current.slug != *slug
-                    || !repo_matches_current(&current, github_owner, github_repo)
-                    || current.default_branch != *default_branch
-                {
-                    tracing::info!(
-                        project_id = **project_id,
-                        slug = &*current.slug,
-                        "project metadata changed during config sync; skipping stale config write"
-                    );
-                    return Ok(());
-                }
-                if let Some(update) = *installation_update {
-                    persist_refreshed_installation_id(connection, *project_id, update).await?;
-                }
                 if current.synced_config_toml.as_ref() == Some(prepared.config_toml()) {
                     match features::projects::validate_prepared_config_in_tx(
                         connection,
@@ -1350,6 +1388,133 @@ async fn handle_app_not_installed(
     }
 }
 
+async fn persist_check_run_outcome(
+    pool: &database::Pool,
+    id: database::queries::outbox::MessageId,
+    project: &database::queries::ci_projects::Project,
+    check_name: &database::types::JobName,
+    target: features::github::CheckRunTarget,
+    stage: features::github::CheckRunStage,
+    outcome: Result<SentCheckRun, crate::github::client::GithubError>,
+) -> Result<Option<SentCheckRun>, crate::outbox::Error> {
+    let installation_id = project.installation_id;
+    let sent = match outcome {
+        Ok(sent) => sent,
+        Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
+            handle_app_not_installed(pool, id, project, check_name, stage, &owner, &repo).await;
+            return Ok(None);
+        },
+        Err(error) => return Err(error.into()),
+    };
+
+    let check_run_id = sent.check_run_id;
+    let refreshed_installation_id =
+        sent.refreshed_installation_id.filter(|&fresh_id| Some(fresh_id) != installation_id);
+    if sent.created || refreshed_installation_id.is_some() {
+        let project_id = project.id;
+        let (check_outcome, install_outcome) = pool
+            .write(async move |connection| {
+                let check_outcome = if sent.created {
+                    Some(match target {
+                        features::github::CheckRunTarget::Job(job_id) => {
+                            database::queries::ci_runs::set_job_github_check_run_id(
+                                connection,
+                                job_id,
+                                check_run_id,
+                            )
+                            .await?
+                        },
+                        features::github::CheckRunTarget::Run(run_id) => {
+                            database::queries::ci_runs::set_run_github_check_run_id(
+                                connection,
+                                run_id,
+                                check_run_id,
+                            )
+                            .await?
+                        },
+                    })
+                } else {
+                    None
+                };
+                if stage != features::github::CheckRunStage::Completed
+                    && check_outcome
+                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
+                {
+                    let is_terminal = match target {
+                        features::github::CheckRunTarget::Job(job_id) => {
+                            database::queries::ci_runs::is_job_terminal(connection, job_id).await?
+                        },
+                        features::github::CheckRunTarget::Run(run_id) => {
+                            database::queries::ci_runs::is_run_terminal(connection, run_id).await?
+                        },
+                    };
+                    if is_terminal && !completion_pending(connection, target).await? {
+                        match target {
+                            features::github::CheckRunTarget::Job(job_id) => {
+                                features::github::enqueue_job_check_run_completed(
+                                    connection, job_id,
+                                )
+                                .await?;
+                            },
+                            features::github::CheckRunTarget::Run(run_id) => {
+                                features::github::enqueue_run_check_run_completed(
+                                    connection, run_id,
+                                )
+                                .await?;
+                            },
+                        }
+                    }
+                }
+                let install_outcome = match refreshed_installation_id {
+                    Some(fresh_id) => Some(
+                        database::queries::ci_projects::update_project_installation_id(
+                            connection,
+                            project_id,
+                            installation_id,
+                            Some(fresh_id),
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                Ok((check_outcome, install_outcome))
+            })
+            .await?;
+        if let Some(outcome) = check_outcome {
+            match target {
+                features::github::CheckRunTarget::Job(job_id) => {
+                    tracing::info!(
+                        outbox_id = *id,
+                        job_id = *job_id,
+                        check_run_id = *check_run_id,
+                        ?outcome,
+                        "stored GitHub Check Run id"
+                    );
+                },
+                features::github::CheckRunTarget::Run(run_id) => {
+                    tracing::info!(
+                        outbox_id = *id,
+                        run_id = *run_id,
+                        check_run_id = *check_run_id,
+                        ?outcome,
+                        "stored aggregate GitHub Check Run id"
+                    );
+                },
+            }
+        }
+        if let (Some(fresh_id), Some(outcome)) = (refreshed_installation_id, install_outcome) {
+            tracing::info!(
+                outbox_id = *id,
+                project_id = *project_id,
+                installation_id = *fresh_id,
+                ?outcome,
+                "persisted refreshed GitHub App installation ID"
+            );
+        }
+    }
+    Ok(Some(sent))
+}
+
 async fn report_job_check_run_inner(
     pool: &database::Pool,
     github: &crate::github::Client,
@@ -1360,7 +1525,7 @@ async fn report_job_check_run_inner(
     log_tail: Option<database::queries::ci_runs::LogTail>,
     followups_deadline: tokio::time::Instant,
 ) -> Result<(), crate::outbox::Error> {
-    let installation_id = check_context.project.installation_id;
+    assert_eq!(check_context.job.id, job_id);
     let check_name = features::github::check_run_name(&check_context.job.name);
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
@@ -1475,7 +1640,16 @@ async fn report_job_check_run_inner(
         state: check_state,
         output,
     };
-    let mut outcome = send_job_check_run(github, installation_id, check_context, &request).await;
+    let target = features::github::CheckRunTarget::Job(job_id);
+    let mut outcome = send_check_run(
+        github,
+        &check_context.project,
+        target,
+        &check_context.run.head_sha,
+        check_context.job.github_check_run_id,
+        &request,
+    )
+    .await;
     if request.output.annotations.is_some()
         && let Err(crate::github::client::GithubError::HttpStatus { status, body }) = &outcome
         && *status == CHECK_RUN_OUTPUT_REJECTED_STATUS
@@ -1488,103 +1662,41 @@ async fn report_job_check_run_inner(
         );
         request.output.annotations = None;
         remaining_batches.clear();
-        outcome = send_job_check_run(github, installation_id, check_context, &request).await;
-    }
-
-    let (created_check_run_id, refreshed_installation_id) = match outcome {
-        Ok(values) => values,
-        Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
-            handle_app_not_installed(
-                pool,
-                id,
-                &check_context.project,
-                &check_context.job.name,
-                stage,
-                &owner,
-                &repo,
-            )
-            .await;
-            return Ok(());
-        },
-        Err(error) => return Err(error.into()),
-    };
-
-    let refreshed_installation_id =
-        refreshed_installation_id.filter(|&fresh_id| Some(fresh_id) != installation_id);
-    if created_check_run_id.is_some() || refreshed_installation_id.is_some() {
-        let project_id = check_context.project.id;
-        let (check_outcome, install_outcome) = pool
-            .write(async move |connection| {
-                let check_outcome = match created_check_run_id {
-                    Some(check_run_id) => Some(
-                        database::queries::ci_runs::set_job_github_check_run_id(
-                            connection,
-                            job_id,
-                            check_run_id,
-                        )
-                        .await?,
-                    ),
-                    None => None,
-                };
-                if stage != features::github::CheckRunStage::Completed
-                    && check_outcome
-                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
-                    && database::queries::ci_runs::is_job_terminal(connection, job_id).await?
-                    && !completion_pending(
-                        connection,
-                        features::github::CheckRunTarget::Job(job_id),
-                    )
-                    .await?
-                {
-                    features::github::enqueue_job_check_run_completed(connection, job_id).await?;
-                }
-                let install_outcome = match refreshed_installation_id {
-                    Some(fresh_id) => Some(
-                        database::queries::ci_projects::update_project_installation_id(
-                            connection,
-                            project_id,
-                            installation_id,
-                            Some(fresh_id),
-                        )
-                        .await?,
-                    ),
-                    None => None,
-                };
-                Ok((check_outcome, install_outcome))
-            })
-            .await?;
-        if let (Some(check_run_id), Some(outcome)) = (created_check_run_id, check_outcome) {
-            tracing::info!(
-                outbox_id = *id,
-                job_id = *job_id,
-                check_run_id = *check_run_id,
-                ?outcome,
-                "stored GitHub Check Run id"
-            );
-        }
-        if let (Some(fresh_id), Some(outcome)) = (refreshed_installation_id, install_outcome) {
-            tracing::info!(
-                outbox_id = *id,
-                project_id = *project_id,
-                installation_id = *fresh_id,
-                ?outcome,
-                "persisted refreshed GitHub App installation ID"
-            );
-        }
-    }
-    if let Some(check_run_id) = check_context.job.github_check_run_id.or(created_check_run_id) {
-        dispatch_followup_annotation_batches(
+        outcome = send_check_run(
             github,
-            refreshed_installation_id.or(installation_id),
-            check_context,
-            check_run_id,
-            request,
-            remaining_batches,
-            id,
-            followups_deadline,
+            &check_context.project,
+            target,
+            &check_context.run.head_sha,
+            check_context.job.github_check_run_id,
+            &request,
         )
         .await;
     }
+
+    let Some(sent) = persist_check_run_outcome(
+        pool,
+        id,
+        &check_context.project,
+        &check_context.job.name,
+        target,
+        stage,
+        outcome,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    dispatch_followup_annotation_batches(
+        github,
+        sent.refreshed_installation_id.or(check_context.project.installation_id),
+        check_context,
+        sent.check_run_id,
+        request,
+        remaining_batches,
+        id,
+        followups_deadline,
+    )
+    .await;
     Ok(())
 }
 
@@ -1596,16 +1708,13 @@ async fn report_run_check_run_inner(
     stage: features::github::CheckRunStage,
     check_context: &database::queries::ci_runs::RunCheckContext,
 ) -> Result<(), crate::outbox::Error> {
-    let owner = &check_context.project.github_owner;
-    let repo = &check_context.project.github_repo;
-    let installation_id = check_context.project.installation_id;
+    assert_eq!(check_context.run.id, run_id);
     let check_name = features::github::check_run_name(&features::github::AGGREGATE_JOB_NAME);
     let details_url =
         features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
-    let external_id = format!("run-{}", *check_context.run.id);
     let mode = check_context.project.mode;
 
-    let outcome = match stage {
+    let (check_state, output) = match stage {
         features::github::CheckRunStage::Queued => {
             let held =
                 check_context.run.lifecycle == database::queries::ci_runs::RunLifecycle::Held;
@@ -1626,37 +1735,15 @@ async fn report_run_check_run_inner(
                     RawCheckRunState::Queued { created_at: check_context.run.created_at },
                 )
             };
-            let output = crate::github::client::CheckRunOutput {
-                title,
-                summary,
-                text: None,
-                annotations: None,
-            };
-            if let Some(check_run_id) = check_context.run.github_check_run_id {
-                let request = crate::github::client::UpdateCheckRunRequest {
-                    name: check_name,
-                    details_url,
-                    state: check_state,
-                    output,
-                };
-                github
-                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                    .await
-                    .map(|refreshed| (None, refreshed))
-            } else {
-                let request = crate::github::client::CreateCheckRunRequest {
-                    name: check_name,
-                    head_sha: check_context.run.head_sha.as_str().to_owned(),
-                    external_id,
-                    details_url,
-                    state: check_state,
-                    output,
-                };
-                github
-                    .create_check_run(installation_id, owner, repo, &request)
-                    .await
-                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
-            }
+            (
+                check_state,
+                crate::github::client::CheckRunOutput {
+                    title,
+                    summary,
+                    text: None,
+                    annotations: None,
+                },
+            )
         },
         features::github::CheckRunStage::InProgress => {
             let (database::queries::ci_runs::RunLifecycle::Waiting { started_at }
@@ -1676,42 +1763,10 @@ async fn report_run_check_run_inner(
             );
             let check_state =
                 check_run_state_for_mode(mode, RawCheckRunState::InProgress { started_at });
-            assert_shadow_check_state(mode, &check_state);
-            if let Some(check_run_id) = check_context.run.github_check_run_id {
-                let request = crate::github::client::UpdateCheckRunRequest {
-                    name: check_name,
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput {
-                        title,
-                        summary,
-                        text,
-                        annotations: None,
-                    },
-                };
-                github
-                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                    .await
-                    .map(|refreshed| (None, refreshed))
-            } else {
-                let request = crate::github::client::CreateCheckRunRequest {
-                    name: check_name,
-                    head_sha: check_context.run.head_sha.as_str().to_owned(),
-                    external_id,
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput {
-                        title,
-                        summary,
-                        text,
-                        annotations: None,
-                    },
-                };
-                github
-                    .create_check_run(installation_id, owner, repo, &request)
-                    .await
-                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
-            }
+            (
+                check_state,
+                crate::github::client::CheckRunOutput { title, summary, text, annotations: None },
+            )
         },
         features::github::CheckRunStage::Completed => {
             let Some((conclusion, started_at, finished_at)) =
@@ -1732,126 +1787,43 @@ async fn report_run_check_run_inner(
                 mode,
                 RawCheckRunState::Completed { started_at, finished_at, conclusion },
             );
-            assert_shadow_check_state(mode, &check_state);
-            if let Some(check_run_id) = check_context.run.github_check_run_id {
-                let request = crate::github::client::UpdateCheckRunRequest {
-                    name: check_name,
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput {
-                        title,
-                        summary,
-                        text,
-                        annotations: None,
-                    },
-                };
-                github
-                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
-                    .await
-                    .map(|refreshed| (None, refreshed))
-            } else {
-                let request = crate::github::client::CreateCheckRunRequest {
-                    name: check_name,
-                    head_sha: check_context.run.head_sha.as_str().to_owned(),
-                    external_id,
-                    details_url,
-                    state: check_state,
-                    output: crate::github::client::CheckRunOutput {
-                        title,
-                        summary,
-                        text,
-                        annotations: None,
-                    },
-                };
-                github
-                    .create_check_run(installation_id, owner, repo, &request)
-                    .await
-                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
-            }
-        },
-    };
-
-    let (created_check_run_id, refreshed_installation_id) = match outcome {
-        Ok(values) => values,
-        Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
-            handle_app_not_installed(
-                pool,
-                id,
-                &check_context.project,
-                &features::github::AGGREGATE_JOB_NAME,
-                stage,
-                &owner,
-                &repo,
+            (
+                check_state,
+                crate::github::client::CheckRunOutput { title, summary, text, annotations: None },
             )
-            .await;
-            return Ok(());
         },
-        Err(error) => return Err(error.into()),
     };
 
-    let refreshed_installation_id =
-        refreshed_installation_id.filter(|&fresh_id| Some(fresh_id) != installation_id);
-    if created_check_run_id.is_some() || refreshed_installation_id.is_some() {
-        let project_id = check_context.project.id;
-        let (check_outcome, install_outcome) = pool
-            .write(async move |connection| {
-                let check_outcome = match created_check_run_id {
-                    Some(check_run_id) => Some(
-                        database::queries::ci_runs::set_run_github_check_run_id(
-                            connection,
-                            run_id,
-                            check_run_id,
-                        )
-                        .await?,
-                    ),
-                    None => None,
-                };
-                if stage != features::github::CheckRunStage::Completed
-                    && check_outcome
-                        == Some(database::queries::ci_runs::SetCheckRunIdOutcome::Updated)
-                    && database::queries::ci_runs::is_run_terminal(connection, run_id).await?
-                    && !completion_pending(
-                        connection,
-                        features::github::CheckRunTarget::Run(run_id),
-                    )
-                    .await?
-                {
-                    features::github::enqueue_run_check_run_completed(connection, run_id).await?;
-                }
-                let install_outcome = match refreshed_installation_id {
-                    Some(fresh_id) => Some(
-                        database::queries::ci_projects::update_project_installation_id(
-                            connection,
-                            project_id,
-                            installation_id,
-                            Some(fresh_id),
-                        )
-                        .await?,
-                    ),
-                    None => None,
-                };
-                Ok((check_outcome, install_outcome))
-            })
-            .await?;
-        if let (Some(check_run_id), Some(outcome)) = (created_check_run_id, check_outcome) {
-            tracing::info!(
-                outbox_id = *id,
-                run_id = *run_id,
-                check_run_id = *check_run_id,
-                ?outcome,
-                "stored aggregate GitHub Check Run id"
-            );
-        }
-        if let (Some(fresh_id), Some(outcome)) = (refreshed_installation_id, install_outcome) {
-            tracing::info!(
-                outbox_id = *id,
-                project_id = *project_id,
-                installation_id = *fresh_id,
-                ?outcome,
-                "persisted refreshed GitHub App installation ID"
-            );
-        }
+    if check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Held {
+        assert_shadow_check_state(mode, &check_state);
     }
+    let request = crate::github::client::UpdateCheckRunRequest {
+        name: check_name,
+        details_url,
+        state: check_state,
+        output,
+    };
+    let target = features::github::CheckRunTarget::Run(run_id);
+    let outcome = send_check_run(
+        github,
+        &check_context.project,
+        target,
+        &check_context.run.head_sha,
+        check_context.run.github_check_run_id,
+        &request,
+    )
+    .await;
+
+    persist_check_run_outcome(
+        pool,
+        id,
+        &check_context.project,
+        &features::github::AGGREGATE_JOB_NAME,
+        target,
+        stage,
+        outcome,
+    )
+    .await?;
     Ok(())
 }
 
@@ -2021,5 +1993,84 @@ mod tests {
         let (empty_first, empty_rest) = crate::github::split_annotation_batches(&[]);
         assert!(empty_first.is_none());
         assert_eq!(empty_rest, Vec::<Vec<crate::github::client::CheckRunAnnotation>>::new());
+    }
+
+    #[test]
+    fn project_sync_staleness_checks_detect_repo_and_metadata_changes() {
+        let slug = database::types::ProjectSlug::try_from("garimpo".to_owned()).unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm".to_owned()).unwrap();
+        let repo = database::types::GithubRepoName::try_from("garimpo".to_owned()).unwrap();
+        let branch = database::types::NonEmptyText::try_from("main".to_owned()).unwrap();
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+
+        let project = database::queries::projects::ProjectRow {
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            public_id: "01960000-0000-7000-8000-000000000001".parse().unwrap(),
+            slug: slug.clone(),
+            github_owner: owner.clone(),
+            github_repo: repo.clone(),
+            github_repo_id: None,
+            installation_id: None,
+            default_branch: branch.clone(),
+            visibility: database::types::ProjectVisibility::Public,
+            trusted_authors_only: false,
+            trusted_authors: Vec::new(),
+            allow_forks: false,
+            default_labels: Vec::new(),
+            synced_config_toml: None,
+            config_override_toml: None,
+            config_sync_error: None,
+            config_sync_error_at: None,
+            enabled: true,
+            managed_in_git: None,
+            mode: None,
+            hold_bot_pull_requests: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        assert!(crate::github::repo_matches_current(&project, &owner, &repo));
+        assert!(crate::github::metadata_matches_current(&project, &slug, &owner, &repo, &branch));
+
+        let other_owner = database::types::GithubLogin::try_from("other".to_owned()).unwrap();
+        let other_repo = database::types::GithubRepoName::try_from("other".to_owned()).unwrap();
+        let other_slug = database::types::ProjectSlug::try_from("other".to_owned()).unwrap();
+        let other_branch = database::types::NonEmptyText::try_from("develop".to_owned()).unwrap();
+
+        assert!(!crate::github::repo_matches_current(&project, &other_owner, &repo));
+        assert!(!crate::github::repo_matches_current(&project, &owner, &other_repo));
+        assert!(!crate::github::metadata_matches_current(
+            &project,
+            &other_slug,
+            &owner,
+            &repo,
+            &branch
+        ));
+        assert!(!crate::github::metadata_matches_current(
+            &project,
+            &slug,
+            &other_owner,
+            &repo,
+            &branch
+        ));
+        assert!(!crate::github::metadata_matches_current(
+            &project,
+            &slug,
+            &owner,
+            &other_repo,
+            &branch
+        ));
+        assert!(!crate::github::metadata_matches_current(
+            &project,
+            &slug,
+            &owner,
+            &repo,
+            &other_branch
+        ));
+
+        let mut disabled = project;
+        disabled.enabled = false;
+        assert!(crate::github::repo_matches_current(&disabled, &owner, &repo));
+        assert!(!crate::github::metadata_matches_current(&disabled, &slug, &owner, &repo, &branch));
     }
 }

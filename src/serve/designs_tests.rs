@@ -1,13 +1,13 @@
 const PAGE: &str = "https://shop.example/pans";
 
-struct FakeBrowser {
-    is_offline: bool,
+pub(super) struct FakeBrowser {
+    pub(super) is_offline: bool,
     contrast_fails: bool,
     visited: std::sync::Mutex<Vec<String>>,
 }
 
 impl FakeBrowser {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             is_offline: false,
             contrast_fails: false,
@@ -16,11 +16,11 @@ impl FakeBrowser {
     }
 }
 
-fn webp(mark: u8) -> Vec<u8> {
+pub(super) fn webp(mark: u8) -> Vec<u8> {
     [b"RIFF\x05\0\0\0WEBP".as_slice(), &[mark]].concat()
 }
 
-fn screens(mark: u8) -> Vec<garimpo_analyst::proto::RenderedScreen> {
+pub(super) fn screens(mark: u8) -> Vec<garimpo_analyst::proto::RenderedScreen> {
     [
         (garimpo_analyst::proto::DesignViewport::Desktop, 1_280, 800),
         (garimpo_analyst::proto::DesignViewport::Mobile, 390, 844),
@@ -58,6 +58,42 @@ impl garimpo_analyst::browser::Browser for FakeBrowser {
                     screens: screens(1),
                 },
                 outline: "h1: Pans".to_owned(),
+            })
+        })
+    }
+
+    fn visit<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> garimpo_analyst::browser::Rendering<'a, garimpo_analyst::browser::Seen> {
+        Box::pin(async move {
+            self.visited.lock().unwrap().push(url.to_owned());
+            if self.is_offline {
+                return Err(garimpo_analyst::browser::Error::PageStatus(503));
+            }
+            let item = |area: &str, rule: &str, element: &str, detail: &str| {
+                garimpo_analyst::browser::Item {
+                    area: area.to_owned(),
+                    rule: rule.to_owned(),
+                    element: element.to_owned(),
+                    detail: detail.to_owned(),
+                }
+            };
+            let measure = |viewport, name: &str, value| {
+                let name = name.to_owned();
+                garimpo_analyst::browser::Measure { viewport, name, value }
+            };
+            Ok(garimpo_analyst::browser::Seen {
+                items: vec![
+                    item("element", "button", "<button.buy> \"Buy\"", "at 10,20"),
+                    item("accessibility", "color-contrast", "<p.hint>", "has 2:1, needs 4.5:1"),
+                ],
+                measures: vec![
+                    measure("desktop", "lcp_ms", 900.0),
+                    measure("mobile", "lcp_ms", 4_200.0),
+                ],
+                about: "title: Pans".to_owned(),
+                screens: screens(3),
             })
         })
     }
@@ -118,15 +154,15 @@ fn designed(htmls: &[&str]) -> crate::serve::analyses_tests::Outcome {
     }))
 }
 
-struct Bench {
-    loops: crate::serve::loops_tests::Bench,
+pub(super) struct Bench {
+    pub(super) loops: crate::serve::loops_tests::Bench,
     loop_id: String,
 }
 
 const TWO: [&str; 2] = ["<h1>R$ 90</h1>", "<main><h1>Pan, R$ 90</h1></main>"];
 
 impl Bench {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let loops = Box::pin(crate::serve::loops_tests::Bench::start()).await;
         let settings = crate::proto::LoopSettings {
             reads: Vec::new(),
@@ -156,17 +192,17 @@ impl Bench {
         (watched, self.loops.get(&self.loop_id).await)
     }
 
-    async fn suggestion(&self) -> String {
+    pub(super) async fn suggestion(&self) -> String {
         let (_, found) = self.design(&FakeBrowser::new(), || designed(&TWO)).await;
         assert_eq!(found.runs[0].state(), crate::proto::AnalysisState::Completed, "{found:?}");
         found.suggestions[0].public_id.clone()
     }
 
-    async fn canvas(&self, id: &str) -> crate::proto::Design {
+    pub(super) async fn canvas(&self, id: &str) -> crate::proto::Design {
         self.loops.detail(id).await.design.unwrap()
     }
 
-    async fn comment(
+    pub(super) async fn comment(
         &self,
         id: &str,
         version: Option<&str>,
@@ -188,7 +224,7 @@ impl Bench {
         self.loops.loops.clone().comment_on_design(request).await.map(|_| ())
     }
 
-    async fn ask_revision(
+    pub(super) async fn ask_revision(
         &self,
         id: &str,
         version: &str,
@@ -202,7 +238,7 @@ impl Bench {
         Ok(revised.into_inner())
     }
 
-    async fn revise(
+    pub(super) async fn revise(
         &self,
         id: &str,
         browser: &FakeBrowser,
@@ -218,7 +254,7 @@ impl Bench {
         watched
     }
 
-    async fn pick(
+    pub(super) async fn pick(
         &self,
         opener: &crate::serve::loops_tests::FakeOpener,
         id: &str,
@@ -230,8 +266,15 @@ impl Bench {
         let body = picked.map_or("Text.", |picked| picked.issue_body.as_str());
         let draft = features::loops::brief::Draft::parse("Price first", body).unwrap();
         let (id, version) = (id.parse().unwrap(), version.map(|id| id.parse().unwrap()));
-        let starting =
-            features::loops::start(self.loops.pool(), Some(opener), id, option, version, &draft);
+        let starting = features::loops::start(
+            self.loops.pool(),
+            Some(opener),
+            id,
+            option,
+            version,
+            &draft,
+            None,
+        );
         database::within(database::Budget::of(2), starting).await.unwrap()
     }
 }
@@ -393,7 +436,7 @@ async fn a_version_that_fails_its_accessibility_checks_cannot_be_picked() {
 async fn a_design_waits_for_a_runner_that_draws_and_takes_only_static_pages() {
     let bench = Bench::start().await;
     bench.loops.run(&bench.loop_id).await.unwrap();
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.loops.analyses.analyst.clone().lease(request).await.unwrap();
     assert!(leased.into_inner().assignment.is_none());
     assert_eq!(bench.loops.pause(&bench.loop_id, true).await, 1);

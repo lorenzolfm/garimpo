@@ -1437,6 +1437,7 @@ pub(crate) async fn cancel_slot_in_tx(
                     crate::metrics::TerminalJobLookup {
                         check_name: job.name.clone(),
                         state: database::types::TerminalJobState::Cancelled,
+                        failure_cause: None,
                         worker,
                         finished_at,
                     }
@@ -4250,6 +4251,7 @@ memory_mib = 4096
                     gate,
                     headroom.as_ref(),
                     report,
+                    None,
                 )
                 .await
             })
@@ -4344,6 +4346,13 @@ memory_mib = 4096
                  2026-12-17 01:00 UTC"
             ),
         );
+        let readings = harness.pool.read(crate::delivery::read).await.unwrap();
+        let failing: Vec<f64> = readings
+            .iter()
+            .filter(|reading| reading.metric == crate::delivery::SCHEDULE_FAILING_SLOTS)
+            .map(|reading| reading.value)
+            .collect();
+        assert_eq!(failing, [1.0]);
     }
 
     #[tokio::test]
@@ -4465,7 +4474,7 @@ memory_mib = 4096
         let completed = pool
             .write(async move |connection| {
                 database::queries::ci_runs::complete_job_with_summary(
-                    connection, worker_id, job_id, lease_id, &outcome, None, None, None,
+                    connection, worker_id, job_id, lease_id, &outcome, None, None, None, None,
                 )
                 .await
             })

@@ -14,6 +14,14 @@ let serverCi;
 let DispatchInputType;
 /** @type {import("svelte").Component<any>} */
 let DispatchRunModal;
+/** @type {import("svelte").Component<any>} */
+let projectLayout;
+/** @type {import("svelte").Component<any>} */
+let runDetailPage;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
+/** @type {typeof import("../src/lib/server/dispatch")} */
+let serverDispatch;
 
 before(async () => {
   vite = await createServer({
@@ -22,15 +30,21 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   runsLib = /** @type {typeof import("../src/lib/runs")} */ (
     await vite.ssrLoadModule("/src/lib/runs.ts")
   );
   serverCi = /** @type {typeof import("../src/lib/server/ci")} */ (
     await vite.ssrLoadModule("/src/lib/server/ci.ts")
   );
+  serverDispatch = /** @type {typeof import("../src/lib/server/dispatch")} */ (
+    await vite.ssrLoadModule("/src/lib/server/dispatch.ts")
+  );
   ({ DispatchInputType } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts"));
   DispatchRunModal = (await vite.ssrLoadModule("/src/lib/components/DispatchRunModal.svelte"))
     .default;
+  projectLayout = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+layout.svelte")).default;
+  runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
 });
 
 after(async () => {
@@ -139,6 +153,7 @@ describe("dispatch inputs helpers and modal", () => {
     });
 
     assert.match(body, /role="dialog"/);
+    assert.match(body, /action="\?\/run"/);
     assert.match(body, /Run garimpo/);
     assert.match(body, /lorenzolfm\/garimpo · Inputs from ci\.toml/);
     assert.match(body, /Dispatch inputs/);
@@ -154,6 +169,19 @@ describe("dispatch inputs helpers and modal", () => {
     assert.match(body, /type="checkbox"/);
     assert.match(body, /Cancel/);
     assert.match(body, /Run now/);
+    assert.match(body, /max-h-\[calc\(100dvh-2rem\)\]/);
+    assert.match(body, /min-h-0 flex-1 space-y-5 overflow-y-auto/);
+    const busyFieldset = /<fieldset[^>]*aria-busy="false"[^>]*>[\s\S]*<\/fieldset>/.exec(body);
+    assert.ok(busyFieldset, "expected the dispatch inputs fieldset");
+    assert.match(busyFieldset[0], /name="input:environment"/);
+    assert.doesNotMatch(busyFieldset[0], /aria-live=/, "a busy subtree can mute its live region");
+    assert.match(body, /\*<\/span>\s*Required/);
+    assert.match(
+      body,
+      /Branch(?:<!--[^>]*-->|\s)*<span aria-hidden="true" class="text-accent">\*<\/span>/,
+    );
+    assert.doesNotMatch(body, /\bw-28\b/);
+    assert.doesNotMatch(body, /<button[^>]*type="submit"[^>]*\sdisabled=""/);
   });
 
   it("leaves optional choice without default unset and prunes empty unset fields on submit", () => {
@@ -296,5 +324,281 @@ describe("dispatch inputs helpers and modal", () => {
         options: [],
       }),
     );
+  });
+
+  it("accepts a submission only for the branch whose inputs are loaded", () => {
+    assert.equal(runsLib.isDispatchBranchSynced("main", "main"), true);
+    assert.equal(runsLib.isDispatchBranchSynced("  main  ", "main"), true);
+    assert.equal(runsLib.isDispatchBranchSynced("feat/new", "main"), false);
+    assert.equal(runsLib.isDispatchBranchSynced("main", null), false);
+    assert.equal(runsLib.isDispatchBranchSynced("   ", "main"), false);
+
+    assert.equal(runsLib.branchFromRefName("refs/heads/feat/release"), "feat/release");
+    assert.equal(runsLib.branchFromRefName("refs/pull/42/head"), null);
+    assert.equal(runsLib.branchFromRefName("refs/tags/v1.0.0"), null);
+    assert.equal(runsLib.branchFromRefName("refs/heads/"), null);
+  });
+
+  it("describes a failed or unexpected dispatch result", () => {
+    const location = "/projects";
+    const status = 500;
+    const fallback = "The run could not be started. Please try again.";
+    /** @param {Record<string, unknown> | undefined} data */
+    const failure = (data) =>
+      runsLib.dispatchFailureMessage({ type: "failure", status, data, location });
+    assert.equal(failure({ problem: "Queue full." }), "Queue full.");
+    assert.equal(failure({ problem: " " }), fallback);
+    assert.equal(failure({ problem: 7 }), fallback);
+    assert.equal(failure(undefined), fallback);
+
+    /** @param {Omit<App.Error, "status">} error */
+    const unexpected = (error) =>
+      runsLib.dispatchFailureMessage({ type: "error", error: { status, ...error } });
+    const message = "An unexpected error occurred.";
+    const errorId = /** @type {import("../src/lib/error-id").ErrorId} */ ("0123456789abcdef");
+    assert.equal(unexpected({ message }), message);
+    assert.equal(unexpected({ message, errorId }), `${message} Error reference: ${errorId}`);
+    assert.equal(unexpected({ message: "" }), fallback);
+  });
+
+  it("links live status and field helper descriptions via aria-live and aria-describedby", () => {
+    const specs = [
+      {
+        name: "environment",
+        inputType: /** @type {const} */ ("choice"),
+        description: "Deployment cluster used for integration checks.",
+        defaultValue: "staging",
+        required: true,
+        options: ["staging", "production"],
+      },
+      {
+        name: "max_parallelism",
+        inputType: /** @type {const} */ ("number"),
+        description: "Worker concurrency cap for this manual run.",
+        defaultValue: "8",
+        required: false,
+        options: [],
+      },
+      {
+        name: "benchmark_filter",
+        inputType: /** @type {const} */ ("string"),
+        description: "Optional regex for benchmark targets.",
+        defaultValue: null,
+        required: false,
+        options: [],
+      },
+      {
+        name: "notes",
+        inputType: /** @type {const} */ ("string"),
+        description: null,
+        defaultValue: null,
+        required: false,
+        options: [],
+      },
+    ];
+
+    const { body } = render(DispatchRunModal, {
+      props: {
+        open: true,
+        project: {
+          id: "7",
+          slug: "garimpo",
+          repository: "lorenzolfm/garimpo",
+          defaultBranch: "main",
+          dispatchInputs: specs,
+        },
+        initialBranch: "main",
+        initialSha: "",
+        onSubmitStart: () => true,
+        onSubmitEnd: () => {},
+        onClose: () => {},
+      },
+    });
+
+    assert.match(body, /role="status"[^>]*aria-live="polite"|aria-live="polite"[^>]*role="status"/);
+    assert.match(body, /Synced for main/);
+    const syncedSubmit = /<button\b[^>]*type="submit"[^>]*>/.exec(body);
+    assert.ok(syncedSubmit, "expected submit button");
+    assert.doesNotMatch(syncedSubmit[0], /\sdisabled(?:=|\s|>)/);
+
+    for (const [fieldName, expectedText] of [
+      ["environment", "Deployment cluster used for integration checks."],
+      ["max_parallelism", "Worker concurrency cap for this manual run."],
+      ["benchmark_filter", "Optional regex for benchmark targets."],
+    ]) {
+      const controlPattern = new RegExp(
+        `<(?:select|input)\\b[^>]*name="input:${fieldName}"[^>]*aria-describedby="([^"]+)"|` +
+          `<(?:select|input)\\b[^>]*aria-describedby="([^"]+)"[^>]*name="input:${fieldName}"`,
+      );
+      const match = controlPattern.exec(body);
+      assert.ok(match, `expected aria-describedby on input:${fieldName}`);
+      const descId = match[1] ?? match[2];
+      assert.ok(descId && descId.length > 0);
+      assert.match(body, new RegExp(`<p\\b[^>]*id="${descId}"[^>]*>${expectedText}</p>`));
+    }
+
+    const notesControl = /<input\b[^>]*name="input:notes"[^>]*>/.exec(body);
+    assert.ok(notesControl, "expected notes input");
+    assert.doesNotMatch(notesControl[0], /aria-describedby=/);
+
+    const unsynced = render(DispatchRunModal, {
+      props: {
+        open: true,
+        project: {
+          id: "7",
+          slug: "garimpo",
+          repository: "lorenzolfm/garimpo",
+          defaultBranch: "main",
+          dispatchInputs: [],
+        },
+        initialBranch: "feat/release-pipeline",
+        initialSha: "",
+        onSubmitStart: () => true,
+        onSubmitEnd: () => {},
+        onClose: () => {},
+      },
+    });
+    const unsyncedSubmit = /<button\b[^>]*type="submit"[^>]*>/.exec(unsynced.body);
+    assert.ok(unsyncedSubmit, "expected unsynced submit button");
+    assert.match(unsyncedSubmit[0], /\sdisabled(?:=|\s|>)/);
+    assert.doesNotMatch(unsynced.body, /No dispatch inputs declared/);
+  });
+
+  it("does not claim to be synced when the default branch inputs could not be loaded", () => {
+    const { body } = render(DispatchRunModal, {
+      props: {
+        open: true,
+        project: {
+          id: "7",
+          slug: "garimpo",
+          repository: "lorenzolfm/garimpo",
+          defaultBranch: "main",
+          dispatchInputs: null,
+        },
+        initialBranch: "main",
+        initialSha: "",
+        initialProblem: "Missing required input: environment",
+        onSubmitStart: () => true,
+        onSubmitEnd: () => {},
+        onClose: () => {},
+      },
+    });
+    assert.match(body, /Missing required input: environment/);
+    assert.doesNotMatch(body, /Synced for/);
+    assert.doesNotMatch(body, /No dispatch inputs declared/);
+    const submit = /<button\b[^>]*type="submit"[^>]*>/.exec(body);
+    assert.ok(submit, "expected submit button");
+    assert.match(submit[0], /\sdisabled(?:=|\s|>)/);
+  });
+
+  it("wires dispatch controls into project and run routes with shared server actions", async () => {
+    const emptyChild = createRawSnippet(() => ({ render: () => "<div>overview</div>" }));
+    const context = new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]);
+    const { body: layoutBody } = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "7",
+            publicId: "prj_01",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "private",
+            enabled: true,
+            appVisible: true,
+            mode: "gate",
+            configSyncError: null,
+            configSyncErrorAt: null,
+          },
+          fuzzTargetCount: 1,
+          unacknowledgedCrashCount: 0,
+        },
+        children: emptyChild,
+      },
+    });
+    assert.match(layoutBody, /<button\b[^>]*type="button"[^>]*>[\s\S]*?Run now[\s\S]*?<\/button>/);
+
+    /** @param {string} refName */
+    const renderRun = (refName) =>
+      render(runDetailPage, {
+        props: {
+          data: {
+            initialJobId: null,
+            mutations: [],
+            stepArtifacts: [],
+            mcpActions: [],
+            pageTitle: "Run #42",
+            run: {
+              id: "42",
+              projectId: "7",
+              trigger: "manual",
+              priority: "normal",
+              refName,
+              headSha: "0123456789abcdef0123456789abcdef01234567",
+              actor: "lorenzo",
+              state: "succeeded",
+              cancelReason: null,
+              supersededByRunId: null,
+              createdAt: "2026-01-01T00:00:00Z",
+              startedAt: "2026-01-01T00:00:05Z",
+              finishedAt: "2026-01-01T00:01:00Z",
+              inputs: { environment: "staging", dry_run: "true" },
+            },
+            jobs: [],
+            annotations: [],
+            workerNames: {},
+            fuzzSummaries: {},
+            project: {
+              id: "7",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              defaultBranch: "main",
+              enabled: true,
+              mode: "gate",
+            },
+          },
+          form: null,
+        },
+      });
+    const { body: runBody } = renderRun("refs/heads/feat/release-pipeline");
+    assert.match(
+      runBody,
+      /<button\b[^>]*type="button"[^>]*>[\s\S]*?Edit and re-dispatch[\s\S]*?<\/button>/,
+    );
+    for (const refName of ["refs/pull/42/head", "refs/tags/v1.0.0"]) {
+      assert.doesNotMatch(renderRun(refName).body, /Edit and re-dispatch/);
+    }
+
+    const formData = new FormData();
+    formData.set("projectId", "7");
+    formData.set("branch", "feat/release-pipeline");
+    formData.set("input:environment", "staging");
+    formData.set("input:dry_run", "true");
+    formData.set("input:", "ignored");
+    assert.deepEqual(serverDispatch.collectDispatchInputs(formData), {
+      environment: "staging",
+      dry_run: "true",
+    });
+
+    const projectsActions = (await vite.ssrLoadModule("/src/routes/projects/+page.server.ts"))
+      .actions;
+    const projectDetailActions = (
+      await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.server.ts")
+    ).actions;
+    const runDetailActions = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts"))
+      .actions;
+
+    for (const actions of [projectsActions, projectDetailActions, runDetailActions]) {
+      assert.equal(typeof actions.run, "function");
+      const badForm = new FormData();
+      badForm.set("projectId", "not-a-number");
+      badForm.set("branch", "main");
+      const req = new Request("http://localhost/projects?/run", { method: "POST", body: badForm });
+      const res = await actions.run({ request: req });
+      assert.equal(res.status, 400);
+      assert.equal(res.data.action, "run");
+      assert.match(res.data.problem, /Choose a project/);
+    }
   });
 });

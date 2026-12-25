@@ -6,7 +6,7 @@ use diesel::query_dsl::QueryDsl as _;
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::key_checks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::key_checks)]
 pub struct KeyChecks {
     pub sensitive: crate::types::SealedBytea<seal::Sensitive>,
     pub regular: crate::types::SealedBytea<seal::Regular>,

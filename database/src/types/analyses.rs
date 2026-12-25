@@ -69,6 +69,7 @@ crate::types::ci::sql_enum! {
         NoData => "no_data",
         AlwaysFiring => "always_firing",
         TooMany => "too_many",
+        LacksTemplateEvidence => "lacks_template_evidence",
     }
 }
 
@@ -81,6 +82,31 @@ crate::types::ci::sql_enum! {
         Lines => "lines",
         Spans => "spans",
         MaxDurationMs => "max_duration_ms",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub InsightDismissal as crate::schema::sql_types::InsightDismissal, "an", "insight_dismissal" {
+        Wrong => "wrong",
+        Known => "known",
+        NotWorthIt => "not_worth_it",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub BetterDirection as crate::schema::sql_types::BetterDirection, "better_direction" {
+        Lower => "lower",
+        Higher => "higher",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub AnalystInsightOutcome as crate::schema::sql_types::AnalystInsightOutcome,
+    "an", "analyst_insight_outcome" {
+        Improved => "improved",
+        NoChange => "no_change",
+        Worse => "worse",
+        Unclear => "unclear",
     }
 }
 
