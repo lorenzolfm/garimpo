@@ -5274,7 +5274,7 @@ struct AgingCase {
     steps: Vec<AgingStep>,
 }
 
-fn aging_cases() -> impl proptest::strategy::Strategy<Value = AgingCase> {
+fn aging_cases(batch: bool) -> impl proptest::strategy::Strategy<Value = AgingCase> {
     use proptest::strategy::Strategy as _;
     let priority = || proptest::sample::select(database::types::ci::RunPriority::ALL);
     let history = || proptest::sample::select(History::ALL.to_vec());
@@ -5289,12 +5289,11 @@ fn aging_cases() -> impl proptest::strategy::Strategy<Value = AgingCase> {
             |(arrival, elapsed_minutes, finished)| AgingStep { arrival, elapsed_minutes, finished },
         );
     (
-        proptest::arbitrary::any::<bool>(),
         1_i16..=3,
         proptest::collection::vec((priority(), history()), 1..=5),
         proptest::collection::vec(step, 1..=12),
     )
-        .prop_map(|(batch, max_concurrency, backlog, steps)| AgingCase {
+        .prop_map(move |(max_concurrency, backlog, steps)| AgingCase {
             batch,
             max_concurrency,
             backlog,
@@ -5320,8 +5319,7 @@ struct HeldJob {
 struct AgingCoverage {
     cases: usize,
     queued: usize,
-    ci_overtakes: usize,
-    batch_overtakes: usize,
+    overtakes: usize,
     capped: usize,
     aged_arrivals: usize,
     shorter_first: usize,
@@ -5404,11 +5402,7 @@ async fn check_aging_case(
             assert!(aged, "only aging lets a job overtake: {case:?}");
             assert!(!aged_slot_taken, "a second aged job overtook: {case:?}");
             assert!(!last_overtook, "aged jobs overtook twice in a row: {case:?}");
-            *(if case.batch {
-                &mut coverage.batch_overtakes
-            } else {
-                &mut coverage.ci_overtakes
-            }) += 1;
+            coverage.overtakes += 1;
         } else if aged_slot_taken {
             coverage.capped += 1;
         }
@@ -5446,36 +5440,42 @@ async fn check_aging_case(
     Ok(())
 }
 
-#[test]
-fn every_aged_job_is_leased_within_a_bounded_number_of_leases() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+fn check_aging_cases(batch: bool) -> Result<AgingCoverage, Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
     let config = proptest::test_runner::Config {
-        cases: proptest::test_runner::Config::default().cases.div_ceil(8),
+        cases: proptest::test_runner::Config::default().cases.div_ceil(16),
         failure_persistence: None,
         ..proptest::test_runner::Config::default()
     };
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let coverage = std::cell::RefCell::new(AgingCoverage::default());
     let setup = runtime.block_on(Setup::new());
-    let project_id = runtime.block_on(create_sample_project(&setup.database)).unwrap().id;
-    runner
-        .run(&aging_cases(), |case| {
-            runtime
-                .block_on(check_aging_case(&setup, project_id, &case, &mut coverage.borrow_mut()))
-                .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))
-        })
-        .unwrap();
+    let project_id = runtime.block_on(create_sample_project(&setup.database))?.id;
+    runner.run(&aging_cases(batch), |case| {
+        runtime
+            .block_on(check_aging_case(&setup, project_id, &case, &mut coverage.borrow_mut()))
+            .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))
+    })?;
+    Ok(coverage.into_inner())
+}
+
+#[test]
+fn every_aged_ci_job_is_leased_within_a_bounded_number_of_leases()
+-> Result<(), Box<dyn std::error::Error>> {
     let AgingCoverage {
-        ci_overtakes,
-        batch_overtakes,
-        capped,
-        aged_arrivals,
-        shorter_first,
-        aged_before_shorter,
-        ..
-    } = coverage.into_inner();
-    assert!(ci_overtakes > 0 && batch_overtakes > 0 && capped > 0 && aged_arrivals > 0);
+        overtakes, capped, aged_arrivals, shorter_first, aged_before_shorter, ..
+    } = check_aging_cases(false)?;
+    assert!(overtakes > 0 && capped > 0 && aged_arrivals > 0);
     assert!(shorter_first > 0 && aged_before_shorter > 0);
+    Ok(())
+}
+
+#[test]
+fn every_aged_batch_job_is_leased_within_a_bounded_number_of_leases()
+-> Result<(), Box<dyn std::error::Error>> {
+    let AgingCoverage { overtakes, aged_arrivals, .. } = check_aging_cases(true)?;
+    assert!(overtakes > 0 && aged_arrivals > 0);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
