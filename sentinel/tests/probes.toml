@@ -338,7 +338,7 @@ title = '3 elo jobs ended in worker_lost in the last hour'
 
 [[case]]
 probe = "garimpo-job-failures"
-name = 'one lost worker, and jobs that failed on their own'
+name = 'one lost worker, retried attempts, and jobs that failed on their own'
 at = "150m"
 
 [[case.series]]
@@ -356,6 +356,14 @@ garimpo_jobs_completed_total{
   worker_name="homelab-2"
 }'''
 values = "20+1x160"
+
+[[case.series]]
+name = '''
+garimpo_jobs_completed_total{
+  job="garimpo/garimpo", project_slug="elo", check_name="mutants", job_state="worker_lost",
+  worker_name="homelab-2", failure_cause="infrastructure", job_retried="automatic"
+}'''
+values = "1x100 9x60"
 
 [[case.answers]]
 labels = { project_slug = "elo", job_state = "worker_lost", service = "garimpo" }

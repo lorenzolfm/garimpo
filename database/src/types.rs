@@ -70,6 +70,7 @@ pub use self::enums::JobState;
 pub use self::enums::ProjectMode;
 pub use self::enums::ProjectVisibility;
 pub use self::enums::PullRequestState;
+pub use self::enums::RetryKind;
 pub use self::enums::RunCancelReason;
 pub use self::enums::RunState;
 pub use self::enums::RunTriggerEvent;

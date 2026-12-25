@@ -671,6 +671,23 @@ mod tests {
     }
 
     #[test]
+    fn the_note_about_a_refused_retry_is_no_cause() {
+        let summary = "`nix build .#test` was killed by signal 9 after 4m 01s.";
+        let summary = database::types::SummaryMarkdown::try_from(summary).unwrap();
+        for refusal in [
+            database::queries::retries::Refusal::SideEffects,
+            database::queries::retries::Refusal::RunBudget,
+            database::queries::retries::Refusal::ProjectBudget,
+        ] {
+            assert_eq!(cause(&refusal.note()), UNKNOWN);
+            let explained = refusal.add_to(Some(&summary));
+            let reading = crate::failures::read(Some(explained.as_str()), b"");
+            assert_eq!(reading.cause, INFRASTRUCTURE);
+            assert_eq!(reading.line.as_deref(), Some(summary.as_str()));
+        }
+    }
+
+    #[test]
     fn colors_and_carriage_returns_dont_hide_a_line() {
         let log = "elo-fuzz> \u{1b}[1m\u{1b}[31merror\u{1b}(B\u{1b}[m: test failed\u{1b}[0m\r\n";
         assert_eq!(cause(log), CODE);

@@ -1,9 +1,14 @@
-const UP: &str = include_str!("../migrations/2026-12-24-200000-0000_job_failure_cause/up.sql");
-const DOWN: &str = include_str!("../migrations/2026-12-24-200000-0000_job_failure_cause/down.sql");
+const AGAIN: [&str; 4] = [
+    include_str!("../migrations/2026-12-25-120000-0000_job_retries/down.sql"),
+    include_str!("../migrations/2026-12-24-200000-0000_job_failure_cause/down.sql"),
+    include_str!("../migrations/2026-12-24-200000-0000_job_failure_cause/up.sql"),
+    include_str!("../migrations/2026-12-25-120000-0000_job_retries/up.sql"),
+];
 
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
     database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 const LEASE_TTL: std::time::Duration = std::time::Duration::from_mins(1);
+const RETRY_WAIT_MAX: std::time::Duration = std::time::Duration::from_mins(2);
 
 const DOWNLOAD_FAILED: &str = "error: unable to download 'https://cache.nixos.org/nar/1.nar.xz': \
                                HTTP error 503";
@@ -31,8 +36,9 @@ impl Setup {
         let (client, connection) =
             tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        client.batch_execute(DOWN).await.unwrap();
-        client.batch_execute(UP).await.unwrap();
+        for migration in AGAIN {
+            client.batch_execute(migration).await.unwrap();
+        }
         let (pool, close) = connect(&self.test_database, &self.clock);
         Self { pool, _close: close, ..self }
     }
@@ -148,7 +154,7 @@ impl Setup {
         &self,
         leased: &database::queries::ci_runs::LeasedJob,
         completion: &database::queries::ci_runs::JobCompletion,
-    ) {
+    ) -> bool {
         let completed = features::ci_runs::complete_job(
             &self.pool,
             self.worker_id,
@@ -160,10 +166,11 @@ impl Setup {
         )
         .await
         .unwrap();
-        assert!(
-            matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }),
-            "{completed:?}"
-        );
+        match completed {
+            database::queries::ci_runs::CompleteJobOutcome::Completed { .. } => true,
+            database::queries::ci_runs::CompleteJobOutcome::Requeued { .. } => false,
+            other => panic!("expected the end of an attempt, got {other:?}"),
+        }
     }
 
     async fn causes(&self, run_id: database::types::RunId) -> Causes {
@@ -395,12 +402,16 @@ impl Setup {
     ) -> database::types::RunId {
         let jobs = vec![job("build", &[], 1), job("publish", &["build"], 1)];
         let run = self.run(project_id, jobs).await;
-        let leased = self.start().await;
-        if let Some(log) = ending.log {
-            self.log(&leased, log).await;
+        loop {
+            let leased = self.start().await;
+            if let Some(log) = ending.log {
+                self.log(&leased, log).await;
+            }
+            if self.complete(&leased, &ending.completion).await {
+                return run.run.id;
+            }
+            self.advance(RETRY_WAIT_MAX);
         }
-        self.complete(&leased, &ending.completion).await;
-        run.run.id
     }
 }
 
@@ -436,7 +447,8 @@ async fn a_failure_that_the_step_allows_is_not_why_the_run_failed() {
     let network = Some(database::types::FailureCause::Network);
     for build_fails in [true, false] {
         let run = setup.run(project_id, vec![advisory("audit"), job("build", &[], 1)]).await;
-        for _ in 0..2 {
+        let mut ended = 0;
+        while ended < 2 {
             let leased = setup.start().await;
             let completion = match leased.job.name.as_str() {
                 "audit" => failed(Some(COMPILE_FAILED)),
@@ -445,7 +457,8 @@ async fn a_failure_that_the_step_allows_is_not_why_the_run_failed() {
                     database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None }
                 },
             };
-            setup.complete(&leased, &completion).await;
+            ended += u8::from(setup.complete(&leased, &completion).await);
+            setup.advance(RETRY_WAIT_MAX);
         }
         let causes = setup.causes(run.run.id).await;
         assert_eq!(causes.jobs["audit"].0, code);
@@ -564,9 +577,9 @@ async fn a_rerun_forgets_the_cause_and_reads_only_its_own_log() {
     };
 
     let first = setup.start().await;
-    setup.log(&first, DOWNLOAD_FAILED).await;
-    setup.complete(&first, &failed(None)).await;
-    assert_eq!(setup.causes(run.run.id).await.run, Some(database::types::FailureCause::Network));
+    setup.log(&first, COMPILE_FAILED).await;
+    assert!(setup.complete(&first, &failed(None)).await);
+    assert_eq!(setup.causes(run.run.id).await.run, Some(database::types::FailureCause::Code));
 
     setup.advance(std::time::Duration::from_mins(1));
     let rerun = features::ci_runs::rerun_job(&setup.pool, first.job.id).await.unwrap();
@@ -575,7 +588,7 @@ async fn a_rerun_forgets_the_cause_and_reads_only_its_own_log() {
 
     let second = setup.start().await;
     assert_eq!(second.job.id, first.job.id);
-    setup.complete(&second, &failed(None)).await;
+    assert!(setup.complete(&second, &failed(None)).await);
     let read = setup.causes(run.run.id).await;
     assert_eq!(read.jobs["build"], (Some(database::types::FailureCause::Unknown), None));
     assert_eq!(read.run, Some(database::types::FailureCause::Unknown));
@@ -588,9 +601,39 @@ async fn a_rerun_forgets_the_cause_and_reads_only_its_own_log() {
         setup.log(&leased, COMPILE_FAILED).await;
         let succeeded =
             database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
-        setup.complete(&leased, &succeeded).await;
+        assert!(setup.complete(&leased, &succeeded).await);
     }
     assert_eq!(setup.causes(run.run.id).await, nothing);
+}
+
+#[tokio::test]
+async fn a_job_whose_log_shows_a_network_failure_runs_again_and_keeps_the_line() {
+    let setup = Setup::new().await;
+    let project_id = setup.project("elo", 42_001, None).await;
+    let run = setup.run(project_id, vec![job("build", &[], 1)]).await;
+    let first = setup.start().await;
+    setup.log(&first, DOWNLOAD_FAILED).await;
+    assert!(!setup.complete(&first, &failed(None)).await);
+    setup.advance(RETRY_WAIT_MAX);
+    let second = setup.start().await;
+    assert_eq!(second.job.id, first.job.id);
+    let succeeded = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    assert!(setup.complete(&second, &succeeded).await);
+
+    let run_id = run.run.id;
+    let run = setup
+        .pool
+        .read(async move |connection| database::queries::ci_runs::get_run(connection, run_id).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.run.lifecycle.state(), database::types::RunState::Succeeded);
+    let [attempt] = run.earlier_attempts[&first.job.id].as_slice() else {
+        panic!("expected one earlier attempt, got {:?}", run.earlier_attempts);
+    };
+    assert_eq!(attempt.kind, database::types::RetryKind::Automatic);
+    assert_eq!(attempt.cause, database::types::FailureCause::Network);
+    assert_eq!(attempt.line.as_deref(), Some(DOWNLOAD_FAILED));
 }
 
 #[tokio::test]

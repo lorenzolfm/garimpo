@@ -6005,7 +6005,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     let completed = wait_for_completed_job_check(&harness.mock_state).await;
     let title = completed.body["output"]["title"].as_str().unwrap();
     let summary = completed.body["output"]["summary"].as_str().unwrap();
-    assert_eq!(title, "garimpo / nix-eval: infrastructure failure");
+    assert_eq!(title, "garimpo / nix-eval: infrastructure failure (attempt 3/3)");
     assert!(summary.contains("Infrastructure failure"), "{summary}");
     assert!(summary.contains("Nix daemon disconnected"), "{summary}");
 
@@ -6014,6 +6014,20 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
     assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
     assert_eq!(final_run.jobs[0].attempt, 3);
+    let automatic = i32::from(crate::proto::JobRetryKind::Automatic);
+    let infrastructure = i32::from(crate::proto::FailureCause::Infrastructure);
+    let earlier: Vec<_> = final_run.jobs[0]
+        .earlier_attempts
+        .iter()
+        .map(|earlier| (earlier.attempt, earlier.retry, earlier.cause))
+        .collect();
+    assert_eq!(earlier, [(1, automatic, infrastructure), (2, automatic, infrastructure)]);
+    for earlier in &final_run.jobs[0].earlier_attempts {
+        assert_eq!(earlier.worker_name, "homelab-exhaust");
+        let line = earlier.line.as_deref().unwrap();
+        assert!(line.contains("Nix daemon disconnected"), "{line}");
+        assert!(earlier.retried_at.is_some());
+    }
 
     worker_stop.cancel();
     worker_task.await.unwrap().unwrap();

@@ -20,10 +20,17 @@ let
   deploy = stepNamed "deploy";
   publish = stepNamed "publish-batch-images";
   otherSteps = lib.filter (step: step.name != deploy.name && step.name != publish.name) ci.steps;
+  offPushEvents = [
+    "schedule"
+    "workflow_dispatch"
+  ];
+  weekly = lib.partition (step: (step.when or { }) == { event = offPushEvents; }) otherSteps;
+  weeklySteps = map (step: step.name) weekly.right;
+  gateSteps = weekly.wrong;
 
   outputs = lib.mapAttrs' (name: lib.nameValuePair "packages.${system}.${name}") packages;
   built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
-  gates = lib.attrNames checks ++ built ++ map (step: step.name) otherSteps;
+  gates = lib.attrNames checks ++ built ++ map (step: step.name) gateSteps;
   paths = map (drv: drv.drvPath);
   jobs = paths (lib.attrValues checks ++ map (name: outputs.${name}) built);
   unknown = lib.subtractLists (lib.attrNames outputs) built;
@@ -62,10 +69,18 @@ let
     + " remove allow_failure"
   );
 
-  maySkip = map (step: step.name) (lib.filter (step: step ? when) otherSteps);
+  maySkip = map (step: step.name) (lib.filter (step: step ? when) gateSteps);
   noneMaySkip = lib.assertMsg (maySkip == [ ]) (
     "ci.toml: garimpo skips the deploy when it skips one of [${lib.concatStringsSep ", " maySkip}]:"
-    + " remove when"
+    + " remove when, or make it exactly the events schedule and workflow_dispatch"
+  );
+
+  needWeekly = map (step: step.name) (
+    lib.filter (step: lib.intersectLists weeklySteps (step.needs or [ ]) != [ ]) gateSteps
+  );
+  noneNeedWeekly = lib.assertMsg (needWeekly == [ ]) (
+    "ci.toml: a push never runs [${lib.concatStringsSep ", " weeklySteps}], so garimpo would skip"
+    + " [${lib.concatStringsSep ", " needWeekly}] and the deploy with them: remove them from needs"
   );
 
   endsNixFlags = arg: arg == "--" || arg == "--command" || arg == "-c";
@@ -121,10 +136,7 @@ let
   );
 
   offPushes = {
-    event = [
-      "schedule"
-      "workflow_dispatch"
-    ];
+    event = offPushEvents;
     branch = [ "main" ];
   };
   neverOnAPush = lib.assertMsg ((publish.when or { }) == offPushes) (
@@ -157,6 +169,7 @@ let
   configuration =
     noneMayFail
     && noneMaySkip
+    && noneNeedWeekly
     && noCores
     && onlyOnMain
     && neverOnAPush

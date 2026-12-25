@@ -1071,6 +1071,16 @@ pub(crate) struct McpJobExpectedSizeOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpJobEarlierAttemptOutput {
+    pub(crate) attempt: i16,
+    pub(crate) failure_cause: String,
+    pub(crate) failure_line: Option<String>,
+    pub(crate) worker_name: String,
+    pub(crate) retry: String,
+    pub(crate) retried_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpJobOutput {
     pub(crate) id: i64,
     pub(crate) public_id: String,
@@ -1087,6 +1097,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) network_failure: bool,
     pub(crate) failure_cause: Option<String>,
     pub(crate) failure_line: Option<String>,
+    pub(crate) earlier_attempts: Vec<McpJobEarlierAttemptOutput>,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -1937,6 +1948,19 @@ fn parse_job_log_request(args: &JobLogArgs) -> Result<features::mcp::JobLogReque
     }
 }
 
+fn map_earlier_attempt(
+    earlier: database::queries::retries::EarlierAttempt,
+) -> McpJobEarlierAttemptOutput {
+    McpJobEarlierAttemptOutput {
+        attempt: *earlier.attempt,
+        failure_cause: earlier.cause.as_str().to_owned(),
+        failure_line: earlier.line.as_deref().map(str::to_owned),
+        worker_name: earlier.worker_name.into_string(),
+        retry: earlier.kind.as_str().to_owned(),
+        retried_at: format_timestamp(earlier.retried_at),
+    }
+}
+
 fn map_run(
     project_public_id: database::types::Uuidv7,
     project_slug: &database::types::ProjectSlug,
@@ -2218,6 +2242,11 @@ async fn execute_json(
                                     .failure_cause
                                     .map(|cause| cause.as_str().to_owned()),
                                 failure_line: item.job.failure_line.as_deref().map(str::to_owned),
+                                earlier_attempts: item
+                                    .earlier_attempts
+                                    .into_iter()
+                                    .map(map_earlier_attempt)
+                                    .collect(),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {

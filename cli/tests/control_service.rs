@@ -73,6 +73,7 @@ fn sample_job(
     exit_code: Option<i32>,
 ) -> garimpo_cli::proto::Job {
     garimpo_cli::proto::Job {
+        earlier_attempts: Vec::new(),
         failure_cause: 0,
         failure_line: None,
         id,

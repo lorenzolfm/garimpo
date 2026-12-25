@@ -44,6 +44,7 @@ pub const ATTR_CHECK_NAME: &str = "check.name";
 pub const ATTR_WORKER_NAME: &str = "worker.name";
 pub const ATTR_JOB_STATE: &str = "job.state";
 pub const ATTR_FAILURE_CAUSE: &str = "failure.cause";
+pub const ATTR_JOB_RETRIED: &str = "job.retried";
 pub const ATTR_RUN_STATE: &str = "run.state";
 pub const ATTR_JOB_KIND: &str = "job.kind";
 pub const ATTR_WORKER_ARCH: &str = "worker.arch";
@@ -188,6 +189,7 @@ pub struct TerminalJob<'a> {
     pub check_name: &'a database::types::JobName,
     pub state: database::types::TerminalJobState,
     pub failure_cause: Option<database::types::FailureCause>,
+    pub retried: Option<database::types::RetryKind>,
     pub execution: Option<WorkerExecution<'a>>,
     pub finished_at: time::OffsetDateTime,
 }
@@ -716,6 +718,7 @@ pub(crate) struct TerminalJobEvent {
     pub(crate) check_name: database::types::JobName,
     pub(crate) state: database::types::TerminalJobState,
     pub(crate) failure_cause: Option<database::types::FailureCause>,
+    pub(crate) retried: Option<database::types::RetryKind>,
     pub(crate) execution: Option<OwnedWorkerExecution>,
     pub(crate) finished_at: time::OffsetDateTime,
 }
@@ -725,6 +728,7 @@ pub(crate) struct TerminalJobLookup {
     pub(crate) check_name: database::types::JobName,
     pub(crate) state: database::types::TerminalJobState,
     pub(crate) failure_cause: Option<database::types::FailureCause>,
+    pub(crate) retried: Option<database::types::RetryKind>,
     pub(crate) worker: Option<database::queries::ci_runs::TerminatedJobWorker>,
     pub(crate) finished_at: time::OffsetDateTime,
 }
@@ -740,6 +744,7 @@ pub(crate) fn record_terminal_events(events: &[TerminalJobEvent]) {
             check_name: &event.check_name,
             state: event.state,
             failure_cause: event.failure_cause,
+            retried: event.retried,
             execution,
             finished_at: event.finished_at,
         });
@@ -784,6 +789,7 @@ pub(crate) async fn resolve_project_terminal_events(
             check_name: job.check_name.clone(),
             state: job.state,
             failure_cause: job.failure_cause,
+            retried: job.retried,
             execution: resolve_execution(job.worker, &worker_names),
             finished_at: job.finished_at,
         });
@@ -817,6 +823,7 @@ pub(crate) async fn resolve_completed_job_metrics(
             check_name: job.check_name.clone(),
             state: job.state,
             failure_cause: job.failure_cause,
+            retried: job.retried,
             execution: resolve_execution(job.worker, &worker_names),
             finished_at: job.finished_at,
         });
@@ -860,6 +867,7 @@ pub(crate) async fn resolve_run_terminal_events(
             check_name: job.check_name.clone(),
             state: job.state,
             failure_cause: job.failure_cause,
+            retried: job.retried,
             execution: resolve_execution(job.worker, &worker_names),
             finished_at: job.finished_at,
         });
@@ -881,8 +889,35 @@ pub(crate) async fn resolve_terminated_events(
                     check_name: job.job_name.clone(),
                     state: job.state,
                     failure_cause: job.failure_cause,
+                    retried: None,
                     worker: job.worker,
                     finished_at: job.finished_at,
+                },
+            )
+        })
+        .collect();
+    resolve_run_terminal_events(connection, &lookups).await
+}
+
+pub(crate) async fn resolve_retried_events(
+    connection: &mut database::WriteConnection<'_>,
+    retried: &[database::queries::retries::RetriedAttempt],
+) -> Result<Vec<TerminalJobEvent>, database::Error> {
+    let lookups: Vec<(database::types::RunId, TerminalJobLookup)> = retried
+        .iter()
+        .map(|attempt| {
+            (
+                attempt.run_id,
+                TerminalJobLookup {
+                    check_name: attempt.job_name.clone(),
+                    state: attempt.state,
+                    failure_cause: Some(attempt.cause),
+                    retried: Some(attempt.kind),
+                    worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                        worker_id: attempt.worker_id,
+                        started_at: None,
+                    }),
+                    finished_at: attempt.retried_at,
                 },
             )
         })
@@ -934,7 +969,7 @@ pub fn record_job_queue_wait(wait: JobQueueWait<'_>) {
 }
 
 pub fn record_job_terminal(job: TerminalJob<'_>) {
-    let mut attributes = Vec::with_capacity(5);
+    let mut attributes = Vec::with_capacity(6);
     attributes
         .push(opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**job.project_slug).to_owned()));
     attributes.push(opentelemetry::KeyValue::new(ATTR_CHECK_NAME, (**job.check_name).to_owned()));
@@ -955,6 +990,9 @@ pub fn record_job_terminal(job: TerminalJob<'_>) {
     }
     if let Some(cause) = job.failure_cause {
         attributes.push(opentelemetry::KeyValue::new(ATTR_FAILURE_CAUSE, cause.as_str()));
+    }
+    if let Some(retried) = job.retried {
+        attributes.push(opentelemetry::KeyValue::new(ATTR_JOB_RETRIED, retried.as_str()));
     }
     metrics.jobs_completed.add(1, &attributes);
 }
