@@ -310,6 +310,8 @@ describe("projects page server loader with ListRuns", () => {
   let ListRunsResponse;
   /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunPriority} */
   let RunPriority;
+  /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunPriorityReason} */
+  let RunPriorityReason;
   /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunState} */
   let RunState;
   /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunTriggerEvent} */
@@ -324,7 +326,7 @@ describe("projects page server loader with ListRuns", () => {
     const { ListProjectsResponse, ListRunsRequest, ListUndeclaredReposResponse } = controlProto;
     ({ ListRunsResponse } = controlProto);
     const { ProjectMode, ProjectVisibility } = typesProto;
-    ({ RunPriority, RunState, RunTriggerEvent } = typesProto);
+    ({ RunPriority, RunPriorityReason, RunState, RunTriggerEvent } = typesProto);
 
     const emptyUndeclared = Buffer.from(
       ListUndeclaredReposResponse.toBinary({
@@ -474,6 +476,7 @@ describe("projects page server loader with ListRuns", () => {
               projectId: 1n,
               version: 1n,
               priority: RunPriority.LOW,
+              priorityReason: RunPriorityReason.BOT_SENDER,
               triggerEvent: RunTriggerEvent.PULL_REQUEST,
               refName: "refs/pull/88/head",
               headSha: "1111111111111111111111111111111111111111",
@@ -520,6 +523,7 @@ describe("projects page server loader with ListRuns", () => {
             projectId: 1n,
             version: 1n,
             priority: RunPriority.NORMAL,
+            priorityReason: RunPriorityReason.DEFAULT,
             triggerEvent: RunTriggerEvent.PULL_REQUEST,
             refName: "refs/pull/88/head",
             headSha: "1111111111111111111111111111111111111111",
@@ -534,6 +538,7 @@ describe("projects page server loader with ListRuns", () => {
             projectId: 1n,
             version: 1n,
             priority: RunPriority.NORMAL,
+            priorityReason: RunPriorityReason.DEFAULT,
             triggerEvent: RunTriggerEvent.PUSH,
             refName: "refs/heads/main",
             headSha: "deadbeef1234567890abcdef1234567890abcdef",
@@ -548,6 +553,7 @@ describe("projects page server loader with ListRuns", () => {
             projectId: 1n,
             version: 1n,
             priority: RunPriority.NORMAL,
+            priorityReason: RunPriorityReason.DEFAULT,
             triggerEvent: RunTriggerEvent.PUSH,
             refName: "refs/heads/main",
             headSha: "0000000000000000000000000000000000000000",
@@ -562,6 +568,7 @@ describe("projects page server loader with ListRuns", () => {
             projectId: 2n,
             version: 1n,
             priority: RunPriority.NORMAL,
+            priorityReason: RunPriorityReason.DEFAULT,
             triggerEvent: RunTriggerEvent.PUSH,
             refName: "refs/heads/trunk",
             headSha: "cafebabe1234567890abcdef1234567890abcdef",
@@ -634,6 +641,7 @@ describe("projects page server loader with ListRuns", () => {
             projectId: 1n,
             version: 1n,
             priority: RunPriority.NORMAL,
+            priorityReason: RunPriorityReason.DEFAULT,
             triggerEvent: RunTriggerEvent.PUSH,
             refName: "refs/heads/main",
             headSha: "deadbeef1234567890abcdef1234567890abcdef",

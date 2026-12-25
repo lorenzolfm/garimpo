@@ -94,6 +94,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
 | `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
+| `[defaults]` | `pull_request_priority` | No | `"normal"` | Default for `pull_request_priority` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -107,6 +108,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
+| `[[projects]]` | `pull_request_priority` | No | `[defaults]` | `"high"` or `"normal"`. Priority of the pull request runs that people start. See [below](#raise-the-priority-of-pull-requests). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -152,6 +154,36 @@ garimpo ignores any other comment, and edits. A newer push from a bot supersedes
 each pull request has at most one. Turning the setting on also holds the pending bot runs of the
 project. Runs that have started continue. Turning it off doesn't start held runs: start them as
 above, or push again.
+
+### Raise the Priority of Pull Requests
+
+With `pull_request_priority = "high"`, the pull request runs that people start in the project get
+`high` priority, the same as pushes. Use it for a project with short checks that unblock other work.
+
+```toml
+[[projects]]
+repo = "lorenzolfm/homelab"
+pull_request_priority = "high"
+```
+
+- It raises each pull request run that would get `normal` priority: a person's push, a bot's push to
+  a pull request that a person has pushed to, and a held run that a person started.
+- Pull requests that only bots have pushed to, scheduled runs, manual runs and pushes keep their
+  priority. A shadow project's runs do too, even when the key is in `[defaults]`.
+- It applies to runs created, or started from held, after the server reads the new file. Other runs
+  keep the priority they have, also when they run again.
+- The run page says `high priority (project setting)`. In the API and in the MCP tools,
+  `priority_reason` is `project_setting`.
+- Jobs of other projects that have waited for more than an hour still get their turn. See
+  [Lease Order](design/002-slots-and-runs.md#lease-order).
+
+The first server version that accepts this key is the merge of
+[#722](https://github.com/lorenzolfm/garimpo/pull/722). An older server refuses to start on
+a key that it doesn't know. Deploy that version first, and add the key to homelab after.
+
+An older server can't read a run that was raised either. Before you roll back to one, remove the key
+and revert the migration `2026-12-25-060000-0000_pull_request_priority`, which sets those runs to
+`normal`.
 
 ---
 

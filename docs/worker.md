@@ -684,7 +684,8 @@ heartbeat confirms that all Nix builds in the run have finished. Upgrade the ser
 first so it can send release instructions and handle attempt-preserving lease
 releases. An older server ignores the request and the worker keeps those roots until
 it exits. Each worker bounds retained and reserved sessions at 64, sharing them across
-priorities (`low` while under 16, `normal` while under 48, `high` while under 64). At
+priorities (`low` while under 16, `normal` while under 48, `high` while under 64). A pull
+request that its project raised to `high` has the limit of `normal`. At
 64 sessions, the worker stops advertising evaluation capacity until a session is
 released; it can still build jobs. If an evaluation finds no free root for its run's
 priority, it releases its lease back to the queue without consuming an attempt. Each

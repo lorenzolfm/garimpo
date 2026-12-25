@@ -94,6 +94,7 @@ import {
   NotificationDeliveryStatus,
   RunCancelReason,
   RunPriority,
+  RunPriorityReason,
   RunSender,
   RunState,
   RunTriggerEvent,
@@ -168,6 +169,31 @@ function runPriority(priority: RunPriority): RunView["priority"] {
   }
 }
 
+function runPriorityReason(reason: RunPriorityReason): RunView["priorityReason"] {
+  switch (reason) {
+    case RunPriorityReason.PUSH:
+      return "push";
+    case RunPriorityReason.PROJECT_SETTING:
+      return "project_setting";
+    case RunPriorityReason.HUMAN_SENDER:
+      return "human_sender";
+    case RunPriorityReason.EARLIER_HUMAN_PUSH:
+      return "earlier_human_push";
+    case RunPriorityReason.BOT_SENDER:
+      return "bot_sender";
+    case RunPriorityReason.STARTED_BY_PERSON:
+      return "started_by_person";
+    case RunPriorityReason.SENDER_TYPE_UNAVAILABLE:
+      return "sender_type_unavailable";
+    case RunPriorityReason.BOT_ACTOR:
+      return "bot_actor";
+    case RunPriorityReason.DEFAULT:
+      return "default";
+    default:
+      return null;
+  }
+}
+
 function durationSeconds(duration: Duration | undefined): number {
   return duration === undefined ? 0 : Number(duration.seconds) + duration.nanos / 1e9;
 }
@@ -226,8 +252,8 @@ export function runView(run: Run): RunView {
     headSha: run.headSha,
     actor: run.actor,
     priority: runPriority(run.priority),
+    priorityReason: runPriorityReason(run.priorityReason),
     prSenderIsBot: run.prSenderIsBot,
-    prPriorHumanPush: run.prPriorHumanPush,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),

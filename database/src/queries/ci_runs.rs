@@ -482,6 +482,16 @@ struct RunRow {
 }
 
 impl RunRecord {
+    #[must_use]
+    pub const fn priority_reason(&self) -> crate::types::ci::RunPriorityReason {
+        crate::types::ci::RunPriorityReason::for_run(
+            self.trigger.event(),
+            self.priority,
+            self.trigger.pr_sender_is_bot(),
+            self.trigger.pr_prior_human_push(),
+        )
+    }
+
     fn from_row(row: RunRow) -> Result<Self, crate::Error> {
         let RunRow {
             id,
@@ -540,7 +550,7 @@ impl RunRecord {
                 Some(false),
                 false,
             ) if ref_name.as_str().starts_with("refs/pull/")
-                && priority == crate::types::ci::RunPriority::Normal =>
+                && priority != crate::types::ci::RunPriority::Low =>
             {
                 RecordedRunTrigger::PullRequest {
                     pr_number,
@@ -556,7 +566,7 @@ impl RunRecord {
                 Some(true),
                 prior_human_push,
             ) if ref_name.as_str().starts_with("refs/pull/")
-                && (!prior_human_push || priority == crate::types::ci::RunPriority::Normal) =>
+                && (!prior_human_push || priority != crate::types::ci::RunPriority::Low) =>
             {
                 RecordedRunTrigger::PullRequest {
                     pr_number,
@@ -572,7 +582,7 @@ impl RunRecord {
                 None,
                 prior_human_push,
             ) if ref_name.as_str().starts_with("refs/pull/")
-                && (!prior_human_push || priority == crate::types::ci::RunPriority::Normal) =>
+                && (!prior_human_push || priority != crate::types::ci::RunPriority::Low) =>
             {
                 RecordedRunTrigger::PullRequest {
                     pr_number,
@@ -2782,11 +2792,11 @@ async fn insert_run(
         run.trigger,
         RecordedRunTrigger::PullRequest { sender: RecordedPullRequestSender::Human, .. }
     ) {
-        assert_eq!(run.priority, crate::types::ci::RunPriority::Normal);
+        assert_ne!(run.priority, crate::types::ci::RunPriority::Low);
         assert!(!run.trigger.pr_prior_human_push());
     }
     if run.trigger.pr_prior_human_push() {
-        assert_eq!(run.priority, crate::types::ci::RunPriority::Normal);
+        assert_ne!(run.priority, crate::types::ci::RunPriority::Low);
     }
     let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
@@ -2924,7 +2934,7 @@ pub async fn release_held_run(
         .await?
         .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *run_id));
     assert_eq!(released.run.lifecycle, RunLifecycle::Pending);
-    assert_eq!(released.run.priority, crate::types::ci::RunPriority::Normal);
+    assert_ne!(released.run.priority, crate::types::ci::RunPriority::Low);
     assert!(released.run.activity.released_at.is_some());
     Ok(Some(released))
 }
@@ -4293,11 +4303,15 @@ const _: () = assert!(NIX_ROOTED_RUNS_NORMAL_MAX_SQL == 48);
 const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX == 16);
 const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX_SQL == 16);
 
-pub(super) const fn nix_rooted_runs_limit_sql(priority: crate::types::ci::RunPriority) -> i32 {
-    match priority {
-        crate::types::ci::RunPriority::High => NIX_ROOTED_RUNS_MAX_SQL,
-        crate::types::ci::RunPriority::Normal => NIX_ROOTED_RUNS_NORMAL_MAX_SQL,
-        crate::types::ci::RunPriority::Low => NIX_ROOTED_RUNS_LOW_MAX_SQL,
+pub(super) const fn nix_rooted_runs_limit_sql(
+    trigger_event: crate::types::RunTriggerEvent,
+    priority: crate::types::ci::RunPriority,
+) -> i32 {
+    match (priority, trigger_event) {
+        (crate::types::ci::RunPriority::High, crate::types::RunTriggerEvent::PullRequest)
+        | (crate::types::ci::RunPriority::Normal, _) => NIX_ROOTED_RUNS_NORMAL_MAX_SQL,
+        (crate::types::ci::RunPriority::High, _) => NIX_ROOTED_RUNS_MAX_SQL,
+        (crate::types::ci::RunPriority::Low, _) => NIX_ROOTED_RUNS_LOW_MAX_SQL,
     }
 }
 
@@ -4481,22 +4495,33 @@ async fn find_eligible_jobs(
             crate::schema::runs::head_sha,
         ))
         .filter(diesel::dsl::not(diesel::dsl::exists(held_for_fallback)));
+    let rooted_runs_limit = |trigger_event, priority| {
+        nix_rooted_runs_limit_sql(trigger_event, priority).into_sql::<diesel::sql_types::Integer>()
+    };
     let eval_limit = diesel::dsl::case_when(
+        crate::schema::runs::priority
+            .eq(crate::types::ci::RunPriority::High)
+            .and(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::PullRequest)),
+        rooted_runs_limit(
+            crate::types::RunTriggerEvent::PullRequest,
+            crate::types::ci::RunPriority::High,
+        ),
+    )
+    .when(
         crate::schema::runs::priority.eq(crate::types::ci::RunPriority::High),
-        nix_rooted_runs_limit_sql(crate::types::ci::RunPriority::High)
-            .into_sql::<diesel::sql_types::Integer>(),
+        rooted_runs_limit(crate::types::RunTriggerEvent::Push, crate::types::ci::RunPriority::High),
     )
     .when(
         crate::schema::runs::priority.eq(crate::types::ci::RunPriority::Normal),
-        nix_rooted_runs_limit_sql(crate::types::ci::RunPriority::Normal)
-            .into_sql::<diesel::sql_types::Integer>(),
+        rooted_runs_limit(
+            crate::types::RunTriggerEvent::PullRequest,
+            crate::types::ci::RunPriority::Normal,
+        ),
     )
-    .when(
-        crate::schema::runs::priority.eq(crate::types::ci::RunPriority::Low),
-        nix_rooted_runs_limit_sql(crate::types::ci::RunPriority::Low)
-            .into_sql::<diesel::sql_types::Integer>(),
-    )
-    .otherwise(0_i32.into_sql::<diesel::sql_types::Integer>());
+    .otherwise(rooted_runs_limit(
+        crate::types::RunTriggerEvent::PullRequest,
+        crate::types::ci::RunPriority::Low,
+    ));
     let cache_status = crate::schema::jobs::spec_json.retrieve_as_text("cache_status");
     let rebuild = crate::schema::jobs::spec_json.retrieve_as_text("rebuild");
     let cached_build_eligible = crate::schema::jobs::kind

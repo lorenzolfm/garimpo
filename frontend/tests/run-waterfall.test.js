@@ -44,6 +44,7 @@ const sampleRun = {
   projectId: "1",
   trigger: "pull_request",
   priority: "normal",
+  priorityReason: "human_sender",
   refName: "refs/heads/feat-waterfall",
   headSha: "a1b2c3d4e5f67890abcdef1234567890abcdef12",
   actor: "lorenzolfm",

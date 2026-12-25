@@ -779,6 +779,7 @@ describe("route status message live regions", () => {
             startedAt: "2026-12-14T00:00:01Z",
             finishedAt: null,
             priority: "normal",
+            priorityReason: "default",
             cancelReason: null,
           },
           jobs: [],

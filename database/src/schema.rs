@@ -2420,6 +2420,7 @@ diesel::table! {
         config_sync_error -> Nullable<Text>,
         config_sync_error_at -> Nullable<Timestamptz>,
         hold_bot_pull_requests -> Nullable<Tautology>,
+        raise_pull_requests -> Nullable<Tautology>,
     }
 }
 
