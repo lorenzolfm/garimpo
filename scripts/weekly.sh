@@ -32,7 +32,7 @@ scan() {
     esac
     echo "vulnix failed with $status (attempt $attempt/$attempts)" >&2
     if ((attempt < attempts)); then
-      sleep 60
+      sleep 600
     fi
   done
   return "$status"

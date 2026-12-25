@@ -78,8 +78,8 @@ pkgs.runCommand "garimpo-weekly-script"
     run 0 dev schedule 42 vulnix 0
 
     run 2 dev schedule "$monday" vulnix 2
-    run 0 "dev,sleep 60,dev,sleep 60,dev" schedule "$monday" vulnix "1 1 0"
-    run 1 "dev,sleep 60,dev,sleep 60,dev" schedule "$monday" vulnix "1 1 1"
+    run 0 "dev,sleep 600,dev,sleep 600,dev" schedule "$monday" vulnix "1 1 0"
+    run 1 "dev,sleep 600,dev,sleep 600,dev" schedule "$monday" vulnix "1 1 1"
 
     run 7 nix schedule "$monday" properties 7
     seed="$(sed -nE 's/^Property tests on seed ([0-9]+)\..*/\1/p' summary)"

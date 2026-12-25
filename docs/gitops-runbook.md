@@ -556,7 +556,7 @@ manual run of any branch always checks. Pushes and pull requests leave both step
 
 | Step | What it checks | If it fails |
 | --- | --- | --- |
-| `vulnix` | The runtime closures of the services against NVD. It tries three times if vulnix itself fails, for example because NVD is down | Update the package, or list the CVE in `vulnix.toml` |
+| `vulnix` | The runtime closures of the services against NVD. It tries three times, 10 minutes apart, if vulnix itself fails, for example because NVD is down or is replacing its archives, which it does daily around 08:15 UTC | Update the package, or list the CVE in `vulnix.toml` |
 | `properties` | The tests on a new random seed, with 2048 cases for each property | Run the command from the log or the step summary in the dev shell, on the same commit |
 
 - `deny` and `npm-audit` run in every run, so also in these.
