@@ -9199,13 +9199,16 @@ async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn 
         .await
         .unwrap_err();
     assert_eq!(queued.as_db_error().unwrap().constraint(), Some("jobs_skip_reason"));
-    for (spec, state, skipped, constraint) in [
-        (r#"{"flake_attr":"a","skip_reason":"event"}"#, "queued", "NULL", "jobs_skip_reason"),
-        (r#"{"flake_attr":"a","skip_reason":"other"}"#, "cancelled", "TRUE", "jobs_skip_reason"),
-        (r#"{"flake_attr":"a","skip_reason":null}"#, "cancelled", "TRUE", "jobs_skip_reason"),
-        (r#"{"flake_attr":1,"skip_reason":"event"}"#, "cancelled", "TRUE", "jobs_skip_reason"),
-        (r#"{"skip_reason":"event"}"#, "cancelled", "TRUE", "jobs_skip_reason"),
-        (r#"{"flake_attr":"a"}"#, "cancelled", "TRUE", "jobs_condition_skipped"),
+    let queued = ("queued", "NULL");
+    let cancelled = ("cancelled", "TRUE");
+    for (kind, spec, (state, skipped), constraint) in [
+        ("nix_build", r#"{"flake_attr":"a","skip_reason":"event"}"#, queued, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":"a","skip_reason":"other"}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":"a","skip_reason":null}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":1,"skip_reason":"event"}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"skip_reason":"event"}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":"a"}"#, cancelled, "jobs_condition_skipped"),
+        ("nix_eval", r#"{"flake_attr":"a","skip_reason":"event"}"#, queued, "jobs_skip_reason"),
     ] {
         let check = client
             .execute(
@@ -9214,7 +9217,7 @@ async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn 
                         public_id, run_id, name, kind, depends_on, required_arch, required_labels,
                         spec_json, state, condition_skipped, finished_at, attempt, max_attempts,
                         lease_id, summary_json, created_at, updated_at
-                    ) SELECT '01950000-0000-7000-8000-000000000009', run_id, 'boot', 'nix_build',
+                    ) SELECT '01950000-0000-7000-8000-000000000009', run_id, 'boot', '{kind}',
                         depends_on, required_arch, required_labels, '{spec}', '{state}', {skipped},
                         CASE WHEN {skipped} THEN created_at END, attempt, max_attempts, lease_id,
                         summary_json, created_at, updated_at
@@ -9224,7 +9227,11 @@ async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn 
             )
             .await
             .unwrap_err();
-        assert_eq!(check.as_db_error().unwrap().constraint(), Some(constraint), "{spec} {state}");
+        assert_eq!(
+            check.as_db_error().unwrap().constraint(),
+            Some(constraint),
+            "{kind} {spec} {state}"
+        );
     }
     let policy: bool = client
         .query_one(

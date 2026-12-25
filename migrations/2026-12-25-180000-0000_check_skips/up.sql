@@ -27,6 +27,6 @@ ALTER TABLE jobs
         AND spec_json ? 'flake_attr'
         AND jsonb_typeof(spec_json->'flake_attr') = 'string'
         AND spec_json - 'flake_attr' - 'skip_reason' = '{}'
-      ELSE TRUE
+      ELSE FALSE
     END
   );

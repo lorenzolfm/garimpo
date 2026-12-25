@@ -446,15 +446,16 @@ pub async fn run_pipeline(
         config.validate_dependencies_against(&external_names).map_err(PipelineError::Config)?;
 
         let build_concurrency = default_pipeline_concurrency();
-        let (skipped, selected): (Vec<_>, Vec<_>) =
-            eval_result.discovered.iter().partition(|job| check_skips.contains_key(&job.job_name));
-        for job in skipped {
-            for name in [&job.job_name, &job.short_name, &job.flake_attr] {
-                record_target_state(&mut completed_targets, name.clone(), TargetState::Filtered);
+        for (alias, job_name) in crate::nix::job_aliases(&eval_result.discovered) {
+            if check_skips.contains_key(job_name) {
+                let state = TargetState::Filtered;
+                record_target_state(&mut completed_targets, alias.to_owned(), state);
             }
         }
-        let build_futures: Vec<_> = selected
-            .into_iter()
+        let build_futures: Vec<_> = eval_result
+            .discovered
+            .iter()
+            .filter(|job| !check_skips.contains_key(&job.job_name))
             .map(|job| {
                 crate::nix::build_derivation(repo_dir, job, &pipeline_config.nix, &masker, log_sink)
             })
@@ -1135,16 +1136,21 @@ command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo jo
 
         let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-when").unwrap();
         std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
-        let lines = ["boot", "docs"].map(|name| {
+        let line = |attr: &str, name: &str| {
             let line = serde_json::json!({
-                "attr": name,
+                "attr": attr,
                 "drvPath": format!("/nix/store/chk-{name}.drv"),
                 "outputs": { "out": format!("/nix/store/chk-{name}-out") },
                 "system": "x86_64-linux",
             });
             format!("echo '{line}'\n")
-        });
-        let eval_script = format!("#!/bin/sh\n{}", lines.concat());
+        };
+        let eval_script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*#packages.*) {} ;;\n*) {}{} ;;\nesac\n",
+            line("", "docs-image").trim_end(),
+            line("boot", "boot"),
+            line("docs", "docs").trim_end(),
+        );
         let fake_eval = temp.path().join("fake-eval");
         let fake_nix = temp.path().join("fake-nix");
         for (path, script) in [(&fake_eval, eval_script.as_str()), (&fake_nix, "#!/bin/sh\n")] {
@@ -1152,15 +1158,28 @@ command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo jo
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let toml = r#"
+[nix]
+extra_outputs = ["packages.{system}.docs"]
 [nix.when.boot]
 branch = ["main"]
-[nix.when.docs]
+[nix.when."checks.{system}.docs"]
 paths = ["docs/**"]
+[nix.when."packages.{system}.docs"]
+event = ["tag"]
 [[steps]]
 name = "after-boot"
 needs = ["boot"]
 command = "true"
+[[steps]]
+name = "after-docs"
+needs = ["docs"]
+command = "true"
+[[steps]]
+name = "after-image"
+needs = ["packages.x86_64-linux.docs"]
+command = "true"
 "#;
+        let image = "packages.x86_64-linux.docs";
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
@@ -1192,19 +1211,27 @@ command = "true"
         assert_eq!(built, ["docs"]);
         assert_eq!(
             dev.check_skips,
-            [("boot".to_owned(), crate::config::OutputSkip::Branch)].into()
+            [
+                ("boot".to_owned(), crate::config::OutputSkip::Branch),
+                (image.to_owned(), crate::config::OutputSkip::Event),
+            ]
+            .into()
         );
-        assert_eq!(
-            dev.steps[0].status,
+        let left_out = |name: &str| {
             crate::step::StepStatus::Skipped(crate::step::StepSkipReason::DependencySkipped(
-                "boot".to_owned()
+                name.to_owned(),
             ))
-        );
+        };
+        let statuses = |outcome: &crate::pipeline::PipelineOutcome| {
+            outcome.steps.iter().map(|step| step.status.clone()).collect::<Vec<_>>()
+        };
+        let succeeded = crate::step::StepStatus::Succeeded;
+        assert_eq!(statuses(&dev), [left_out("boot"), succeeded.clone(), left_out(image)]);
 
         let main = run(toml, "refs/heads/main").await.unwrap();
-        assert_eq!(main.nix_builds.len(), 2);
+        assert_eq!(main.nix_builds.len(), 3);
         assert!(main.check_skips.is_empty());
-        assert_eq!(main.steps[0].status, crate::step::StepStatus::Succeeded);
+        assert_eq!(statuses(&main), [succeeded.clone(), succeeded.clone(), succeeded]);
 
         let error = run("[nix.when.bot]\nbranch = [\"main\"]\n", "refs/heads/main").await;
         assert!(error.unwrap_err().to_string().contains("nix.when names \"bot\""));

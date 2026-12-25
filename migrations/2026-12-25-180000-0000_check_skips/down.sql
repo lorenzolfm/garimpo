@@ -4,7 +4,7 @@ ALTER TABLE jobs
 
 UPDATE jobs
 SET condition_skipped = NULL, spec_json = spec_json - 'skip_reason'
-WHERE kind = 'nix_build' AND condition_skipped IS NOT NULL;
+WHERE kind = 'nix_build' AND spec_json ? 'skip_reason';
 
 ALTER TABLE jobs
   ADD CONSTRAINT jobs_condition_skipped CHECK (

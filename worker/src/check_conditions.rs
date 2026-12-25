@@ -18,6 +18,10 @@ pub fn check_names(
     discovered: &[crate::nix::DiscoveredNixJob],
     system: crate::NixSystem,
 ) -> Result<(), crate::config::ConfigError> {
+    if !nix.should_evaluate_system(system) {
+        assert!(discovered.is_empty(), "only an evaluated system has outputs");
+        return Ok(());
+    }
     let outputs: Vec<String> = nix
         .when
         .keys()
@@ -187,5 +191,14 @@ paths = ["image/**"]
                 )
             );
         }
+    }
+
+    #[test]
+    fn a_system_that_is_not_evaluated_has_no_unknown_names() {
+        let nix =
+            nix("[nix]\nsystems = [\"aarch64-linux\"]\n[nix.when.lint]\nevent = [\"push\"]\n");
+        let check = |system| crate::check_conditions::check_names(&nix, &[], system);
+        assert_eq!(check(SYSTEM), Ok(()));
+        assert!(check(crate::NixSystem::Aarch64Linux).is_err());
     }
 }

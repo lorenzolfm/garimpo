@@ -9,6 +9,7 @@ pub const DEFAULT_STEP_MAX_ATTEMPTS: u32 = 1;
 pub const MAX_STEP_MAX_ATTEMPTS: u32 = 100;
 pub const MAX_STEPS: usize = 256;
 pub const MAX_NIX_TIMEOUTS: usize = 256;
+pub const MAX_NIX_CONDITIONS: usize = 256;
 const MAX_MATRIX_COMBINATIONS: usize = 4_096;
 const MAX_MATRIX_DIMENSIONS: usize = 16;
 const MATRIX_PLACEHOLDER_PREFIX: &str = "{matrix.";
@@ -35,6 +36,7 @@ const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
 const _: () = assert!(MAX_NIX_TIMEOUTS > 0);
+const _: () = assert!(MAX_NIX_CONDITIONS > 0);
 const _: () = assert!(MAX_WHEN_PATHS > 0);
 const _: () = assert!(MAX_EXEMPT_REASON_LEN > 0);
 const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
@@ -61,6 +63,7 @@ pub enum ConfigError {
     InvalidEvalLimit { field: &'static str, value: u32, reason: &'static str },
     TooManySteps { count: usize, max: usize },
     TooManyNixTimeouts { count: usize, max: usize },
+    TooManyNixConditions { count: usize, max: usize },
     InvalidStepName { value: String, reason: &'static str },
     DuplicateStepName(String),
     InvalidLabel { value: String, reason: &'static str },
@@ -122,6 +125,9 @@ impl std::fmt::Display for ConfigError {
             },
             Self::TooManyNixTimeouts { count, max } => {
                 write!(f, "nix.timeout_secs sets {count} limits, exceeding maximum {max}")
+            },
+            Self::TooManyNixConditions { count, max } => {
+                write!(f, "nix.when sets {count} conditions, exceeding maximum {max}")
             },
             Self::InvalidStepName { value, reason } => {
                 write!(f, "invalid step name {value:?}: {reason}")
@@ -1751,6 +1757,12 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         deploy_gate_exempt.insert(FlakeAttr::parse(&attr)?, reason);
     }
 
+    if raw.when.len() > MAX_NIX_CONDITIONS {
+        return Err(ConfigError::TooManyNixConditions {
+            count: raw.when.len(),
+            max: MAX_NIX_CONDITIONS,
+        });
+    }
     let mut when = std::collections::BTreeMap::new();
     for (attr, condition) in raw.when {
         let RawOutputCondition { branch, event, paths } = condition;
@@ -4235,6 +4247,14 @@ channel = ["stable", "beta"]
         ] {
             let error = parse(condition).unwrap_err().to_string();
             assert!(error.contains(message), "{condition}: {error}");
+        }
+        let max = crate::config::MAX_NIX_CONDITIONS;
+        for (count, accepted) in [(max, true), (max + 1, false)] {
+            let conditions: Vec<String> = (0..count)
+                .map(|index| format!("[nix.when.output-{index}]\nevent = [\"push\"]\n"))
+                .collect();
+            let parsed = crate::config::CiConfig::parse_toml(&conditions.concat());
+            assert_eq!(parsed.is_ok(), accepted, "{count}");
         }
     }
 

@@ -380,8 +380,9 @@ only if it meets all that are set. `branch` never matches a pull request.
 
 - **A push to the default branch runs every check**, whatever `[nix.when]` says. `main` stays the
   full gate, and a deploy still waits for every check. The exception is a fast-forward to a commit
-  that a pull request already ran: garimpo reuses that run, with its skipped checks and without a
-  deploy. GitHub's merge buttons make a new commit, so they always get a full run.
+  that already ran for a pull request, a tag or another branch: garimpo reuses that run, with its
+  skipped checks and without a deploy. GitHub's merge buttons make a new commit, so they always get
+  a full run.
 - **When in doubt, a check runs.** `paths` skips nothing if the worker has no base commit to compare
   with or can't fetch it. Manual and scheduled runs have no base commit.
 - **A skipped check counts as passed** for `garimpo / all`. The run page and its own GitHub check
@@ -391,8 +392,9 @@ only if it meets all that are set. `branch` never matches a pull request.
 - Rerunning a run doesn't run its skipped checks.
 
 A name matches like one under [`nix.timeout_secs`](../README.md), so it can also name one of the
-`extra_outputs`. The evaluation fails if a name matches no check and no extra output. If the name
-is for another system, such as `checks.aarch64-darwin.ios` on Linux, the log only mentions it.
+`extra_outputs`. At most 256 names can have a condition. The evaluation fails if a name matches no
+check and no extra output. If the name is for another system, such as `checks.aarch64-darwin.ios`
+on Linux, the log only mentions it, so write the system out for a check that only one system has.
 `garimpo-worker eval-nix` and `run-local` also fail on an unknown name. `validate-config` can't find
 one, because it doesn't evaluate the flake.
 

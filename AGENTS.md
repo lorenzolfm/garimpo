@@ -217,8 +217,9 @@ is broken.
   steps, only a weekly step can have `when`, which must be exactly
   `when.event = ["schedule", "workflow_dispatch"]`. garimpo skips a step when it skips one that the
   step needs, so no other step can need a weekly one.
-- `[nix.when]` must let every check run on `schedule` and `workflow_dispatch`, because
+- `[nix.when]` must let every check run on `main` for `schedule` and `workflow_dispatch`, because
   `publish-batch-images` needs all of them and garimpo leaves it out if it skips one.
+  `nix/deploy-gates.nix` checks it.
 - `when.event = ["schedule"]` matches every schedule, also the nightly one. A weekly step has to
   check the day itself, as `scripts/weekly.sh` does.
 - `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need

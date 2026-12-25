@@ -3346,6 +3346,8 @@ fn plan_eval_jobs(
         });
     }
 
+    assert_eq!(skipped_check_count, check_skips.len(), "each skip names one discovered output");
+
     config
         .validate_dependencies_against(&external_names)
         .map_err(|error| format!("invalid ci.toml dependencies: {error}"))?;
