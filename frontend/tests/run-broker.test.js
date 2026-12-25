@@ -60,8 +60,9 @@ class MockGrpcStream extends EventEmitter {
 /**
  * @param {number | bigint} id
  * @param {number} state
+ * @param {bigint} [annotationsVersion]
  */
-function makeRun(id, state) {
+function makeRun(id, state, annotationsVersion = 0n) {
   return {
     id: BigInt(id),
     projectId: 1n,
@@ -70,11 +71,32 @@ function makeRun(id, state) {
     headSha: "a".repeat(40),
     actor: "lorenzolfm",
     state,
+    annotationsVersion,
     createdAt: undefined,
     startedAt: undefined,
     finishedAt: undefined,
     cancelReason: undefined,
     failureCause: 0,
+  };
+}
+
+/**
+ * @param {number | bigint} id
+ * @param {number | bigint} runId
+ * @param {number | bigint} jobId
+ * @param {string} context
+ * @param {string} markdown
+ */
+function makeAnnotation(id, runId, jobId, context, markdown) {
+  return {
+    id: BigInt(id),
+    runId: BigInt(runId),
+    jobId: BigInt(jobId),
+    context,
+    style: protoTypes.AnnotationStyle.INFO,
+    markdown,
+    createdAt: undefined,
+    updatedAt: undefined,
   };
 }
 
@@ -134,6 +156,16 @@ class MockControlClient {
      * >) | undefined}
      */
     this.getJobTestTimings = undefined;
+    /**
+     * @type {((
+     *   req: import("../src/lib/proto/garimpo/v1/control").ListRunAnnotationsRequest,
+     * ) => Promise<
+     *   import("../src/lib/proto/garimpo/v1/control").ListRunAnnotationsResponse
+     * >)}
+     */
+    this.listRunAnnotations = async () => {
+      throw new Error("unexpected ListRunAnnotations");
+    };
     this.historicalChunksByJob = historicalChunksByJob;
     this.replayedChunkCount = 0;
   }
@@ -989,5 +1021,276 @@ describe("Run stream recovery", () => {
     await Promise.all(
       [first, resumed, headerWins, malformed, invalidHeader].map((collector) => collector.close()),
     );
+  });
+});
+
+describe("RunBroker annotations RPC and broadcast pre-serialization", () => {
+  it("skips listRunAnnotations when annotationsVersion is unchanged", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    let listCalls = 0;
+    client.listRunAnnotations = async () => {
+      listCalls += 1;
+      return { annotations: [], annotationsVersion: 0n };
+    };
+    const sub = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    const watch = client.watchCalls[0].stream;
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 0n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 0n),
+      jobs: [makeJob(10, protoTypes.JobState.RUNNING)],
+    });
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.SUCCEEDED, 0n),
+      jobs: [makeJob(10, protoTypes.JobState.SUCCEEDED)],
+    });
+    client.logCalls[0]?.stream.finish();
+    watch.finish();
+    await sub.waitFor((events) => events.some((event) => event.event === "end"));
+
+    assert.equal(listCalls, 0);
+    const runEvents = sub.events.filter((event) => event.event === "run");
+    assert.equal(runEvents.length, 3);
+    for (const ev of runEvents) {
+      assert.equal("annotations" in ev.data, false);
+    }
+    assert.equal(
+      sub.events.some((event) => event.event === "annotations"),
+      false,
+    );
+    await sub.close();
+  });
+
+  it("fetches once on annotationsVersion bump and replays to late subscribers", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    let listCalls = 0;
+    client.listRunAnnotations = async (req) => {
+      listCalls += 1;
+      assert.equal(req.runId, 1n);
+      return {
+        annotations: [makeAnnotation(1, 1, 10, "summary", "## Pass")],
+        annotationsVersion: 1n,
+      };
+    };
+    const first = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    const watch = client.watchCalls[0].stream;
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 1n),
+      jobs: [makeJob(10, protoTypes.JobState.RUNNING)],
+    });
+    await first.waitFor((events) => events.some((event) => event.event === "annotations"));
+
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 1n),
+      jobs: [makeJob(10, protoTypes.JobState.RUNNING)],
+    });
+    await first.waitFor((events) => events.filter((event) => event.event === "run").length >= 2);
+    assert.equal(listCalls, 1);
+
+    const late = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    await late.waitFor((events) => events.some((event) => event.event === "annotations"));
+    const replayed = late.events.find((event) => event.event === "annotations");
+    assert.equal(replayed?.data.annotations.length, 1);
+    assert.equal(replayed?.data.annotations[0].markdown, "## Pass");
+    assert.equal(listCalls, 1);
+
+    await Promise.all([first.close(), late.close()]);
+  });
+
+  it("coalesces rapid annotationsVersion bumps and waits before end", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    /** @type {Array<(value: any) => void>} */
+    const resolvers = [];
+    client.listRunAnnotations = () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+
+    const sub = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    const watch = client.watchCalls[0].stream;
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 1n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 2n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    watch.pushData({
+      run: makeRun(1, protoTypes.RunState.SUCCEEDED, 3n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    watch.finish();
+
+    assert.equal(resolvers.length, 1, "concurrent bumps must coalesce to one in-flight RPC");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(
+      sub.events.some((event) => event.event === "end"),
+      false,
+      "must not emit end while listRunAnnotations is in flight",
+    );
+
+    resolvers[0]({
+      annotations: [makeAnnotation(1, 1, 10, "step", "v1")],
+      annotationsVersion: 1n,
+    });
+    await sub.waitFor((events) => events.some((event) => event.event === "annotations"));
+    assert.equal(resolvers.length, 2, "must issue one trailing fetch for coalesced version 3");
+
+    resolvers[1]({
+      annotations: [makeAnnotation(1, 1, 10, "step", "v3")],
+      annotationsVersion: 3n,
+    });
+    await sub.waitFor((events) => events.some((event) => event.event === "end"));
+
+    const annEvents = sub.events.filter((event) => event.event === "annotations");
+    assert.equal(annEvents.length, 2);
+    assert.equal(annEvents[1].data.annotations[0].markdown, "v3");
+    await sub.close();
+  });
+
+  it("closes the stream when annotations fail so that a reconnect fetches them", async (t) => {
+    t.mock.method(console, "error", () => {});
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    /** @type {Array<{ resolve: (value: any) => void, reject: (reason: Error) => void }>} */
+    const calls = [];
+    client.listRunAnnotations = () =>
+      new Promise((resolve, reject) => {
+        calls.push({ resolve, reject });
+      });
+    const connect = () =>
+      new SseCollector(
+        registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+      );
+    const first = connect();
+    for (const version of [1n, 2n]) {
+      client.watchCalls[0].stream.pushData({
+        run: makeRun(1, protoTypes.RunState.RUNNING, version),
+        jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+      });
+    }
+    assert.equal(calls.length, 1);
+    calls[0].reject(new Error("connection lost"));
+    await first.pumpPromise;
+    assert.equal(first.events.at(-1)?.event, "problem");
+    assert.equal(registry.brokerCount, 0);
+    assert.equal(calls.length, 1);
+
+    const second = connect();
+    client.watchCalls[1].stream.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 2n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    assert.equal(calls.length, 2);
+    calls[1].resolve({
+      annotations: [makeAnnotation(1, 1, 10, "step", "v2")],
+      annotationsVersion: 2n,
+    });
+    await second.waitFor((events) => events.some((event) => event.event === "annotations"));
+    await second.close();
+  });
+
+  it("does not ask again for annotations older than the run announced", async (t) => {
+    t.mock.method(console, "error", () => {});
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    let listCalls = 0;
+    client.listRunAnnotations = async () => {
+      listCalls += 1;
+      return { annotations: [], annotationsVersion: 1n };
+    };
+    const sub = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 2n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    await sub.pumpPromise;
+    assert.equal(listCalls, 1);
+    assert.equal(sub.events.at(-1)?.event, "problem");
+    assert.equal(
+      sub.events.some((event) => event.event === "annotations"),
+      false,
+    );
+  });
+
+  it("sends an empty list when a new attempt clears the annotations", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const responses = [
+      { annotations: [makeAnnotation(1, 1, 10, "step", "old attempt")], annotationsVersion: 1n },
+      { annotations: [], annotationsVersion: 2n },
+    ];
+    client.listRunAnnotations = async () => {
+      const response = responses.shift();
+      assert.ok(response !== undefined, "one request for each version");
+      return response;
+    };
+    const sub = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    for (const count of [1, 2]) {
+      client.watchCalls[0].stream.pushData({
+        run: makeRun(1, protoTypes.RunState.RUNNING, BigInt(count)),
+        jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+      });
+      await sub.waitFor(
+        (events) => events.filter((event) => event.event === "annotations").length === count,
+      );
+    }
+    assert.deepEqual(sub.events.at(-1)?.data, { annotations: [] });
+    await sub.close();
+  });
+
+  it("serializes each broadcast SSE frame once across multiple subscribers", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const subs = Array.from({ length: 5 }, () => {
+      return new SseCollector(
+        registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+      );
+    });
+    const watch = client.watchCalls[0].stream;
+    await Promise.all(
+      subs.map((sub) => sub.waitFor((events) => events.some((event) => event.event === "reset"))),
+    );
+
+    const origStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = /** @type {typeof JSON.stringify} */ (
+      (...args) => {
+        stringifyCalls += 1;
+        return Reflect.apply(origStringify, JSON, args);
+      }
+    );
+    try {
+      watch.pushData({
+        run: makeRun(1, protoTypes.RunState.RUNNING, 0n),
+        jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+      });
+    } finally {
+      JSON.stringify = origStringify;
+    }
+
+    await Promise.all(
+      subs.map((sub) => sub.waitFor((events) => events.some((event) => event.event === "run"))),
+    );
+    assert.equal(stringifyCalls, 1, "broadcast must call JSON.stringify once for all 5 tabs");
+    await Promise.all(subs.map((sub) => sub.close()));
   });
 });
