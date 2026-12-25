@@ -451,7 +451,7 @@ fn lockout(failures: usize) -> Option<std::time::Duration> {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_user_auth_attempts, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_user_auth_attempts)]
 struct Counted {
     #[diesel(
         select_expression = crate::schema::admin_user_auth_attempts::outcome

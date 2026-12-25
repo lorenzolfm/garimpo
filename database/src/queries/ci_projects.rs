@@ -50,7 +50,7 @@ pub struct ConfigSyncError {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ListedProjectRow {
     #[diesel(embed)]
     project: ProjectRow,
@@ -61,7 +61,7 @@ struct ListedProjectRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct ProjectRepoIdentity {
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
@@ -69,7 +69,7 @@ pub struct ProjectRepoIdentity {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ProjectRow {
     id: crate::types::ProjectId,
     slug: crate::types::ProjectSlug,
@@ -396,6 +396,7 @@ pub struct DeclaredProject {
     pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub cache_push_branches: crate::types::ci::CachePushBranches,
     pub hold_bot_pull_requests: bool,
+    pub raise_pull_requests: bool,
     pub enabled: bool,
 }
 
@@ -506,7 +507,7 @@ pub struct DisabledProject {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct DisabledProjectRow {
     id: crate::types::ProjectId,
     slug: crate::types::ProjectSlug,
@@ -515,7 +516,7 @@ struct DisabledProjectRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ExistingProjectMatchRow {
     id: crate::types::ProjectId,
     slug: crate::types::ProjectSlug,
@@ -702,6 +703,8 @@ pub async fn reconcile_git_projects(
                     crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                     crate::schema::projects::hold_bot_pull_requests
                         .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
+                    crate::schema::projects::raise_pull_requests
+                        .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
                     crate::schema::projects::updated_at.eq(now),
                 ))
                 .returning(ProjectRow::as_select())
@@ -737,6 +740,8 @@ pub async fn reconcile_git_projects(
                         crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                         crate::schema::projects::hold_bot_pull_requests
                             .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
+                        crate::schema::projects::raise_pull_requests
+                            .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
                         crate::schema::projects::created_at.eq(now),
                         crate::schema::projects::updated_at.eq(now),
                     ))
@@ -774,7 +779,7 @@ pub async fn reconcile_git_projects(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct LatestFlakeChecksRow {
     project_id: crate::types::ProjectId,
     root_flake_has_x86_64_linux_checks: Option<bool>,
@@ -1054,7 +1059,7 @@ pub struct UnresolvedGithubProject {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct UnresolvedGithubProjectRow {
     id: crate::types::ProjectId,
     slug: crate::types::ProjectSlug,
@@ -1123,7 +1128,7 @@ pub async fn list_enabled_git_projects_for_config_sync(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::project_secrets, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_secrets)]
 pub struct ProjectSecretMeta {
     pub id: crate::types::ProjectSecretId,
     pub project_id: crate::types::ProjectId,
@@ -1140,7 +1145,7 @@ pub struct StoredProjectSecret {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_secrets, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_secrets)]
 struct ProjectSecretRow {
     id: crate::types::ProjectSecretId,
     project_id: crate::types::ProjectId,

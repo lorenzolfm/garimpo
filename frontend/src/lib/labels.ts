@@ -1,4 +1,6 @@
 import { isPermissionedAdminMethod, type PermissionedAdminMethod } from "./permissions";
+import type { FailureCauseName } from "./failures";
+import type { JobRetryName } from "./runs";
 import type {
   JobState,
   RunCancelReason,
@@ -19,6 +21,22 @@ const RUN_STATE_LABELS: EnumLabels<typeof RunState> = {
   succeeded: "Succeeded",
   failed: "Failed",
   cancelled: "Cancelled",
+};
+
+const FAILURE_CAUSE_LABELS: Record<FailureCauseName, string> = {
+  code: "Code",
+  deploy: "Deploy",
+  infrastructure: "Infrastructure",
+  network: "Network",
+  timeout: "Timeout",
+  dependency: "Dependency",
+  unknown: "Unknown",
+};
+
+const JOB_RETRY_LABELS: Record<JobRetryName, string> = {
+  automatic: "Retried automatically",
+  setting: "Retried by its own setting",
+  manual: "Rerun by hand",
 };
 
 const JOB_STATE_LABELS: EnumLabels<typeof JobState> = {
@@ -109,6 +127,14 @@ function lookupEnumLabel(table: Record<string, string>, raw: string): string {
 
 export function runStateLabel(state: string): string {
   return lookupEnumLabel(RUN_STATE_LABELS, state);
+}
+
+export function failureCauseLabel(cause: FailureCauseName): string {
+  return FAILURE_CAUSE_LABELS[cause];
+}
+
+export function jobRetryLabel(retry: JobRetryName): string {
+  return JOB_RETRY_LABELS[retry];
 }
 
 export function jobStateLabel(state: string): string {

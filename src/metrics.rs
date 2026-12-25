@@ -1,3 +1,5 @@
+use tracing::Instrument as _;
+
 pub async fn gauges(
     database: database_runtime::Database,
     outbox_addresses: Vec<database::queries::outbox::Address>,
@@ -73,6 +75,31 @@ pub async fn gauges(
         tokio::select! {
             () = stop.closed() => return,
             () = tokio::time::sleep(telemetry::METRICS_INTERVAL) => {},
+        }
+    }
+}
+
+const DELIVERY_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
+
+pub async fn delivery_gauges(database: database_runtime::Database, stop: stop::Stop) {
+    let gauges = features::delivery::Gauges::new();
+    loop {
+        let read = database::within(
+            database::Budget::of(1),
+            database.read(async |connection| features::delivery::read(connection).await),
+        )
+        .instrument(tracing::info_span!("delivery gauges"));
+        let read = tokio::select! {
+            () = stop.closed() => return,
+            read = read => read,
+        };
+        match read {
+            Ok(readings) => gauges.record(readings),
+            Err(error) => tracing::warn!(%error, "the leader's delivery gauges weren't read"),
+        }
+        tokio::select! {
+            () = stop.closed() => return,
+            () = tokio::time::sleep(DELIVERY_INTERVAL) => {},
         }
     }
 }

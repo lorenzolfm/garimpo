@@ -88,7 +88,31 @@ attempt limit and retries immediately.
 
 Only retry steps that are safe to run twice, even after a partial failure. Garimpo's deploy
 checks what homelab already pins before changing it. Upgrade every worker, including the MacBook,
-before using `retries` in a repository. Older workers reject unknown keys in `ci.toml`.
+before using `retries` or `safe_to_retry` in a repository. Older workers reject unknown keys in
+`ci.toml`.
+
+Without any setting, garimpo also retries a job that failed on
+[the infrastructure or the network](docs/worker.md#automatic-retries), and never one that failed
+on its code. `safe_to_retry` says whether that may run a step again after it started:
+
+```toml
+[[steps]]
+name = "deploy"
+command = "./scripts/deploy.sh"
+secrets = ["DEPLOY_TOKEN"]
+safe_to_retry = true
+```
+
+| Step | Default |
+| --- | --- |
+| No `secrets` | `true` |
+| With `secrets` | `false`, because it may already have changed something |
+| `retries` from 1 to 3, or `max_attempts` above 1 | `true` |
+| `retries = 0` | `false` |
+
+Set `safe_to_retry = false`, or `retries = 0`, for a step without secrets that must not run twice.
+Set `safe_to_retry = true` only when running the step again after it stopped at any point does no
+harm. A setting that contradicts `retries` or `max_attempts` is an error.
 
 For immediate retries, `max_attempts` still accepts 1 to 100 including the first attempt.
 Choose either `retries` or `max_attempts`. With `allow_failure = true`, an exhausted failure or
@@ -275,6 +299,8 @@ decides the priority. A person (`User`) gets normal priority even on a bot's pul
 Once a person has pushed to an open pull request, later pushes by a `Bot` or an unknown sender
 type to that pull request keep normal priority while the pull request stays open; closing or
 reopening it resets that state. A pull request that only bots have pushed to stays low priority.
+A project can [raise the runs that people start on its pull
+requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high priority.
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 
@@ -385,7 +411,10 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
 - [Loops](docs/design/009-loops.md) — standing questions about a project: an agent suggests changes with evidence and options, and a person starts each one from the inbox.
+- [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
+- [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
 - [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
+- [Integrations](docs/integrations.md) — what an agent may read about a project: its database, GitHub repository and website, with saved queries, budgets, masking and a log, and what you must provide for each.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
 - [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
 

@@ -182,6 +182,7 @@ sql_enum! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunPriorityReason {
     Push,
+    ProjectSetting,
     HumanSender,
     EarlierHumanPush,
     BotSender,
@@ -212,21 +213,19 @@ impl RunPriorityReason {
             crate::types::RunTriggerEvent::PullRequest => {
                 if pr_prior_human_push {
                     assert!(!matches!(pr_sender_is_bot, Some(false)));
-                    assert!(matches!(priority, RunPriority::Normal));
-                    Self::EarlierHumanPush
-                } else {
-                    match pr_sender_is_bot {
-                        Some(false) => {
-                            assert!(matches!(priority, RunPriority::Normal));
-                            Self::HumanSender
-                        },
-                        Some(true) => match priority {
-                            RunPriority::Low => Self::BotSender,
-                            RunPriority::Normal => Self::StartedByPerson,
-                            RunPriority::High => unreachable!(),
-                        },
-                        None => Self::SenderTypeUnavailable,
-                    }
+                }
+                match (pr_sender_is_bot, pr_prior_human_push, priority) {
+                    (None, false, _) => Self::SenderTypeUnavailable,
+                    (Some(_), _, RunPriority::High) | (None, true, RunPriority::High) => {
+                        Self::ProjectSetting
+                    },
+                    (_, true, RunPriority::Normal) => Self::EarlierHumanPush,
+                    (Some(false), false, RunPriority::Normal) => Self::HumanSender,
+                    (Some(true), false, RunPriority::Normal) => Self::StartedByPerson,
+                    (Some(true), false, RunPriority::Low) => Self::BotSender,
+                    (Some(false), false, RunPriority::Low) | (_, true, RunPriority::Low) => {
+                        unreachable!()
+                    },
                 }
             },
             crate::types::RunTriggerEvent::Manual
@@ -246,6 +245,7 @@ impl RunPriorityReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Push => "push",
+            Self::ProjectSetting => "project_setting",
             Self::HumanSender => "human_sender",
             Self::EarlierHumanPush => "earlier_human_push",
             Self::BotSender => "bot_sender",
@@ -1853,6 +1853,25 @@ mod tests {
             ),
             crate::types::ci::RunPriorityReason::SenderTypeUnavailable,
         );
+    }
+
+    #[test]
+    fn a_high_priority_pull_request_of_a_known_person_was_raised_by_its_project() {
+        for (sender_is_bot, prior_human_push, expected) in [
+            (Some(false), false, crate::types::ci::RunPriorityReason::ProjectSetting),
+            (Some(true), true, crate::types::ci::RunPriorityReason::ProjectSetting),
+            (None, true, crate::types::ci::RunPriorityReason::ProjectSetting),
+            (Some(true), false, crate::types::ci::RunPriorityReason::ProjectSetting),
+            (None, false, crate::types::ci::RunPriorityReason::SenderTypeUnavailable),
+        ] {
+            let reason = crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::High,
+                sender_is_bot,
+                prior_human_push,
+            );
+            assert_eq!(reason, expected, "{sender_is_bot:?} {prior_human_push}");
+        }
     }
 
     #[test]

@@ -116,6 +116,7 @@ pub struct RunDetail {
     pub measured_sizes: database::queries::job_resources::JobMeasuredSizes,
     pub expected_sizes: database::queries::job_resources::JobExpectedSizes,
     pub annotations: Vec<database::queries::ci_runs::RunAnnotationRecord>,
+    pub earlier_attempts: database::queries::retries::EarlierAttempts,
     pub mcp_actions: Vec<database::queries::mcp_actions::RunAction>,
 }
 
@@ -140,6 +141,7 @@ pub async fn get_run(
                 measured_sizes: run.measured_sizes,
                 expected_sizes: run.expected_sizes,
                 annotations: run.annotations,
+                earlier_attempts: run.earlier_attempts,
                 mcp_actions,
             };
             Ok((Some(detail), Some(project_slug)))
@@ -224,6 +226,8 @@ pub(crate) async fn conclude_cancelled_run(
             crate::metrics::TerminalJobLookup {
                 check_name: job.name.clone(),
                 state: database::types::TerminalJobState::Cancelled,
+                failure_cause: None,
+                retried: None,
                 worker,
                 finished_at,
             }
@@ -590,7 +594,7 @@ pub struct Reaped {
 }
 
 pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error> {
-    let (reaped, expired_details, expired_ids, events) = pool
+    let (reaped, expired_details, expired_ids, events, retried) = pool
         .write(async move |connection| {
             let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
                 connection,
@@ -632,6 +636,8 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
                 .await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &expired.terminated).await?;
+            let retried =
+                crate::metrics::resolve_retried_events(connection, &expired.retried).await?;
             let expired_ids: Vec<(database::types::RunId, database::types::JobId)> = expired
                 .terminated
                 .iter()
@@ -646,7 +652,8 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
                 );
             report_deploy_waits(connection, changed).await?;
             let expired_leases = expired.total();
-            Ok((Reaped { offline_workers, expired_leases }, expired.details, expired_ids, events))
+            let reaped = Reaped { offline_workers, expired_leases };
+            Ok((reaped, expired.details, expired_ids, events, retried))
         })
         .await?;
     assert!(expired_details.len() <= usize::from(REAP_BATCH.get()));
@@ -671,6 +678,7 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
         );
     }
     crate::metrics::record_terminal_events(&events);
+    crate::metrics::record_terminal_events(&retried);
     Ok(reaped)
 }
 
@@ -897,7 +905,8 @@ pub async fn complete_job_with_summary(
             from_cache,
         }
     });
-    let (outcome, completed_metrics) = pool
+    let reading = crate::failures::read_completion(pool, job_id, &completion).await?;
+    let (outcome, completed_metrics, retried_events) = pool
         .write(async move |connection| {
             let outcome = database::queries::ci_runs::complete_job_with_summary(
                 connection,
@@ -905,16 +914,26 @@ pub async fn complete_job_with_summary(
                 job_id,
                 lease_id,
                 &completion,
+                reading.as_ref(),
                 summary_json.as_ref(),
                 root_flake_has_x86_64_linux_checks,
                 resource_report.as_ref(),
             )
             .await?;
             let mut completed_metrics = None;
-            if let database::queries::ci_runs::CompleteJobOutcome::Requeued { ref job, .. } =
-                outcome
+            let mut retried_events = Vec::new();
+            if let database::queries::ci_runs::CompleteJobOutcome::Requeued {
+                ref job,
+                ref retried,
+                ..
+            } = outcome
             {
                 report_deploy_waits(connection, [(job.run_id, job.name.clone())]).await?;
+                retried_events = crate::metrics::resolve_retried_events(
+                    connection,
+                    std::slice::from_ref(&**retried),
+                )
+                .await?;
             }
             if let database::queries::ci_runs::CompleteJobOutcome::Completed {
                 ref job,
@@ -1075,6 +1094,8 @@ pub async fn complete_job_with_summary(
                 lookups.push(crate::metrics::TerminalJobLookup {
                     check_name: job.name.clone(),
                     state,
+                    failure_cause: job.failure_cause,
+                    retried: None,
                     worker,
                     finished_at,
                 });
@@ -1082,6 +1103,8 @@ pub async fn complete_job_with_summary(
                     lookups.push(crate::metrics::TerminalJobLookup {
                         check_name: cancelled.job_name.clone(),
                         state: cancelled.state,
+                        failure_cause: cancelled.failure_cause,
+                        retried: None,
                         worker: cancelled.worker,
                         finished_at: cancelled.finished_at,
                     });
@@ -1096,7 +1119,7 @@ pub async fn complete_job_with_summary(
                     .await?,
                 );
             }
-            Ok((outcome, completed_metrics))
+            Ok((outcome, completed_metrics, retried_events))
         })
         .await?;
     if let database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, .. }
@@ -1104,6 +1127,20 @@ pub async fn complete_job_with_summary(
         && job.kind.is_batch()
     {
         clear_blocked_ci_slots_after_batch(pool, worker_id).await;
+    }
+    crate::metrics::record_terminal_events(&retried_events);
+    if let database::queries::ci_runs::CompleteJobOutcome::Requeued {
+        ref job, ref retried, ..
+    } = outcome
+    {
+        tracing::info!(
+            run_id = *job.run_id,
+            job_id = *job.id,
+            attempt = *job.attempt,
+            cause = retried.cause.as_str(),
+            retry = retried.kind.as_str(),
+            "retried failed job"
+        );
     }
     if let Some((events, worker_target)) = completed_metrics {
         if let database::queries::ci_runs::CompleteJobOutcome::Completed {
@@ -1256,6 +1293,8 @@ pub async fn release_lease(
                     lookups.push(crate::metrics::TerminalJobLookup {
                         check_name: job.name.clone(),
                         state: database::types::TerminalJobState::WorkerLost,
+                        failure_cause: job.failure_cause,
+                        retried: None,
                         worker: Some(database::queries::ci_runs::TerminatedJobWorker {
                             worker_id: lost_worker_id,
                             started_at,
@@ -1266,6 +1305,8 @@ pub async fn release_lease(
                         lookups.push(crate::metrics::TerminalJobLookup {
                             check_name: cancelled.job_name.clone(),
                             state: cancelled.state,
+                            failure_cause: cancelled.failure_cause,
+                            retried: None,
                             worker: cancelled.worker,
                             finished_at: cancelled.finished_at,
                         });

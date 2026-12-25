@@ -4,6 +4,7 @@
     readonly label: string;
     readonly tabId?: string;
     readonly panelId?: string;
+    readonly warning?: boolean;
   }
 
   export function nextTabIndex(index: number, count: number, key: string): number | null {
@@ -111,14 +112,18 @@
       onclick={() => selectTab(item.id)}
       onkeydown={(event) => void handleKeydown(event, index)}
       class={[
-        "rounded-control border px-3 py-1.5 font-mono text-xs transition-colors",
+        "inline-flex items-center gap-1.5 rounded-control border px-3 py-1.5 " +
+          "font-mono text-xs transition-colors",
         selected
           ? "border-accent/50 bg-accent/10 font-semibold text-accent"
           : "border-border-default bg-surface-subtle text-fg-secondary " +
             "hover:border-border-strong hover:text-fg-primary",
       ]}
     >
-      {item.label}
+      {item.label}{#if item.warning}<span
+          aria-hidden="true"
+          class="inline-block h-1.5 w-1.5 rounded-full bg-status-warning-dot"
+        ></span>{/if}
     </button>
   {/each}
 </div>

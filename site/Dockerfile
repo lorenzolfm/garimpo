@@ -5,5 +5,6 @@ COPY --chmod=a=rX docs/index.html /usr/share/nginx/html/docs/
 COPY --chown=101:101 --chmod=0444 styles.css /usr/share/nginx/html/styles.css
 COPY --chown=101:101 --chmod=0444 home.css home.js /usr/share/nginx/html/
 COPY --chown=101:101 --chmod=0444 favicon.svg /usr/share/nginx/html/favicon.svg
+COPY --chown=101:101 --chmod=0444 share.jpg /usr/share/nginx/html/share.jpg
 COPY --chmod=a=rX assets /usr/share/nginx/html/assets/
 COPY --chmod=a=rX fonts/*.woff2 fonts/OFL.txt /usr/share/nginx/html/fonts/

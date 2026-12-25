@@ -41,7 +41,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::AdminTotpEnrolmentEnd, d
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_user_totp_enrolments, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_user_totp_enrolments)]
 struct EnrolmentRow {
     id: crate::types::AdminTotpEnrolmentId,
     created_at: time::OffsetDateTime,
@@ -162,7 +162,7 @@ pub async fn expire_enrolments(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_user_totps, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_user_totps)]
 struct TotpRow {
     id: crate::types::AdminTotpId,
     secret: Option<crate::types::SealedBytea<SecretClass>>,

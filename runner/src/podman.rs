@@ -287,12 +287,9 @@ impl PodmanRunner {
             Ok::<_, crate::error::RunnerError>(std::process::Output { status, stdout, stderr })
         };
 
-        tokio::time::timeout(PODMAN_COMMAND_TIMEOUT, read_bounded).await.map_err(|_elapsed| {
-            crate::error::RunnerError::Parse {
-                context,
-                message: format!("podman command timed out after {PODMAN_COMMAND_TIMEOUT:?}"),
-            }
-        })?
+        tokio::time::timeout(PODMAN_COMMAND_TIMEOUT, read_bounded)
+            .await
+            .map_err(|_elapsed| command_timed_out(context))?
     }
 
     async fn read_merged_logs(
@@ -324,10 +321,7 @@ impl PodmanRunner {
         };
         let (status, mut output) = tokio::time::timeout(PODMAN_COMMAND_TIMEOUT, read)
             .await
-            .map_err(|_elapsed| crate::error::RunnerError::Parse {
-                context,
-                message: format!("podman command timed out after {PODMAN_COMMAND_TIMEOUT:?}"),
-            })??;
+            .map_err(|_elapsed| command_timed_out(context))??;
         if output.len() > MAX_LOGS_OUTPUT_BYTES {
             output.truncate(MAX_LOGS_OUTPUT_BYTES);
         } else if !status.success() {
@@ -410,6 +404,16 @@ impl PodmanRunner {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let count = stdout.lines().filter(|line| !line.trim().is_empty()).count();
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+}
+
+fn command_timed_out(context: &'static str) -> crate::error::RunnerError {
+    crate::error::RunnerError::Io {
+        context,
+        source: std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("podman command timed out after {PODMAN_COMMAND_TIMEOUT:?}"),
+        ),
     }
 }
 
@@ -718,6 +722,16 @@ mod tests {
         assert!(!args.iter().any(|arg| arg.contains("memory.oom.group")));
         assert!(
             args.contains(&"--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=6144m".to_owned())
+        );
+    }
+
+    #[test]
+    fn unanswered_podman_command_is_a_transient_error() {
+        let error = crate::podman::command_timed_out("inspect podman job container");
+        assert!(error.is_transient());
+        assert_eq!(
+            error.to_string(),
+            "inspect podman job container: podman command timed out after 30s",
         );
     }
 

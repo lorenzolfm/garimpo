@@ -1,0 +1,1474 @@
+[[case]]
+probe = "stuck-containers"
+name = 'a deploy without its secret'
+at = "40m"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_waiting_reason{
+  namespace="default", pod="elo-7d9c5b6f8-x2x4z", container="elo",
+  reason="CreateContainerConfigError"
+}'''
+values = "1x40"
+
+[[case.answers]]
+labels.namespace = "default"
+labels.workload = "elo"
+labels.container = "elo"
+labels.reason = "CreateContainerConfigError"
+value = 30
+subject = "elo"
+title = 'stuck in CreateContainerConfigError for 30 of the last 30 minutes'
+
+[[case]]
+probe = "stuck-containers"
+name = 'a container that crashes again after each back-off'
+at = "40m"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_waiting_reason{
+  namespace="default", pod="litd-0", container="litd", reason="CrashLoopBackOff"
+}'''
+values = "1x4 stale 1x4 stale 1x4 stale 1x4 stale 1x4 stale 1x4 stale 1x4"
+
+[[case.answers]]
+labels.namespace = "default"
+labels.workload = "litd"
+labels.container = "litd"
+labels.reason = "CrashLoopBackOff"
+value = 25
+subject = "litd"
+title = 'stuck in CrashLoopBackOff for 25 of the last 30 minutes'
+
+[[case]]
+probe = "stuck-containers"
+name = 'an ordinary deploy that pulls its image for two minutes'
+at = "40m"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_waiting_reason{
+  namespace="default", pod="elo-7d9c5b6f8-x2x4z", container="elo", reason="ContainerCreating"
+}'''
+values = "_x30 1 1 stale"
+
+[[case.answers]]
+labels.namespace = "default"
+labels.workload = "elo"
+labels.container = "elo"
+labels.reason = "ContainerCreating"
+value = 2
+
+[[case]]
+probe = "container-restarts"
+name = 'three restarts in half an hour'
+at = "70m"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_restarts_total{
+  namespace="default", pod="serialmint-6c7d8f9b5-k2m4p", container="serialmint"
+}'''
+values = "2x30 3x9 4x9 5x30"
+
+[[case.answers]]
+labels = { namespace = "default", workload = "serialmint", container = "serialmint" }
+value = 3
+subject = "serialmint"
+title = 'restarted 3 times in the last hour'
+
+[[case]]
+probe = "container-restarts"
+name = 'one restart after a deploy and an old counter'
+at = "70m"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_restarts_total{
+  namespace="default", pod="elo-7d9c5b6f8-x2x4z", container="elo"
+}'''
+values = "0x40 1x40"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_restarts_total{
+  namespace="default", pod="litd-0", container="litd"
+}'''
+values = "57x80"
+
+[[case.answers]]
+labels = { namespace = "default", workload = "elo", container = "elo" }
+value = 1
+
+[[case.answers]]
+labels = { namespace = "default", workload = "litd", container = "litd" }
+value = 0
+
+[[case]]
+probe = "container-oom"
+name = 'the kernel killed a process of a container that kept running'
+at = "70m"
+
+[[case.series]]
+name = '''
+container_oom_events_total{
+  namespace="default", pod="garimpo-worker-0", container="garimpo-worker"
+}'''
+values = "0x30 1x10 2x40"
+
+[[case.answers]]
+labels = { namespace = "default", workload = "garimpo-worker", container = "garimpo-worker" }
+value = 2
+subject = "garimpo-worker"
+title = 'killed for running out of memory (2 times in the last hour)'
+
+[[case]]
+probe = "container-oom"
+name = 'a killed container that restarted and lost its kernel counter'
+at = "70m"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_restarts_total{
+  namespace="default", pod="elo-7d9c5b6f8-x2x4z", container="elo"
+}'''
+values = "0x40 1x40"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_last_terminated_reason{
+  namespace="default", pod="elo-7d9c5b6f8-x2x4z", container="elo", reason="OOMKilled"
+}'''
+values = "_x40 1x40"
+
+[[case.answers]]
+labels = { namespace = "default", workload = "elo", container = "elo" }
+value = 1
+subject = "elo"
+title = 'killed for running out of memory (1 times in the last hour)'
+
+[[case]]
+probe = "container-oom"
+name = 'a container killed yesterday, and a restart for another reason'
+at = "70m"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_restarts_total{
+  namespace="default", pod="elo-7d9c5b6f8-x2x4z", container="elo"
+}'''
+values = "1x80"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_last_terminated_reason{
+  namespace="default", pod="elo-7d9c5b6f8-x2x4z", container="elo", reason="OOMKilled"
+}'''
+values = "1x80"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_restarts_total{
+  namespace="default", pod="litd-0", container="litd"
+}'''
+values = "0x40 1x40"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_last_terminated_reason{
+  namespace="default", pod="litd-0", container="litd", reason="Error"
+}'''
+values = "1x80"
+
+[[case]]
+probe = "garimpo-outbox-failed"
+name = 'check runs that GitHub refused for good'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_outbox{
+  job="garimpo/garimpo", message_address="github.check_run", message_state="dead"
+}'''
+values = "2x10"
+
+[[case.series]]
+name = '''
+garimpo_outbox{
+  job="garimpo/garimpo", message_address="github.check_run", message_state="pending"
+}'''
+values = "7x10"
+
+[[case.answers]]
+labels = { message_address = "github.check_run", service = "garimpo" }
+value = 2
+subject = "garimpo"
+title = 'outbox has 2 failed messages for github.check_run'
+
+[[case]]
+probe = "garimpo-outbox-failed"
+name = 'messages that still wait for their turn'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_outbox{
+  job="garimpo/garimpo", message_address="github.check_run", message_state="dead"
+}'''
+values = "0x10"
+
+[[case.series]]
+name = '''
+garimpo_outbox{
+  job="garimpo/garimpo", message_address="github.check_run", message_state="pending"
+}'''
+values = "7x10"
+
+[[case.answers]]
+labels = { message_address = "github.check_run", service = "garimpo" }
+value = 0
+
+[[case]]
+probe = "garimpo-jobs-stuck-queued"
+name = 'a queue that no worker takes from'
+at = "40m"
+
+[[case.series]]
+name = '''
+garimpo_jobs{
+  job="garimpo/garimpo", project_slug="lune", check_name="ios", job_state="queued"
+}'''
+values = "2x40"
+
+[[case.series]]
+name = '''
+garimpo_jobs{
+  job="garimpo/garimpo", project_slug="elo", check_name="test", job_state="running"
+}'''
+values = "1x10 0x30"
+
+[[case.answers]]
+labels = { project_slug = "lune", service = "garimpo" }
+value = 2
+subject = "garimpo"
+title = '2 lune jobs stuck queued for at least 15 minutes'
+
+[[case]]
+probe = "garimpo-jobs-stuck-queued"
+name = 'a queue behind a job that runs'
+at = "40m"
+
+[[case.series]]
+name = '''
+garimpo_jobs{
+  job="garimpo/garimpo", project_slug="lune", check_name="ios", job_state="queued"
+}'''
+values = "2x40"
+
+[[case.series]]
+name = '''
+garimpo_jobs{
+  job="garimpo/garimpo", project_slug="elo", check_name="test", job_state="running"
+}'''
+values = "1x40"
+
+[[case.answers]]
+labels = { project_slug = "lune", service = "garimpo" }
+value = 0
+
+[[case]]
+probe = "garimpo-no-online-workers"
+name = 'every worker went away 20 minutes ago'
+at = "40m"
+
+[[case.series]]
+name = 'garimpo_workers{job="garimpo/garimpo", worker_status="online"}'
+values = "2x19 0x20"
+
+[[case.series]]
+name = 'garimpo_workers{job="garimpo/garimpo", worker_status="offline"}'
+values = "0x19 2x20"
+
+[[case.answers]]
+labels = { service = "garimpo" }
+value = 0
+subject = "garimpo"
+title = 'no online workers for at least 15 minutes'
+
+[[case]]
+probe = "garimpo-no-online-workers"
+name = 'a worker restart of five minutes'
+at = "40m"
+
+[[case.series]]
+name = 'garimpo_workers{job="garimpo/garimpo", worker_status="online"}'
+values = "1x30 0x5 1x5"
+
+[[case.answers]]
+labels = { service = "garimpo" }
+value = 1
+
+[[case]]
+probe = "garimpo-job-failures"
+name = 'mutation runs whose worker went away, on the night of 2026-12-20'
+at = "150m"
+
+[[case.series]]
+name = '''
+garimpo_jobs_completed_total{
+  job="garimpo/garimpo", project_slug="elo", check_name="mutants", job_state="worker_lost",
+  worker_name="homelab-2"
+}'''
+values = "1x100 2x15 3x15 4x30"
+
+[[case.series]]
+name = '''
+garimpo_jobs_completed_total{
+  job="garimpo/garimpo", project_slug="elo", check_name="mutants", job_state="failed",
+  worker_name="homelab-2"
+}'''
+values = "20+1x160"
+
+[[case.answers]]
+labels = { project_slug = "elo", job_state = "worker_lost", service = "garimpo" }
+value = 3
+subject = "garimpo"
+title = '3 elo jobs ended in worker_lost in the last hour'
+
+[[case]]
+probe = "garimpo-job-failures"
+name = 'one lost worker, retried attempts, and jobs that failed on their own'
+at = "150m"
+
+[[case.series]]
+name = '''
+garimpo_jobs_completed_total{
+  job="garimpo/garimpo", project_slug="elo", check_name="mutants", job_state="worker_lost",
+  worker_name="homelab-2"
+}'''
+values = "1x100 2x60"
+
+[[case.series]]
+name = '''
+garimpo_jobs_completed_total{
+  job="garimpo/garimpo", project_slug="elo", check_name="mutants", job_state="failed",
+  worker_name="homelab-2"
+}'''
+values = "20+1x160"
+
+[[case.series]]
+name = '''
+garimpo_jobs_completed_total{
+  job="garimpo/garimpo", project_slug="elo", check_name="mutants", job_state="worker_lost",
+  worker_name="homelab-2", failure_cause="infrastructure", job_retried="automatic"
+}'''
+values = "1x100 9x60"
+
+[[case.answers]]
+labels = { project_slug = "elo", job_state = "worker_lost", service = "garimpo" }
+value = 1
+
+[[case]]
+probe = "pods-pending"
+name = 'pods that no node has room for'
+at = "50m"
+
+[[case.series]]
+name = 'kube_pod_status_phase{namespace="default", pod="elo-7d9c5b6f8-x2x4z", phase="Pending"}'
+values = "1x50"
+
+[[case.series]]
+name = 'kube_pod_status_phase{namespace="default", pod="elo-7d9c5b6f8-x2x4z", phase="Running"}'
+values = "0x50"
+
+[[case.series]]
+name = 'kube_pod_status_phase{namespace="default", pod="elo-7d9c5b6f8-k9k8m", phase="Pending"}'
+values = "1x50"
+
+[[case.answers]]
+labels = { namespace = "default", workload = "elo" }
+value = 2
+subject = "elo"
+title = '2 pods have been pending for at least 15 minutes'
+
+[[case]]
+probe = "pods-pending"
+name = 'a new pod, a running pod, and one that stuck-containers reports'
+at = "50m"
+
+[[case.series]]
+name = 'kube_pod_status_phase{namespace="default", pod="elo-7d9c5b6f8-x2x4z", phase="Pending"}'
+values = "_x44 1x6"
+
+[[case.series]]
+name = 'kube_pod_status_phase{namespace="default", pod="litd-0", phase="Pending"}'
+values = "1x5 0x45"
+
+[[case.series]]
+name = 'kube_pod_status_phase{namespace="default", pod="lune-6f7b8c9d5-q7w8z", phase="Pending"}'
+values = "1x50"
+
+[[case.series]]
+name = '''
+kube_pod_container_status_waiting_reason{
+  namespace="default", pod="lune-6f7b8c9d5-q7w8z", container="lune", reason="ImagePullBackOff"
+}'''
+values = "1x50"
+
+[[case]]
+probe = "node-disk-low"
+name = 'a node close to where the kubelet evicts pods'
+at = "10m"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "312000000000x10"
+
+[[case.series]]
+name = 'node_filesystem_size_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "2000000000000x10"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/mnt/hdd"}'
+values = "3000000000000x10"
+
+[[case.series]]
+name = 'node_filesystem_size_bytes{job="node-exporter", node="homelab-2", mountpoint="/mnt/hdd"}'
+values = "4000000000000x10"
+
+[[case.answers]]
+labels = { node = "homelab-2", mountpoint = "/" }
+value = 15.6
+subject = "homelab-2"
+title = '15.6% of / is free on homelab-2'
+
+[[case.answers]]
+labels = { node = "homelab-2", mountpoint = "/mnt/hdd" }
+value = 75
+
+[[case]]
+probe = "node-disk-low"
+name = 'the same node after a cleanup'
+at = "10m"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "440000000000x10"
+
+[[case.series]]
+name = 'node_filesystem_size_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "2000000000000x10"
+
+[[case.answers]]
+labels = { node = "homelab-2", mountpoint = "/" }
+value = 22
+
+[[case]]
+probe = "node-disk-filling"
+name = 'a store that grows by 5 GB an hour'
+at = "360m"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "370000000000-90000000x360"
+
+[[case.series]]
+name = 'node_filesystem_size_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "2000000000000x360"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/mnt/hdd"}'
+values = "3000000000000-16666666x360"
+
+[[case.answers]]
+labels = { node = "homelab-2", mountpoint = "/" }
+value = 7
+subject = "homelab-2"
+title = '/ on homelab-2 fills up in 7 hours at the pace of the last 6'
+
+[[case.answers]]
+labels = { node = "homelab-2", mountpoint = "/mnt/hdd" }
+value = 2994
+
+[[case]]
+probe = "node-disk-filling"
+name = 'a disk that already is where the kubelet evicts'
+at = "360m"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "300000000000-10000000x360"
+
+[[case.series]]
+name = 'node_filesystem_size_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "2000000000000x360"
+
+[[case.answers]]
+labels = { node = "homelab-2", mountpoint = "/" }
+value = 0
+subject = "homelab-2"
+title = '/ on homelab-2 fills up in 0 hours at the pace of the last 6'
+
+[[case]]
+probe = "node-disk-filling"
+name = 'slow growth, and a disk that a cleanup empties'
+at = "360m"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "440000000000-10000000x360"
+
+[[case.series]]
+name = 'node_filesystem_size_bytes{job="node-exporter", node="homelab-2", mountpoint="/"}'
+values = "2000000000000x360"
+
+[[case.series]]
+name = 'node_filesystem_avail_bytes{job="node-exporter", node="homelab-2", mountpoint="/mnt/hdd"}'
+values = "3000000000000+16666666x360"
+
+[[case.answers]]
+labels = { node = "homelab-2", mountpoint = "/" }
+value = 227.3
+
+[[case]]
+probe = "node-pressure"
+name = 'a node under DiskPressure for three minutes'
+at = "20m"
+
+[[case.series]]
+name = 'kube_node_status_condition{node="homelab-2", condition="DiskPressure", status="true"}'
+values = "0x14 1x3 0x3"
+
+[[case.series]]
+name = 'kube_node_status_condition{node="homelab-2", condition="MemoryPressure", status="true"}'
+values = "0x20"
+
+[[case.answers]]
+labels = { node = "homelab-2", condition = "DiskPressure" }
+value = 1
+subject = "homelab-2"
+title = 'homelab-2 reports DiskPressure and evicts pods'
+
+[[case.answers]]
+labels = { node = "homelab-2", condition = "MemoryPressure" }
+value = 0
+
+[[case]]
+probe = "node-pressure"
+name = 'a node that is ready and under no pressure'
+at = "20m"
+
+[[case.series]]
+name = 'kube_node_status_condition{node="homelab-2", condition="DiskPressure", status="true"}'
+values = "0x20"
+
+[[case.series]]
+name = 'kube_node_status_condition{node="homelab-2", condition="Ready", status="true"}'
+values = "1x20"
+
+[[case.answers]]
+labels = { node = "homelab-2", condition = "DiskPressure" }
+value = 0
+
+[[case]]
+probe = "node-memory-low"
+name = 'ten minutes with little memory left'
+at = "20m"
+
+[[case.series]]
+name = 'node_memory_MemAvailable_bytes{job="node-exporter", node="homelab-2"}'
+values = "5000000000x20"
+
+[[case.series]]
+name = 'node_memory_MemTotal_bytes{job="node-exporter", node="homelab-2"}'
+values = "64000000000x20"
+
+[[case.answers]]
+labels = { node = "homelab-2" }
+value = 7.8
+subject = "homelab-2"
+title = 'homelab-2 has had at most 7.8% of its memory available for 10 minutes'
+
+[[case]]
+probe = "node-memory-low"
+name = 'a build that took the memory for three minutes'
+at = "20m"
+
+[[case.series]]
+name = 'node_memory_MemAvailable_bytes{job="node-exporter", node="homelab-2"}'
+values = "32000000000x14 4000000000x3 32000000000x3"
+
+[[case.series]]
+name = 'node_memory_MemTotal_bytes{job="node-exporter", node="homelab-2"}'
+values = "64000000000x20"
+
+[[case.answers]]
+labels = { node = "homelab-2" }
+value = 50
+
+[[case]]
+probe = "argocd-out-of-sync"
+name = 'a sync that fails again and again'
+at = "40m"
+
+[[case.series]]
+name = '''
+argocd_app_info{
+  job="argocd", name="garimpo", sync_status="OutOfSync", health_status="Healthy"
+}'''
+values = "1x40"
+
+[[case.series]]
+name = 'argocd_app_info{job="argocd", name="elo", sync_status="Synced", health_status="Healthy"}'
+values = "1x40"
+
+[[case.answers]]
+labels = { name = "garimpo" }
+value = 20
+subject = "garimpo"
+title = 'Argo CD application garimpo has been out of sync for at least 20 minutes'
+
+[[case]]
+probe = "argocd-out-of-sync"
+name = 'a deploy that takes five minutes to sync'
+at = "40m"
+
+[[case.series]]
+name = '''
+argocd_app_info{
+  job="argocd", name="garimpo", sync_status="Synced", health_status="Healthy"
+}'''
+values = "1x30 stale _x5 1x4"
+
+[[case.series]]
+name = '''
+argocd_app_info{
+  job="argocd", name="garimpo", sync_status="OutOfSync", health_status="Progressing"
+}'''
+values = "_x31 1x4 stale"
+
+[[case.answers]]
+labels = { name = "garimpo" }
+value = 5
+
+[[case]]
+probe = "argocd-unhealthy"
+name = 'an application whose pods never become ready'
+at = "40m"
+
+[[case.series]]
+name = 'argocd_app_info{job="argocd", name="elo", sync_status="Synced", health_status="Degraded"}'
+values = "1x40"
+
+[[case.series]]
+name = 'argocd_app_info{job="argocd", name="root", sync_status="Synced", health_status="Degraded"}'
+values = "1x40"
+
+[[case.answers]]
+labels = { name = "elo" }
+value = 15
+subject = "elo"
+title = 'Argo CD application elo has been unhealthy for at least 15 minutes'
+
+[[case]]
+probe = "argocd-unhealthy"
+name = 'a rollout that is still in progress, and a short failure'
+at = "40m"
+
+[[case.series]]
+name = '''
+argocd_app_info{
+  job="argocd", name="elo", sync_status="Synced", health_status="Progressing"
+}'''
+values = "1x40"
+
+[[case.series]]
+name = 'argocd_app_info{job="argocd", name="lune", sync_status="Synced", health_status="Degraded"}'
+values = "_x34 1x5"
+
+[[case.answers]]
+labels = { name = "lune" }
+value = 7
+
+[[case]]
+probe = "postgres-connections"
+name = 'a pool that leaks connections'
+at = "10m"
+
+[[case.series]]
+name = 'pg_stat_database_numbackends{job="postgres", datname="garimpo"}'
+values = "130x10"
+
+[[case.series]]
+name = 'pg_stat_database_numbackends{job="postgres", datname="elo"}'
+values = "40x10"
+
+[[case.series]]
+name = 'pg_engine_settings_max_connections{job="postgres-engine"}'
+values = "200x10"
+
+[[case.answers]]
+labels = { service = "postgres" }
+value = 85
+subject = "postgres"
+title = '85% of the shared Postgres connections are in use'
+
+[[case]]
+probe = "postgres-connections"
+name = 'a rollout that holds two pools for two minutes'
+at = "10m"
+
+[[case.series]]
+name = 'pg_stat_database_numbackends{job="postgres", datname="garimpo"}'
+values = "40x6 150x1 40x2"
+
+[[case.series]]
+name = 'pg_stat_database_numbackends{job="postgres", datname="elo"}'
+values = "20x10"
+
+[[case.series]]
+name = 'pg_engine_settings_max_connections{job="postgres-engine"}'
+values = "200x10"
+
+[[case.answers]]
+labels = { service = "postgres" }
+value = 30
+
+[[case]]
+probe = "postgres-growth"
+name = 'a log table that lost its retention'
+at = "1440m"
+
+[[case.series]]
+name = 'pg_database_size_bytes{job="postgres", datname="garimpo"}'
+values = "21474836480+5965232x1440"
+
+[[case.series]]
+name = 'pg_database_size_bytes{job="postgres", datname="elo"}'
+values = "3221225472+372827x1440"
+
+[[case.answers]]
+labels = { datname = "garimpo" }
+value = 8
+subject = "garimpo"
+title = 'database garimpo grew by 8 GiB in a day'
+
+[[case.answers]]
+labels = { datname = "elo" }
+value = 0.5
+
+[[case]]
+probe = "postgres-growth"
+name = 'a day of ordinary growth, and a cleanup'
+at = "1440m"
+
+[[case.series]]
+name = 'pg_database_size_bytes{job="postgres", datname="garimpo"}'
+values = "21474836480+745654x1440"
+
+[[case.series]]
+name = 'pg_database_size_bytes{job="postgres", datname="elo"}'
+values = "9663676416-2982616x1440"
+
+[[case.answers]]
+labels = { datname = "garimpo" }
+value = 1
+
+[[case.answers]]
+labels = { datname = "elo" }
+value = -4
+
+[[case]]
+probe = "database-conflicts"
+name = 'a lost webhook, a refused lease and a failed request'
+
+[[case.lines]]
+labels = { service_name = "garimpo" }
+times = 1
+line = """
+2026-12-23T01:27:05Z ERROR github_webhook{event="issue_comment"}: handlers::rest: database error \
+error=could not serialize access due to read/write dependencies among transactions"""
+
+[[case.lines]]
+labels = { service_name = "garimpo" }
+times = 1
+line = """
+2026-12-23T00:34:12Z ERROR gRPC request{rpc.method=LeaseJob}: handlers::grpc: database error \
+error=canceling statement due to lock timeout"""
+
+[[case.lines]]
+labels = { service_name = "elo" }
+times = 1
+line = """
+2026-12-23T12:00:00Z ERROR gRPC request{rpc.method=Submit}: handlers::grpc: database error \
+error=could not serialize access due to read/write dependencies among transactions"""
+
+[[case.answers]]
+labels = { service_name = "garimpo" }
+value = 2
+subject = "garimpo"
+title = '2 database conflicts or lock timeouts reached clients in 15 minutes'
+
+[[case.answers]]
+labels = { service_name = "elo" }
+value = 1
+subject = "elo"
+title = '1 database conflicts or lock timeouts reached clients in 15 minutes'
+
+[[case]]
+probe = "database-conflicts"
+name = 'a conflict that a retry solved, and another database error'
+
+[[case.lines]]
+labels = { service_name = "garimpo" }
+times = 4
+line = """
+2026-12-23T01:27:05Z WARN database: retrying the transaction error=could not serialize access due \
+to read/write dependencies among transactions"""
+
+[[case.lines]]
+labels = { service_name = "garimpo" }
+times = 1
+line = """
+2026-12-23T01:27:05Z ERROR handlers::rest: database error error=duplicate key value violates \
+unique constraint "projects_slug_key""""
+
+[[case]]
+probe = "http-server-errors"
+name = 'one request in ten fails'
+at = "60m"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/webhooks/github", http_response_status_code="200"
+}'''
+values = "900x46 990x13"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/webhooks/github", http_response_status_code="500"
+}'''
+values = "_x50 10x9"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/healthz", http_response_status_code="200"
+}'''
+values = "0+60x60"
+
+[[case.answers]]
+labels = { service = "garimpo" }
+value = 10
+subject = "garimpo"
+title = '10% of HTTP requests failed with a 5xx in 15 minutes'
+
+[[case]]
+probe = "http-server-errors"
+name = 'a few errors in much traffic, and one error in little traffic'
+at = "60m"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/webhooks/github", http_response_status_code="200"
+}'''
+values = "100x46 1090x13"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/webhooks/github", http_response_status_code="500"
+}'''
+values = "3x46 13x13"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="elo/elo", http_route="/", http_response_status_code="200"
+}'''
+values = "5x60"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="elo/elo", http_route="/", http_response_status_code="502"
+}'''
+values = "0x50 1x9"
+
+[[case.answers]]
+labels = { service = "garimpo" }
+value = 1
+
+[[case]]
+probe = "http-server-errors"
+name = 'the kubelet asks a server that is stopping whether it is ready'
+at = "60m"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/webhooks/github", http_response_status_code="200"
+}'''
+values = "100x46 120x13"
+
+[[case.series]]
+name = '''
+http_server_request_duration_seconds_count{
+  job="garimpo/garimpo", http_route="/readyz", http_response_status_code="503"
+}'''
+values = "_x50 6x9"
+
+[[case]]
+probe = "public-site-unreachable"
+name = 'elo while its pod was evicted'
+
+[[case.lines]]
+labels = { app = "cloudflared" }
+times = 14
+line = """
+2026-12-22T02:11:09Z ERR error="Unable to reach the origin service. The service may be down or it \
+may not be responding to traffic from cloudflared: dial tcp 10.43.12.7:80: connect: connection \
+refused" connIndex=1 event=1 ingressRule=4 originService=http://elo.default.svc.cluster.local:80"""
+
+[[case.lines]]
+labels = { app = "cloudflared" }
+times = 2
+line = """
+2026-12-22T02:11:09Z ERR error="Unable to reach the origin service. The service may be down or it \
+may not be responding to traffic from cloudflared: dial tcp 10.43.12.7:80: connect: connection \
+refused" connIndex=1 event=1 ingressRule=4 \
+originService=http://lune-site.default.svc.cluster.local:80"""
+
+[[case.lines]]
+labels = { app = "cloudflared" }
+times = 30
+line = """
+2026-12-22T02:11:09Z ERR error="Unable to reach the origin service. The service may be down or it \
+may not be responding to traffic from cloudflared: dial tcp 10.43.12.7:80: connect: connection \
+refused" connIndex=1 event=1 ingressRule=4 \
+originService=http://btcpayserver.default.svc.cluster.local:80"""
+
+[[case.answers]]
+labels = { origin = "elo" }
+value = 14
+subject = "elo"
+title = "the public site can't be reached (14 failed requests in 15 minutes)"
+
+[[case.answers]]
+labels = { origin = "lune-site" }
+value = 2
+
+[[case]]
+probe = "public-site-unreachable"
+name = 'a site that is off on purpose, and a tunnel that reconnects'
+
+[[case.lines]]
+labels = { app = "cloudflared" }
+times = 30
+line = """
+2026-12-22T02:11:09Z ERR error="Unable to reach the origin service. The service may be down or it \
+may not be responding to traffic from cloudflared: dial tcp 10.43.12.7:80: connect: connection \
+refused" connIndex=1 event=1 ingressRule=4 \
+originService=http://btcpayserver.default.svc.cluster.local:80"""
+
+[[case.lines]]
+labels = { app = "cloudflared" }
+times = 20
+line = """
+2026-12-22T02:11:09Z ERR Serve tunnel error error="timeout: no recent network activity" \
+connIndex=2 event=0 ip=198.41.192.7"""
+
+[[case]]
+probe = "public-sites-server-errors"
+name = 'a site that answers 502 twice a minute'
+at = "30m"
+
+[[case.series]]
+name = 'cloudflared_tunnel_response_by_code{job="cloudflared", status_code="502"}'
+values = "0+2x30"
+
+[[case.series]]
+name = 'cloudflared_tunnel_response_by_code{job="cloudflared", status_code="200"}'
+values = "0+40x30"
+
+[[case.answers]]
+labels = { service = "cloudflared" }
+value = 30
+subject = "cloudflared"
+title = 'the public sites answered 30 requests with a 5xx in 15 minutes'
+
+[[case]]
+probe = "public-sites-server-errors"
+name = 'a handful of errors during a deploy'
+at = "30m"
+
+[[case.series]]
+name = 'cloudflared_tunnel_response_by_code{job="cloudflared", status_code="502"}'
+values = "0x20 0+1x5 5x5"
+
+[[case.series]]
+name = 'cloudflared_tunnel_response_by_code{job="cloudflared", status_code="404"}'
+values = "0+9x30"
+
+[[case.answers]]
+labels = { service = "cloudflared" }
+value = 5
+
+[[case]]
+probe = "garimpo-job-overrunning"
+name = 'runnerEntrypoint of run 6655, which hung for two hours'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_job_running_duration_seconds{
+  job="garimpo/garimpo", project_slug="garimpo", check_name="runnerEntrypoint"
+}'''
+values = "7200+60x10"
+
+[[case.series]]
+name = '''
+garimpo_job_running_p95_seconds{
+  job="garimpo/garimpo", project_slug="garimpo", check_name="runnerEntrypoint"
+}'''
+values = "300x10"
+
+[[case.answers]]
+labels = { project_slug = "garimpo", check_name = "runnerEntrypoint" }
+value = 26
+subject = "garimpo"
+title = 'runnerEntrypoint has run for 26 times its usual longest'
+
+[[case]]
+probe = "garimpo-job-overrunning"
+name = 'a slow test run, and a job without enough history'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_job_running_duration_seconds{
+  job="garimpo/garimpo", project_slug="elo", check_name="test"
+}'''
+values = "1200+60x10"
+
+[[case.series]]
+name = '''
+garimpo_job_running_p95_seconds{
+  job="garimpo/garimpo", project_slug="elo", check_name="test"
+}'''
+values = "1000x10"
+
+[[case.series]]
+name = '''
+garimpo_job_running_duration_seconds{
+  job="garimpo/garimpo", project_slug="lune", check_name="ios"
+}'''
+values = "7200+60x10"
+
+[[case.answers]]
+labels = { project_slug = "elo", check_name = "test" }
+value = 1.8
+
+[[case]]
+probe = "garimpo-queue-wait"
+name = 'ios of lune, which only a full MacBook could run'
+at = "145m"
+
+[[case.series]]
+name = '''
+garimpo_job_queued_oldest_seconds{
+  job="garimpo/garimpo", project_slug="lune", job_lane="build"
+}'''
+values = "0+60x145"
+
+[[case.series]]
+name = '''
+garimpo_job_queued_oldest_seconds{
+  job="garimpo/garimpo", project_slug="garimpo", job_lane="build"
+}'''
+values = "300x145"
+
+[[case.answers]]
+labels = { project_slug = "lune", service = "garimpo" }
+value = 145
+subject = "garimpo"
+title = 'a job of lune has waited 145 minutes for a worker'
+
+[[case.answers]]
+labels = { project_slug = "garimpo", service = "garimpo" }
+value = 5
+
+[[case]]
+probe = "garimpo-queue-wait"
+name = 'a busy evening, and a deploy that waits'
+at = "70m"
+
+[[case.series]]
+name = '''
+garimpo_job_queued_oldest_seconds{
+  job="garimpo/garimpo", project_slug="elo", job_lane="build"
+}'''
+values = "1500x70"
+
+[[case.series]]
+name = '''
+garimpo_job_queued_oldest_seconds{
+  job="garimpo/garimpo", project_slug="elo", job_lane="deploy"
+}'''
+values = "0+60x70"
+
+[[case.answers]]
+labels = { project_slug = "elo", service = "garimpo" }
+value = 25
+
+[[case]]
+probe = "garimpo-deploy-waiting"
+name = "a deploy behind another project's deploy of 14 minutes"
+at = "13m"
+
+[[case.series]]
+name = '''
+garimpo_job_queued_oldest_seconds{
+  job="garimpo/garimpo", project_slug="elo", job_lane="deploy"
+}'''
+values = "0+60x13"
+
+[[case.series]]
+name = '''
+garimpo_job_queued_oldest_seconds{
+  job="garimpo/garimpo", project_slug="lune", job_lane="build"
+}'''
+values = "9000x13"
+
+[[case.answers]]
+labels = { project_slug = "elo", service = "garimpo" }
+value = 13
+subject = "garimpo"
+title = 'a deploy of elo has waited 13 minutes behind other deploys'
+
+[[case]]
+probe = "garimpo-deploy-waiting"
+name = 'a deploy that waits for an ordinary one'
+at = "3m"
+
+[[case.series]]
+name = '''
+garimpo_job_queued_oldest_seconds{
+  job="garimpo/garimpo", project_slug="elo", job_lane="deploy"
+}'''
+values = "0+60x3"
+
+[[case.answers]]
+labels = { project_slug = "elo", service = "garimpo" }
+value = 3
+
+[[case]]
+probe = "garimpo-deploy-slow"
+name = 'a deploy of 14 minutes, which holds up every other one'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_deploy_last_duration_seconds{
+  job="garimpo/garimpo", project_slug="serialmint", check_name="deploy"
+}'''
+values = "845x10"
+
+[[case.series]]
+name = '''
+garimpo_deploy_last_duration_seconds{
+  job="garimpo/garimpo", project_slug="elo", check_name="deploy"
+}'''
+values = "130x10"
+
+[[case.answers]]
+labels = { project_slug = "serialmint", check_name = "deploy" }
+value = 14
+subject = "serialmint"
+title = 'the last deploy took 14 minutes'
+
+[[case.answers]]
+labels = { project_slug = "elo", check_name = "deploy" }
+value = 2
+
+[[case]]
+probe = "garimpo-deploy-slow"
+name = 'a deploy that found everything in the cache'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_deploy_last_duration_seconds{
+  job="garimpo/garimpo", project_slug="elo", check_name="deploy"
+}'''
+values = "130x10"
+
+[[case.answers]]
+labels = { project_slug = "elo", check_name = "deploy" }
+value = 2
+
+[[case]]
+probe = "garimpo-deploy-failed"
+name = 'a deploy after GitHub answered 502'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_deploy_last_failed{
+  job="garimpo/garimpo", project_slug="serialmint", check_name="deploy"
+}'''
+values = "1x10"
+
+[[case.series]]
+name = 'garimpo_deploy_last_failed{job="garimpo/garimpo", project_slug="elo", check_name="deploy"}'
+values = "0x10"
+
+[[case.answers]]
+labels = { project_slug = "serialmint", check_name = "deploy" }
+value = 1
+subject = "serialmint"
+title = 'the last deploy of the default branch failed'
+
+[[case.answers]]
+labels = { project_slug = "elo", check_name = "deploy" }
+value = 0
+
+[[case]]
+probe = "garimpo-deploy-failed"
+name = 'the next deploy, which worked'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_deploy_last_failed{
+  job="garimpo/garimpo", project_slug="serialmint", check_name="deploy"
+}'''
+values = "1x5 0x4"
+
+[[case.answers]]
+labels = { project_slug = "serialmint", check_name = "deploy" }
+value = 0
+
+[[case]]
+probe = "garimpo-network-failures"
+name = 'GitHub timeouts on the night of 2026-12-21'
+at = "10m"
+
+[[case.series]]
+name = 'garimpo_job_network_failures{job="garimpo/garimpo", project_slug="elo"}'
+values = "2x10"
+
+[[case.series]]
+name = 'garimpo_job_network_failures{job="garimpo/garimpo", project_slug="serialmint"}'
+values = "2x10"
+
+[[case.answers]]
+labels = { service = "garimpo" }
+value = 4
+subject = "garimpo"
+title = '4 jobs failed on the network in the last day'
+
+[[case]]
+probe = "garimpo-network-failures"
+name = 'two failures in a day'
+at = "10m"
+
+[[case.series]]
+name = 'garimpo_job_network_failures{job="garimpo/garimpo", project_slug="elo"}'
+values = "1x10"
+
+[[case.series]]
+name = 'garimpo_job_network_failures{job="garimpo/garimpo", project_slug="serialmint"}'
+values = "1x10"
+
+[[case.answers]]
+labels = { service = "garimpo" }
+value = 2
+
+[[case]]
+probe = "garimpo-schedule-failing"
+name = 'mutation runs lost on four nights, from 2026-12-17 to 2026-12-20'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_schedule_failing_slots{
+  job="garimpo/garimpo", project_slug="elo", job_kind="mutation"
+}'''
+values = "4x10"
+
+[[case.series]]
+name = 'garimpo_schedule_failing_slots{job="garimpo/garimpo", project_slug="elo", job_kind="fuzz"}'
+values = "0x10"
+
+[[case.answers]]
+labels = { project_slug = "elo", job_kind = "mutation", service = "garimpo" }
+value = 4
+subject = "garimpo"
+title = "4 mutation slots of elo in a row failed or didn't run"
+
+[[case.answers]]
+labels = { project_slug = "elo", job_kind = "fuzz", service = "garimpo" }
+value = 0
+
+[[case]]
+probe = "garimpo-schedule-failing"
+name = 'a schedule whose last slot worked'
+at = "10m"
+
+[[case.series]]
+name = '''
+garimpo_schedule_failing_slots{
+  job="garimpo/garimpo", project_slug="elo", job_kind="mutation"
+}'''
+values = "4x5 0x4"
+
+[[case.answers]]
+labels = { project_slug = "elo", job_kind = "mutation", service = "garimpo" }
+value = 0
+
+[[case]]
+probe = "garimpo-worker-offline"
+name = 'a server for 20 minutes and a laptop for four days'
+at = "20m"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="homelab-2", worker_status="offline", worker_gate="none"
+}'''
+values = "0+60x20"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="macbook", worker_status="offline", worker_gate="none"
+}'''
+values = "344400+60x20"
+
+[[case.answers]]
+labels = { worker_name = "homelab-2", service = "garimpo" }
+value = 20
+subject = "garimpo"
+title = 'worker homelab-2 has been offline for 20 minutes'
+
+[[case.answers]]
+labels = { worker_name = "macbook", service = "garimpo" }
+value = 5760
+subject = "garimpo"
+title = 'worker macbook has been offline for 5760 minutes'
+
+[[case]]
+probe = "garimpo-worker-offline"
+name = 'a server that restarts and a laptop that is closed for a day'
+at = "20m"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="homelab-2", worker_status="offline", worker_gate="none"
+}'''
+values = "_x15 0+60x4"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="macbook", worker_status="offline", worker_gate="none"
+}'''
+values = "86400+60x20"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="desktop", worker_status="gated", worker_gate="disk"
+}'''
+values = "86400+60x20"
+
+[[case]]
+probe = "garimpo-worker-held-back"
+name = 'the MacBook without disk space, which held up lune'
+at = "45m"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="macbook", worker_status="gated", worker_gate="disk"
+}'''
+values = "0+60x45"
+
+[[case.answers]]
+labels = { worker_name = "macbook", worker_gate = "disk", service = "garimpo" }
+value = 45
+subject = "garimpo"
+title = 'worker macbook has been held back by disk for 45 minutes'
+
+[[case]]
+probe = "garimpo-worker-held-back"
+name = 'an owner who uses the machine, and a short lack of memory'
+at = "45m"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="desktop", worker_status="gated", worker_gate="owner"
+}'''
+values = "0+60x45"
+
+[[case.series]]
+name = '''
+garimpo_worker_unavailable_seconds{
+  job="garimpo/garimpo", worker_name="homelab-2", worker_status="gated", worker_gate="memory"
+}'''
+values = "_x35 0+60x9"
+
+[[case.answers]]
+labels = { worker_name = "homelab-2", worker_gate = "memory", service = "garimpo" }
+value = 9
+
+[[case]]
+probe = "garimpo-worker-build-behind"
+name = 'a MacBook that nobody updated for three days'
+at = "10m"
+
+[[case.series]]
+name = 'garimpo_worker_build_behind_seconds{job="garimpo/garimpo", worker_name="macbook"}'
+values = "259200x10"
+
+[[case.series]]
+name = 'garimpo_worker_build_behind_seconds{job="garimpo/garimpo", worker_name="homelab-2"}'
+values = "0x10"
+
+[[case.answers]]
+labels = { worker_name = "macbook", service = "garimpo" }
+value = 3
+subject = "garimpo"
+title = 'worker macbook has run an old build for 3 days'
+
+[[case.answers]]
+labels = { worker_name = "homelab-2", service = "garimpo" }
+value = 0
+
+[[case]]
+probe = "garimpo-worker-build-behind"
+name = 'workers that update hours apart'
+at = "10m"
+
+[[case.series]]
+name = 'garimpo_worker_build_behind_seconds{job="garimpo/garimpo", worker_name="macbook"}'
+values = "21600x10"
+
+[[case.series]]
+name = 'garimpo_worker_build_behind_seconds{job="garimpo/garimpo", worker_name="homelab-2"}'
+values = "0x10"
+
+[[case.answers]]
+labels = { worker_name = "macbook", service = "garimpo" }
+value = 0.3
+
+[[case.answers]]
+labels = { worker_name = "homelab-2", service = "garimpo" }
+value = 0

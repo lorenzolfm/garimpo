@@ -1,29 +1,33 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import type { ClassValue } from "svelte/elements";
+  import Button from "./Button.svelte";
   import {
     COPY_FEEDBACK_DURATION_MS,
     createCopyButtonController,
+    resolveCopyButtonVariant,
     resolveCopyButtonView,
+    type CopyButtonAriaLabels,
+    type CopyButtonIdleVariant,
     type CopyButtonState,
   } from "$lib/copy-button";
 
   interface Props {
     id?: string;
-    value: string;
+    value: string | (() => string);
     label: string;
     copiedLabel?: string;
     failedLabel?: string;
     statusMessage?: string;
     errorMessage?: string;
+    variant?: CopyButtonIdleVariant;
+    size?: "sm" | "md";
+    ariaLabels?: CopyButtonAriaLabels;
     disabled?: boolean;
     canCopy?: () => boolean;
-    class?: string;
+    resetKey?: string;
+    class?: ClassValue;
   }
-
-  const DEFAULT_BUTTON_CLASS =
-    "inline-flex min-h-7 items-center justify-center rounded-control border " +
-    "border-border-default bg-surface-subtle px-2.5 py-1 font-sans text-xs font-medium " +
-    "text-fg-primary transition-colors hover:border-border-strong hover:bg-surface-elevated";
 
   let {
     id,
@@ -33,9 +37,13 @@
     failedLabel = "Copy failed",
     statusMessage = "Copied to clipboard",
     errorMessage = "Could not copy to clipboard",
+    variant = "secondary",
+    size = "sm",
+    ariaLabels,
     disabled = false,
     canCopy,
-    class: className = DEFAULT_BUTTON_CLASS,
+    resetKey,
+    class: className = "",
   }: Props = $props();
 
   let copyState = $state<CopyButtonState>("idle");
@@ -47,8 +55,11 @@
       failedLabel,
       statusMessage,
       errorMessage,
+      ariaLabels,
     }),
   );
+
+  const activeVariant = $derived(resolveCopyButtonVariant(copyState, variant));
 
   const controller = createCopyButtonController({
     writeText: (text) => {
@@ -78,28 +89,37 @@
     };
   });
 
+  const valueSnapshot = $derived(value);
+  const resetKeySnapshot = $derived(resetKey);
+
   $effect(() => {
-    void value;
+    void valueSnapshot;
+    void resetKeySnapshot;
     return () => {
       controller.reset();
     };
   });
+
+  function handleClick(): void {
+    if (!disabled && (canCopy?.() ?? true)) {
+      void controller.copy(value);
+    }
+  }
 </script>
 
 <span class="inline-flex">
-  <button
+  <Button
     {id}
     type="button"
+    variant={activeVariant}
+    {size}
     {disabled}
-    onclick={() => {
-      if (!disabled && (canCopy?.() ?? true)) {
-        void controller.copy(value);
-      }
-    }}
-    class={[className, disabled && "disabled:cursor-not-allowed disabled:opacity-50"]}
+    aria-label={view.ariaLabel}
+    onclick={handleClick}
+    class={className}
   >
     {view.buttonText}
-  </button>
+  </Button>
   <span role="status" aria-live="polite" aria-atomic="true" class="sr-only">
     {view.statusText}
   </span>

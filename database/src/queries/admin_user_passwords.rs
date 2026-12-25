@@ -104,7 +104,7 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPasswordSource,
 }
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_user_passwords, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_user_passwords)]
 pub struct Password {
     pub source: Source,
     #[diesel(column_name = password_hash)]

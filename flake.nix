@@ -53,6 +53,7 @@
             ./proto
             ./.env
             ./migrations
+            ./analyst/src/browser
           ];
 
           src = pkgs.lib.fileset.toSource {
@@ -66,6 +67,7 @@
               cargoFiles
               ./examples
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -79,6 +81,7 @@
               ./examples
               ./fuzz/corpus
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
             ];
           };
 
@@ -92,6 +95,7 @@
               ./examples
               ./fuzz/corpus
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
             ];
           };
 
@@ -233,6 +237,7 @@
 
                 __darwinAllowLocalNetworking = true;
 
+                NEXTEST_PROFILE = "ci";
                 NEXTEST_SHOW_PROGRESS = "counter";
                 buildPhaseCargoCommand = ''
                   cargo nextest run --no-run --locked ${testRun}
@@ -270,8 +275,7 @@
                     trap 'test-postgres remove' EXIT
 
                     ${onTestPostgres ''
-                      cargo nextest run --profile ci --test-threads "$test_threads" \
-                        --locked ${testRun}
+                      cargo nextest run --test-threads "$test_threads" --locked ${testRun}
                     ''}
                   )
 
@@ -297,11 +301,17 @@
             }
           );
 
+          workerBuild = import ./nix/worker-build.nix {
+            inherit (pkgs) lib;
+            root = ./.;
+          };
+
           ciWorker = craneLib.buildPackage (
             common
             // {
               pname = "garimpo-worker";
               cargoArtifacts = deps;
+              GARIMPO_WORKER_BUILD = workerBuild;
               cargoExtraArgs = "--locked ${ciWorkerArgs}";
               doCheck = false;
 
@@ -492,6 +502,16 @@
             root = ./.;
           };
 
+          weeklyScript = import ./nix/weekly-check.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
+          sentinelProbes = import ./nix/sentinel-probes.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
           workerImageBundle = import ./nix/worker-image.nix {
             inherit
               pkgs
@@ -500,6 +520,7 @@
               version
               src
               revision
+              workerBuild
               ;
             inherit (ciWorker.meta) homepage;
             inherit (ciWorker) meta;
@@ -575,13 +596,18 @@
             rm -f "$clippy_log"
           '';
 
-          eachClippyRun = command: ''
-            ${command clippyRun}
-            ${command clippyFuzzRun}
-            for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
-              ${command ''-p "$crate" --lib''}
-            done
-          '';
+          clippyRuns = {
+            clippy = command: command clippyRun;
+            clippyFuzz = command: command clippyFuzzRun;
+            clippyIsolated = command: ''
+              for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
+                ${command ''-p "$crate" --lib''}
+              done
+            '';
+          };
+
+          eachClippyRun =
+            command: pkgs.lib.concatLines (map (run: run command) (pkgs.lib.attrValues clippyRuns));
 
           cargoCheck = run: "cargoWithProfile check --locked ${run}";
 
@@ -601,20 +627,27 @@
             }
           );
 
-          clippy = craneLib.cargoClippy (
-            common
-            // {
-              src = lintSrc;
-              cargoArtifacts = checkedDeps;
-              buildPhase = ''
-                runHook preBuild
-                ${eachClippyRun gatedClippy}
-                runHook postBuild
-              '';
-              doCheck = false;
-              doInstallCargoArtifacts = false;
-            }
-          );
+          clippyChecks = pkgs.lib.mapAttrs (
+            name: run:
+            let
+              part = pkgs.lib.toLower (pkgs.lib.removePrefix "clippy" name);
+            in
+            craneLib.cargoClippy (
+              common
+              // {
+                pname = common.pname + pkgs.lib.optionalString (part != "") "-${part}";
+                src = lintSrc;
+                cargoArtifacts = checkedDeps;
+                buildPhase = ''
+                  runHook preBuild
+                  ${run gatedClippy}
+                  runHook postBuild
+                '';
+                doCheck = false;
+                doInstallCargoArtifacts = false;
+              }
+            )
+          ) clippyRuns;
 
           testOnlyQueries = craneLib.mkCargoDerivation (
             common
@@ -850,6 +883,7 @@
                     pkgs.lib.fileset.unions [
                       ./README.md
                       ./docs
+                      ./examples/loops/recordings
                       ./fuzz/corpus
                       ./frontend/package-lock.json
                       ./prototypes
@@ -1605,23 +1639,37 @@
               ;
             root = ./.;
             images = deployImages;
+            publicPackages = {
+              garimpo = ciServer;
+              garimpo-web = web;
+              garimpo-worker = ciWorker;
+            };
             batchChecks = [
               fuzzImageBundle.check
               mutantsImageBundle.check
             ];
           };
+
+          serverBuilds = {
+            inherit (moduleChecks) quickstart quickstartFlags;
+            inherit serviceClosures;
+          }
+          // pkgs.lib.optionalAttrs deploys { inherit (deployBundle) deploy; };
+
+          server = pkgs.linkFarm "garimpo-server" serverBuilds // serverBuilds;
+
           lintChecks = import ./nix/lint-checks.nix {
             inherit pkgs;
             root = ./.;
           };
 
           rustBuilds = {
-            inherit clippy;
             inherit (lintChecks) lint;
             garimpo = ciServer;
             garimpo-analyst = ciAnalyst;
             garimpo-worker = ciWorker;
           }
+          // clippyChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             garimpo-fuzz = fuzzImageBundle.fuzzBuilt;
             garimpo-mutants-workspace = mutantsImageBundle.workspace;
@@ -1677,6 +1725,7 @@
             garimpo = ciServer;
             garimpo-worker = ciWorker;
             garimpo-analyst = ciAnalyst;
+            axe-core = import ./nix/axe-core.nix { inherit pkgs; };
             default = ciServer;
             runnerEntrypoint = runnerEntrypointBundle.package;
           }
@@ -1694,7 +1743,6 @@
           checks = {
             inherit
               actionlint
-              clippy
               fmtRust
               fmtNix
               fmtProto
@@ -1704,17 +1752,25 @@
               workerDeploy
               ;
             lineWidth = lineWidthCheck;
-            inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+            inherit
+              selectExpressionsAreOneValue
+              sentinelProbes
+              testOnlyQueries
+              vulnixWhitelist
+              weeklyScript
+              ;
             runnerEntrypoint = runnerEntrypointBundle.check;
             test = tested;
             testPostgres = testPostgresCheck;
             devShell = shell.inputDerivation;
             inherit formatter installGitHooks preCommitHook;
           }
+          // clippyChecks
           // lintChecks
-          // moduleChecks
+          // builtins.removeAttrs moduleChecks (builtins.attrNames serverBuilds)
           // sharedCiChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit server;
             workerImage = workerImageBundle.check;
             analystImage = analystImageBundle.check;
           }
@@ -1728,6 +1784,7 @@
               checks
               packages
               services
+              serverBuilds
               deployImages
               batchImages
               dev
@@ -1755,7 +1812,10 @@
             assert mutantsRunDefaultProfile;
             assert mutantsPassNoNextestConfig;
             assert !deploys || deployGates.configuration;
-            checks;
+            checks
+            // pkgs.lib.optionalAttrs deploys {
+              server = pkgs.lib.extendDerivation deployGates.valid { } checks.server;
+            };
 
           eloMutantsImage = import ./nix/elo-mutants-image.nix {
             inherit pkgs craneLib;

@@ -1,4 +1,5 @@
 import type { SegmentedToggleOption } from "$lib/components/ui";
+import { assertInvariant as invariant, assertNever } from "$lib/invariant";
 
 export type StepUpMethod = "passkey" | "password";
 
@@ -37,16 +38,6 @@ export type StepUpResolution =
       readonly totpEnabled: false;
       readonly notice: "browser_unsupported_and_password_requires_totp";
     };
-
-function invariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected step-up variant ${String(value)}`);
-}
 
 function isStepUpMethod(value: unknown): value is StepUpMethod {
   return value === "passkey" || value === "password";
@@ -91,7 +82,7 @@ function resolveReadyNotice(
     case "registered":
       return "none";
     default:
-      return assertNever(enrollment);
+      return assertNever(enrollment, "step-up variant");
   }
 }
 

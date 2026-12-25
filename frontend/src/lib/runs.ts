@@ -1,5 +1,22 @@
+import type { ActionResult } from "$app/forms";
 import type { StatusTone } from "$lib/components/ui";
+import type { FailureCauseName } from "$lib/failures";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
+import { assertInvariant } from "$lib/invariant";
+import { jobStateLabel } from "$lib/labels";
+
+export type RunPriority = "high" | "normal" | "low";
+
+export type RunPriorityReason =
+  | "push"
+  | "project_setting"
+  | "human_sender"
+  | "earlier_human_push"
+  | "bot_sender"
+  | "started_by_person"
+  | "sender_type_unavailable"
+  | "bot_actor"
+  | "default";
 
 export type RunView = {
   id: string;
@@ -7,13 +24,14 @@ export type RunView = {
   projectId: string;
   trigger: string;
   prSenderIsBot?: boolean;
-  prPriorHumanPush?: boolean;
-  priority: "high" | "normal" | "low" | null;
+  priority: RunPriority | null;
+  priorityReason: RunPriorityReason | null;
   refName: string;
   headSha: string;
   actor: string;
   state: string;
   cancelReason: string | null;
+  failureCause?: FailureCauseName | null;
   supersededByRunId: string | null;
   createdAt: string | null;
   startedAt: string | null;
@@ -29,6 +47,12 @@ export type RunActivityView = {
   stateSince: string | null;
   releasedAt: string | null;
 };
+
+export type HeldRunCount = { readonly count: number; readonly hasMore: boolean };
+
+export function heldRunCountLabel(held: HeldRunCount): string {
+  return `${held.count}${held.hasMore ? "+" : ""}`;
+}
 
 export type RunTimes = { held: number; waiting: number; running: number };
 
@@ -144,17 +168,105 @@ export function pruneUnsetDispatchInputFormData(
   }
 }
 
-export function runPriorityLabel(run: RunView): string {
-  const label = `${run.priority} priority`;
-  if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
-  if (run.trigger !== "pull_request") return label;
-  if (run.prSenderIsBot === false) return `${label} (human sender)`;
-  if (run.prPriorHumanPush === true) return `${label} (earlier push by a person)`;
-  if (run.prSenderIsBot === true) {
-    return run.priority === "normal" ? `${label} (started by a person)` : `${label} (bot sender)`;
+const DISPATCH_FAILURE_FALLBACK = "The run could not be started. Please try again.";
+
+export function dispatchFailureMessage(
+  result: Extract<ActionResult, { type: "failure" | "error" }>,
+): string {
+  if (result.type === "failure") {
+    const problem: unknown = result.data?.problem;
+    return typeof problem === "string" && problem.trim().length > 0
+      ? problem
+      : DISPATCH_FAILURE_FALLBACK;
   }
-  return `${label} (sender type unavailable)`;
+  const { message, errorId } = result.error;
+  const problem = message.trim().length > 0 ? message : DISPATCH_FAILURE_FALLBACK;
+  return errorId === undefined ? problem : `${problem} Error reference: ${errorId}`;
 }
+
+export function isDispatchBranchSynced(branch: string, loadedBranch: string | null): boolean {
+  const trimmed = branch.trim();
+  return trimmed.length > 0 && loadedBranch !== null && trimmed === loadedBranch;
+}
+
+export function branchFromRefName(refName: string): string | null {
+  const prefix = "refs/heads/";
+  if (!refName.startsWith(prefix) || refName.length === prefix.length) {
+    return null;
+  }
+  return refName.slice(prefix.length);
+}
+
+export type RunPriorityContext = Pick<RunView, "priority" | "priorityReason" | "prSenderIsBot">;
+
+const RUN_PRIORITY_REASON_LABELS: Readonly<Record<RunPriorityReason, string | null>> = {
+  push: "push",
+  project_setting: "project setting",
+  human_sender: "human sender",
+  earlier_human_push: "earlier push by a person",
+  bot_sender: "bot sender",
+  started_by_person: "started by a person",
+  sender_type_unavailable: "sender type unavailable",
+  bot_actor: null,
+  default: null,
+};
+
+export function runPriorityLabel(run: RunPriorityContext): string {
+  const label = `${run.priority} priority`;
+  const reason =
+    run.priorityReason === null ? null : RUN_PRIORITY_REASON_LABELS[run.priorityReason];
+  return reason === null ? label : `${label} (${reason})`;
+}
+
+export type RunPriorityBadge = {
+  readonly tone: StatusTone;
+  readonly label: string;
+  readonly title: string;
+};
+
+export function runPriorityBadge(run: RunPriorityContext): RunPriorityBadge | null {
+  switch (run.priority) {
+    case "high":
+      return { tone: "warning", label: "High", title: runPriorityLabel(run) };
+    case "normal":
+      return { tone: "neutral", label: "Normal", title: runPriorityLabel(run) };
+    case "low":
+      return { tone: "neutral", label: "Low", title: runPriorityLabel(run) };
+    case null:
+      return null;
+  }
+}
+
+export function runPriorityRank(priority: RunPriority | null): number {
+  switch (priority) {
+    case "high":
+      return 3;
+    case "normal":
+      return 2;
+    case "low":
+      return 1;
+    case null:
+      return 0;
+  }
+}
+
+export type JobStatusBadge = {
+  readonly tone: StatusTone;
+  readonly label: string;
+};
+
+export function jobStatusBadge(
+  job: Pick<JobView, "state" | "replacedByRunId" | "waitsForDeployWorker">,
+): JobStatusBadge {
+  if (job.replacedByRunId !== undefined) {
+    return { tone: "neutral", label: "Replaced" };
+  }
+  if (job.waitsForDeployWorker === true) {
+    return { tone: stateTone(job.state), label: "Waiting for a deploy worker" };
+  }
+  return { tone: stateTone(job.state), label: jobStateLabel(job.state) };
+}
+
 export type JobResourceUsageView = {
   peakMemoryMib: number | null;
   cpuTimeMs: string | null;
@@ -173,6 +285,17 @@ export type JobExpectedSizeView = {
   coresSource: JobExpectedSizeSourceName;
 };
 
+export type JobRetryName = "automatic" | "setting" | "manual";
+
+export type JobEarlierAttemptView = {
+  attempt: number;
+  cause: FailureCauseName;
+  line: string | null;
+  workerName: string;
+  retry: JobRetryName;
+  retriedAt: string | null;
+};
+
 export type JobView = {
   id: string;
   publicId?: string | null;
@@ -189,6 +312,9 @@ export type JobView = {
   exitCode: number | null;
   summary: string | null;
   networkFailure?: boolean;
+  failureCause?: FailureCauseName | null;
+  failureLine?: string | null;
+  earlierAttempts?: JobEarlierAttemptView[];
   replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;
@@ -219,43 +345,99 @@ export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
   );
 }
 
-export type WaitGroup = { reason: string; names: string[] };
+const CODE_RULE_WAIT_MARKER = "does not accept this commit:";
 
-export function groupWaitReasons(jobs: readonly JobView[]): WaitGroup[] {
-  const groups = new Map<string, string[]>();
-  for (const job of queuedWaitJobs(jobs)) {
-    const reason = job.waitReason ?? "";
-    const names = groups.get(reason);
-    if (names === undefined) {
-      groups.set(reason, [job.name]);
-    } else {
-      names.push(job.name);
-    }
-  }
-  return [...groups].map(([reason, names]) => ({ reason, names }));
+export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
+  return queuedWaitJobs(jobs).some(
+    (job) => job.waitReason?.includes(CODE_RULE_WAIT_MARKER) === true,
+  );
 }
 
-function formatSizeMib(mib: number): string {
-  if (!Number.isFinite(mib) || mib <= 0) {
-    return "unknown";
+export type WaitReasonKind = "held" | "released" | "gated" | "waiting";
+
+export function classifyWaitReason(reason: string | null | undefined): WaitReasonKind {
+  const normalized = (reason ?? "").trim().toLowerCase();
+  if (normalized.startsWith("held from ")) {
+    return "held";
+  }
+  if (normalized.startsWith("released by ")) {
+    return "released";
+  }
+  if (normalized.startsWith("waiting for ")) {
+    return "gated";
+  }
+  return "waiting";
+}
+
+export function waitBannerTitle(jobs: readonly JobView[]): string {
+  assertInvariant(jobs.length > 0, "a wait banner needs at least one waiting job");
+  const kinds = new Set(jobs.map((job) => classifyWaitReason(job.waitReason)));
+  const singleKind = kinds.size === 1 ? [...kinds][0] : "waiting";
+  if (jobs.length === 1) {
+    const name = jobs[0].name;
+    switch (singleKind) {
+      case "held":
+        return `Job ${name} is held from a worker`;
+      case "released":
+        return `Job ${name} was released back to the queue`;
+      case "gated":
+        return `Job ${name} is waiting for a gated worker`;
+      case "waiting":
+        return `Job ${name} is waiting for a worker`;
+    }
+  }
+  switch (singleKind) {
+    case "held":
+      return `${jobs.length} queued jobs are held from workers`;
+    case "released":
+      return `${jobs.length} queued jobs were released back to the queue`;
+    case "gated":
+      return `${jobs.length} queued jobs are waiting for gated workers`;
+    case "waiting":
+      return `${jobs.length} queued jobs are waiting for a worker`;
+  }
+}
+
+export function jobWaitLabel(reason: string | null | undefined): string {
+  switch (classifyWaitReason(reason)) {
+    case "held":
+      return "Held from worker";
+    case "released":
+      return "Released back to queue";
+    case "gated":
+      return "Waiting for gated worker";
+    case "waiting":
+      return "Waiting for worker";
+  }
+}
+
+function formatSizeMib(mib: number | null | undefined): string | null {
+  if (mib === null || mib === undefined || !Number.isFinite(mib) || mib <= 0) {
+    return null;
   }
   return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib} MiB`;
 }
 
-function formatSizeCores(millicores: number): string {
-  if (!Number.isFinite(millicores) || millicores <= 0) {
-    return "unknown";
+function formatSizeCores(millicores: number | null | undefined): string | null {
+  if (
+    millicores === null ||
+    millicores === undefined ||
+    !Number.isFinite(millicores) ||
+    millicores <= 0
+  ) {
+    return null;
   }
-  return `${(millicores / 1000).toFixed(1)}c`;
+  const value = (millicores / 1000).toFixed(1);
+  return `${value} ${value === "1.0" ? "core" : "cores"}`;
 }
 
-function formatSizeMillis(rawMs: string | null): string {
-  if (rawMs === null) {
-    return "unknown";
+function formatSizeMillis(rawMs: string | null | undefined): string | null {
+  if (rawMs === null || rawMs === undefined) {
+    return null;
   }
   const ms = Number(rawMs);
   if (!Number.isFinite(ms) || ms <= 0) {
-    return "unknown";
+    return null;
   }
   if (ms < 1000) {
     return `${Math.round(ms)}ms`;
@@ -269,42 +451,105 @@ function formatSizeMillis(rawMs: string | null): string {
   return `${minutes}m ${remSeconds}s`;
 }
 
-export function formatJobMeasuredSize(usage: JobResourceUsageView | null | undefined): string {
-  if (usage === null || usage === undefined) {
-    return "unknown";
+function formatExpectedSource(
+  source: JobExpectedSizeSourceName,
+  sampleCount: number,
+): string | null {
+  if (source === "measured") {
+    return sampleCount === 1
+      ? "90th percentile from 1 run"
+      : `90th percentile from ${sampleCount} runs`;
   }
-  const mem =
-    usage.peakMemoryMib === null ? "mem unknown" : `${formatSizeMib(usage.peakMemoryMib)} peak`;
-  const cpu = usage.cpuTimeMs === null ? "cpu unknown" : `cpu ${formatSizeMillis(usage.cpuTimeMs)}`;
-  const cores =
-    usage.cpuCoresMillicores === null ? "cores unknown" : formatSizeCores(usage.cpuCoresMillicores);
-  const wall =
-    usage.wallTimeMs === null ? "wall unknown" : `wall ${formatSizeMillis(usage.wallTimeMs)}`;
-  return `${mem} · ${cpu} · ${cores} · ${wall}`;
+  if (source === "default") {
+    return "default estimate";
+  }
+  return null;
 }
 
-export function formatJobExpectedSize(expected: JobExpectedSizeView | null | undefined): string {
+function measuredPeakParts(usage: JobResourceUsageView): string[] {
+  const parts: string[] = [];
+  const mem = formatSizeMib(usage.peakMemoryMib);
+  if (mem !== null) {
+    parts.push(`${mem} peak memory`);
+  }
+  const cores = formatSizeCores(usage.cpuCoresMillicores);
+  if (cores !== null) {
+    parts.push(cores);
+  }
+  return parts;
+}
+
+export function formatJobMeasuredSize(
+  usage: JobResourceUsageView | null | undefined,
+): string | null {
+  if (usage === null || usage === undefined) {
+    return null;
+  }
+  const parts = measuredPeakParts(usage);
+  const cpu = formatSizeMillis(usage.cpuTimeMs);
+  if (cpu !== null) {
+    parts.push(`${cpu} CPU time`);
+  }
+  const wall = formatSizeMillis(usage.wallTimeMs);
+  if (wall !== null) {
+    parts.push(`${wall} wall time`);
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+export function formatJobMeasuredSummary(
+  usage: JobResourceUsageView | null | undefined,
+): string | null {
+  if (usage === null || usage === undefined) {
+    return null;
+  }
+  const parts = measuredPeakParts(usage);
+  return parts.length > 0 ? parts.join(", ") : formatJobMeasuredSize(usage);
+}
+
+function withOrigin(size: string, origin: string | null): string {
+  return origin === null ? size : `${size} (${origin})`;
+}
+
+export function formatJobExpectedSize(
+  expected: JobExpectedSizeView | null | undefined,
+): string | null {
   if (expected === null || expected === undefined) {
-    return "unknown";
+    return null;
   }
-  const memOrigin =
-    expected.memorySource === "measured"
-      ? `p90 of ${expected.memorySampleCount}`
-      : expected.memorySource;
-  const coresOrigin =
-    expected.coresSource === "measured"
-      ? `p90 of ${expected.coresSampleCount}`
-      : expected.coresSource;
-  if (memOrigin === coresOrigin) {
-    return (
-      `${formatSizeMib(expected.memoryMib)} · ` +
-      `${formatSizeCores(expected.coresMillicores)} (${memOrigin})`
-    );
+  const mem = formatSizeMib(expected.memoryMib);
+  const cores = formatSizeCores(expected.coresMillicores);
+  const memOrigin = formatExpectedSource(expected.memorySource, expected.memorySampleCount);
+  const coresOrigin = formatExpectedSource(expected.coresSource, expected.coresSampleCount);
+  if (mem !== null && cores !== null && memOrigin === coresOrigin) {
+    return withOrigin(`${mem} memory, ${cores}`, memOrigin);
   }
-  return (
-    `${formatSizeMib(expected.memoryMib)} (${memOrigin}) · ` +
-    `${formatSizeCores(expected.coresMillicores)} (${coresOrigin})`
-  );
+  const parts: string[] = [];
+  if (mem !== null) {
+    parts.push(withOrigin(`${mem} memory`, memOrigin));
+  }
+  if (cores !== null) {
+    parts.push(withOrigin(cores, coresOrigin));
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+export function formatJobExpectedSummary(
+  expected: JobExpectedSizeView | null | undefined,
+): string | null {
+  if (expected === null || expected === undefined) {
+    return null;
+  }
+  const parts: string[] = [];
+  const mem = formatSizeMib(expected.memoryMib);
+  if (mem !== null) {
+    parts.push(`${mem} memory`);
+  }
+  const cores = formatSizeCores(expected.coresMillicores);
+  if (cores !== null) {
+    parts.push(cores);
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
 }
 
 export type LogStreamName = "stdout" | "stderr" | "system";
@@ -364,7 +609,9 @@ export type LogChunkView = {
   data: string;
 };
 
-export type AnnotationStyle = "info" | "success" | "warning" | "error";
+export const ANNOTATION_STYLES_BY_PRIORITY = ["error", "warning", "success", "info"] as const;
+
+export type AnnotationStyle = (typeof ANNOTATION_STYLES_BY_PRIORITY)[number];
 
 export type RunAnnotationView = {
   id: string;
@@ -408,6 +655,20 @@ export type RunsFilters = {
   actor: string | null;
   sha: string | null;
 };
+
+export type RunsTextFilters = Pick<RunsFilters, "branch" | "actor" | "sha">;
+export type RunsTextDrafts = Record<keyof RunsTextFilters, string>;
+export type PendingTextFilterFields = Record<keyof RunsTextFilters | "any", boolean>;
+
+export function pendingTextFilterFields(
+  drafts: RunsTextDrafts,
+  applied: RunsTextFilters,
+): PendingTextFilterFields {
+  const branch = normalizeBranchFilter(drafts.branch) !== applied.branch;
+  const actor = normalizeActorFilter(drafts.actor) !== applied.actor;
+  const sha = normalizeShaFilter(drafts.sha) !== applied.sha;
+  return { branch, actor, sha, any: branch || actor || sha };
+}
 
 const GIT_REF_REST_PATTERN = /^[A-Za-z0-9._/-]+$/;
 const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;

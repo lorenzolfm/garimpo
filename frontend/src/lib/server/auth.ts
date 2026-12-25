@@ -1,3 +1,4 @@
+import { assertNever } from "$lib/invariant";
 import {
   GRANT_PERMISSION_METHOD,
   LIST_CRONS_METHOD,
@@ -27,6 +28,7 @@ import type { Duration } from "$lib/proto/google/protobuf/duration";
 import type { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import type { PasskeyEnrollment } from "$lib/step-up";
 import { admin, authMetadata, describeGrpcError, invariant, unary } from "$lib/server/grpc";
+import { timestampToIso } from "$lib/server/proto";
 import { redirect, type Cookies } from "@sveltejs/kit";
 
 export const SESSION_COOKIE = "garimpo_session";
@@ -117,10 +119,6 @@ export interface TotpEnrollment {
   secret: string | null;
   issuer: string | null;
   account: string | null;
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Unexpected variant: ${String(value)}`);
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -405,20 +403,7 @@ function dateToTimestamp(date: Date): Timestamp {
   return { seconds: BigInt(seconds), nanos };
 }
 
-export function timestampToIso(timestamp?: Timestamp): string | null {
-  if (!timestamp) {
-    return null;
-  }
-  const ms = Number(timestamp.seconds) * 1000 + Math.floor(timestamp.nanos / 1_000_000);
-  if (!Number.isFinite(ms)) {
-    return null;
-  }
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) {
-    return null;
-  }
-  return date.toISOString();
-}
+export { timestampToIso };
 
 export function durationToSeconds(duration?: Duration): number | null {
   if (!duration) {
@@ -602,6 +587,21 @@ export async function signIn(
   );
   invariant(response.sessionToken.length > 0, "SignIn returned an empty session_token");
   return response;
+}
+
+export async function openNoLoginSession(): Promise<string> {
+  const client = admin();
+  const response = await unary(
+    client,
+    client.openNoLoginSession,
+    {},
+    { timeoutMs: ADMIN_TIMEOUT_MS },
+  );
+  invariant(
+    SESSION_TOKEN_PATTERN.test(response.sessionToken),
+    "OpenNoLoginSession must return a base64url session_token",
+  );
+  return response.sessionToken;
 }
 
 export async function signOut(token: string): Promise<void> {

@@ -9,7 +9,7 @@ pub const PAIRING_TTL: time::Duration = time::Duration::minutes(15);
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analysts, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analysts)]
 pub struct Analyst {
     pub id: crate::types::AnalystId,
     pub name: crate::types::analyses::AnalystName,
@@ -133,6 +133,16 @@ pub async fn seen(
     .set(crate::schema::analysts::last_seen_at.eq(Some(now.get())))
     .execute_at_most_one(connection)
     .await
+}
+
+pub async fn last_seen_at(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Option<time::OffsetDateTime>, crate::Error> {
+    crate::schema::analysts::table
+        .filter(crate::schema::analysts::revoked_at.is_null())
+        .select(diesel::dsl::max(crate::schema::analysts::last_seen_at))
+        .load_one(connection)
+        .await
 }
 
 pub async fn list(

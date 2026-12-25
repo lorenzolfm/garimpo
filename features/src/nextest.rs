@@ -72,6 +72,46 @@ async fn scan(
     Ok(suites)
 }
 
+pub struct Budget {
+    pub bytes_left: usize,
+}
+
+pub async fn failed_tests(
+    connection: &mut database::ReadConnection<'_>,
+    span: database::queries::ci_runs::LogSpan,
+    budget: &mut Budget,
+) -> Result<Vec<String>, database::Error> {
+    let mut stdout = parser::Failures::default();
+    let mut stderr = parser::Failures::default();
+    let mut cursor = None;
+    let mut remaining = MAX_BYTES;
+    for _ in 0..MAX_PAGES {
+        let page =
+            database::queries::ci_runs::read_log_span(connection, span, cursor, PAGE_SIZE).await?;
+        let full = page.len() == usize::from(PAGE_SIZE.get());
+        for chunk in page {
+            cursor = Some(chunk.seq);
+            let bytes = chunk.data.as_bytes();
+            let taken = &bytes[..bytes.len().min(remaining)];
+            remaining -= taken.len();
+            match chunk.stream {
+                database::types::JobLogStream::Stdout => stdout.feed(taken),
+                database::types::JobLogStream::Stderr => stderr.feed(taken),
+                database::types::JobLogStream::System => {},
+            }
+        }
+        if !full || remaining == 0 {
+            break;
+        }
+    }
+    budget.bytes_left = budget.bytes_left.saturating_sub(MAX_BYTES - remaining);
+    let mut failed = stdout.finish();
+    failed.extend(stderr.finish());
+    failed.sort_unstable();
+    failed.dedup();
+    Ok(failed)
+}
+
 async fn compare(
     connection: &mut database::ReadConnection<'_>,
     job: &database::queries::ci_runs::FinishedTestJob,

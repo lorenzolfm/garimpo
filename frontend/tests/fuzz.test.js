@@ -42,6 +42,9 @@ let getProjectFuzzSummaryCalls = 0;
 let mockConfigSyncError = undefined;
 /** @type {{ seconds: bigint; nanos: number } | undefined} */
 let mockConfigSyncErrorAt = undefined;
+/** @type {any[]} */
+let mockFuzzSchedules = [];
+let failListSchedules = false;
 /** @type {{ artifactPublicId: string; acknowledgeMatchingSignature: boolean }[]} */
 let acknowledgeCalls = [];
 
@@ -195,10 +198,12 @@ before(async () => {
           projectId: 7n,
           triggerEvent: 4,
           priority: 2,
+          priorityReason: 9,
           refName: "refs/heads/main",
           headSha: commitSha,
           actor: "garimpo",
           state: request.runId === 43n ? 3 : 4,
+          failureCause: 0,
           version: 2n,
           inputs: {},
           createdAt: { seconds: 1_700_086_000n, nanos: 0 },
@@ -222,6 +227,8 @@ before(async () => {
             requiredLabels: ["homelab"],
             specJson: "{}",
             state: request.runId === 43n ? 11 : 10,
+            earlierAttempts: [],
+            failureCause: 0,
             attempt: 1,
             maxAttempts: 1,
             leaseId: 1n,
@@ -240,6 +247,9 @@ before(async () => {
   register(SchedulesService, {
     ListCiSchedules: () => ({ schedules: [] }),
     ListSchedules: ({ request }) => {
+      if (failListSchedules) {
+        throw Object.assign(new Error("schedules unavailable"), { code: status.UNAVAILABLE });
+      }
       assert.equal(request.projectPublicId, projectPublicId);
       return {
         schedules: [
@@ -273,6 +283,7 @@ before(async () => {
               coveredShards: [0, 1, 2, 3, 6],
             },
           },
+          ...mockFuzzSchedules,
         ],
       };
     },
@@ -1088,6 +1099,95 @@ describe("fuzzing results UI", () => {
     } finally {
       mockConfigSyncError = undefined;
       mockConfigSyncErrorAt = undefined;
+    }
+  });
+
+  it("renders fuzz schedule cards with failed lastRun and degrades on gRPC error", async () => {
+    const emptyRes = await visit(`/projects/${slug}/fuzzing`);
+    assert.equal(emptyRes.status, 200);
+    const emptyHtml = await emptyRes.text();
+    assert.doesNotMatch(emptyHtml, /Scheduled fuzz runs/);
+
+    mockFuzzSchedules = [
+      {
+        publicId: "01950000-0000-7000-8000-000000000881",
+        projectPublicId,
+        projectSlug: slug,
+        kind: 1,
+        capacityUnit: "worker-mini",
+        daysOfWeek: {
+          monday: true,
+          tuesday: true,
+          wednesday: true,
+          thursday: true,
+          friday: true,
+          saturday: true,
+          sunday: true,
+        },
+        startMinuteOfDay: 60,
+        timeZone: "UTC",
+        durationSeconds: 14400,
+        enabled: true,
+        createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+        updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+        lastRun: {
+          runId: 88n,
+          runPublicId: "01950000-0000-7000-8000-000000000888",
+          state: 4,
+          startedAt: { seconds: 1_700_080_000n, nanos: 0 },
+          finishedAt: { seconds: 1_700_080_300n, nanos: 0 },
+          failureReason: "target 'parser_fuzz' exceeds worker-mini batch lane limit",
+        },
+      },
+      {
+        publicId: "01950000-0000-7000-8000-000000000882",
+        projectPublicId,
+        projectSlug: slug,
+        kind: 1,
+        capacityUnit: "worker-large",
+        daysOfWeek: {
+          monday: false,
+          tuesday: false,
+          wednesday: true,
+          thursday: false,
+          friday: false,
+          saturday: false,
+          sunday: false,
+        },
+        startMinuteOfDay: 180,
+        timeZone: "UTC",
+        durationSeconds: 3600,
+        enabled: false,
+        createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+        updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+      },
+    ];
+    try {
+      const res = await visit(`/projects/${slug}/fuzzing`);
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.match(html, /Scheduled fuzz runs/);
+      assert.match(html, /worker-mini/);
+      assert.match(html, /worker-large/);
+      assert.match(html, />Active</);
+      assert.match(html, />Paused</);
+      assert.match(html, /Last scheduled run failed/);
+      assert.match(html, /target 'parser_fuzz' exceeds worker-mini batch lane limit/);
+      assert.match(html, /href="\/runs\/88"/);
+      assert.match(html, /Run #88/);
+    } finally {
+      mockFuzzSchedules = [];
+    }
+
+    failListSchedules = true;
+    try {
+      const degradedRes = await visit(`/projects/${slug}/fuzzing`);
+      assert.equal(degradedRes.status, 200);
+      const degradedHtml = await degradedRes.text();
+      assert.match(degradedHtml, /Fuzz targets/);
+      assert.doesNotMatch(degradedHtml, /Scheduled fuzz runs/);
+    } finally {
+      failListSchedules = false;
     }
   });
 });

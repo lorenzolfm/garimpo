@@ -1016,6 +1016,8 @@ memory_mib = 1536
     worker
         .heartbeat(with_worker_bearer(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,

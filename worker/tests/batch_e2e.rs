@@ -162,3 +162,67 @@ printf '#4096\\tDONE   cov: 128 ft: 256 corp: 2/16b lim: 4096 exec/s: 2048 rss: 
 
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn a_shutdown_ends_the_podman_probe() {
+    let dir = temp_dir("podman-probe-shutdown").unwrap();
+    let podman = dir.join("podman");
+    std::fs::write(&podman, "#!/bin/sh\n: > \"$HOME/started\"\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let state_dir = dir.join("state");
+    let started = state_dir.join(garimpo_worker::agent::JOBS_DIR).join("started");
+    let missing = dir.join("missing").to_string_lossy().into_owned();
+    let options = garimpo_worker::options::RunOptions {
+        server: "http://127.0.0.1:1".to_owned(),
+        name: "podman-probe-shutdown".to_owned(),
+        state_dir,
+        token_file: None,
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: Vec::new(),
+        command: vec!["true".to_owned()],
+        git_base_url: format!("file://{}", dir.display()),
+        lease_ttl: std::time::Duration::from_secs(30),
+        job_timeout: std::time::Duration::from_mins(1),
+        nix_binary: missing.clone(),
+        nix_eval_jobs_binary: missing,
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
+        batch: Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Podman { binary: podman },
+            data_dir: dir.join("data"),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
+        }),
+        gate: None,
+        nix_gc: None,
+        nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
+        owner_active_cmd: None,
+        budget: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
+        pause_file: None,
+    };
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        std::time::Duration::from_millis(50),
+        shutdown.clone(),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker must probe Podman");
+
+    shutdown.cancel();
+    let served = tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .expect("a shutdown must not wait for the probe's timeout")
+        .unwrap();
+    assert!(served.is_ok(), "a shutdown during the probe is not an error: {served:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

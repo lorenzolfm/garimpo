@@ -3,10 +3,14 @@ systems = ["x86_64-linux"]
 eval_workers = 1
 max_memory_size_mib = 6144
 extra_outputs = [
-  "packages.{system}.deploy",
+  "packages.{system}.axe-core",
   "packages.{system}.runnerEntrypoint",
-  "packages.{system}.serviceClosures",
 ]
+
+[inputs.proptest_cases]
+type = "number"
+description = "Base case count of the property sweep (256 to 2147483647)"
+default = 2048
 
 [[steps]]
 name = "deny"
@@ -32,6 +36,29 @@ command = [
 ]
 
 [[steps]]
+name = "vulnix"
+when.event = ["schedule", "workflow_dispatch"]
+arch = "x86_64-linux"
+timeout_secs = 3600
+needs = ["server"]
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "scripts/weekly.sh", "vulnix",
+]
+
+[[steps]]
+name = "properties"
+when.event = ["schedule", "workflow_dispatch"]
+arch = "x86_64-linux"
+labels = ["big"]
+timeout_secs = 7200
+needs = ["test"]
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "scripts/weekly.sh", "properties",
+]
+
+[[steps]]
 name = "deploy"
 env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }
 when.event = ["push"]
@@ -46,6 +73,8 @@ needs = [
   "actionlint",
   "analystImage",
   "clippy",
+  "clippyFuzz",
+  "clippyIsolated",
   "darwinModule",
   "deployScript",
   "devShell",
@@ -63,11 +92,12 @@ needs = [
   "nixosWorkstationShare",
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
+  "nixosWorkstationStops",
   "preCommitHook",
-  "quickstart",
-  "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
+  "sentinelProbes",
+  "server",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
   "shared-ci-fmtNix",
@@ -80,13 +110,19 @@ needs = [
   "testPostgres",
   "vulnixWhitelist",
   "webCheck",
+  "weeklyScript",
   "workerDeploy",
   "workerImage",
-  "packages.x86_64-linux.deploy",
+  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
-  "packages.x86_64-linux.serviceClosures",
 ]
-secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
+secrets = [
+  "CACHIX_AUTH_TOKEN",
+  "GHCR_USERNAME",
+  "GHCR_TOKEN",
+  "HOMELAB_REPO_TOKEN",
+  "HOMELAB_DEPLOY_KEY",
+]
 command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 
 [[steps]]
@@ -103,6 +139,8 @@ needs = [
   "actionlint",
   "analystImage",
   "clippy",
+  "clippyFuzz",
+  "clippyIsolated",
   "darwinModule",
   "deployScript",
   "devShell",
@@ -120,11 +158,12 @@ needs = [
   "nixosWorkstationShare",
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
+  "nixosWorkstationStops",
   "preCommitHook",
-  "quickstart",
-  "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
+  "sentinelProbes",
+  "server",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
   "shared-ci-fmtNix",
@@ -137,11 +176,11 @@ needs = [
   "testPostgres",
   "vulnixWhitelist",
   "webCheck",
+  "weeklyScript",
   "workerDeploy",
   "workerImage",
-  "packages.x86_64-linux.deploy",
+  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
-  "packages.x86_64-linux.serviceClosures",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
 command = ["nix", "run", "--no-update-lock-file", ".#publishBatchImages"]

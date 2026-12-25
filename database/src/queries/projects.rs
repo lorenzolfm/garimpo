@@ -16,7 +16,7 @@ fn stored_config_sync_error(error: &str) -> String {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct ProjectRow {
     pub id: crate::types::ProjectId,
     pub public_id: crate::types::Uuidv7,
@@ -38,6 +38,7 @@ pub struct ProjectRow {
     pub enabled: bool,
     pub managed_in_git: Option<crate::types::Tautology>,
     pub mode: Option<crate::types::ProjectMode>,
+    pub hold_bot_pull_requests: Option<crate::types::Tautology>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -52,7 +53,7 @@ impl ProjectRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::targets, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::targets)]
 pub struct TargetRow {
     pub id: crate::types::TargetId,
     pub public_id: crate::types::Uuidv7,
@@ -77,7 +78,7 @@ pub struct TargetRow {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct ProjectPublicIdRow {
     pub id: crate::types::ProjectId,
     pub public_id: crate::types::Uuidv7,
@@ -86,7 +87,7 @@ pub struct ProjectPublicIdRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct ProjectSummaryRow {
     pub id: crate::types::ProjectId,
     pub public_id: crate::types::Uuidv7,

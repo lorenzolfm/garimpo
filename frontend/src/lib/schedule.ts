@@ -1,7 +1,16 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { workerArchLabel } from "$lib/labels";
-import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
+import {
+  formatExactCores,
+  workerStatusTone,
+  type WorkerBatchLaneView,
+  type WorkerStatusName,
+} from "$lib/machines";
+import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
+
+export { isValidUuid };
 
 export type BatchKindName = "fuzz" | "mutation";
 export type CiScheduleReadiness =
@@ -64,7 +73,6 @@ const DATE_KEY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_KEY_YEAR_MIN = 1970;
 const DATE_KEY_YEAR_MAX = 9998;
 const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CAPACITY_UNIT_PATTERN = /^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$/;
 const IANA_TIME_ZONE_PATTERN = /^[A-Za-z0-9_+.-]+(\/[A-Za-z0-9_+.-]+)*$/;
 const IANA_TIME_ZONE_DOT_SEGMENT_PATTERN = /(^|\/)\.\.?(\/|$)/;
@@ -74,16 +82,6 @@ const MS_PER_MINUTE = 60_000;
 const MS_PER_SECOND = 1_000;
 const MS_PER_DAY = 86_400_000;
 const PARTS_FORMATTERS_MAX = 64;
-
-function assertInvariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
-}
 
 assertInvariant(WEEKDAY_KEYS.length === 7, "WEEKDAY_KEYS must have 7 days");
 assertInvariant(CALENDAR_HOURS.length === 24, "CALENDAR_HOURS must have 24 hours");
@@ -133,6 +131,7 @@ export interface WorkerOption {
   arch: string;
   fuzzCapable: boolean;
   paused: boolean;
+  batchLane: WorkerBatchLaneView | null;
 }
 
 export interface MutationShardView {
@@ -341,10 +340,6 @@ export type BookingConflictCheck =
 export interface NextUpSummary {
   running: SlotView[];
   next: SlotView | null;
-}
-
-export function isValidUuid(value: string | null | undefined): value is string {
-  return typeof value === "string" && UUID_PATTERN.test(value.trim());
 }
 
 export function isValidCapacityUnit(value: string): boolean {
@@ -1762,6 +1757,12 @@ export function formatWorkerOptionLabel(choice: MachineChoice): string {
       if (worker.paused) {
         parts.push("paused");
       }
+      if (worker.batchLane) {
+        parts.push(
+          `batch ${formatExactCores(worker.batchLane.maxCpuMillicores)}c / ` +
+            `${worker.batchLane.maxMemoryMib} MiB`,
+        );
+      }
       return parts.join(" · ");
     }
     default:
@@ -1784,8 +1785,55 @@ export function workerMetadataBadges(worker: WorkerOption | null): WorkerBadgeCh
   if (worker.paused) {
     chips.push({ tone: "warning", label: "paused" });
   }
+  if (worker.batchLane) {
+    chips.push({
+      tone: "neutral",
+      label:
+        `batch ${formatExactCores(worker.batchLane.maxCpuMillicores)}c · ` +
+        `${worker.batchLane.maxMemoryMib} MiB`,
+    });
+  }
   assertInvariant(chips.length >= 3, "paired worker badges must include status, arch, and fuzz");
   return chips;
+}
+
+export type BatchLaneCheckResult =
+  { ok: true } | { ok: false; exceedingTargetIds: ReadonlySet<string>; message: string };
+
+export function formatCpuMemory(cpuMillicores: number, memoryMib: number): string {
+  return `${formatExactCores(cpuMillicores)} CPU · ${memoryMib} MiB`;
+}
+
+export function checkTargetsFitBatchLane(
+  worker: WorkerOption | null,
+  targets: readonly TargetView[],
+): BatchLaneCheckResult {
+  const lane = worker?.batchLane ?? null;
+  if (!worker || !lane) {
+    return { ok: true };
+  }
+
+  const exceeding = targets.filter(
+    (target) =>
+      target.enabled &&
+      (target.cpuMillicores > lane.maxCpuMillicores || target.memoryMib > lane.maxMemoryMib),
+  );
+  if (exceeding.length === 0) {
+    return { ok: true };
+  }
+
+  const laneLimit = formatCpuMemory(lane.maxCpuMillicores, lane.maxMemoryMib);
+  const noun = exceeding.length === 1 ? "target" : "targets";
+  const requests = exceeding
+    .map((target) => `${target.name} (${formatCpuMemory(target.cpuMillicores, target.memoryMib)})`)
+    .join(", ");
+  return {
+    ok: false,
+    exceedingTargetIds: new Set(exceeding.map((target) => target.publicId)),
+    message:
+      `${worker.name.trim()} batch lane (${laneLimit}) cannot run ` +
+      `${exceeding.length} enabled ${noun}: ${requests}.`,
+  };
 }
 
 export function workerBookingWarning(

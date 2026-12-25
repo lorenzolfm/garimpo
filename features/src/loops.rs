@@ -1,10 +1,12 @@
 pub mod brief;
+pub mod setup;
+pub mod templates;
 
 pub const BUDGET_WINDOW: time::Duration = time::Duration::days(7);
-pub const TRACK_TRANSACTIONS_MAX: u16 = TRACK_PAGES_MAX * 2;
+pub const TRACK_TRANSACTIONS_MAX: u16 = TRACK_PAGES_MAX * 2 + 2;
 
 const TRACK_PAGES_MAX: u16 = 4;
-const TRACKED_TOGETHER_MAX: usize = 8;
+pub(crate) const TRACKED_TOGETHER_MAX: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRef {
@@ -133,6 +135,7 @@ pub enum SaveOutcome {
     NotFound,
     NameTaken,
     TooMany,
+    Misfit(templates::Misfit),
 }
 
 fn saved(outcome: database::queries::loops::SaveLoopOutcome) -> SaveOutcome {
@@ -148,6 +151,10 @@ pub async fn create(
     lookup: crate::observability::ProjectLookup,
     settings: database::queries::loops::LoopSettings,
 ) -> Result<SaveOutcome, database::Error> {
+    let template = settings.template.as_ref().and_then(|slug| templates::find(slug.as_str()));
+    if let Some(Err(misfit)) = template.map(|template| template.check(&settings)) {
+        return Ok(SaveOutcome::Misfit(misfit));
+    }
     pool.write(async move |connection| {
         let found = crate::observability::resolve_project(connection, &lookup).await?;
         let Some(project) = found else {
@@ -167,6 +174,10 @@ pub async fn update(
         let Some(found) = database::queries::loops::get(connection, public_id).await? else {
             return Ok(SaveOutcome::NotFound);
         };
+        let template = templates::of(&found);
+        if let Some(Err(misfit)) = template.map(|template| template.check(&settings)) {
+            return Ok(SaveOutcome::Misfit(misfit));
+        }
         Ok(saved(database::queries::loops::update(connection, &found, &settings).await?))
     })
     .await
@@ -285,19 +296,26 @@ pub fn spent(
     }
 }
 
+fn look(found: &database::queries::loops::Loop) -> database::queries::analyses::Ask {
+    let loop_id = found.id;
+    match found.page_url.clone() {
+        Some(page) => database::queries::analyses::Ask::Design { loop_id, page },
+        None => database::queries::analyses::Ask::Suggest { loop_id, tour: found.tour.clone() },
+    }
+}
+
 async fn enqueue(
     connection: &mut database::WriteConnection<'_>,
     found: &database::queries::loops::Loop,
+    ask: database::queries::analyses::Ask,
     trigger: database::types::analyses::AnalysisTrigger,
 ) -> Result<RunOutcome, database::Error> {
+    assert_eq!(ask.loop_id(), Some(found.id));
     if let Some(spent) = spent(found, &used(connection, found.id).await?) {
         return Ok(RunOutcome::BudgetSpent(spent));
     }
-    let new = database::queries::analyses::NewAnalysis {
-        project_id: found.project_id,
-        ask: database::queries::analyses::Ask::Suggest(found.id),
-        trigger,
-    };
+    let new =
+        database::queries::analyses::NewAnalysis { project_id: found.project_id, ask, trigger };
     Ok(match crate::analyses::enqueue_within_budget(connection, &new).await? {
         crate::analyses::RequestOutcome::Queued(analysis) => RunOutcome::Queued(analysis),
         crate::analyses::RequestOutcome::AlreadyOpen(analysis) => RunOutcome::AlreadyOpen(analysis),
@@ -334,7 +352,7 @@ pub async fn run(
             return Ok(RunOutcome::AlreadyOpen(Box::new(open)));
         }
         let manual = database::types::analyses::AnalysisTrigger::Manual;
-        enqueue(connection, &found, manual).await
+        enqueue(connection, &found, look(&found), manual).await
     })
     .await
 }
@@ -369,7 +387,7 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
                 continue;
             }
             let cadence = database::types::analyses::AnalysisTrigger::Cadence;
-            match enqueue(connection, &found, cadence).await? {
+            match enqueue(connection, &found, look(&found), cadence).await? {
                 RunOutcome::Queued(_) => enqueued.runs += 1,
                 RunOutcome::BudgetSpent(_) => enqueued.over_budget += 1,
                 RunOutcome::AlreadyOpen(_)
@@ -379,82 +397,6 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             }
         }
         Ok(enqueued)
-    })
-    .await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tray {
-    NeedsYou,
-    InFlight,
-    Done,
-}
-
-impl Tray {
-    #[must_use]
-    pub const fn states(self) -> &'static [database::types::loops::SuggestionState] {
-        match self {
-            Self::NeedsYou => &[
-                database::types::loops::SuggestionState::New,
-                database::types::loops::SuggestionState::ReadyForReview,
-                database::types::loops::SuggestionState::Merged,
-                database::types::loops::SuggestionState::Closed,
-            ],
-            Self::InFlight => &[
-                database::types::loops::SuggestionState::Started,
-                database::types::loops::SuggestionState::InProgress,
-            ],
-            Self::Done => &[
-                database::types::loops::SuggestionState::Reflected,
-                database::types::loops::SuggestionState::Dismissed,
-            ],
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Inbox {
-    pub suggestions: Vec<database::queries::suggestions::Listed>,
-    pub has_more: bool,
-    pub counts: Vec<(database::types::loops::SuggestionState, u32)>,
-}
-
-const fn rank(state: database::types::loops::SuggestionState) -> u8 {
-    match state {
-        database::types::loops::SuggestionState::ReadyForReview => 0,
-        database::types::loops::SuggestionState::New => 1,
-        database::types::loops::SuggestionState::Merged
-        | database::types::loops::SuggestionState::Closed => 2,
-        database::types::loops::SuggestionState::Started
-        | database::types::loops::SuggestionState::InProgress
-        | database::types::loops::SuggestionState::Reflected
-        | database::types::loops::SuggestionState::Dismissed => 3,
-    }
-}
-
-fn sort(tray: Tray, suggestions: &mut [database::queries::suggestions::Listed]) {
-    if tray != Tray::NeedsYou {
-        return;
-    }
-    suggestions.sort_by_key(|listed| {
-        let suggestion = &listed.suggestion;
-        (rank(suggestion.state), std::cmp::Reverse(suggestion.impact), suggestion.created_at)
-    });
-}
-
-pub async fn inbox(pool: &database::Pool, tray: Tray) -> Result<Inbox, database::Error> {
-    pool.read(async move |connection| {
-        let page =
-            database::queries::suggestions::list_in(connection, tray.states(), SUGGESTIONS_LISTED)
-                .await?;
-        let has_more = page.more_after().is_some();
-        let mut suggestions = page.into_rows();
-        sort(tray, &mut suggestions);
-        Ok(Inbox {
-            suggestions,
-            has_more,
-            counts: database::queries::suggestions::count_by_state(connection).await?,
-        })
     })
     .await
 }
@@ -488,6 +430,9 @@ pub enum StartOutcome {
     FiledButNotRecorded { issue_url: String },
     NotFound,
     NoSuchOption,
+    NeedsVersion,
+    NoSuchVersion,
+    NotAccessible,
     NotNew(database::types::loops::SuggestionState),
     BeingStarted,
     GithubNotConfigured,
@@ -500,14 +445,16 @@ pub async fn start(
     opener: Option<&dyn crate::insights::IssueOpener>,
     public_id: database::types::Uuidv7,
     option: usize,
+    version: Option<database::types::Uuidv7>,
     draft: &brief::Draft,
+    by: crate::inbox::deeds::By,
 ) -> Result<StartOutcome, database::Error> {
     let Some(opener) = opener else {
         return Ok(StartOutcome::GithubNotConfigured);
     };
     let reserved = pool
         .write(async move |connection| {
-            database::queries::suggestions::reserve(connection, public_id, option).await
+            database::queries::suggestions::reserve(connection, public_id, option, version).await
         })
         .await?;
     let (detail, until) = match reserved {
@@ -520,6 +467,15 @@ pub async fn start(
         database::queries::suggestions::ReserveOutcome::NoSuchOption => {
             return Ok(StartOutcome::NoSuchOption);
         },
+        database::queries::suggestions::ReserveOutcome::NeedsVersion => {
+            return Ok(StartOutcome::NeedsVersion);
+        },
+        database::queries::suggestions::ReserveOutcome::NoSuchVersion => {
+            return Ok(StartOutcome::NoSuchVersion);
+        },
+        database::queries::suggestions::ReserveOutcome::NotAccessible => {
+            return Ok(StartOutcome::NotAccessible);
+        },
         database::queries::suggestions::ReserveOutcome::NotNew(state) => {
             return Ok(StartOutcome::NotNew(state));
         },
@@ -529,6 +485,8 @@ pub async fn start(
     };
     let listed = &detail.listed;
     let id = listed.suggestion.id;
+    let version_id = version
+        .and_then(|version| detail.design.as_ref()?.version(version).map(|version| version.id));
     let base = opener.details_base_url().map(|base| base.trim_end_matches('/').to_owned());
     let body = format!("{}\n\n{}\n", draft.body, brief::footer(public_id, base.as_deref()));
     let answer = opener
@@ -569,11 +527,24 @@ pub async fn start(
         Ok(issue_url) => {
             let filed = database::queries::suggestions::Filed {
                 option,
+                version_id,
                 issue_number: issue.number,
                 issue_url,
             };
+            let chosen = detail
+                .options
+                .get(option)
+                .and_then(|option| crate::sentinel::non_empty(option.title.as_str()));
             pool.write(async move |connection| {
-                database::queries::suggestions::start(connection, id, until, &filed).await
+                let started =
+                    database::queries::suggestions::start(connection, id, until, &filed).await?;
+                if started {
+                    let item = database::queries::inbox::Item::Suggestion(id);
+                    let deed = database::queries::inbox::Deed::Start;
+                    crate::inbox::deeds::record(connection, &item, &deed, chosen.as_ref(), by)
+                        .await?;
+                }
+                Ok(started)
             })
             .await
         },
@@ -592,6 +563,114 @@ pub async fn start(
             Ok(StartOutcome::FiledButNotRecorded { issue_url: issue.url })
         },
     }
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenOutcome {
+    Found(database::types::design::WebpImage),
+    NotFound,
+}
+
+pub async fn screen(
+    pool: &database::Pool,
+    suggestion: database::types::Uuidv7,
+    screen: database::types::Uuidv7,
+) -> Result<ScreenOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let found = database::queries::designs::image(connection, suggestion, screen).await?;
+        Ok(found.map_or(ScreenOutcome::NotFound, ScreenOutcome::Found))
+    })
+    .await
+}
+
+pub async fn comment(
+    pool: &database::Pool,
+    suggestion: database::types::Uuidv7,
+    new: database::queries::designs::NewComment,
+) -> Result<database::queries::designs::CommentOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::designs::comment(connection, suggestion, &new).await
+    })
+    .await
+}
+
+pub async fn remove_comment(
+    pool: &database::Pool,
+    suggestion: database::types::Uuidv7,
+    comment: database::types::Uuidv7,
+) -> Result<database::queries::designs::CommentOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::designs::remove_comment(connection, suggestion, comment).await
+    })
+    .await
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviseOutcome {
+    Run(Box<RunOutcome>),
+    NotFound,
+    NoSuchVersion,
+    NotNew(database::types::loops::SuggestionState),
+    BeingStarted,
+    NothingToChange,
+    TooManyVersions,
+}
+
+pub async fn revise(
+    pool: &database::Pool,
+    suggestion: database::types::Uuidv7,
+    version: database::types::Uuidv7,
+) -> Result<ReviseOutcome, database::Error> {
+    pool.write(async move |connection| {
+        let detail = database::queries::suggestions::get(connection, suggestion).await?;
+        let Some(detail) = detail else {
+            return Ok(ReviseOutcome::NotFound);
+        };
+        let found = &detail.listed.suggestion;
+        if found.state != database::types::loops::SuggestionState::New {
+            return Ok(ReviseOutcome::NotNew(found.state));
+        }
+        let now = connection.now().get();
+        if found.handoff_until.is_some_and(|until| until > now) {
+            return Ok(ReviseOutcome::BeingStarted);
+        }
+        let Some((design, version)) = detail
+            .design
+            .as_ref()
+            .and_then(|design| design.version(version).map(|version| (design, version)))
+        else {
+            return Ok(ReviseOutcome::NoSuchVersion);
+        };
+        if let Some(open) = design.revision.as_ref().filter(|run| run.finished_at.is_none()) {
+            let open = RunOutcome::AlreadyOpen(Box::new(open.clone()));
+            return Ok(ReviseOutcome::Run(Box::new(open)));
+        }
+        let is_commented = design.comments_on(Some(version.id)).next().is_some()
+            || design.comments_on(None).next().is_some();
+        if !is_commented && crate::designs::stored_findings(&version.findings_json).is_empty() {
+            return Ok(ReviseOutcome::NothingToChange);
+        }
+        let of_option =
+            design.versions.iter().filter(|other| other.position == version.position).count();
+        if of_option >= usize::from(database::queries::designs::VERSIONS_PER_OPTION_MAX) {
+            return Ok(ReviseOutcome::TooManyVersions);
+        }
+        let asked = database::queries::loops::get_by_id(connection, found.loop_id).await?;
+        if asked.paused_at.is_some() {
+            return Ok(ReviseOutcome::Run(Box::new(RunOutcome::Paused)));
+        }
+        let project = database::queries::projects::get_by_id(connection, found.project_id).await?;
+        if !project.is_some_and(|project| project.enabled) {
+            return Ok(ReviseOutcome::Run(Box::new(RunOutcome::ProjectDisabled)));
+        }
+        let ask =
+            database::queries::analyses::Ask::Revise { loop_id: asked.id, version_id: version.id };
+        let manual = database::types::analyses::AnalysisTrigger::Manual;
+        Ok(ReviseOutcome::Run(Box::new(enqueue(connection, &asked, ask, manual).await?)))
+    })
+    .await
 }
 
 pub async fn dismiss(
@@ -625,10 +704,17 @@ pub enum PullRequestState {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosingPullRequest {
     pub number: database::types::PositiveInteger,
     pub state: PullRequestState,
+    pub merge: Option<Merge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merge {
+    pub at: time::OffsetDateTime,
+    pub commit: Option<database::types::Commit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,7 +757,7 @@ pub fn progress(issue: &TrackedIssue) -> database::queries::suggestions::Progres
     }
 }
 
-async fn together<T>(
+pub(crate) async fn together<T>(
     mut running: Vec<std::pin::Pin<Box<dyn Future<Output = T> + Send + '_>>>,
 ) -> Vec<T> {
     assert!(running.len() <= TRACKED_TOGETHER_MAX);
@@ -699,7 +785,91 @@ pub struct Tracked {
     pub errors: u32,
 }
 
+const fn known_state(state: PullRequestState) -> database::types::PullRequestState {
+    match state {
+        PullRequestState::Draft | PullRequestState::Open => database::types::PullRequestState::Open,
+        PullRequestState::Merged => database::types::PullRequestState::Merged,
+        PullRequestState::Closed => database::types::PullRequestState::Closed,
+    }
+}
+
 pub async fn track(
+    pool: &database::Pool,
+    tracker: &dyn IssueTracker,
+) -> Result<Tracked, database::Error> {
+    let mut totals = track_suggestions(pool, tracker).await?;
+    let followed = follow(pool, tracker).await?;
+    totals.read += followed.read;
+    totals.moved += followed.moved;
+    totals.errors += followed.errors;
+    Ok(totals)
+}
+
+async fn follow(
+    pool: &database::Pool,
+    tracker: &dyn IssueTracker,
+) -> Result<Tracked, database::Error> {
+    let mut totals = Tracked::default();
+    let issues = pool
+        .read(async move |connection| {
+            database::queries::pull_requests::issues_to_follow(connection).await
+        })
+        .await?;
+    let mut seen = Vec::new();
+    for few in issues.chunks(TRACKED_TOGETHER_MAX) {
+        let asked = few
+            .iter()
+            .map(|issue| {
+                let (owner, repo) = (&issue.github_owner, &issue.github_repo);
+                tracker.track_issue(owner, repo, issue.installation_id, issue.number)
+            })
+            .collect();
+        for (issue, answer) in few.iter().zip(together(asked).await) {
+            match answer {
+                Ok(TrackedIssue { closed_by, .. }) => {
+                    totals.read += 1;
+                    let pulls = closed_by.into_iter().map(|pull| {
+                        (issue.project_id, issue.number, pull.number, known_state(pull.state))
+                    });
+                    seen.extend(pulls);
+                },
+                Err(error) => {
+                    totals.errors += 1;
+                    let (owner, repo) = (&issue.github_owner, &issue.github_repo);
+                    tracing::warn!(
+                        owner = owner.as_str(),
+                        repo = repo.as_str(),
+                        issue = *issue.number,
+                        %error,
+                        "couldn't read the pull requests of an issue"
+                    );
+                },
+            }
+        }
+    }
+    if !seen.is_empty() {
+        totals.moved += pool
+            .write(async move |connection| {
+                let mut moved = 0;
+                for (project_id, issue, number, state) in &seen {
+                    let changed = database::queries::pull_requests::record_of_issue(
+                        connection,
+                        *project_id,
+                        *issue,
+                        *number,
+                        *state,
+                    )
+                    .await?;
+                    moved += u32::from(changed);
+                }
+                Ok(moved)
+            })
+            .await?;
+    }
+    Ok(totals)
+}
+
+async fn track_suggestions(
     pool: &database::Pool,
     tracker: &dyn IssueTracker,
 ) -> Result<Tracked, database::Error> {
@@ -776,6 +946,7 @@ mod tests {
             .map(|(number, state)| super::ClosingPullRequest {
                 number: (*number).try_into().unwrap(),
                 state: *state,
+                merge: None,
             })
             .collect();
         super::TrackedIssue { is_open, closed_by }

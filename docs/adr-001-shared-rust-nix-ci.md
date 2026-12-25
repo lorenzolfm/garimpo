@@ -165,8 +165,8 @@ All reusable workflow references and third-party actions are **pinned by full 40
 | **2. Workflow routing** | Allowlist self-hosted events | Keep fork PRs off the LAN |
 | **3. Dispatcher** | Verify event and origin before spawning a runner | Reject forged routing |
 
-Garimpo's `ci.yml` runs on pushes to `main` and manual dispatch. Its `scheduled-checks.yml`
-allows scheduled and manual runs. Neither workflow publishes to Garimpo's binary cache.
+Garimpo's own workflows use only GitHub-hosted runners. Neither its `ci.yml` nor its
+`scheduled-checks.yml` publishes to Garimpo's binary cache.
 The shared CI prototype separately checks `trusted_actor` for self-hosted jobs and falls
 back to GitHub-hosted runners for fork PRs.
 

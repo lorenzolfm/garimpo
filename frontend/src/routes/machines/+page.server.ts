@@ -7,11 +7,15 @@ import {
   parseMaxConcurrency,
   parsePairingTtlSeconds,
   resolveWorkerServerUrlWithStatus,
+  type CacheMachinesLoadState,
+  type WorkerView,
 } from "$lib/machines";
 import {
+  cacheMachineInventoryView,
   createPairingToken,
   grpcCode,
   grpcProblem,
+  listCacheMachines,
   listWorkers,
   parseId,
   revokeWorker,
@@ -22,10 +26,32 @@ import { grpcStatusToHttp } from "$lib/server/grpc";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
+async function loadWorkers(): Promise<{ workers: WorkerView[]; problem: string | null }> {
+  try {
+    const workers = await listWorkers();
+    return { workers: workers.map(workerView), problem: null };
+  } catch (caught) {
+    console.error("ListWorkers failed:", caught);
+    return { workers: [], problem: grpcProblem(caught) };
+  }
+}
+
+async function loadCacheMachines(): Promise<CacheMachinesLoadState> {
+  try {
+    return { kind: "loaded", inventory: cacheMachineInventoryView(await listCacheMachines()) };
+  } catch (caught) {
+    console.error("ListCacheMachines failed:", caught);
+    return { kind: "error", problem: grpcProblem(caught) };
+  }
+}
+
 export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:machines");
+  const preset =
+    url.searchParams.get("preset") === "deploy" ? ("deploy" as const) : ("standard" as const);
   const controls = {
-    pair: url.searchParams.has("pair") || url.searchParams.has("dismiss"),
+    pair: url.searchParams.has("pair") || url.searchParams.has("dismiss") || preset === "deploy",
+    preset,
     edit: url.searchParams.get("edit"),
     drain: url.searchParams.get("drain"),
     revoke: url.searchParams.get("revoke"),
@@ -44,18 +70,11 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     );
   }
   const workerServerUrl = workerServerResolution.url;
-  try {
-    const workers = await listWorkers();
-    return {
-      controls,
-      workerServerUrl,
-      workers: workers.map(workerView),
-      problem: null,
-    };
-  } catch (caught) {
-    console.error("ListWorkers failed:", caught);
-    return { controls, workerServerUrl, workers: [], problem: grpcProblem(caught) };
-  }
+  const [workersState, cacheMachinesState] = await Promise.all([
+    loadWorkers(),
+    loadCacheMachines(),
+  ]);
+  return { controls, workerServerUrl, ...workersState, cacheMachinesState };
 };
 
 function text(form: FormData, name: string): string {
@@ -109,7 +128,7 @@ export const actions = {
         values,
       });
     }
-    const parsedRule = parseCodeRule(values.codeRule, values.codeProjects);
+    const parsedRule = parseCodeRule(values.codeRule, form.get("codeProjects"));
     if (!parsedRule.ok) {
       return fail(400, {
         action: "pair" as const,
@@ -271,7 +290,7 @@ export const actions = {
 
     const parsedSlots = parseMaxConcurrency(rawMaxConcurrency);
     const parsedLabels = parseLabelsInput(rawLabels);
-    const parsedRule = parseCodeRule(values.codeRule, values.codeProjects);
+    const parsedRule = parseCodeRule(values.codeRule, form.get("codeProjects"));
     if (!parsedSlots.ok || !parsedLabels.ok || !parsedRule.ok) {
       const fieldErrors = {
         maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,

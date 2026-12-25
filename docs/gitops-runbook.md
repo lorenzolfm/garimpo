@@ -19,7 +19,7 @@ kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe <subcommand>
 
 - Projects in `projects.toml` are upserted with `managed_in_git = true` and shown **read-only** in `/projects` with a **managed in git** badge.
 - `github_repo_id` and `installation_id` are both optional in `[[projects]]` (and `installation_id` is optional in `[defaults]`). When omitted, `garimpo` resolves them at load time from the GitHub App installation (`GET /repos/{owner}/{repo}/installation` and `GET /repos/{owner}/{repo}`), logs the resolved IDs, caches them per repository, and refreshes the installation ID automatically on `404`/`401` (for example, after reinstalling the App). Explicit `github_repo_id` or `installation_id` values still override automatic lookup.
-- If the GitHub App cannot see a declared repository (not installed or missing access), `garimpo` logs an error naming the repository, continues booting, fails loudly on `/projects` (marking the project **App not installed** / **Repo ID unresolved** and disabling **Run now**), and retries resolution automatically once the App gains access.
+- If the GitHub App cannot see a declared repository (not installed or missing access), `garimpo` logs an error naming the repository, continues booting, fails loudly on `/projects` (marking the project **App not installed** / **Repo ID unresolved** and disabling **Run…**), and retries resolution automatically once the App gains access.
 - `/projects` also lists every repository visible to the GitHub App that is not yet declared in `projects.toml`, each with its ready-to-paste `[[projects]]` block (config stays in git — `garimpo` never enrolls a repo on its own), and shows per project whether its root flake exposed `checks.x86_64-linux` on the last run.
 - Removing a project from `projects.toml` sets `enabled = false` and emits one log line (`disabled project removed from projects.toml`). The project row and all its past runs stay intact and visible in `/runs`.
 - Reload errors (syntax error, duplicate slug/repo, invalid field) are logged and ignored without modifying or disabling existing projects.
@@ -94,6 +94,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
 | `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
+| `[defaults]` | `pull_request_priority` | No | `"normal"` | Default for `pull_request_priority` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -107,6 +108,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
+| `[[projects]]` | `pull_request_priority` | No | `[defaults]` | `"high"` or `"normal"`. Priority of the pull request runs that people start. See [below](#raise-the-priority-of-pull-requests). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -153,6 +155,36 @@ each pull request has at most one. Turning the setting on also holds the pending
 project. Runs that have started continue. Turning it off doesn't start held runs: start them as
 above, or push again.
 
+### Raise the Priority of Pull Requests
+
+With `pull_request_priority = "high"`, the pull request runs that people start in the project get
+`high` priority, the same as pushes. Use it for a project with short checks that unblock other work.
+
+```toml
+[[projects]]
+repo = "lorenzolfm/homelab"
+pull_request_priority = "high"
+```
+
+- It raises each pull request run that would get `normal` priority: a person's push, a bot's push to
+  a pull request that a person has pushed to, and a held run that a person started.
+- Pull requests that only bots have pushed to, scheduled runs, manual runs and pushes keep their
+  priority. A shadow project's runs do too, even when the key is in `[defaults]`.
+- It applies to runs created, or started from held, after the server reads the new file. Other runs
+  keep the priority they have, also when they run again.
+- The run page says `high priority (project setting)`. In the API and in the MCP tools,
+  `priority_reason` is `project_setting`.
+- Jobs of other projects that have waited for more than an hour still get their turn. See
+  [Lease Order](design/002-slots-and-runs.md#lease-order).
+
+The first server version that accepts this key is the merge of
+[#722](https://github.com/lorenzolfm/garimpo/pull/722). An older server refuses to start on
+a key that it doesn't know. Deploy that version first, and add the key to homelab after.
+
+An older server can't read a run that was raised either. Before you roll back to one, remove the key
+and revert the migration `2026-12-25-060000-0000_pull_request_priority`, which sets those runs to
+`normal`.
+
 ---
 
 ## 2. Add a Repo
@@ -172,13 +204,25 @@ above, or push again.
    - `/projects` lists the repo with the **managed in git** badge (or fails loudly if the GitHub App cannot see that repository).
    - Pushing a commit or opening a PR triggers a build with no UI configuration step, and `/projects` displays whether the repo's root flake has `checks.x86_64-linux`.
 
+### Turn On Its Loops
+
+A project starts without [loops](design/009-loops.md). Add them in the app, or from
+[a file](design/011-loop-templates.md#set-up-projects-from-a-file):
+
+```sh
+kubectl exec -i deploy/garimpo -c garimpo -- /proc/1/exe admin loops apply < loops.toml
+```
+
+It prints what it added and what it kept, and changes nothing that the project already has. Loops with
+pages wait until [a runner with a browser](analyst.md#pages-need-a-browser) runs.
+
 ### Remove or Disable a Repo
 
 1. Either delete its `[[projects]]` block from `projects.toml` (or set `enabled = false`), open a PR in `lorenzolfm/homelab`, and let Argo CD sync.
 2. When removed from `projects.toml`, `garimpo` sets `enabled = false` and emits one log line:
    `disabled project removed from projects.toml`.
 3. Verify:
-   - `/projects` shows the project marked **managed in git** and **disabled** ("Run now" is disabled, webhooks reject new runs).
+   - `/projects` shows the project marked **managed in git** and **disabled** ("Run…" is disabled, webhooks reject new runs).
    - Past runs remain visible in `/runs` and `/runs/<id>`.
 
 ---
@@ -309,20 +353,26 @@ To permanently decommission a machine or respond to a suspected credential compr
 
 ## 6. Sentinel Sweep Deployment (`lorenzolfm/homelab`)
 
-Sentinel runs `garimpo sentinel sweep` from a hardened CronJob declared in `lorenzolfm/homelab`
-(not in this repository — see [design note 007](design/007-sentinel.md)). Start with
+The `garimpo` server sweeps every 5 minutes and stores suggestions, which a person files from the
+inbox ([design note 007](design/007-sentinel.md)). Without the settings below it still runs the
+project probes, but holds each finding, because it has no GitHub to file on. The settings go on the
+server's Deployment in `lorenzolfm/homelab`. No CronJob is needed. Start with
 `examples/sentinel-garimpo.toml` for `garimpo`-only probes or `examples/sentinel-homelab.toml`
 to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
-`lune`, `hohoyou`, `despesas`, and fallback `homelab`).
+`lune`, `hohoyou`, `despesas`, `palheiro`, and fallback `homelab`).
+[The design note](design/007-sentinel.md#the-homelab-probes) says what each probe means and what to
+do.
+
+A server refuses to start on a key that it doesn't know. When a new version of the example uses a
+new key, such as `logql` or `exclude`, deploy the server first and copy the file to homelab after.
 
 ### Required Environment and Credentials (SealedSecret)
 
-Configure non-secret runtime environment variables on the CronJob container:
+Configure non-secret runtime environment variables on the `garimpo` container:
 
 - **`SENTINEL_CONFIG`:** path to the mounted `sentinel.toml` ConfigMap file.
-- For [project test probes](design/007-sentinel.md#project-test-probes), supply `DATABASE_URL`
-  to the CLI from a Secret. Allow read access to the project and test results. Verify the
-  project repository and review inline crash inputs in a dry run before enabling `--act`.
+- For [project test probes](design/007-sentinel.md#project-test-probes), the CLI needs
+  `DATABASE_URL` too. The server has it already.
 - **`GRAFANA_URL`:** in-cluster Grafana API base URL (for example `http://grafana:3000`); this is
   separate from `[sentinel].grafana_url` in `sentinel.toml`, which sets the public browser URL
   for Explore links in GitHub issues.
@@ -340,29 +390,42 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
    `MODEL_API_KEY_FILE` + `MODEL_NAME` (+ optional `MODEL_PROVIDER` / `MODEL_API_URL`), and
    `SENTINEL_MODEL_STATE_FILE` on a small PVC for the 24-hour call budget.
 
-### Network Policy and Dry-Run Verification
+### Network Policy and Preview
 
-- **Grafana ingress (`apps/grafana/netpol.yaml`):** allow TCP `3000` from
-  `app: garimpo-sentinel` (or `app: garimpo-triage`) in namespace `default`.
-- **Sentinel egress:** DNS (`kube-dns:53`), `grafana:3000`, public `:443` (`api.github.com` and
-  optional model API, excluding cluster/LAN/CGNAT CIDRs), and optionally `garimpo:8082` for
-  read-only MCP. Ingress is empty (`[]`).
-- **Dry run first:** deploy the CronJob without `--act` (dry run is the default and prints the
-  plan plus rendered bodies while making zero GitHub writes). Trigger an immediate run:
+- **Network:** the server needs `api.github.com`, `grafana:3000` and, if AI triage is on, the model
+  API. Homelab's `garimpo-allow` policy already has `grafana:3000` and public `:443`.
+  `apps/grafana/netpol.yaml` must allow TCP `3000` from `app: garimpo` in namespace `default`.
+- **Preview first:** run a sweep in the pod. It prints the plan and the text of each suggestion, and
+  stores and files nothing:
 
   ```bash
-  kubectl create job --from=cronjob/garimpo-sentinel sentinel-now -n default
-  kubectl logs job/sentinel-now -n default --follow
+  kubectl exec deploy/garimpo -n default -c garimpo -- /proc/1/exe sentinel sweep
   ```
 
-- **Enable writes:** once dry-run output is tuned, add `--act` to the container `args`. Budgets
-  cap writes (`max_opened_per_sweep`, `max_opened_per_day`, `max_comments_per_sweep`).
+### Operate
+
+- **Stop it:** `garimpo admin sentinel pause --reason <text>` stops sweeps, suggestions, filing and
+  queued writes. `garimpo admin sentinel resume` starts them again. The inbox shows the pause.
+- **See what waits:** the inbox at `/inbox`, or `garimpo admin sentinel status` and `list`. The last
+  sweep, its plan and the budgets are at `/inbox/checks`.
+- **Limit it:** the `max_suggestions_*` budgets in `sentinel.toml` cap suggestions per hour and per
+  day, over all repositories and for each one. Critical findings are counted apart, so less urgent
+  ones can't use up their share.
+- **Watch it:** import [the dashboard](dashboards/sentinel.json). The
+  [metrics](observability.md#domain-ci-queue-worker-and-github-metrics) start with
+  `garimpo_sentinel_`.
 - **Muting and regression tracking:** close a Sentinel issue as **not planned** to mute its
   fingerprint permanently (until reopened manually). Close as **completed** when fixed; if the
-  signal returns, Sentinel reopens it as a regression. For standing noise, add a `[[mute]]` entry
-  to `sentinel.toml`.
+  signal returns, Sentinel suggests reopening it as a regression. For standing noise, add a
+  `[[mute]]` entry to `sentinel.toml`.
 
 ---
+
+### Integrations
+
+`INTEGRATIONS_DIR` is the path of a mounted ConfigMap with one TOML file for each project. garimpo
+reads it at boot, and a wrong file fails the boot. [Integrations](integrations.md) has the files, the
+database roles and the secrets to mount.
 
 ## 7. Deploy garimpo
 
@@ -370,8 +433,8 @@ On a push to `main`, once all deploy gates pass, garimpo's own `deploy` step
 (`ci.toml`, `nix/deploy.sh`) pushes the four images that homelab pins to GHCR (`garimpo`,
 `garimpo-web`, `garimpo-worker` and `garimpo-analyst`) and moves homelab's pins in one pull
 request, with homelab's `image_deploy.py`. The `publish` and `deploy` jobs of
-`.github/workflows/ci.yml` do the same from GitHub. They run on each push to `main` until
-the repository variable `DEPLOY_FROM_GITHUB` is `off`, and after that only when started by hand.
+`.github/workflows/ci.yml` do the same from GitHub, only when [started by
+hand](#when-garimpo-is-broken).
 
 Homelab pins neither `garimpo-fuzz` nor `garimpo-mutants`. The nightly fuzz and mutation runs pull
 their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them once a day.
@@ -381,13 +444,17 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
    move, together. The worker and the analyst move only when their inputs changed since the commit
    homelab pins for them. Homelab's `image_deploy.py` mirrors the worker pin from
-   `apps/garimpo/worker.yaml` to the observer in `apps/github-runner/app.yaml` in the same commit.
-   The observer must match the worker's commit and digest whenever present.
+   `apps/garimpo/worker.yaml` to the observer in `apps/garimpo/nix-daemon.yaml` in the same commit
+   (`apps/github-runner/app.yaml` until lorenzolfm/homelab#2158). The observer must match the
+   worker's commit and digest whenever present.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
-4. Reads homelab again, opens the pull request and waits for its merge.
-5. Reads homelab once more. If an older deploy landed on top, it deploys once more.
+4. Uploads the packages `garimpo`, `web` and `garimpo-worker` to the
+   [public cache](#the-public-cache). If that fails, it says so in its log and deploys anyway.
+5. Reads homelab again and has `image_deploy.py` push the pins to homelab's `main`. If `main` refuses
+   the push, that script merges a pull request instead.
+6. Reads homelab once more. If an older deploy landed on top, it deploys once more.
 
 | homelab pins | The step |
 | --- | --- |
@@ -397,16 +464,20 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 | Anything else: an unrelated commit, pins that disagree, a missing pin or one without a digest | Fails and changes nothing |
 
 If the pins disagree, make them agree in homelab, then rerun the step. It also fails before the pull
-request if a secret is missing or an upload fails.
+request if a secret is missing or an image upload fails.
 
-The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only) and `HOMELAB_REPO_TOKEN`
-(Contents and Pull requests on homelab), on the project's Secrets tab, for `refs/heads/main`.
+The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only), `HOMELAB_REPO_TOKEN`
+(Contents and Pull requests on homelab), `HOMELAB_DEPLOY_KEY` (homelab's write deploy key, which only
+`image_deploy.py` gets) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo` only), on the
+project's Secrets tab, for `refs/heads/main`.
 
 ### The deploy restarts garimpo
 
 Once the pull request merges, Argo CD replaces the server and, if its pins moved, the worker that
-runs the step. The step can then end as failed or lost although the deploy worked. After the merge
-it only checks homelab again, so nothing is lost:
+runs the step. The step can then end as failed or lost although the deploy worked. Garimpo doesn't
+[run it again by itself](worker.md#automatic-retries), not even when the old worker shuts down
+cleanly, because the step has secrets and doesn't say `safe_to_retry = true`. After the merge it only
+checks homelab again, so nothing is lost:
 
 - **Did it deploy?** Homelab's pins say so. The deploy worked if `garimpo` and `garimpo-web` name the
   commit, or a newer one:
@@ -434,7 +505,7 @@ build parallelism. So a deploy takes as long as what the push changed takes to b
 | The push changes | The deploy builds |
 | --- | --- |
 | Only `frontend/` | The web app, then the four image archives. It compiles no Rust |
-| Rust sources, migrations, `proto/` or `.env` | The server, the analyst and the static worker, then the image archives. Also the web app if `proto/` changed |
+| Rust sources, migrations, `proto/` or `.env` | The server, the analyst, the static worker and the public cache's worker, then the image archives. Also the web app if `proto/` changed |
 | `Cargo.toml` or `Cargo.lock` | The dependencies too, before the three binaries |
 | Only docs, `ci.toml` or workflows | The four image archives |
 
@@ -443,6 +514,19 @@ its environment. The binaries don't: the server reads its commit from `GARIMPO_C
 starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit
 or with `frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
 start. A build of no commit, like a local one, sets `none`, as `.env` does.
+
+### The public cache
+
+[garimpo.cachix.org](https://garimpo.cachix.org) lets people install garimpo on `x86_64-linux`
+without compiling it, as [the quick start](quickstart.md) says. garimpo's own CI doesn't use it.
+
+- Cachix signs what it gets. Whoever has `CACHIX_AUTH_TOKEN` can put programs on every machine that
+  trusts the cache, so only the deploy worker gets it. If it leaks, revoke it in Cachix first.
+- Only this step uploads. A commit that it skips because a newer one is ready is never in the cache,
+  and neither is a deploy from GitHub Actions.
+- The free plan has 5 GB, about a week of pushes at 40 MB each. When it is full, Cachix deletes what
+  nobody used for the longest time. The last three versions of each package are pinned and stay.
+- The deploy worker compiles `garimpo-worker` twice: static for the image, and dynamic for the cache.
 
 ### The fuzz and mutants images
 
@@ -461,10 +545,43 @@ either image. A failed build or smoke test marks the run as failed.
   for it to end.
 - It links its two images under `/nix/var/nix/gcroots/deploy` too, so the next run builds only what
   changed. The deploy's links and its own don't replace each other.
-- To run it by hand, start a manual run of the `main` branch: **Run now** on the Projects page, or
+- To run it by hand, start a manual run of the `main` branch: **Run…** on the Projects page, or
   the MCP tool `trigger_run` with `main` as its `ref`. `trigger_run` with a commit's SHA runs a ref
   that is no branch, so it skips the step. A manual run executes every other step too, as a
   scheduled one does.
+
+### The weekly checks
+
+Two steps check `main` once a week, in the run that the `batch-images` schedule starts on Mondays
+(UTC). On other nights they pass without checking anything, and say so in their summary. A
+manual run of any branch always checks. Pushes and pull requests leave both steps out.
+
+| Step | What it checks | If it fails |
+| --- | --- | --- |
+| `vulnix` | The runtime closures of the services against NVD. It tries three times, 10 minutes apart, if vulnix itself fails, for example because NVD is down or is replacing its archives, which it does daily around 08:15 UTC | Update the package, or list the CVE in `vulnix.toml` |
+| `properties` | The tests on a new random seed, with 2048 cases for each property | Run the command from the log or the step summary in the dev shell, on the same commit |
+
+- `deny` and `npm-audit` run in every run, so also in these.
+- The day is the one on which the run was created. A rerun on Tuesday of Monday's run checks again.
+- `properties` builds the `test` check with other settings. Its Postgres is inside the build, on
+  disk, so Nix removes it however the sweep ends. It doesn't use `dev test` because the worker on
+  homelab-2 has no `/bin/sh`, which Postgres needs to start.
+- `properties` runs only on a worker with the label `big`, which is the desktop. The build needs about
+  10 GiB, but garimpo doesn't count what a step builds, so on homelab-2 it put the sweep beside other
+  builds and the Nix daemon ran out of memory.
+- Every nightly run has the `properties` step, also when it checks nothing. While the desktop is off,
+  no nightly run ends, and garimpo only notifies when a run ends. So until the desktop is back, you
+  also don't hear about a failed scan or a failed push of the nightly images.
+- garimpo doesn't make up for a missed schedule. If it is down at 04:00 UTC on a Monday, nothing
+  checks `main` that week, unless you start a manual run.
+- The deploy never waits for these steps, and `publish-batch-images` doesn't either.
+
+**garimpo reports no scheduled run on GitHub.** A failure reaches you only through a channel on the
+project's **Notifications** page, with the event **Run failed** and the trigger **Schedule**. It also
+covers the nightly images. Without that channel, nobody hears about a failed weekly check.
+
+`.github/workflows/scheduled-checks.yml` still runs `hardening-drift` on GitHub each Monday, because
+it needs a GitHub token. GitHub sends an email when it fails.
 
 ### When garimpo is broken
 
@@ -492,14 +609,14 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
 **Deploy from GitHub**
 
 1. Cancel garimpo's running `deploy` step, if there is one, so only one side deploys.
-2. Start the workflow. It runs every check, pushes the images and opens the homelab pull request:
+2. Start the workflow. It runs every check, pushes the images and moves homelab's pins:
 
    ```bash
    gh workflow run ci.yml --repo lorenzolfm/garimpo --ref main
    ```
 
-3. It runs on homelab-2's GitHub runner. If that is down too, run `gh variable delete
-   SELF_HOSTED_RUNNER --repo lorenzolfm/garimpo` first, and it runs on GitHub's machines. Set the
-   variable again afterwards.
+3. It runs on GitHub's machines, so homelab-2 can be down. The checks take about an hour if the
+   dependencies or anything in `nix/` changed since the last cached build, and less otherwise. A push
+   to `main` with such a change and a job every five days keep that cache warm.
 
 This needs `HOMELAB_REPO_TOKEN` in the repository's GitHub secrets, so keep it there after the switch.

@@ -1,3 +1,4 @@
+import { assertNever } from "$lib/invariant";
 import type { JobState } from "$lib/proto/garimpo/v1/types";
 import { normalizeJobId } from "$lib/run-job-selection";
 import type { JobView, StepArtifactJobGroup, StepArtifactView } from "$lib/runs";
@@ -23,10 +24,6 @@ const JOB_STATE_PHASE: Record<JobStateName, JobStatePhase> = {
   preempted: "terminal",
   skipped: "terminal",
 };
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
-}
 
 function jobStatePhase(state: string): JobStatePhase {
   return Object.hasOwn(JOB_STATE_PHASE, state)

@@ -4,6 +4,11 @@ import { createServer } from "vite";
 
 const EXTRACTED_ELEMENTS_MAX = 64;
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -155,6 +160,8 @@ const sampleRun = {
   headSha: "a8f3c1d9e0f1234567890abcdef1234567890abc",
   actor: "lorenzo",
   state: "running",
+  priority: "high",
+  priorityReason: "push",
   cancelReason: null,
   createdAt: "2026-12-14T14:22:08.000Z",
   startedAt: "2026-12-14T14:22:10.000Z",
@@ -208,7 +215,7 @@ describe("operational contrast and target sizes", () => {
     assertSingleControl(body, "button", "Copy logs", {
       attrs: { type: "button", "aria-label": "Copy logs for nix-flake-check" },
       booleanAttrs: ["disabled"],
-      classes: ["min-h-9"],
+      classes: ["rounded-control", "bg-surface-subtle"],
     });
     assert.match(body, /<div class="relative">\s*<pre[^>]*tabindex="0"/);
     assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
@@ -282,6 +289,7 @@ describe("operational contrast and target sizes", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [
@@ -364,7 +372,7 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /text-fg-muted[^>]*>Never changed<\/span>/);
   });
 
-  it("renders /admin/totp with accessible placeholders and min-h-9 copy buttons", () => {
+  it("renders /admin/totp with accessible placeholders and shared CopyButton controls", () => {
     const { body } = render(adminTotpPage, {
       props: {
         form: {
@@ -380,11 +388,11 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /placeholder:text-fg-muted/);
     assertSingleControl(body, "button", "Copy secret", {
       attrs: { type: "button" },
-      classes: ["min-h-9"],
+      classes: ["rounded-control", "bg-surface-subtle"],
     });
     assertSingleControl(body, "button", "Copy URI", {
       attrs: { type: "button" },
-      classes: ["min-h-9"],
+      classes: ["rounded-control", "bg-surface-subtle"],
     });
   });
 });
@@ -403,35 +411,6 @@ describe("run detail live log and cancel controls state machine", () => {
     assert.equal(transitionCancelFlow("submitting", { kind: "settled" }), "idle");
     assert.equal(transitionCancelFlow("submitting", { kind: "run_terminal" }), "idle");
     assert.equal(transitionCancelFlow("confirming", { kind: "run_changed" }), "idle");
-  });
-
-  it("tracks copied and failed copy feedback with scoped Label-in-Name labels", () => {
-    const {
-      clearCopyFeedbackIfMatching,
-      copyButtonAriaLabel,
-      copyButtonText,
-      copyFeedbackCopied,
-      copyFeedbackFailed,
-    } = runDetailControls;
-
-    const idle = /** @type {const} */ ({ kind: "idle" });
-    assert.equal(copyButtonText(idle, "job-1"), "Copy logs");
-    assert.equal(copyButtonAriaLabel(idle, "job-1", "clippy"), "Copy logs for clippy");
-
-    const copied = copyFeedbackCopied("job-1");
-    assert.equal(copyButtonText(copied, "job-1"), "Copied");
-    assert.equal(copyButtonAriaLabel(copied, "job-1", "clippy"), "Copied logs for clippy");
-    assert.equal(copyButtonText(copied, "job-2"), "Copy logs");
-    assert.deepEqual(clearCopyFeedbackIfMatching(copied, "job-2"), copied);
-    assert.deepEqual(clearCopyFeedbackIfMatching(copied, "job-1"), idle);
-
-    const failed = copyFeedbackFailed("job-1");
-    assert.equal(copyButtonText(failed, "job-1"), "Copy failed");
-    assert.equal(copyButtonAriaLabel(failed, "job-1", "clippy"), "Copy failed for clippy");
-    assert.deepEqual(clearCopyFeedbackIfMatching(failed, "job-1"), idle);
-
-    assert.throws(() => copyFeedbackCopied("   "), /jobId must be non-empty/);
-    assert.throws(() => copyButtonAriaLabel(idle, "job-1", ""), /jobName must be non-empty/);
   });
 
   it("bounds retries per stream and stops immediately on a closed source", () => {

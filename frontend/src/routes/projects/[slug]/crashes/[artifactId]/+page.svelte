@@ -38,16 +38,6 @@
   const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
   const hasPayload = $derived(report.payloadPreview !== null);
 
-  const copyButtonClass =
-    "inline-flex min-h-8 items-center rounded-control border border-border-default " +
-    "bg-surface-subtle px-3 font-mono text-xs font-medium text-fg-primary transition-colors " +
-    "hover:border-border-strong hover:bg-surface-elevated";
-
-  const compactCopyButtonClass =
-    "inline-flex min-h-7 items-center rounded-control border border-border-default " +
-    "bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-fg-primary transition-colors " +
-    "hover:border-border-strong hover:bg-surface-elevated";
-
   const occurrenceColumns: DataTableColumns = [
     { label: "Run" },
     { label: "Commit" },
@@ -261,8 +251,14 @@
           <CopyButton
             value={report.sha256Hex}
             label="Copy"
+            ariaLabels={{
+              idle: "Copy crash SHA-256",
+              copied: "Copied crash SHA-256",
+              failed: "Copy failed for crash SHA-256",
+            }}
             statusMessage="Copied crash SHA-256"
-            class={compactCopyButtonClass}
+            variant="secondary"
+            size="sm"
           />
         </dd>
       </div>
@@ -303,7 +299,9 @@
           value={report.reproducerCommand}
           label="Copy command"
           statusMessage="Copied reproducer command"
-          class={copyButtonClass}
+          variant="secondary"
+          size="sm"
+          class="font-mono"
         />
       </div>
       <pre
@@ -319,7 +317,9 @@
             value={report.inlineReproducerScript}
             label="Copy one-liner"
             statusMessage="Copied inline reproducer script"
-            class={copyButtonClass}
+            variant="secondary"
+            size="sm"
+            class="font-mono"
           />
         </div>
         <pre
@@ -341,7 +341,9 @@
           value={stackText}
           label="Copy stack"
           statusMessage="Copied crash stack trace"
-          class={copyButtonClass}
+          variant="secondary"
+          size="sm"
+          class="font-mono"
         />
       {/if}
     </div>
@@ -379,7 +381,9 @@
         value={report.regressionTest}
         label="Copy Rust test"
         statusMessage="Copied Rust regression test"
-        class={copyButtonClass}
+        variant="secondary"
+        size="sm"
+        class="font-mono"
       />
     </div>
     <pre
@@ -408,7 +412,9 @@
                 value={report.payloadPreview.base64}
                 label="Copy base64"
                 statusMessage="Copied base64 payload"
-                class={copyButtonClass}
+                variant="secondary"
+                size="sm"
+                class="font-mono"
               />
             </div>
             <pre

@@ -286,6 +286,7 @@ impl ConfirmedNotification {
 pub struct NotificationFindings {
     pub active: Vec<sentinel::finding::Finding>,
     pub tracked: Vec<sentinel::triage::TrackedFinding>,
+    pub suggested: Vec<sentinel::budget::Suggested>,
     pub confirmed: ConfirmedNotification,
 }
 
@@ -299,7 +300,25 @@ pub async fn load(
     observed_at: time::OffsetDateTime,
 ) -> Result<NotificationFindings, Box<dyn std::error::Error + Send + Sync>> {
     let queued = message.clone();
-    let rows = pool.read(async move |connection| queued.current_findings(connection).await).await?;
+    let (rows, waiting, suggested, pasts) = pool
+        .read(async move |connection| {
+            let rows = queued.current_findings(connection).await?;
+            let keys: Vec<_> = rows.iter().map(|(_, row)| row.fingerprint.clone()).collect();
+            let waiting: std::collections::BTreeMap<_, _> =
+                database::queries::sentinel::waiting_suggestions_for(connection, &keys)
+                    .await?
+                    .into_iter()
+                    .filter_map(|row| {
+                        Some((row.fingerprint, crate::sentinel::suggestion_kind(row.kind)?))
+                    })
+                    .collect();
+            let now = connection.now().get();
+            let (suggested, _) =
+                crate::sentinel::suggestions::suggested_since_yesterday(connection, now).await?;
+            let pasts = crate::inbox::past::Pasts::load(connection, &keys).await?;
+            Ok((rows, waiting, suggested, pasts))
+        })
+        .await?;
     let mut observations = std::collections::BTreeMap::new();
     let mut active = Vec::new();
     let mut tracked = Vec::new();
@@ -332,9 +351,12 @@ pub async fn load(
                 .unwrap_or_else(|_| unreachable!("non-negative count fits in u32")),
             quiet_notified_at: row.quiet_notified_at,
             mute_reason: row.mute_reason.as_ref().map(|reason| (**reason).to_owned()),
+            snoozed_until: row.snoozed_until,
+            waiting: waiting.get(&row.fingerprint).copied(),
+            past: pasts.of(&row.fingerprint),
         });
         observations.insert(fp, presence);
     }
     let confirmed = ConfirmedNotification { message, observations };
-    Ok(NotificationFindings { active, tracked, confirmed })
+    Ok(NotificationFindings { active, tracked, suggested, confirmed })
 }

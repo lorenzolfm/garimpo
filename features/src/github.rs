@@ -1231,7 +1231,9 @@ fn format_terminal_summary(
 }
 
 fn attempt_label(job: &database::queries::ci_runs::JobRecord) -> String {
-    if *job.attempt > 0 && job.spec_json.as_value().get("retries").is_some() {
+    let may_retry =
+        job.automatic_retries.is_some() || job.spec_json.as_value().get("retries").is_some();
+    if *job.attempt > 0 && may_retry {
         format!(" (attempt {}/{})", *job.attempt, job.max_attempts.get())
     } else {
         String::new()
@@ -4095,6 +4097,8 @@ mod tests {
                     updated_at: now,
                 };
                 let job = database::queries::ci_runs::JobRecord {
+                    failure_cause: None,
+                    failure_line: None,
                     id: database::types::JobId::try_from(9).unwrap(),
                     public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
                     run_id: run.id,
@@ -4106,6 +4110,7 @@ mod tests {
                     spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                     attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
                     max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+                    automatic_retries: None,
                     lost_on_workers: None,
                     placement: None,
                     github_check_run_id: None,
@@ -4345,6 +4350,14 @@ mod tests {
         retried.job.max_attempts = database::types::ci::MaxAttempts::try_new(3).unwrap();
         let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
         assert!(title.ends_with("(attempt 2/3)"));
+        retried.job.spec_json =
+            database::types::ci::JobSpecJson::parse_str(r#"{"ci_toml_step":"flake-check"}"#)
+                .unwrap();
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
+        assert!(!title.contains("attempt"), "title: {title}");
+        retried.job.automatic_retries = Some(1.try_into().unwrap());
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
+        assert!(title.ends_with("(attempt 2/3)"), "title: {title}");
 
         let ansi_only =
             database::types::SummaryMarkdown::try_from("\x1b[31m\x1b[0m".to_owned()).unwrap();
@@ -4463,6 +4476,7 @@ mod tests {
             lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
                 started_at: now,
                 finished_at: now,
+                cause: None,
             },
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(2).unwrap(),
@@ -4473,6 +4487,8 @@ mod tests {
         };
         let run_id = run.id;
         let make_job = |id: i64, name: &str, lifecycle| database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(id).unwrap(),
             public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
             run_id,
@@ -4489,6 +4505,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            automatic_retries: None,
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,
@@ -4644,6 +4661,8 @@ mod tests {
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
         let lease_id = database::types::LeaseId::try_from(1).unwrap();
         let make_job = |spec: serde_json::Value, lifecycle| database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(10).unwrap(),
             public_id: "01950000-0000-7000-8000-000000000010".parse().unwrap(),
             run_id: database::types::RunId::try_from(1).unwrap(),
@@ -4656,6 +4675,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            automatic_retries: None,
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,

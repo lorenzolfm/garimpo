@@ -150,6 +150,7 @@ message DomainProject {
   optional string config_sync_error = 21;
   optional google.protobuf.Timestamp config_sync_error_at = 22;
   optional string badge_token = 23;
+  bool hold_bot_pull_requests = 24;
 }
 
 message Target {

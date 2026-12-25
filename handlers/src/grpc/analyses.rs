@@ -1,5 +1,11 @@
+pub(crate) const MESSAGE_BYTES_MAX: usize = 8 * 1024 * 1024;
+
+const TRANSACTIONS_PER_EVIDENCE: u16 = 3;
 const VERIFY_READS_MAX: u16 = database::queries::analyses::INSIGHTS_PER_ANALYSIS_MAX
-    * database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX;
+    * database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX
+    * TRANSACTIONS_PER_EVIDENCE;
+
+const QUOTES_READS_MAX: u16 = 1 + features::analyses::quotes::LOG_FEEDS_MAX;
 
 const _: () = assert!(database::queries::analyses::PROPOSALS_PER_ANALYSIS_MAX <= VERIFY_READS_MAX);
 
@@ -18,6 +24,7 @@ const fn proto_kind(kind: database::types::analyses::AnalysisKind) -> crate::pro
             crate::proto::AnalysisKind::Investigate
         },
         database::types::analyses::AnalysisKind::Suggest => crate::proto::AnalysisKind::Suggest,
+        database::types::analyses::AnalysisKind::Revise => crate::proto::AnalysisKind::Revise,
     }
 }
 
@@ -74,6 +81,9 @@ pub(super) const fn proto_failure(
         database::types::analyses::AnalysisFailure::VerificationUnavailable => {
             crate::proto::AnalysisFailure::VerificationUnavailable
         },
+        database::types::analyses::AnalysisFailure::PageUnreadable => {
+            crate::proto::AnalysisFailure::PageUnreadable
+        },
     }
 }
 
@@ -108,6 +118,9 @@ const fn proto_rejection(
         database::types::analyses::AnalysisRejection::TooMany => {
             crate::proto::AnalysisRejectionReason::TooMany
         },
+        database::types::analyses::AnalysisRejection::LacksTemplateEvidence => {
+            crate::proto::AnalysisRejectionReason::LacksTemplateEvidence
+        },
     }
 }
 
@@ -129,54 +142,6 @@ pub(super) fn unsigned(value: i32) -> u32 {
 
 pub(super) fn tokens(value: database::types::NonNegativeBigint) -> u64 {
     u64::try_from(*value).unwrap_or_else(|_| unreachable!("{} isn't negative", *value))
-}
-
-fn proto_proposal(proposal: &database::queries::analyses::Proposal) -> crate::proto::ProposedProbe {
-    let threshold = proposal.threshold_comparator.zip(proposal.threshold_value);
-    crate::proto::ProposedProbe {
-        public_id: proposal.public_id.to_string(),
-        name: proposal.name.as_str().to_owned(),
-        kind: crate::grpc::observability::proto_probe_kind(proposal.kind),
-        query: proposal.query.as_str().to_owned(),
-        threshold: threshold.map(|(comparator, value)| crate::proto::ProbeThreshold {
-            comparator: crate::grpc::observability::proto_comparator(comparator),
-            value,
-        }),
-        window_seconds: unsigned(proposal.window_seconds.get()),
-        severity: crate::grpc::observability::proto_severity(proposal.severity),
-        rationale: proposal.rationale.as_str().to_owned(),
-        points_evaluated: unsigned(*proposal.points_evaluated),
-        points_fired: unsigned(*proposal.points_fired),
-        created_at: Some(crate::grpc::timestamp(proposal.created_at)),
-    }
-}
-
-fn proto_insight(
-    insight: &database::queries::analyses::Insight,
-    evidence: &[database::queries::analyses::Evidence],
-) -> crate::proto::AnalystInsight {
-    crate::proto::AnalystInsight {
-        public_id: insight.public_id.to_string(),
-        severity: crate::grpc::observability::proto_severity(insight.severity),
-        title: insight.title.as_str().to_owned(),
-        summary: insight.summary.as_str().to_owned(),
-        action: insight.action.as_str().to_owned(),
-        evidence: evidence
-            .iter()
-            .map(|cited| crate::proto::AnalystEvidence {
-                result_id: cited.result_id.to_string(),
-                kind: crate::grpc::observability::proto_probe_kind(cited.kind),
-                query: cited.query.as_str().to_owned(),
-                window_start: Some(crate::grpc::timestamp(cited.window_start)),
-                window_end: Some(crate::grpc::timestamp(cited.window_end)),
-                measure: cited.measure.label().to_owned(),
-                series: cited.series.as_ref().map(|series| series.as_str().to_owned()),
-                cited_value: cited.cited_value,
-                observed_value: cited.observed_value,
-            })
-            .collect(),
-        created_at: Some(crate::grpc::timestamp(insight.created_at)),
-    }
 }
 
 pub(super) fn proto_rejected(
@@ -201,6 +166,11 @@ fn proto_analysis(
     results: &database::queries::analyses::Results,
 ) -> crate::proto::Analysis {
     let id = analysis.id;
+    let around = crate::grpc::reviews::Around {
+        harness: analysis.harness.as_ref(),
+        model: analysis.model.as_ref(),
+        ..crate::grpc::reviews::Around::default()
+    };
     crate::proto::Analysis {
         public_id: analysis.public_id.to_string(),
         kind: proto_kind(analysis.kind).into(),
@@ -227,13 +197,13 @@ fn proto_analysis(
             .proposals
             .iter()
             .filter(|proposal| proposal.analysis_id == id)
-            .map(proto_proposal)
+            .map(|proposal| crate::grpc::reviews::proto_proposal(proposal, None, &[]))
             .collect(),
         insights: results
             .insights
             .iter()
-            .filter(|(insight, _)| insight.analysis_id == id)
-            .map(|(insight, evidence)| proto_insight(insight, evidence))
+            .filter(|cited| cited.insight.analysis_id == id)
+            .map(|cited| crate::grpc::reviews::proto_insight(cited, around))
             .collect(),
         rejections: results
             .rejections
@@ -275,6 +245,118 @@ fn parse_usage(
             .map(|cost| parse_count("usage.cost_microusd", cost))
             .transpose()?,
     })
+}
+
+pub(super) fn proto_tour(tour: &database::types::loops::Tour) -> Vec<crate::proto::TourPage> {
+    tour.pages()
+        .iter()
+        .map(|page| crate::proto::TourPage {
+            url: page.url.as_str().to_owned(),
+            label: page.label.as_str().to_owned(),
+            is_competitor: page.is_competitor,
+        })
+        .collect()
+}
+
+fn proto_subject(subject: features::designs::Subject) -> crate::proto::DesignSubject {
+    let subject = match subject {
+        features::designs::Subject::Page(url) => {
+            crate::proto::design_subject::Subject::PageUrl(url.into_string())
+        },
+        features::designs::Subject::Tour(tour) => {
+            crate::proto::design_subject::Subject::Tour(crate::proto::Tour {
+                pages: proto_tour(&tour),
+            })
+        },
+        features::designs::Subject::Draft { html, css } => {
+            crate::proto::design_subject::Subject::Draft(crate::proto::DesignDraft {
+                html: html.into_string(),
+                css: css.into_string(),
+            })
+        },
+    };
+    crate::proto::DesignSubject { subject: Some(subject) }
+}
+
+pub(super) fn parse_viewport(
+    raw: crate::proto::DesignViewport,
+) -> Result<database::types::design::DesignViewport, tonic::Status> {
+    match raw {
+        crate::proto::DesignViewport::Desktop => {
+            Ok(database::types::design::DesignViewport::Desktop)
+        },
+        crate::proto::DesignViewport::Mobile => Ok(database::types::design::DesignViewport::Mobile),
+        crate::proto::DesignViewport::Unspecified => Err(invalid("viewport", "must be given")),
+    }
+}
+
+fn parse_length(raw: u32) -> Result<database::types::PositiveSmallint, tonic::Status> {
+    i16::try_from(raw)
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or_else(|| invalid("rendering.screens", "a side must be from 1 to 32767 pixels"))
+}
+
+fn parse_screens(
+    raw: Vec<crate::grpc::whole::public::RenderedScreen>,
+) -> Result<Vec<database::queries::designs::NewScreen>, tonic::Status> {
+    let screens = parse_images(raw)?;
+    if !features::designs::is_at_each_size(&screens) {
+        return Err(invalid("rendering.screens", "must have one screen of each viewport"));
+    }
+    Ok(screens)
+}
+
+fn parse_images(
+    raw: Vec<crate::grpc::whole::public::RenderedScreen>,
+) -> Result<Vec<database::queries::designs::NewScreen>, tonic::Status> {
+    let mut screens = Vec::with_capacity(raw.len());
+    for screen in raw {
+        screens.push(database::queries::designs::NewScreen {
+            viewport: parse_viewport(screen.viewport)?,
+            width: parse_length(screen.width)?,
+            height: parse_length(screen.height)?,
+            image: screen
+                .image_webp
+                .try_into()
+                .map_err(|error| invalid("rendering.screens", error))?,
+        });
+    }
+    Ok(screens)
+}
+
+fn parse_rendering(
+    raw: crate::grpc::whole::public::DesignRendering,
+) -> Result<features::designs::Rendering, tonic::Status> {
+    let page = match raw.page {
+        None => None,
+        Some(page) => Some(features::designs::Page {
+            system: features::designs::System::parse(&page.facts_json)
+                .map_err(|error| invalid("rendering.page", error))?,
+            screens: parse_screens(page.screens)?,
+        }),
+    };
+    let mut variants = Vec::with_capacity(raw.variants.len());
+    for variant in raw.variants {
+        variants.push(features::designs::Rendered {
+            findings: features::designs::parse_findings(&variant.findings_json)
+                .map_err(|error| invalid("rendering.variants", error))?,
+            screens: parse_screens(variant.screens)?,
+        });
+    }
+    if raw.visited.len() > database::types::loops::TOUR_PAGES_MAX {
+        return Err(invalid("rendering.visited", "a tour has at most 8 pages"));
+    }
+    let mut visited = Vec::with_capacity(raw.visited.len());
+    for page in raw.visited {
+        let index = usize::try_from(page.page).unwrap_or(usize::MAX);
+        let screens = parse_images(page.screens)?;
+        visited.push(
+            features::tours::Visited::parse(index, &page.facts_json, screens)
+                .map_err(|error| invalid("rendering.visited", error))?,
+        );
+    }
+    Ok(features::designs::Rendering { page, variants, visited })
 }
 
 fn token_status(error: &features::analyses::Error) -> tonic::Status {
@@ -327,7 +409,8 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const RENEW_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const COMPLETE_TRANSACTIONS: database::Budget = database::Budget::of(4 + VERIFY_READS_MAX);
+    const COMPLETE_TRANSACTIONS: database::Budget =
+        database::Budget::of(4 + QUOTES_READS_MAX + VERIFY_READS_MAX);
     const FAIL_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const RELEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
 
@@ -358,17 +441,22 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         request: tonic::Request<crate::grpc::whole::public::AnalystServiceLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::AnalystServiceLeaseResponse>, tonic::Status> {
         let analyst_id = self.authenticate(request.metadata()).await?;
-        let leased =
-            features::analyses::lease(&self.state.database, analyst_id).await.map_err(|error| {
-                match error {
-                    features::mcp_tokens::Error::Database(error) => {
-                        crate::grpc::database_status(&error)
-                    },
-                    features::mcp_tokens::Error::Random(error) => {
-                        tracing::error!(%error, "token randomness error");
-                        tonic::Status::internal("internal error")
-                    },
-                }
+        let asked = request.into_inner();
+        let renders = match (asked.renders_pages, asked.tours_pages) {
+            (_, true) => database::queries::analyses::Renders::Tours,
+            (true, false) => database::queries::analyses::Renders::Pages,
+            (false, false) => database::queries::analyses::Renders::Nothing,
+        };
+        let leased = features::analyses::lease(&self.state.database, analyst_id, renders)
+            .await
+            .map_err(|error| match error {
+                features::mcp_tokens::Error::Database(error) => {
+                    crate::grpc::database_status(&error)
+                },
+                features::mcp_tokens::Error::Random(error) => {
+                    tracing::error!(%error, "token randomness error");
+                    tonic::Status::internal("internal error")
+                },
             })?;
         let assignment = match leased {
             features::analyses::LeaseOutcome::QueueEmpty => None,
@@ -394,6 +482,7 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
                     turns_max: features::analyses::TURNS_MAX,
                     renew_every_seconds: seconds(features::analyses::RENEW_EVERY),
                     run_seconds_max: seconds(features::analyses::RUN_MAX - REPORT_MARGIN),
+                    design: assignment.subject.map(proto_subject),
                 })
             },
         };
@@ -421,6 +510,7 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         let (metadata, _, req) = request.into_parts();
         let claim = self.claim(&metadata, &req.claim).await?;
         let usage = parse_usage(req.usage)?;
+        let rendering = req.rendering.map(parse_rendering).transpose()?.unwrap_or_default();
         let Some(reader) = self.state.signal_reader.as_deref() else {
             return Err(tonic::Status::unavailable("this server reads no signals"));
         };
@@ -429,9 +519,13 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             cipher: &self.state.cipher,
             reader,
         };
-        let outcome = features::analyses::complete(garimpo, claim, usage, req.result_json)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+        let integrations =
+            self.state.integrations.as_ref().map(|source| source.on(&self.state.database));
+        let sources = features::analyses::verify::Sources { garimpo, integrations };
+        let outcome =
+            features::analyses::complete(sources, claim, usage, req.result_json, rendering)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
         let (held, state) = ended(outcome);
         Ok(tonic::Response::new(crate::proto::AnalystServiceCompleteResponse { held, state }))
     }
@@ -451,6 +545,9 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             },
             crate::proto::AnalysisFailure::Timeout => {
                 database::types::analyses::AnalysisFailure::Timeout
+            },
+            crate::proto::AnalysisFailure::PageUnreadable => {
+                database::types::analyses::AnalysisFailure::PageUnreadable
             },
             crate::proto::AnalysisFailure::Unspecified
             | crate::proto::AnalysisFailure::LeaseExpired
@@ -533,12 +630,24 @@ fn parse_ask(
         (crate::proto::AnalysisKind::Observe, Some(_)) => {
             Err(invalid("finding_fingerprint", "only an investigation explains a finding"))
         },
-        (crate::proto::AnalysisKind::Suggest, _) => Err(invalid("kind", "is run by a loop")),
+        (crate::proto::AnalysisKind::Suggest | crate::proto::AnalysisKind::Revise, _) => {
+            Err(invalid("kind", "is run by a loop"))
+        },
         (crate::proto::AnalysisKind::Unspecified, _) => Err(invalid("kind", "must be given")),
     }
 }
 
 impl ProjectAnalysis {
+    async fn authorize(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<(), tonic::Status> {
+        let token = crate::grpc::audited::bearer_token(metadata)
+            .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
+        crate::grpc::admin::full_session(&self.state.database, &token).await?;
+        Ok(())
+    }
+
     async fn write<R, F, Fut>(
         &self,
         metadata: &tonic::metadata::MetadataMap,
@@ -560,18 +669,22 @@ impl ProjectAnalysis {
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
-    const LIST_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LIST_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const SET_ANALYSIS_ENABLED_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REQUEST_ANALYSIS_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const TRY_PROBE_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const ACCEPT_PROBE_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const REJECT_PROBE_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const GET_ANALYST_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const FILE_ANALYST_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const DISMISS_ANALYST_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(3);
 
     async fn list(
         &self,
         request: tonic::Request<crate::grpc::whole::public::ProjectAnalysisServiceListRequest>,
     ) -> Result<tonic::Response<crate::proto::ProjectAnalysisServiceListResponse>, tonic::Status>
     {
-        let token = crate::grpc::audited::bearer_token(request.metadata())
-            .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
-        crate::grpc::admin::full_session(&self.state.database, &token).await?;
+        self.authorize(request.metadata()).await?;
         let req = request.into_inner();
         let lookup = parse_project(&req.project_public_id)?;
         let limit =
@@ -598,6 +711,28 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
                 .iter()
                 .map(|analysis| proto_analysis(analysis, &overview.results))
                 .collect(),
+            open_probes: overview
+                .proposals
+                .iter()
+                .map(|charted| {
+                    let points = charted.points_json.as_ref();
+                    crate::grpc::reviews::proto_proposal(&charted.proposal, points, &overview.links)
+                })
+                .collect(),
+            insights: overview
+                .insights
+                .iter()
+                .map(|ranked| {
+                    let around = crate::grpc::reviews::Around {
+                        links: &overview.links,
+                        similar_dismissed: ranked.similar_dismissed,
+                        ..crate::grpc::reviews::Around::default()
+                    };
+                    crate::grpc::reviews::proto_insight(&ranked.cited, around)
+                })
+                .collect(),
+            runner_online: overview.runner_is_online(),
+            runner_last_seen_at: overview.runner_last_seen_at.map(crate::grpc::timestamp),
         }))
     }
 
@@ -675,6 +810,182 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
                     Err(tonic::Status::resource_exhausted(budget_message(spent)))
                 },
             }
+        })
+        .await
+    }
+
+    async fn try_probe(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::TryProbeRequest>,
+    ) -> Result<tonic::Response<crate::proto::TryProbeResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "proposal_public_id": req.proposal_public_id,
+            "query": req.query,
+            "threshold": crate::grpc::observability::threshold_audit(req.threshold.as_ref()),
+            "window_seconds": req.window_seconds,
+        });
+        self.write(&metadata, "TryProbe", &audit_body, || async {
+            let id =
+                crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
+            let edited =
+                crate::grpc::reviews::parse_edited(&req.query, req.threshold, req.window_seconds)?;
+            let Some(reader) = self.state.signal_reader.as_deref() else {
+                return Err(tonic::Status::unavailable("this server reads no signals"));
+            };
+            let garimpo = features::signals::Garimpo {
+                pool: &self.state.database,
+                cipher: &self.state.cipher,
+                reader,
+            };
+            let outcome = features::analyses::review::try_probe(garimpo, id, edited)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            crate::grpc::reviews::tried(outcome)
+        })
+        .await
+    }
+
+    async fn accept_probe(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AcceptProbeRequest>,
+    ) -> Result<tonic::Response<crate::proto::AcceptProbeResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "proposal_public_id": req.proposal_public_id,
+            "name": req.name,
+            "query": req.query,
+            "threshold": crate::grpc::observability::threshold_audit(req.threshold.as_ref()),
+            "window_seconds": req.window_seconds,
+            "severity": req.severity.as_str_name(),
+        });
+        self.write(&metadata, "AcceptProbe", &audit_body, || async {
+            let id =
+                crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
+            let name: database::types::sentinel::SentinelProbeName =
+                req.name.trim().parse().map_err(|error| invalid("name", error))?;
+            let severity = crate::grpc::observability::parse_severity(req.severity)?;
+            let edited =
+                crate::grpc::reviews::parse_edited(&req.query, req.threshold, req.window_seconds)?;
+            let outcome = features::analyses::review::accept_probe(
+                &self.state.database,
+                id,
+                name,
+                severity,
+                edited,
+            )
+            .await
+            .map_err(|error| crate::grpc::reviews::accept_error(&error))?;
+            crate::grpc::reviews::accepted(outcome)
+        })
+        .await
+    }
+
+    async fn reject_probe(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RejectProbeRequest>,
+    ) -> Result<tonic::Response<crate::proto::RejectProbeResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "proposal_public_id": req.proposal_public_id,
+            "reason": req.reason,
+        });
+        self.write(&metadata, "RejectProbe", &audit_body, || async {
+            let id =
+                crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
+            let reason = crate::grpc::reviews::prose("reason", &req.reason)?;
+            let outcome =
+                features::analyses::review::reject_probe(&self.state.database, id, reason)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+            crate::grpc::reviews::rejected(outcome)
+        })
+        .await
+    }
+
+    async fn get_analyst_insight(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetAnalystInsightRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetAnalystInsightResponse>, tonic::Status> {
+        self.authorize(request.metadata()).await?;
+        let id = request.into_inner().insight_public_id;
+        let id = crate::grpc::domain::parse_uuid("insight_public_id", &id)?;
+        let outcome = features::analyses::review::insight(&self.state.database, id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let features::analyses::review::InsightOutcome::Found {
+            detail,
+            similar_dismissed,
+            links,
+            at,
+        } = outcome
+        else {
+            return Err(crate::grpc::reviews::insight_not_found());
+        };
+        let opener = self.state.issue_opener.as_deref();
+        let base_url = opener
+            .and_then(features::insights::IssueOpener::details_base_url)
+            .map(|base| base.trim_end_matches('/'));
+        let shown = crate::grpc::reviews::Shown {
+            detail: &detail,
+            similar_dismissed,
+            links: &links,
+            at,
+            base_url,
+            can_file: opener.is_some(),
+        };
+        Ok(tonic::Response::new(crate::grpc::reviews::proto_detail(&shown)))
+    }
+
+    async fn file_analyst_insight(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::FileAnalystInsightRequest>,
+    ) -> Result<tonic::Response<crate::proto::FileAnalystInsightResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "insight_public_id": req.insight_public_id,
+            "option": req.option,
+            "issue_title": req.issue_title,
+            "issue_body": req.issue_body,
+        });
+        self.write(&metadata, "FileAnalystInsight", &audit_body, || async {
+            let id = crate::grpc::domain::parse_uuid("insight_public_id", &req.insight_public_id)?;
+            let option = req
+                .option
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|error| invalid("option", error))?;
+            let draft = features::loops::brief::Draft::parse(&req.issue_title, &req.issue_body)
+                .map_err(|error| invalid("issue", error))?;
+            let opener = self.state.issue_opener.as_deref();
+            let outcome =
+                features::analyses::review::file(&self.state.database, opener, id, option, &draft)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+            crate::grpc::reviews::filed(outcome)
+        })
+        .await
+    }
+
+    async fn dismiss_analyst_insight(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::DismissAnalystInsightRequest>,
+    ) -> Result<tonic::Response<crate::proto::DismissAnalystInsightResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "insight_public_id": req.insight_public_id,
+            "dismissal": req.dismissal.as_str_name(),
+            "note": req.note,
+        });
+        self.write(&metadata, "DismissAnalystInsight", &audit_body, || async {
+            let id = crate::grpc::domain::parse_uuid("insight_public_id", &req.insight_public_id)?;
+            let (dismissal, note) =
+                crate::grpc::reviews::parse_dismiss(req.dismissal, req.note.as_deref())?;
+            let outcome =
+                features::analyses::review::dismiss(&self.state.database, id, dismissal, note)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+            crate::grpc::reviews::dismissed(outcome)
         })
         .await
     }

@@ -61,6 +61,7 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | **Implemented** |
 | 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds | **Implemented** |
 | 5 | #533 | Mutation runs on the desktop batch lane | **Implemented** |
+| 6 | #609 | Budgets on shared nodes: memory, pressure and a limit per node | **Implemented** |
 
 After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
@@ -252,6 +253,10 @@ strategy:
      headroom data. The worker also discards measurements after 10 seconds without
      progress. It reports expired handlers separately when a fresh snapshot contains
      only handlers that finished before the build window.
+   - Scans run on Tokio's blocking pool, one at a time, so a slow scan doesn't delay socket
+     reads or shutdown signals. If a scan panics, the observer logs a warning, drops its
+     handler history and scans again on the next tick. The last snapshot stays readable until
+     it is 10 seconds old. If the first scan panics, there is no snapshot until one succeeds.
    - **Accuracy:** Matches Tier 2 on Linux — peak memory within **~5–10%** for workloads
      lasting >= 150 ms (exact to the page for single-process spikes via `VmHWM`); CPU time
      within one sample tick (**<= 150 ms**, **< 2%** on builds >= 10 s).
@@ -321,7 +326,8 @@ Every job has a computed expected size for its `(project_id, job_name, required_
     tick, **< 0.1% of one core**; ~0.03 ms per tick when reading cgroups).
   - macOS: `ps` every 500 ms (~2–3 ms per tick, **~0.5% of one core**).
 - **Cross-pod Nix daemon observer sidecar (`observe-nix-daemon`):**
-  - Runs on a single-threaded Tokio runtime (`1` thread): measured **~7.5 MiB VmRSS**
+  - Runs on a single-threaded Tokio runtime plus one blocking thread for scans
+    (`2` threads): measured **~7.5 MiB VmRSS**
     (**~5.3 MiB PSS**, **~0.6 MiB private anonymous**) and **< 10 millicores** CPU
     (`16 MiB` / `10m` Kubernetes request, `64 MiB` / `100m` limit).
   - Worker polls the observer over Unix domain socket once per heartbeat and every 1 s
@@ -746,10 +752,11 @@ host's Nix daemon and its operator's budget.
 
 ### 7. Tests
 
-`nixosWorkstationShare` and `nixosWorkstationSteps` boot a VM with the real worker, real Nix builds
-and a fake control plane. They cover the CPU share, priorities, the memory limit, confinement, both
-budgets, one shed job under memory pressure, a game that stops every job within 20 seconds, and
-pauses. The macOS module is evaluated and its scripts run on Linux; its launchd daemon needs a Mac.
+`nixosWorkstationShare`, `nixosWorkstationSteps` and `nixosWorkstationStops` boot a VM with the real
+worker, real Nix builds and a fake control plane. They cover the CPU share, priorities, the memory
+limit, confinement, both budgets, one shed job under memory pressure, a game that stops every job
+within 20 seconds, and pauses. The macOS module is evaluated and its scripts run on Linux; its
+launchd daemon needs a Mac.
 
 ---
 
@@ -801,3 +808,53 @@ resume. The shard of a night that is stopped or missed waits for the next pass.
 `nixosWorkstationBatch` boots a VM with the real worker, a private registry and a fake control plane.
 It covers the confinement, the image download, the limits, the budget, a game that stops a run which
 keeps its results, a run out of memory, and that no container outlives the worker.
+
+---
+
+## Step 6 (#609 — Implemented): Budgets on Shared Nodes
+
+On 2026-12-23, `homelab-2` leased by a budget of 12 cores and 12 GiB. The builds stayed within it.
+Still, after 20 minutes the node had 1 GiB of memory available, the root disk was 100% busy reading
+page cache back, and the load went from 30 to 624. Two things were missing.
+
+### 1. The Node's Own Signals
+
+The server's rules look at the budget and at the memory that is available. They don't see that a node
+is already short of page cache or waits for its disk. So a server worker that leases by budget now
+reads the same signals as a workstation, with the [same steps](#2-steps-under-pressure): it first takes
+no new job, then gives back one job at a time.
+
+- **Where the numbers come from:** `/proc/meminfo` and `/proc/pressure`. Neither is namespaced, so the
+  worker's pod sees the whole node. The Nix daemon observer only knows its own pod.
+- **The CPU of the whole node:** `some avg10` of `/proc/pressure/cpu`, CI included. A workstation
+  leaves CI out, because there only the owner's programs matter.
+- **Not the disk's size:** a server's disk can be 80% full every day. `diskUsedPercent` would then hold
+  the worker forever. The gate and the garbage collection still look at it.
+- **The floor moves the limits:** a hold starts at least 2048 MiB above `budget_memory_floor_mib`, so
+  the worker stops on its own before the server's floor does. The heartbeat's answer carries the
+  floor.
+- **Only by budget:** with fixed slots the worker ignores these signals, so `--fixed-slots` is still a
+  full way back. The worker learns it from the next heartbeat, within 10 seconds.
+- **Unreadable signals count as pressure.** A kernel without PSI can't lease by budget at all: the
+  worker reports `supports_budget_leasing = false`.
+
+### 2. The Largest Budget That a Node Can Spare
+
+The worker reports a limit in each heartbeat (`budget_limit`): what the node can allocate minus the
+requests of all pods that run no builds. [worker.md](../worker.md#size-a-budget-for-a-shared-node) says
+how to work it out.
+
+- `UpdateWorker` refuses a budget above it, and `workers_budget_within_limit` in Postgres makes sure
+  that no worker leases by one.
+- If the reported limit falls below the budget in use, that same heartbeat switches the worker to fixed
+  slots. The budget stays as saved. Only an operator turns it on again.
+- The limit is configuration and not read from the Kubernetes API. The worker would need to list every
+  pod in the cluster, and it runs code from pull requests.
+- A workstation has no limit: its owner sets the budgets themselves.
+
+### 3. Tests
+
+`worker/src/node.rs` simulates a node on a fake `/proc`: jobs that use memory, other pods that take
+more, and a disk that gets busy. New leases stop above the floor, and start again after a minute without
+pressure. An end-to-end test runs the real worker against the real server with a memory limit that no
+machine meets.

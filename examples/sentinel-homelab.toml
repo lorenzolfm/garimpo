@@ -1,36 +1,43 @@
 [sentinel]
 default_repo = "lorenzolfm/homelab"
 default_evidence = "templates"
+default_visibility = "private"
 grafana_url = "https://grafana.lorenzo.sh"
 garimpo_url = "https://garimpo.lorenzo.sh"
 min_severity = "warning"
-max_opened_per_sweep = 3
-max_opened_per_day = 10
-max_comments_per_sweep = 5
+max_suggestions_per_hour = 5
+max_suggestions_per_day = 20
+max_suggestions_per_repo_per_hour = 3
+max_suggestions_per_repo_per_day = 10
 max_model_calls_per_day = 20
 recurrence_after_hours = 24
+withdraw_after_hours = 1
 
 [[route]]
 subjects = ["garimpo", "garimpo-*"]
 repo = "lorenzolfm/garimpo"
+visibility = "public"
 labels = ["ops"]
 evidence = "templates"
 
 [[route]]
 subjects = ["elo", "elo-*"]
 repo = "lorenzolfm/elo"
+visibility = "public"
 labels = ["ops"]
 evidence = "templates"
 
 [[route]]
 subjects = ["serialmint", "serialmint-*"]
 repo = "lorenzolfm/serialmint"
+visibility = "public"
 labels = ["ops"]
 evidence = "templates"
 
 [[route]]
 subjects = ["lune", "lune-*"]
 repo = "lorenzolfm/lune"
+visibility = "public"
 labels = ["ops"]
 evidence = "templates"
 
@@ -46,12 +53,41 @@ repo = "lorenzolfm/despesas"
 labels = ["ops"]
 evidence = "templates"
 
+[[route]]
+subjects = ["palheiro", "palheiro-*"]
+repo = "lorenzolfm/palheiro"
+labels = ["ops"]
+evidence = "templates"
+
 [[alert_probe]]
 name = "grafana-alerts"
-min_active_minutes = 30
+min_active_minutes = 15
 identity_labels = ["alertname", "instance"]
 subject_labels = ["service_name", "app", "container", "component", "alertname"]
 default_severity = "warning"
+
+[alert_probe.exclude]
+alertname = [
+  "Argo CD application is out of sync",
+  "Argo CD application is unhealthy",
+  "Node available memory is below 10%",
+  "Node reports DiskPressure and is evicting pods",
+  "Node reports MemoryPressure and is evicting pods",
+  "Node root filesystem is low on space",
+  "Node root filesystem is nearly full",
+  "Pod is stuck in CreateContainerError",
+  "Public site is unreachable",
+  "Public sites are answering 5xx",
+  "Shared Postgres connections are critical",
+  "Shared Postgres connections are high",
+  "garimpo has no online worker",
+  "garimpo job infrastructure failures",
+  "garimpo jobs queued with none leased",
+  "garimpo outbox failed messages growing",
+  "homelab-2 HDD is low on space",
+  "homelab-2 HDD is nearly full",
+  "homelab-2 disk is close to pod eviction",
+]
 
 [[metric_probe]]
 name = "stuck-containers"
@@ -61,9 +97,9 @@ max by (namespace, workload, container, reason) (
   label_replace(
     label_replace(
       label_replace(
-        min_over_time(kube_pod_container_status_waiting_reason{
+        count_over_time(kube_pod_container_status_waiting_reason{
           reason=~"CrashLoopBackOff|ImagePullBackOff|ErrImagePull|Create.*Error|ContainerCreating"
-        }[30m]),
+        }[30m:1m]),
         "workload", "$1", "pod", "(.+)"
       ),
       "workload", "$1", "pod", "(.+?)-(?:[^aeiou013-]{5}|[0-9]+)"
@@ -72,12 +108,12 @@ max by (namespace, workload, container, reason) (
   )
 )
 '''
-op = ">"
-threshold = 0
+op = ">="
+threshold = 20
 identity_labels = ["namespace", "workload", "container", "reason"]
 subject_label = "workload"
 severity = "warning"
-title = "stuck in {reason} for at least 30 minutes"
+title = "stuck in {reason} for {value} of the last 30 minutes"
 runbook = """
 kubectl -n <namespace> get pods -l app=<workload>
 kubectl -n <namespace> describe pod <pod>   # Events: image pull, mounts, secrets, quotas
@@ -91,7 +127,7 @@ sum by (namespace, workload, container) (
   label_replace(
     label_replace(
       label_replace(
-        increase(kube_pod_container_status_restarts_total[1h]),
+        floor(increase(kube_pod_container_status_restarts_total[1h])),
         "workload", "$1", "pod", "(.+)"
       ),
       "workload", "$1", "pod", "(.+?)-(?:[^aeiou013-]{5}|[0-9]+)"
@@ -117,7 +153,18 @@ sum by (namespace, workload, container) (
   label_replace(
     label_replace(
       label_replace(
-        increase(container_oom_events_total{container!=""}[1h]),
+        (
+          max by (namespace, pod, container) (
+            floor(increase(container_oom_events_total{container!=""}[1h]))
+          ) > 0
+        )
+        or (
+          max by (namespace, pod, container) (
+            floor(increase(kube_pod_container_status_restarts_total[1h]))
+          ) > 0
+          and on (namespace, pod, container)
+          kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} > 0
+        ),
         "workload", "$1", "pod", "(.+)"
       ),
       "workload", "$1", "pod", "(.+?)-(?:[^aeiou013-]{5}|[0-9]+)"
@@ -230,18 +277,21 @@ label_replace(
     clamp_min(
       garimpo_jobs_completed_total{
         job="garimpo/garimpo",
-        job_state=~"worker_lost|timed_out|crashed"
+        job_state=~"worker_lost|timed_out|crashed",
+        job_retried=""
       }
       - (
         last_over_time(
           garimpo_jobs_completed_total{
             job="garimpo/garimpo",
-            job_state=~"worker_lost|timed_out|crashed"
+            job_state=~"worker_lost|timed_out|crashed",
+            job_retried=""
           }[2h] offset 1h
         )
         or garimpo_jobs_completed_total{
           job="garimpo/garimpo",
-          job_state=~"worker_lost|timed_out|crashed"
+          job_state=~"worker_lost|timed_out|crashed",
+          job_retried=""
         } * 0
       ),
       0
@@ -258,10 +308,564 @@ title = "{value} {project_slug} jobs ended in {job_state} in the last hour"
 runbook = """
 Inspect failed jobs in garimpo for lease loss, runner crashes, or timeouts."""
 
+[[metric_probe]]
+name = "pods-pending"
+datasource_uid = "mimir"
+promql = '''
+count by (namespace, workload) (
+  label_replace(
+    label_replace(
+      label_replace(
+        min_over_time(kube_pod_status_phase{phase="Pending"}[15m]) > 0
+        and count_over_time(kube_pod_status_phase{phase="Pending"}[30m] offset 15m) > 0
+        unless on (namespace, pod) kube_pod_container_status_waiting_reason{
+          reason=~"CrashLoopBackOff|ImagePullBackOff|ErrImagePull|Create.*Error|ContainerCreating"
+        } > 0,
+        "workload", "$1", "pod", "(.+)"
+      ),
+      "workload", "$1", "pod", "(.+?)-(?:[^aeiou013-]{5}|[0-9]+)"
+    ),
+    "workload", "$1", "pod", "(.+?)-(?:[^aeiou013-]{7,10}|[0-9]{8,})-[^aeiou013-]{5}"
+  )
+)'''
+op = ">"
+threshold = 0
+identity_labels = ["namespace", "workload"]
+subject_label = "workload"
+severity = "warning"
+title = "{value} pods have been pending for at least 15 minutes"
+runbook = """
+kubectl -n <namespace> describe pod <pod>   # Events: unschedulable? which resource or node?
+Free the resource it asks for, or lower its requests."""
+
+[[metric_probe]]
+name = "node-disk-low"
+datasource_uid = "mimir"
+promql = '''
+round(
+  min by (node, mountpoint) (
+    100 * node_filesystem_avail_bytes{job="node-exporter", mountpoint=~"/|/mnt/hdd"}
+    / node_filesystem_size_bytes{job="node-exporter", mountpoint=~"/|/mnt/hdd"}
+  ),
+  0.1
+)'''
+op = "<"
+threshold = 18
+identity_labels = ["node", "mountpoint"]
+subject_label = "node"
+severity = "critical"
+title = "{value}% of {mountpoint} is free on {node}"
+runbook = """
+Below 15% free on / the kubelet deletes images and evicts pods.
+Find what grew: `du -xhd1 /mnt/data /var/lib /nix` on the node. The CI store is the usual cause.
+Collect old Nix roots, prune images, or move data to /mnt/hdd."""
+
+[[metric_probe]]
+name = "node-disk-filling"
+datasource_uid = "mimir"
+promql = '''
+round(
+  min by (node, mountpoint) (
+    clamp_min(
+      node_filesystem_avail_bytes{job="node-exporter", mountpoint="/"}
+      - 0.15 * node_filesystem_size_bytes{job="node-exporter", mountpoint="/"}
+      or node_filesystem_avail_bytes{job="node-exporter", mountpoint="/mnt/hdd"},
+      0
+    )
+    / (
+      -deriv(node_filesystem_avail_bytes{job="node-exporter", mountpoint=~"/|/mnt/hdd"}[6h])
+      > 0
+    )
+  ) / 3600,
+  0.1
+)'''
+op = "<"
+threshold = 24
+identity_labels = ["node", "mountpoint"]
+subject_label = "node"
+severity = "warning"
+title = "{mountpoint} on {node} fills up in {value} hours at the pace of the last 6"
+runbook = """
+Full means 15% free on /, where the kubelet starts to evict pods, and no space left on /mnt/hdd.
+Find what grows: `du -xhd1 /mnt/data /var/lib /nix` on the node, twice, some minutes apart."""
+
+[[metric_probe]]
+name = "node-pressure"
+datasource_uid = "mimir"
+promql = '''
+max by (node, condition) (
+  max_over_time(kube_node_status_condition{
+    condition=~"DiskPressure|MemoryPressure|PIDPressure", status="true"
+  }[10m])
+)'''
+op = ">"
+threshold = 0
+identity_labels = ["node", "condition"]
+subject_label = "node"
+severity = "critical"
+title = "{node} reports {condition} and evicts pods"
+runbook = """
+kubectl describe node <node>   # Conditions and Events: which signal crossed its threshold?
+kubectl get pods -A --field-selector=status.phase=Failed   # what it evicted
+Free the resource first. Evicted pods come back when the condition clears."""
+
+[[metric_probe]]
+name = "node-memory-low"
+datasource_uid = "mimir"
+promql = '''
+round(
+  max by (node) (
+    max_over_time(
+      (
+        100 * node_memory_MemAvailable_bytes{job="node-exporter"}
+        / node_memory_MemTotal_bytes{job="node-exporter"}
+      )[10m:1m]
+    )
+  ),
+  0.1
+)'''
+op = "<"
+threshold = 10
+identity_labels = ["node"]
+subject_label = "node"
+severity = "warning"
+title = "{node} has had at most {value}% of its memory available for 10 minutes"
+runbook = """
+kubectl top pods -A --sort-by=memory | head
+Compare with what CI jobs were running. Lower a limit or move the job before pods get evicted."""
+
+[[metric_probe]]
+name = "argocd-out-of-sync"
+datasource_uid = "mimir"
+promql = '''
+count_over_time(
+  (max by (name) (argocd_app_info{job="argocd", sync_status!="Synced"}))[20m:1m]
+)'''
+op = ">="
+threshold = 20
+identity_labels = ["name"]
+subject_label = "name"
+severity = "warning"
+title = "Argo CD application {name} has been out of sync for at least 20 minutes"
+runbook = """
+argocd app diff <name>; argocd app get <name>   # which resource differs, and the last sync error
+A failed sync hook or an invalid manifest keeps the old version running."""
+
+[[metric_probe]]
+name = "argocd-unhealthy"
+datasource_uid = "mimir"
+promql = '''
+count_over_time(
+  (
+    max by (name) (argocd_app_info{
+      job="argocd", name!="root", health_status=~"Degraded|Missing|Unknown"
+    })
+  )[15m:1m]
+)'''
+op = ">="
+threshold = 15
+identity_labels = ["name"]
+subject_label = "name"
+severity = "warning"
+title = "Argo CD application {name} has been unhealthy for at least 15 minutes"
+runbook = """
+argocd app get <name>   # the resource that is Degraded or Missing
+kubectl -n <namespace> describe <kind> <resource>, then the logs of its pods."""
+
+[[metric_probe]]
+name = "postgres-connections"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  round(
+    min_over_time(
+      (
+        100 * sum(pg_stat_database_numbackends{job="postgres"})
+        / max(pg_engine_settings_max_connections{job="postgres-engine"})
+      )[5m:1m]
+    )
+  ),
+  "service", "postgres", "", ""
+)'''
+op = ">="
+threshold = 80
+identity_labels = ["service"]
+subject_label = "service"
+severity = "critical"
+title = "{value}% of the shared Postgres connections are in use"
+runbook = """
+SELECT datname, state, count(*) FROM pg_stat_activity GROUP BY 1, 2 ORDER BY 3 DESC;
+Lower the pool of the app that holds most of them, or restart it if they leak."""
+
+[[metric_probe]]
+name = "postgres-growth"
+datasource_uid = "mimir"
+promql = '''
+round(
+  max by (datname) (
+    delta(pg_database_size_bytes{job="postgres"}[1d])
+  ) / 1024 ^ 3,
+  0.1
+)'''
+op = ">="
+threshold = 5
+identity_labels = ["datname"]
+subject_label = "datname"
+severity = "warning"
+title = "database {datname} grew by {value} GiB in a day"
+runbook = """
+SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class
+  WHERE relkind = 'r' ORDER BY pg_total_relation_size(oid) DESC LIMIT 10;
+Check the retention of the table that grew."""
+
+[[metric_probe]]
+name = "database-conflicts"
+datasource_uid = "loki"
+logql = '''
+sum by (service_name) (
+  count_over_time(
+    {namespace="default", app!="postgres"}
+      |= "ERROR"
+      |~ "could not serialize access|due to lock timeout|deadlock detected"
+      [15m]
+  )
+)'''
+op = ">"
+threshold = 0
+identity_labels = ["service_name"]
+subject_label = "service_name"
+severity = "warning"
+title = "{value} database conflicts or lock timeouts reached clients in 15 minutes"
+runbook = """
+The app gave up on a transaction that another one blocked or changed, and its client got an error.
+Find the request in the log line. Retry the whole transaction, or make it shorter.
+A lock timeout means that one transaction held a lock too long."""
+
+[[metric_probe]]
+name = "http-server-errors"
+datasource_uid = "mimir"
+promql = '''
+round(
+  100 * (
+    sum by (service) (
+      label_replace(
+        clamp_min(
+          http_server_request_duration_seconds_count{
+            http_response_status_code=~"5..", http_route!~"/healthz|/readyz"
+          }
+          - (
+            last_over_time(
+              http_server_request_duration_seconds_count{
+                http_response_status_code=~"5..", http_route!~"/healthz|/readyz"
+              }[1h] offset 15m
+            )
+            or http_server_request_duration_seconds_count{
+              http_response_status_code=~"5..", http_route!~"/healthz|/readyz"
+            } * 0
+          ),
+          0
+        ),
+        "service", "$1", "job", "(?:[^/]+/)?(.+)"
+      )
+    ) >= 5
+  )
+  / sum by (service) (
+    label_replace(
+      clamp_min(
+        http_server_request_duration_seconds_count{http_route!~"/healthz|/readyz"}
+        - (
+          last_over_time(
+            http_server_request_duration_seconds_count{
+              http_route!~"/healthz|/readyz"
+            }[1h] offset 15m
+          )
+          or http_server_request_duration_seconds_count{http_route!~"/healthz|/readyz"} * 0
+        ),
+        0
+      ),
+      "service", "$1", "job", "(?:[^/]+/)?(.+)"
+    )
+  ),
+  0.1
+)'''
+op = ">="
+threshold = 5
+identity_labels = ["service"]
+subject_label = "service"
+severity = "warning"
+title = "{value}% of HTTP requests failed with a 5xx in 15 minutes"
+runbook = """
+Group http_server_request_duration_seconds_count by http_route to find the route,
+then read the app's error lines and traces of that time."""
+
+[[metric_probe]]
+name = "public-site-unreachable"
+datasource_uid = "loki"
+logql = '''
+sum by (origin) (
+  count_over_time(
+    {namespace="default", app="cloudflared"}
+      |= "Unable to reach the origin service"
+      | regexp `originService=https?://(?P<origin>[^.:/\s]+)`
+      | origin != ""
+      | origin != "btcpayserver"
+      [15m]
+  )
+)'''
+op = ">="
+threshold = 10
+identity_labels = ["origin"]
+subject_label = "origin"
+severity = "critical"
+title = "the public site can't be reached ({value} failed requests in 15 minutes)"
+runbook = """
+kubectl -n default get pods,endpoints -l app=<origin>   # is a pod ready behind the service?
+kubectl -n default logs deploy/<origin> --previous"""
+
+[[metric_probe]]
+name = "public-sites-server-errors"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  round(
+    sum(increase(
+      cloudflared_tunnel_response_by_code{job="cloudflared", status_code=~"5.."}[15m]
+    ))
+  ),
+  "service", "cloudflared", "", ""
+)'''
+op = ">="
+threshold = 20
+identity_labels = ["service"]
+subject_label = "service"
+severity = "warning"
+title = "the public sites answered {value} requests with a 5xx in 15 minutes"
+runbook = """
+The tunnel doesn't say which site. Compare http-server-errors and public-site-unreachable,
+then the cloudflared logs of that time."""
+
+[[metric_probe]]
+name = "garimpo-job-overrunning"
+datasource_uid = "mimir"
+promql = '''
+round(
+  max by (project_slug, check_name) (
+    garimpo_job_running_duration_seconds{job="garimpo/garimpo"}
+  )
+  / max by (project_slug, check_name) (
+    garimpo_job_running_p95_seconds{job="garimpo/garimpo"}
+  ),
+  0.1
+)'''
+op = ">="
+threshold = 3
+identity_labels = ["project_slug", "check_name"]
+subject_label = "project_slug"
+severity = "warning"
+title = "{check_name} has run for {value} times its usual longest"
+runbook = """
+The usual longest is the p95 of the last 100 uncached successes in 30 days.
+Open the run and read the last log lines. Cancel it if it hangs: it holds a worker slot."""
+
+[[metric_probe]]
+name = "garimpo-queue-wait"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  floor(
+    max by (project_slug) (
+      garimpo_job_queued_oldest_seconds{job="garimpo/garimpo", job_lane="build"}
+    ) / 60
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">="
+threshold = 60
+identity_labels = ["project_slug"]
+subject_label = "service"
+severity = "warning"
+title = "a job of {project_slug} has waited {value} minutes for a worker"
+runbook = """
+/machines shows which workers are online, gated or full. A job that needs a label or an
+architecture that only one machine has waits until that machine is back."""
+
+[[metric_probe]]
+name = "garimpo-deploy-waiting"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  floor(
+    max by (project_slug) (
+      garimpo_job_queued_oldest_seconds{job="garimpo/garimpo", job_lane="deploy"}
+    ) / 60
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">="
+threshold = 10
+identity_labels = ["project_slug"]
+subject_label = "service"
+severity = "warning"
+title = "a deploy of {project_slug} has waited {value} minutes behind other deploys"
+runbook = """
+One worker runs all deploys, one at a time. Find the deploy that runs now and why it is slow:
+it probably builds something that an earlier job should have built and cached."""
+
+[[metric_probe]]
+name = "garimpo-deploy-slow"
+datasource_uid = "mimir"
+promql = '''
+floor(
+  max by (project_slug, check_name) (
+    garimpo_deploy_last_duration_seconds{job="garimpo/garimpo"}
+  ) / 60
+)'''
+op = ">="
+threshold = 10
+identity_labels = ["project_slug", "check_name"]
+subject_label = "project_slug"
+severity = "warning"
+title = "the last {check_name} took {value} minutes"
+runbook = """
+Every other project's deploy waits meanwhile. Look for builds and downloads in the step's log.
+Build and cache them in an earlier job."""
+
+[[metric_probe]]
+name = "garimpo-deploy-failed"
+datasource_uid = "mimir"
+promql = '''
+max by (project_slug, check_name) (
+  garimpo_deploy_last_failed{job="garimpo/garimpo"}
+)'''
+op = ">"
+threshold = 0
+identity_labels = ["project_slug", "check_name"]
+subject_label = "project_slug"
+severity = "critical"
+title = "the last {check_name} of the default branch failed"
+runbook = """
+What was merged isn't live. Read the step's log. Rerun it after a network failure,
+and fix or revert the commit otherwise."""
+
+[[metric_probe]]
+name = "garimpo-network-failures"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  sum(
+    max by (project_slug) (garimpo_job_network_failures{job="garimpo/garimpo"})
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">="
+threshold = 3
+identity_labels = ["service"]
+subject_label = "service"
+severity = "warning"
+title = "{value} jobs failed on the network in the last day"
+runbook = """
+Read their logs for the host: GitHub, a registry or a cache. Check its status page, then the
+network of the worker. A step that calls GitHub should retry timeouts and 5xx answers."""
+
+[[metric_probe]]
+name = "garimpo-schedule-failing"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  max by (project_slug, job_kind) (
+    garimpo_schedule_failing_slots{job="garimpo/garimpo"}
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">="
+threshold = 1
+identity_labels = ["project_slug", "job_kind"]
+subject_label = "service"
+severity = "warning"
+title = "{value} {job_kind} slots of {project_slug} in a row failed or didn't run"
+runbook = """
+/schedules shows each slot and its run. Read the run's end: a lost worker, a timeout or a
+missing image. A missed slot had no worker for its whole window."""
+
+[[metric_probe]]
+name = "garimpo-worker-offline"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  floor(
+    max by (worker_name) (
+      garimpo_worker_unavailable_seconds{
+        job="garimpo/garimpo", worker_status="offline", worker_name=~"homelab-.+"
+      } / 60 >= 15
+      or garimpo_worker_unavailable_seconds{
+        job="garimpo/garimpo", worker_status="offline", worker_name!~"homelab-.+"
+      } / 60 >= 4320
+    )
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">"
+threshold = 0
+identity_labels = ["worker_name"]
+subject_label = "service"
+severity = "warning"
+title = "worker {worker_name} has been offline for {value} minutes"
+runbook = """
+The homelab workers are always on, so 15 minutes count. A workstation may be off for three days.
+Read the logs of garimpo-worker on that machine. Revoke the worker if the machine is gone."""
+
+[[metric_probe]]
+name = "garimpo-worker-held-back"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  floor(
+    max by (worker_name, worker_gate) (
+      garimpo_worker_unavailable_seconds{
+        job="garimpo/garimpo", worker_status="gated", worker_gate=~"disk|memory"
+      }
+    ) / 60
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">="
+threshold = 30
+identity_labels = ["worker_name", "worker_gate"]
+subject_label = "service"
+severity = "warning"
+title = "worker {worker_name} has been held back by {worker_gate} for {value} minutes"
+runbook = """
+The worker takes no job until it has room again. Free disk or memory on that machine, or
+lower the gate's limit if it is too strict. Jobs that only it can run wait."""
+
+[[metric_probe]]
+name = "garimpo-worker-build-behind"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  round(
+    max by (worker_name) (
+      garimpo_worker_build_behind_seconds{job="garimpo/garimpo"}
+    ) / 86400,
+    0.1
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">="
+threshold = 2
+identity_labels = ["worker_name"]
+subject_label = "service"
+severity = "warning"
+title = "worker {worker_name} has run an old build for {value} days"
+runbook = """
+Another worker has run a newer build for that long. Update the garimpo input of that machine and
+switch to it, or merge the homelab pull request that moves the worker's image."""
+
 [[log_probe]]
 name = "error-logs"
 datasource_uid = "loki"
 selector = '{namespace="default"}'
+exclude = ["opentelemetry_sdk"]
 window_minutes = 60
 baseline_offset_hours = 24
 min_count = 20

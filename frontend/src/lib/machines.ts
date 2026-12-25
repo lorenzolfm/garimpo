@@ -1,9 +1,24 @@
 import type { StatusTone } from "$lib/components/ui";
+import { assertInvariant, assertNever } from "./invariant.ts";
 
 export type WorkerStatusName = "online" | "gated" | "offline" | "draining" | "revoked" | "unknown";
 
+export type WorkerGateKindName =
+  | "disk"
+  | "inhibit"
+  | "power"
+  | "idle"
+  | "time_window"
+  | "process"
+  | "gpu"
+  | "memory"
+  | "conflict_unit"
+  | "custom"
+  | "pressure"
+  | "unknown";
+
 export type WorkerGateView = {
-  kind: string;
+  kind: WorkerGateKindName;
   reason: string;
   since: string | null;
 };
@@ -23,6 +38,16 @@ export type WorkerBudgetView = {
   memoryMib: number;
   maxJobs: number;
   memoryFloorMib: number;
+};
+
+export type WorkerBudgetLimitView = {
+  coresMillicores: number;
+  memoryMib: number;
+};
+
+export type WorkerBatchLaneView = {
+  maxCpuMillicores: number;
+  maxMemoryMib: number;
 };
 
 export type OwnerBudgetName = "away" | "present" | "suspended";
@@ -45,6 +70,7 @@ export type WorkerView = {
   budget?: WorkerBudgetView | null;
   supportsBudgetLeasing?: boolean;
   ownerBudget?: OwnerBudgetName | null;
+  budgetLimit?: WorkerBudgetLimitView | null;
   codeRule?: CodeRuleView;
   os: string;
   arch: string;
@@ -52,6 +78,7 @@ export type WorkerView = {
   memoryMib: number;
   diskFreeMib: string;
   capabilities: string[];
+  batchLane?: WorkerBatchLaneView | null;
   labels: string[];
   maxConcurrency: number;
   blockedCiSlots?: number;
@@ -67,7 +94,11 @@ export type PairingTokenView = {
   token: string;
   expiresAt: string;
   machineName: string;
+  labels: string[];
 };
+
+export const DEPLOY_WORKER_LABEL = "deploy";
+export type PairingWorkerMode = "standard" | "deploy";
 
 export const WORKER_NAME_SIZE_MAX = 64;
 export const LABEL_SIZE_MAX = 64;
@@ -88,6 +119,7 @@ export type FleetSummary = {
   draining: number;
   paused: number;
   offline: number;
+  deployWorkers: number;
   totalSlots: number;
   readySlots: number;
 };
@@ -167,10 +199,22 @@ export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<st
   return { ok: true, value: items };
 }
 
-export function parseCodeRule(rawKind: string, rawProjects: string): ParseResult<CodeRuleView> {
+export function parseCodeRule(
+  rawKind: string,
+  rawProjects: FormDataEntryValue | null,
+): ParseResult<CodeRuleView> {
   const kind = CODE_RULE_KINDS.find((known) => known === rawKind);
   if (kind === undefined) {
     return { ok: false, problem: "Choose whose code the machine accepts." };
+  }
+  if (rawProjects === null && kind !== "named-projects") {
+    return { ok: true, value: { kind, projects: [] } };
+  }
+  if (typeof rawProjects !== "string") {
+    return {
+      ok: false,
+      problem: "Name the accepted projects, or leave them blank to accept nothing.",
+    };
   }
   if (rawProjects.length > CODE_PROJECTS_INPUT_MAX) {
     return { ok: false, problem: "Accepted projects input is too long." };
@@ -208,6 +252,10 @@ export function formatCodeRule(rule: CodeRuleView): string {
     case "named-projects":
       return rule.projects.length === 0 ? "nothing yet" : `only ${rule.projects.join(", ")}`;
   }
+}
+
+export function isRefuseAllCodeRule(rule: CodeRuleView | undefined): boolean {
+  return rule?.kind === "named-projects" && rule.projects.length === 0;
 }
 
 const SLOTS_RANGE_PROBLEM =
@@ -281,13 +329,13 @@ export function workerStatusTone(status: WorkerStatusName): StatusTone {
   }
 }
 
-export function formatMib(mib: number | string): string {
-  if (typeof mib === "string" && mib.trim().length === 0) {
-    return "—";
+function formatMibOrNull(mib: number | string | null): string | null {
+  if (mib === null || (typeof mib === "string" && mib.trim().length === 0)) {
+    return null;
   }
   const value = typeof mib === "string" ? Number(mib) : mib;
   if (!Number.isFinite(value) || value < 0) {
-    return "—";
+    return null;
   }
   if (value >= 1024) {
     return `${(value / 1024).toFixed(1)} GiB`;
@@ -295,21 +343,76 @@ export function formatMib(mib: number | string): string {
   return `${value} MiB`;
 }
 
-export function formatMillicores(millicores: number | null | undefined): string {
+export function formatMib(mib: number | string): string {
+  return formatMibOrNull(mib) ?? "—";
+}
+
+export function formatCoresPlain(millicores: number | null | undefined): string | null {
   if (
     millicores === null ||
     millicores === undefined ||
     !Number.isFinite(millicores) ||
     millicores < 0
   ) {
-    return "unknown";
+    return null;
   }
-  return `${(millicores / 1000).toFixed(1)}c`;
+  const value = (millicores / 1000).toFixed(1);
+  return `${value} ${value === "1.0" ? "core" : "cores"}`;
+}
+
+export function formatWorkerGateLabel(gate: WorkerGateView): string {
+  switch (gate.kind) {
+    case "idle":
+      return "Paused by owner activity";
+    case "disk":
+      return "Paused for low disk space";
+    case "power":
+      return "Paused on battery power";
+    case "memory":
+      return "Paused for low memory";
+    case "inhibit":
+      return "Paused by host inhibitor";
+    case "time_window":
+      return "Paused outside schedule window";
+    case "process":
+      return "Paused by running process";
+    case "gpu":
+      return "Paused while GPU is busy";
+    case "conflict_unit":
+      return "Paused by conflicting service";
+    case "pressure":
+      return "Paused under host pressure";
+    case "custom":
+    case "unknown":
+      return "Paused by worker gate";
+  }
+}
+
+export function formatExactCores(millicores: number): string {
+  return (millicores / 1000).toLocaleString("en-US", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 3,
+    useGrouping: false,
+  });
+}
+
+export function formatWorkerBatchLane(
+  batchLane: WorkerBatchLaneView | null | undefined,
+): string | null {
+  if (batchLane === null || batchLane === undefined) {
+    return null;
+  }
+  return (
+    `Batch lane: ${formatExactCores(batchLane.maxCpuMillicores)}c · ` +
+    `${batchLane.maxMemoryMib} MiB`
+  );
 }
 
 export type WorkerHeadroomSummary = {
   primary: string;
-  secondary: string | null;
+  diskSummary: string | null;
+  ownerSummary: string | null;
+  reportedSummary: string | null;
   stale: boolean;
   known: boolean;
 };
@@ -319,43 +422,53 @@ export function formatWorkerHeadroom(
   now: Date = new Date(),
 ): WorkerHeadroomSummary {
   if (headroom === null || headroom === undefined) {
-    return { primary: "unknown", secondary: null, stale: false, known: false };
+    return {
+      primary: "No live headroom",
+      diskSummary: null,
+      ownerSummary: null,
+      reportedSummary: null,
+      stale: false,
+      known: false,
+    };
   }
   const age = formatRelativeTime(headroom.reportedAt, now);
   if (headroom.stale) {
     return {
-      primary: "unknown (stale)",
-      secondary: headroom.reportedAt !== null ? `last reported ${age}` : null,
+      primary: "Headroom stale",
+      diskSummary: null,
+      ownerSummary: null,
+      reportedSummary: headroom.reportedAt !== null ? `Last reported ${age}` : null,
       stale: true,
       known: false,
     };
   }
-  const cores =
-    headroom.coresFreeMillicores === null
-      ? "cores unknown"
-      : `${formatMillicores(headroom.coresFreeMillicores)} free`;
-  const mem =
-    headroom.memoryAvailableMib === null
-      ? "mem unknown"
-      : `${formatMib(headroom.memoryAvailableMib)} avail`;
-  const details: string[] = [];
-  if (headroom.rootDiskFreeMib !== null) {
-    details.push(`root ${formatMib(headroom.rootDiskFreeMib)}`);
+  const primaryParts: string[] = [];
+  const coresText = formatCoresPlain(headroom.coresFreeMillicores);
+  if (coresText !== null) {
+    primaryParts.push(`${coresText} free`);
   }
-  if (headroom.nixStoreDiskFreeMib !== null) {
-    details.push(`store ${formatMib(headroom.nixStoreDiskFreeMib)}`);
+  const memory = formatMibOrNull(headroom.memoryAvailableMib);
+  if (memory !== null) {
+    primaryParts.push(`${memory} memory free`);
   }
-  if (headroom.ownerActive !== null) {
-    details.push(headroom.ownerActive ? "owner active" : "owner away");
+  const diskParts: string[] = [];
+  const rootDisk = formatMibOrNull(headroom.rootDiskFreeMib);
+  if (rootDisk !== null) {
+    diskParts.push(`Root disk ${rootDisk} free`);
   }
-  if (headroom.reportedAt !== null) {
-    details.push(age);
+  const nixStore = formatMibOrNull(headroom.nixStoreDiskFreeMib);
+  if (nixStore !== null) {
+    diskParts.push(`Nix store ${nixStore} free`);
   }
+  const ownerSummary =
+    headroom.ownerActive === null ? null : headroom.ownerActive ? "Owner active" : "Owner away";
   return {
-    primary: `${cores} · ${mem}`,
-    secondary: details.length > 0 ? details.join(" · ") : null,
+    primary: primaryParts.length > 0 ? primaryParts.join(", ") : "No live headroom",
+    diskSummary: diskParts.length > 0 ? diskParts.join(", ") : null,
+    ownerSummary,
+    reportedSummary: headroom.reportedAt !== null ? `Reported ${age}` : null,
     stale: false,
-    known: true,
+    known: primaryParts.length > 0,
   };
 }
 
@@ -365,27 +478,54 @@ export function formatWorkerBudget(
   if (worker.budget === null || worker.budget === undefined) {
     return null;
   }
-  const summary =
-    `${formatMillicores(worker.budget.coresMillicores)} · ` +
-    `${formatMib(worker.budget.memoryMib)} · max ${worker.budget.maxJobs} · ` +
-    `floor ${formatMib(worker.budget.memoryFloorMib)}`;
+  const parts: string[] = [];
+  const cores = formatCoresPlain(worker.budget.coresMillicores);
+  if (cores !== null) {
+    parts.push(`up to ${cores}`);
+  }
+  const memory = formatMibOrNull(worker.budget.memoryMib);
+  if (memory !== null) {
+    parts.push(`${memory} memory`);
+  }
+  if (Number.isFinite(worker.budget.maxJobs) && worker.budget.maxJobs > 0) {
+    parts.push(`max ${worker.budget.maxJobs} ${worker.budget.maxJobs === 1 ? "job" : "jobs"}`);
+  }
+  const floor = formatMibOrNull(worker.budget.memoryFloorMib);
+  if (floor !== null) {
+    parts.push(`${floor} floor`);
+  }
+  const summary = parts.join(", ");
   if (!worker.budgetLeasing) {
-    return `fixed slots (saved ${summary})`;
+    return `Fixed slots (saved budget: ${summary})`;
   }
   if (worker.supportsBudgetLeasing === false) {
-    return `budget waiting on worker upgrade (${summary})`;
+    return `Fixed slots, because this worker can't lease by budget (${summary})`;
   }
   switch (worker.ownerBudget) {
     case "away":
-      return `budget while its owner is away: ${summary}`;
+      return `Budget while owner is away: ${summary}`;
     case "present":
-      return `budget while its owner uses it: ${summary}`;
+      return `Budget while owner is active: ${summary}`;
     case "suspended":
-      return `no jobs while its owner uses it (away: ${summary})`;
+      return `Paused while owner is active (away budget: ${summary})`;
     case null:
     case undefined:
-      return `budget ${summary}`;
+      return `Budget leasing active: ${summary}`;
   }
+}
+
+export function formatWorkerBudgetLimit(
+  limit: WorkerBudgetLimitView | null | undefined,
+): string | null {
+  if (limit === null || limit === undefined) {
+    return null;
+  }
+  const cores = formatCoresPlain(limit.coresMillicores);
+  const memory = formatMibOrNull(limit.memoryMib);
+  if (cores === null || memory === null) {
+    return null;
+  }
+  return `Largest budget its node can spare: ${cores}, ${memory} memory`;
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {
@@ -493,16 +633,6 @@ export type WorkerServerUrlResolution =
       readonly source: "fallback";
       readonly rejectedReason: string | null;
     };
-
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never, context: string): never {
-  throw new Error(`Invariant violation: unexpected ${context}: ${String(value)}`);
-}
 
 function assertValidOnboardingPreset(preset: OnboardingPreset): OnboardingPreset {
   switch (preset) {
@@ -668,29 +798,89 @@ function formatShellUrlArg(workerServerUrl: WorkerServerUrl): string {
   return workerServerUrl.includes("[") ? `'${workerServerUrl}'` : workerServerUrl;
 }
 
-export function buildWorkerCliSnippet(machineName: string, workerServerUrl: string): string {
+export function hasDeployLabel(labels: readonly string[]): boolean {
+  return labels.includes(DEPLOY_WORKER_LABEL);
+}
+
+export function pairingWorkerMode(rawLabels: string): PairingWorkerMode {
+  const labels = rawLabels.split(",").map((part) => part.trim());
+  return hasDeployLabel(labels) ? "deploy" : "standard";
+}
+
+export function applyDeployLabel(raw: string, enabled: boolean): string {
+  const items = raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (enabled) {
+    if (items.includes(DEPLOY_WORKER_LABEL)) {
+      return items.join(", ");
+    }
+    return [DEPLOY_WORKER_LABEL, ...items].join(", ");
+  }
+  return items.filter((item) => item !== DEPLOY_WORKER_LABEL).join(", ");
+}
+
+function assertValidLabels(labels: readonly string[]): readonly string[] {
+  assertInvariant(
+    labels.length <= LABELS_COUNT_MAX,
+    `labels count ${labels.length} exceeds bound ${LABELS_COUNT_MAX}`,
+  );
+  const seen = new Set<string>();
+  for (const label of labels) {
+    assertInvariant(
+      label.length > 0 && label.length <= LABEL_SIZE_MAX && LABEL_PATTERN.test(label),
+      `label must be a canonical worker label: ${JSON.stringify(label)}`,
+    );
+    assertInvariant(!seen.has(label), `duplicate worker label: ${JSON.stringify(label)}`);
+    seen.add(label);
+  }
+  return labels;
+}
+
+export function buildWorkerCliSnippet(
+  machineName: string,
+  workerServerUrl: string,
+  labels: readonly string[] = [],
+): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
-  const snippet =
-    `garimpo-worker run --name ${name} --server ${formatShellUrlArg(url)} ` +
-    `--state-dir ${DEFAULT_WORKER_STATE_DIR} --token-file ${DEFAULT_WORKER_TOKEN_FILE}`;
+  const validLabels = assertValidLabels(labels);
+  const labelFlags = validLabels.map((label) => `--label ${label}`).join(" ");
+  const parts = [
+    `garimpo-worker run --name ${name} --server ${formatShellUrlArg(url)}`,
+    ...(labelFlags.length > 0 ? [labelFlags] : []),
+    `--state-dir ${DEFAULT_WORKER_STATE_DIR} --token-file ${DEFAULT_WORKER_TOKEN_FILE}`,
+  ];
+  const snippet = parts.join(" ");
   assertInvariant(!snippet.includes("\n"), "CLI snippet must be a single line");
   return snippet;
+}
+
+function formatNixLabelsLine(labels: readonly string[]): string | null {
+  if (labels.length === 0) {
+    return null;
+  }
+  return `  labels = [ ${labels.map((label) => `"${label}"`).join(" ")} ];`;
 }
 
 export function buildWorkerNixosSnippet(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
+  const labelsLine = formatNixLabelsLine(validLabels);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
     `  name = "${name}";`,
     `  preset = "${validPreset}";`,
+    ...(labelsLine !== null ? [labelsLine] : []),
     `  serverUrl = "${url}";`,
     "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
     "};",
@@ -702,10 +892,13 @@ export function buildWorkerDarwinSnippet(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
+  const labelsLine = formatNixLabelsLine(validLabels);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
@@ -714,6 +907,9 @@ export function buildWorkerDarwinSnippet(
   ];
   if (validPreset === "dedicated") {
     lines.push("  user = config.system.primaryUser;");
+  }
+  if (labelsLine !== null) {
+    lines.push(labelsLine);
   }
   lines.push(`  serverUrl = "${url}";`);
   lines.push(`  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`);
@@ -725,14 +921,16 @@ export function buildWorkerSetupSnippets(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): Record<WorkerSetupPlatform, string> {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
   return {
-    cli: buildWorkerCliSnippet(name, url),
-    nixos: buildWorkerNixosSnippet(name, url, validPreset),
-    darwin: buildWorkerDarwinSnippet(name, url, validPreset),
+    cli: buildWorkerCliSnippet(name, url, validLabels),
+    nixos: buildWorkerNixosSnippet(name, url, validPreset, validLabels),
+    darwin: buildWorkerDarwinSnippet(name, url, validPreset, validLabels),
   };
 }
 
@@ -833,6 +1031,7 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
   let draining = 0;
   let paused = 0;
   let offline = 0;
+  let deployWorkers = 0;
   let totalSlots = 0;
   let readySlots = 0;
 
@@ -846,6 +1045,9 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
         online += 1;
         if (worker.paused) {
           paused += 1;
+        }
+        if (worker.os.trim().toLowerCase() === "linux" && hasDeployLabel(worker.labels)) {
+          deployWorkers += 1;
         }
         totalSlots += worker.maxConcurrency;
         if (!worker.paused && worker.acceptingWork) {
@@ -881,10 +1083,153 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
     }
   }
 
+  assertInvariant(deployWorkers <= online, "deployWorkers must not exceed online");
   assertInvariant(readySlots <= totalSlots, "readySlots must not exceed totalSlots");
   assertInvariant(
     online + gated + draining + offline <= workers.length,
     "active status counts must not exceed worker count",
   );
-  return { online, gated, draining, paused, offline, totalSlots, readySlots };
+  return { online, gated, draining, paused, offline, deployWorkers, totalSlots, readySlots };
+}
+
+export type CacheMachineView = {
+  id: string;
+  name: string;
+  publicKey: string;
+  keyName: string;
+  registeredAt: string;
+  revokedAt: string | null;
+};
+
+export type CacheMachineInventoryView = {
+  machines: CacheMachineView[];
+  machinesMax: number;
+  usedBytes: string;
+  maxBytes: string;
+};
+
+export type CacheMachinesLoadState =
+  { kind: "loaded"; inventory: CacheMachineInventoryView } | { kind: "error"; problem: string };
+
+export type CacheMachineSummary = {
+  active: number;
+  revoked: number;
+};
+
+const BYTES_KIB = 1024;
+const BYTES_MIB = BYTES_KIB * 1024;
+const BYTES_GIB = BYTES_MIB * 1024;
+const BYTES_TIB = BYTES_GIB * 1024;
+
+function formatByteUnit(value: number, divisor: number, unit: string): string {
+  const scaled = value / divisor;
+  const fixed = scaled.toFixed(1);
+  return `${fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed} ${unit}`;
+}
+
+export function formatBytes(bytes: number | string): string {
+  if (typeof bytes === "string" && bytes.trim().length === 0) {
+    return "—";
+  }
+  const value = typeof bytes === "string" ? Number(bytes) : bytes;
+  if (!Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  if (value >= BYTES_TIB) {
+    return formatByteUnit(value, BYTES_TIB, "TiB");
+  }
+  if (value >= BYTES_GIB) {
+    return formatByteUnit(value, BYTES_GIB, "GiB");
+  }
+  if (value >= BYTES_MIB) {
+    return formatByteUnit(value, BYTES_MIB, "MiB");
+  }
+  if (value >= BYTES_KIB) {
+    return formatByteUnit(value, BYTES_KIB, "KiB");
+  }
+  return `${Math.round(value)} B`;
+}
+
+const MACHINE_KEY_NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const MACHINE_KEY_MATERIAL_PATTERN = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
+function assertValidMachineKeyName(keyName: string): string {
+  assertInvariant(
+    MACHINE_KEY_NAME_PATTERN.test(keyName),
+    `keyName must hold only letters, digits, '.', '_' and '-': ${JSON.stringify(keyName)}`,
+  );
+  return keyName;
+}
+
+export function parseMachineKey(publicKey: string): { keyName: string; material: string } {
+  const separator = publicKey.indexOf(":");
+  assertInvariant(separator > 0, `publicKey has no key name: ${JSON.stringify(publicKey)}`);
+  const keyName = assertValidMachineKeyName(publicKey.slice(0, separator));
+  const material = publicKey.slice(separator + 1);
+  assertInvariant(
+    MACHINE_KEY_MATERIAL_PATTERN.test(material),
+    `publicKey must end in a base64 Ed25519 key: ${JSON.stringify(publicKey)}`,
+  );
+  return { keyName, material };
+}
+
+export function formatPublicKeyPreview(publicKey: string): string {
+  const { keyName, material } = parseMachineKey(publicKey);
+  return `${keyName}:${material.slice(0, 6)}…${material.slice(-4)}`;
+}
+
+export function summarizeCacheMachines(machines: readonly CacheMachineView[]): CacheMachineSummary {
+  const active = machines.filter((machine) => machine.revokedAt === null).length;
+  return { active, revoked: machines.length - active };
+}
+
+export const PUBLISHER_EXAMPLE_MACHINE_NAME = "desktop-linux";
+export const PUBLISHER_EXAMPLE_KEY_NAME = "desktop-1";
+
+function publisherSecretPath(keyName: string): string {
+  return `/etc/nix/${assertValidMachineKeyName(keyName)}.secret`;
+}
+
+export function buildPublisherKeygenCommands(keyName: string): string {
+  const secretPath = publisherSecretPath(keyName);
+  return [
+    `install -m 600 /dev/null ${secretPath}`,
+    `nix key generate-secret --key-name ${keyName} > ${secretPath}`,
+    `nix key convert-secret-to-public < ${secretPath}`,
+  ].join("\n");
+}
+
+export function buildPublisherDaemonConfig(keyName: string): string {
+  return [
+    `secret-key-files = ${publisherSecretPath(keyName)}`,
+    "trusted-users = root",
+    "sandbox = true",
+  ].join("\n");
+}
+
+export function buildPublisherRegisterCommand(machineName: string, keyName: string): string {
+  const name = assertValidMachineName(machineName);
+  const key = assertValidMachineKeyName(keyName);
+  return `garimpo admin cache machine add ${name} "${key}:<public-key>"`;
+}
+
+export function buildPublisherPublishCommand(machineName: string, workerServerUrl: string): string {
+  const name = assertValidMachineName(machineName);
+  const url = assertValidWorkerServerUrl(workerServerUrl);
+  return `garimpo-worker publish --server ${formatShellUrlArg(url)} --machine ${name}`;
+}
+
+export function buildPublisherRevokeCommand(machineName: string): string {
+  const name = assertValidMachineName(machineName);
+  return `garimpo admin cache machine revoke ${name}`;
+}
+
+export function buildRevokedPublisherCleanupCommand(keyName: string): string {
+  const key = assertValidMachineKeyName(keyName);
+  return (
+    "nix path-info --all --json | " +
+    "jq -r 'to_entries[] | select(any(.value.signatures[]?; " +
+    `startswith("${key}:"))) | .key' | ` +
+    "xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete"
+  );
 }

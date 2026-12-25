@@ -1,0 +1,24 @@
+id: no-check-for-backend
+snapshots:
+  "#[diesel(\n    table_name = runs,\n    check_for_backend(diesel::pg::Pg),\n)]\nstruct Row;\n":
+    labels:
+    - source: |-
+        #[diesel(
+            table_name = runs,
+            check_for_backend(diesel::pg::Pg),
+        )]
+      style: primary
+      start: 0
+      end: 74
+  "#[diesel(check_for_backend(diesel::pg::Pg))]\nstruct Row;\n":
+    labels:
+    - source: "#[diesel(check_for_backend(diesel::pg::Pg))]"
+      style: primary
+      start: 0
+      end: 44
+  "#[diesel(table_name = runs, check_for_backend(diesel::pg::Pg))]\nstruct Row;\n":
+    labels:
+    - source: "#[diesel(table_name = runs, check_for_backend(diesel::pg::Pg))]"
+      style: primary
+      start: 0
+      end: 63

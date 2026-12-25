@@ -396,19 +396,14 @@ pub async fn list(
 ) -> Result<ListOutcome, crate::admin_sessions::Error> {
     let digest = token.digest();
     let listed = database.write(async move |connection| {
-        let admin = match crate::admin_sessions::fresh_session(connection, &digest).await? {
-            std::ops::ControlFlow::Continue(admin) => admin,
-            std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
-                return Ok(ListOutcome::NoSession);
-            },
-            std::ops::ControlFlow::Break(
-                crate::admin_sessions::FreshRefused::MustChangePassword,
-            ) => {
-                return Ok(ListOutcome::MustChangePassword);
-            },
+        let Some(open) = crate::admin_sessions::authenticated(connection, &digest).await? else {
+            return Ok(ListOutcome::NoSession);
         };
-        let live =
-            database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
+        if open.password_must_change() {
+            return Ok(ListOutcome::MustChangePassword);
+        }
+        let live = database::queries::admin_user_passkeys::list_live(connection, open.admin().id())
+            .await?;
         let listed = live
             .into_iter()
             .map(|passkey| {

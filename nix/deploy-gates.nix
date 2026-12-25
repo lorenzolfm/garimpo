@@ -6,6 +6,7 @@
   checks,
   packages,
   services,
+  serverBuilds,
   deployImages,
   batchImages,
   dev,
@@ -19,10 +20,17 @@ let
   deploy = stepNamed "deploy";
   publish = stepNamed "publish-batch-images";
   otherSteps = lib.filter (step: step.name != deploy.name && step.name != publish.name) ci.steps;
+  offPushEvents = [
+    "schedule"
+    "workflow_dispatch"
+  ];
+  weekly = lib.partition (step: (step.when or { }) == { event = offPushEvents; }) otherSteps;
+  weeklySteps = map (step: step.name) weekly.right;
+  gateSteps = weekly.wrong;
 
   outputs = lib.mapAttrs' (name: lib.nameValuePair "packages.${system}.${name}") packages;
   built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
-  gates = lib.attrNames checks ++ built ++ map (step: step.name) otherSteps;
+  gates = lib.attrNames checks ++ built ++ map (step: step.name) gateSteps;
   paths = map (drv: drv.drvPath);
   jobs = paths (lib.attrValues checks ++ map (name: outputs.${name}) built);
   unknown = lib.subtractLists (lib.attrNames outputs) built;
@@ -31,22 +39,18 @@ let
     ++ packages.publishBatchImages.batchChecks
     ++ lib.attrValues batchImages
   );
-  covered = paths (services ++ lib.attrValues deployImages ++ [ dev ]) ++ batch;
+  server = lib.attrValues serverBuilds;
+  images = lib.attrValues deployImages;
+  covered = paths (services ++ server ++ images ++ [ dev ]) ++ batch;
   missing = lib.filterAttrs (_: drv: !(lib.elem drv.drvPath (covered ++ jobs))) packages;
-  required = paths [
-    packages.deploy
-    packages.serviceClosures
-    packages.runnerEntrypoint
-  ];
 
   distinct = lib.assertMsg (lib.allUnique jobs) "ci.toml: two jobs build the same derivation";
   noRedundant = lib.assertMsg (
     lib.intersectLists covered jobs == [ ]
   ) "ci.toml: a job builds a package covered by another gate or reserved for batch publication";
-  complete = lib.assertMsg (missing == { } && lib.subtractLists jobs required == [ ]) (
-    "ci.toml: missing deploy, serviceClosures, runnerEntrypoint or package builds: "
-    + lib.concatStringsSep ", " (lib.attrNames missing)
-  );
+  complete = lib.assertMsg (
+    missing == { }
+  ) "ci.toml: no job builds [${lib.concatStringsSep ", " (lib.attrNames missing)}]";
 
   same =
     list: listed: expected:
@@ -65,10 +69,18 @@ let
     + " remove allow_failure"
   );
 
-  maySkip = map (step: step.name) (lib.filter (step: step ? when) otherSteps);
+  maySkip = map (step: step.name) (lib.filter (step: step ? when) gateSteps);
   noneMaySkip = lib.assertMsg (maySkip == [ ]) (
     "ci.toml: garimpo skips the deploy when it skips one of [${lib.concatStringsSep ", " maySkip}]:"
-    + " remove when"
+    + " remove when, or make it exactly the events schedule and workflow_dispatch"
+  );
+
+  needWeekly = map (step: step.name) (
+    lib.filter (step: lib.intersectLists weeklySteps (step.needs or [ ]) != [ ]) gateSteps
+  );
+  noneNeedWeekly = lib.assertMsg (needWeekly == [ ]) (
+    "ci.toml: a push never runs [${lib.concatStringsSep ", " weeklySteps}], so garimpo would skip"
+    + " [${lib.concatStringsSep ", " needWeekly}] and the deploy with them: remove them from needs"
   );
 
   endsNixFlags = arg: arg == "--" || arg == "--command" || arg == "-c";
@@ -124,10 +136,7 @@ let
   );
 
   offPushes = {
-    event = [
-      "schedule"
-      "workflow_dispatch"
-    ];
+    event = offPushEvents;
     branch = [ "main" ];
   };
   neverOnAPush = lib.assertMsg ((publish.when or { }) == offPushes) (
@@ -156,20 +165,17 @@ let
   knownOutputs = lib.assertMsg (
     unknown == [ ]
   ) "ci.toml: unknown outputs: ${lib.concatStringsSep ", " unknown}";
-  evaluatesDeploy = lib.assertMsg (lib.elem "packages.${system}.deploy" built) (
-    "ci.toml: extra_outputs must include deploy" + " to check derivation coverage"
-  );
 
   configuration =
     noneMayFail
     && noneMaySkip
+    && noneNeedWeekly
     && noCores
     && onlyOnMain
     && neverOnAPush
     && registryOnly
     && scheduled
     && knownOutputs
-    && evaluatesDeploy
     && same "the deploy step's needs" deploy.needs gates
     && same "the publish-batch-images step's needs" publish.needs gates;
 in

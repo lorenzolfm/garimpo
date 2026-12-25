@@ -9,6 +9,7 @@ import "google/protobuf/timestamp.proto";
 service ControlService {
   rpc CreatePairingToken(CreatePairingTokenRequest) returns (CreatePairingTokenResponse);
   rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc ListCacheMachines(ListCacheMachinesRequest) returns (ListCacheMachinesResponse);
   rpc UpdateWorker(UpdateWorkerRequest) returns (UpdateWorkerResponse);
   rpc RevokeWorker(RevokeWorkerRequest) returns (RevokeWorkerResponse);
   rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
@@ -34,6 +35,7 @@ service ControlService {
   rpc GetJobTestTimings(GetJobTestTimingsRequest) returns (GetJobTestTimingsResponse);
   rpc StreamJobLogs(StreamJobLogsRequest) returns (stream StreamJobLogsResponse);
   rpc GetProjectPerformance(GetProjectPerformanceRequest) returns (GetProjectPerformanceResponse);
+  rpc GetFailureTrend(GetFailureTrendRequest) returns (GetFailureTrendResponse);
   rpc ListInsights(ListInsightsRequest) returns (ListInsightsResponse);
   rpc CreateInsight(CreateInsightRequest) returns (CreateInsightResponse);
   rpc SweepInsights(SweepInsightsRequest) returns (SweepInsightsResponse);
@@ -63,6 +65,23 @@ message ListWorkersRequest {
 
 message ListWorkersResponse {
   repeated Worker workers = 1;
+}
+
+message ListCacheMachinesRequest {}
+
+message RegisteredCacheMachine {
+  int64 id = 1;
+  string name = 2;
+  string public_key = 3;
+  google.protobuf.Timestamp registered_at = 4;
+  optional google.protobuf.Timestamp revoked_at = 5;
+}
+
+message ListCacheMachinesResponse {
+  repeated RegisteredCacheMachine machines = 1;
+  int64 machine_bytes_used = 2;
+  int64 machine_bytes_max = 3;
+  uint32 machines_max = 4;
 }
 
 message LabelList {
@@ -422,6 +441,34 @@ message GetProjectPerformanceResponse {
   repeated FlakyCheckSummary flaky_checks = 11;
   repeated Insight insights = 12;
   repeated RunTimeSeries push_to_result = 13;
+}
+
+enum FailureTrendRuns {
+  FAILURE_TREND_RUNS_UNSPECIFIED = 0;
+  FAILURE_TREND_RUNS_ALL = 1;
+  FAILURE_TREND_RUNS_DEFAULT_BRANCH = 2;
+  FAILURE_TREND_RUNS_PULL_REQUESTS = 3;
+}
+
+message GetFailureTrendRequest {
+  optional int64 project_id = 1;
+  FailureTrendRuns runs = 2;
+  optional uint32 window_days = 3;
+}
+
+message GetFailureTrendResponse {
+  repeated FailureTrendDay days = 1;
+}
+
+message FailureTrendDay {
+  string date = 1;
+  uint32 finished_runs = 2;
+  repeated FailureCauseRuns failed_runs = 3;
+}
+
+message FailureCauseRuns {
+  FailureCause cause = 1;
+  uint32 runs = 2;
 }
 
 message ListInsightsRequest {

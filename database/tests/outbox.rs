@@ -560,7 +560,7 @@ async fn a_claim_takes_its_batch_of_what_is_due_and_a_finish_deletes_it_once() {
     assert!(claim.messages.iter().all(|message| message.tries().get() == 1));
     assert!(claim.messages.iter().all(|message| message.address() == ADDRESS));
     assert_eq!(claim.next_due, Some(at(5)));
-    assert_eq!((claim.now, claim.buried), (at(4), 0));
+    assert_eq!((claim.now, claim.buried.len()), (at(4), 0));
     let rows = setup.rows().await.unwrap();
     let tokens: std::collections::BTreeSet<_> = rows.iter().filter_map(|row| row.claim).collect();
     assert_eq!(tokens.len(), 1);
@@ -1043,13 +1043,14 @@ async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_
 }
 
 #[tokio::test]
-async fn the_partial_indexes_serve_each_sweep_each_claim_predicate_and_the_expired_count() {
+async fn the_partial_indexes_serve_each_sweep_claim_predicate_and_live_or_expired_count() {
     let setup = Setup::new().await.unwrap();
     setup
         .client
         .batch_execute(
             "BEGIN;
              SET LOCAL enable_seqscan = off;
+             SET LOCAL enable_bitmapscan = off;
              INSERT INTO outbox (
                address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
                pause_max_ms, revivals, kind, concurrency
@@ -1108,7 +1109,18 @@ async fn the_partial_indexes_serve_each_sweep_each_claim_predicate_and_the_expir
          GROUP BY address
          ORDER BY count(*) DESC, address
          LIMIT 65",
-        "outbox_expired",
+        "Index Only Scan using outbox_expired on outbox",
+    )
+    .await;
+    uses_index(
+        "EXPLAIN SELECT address, count(*) FROM outbox
+         WHERE dead_at IS NULL
+           AND expired_at IS NULL
+         GROUP BY address
+         ORDER BY (address = ANY(ARRAY['a-message'::outbox_address])) DESC,
+           count(*) DESC, address
+         LIMIT 66",
+        "Index Only Scan using outbox_available on outbox",
     )
     .await;
     uses_index(
@@ -1218,7 +1230,7 @@ async fn a_failed_try_is_put_back_for_its_pause_and_the_last_leaves_it_dead() {
 
     setup.at(now + microseconds(std::time::Duration::from_hours(24 * 365)));
     let claim = setup.claim(&[ADDRESS]).await.unwrap();
-    assert_eq!((claim.messages, claim.buried, claim.next_due), (vec![], 0, None));
+    assert_eq!((claim.messages, claim.buried.len(), claim.next_due), (vec![], 0, None));
 }
 
 #[tokio::test]
@@ -1241,10 +1253,10 @@ async fn a_last_try_whose_claim_lapses_is_buried_by_the_next_claim() {
 
     setup.at(now + microseconds(database::queries::outbox::CLAIM_FOR) - 1);
     let early = setup.claim(&[ADDRESS]).await.unwrap();
-    assert_eq!((early.messages, early.buried), (vec![], 0));
+    assert_eq!((early.messages, early.buried.len()), (vec![], 0));
     setup.at(now + microseconds(database::queries::outbox::CLAIM_FOR));
     let claim = setup.claim(&[ADDRESS]).await.unwrap();
-    assert_eq!((claim.messages, claim.buried, claim.next_due), (vec![], 1, None));
+    assert_eq!((claim.messages, claim.buried, claim.next_due), (vec![], vec![ADDRESS], None));
     let row = setup.row(id).await.unwrap();
     let error = "the claim of its last try lapsed, as its worker died or ran past it";
     let state = (row.attempts, row.claim, row.last_error.as_deref(), row.dead_at);
@@ -1272,10 +1284,10 @@ async fn a_last_try_past_what_a_claim_buries_is_never_claimed() {
     let first = setup.claim(&[ADDRESS]).await.unwrap();
     let buried_max = usize::from(database::queries::outbox::BURIED_MAX.get());
     assert!(first.swept_a_full_batch());
-    assert_eq!((first.messages, first.buried), (vec![], buried_max));
+    assert_eq!((first.messages, first.buried.len()), (vec![], buried_max));
     let second = setup.claim(&[ADDRESS]).await.unwrap();
     assert!(!second.swept_a_full_batch());
-    assert_eq!((second.messages, second.buried, second.next_due), (vec![], 1, None));
+    assert_eq!((second.messages, second.buried.len(), second.next_due), (vec![], 1, None));
     let rows = setup.rows().await.unwrap();
     assert!(rows.iter().all(|row| row.dead_at.is_some() && row.attempts == LAST), "{rows:?}");
 }
@@ -1303,7 +1315,7 @@ async fn a_message_still_waiting_at_its_expiry_is_never_claimed() {
         claim.expired,
         [database::queries::outbox::Expired { id: expiring, address: ADDRESS }]
     );
-    assert_eq!(claim.buried, 0);
+    assert_eq!(claim.buried.len(), 0);
     let claimed = one(claim.clone()).unwrap();
     assert_eq!(claimed.id(), lasting);
     assert_eq!(claim.next_due, Some(at(expires_at) + database::queries::outbox::CLAIM_FOR));
@@ -1509,11 +1521,11 @@ async fn a_message_past_what_a_claim_expires_is_never_claimed() {
 async fn assert_past_what_a_claim_expires(setup: &Setup) -> Result<(), Failed> {
     let first = setup.claim(&[ADDRESS]).await?;
     assert!(first.swept_a_full_batch());
-    let state = (first.messages, first.expired.len(), first.buried, first.next_due);
+    let state = (first.messages, first.expired.len(), first.buried.len(), first.next_due);
     assert_eq!(state, (vec![], usize::from(database::queries::outbox::EXPIRED_MAX.get()), 0, None));
     let second = setup.claim(&[ADDRESS]).await?;
     assert!(!second.swept_a_full_batch());
-    let state = (second.messages, second.expired.len(), second.buried, second.next_due);
+    let state = (second.messages, second.expired.len(), second.buried.len(), second.next_due);
     assert_eq!(state, (vec![], 1, 0, None));
     let rows = setup.rows().await?;
     assert!(rows.iter().all(|row| row.expired_at == Some(1) && row.dead_at.is_none()), "{rows:?}");
@@ -1652,6 +1664,50 @@ async fn a_state_of_more_addresses_than_a_count_gives_says_so_and_gives_the_most
     let last = counts.dead.last().unwrap();
     assert_eq!((last.address.as_str(), last.messages), ("dead-8", 1));
     assert_eq!((counts.waiting, counts.unhandled, counts.expired), (vec![], vec![], vec![]));
+}
+
+#[tokio::test]
+async fn high_volume_unhandled_addresses_never_evict_handled_waiting_counts() {
+    let setup = Setup::new().await.unwrap();
+    let unhandled_max = usize::from(database::queries::outbox::COUNTED_ADDRESSES_MAX.get());
+    let send_unhandled = async |from: usize, to: usize| {
+        let live = format!(
+            "INSERT INTO outbox (
+               address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
+               pause_max_ms, revivals, kind, concurrency
+             ) SELECT 'unhandled-' || n, '{{}}', now(), 0, now(), 12, 1000, 600000, 0,
+                 'lasting', 'concurrent'
+             FROM generate_series({from}, {to}) AS n,
+               generate_series(1, CASE n WHEN 1 THEN 4 ELSE 3 END)"
+        );
+        setup.client.batch_execute(&live).await.unwrap();
+    };
+    let assert_counts = async |waiting: &[_], last: &str, more: bool| {
+        let counts = setup.count(&[ADDRESS, OTHER]).await.unwrap();
+        assert_eq!(counts.waiting, waiting);
+        assert_eq!(counts.unhandled.len(), unhandled_max);
+        let unhandled = |address: &str, messages| database::queries::outbox::AddressCount {
+            address: address.to_owned(),
+            messages,
+        };
+        assert_eq!(
+            counts.unhandled[..2],
+            [unhandled("unhandled-1", 4), unhandled("unhandled-10", 3)]
+        );
+        assert_eq!(counts.unhandled.last(), Some(&unhandled(last, 3)));
+        assert_eq!((counts.dead, counts.expired), (vec![], vec![]));
+        assert_eq!(counts.more, more);
+    };
+
+    send_unhandled(1, unhandled_max).await;
+    setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+    assert_counts(&[counted(ADDRESS, 1)], "unhandled-9", false).await;
+
+    send_unhandled(unhandled_max + 1, unhandled_max + 1).await;
+    assert_counts(&[counted(ADDRESS, 1)], "unhandled-8", true).await;
+
+    setup.send(OTHER, serde_json::json!({})).await.unwrap();
+    assert_counts(&[counted(ADDRESS, 1), counted(OTHER, 1)], "unhandled-8", true).await;
 }
 
 #[tokio::test]
@@ -3593,7 +3649,12 @@ fn sends_claims_finishes_fails_and_revives_in_any_order_leave_the_table_the_mode
                             .collect();
                         expired.sort_unstable();
                         proptest::prop_assert_eq!(&expired, &outcome.expired, "{:?}", action);
-                        proptest::prop_assert_eq!(claim.buried, outcome.buried, "{:?}", action);
+                        proptest::prop_assert_eq!(
+                            claim.buried.len(),
+                            outcome.buried,
+                            "{:?}",
+                            action
+                        );
                         proptest::prop_assert_eq!(claim.released, outcome.released, "{:?}", action);
                         proptest::prop_assert_eq!(claim.purged, outcome.purged, "{:?}", action);
                         proptest::prop_assert_eq!(

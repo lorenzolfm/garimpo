@@ -115,6 +115,63 @@ fn database_on(url: &str) -> database_runtime::Database {
     database_ahead(url, time::Duration::ZERO)
 }
 
+struct Counted {
+    meters: opentelemetry_sdk::metrics::SdkMeterProvider,
+    exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+}
+
+impl Counted {
+    fn start() -> Self {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+        Self { meters, exporter }
+    }
+
+    fn points(&self, name: &str) -> std::collections::BTreeMap<String, u64> {
+        self.meters.force_flush().unwrap();
+        let finished = self.exporter.get_finished_metrics().unwrap();
+        let points = finished
+            .last()
+            .unwrap()
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == name)
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                ) = metric.data()
+                else {
+                    panic!("{name} counts whole numbers");
+                };
+                sum.data_points()
+            });
+        points
+            .map(|point| {
+                let mut labels: Vec<_> =
+                    point.attributes().map(|label| label.value.to_string()).collect();
+                labels.sort();
+                (labels.join(" "), point.value())
+            })
+            .collect()
+    }
+
+    fn expect(&self, address: &str, created: u64, [dead, expired, handled]: [u64; 3]) {
+        let points = self.points("garimpo.outbox.created");
+        assert_eq!(points, [(address.to_owned(), created)].into());
+        let processed = [("dead", dead), ("expired", expired), ("handled", handled)].map(
+            |(outcome, messages)| {
+                let mut labels = [address, outcome];
+                labels.sort_unstable();
+                (labels.join(" "), messages)
+            },
+        );
+        assert_eq!(self.points("garimpo.outbox.processed"), processed.into());
+    }
+}
+
 struct Worker {
     guard: stop::Guard,
     running: tokio::task::JoinHandle<Result<(), stop::Error>>,
@@ -311,6 +368,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
         fn fail_with(sqlstate: diesel::sql_types::Text) -> diesel::sql_types::Integer;
     }
 
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     client
         .batch_execute(
@@ -354,7 +412,48 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     until("the ping", async || (pinged() == [id]).then_some(())).await;
     until_empty(&client).await;
     worker.stop().await;
+    counted.expect(<Ping as garimpo::outbox::Message>::ADDRESS.get(), 1, [0, 0, 1]);
     assert_eq!(pinged(), [id]);
+}
+
+#[tokio::test]
+async fn a_send_whose_commit_is_refused_and_retried_counts_once() {
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    client
+        .batch_execute(
+            "CREATE SEQUENCE commits;
+             CREATE FUNCTION refuse_first() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               IF nextval('commits') = 1 THEN
+                 RAISE EXCEPTION 'refused at its commit' USING ERRCODE = '40001';
+               END IF;
+               RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER refuse_first AFTER INSERT ON outbox
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_first();",
+        )
+        .await
+        .unwrap();
+    let database = database_on(test_database.url());
+    let outgoing = garimpo::outbox::Outgoing::new(&Ping).unwrap();
+
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let sent = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            garimpo::outbox::send(connection, &outgoing).await
+        }),
+    );
+    let id = sent.await.unwrap();
+    assert_eq!(attempts.into_inner(), 2);
+
+    let worker = Worker::start(&PINGS, test_database.url(), database, HOUR);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(pinged(), [id]);
+    counted.expect(<Ping as garimpo::outbox::Message>::ADDRESS.get(), 1, [0, 0, 1]);
 }
 
 diesel::table! {
@@ -614,6 +713,7 @@ static ONCES: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside
 
 #[tokio::test]
 async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_under_its_id() {
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
     let worker = Worker::start(&ONCES, test_database.url(), database.clone(), HOUR);
@@ -646,6 +746,7 @@ async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_u
     assert_eq!(revived, database::queries::outbox::Revival::Revived);
     until_empty(&client).await;
     worker.stop().await;
+    counted.expect(<Once as garimpo::outbox::Message>::ADDRESS.get(), 1, [1, 0, 1]);
     assert_eq!(*ONCE_CALLS.lock().unwrap(), [id, id]);
 }
 
@@ -699,6 +800,7 @@ async fn until_expired(client: &tokio_postgres::Client) -> Row {
 
 #[tokio::test]
 async fn a_failing_handler_s_message_expires_before_its_last_try_and_is_purged_untried_a_week_on() {
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     let (microseconds, clock) = set_clock();
     let start = microseconds.load(std::sync::atomic::Ordering::SeqCst);
@@ -736,6 +838,7 @@ async fn a_failing_handler_s_message_expires_before_its_last_try_and_is_purged_u
     microseconds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     until_empty(&client).await;
     worker.stop().await;
+    counted.expect(<Stale as garimpo::outbox::Message>::ADDRESS.get(), 1, [0, 1, 0]);
     assert_eq!(STALE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
@@ -1014,7 +1117,7 @@ async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slo
     assert_eq!(ids, [after.to_string()]);
     assert!(!held.contains(&after));
     assert_eq!((rows[0].attempts, rows[0].claimed), (0, false));
-    assert_eq!(listeners(&client).await, 0);
+    until_listening(&client, 0).await;
 }
 
 static LARGE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1318,14 +1421,11 @@ impl garimpo::outbox::Message for Stuck {
 
 impl garimpo::outbox::InDatabase for Stuck {
     async fn handle(
-        connection: &mut database::WriteConnection<'_>,
+        _: &mut database::WriteConnection<'_>,
         _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
-        for _ in 0..3 {
-            diesel::select(slept(4.0)).load_one::<i32>(connection).await?;
-        }
-        Ok(())
+        std::future::pending().await
     }
 }
 
@@ -1337,7 +1437,6 @@ static QUICK_AND_STUCK: [garimpo::outbox::Handler; 2] = [
 #[tokio::test]
 async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_back() {
     let (test_database, client) = setup().await;
-    create_slept(&client).await;
     let database = database_on(test_database.url());
     let worker = Worker::start(&QUICK_AND_STUCK, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
@@ -2031,4 +2130,89 @@ async fn a_backlog_of_lapsed_claims_is_released_whole_before_the_next_poll() {
     let remaining = rows(&client).await;
     assert_eq!(remaining.len(), released_max);
     assert!(remaining.iter().all(|row| !row.claimed && row.attempts == 1), "{remaining:?}");
+}
+
+#[tokio::test]
+async fn a_message_handled_and_not_deleted_counts_once_a_later_delivery_deletes_it() {
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION refuse() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               RAISE EXCEPTION 'refused';
+             END $$;
+             CREATE TRIGGER refuse BEFORE DELETE ON outbox EXECUTE FUNCTION refuse();",
+        )
+        .await
+        .unwrap();
+    let address = <Ping as garimpo::outbox::Message>::ADDRESS.get();
+    let database = database_on(test_database.url());
+
+    let refused = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
+    let id = send(&database, &Ping).await;
+    until("the ping", async || pinged().contains(&id).then_some(())).await;
+    refused.stop().await;
+    let left = rows(&client).await;
+    assert_eq!(left.iter().map(|row| (row.claimed, row.dead)).collect::<Vec<_>>(), [(true, false)]);
+    counted.expect(address, 1, [0, 0, 0]);
+
+    client
+        .batch_execute(
+            "DROP TRIGGER refuse ON outbox;
+             UPDATE outbox SET created_at = now() - INTERVAL '2 seconds',
+               available_at = now() - INTERVAL '1 second'",
+        )
+        .await
+        .unwrap();
+    let worker = Worker::start(&PINGS, test_database.url(), database, HOUR);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(pinged(), [id, id]);
+    counted.expect(address, 1, [0, 0, 1]);
+}
+
+#[tokio::test]
+async fn a_message_whose_last_try_is_lost_counts_as_dead_by_its_address() {
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    client
+        .batch_execute(
+            "INSERT INTO outbox (
+               address, payload, created_at, attempts, available_at, claim, tries_max,
+               pause_first_ms, pause_max_ms, revivals, kind, concurrency
+             ) VALUES ('ping', 'null', now() - INTERVAL '2 seconds', 12,
+               now() - INTERVAL '1 second', uuidv7(), 12, 1000, 600000, 0, 'lasting',
+               'concurrent')",
+        )
+        .await
+        .unwrap();
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&PINGS, test_database.url(), database, HOUR);
+    until("the burial", async || rows(&client).await.iter().any(|row| row.dead).then_some(()))
+        .await;
+    worker.stop().await;
+    assert_eq!(pinged(), []);
+    counted.expect(<Ping as garimpo::outbox::Message>::ADDRESS.get(), 0, [1, 0, 0]);
+}
+
+#[tokio::test]
+async fn messages_sent_as_a_batch_count_one_each_once_the_batch_commits() {
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let batch: Vec<_> = (0..3).map(|_| garimpo::outbox::Outgoing::new(&Ping).unwrap()).collect();
+    let sent = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| features::outbox::send_many(connection, &batch).await),
+    );
+    let mut sent = sent.await.unwrap();
+    let worker = Worker::start(&PINGS, test_database.url(), database, HOUR);
+    until_empty(&client).await;
+    worker.stop().await;
+    let mut handled = pinged();
+    handled.sort_unstable();
+    sent.sort_unstable();
+    assert_eq!(handled, sent);
+    counted.expect(<Ping as garimpo::outbox::Message>::ADDRESS.get(), 3, [0, 0, 3]);
 }

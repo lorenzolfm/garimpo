@@ -523,7 +523,9 @@ async fn mock_github_handler(
         .into_response()
 }
 
-fn mock_client(mock_addr: std::net::SocketAddr) -> std::sync::Arc<garimpo::github::Client> {
+pub(super) fn mock_client(
+    mock_addr: std::net::SocketAddr,
+) -> std::sync::Arc<garimpo::github::Client> {
     std::sync::Arc::new(
         garimpo::github::Client::new(
             database::types::PositiveBigint::try_from(APP_ID).unwrap(),
@@ -623,6 +625,7 @@ impl WalkingHarness {
                 ),
             ),
             signal_reader: None,
+            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
@@ -1393,7 +1396,24 @@ async fn late_check_ids_reuse_pending_job_and_run_completions() {
     .expect("check reports drained");
 
     let requests = harness.mock_state.recorded().await;
-    assert_eq!(requests.iter().filter(|req| req.path.ends_with("/check-runs")).count(), 2);
+    let mut created: Vec<_> = requests
+        .iter()
+        .filter(|req| req.path.ends_with("/check-runs"))
+        .map(|req| {
+            (
+                req.body["name"].as_str().unwrap().to_owned(),
+                req.body["external_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    created.sort_unstable();
+    assert_eq!(
+        created,
+        [
+            ("garimpo / all".to_owned(), format!("run-{}", *run)),
+            ("garimpo / nix-eval".to_owned(), (*job).to_string()),
+        ]
+    );
     let updates: Vec<_> = requests
         .iter()
         .filter(|req| req.path.contains("/check-runs/"))
@@ -5433,7 +5453,7 @@ async fn spawn_test_worker(
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
@@ -5564,15 +5584,16 @@ event = ["pull_request"]
     ] {
         let run_id = accepted_run_id(&response);
         let result = tokio::time::timeout(WAIT_MAX, async {
-            let mut updates = control
-                .watch_run(crate::proto::WatchRunRequest { run_id })
-                .await
-                .unwrap()
-                .into_inner();
             loop {
-                let update = updates.message().await.unwrap().unwrap();
-                if update.run.as_ref().unwrap().finished_at.is_some() {
-                    return update;
+                let mut updates = control
+                    .watch_run(crate::proto::WatchRunRequest { run_id })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                while let Some(update) = updates.message().await.unwrap() {
+                    if update.run.as_ref().unwrap().finished_at.is_some() {
+                        return update;
+                    }
                 }
             }
         })
@@ -5983,7 +6004,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     let completed = wait_for_completed_job_check(&harness.mock_state).await;
     let title = completed.body["output"]["title"].as_str().unwrap();
     let summary = completed.body["output"]["summary"].as_str().unwrap();
-    assert_eq!(title, "garimpo / nix-eval: infrastructure failure");
+    assert_eq!(title, "garimpo / nix-eval: infrastructure failure (attempt 3/3)");
     assert!(summary.contains("Infrastructure failure"), "{summary}");
     assert!(summary.contains("Nix daemon disconnected"), "{summary}");
 
@@ -5992,6 +6013,20 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
     assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
     assert_eq!(final_run.jobs[0].attempt, 3);
+    let automatic = i32::from(crate::proto::JobRetryKind::Automatic);
+    let infrastructure = i32::from(crate::proto::FailureCause::Infrastructure);
+    let earlier: Vec<_> = final_run.jobs[0]
+        .earlier_attempts
+        .iter()
+        .map(|earlier| (earlier.attempt, earlier.retry, earlier.cause))
+        .collect();
+    assert_eq!(earlier, [(1, automatic, infrastructure), (2, automatic, infrastructure)]);
+    for earlier in &final_run.jobs[0].earlier_attempts {
+        assert_eq!(earlier.worker_name, "homelab-exhaust");
+        let line = earlier.line.as_deref().unwrap();
+        assert!(line.contains("Nix daemon disconnected"), "{line}");
+        assert!(earlier.retried_at.is_some());
+    }
 
     worker_stop.cancel();
     worker_task.await.unwrap().unwrap();
@@ -6189,7 +6224,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
     assert!(!any_failure_during_stop, "worker stop must never report a failed GitHub check");
 
     let worker2_options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: harness.grpc_url.clone(),
         name: "homelab-restart".to_owned(),
@@ -8514,6 +8549,61 @@ async fn push_to_pull_request(
     payload["action"] = serde_json::json!("synchronize");
     payload["sender"] = serde_json::json!({ "login": sender, "type": kind });
     deliver_webhook(harness, "pull_request", serde_json::to_vec(&payload).unwrap()).await
+}
+
+#[tokio::test]
+async fn a_run_says_when_its_projects_setting_raised_it() {
+    let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let pool = harness.public_db.pool();
+    let router = mcp_router(&harness).await;
+    let reader = crate::serve::mcp_tests::mint_writer(&pool, "person").await;
+    let normal = (crate::proto::RunPriority::Normal, crate::proto::RunPriorityReason::HumanSender);
+    let raised = (crate::proto::RunPriority::High, crate::proto::RunPriorityReason::ProjectSetting);
+
+    for (number, key, expected, expected_mcp) in [
+        (30, "", normal, ("normal", "human_sender")),
+        (31, r#"pull_request_priority = "high""#, raised, ("high", "project_setting")),
+        (32, r#"pull_request_priority = "normal""#, normal, ("normal", "human_sender")),
+    ] {
+        let projects = format!(
+            r#"
+[defaults]
+trusted_authors = ["{HELD_BOT}", "{HELD_PERSON}"]
+
+[[projects]]
+repo = "lorenzolfm/garimpo"
+github_repo_id = {REPO_ID}
+installation_id = {INSTALLATION_ID}
+default_labels = ["homelab-2"]
+{key}
+"#
+        );
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::ci_projects::reconcile_projects_toml(&pool, &projects),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)));
+
+        let head_sha = format!("{number:040x}");
+        let pushed = push_to_pull_request(&harness, number, HELD_PERSON, &head_sha).await;
+        let run_id = accepted_run_id(&pushed);
+        let run = assert_run_queued(&mut control, run_id).await;
+        assert_eq!((run.priority(), run.priority_reason()), expected, "{key}");
+        let response = crate::serve::mcp_tests::call_tool(
+            &router,
+            &reader,
+            "get_run",
+            serde_json::json!({ "run_id": run_id.to_string() }),
+        )
+        .await;
+        let run = &crate::serve::mcp_tests::tool_json(&response)["run"];
+        assert_eq!(run["priority"], expected_mcp.0, "{run}");
+        assert_eq!(run["priority_reason"], expected_mcp.1, "{run}");
+    }
 }
 
 fn run_comment(number: u64, sender: &str, kind: &str, body: &str) -> serde_json::Value {

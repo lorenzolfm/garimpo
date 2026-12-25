@@ -457,6 +457,7 @@ impl CacheGrpcHarness {
                 ),
             ),
             signal_reader: None,
+            integrations: None,
             cache_url: enable_store.then(|| "http://cache.test".to_owned()),
             nar_writer,
             nar_reader,
@@ -2741,7 +2742,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
     let token_file = dir.join("pairing-token");
     std::fs::write(&token_file, pairing.token).unwrap();
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Deploy,
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "deployer".to_owned(),
@@ -3276,5 +3277,75 @@ async fn leases_name_the_machines_and_workers_cannot_pass_their_builds_off_as_ci
         assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{name}: {refused}");
     }
     harness.stage_path(&bearer, job, lease.lease_id, path, &[]).await;
+    drop(closer);
+}
+
+#[tokio::test]
+async fn control_list_cache_machines_returns_ordered_publishers_and_usage() {
+    let mut harness = CacheGrpcHarness::start(
+        "list-cache-machines",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let (pool, closer, _client) = pool_of(&harness.test_database).await;
+    let (desktop_key, desktop_public) = machine_key("desktop-1", 21);
+    let (_laptop_key, laptop_public) = machine_key("laptop-1", 22);
+
+    let cipher = seal::testing::cipher();
+    let main = "main".parse().unwrap();
+    database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &cipher, &main),
+    )
+    .await
+    .unwrap();
+
+    let empty = harness
+        .control
+        .list_cache_machines(crate::proto::ListCacheMachinesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty.machines, []);
+    assert_eq!(empty.machine_bytes_used, 0);
+    assert_eq!(empty.machine_bytes_max, features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT);
+    assert_eq!(empty.machines_max, u32::from(database::queries::nix_cache_machines::MACHINES_MAX));
+
+    assert_eq!(
+        register(&pool, "desktop", &desktop_public).await,
+        features::nix_cache_machines::RegisterOutcome::Registered
+    );
+    assert_eq!(
+        register(&pool, "laptop", &laptop_public).await,
+        features::nix_cache_machines::RegisterOutcome::Registered
+    );
+    assert!(revoke(&pool, "laptop").await);
+
+    let store_path = "/nix/store/00000000000000000000000000000009-published";
+    let signature = path_signature("desktop-1", &desktop_key, store_path, &[]);
+    let meta = machine_metadata("desktop", store_path, &[], signature);
+    let expected_bytes = i64::try_from(meta.file_size).unwrap();
+    harness.publish(meta, store_path).await.unwrap();
+
+    let listed = harness
+        .control
+        .list_cache_machines(crate::proto::ListCacheMachinesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.machines.len(), 2);
+    assert!(listed.machines[0].id < listed.machines[1].id);
+    assert_eq!(listed.machines[0].name, "desktop");
+    assert_eq!(listed.machines[0].public_key, desktop_public);
+    assert!(listed.machines[0].registered_at.is_some());
+    assert!(listed.machines[0].revoked_at.is_none());
+    assert_eq!(listed.machines[1].name, "laptop");
+    assert_eq!(listed.machines[1].public_key, laptop_public);
+    assert!(listed.machines[1].registered_at.is_some());
+    assert!(listed.machines[1].revoked_at.is_some());
+    assert_eq!(listed.machine_bytes_used, expected_bytes);
+    assert_eq!(listed.machine_bytes_max, features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT);
+    assert_eq!(listed.machines_max, u32::from(database::queries::nix_cache_machines::MACHINES_MAX));
     drop(closer);
 }

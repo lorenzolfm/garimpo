@@ -82,6 +82,7 @@ pub enum ConfigError {
     InvalidExemptReason { job: String, reason: &'static str },
     InvalidRetries { step: String, retries: u32 },
     ConflictingRetries { step: String },
+    ConflictingSafeToRetry { step: String, safe: bool },
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
     InvalidAction { step: String, reason: &'static str },
     InvalidSandbox { step: String, reason: &'static str },
@@ -175,6 +176,12 @@ impl std::fmt::Display for ConfigError {
             },
             Self::ConflictingRetries { step } => {
                 write!(f, "step {step:?} cannot set both retries and max_attempts")
+            },
+            Self::ConflictingSafeToRetry { step, safe: true } => {
+                write!(f, "step {step:?} cannot set both safe_to_retry = true and retries = 0")
+            },
+            Self::ConflictingSafeToRetry { step, safe: false } => {
+                write!(f, "step {step:?} asks for more attempts but sets safe_to_retry = false")
             },
             Self::InvalidMaxAttempts { step, attempts, max_attempts } => {
                 write!(f, "step {step:?} max_attempts={attempts} must be within 1..={max_attempts}")
@@ -1253,6 +1260,7 @@ pub struct StepConfig {
     pub labels: Vec<Label>,
     pub timeout: JobTimeout,
     pub max_attempts: StepMaxAttempts,
+    pub safe_to_retry: Option<bool>,
     pub allow_failure: bool,
     pub deploy_gate_exempt: Option<ExemptReason>,
     pub env: std::collections::BTreeMap<EnvKey, String>,
@@ -2004,6 +2012,16 @@ fn parse_step_config(
         },
         (None, None | Some(0)) => StepMaxAttempts::default(),
     };
+    let implied_safe = match raw.retries {
+        Some(retries) => Some(retries > 0),
+        None => (max_attempts.get() > 1).then_some(true),
+    };
+    if let (Some(safe), Some(implied)) = (raw.safe_to_retry, implied_safe)
+        && safe != implied
+    {
+        return Err(ConfigError::ConflictingSafeToRetry { step: name.as_str().to_owned(), safe });
+    }
+    let safe_to_retry = raw.safe_to_retry.or(implied_safe);
 
     let mut env = std::collections::BTreeMap::new();
     for (k, v) in raw.env {
@@ -2100,6 +2118,7 @@ fn parse_step_config(
         labels,
         timeout,
         max_attempts,
+        safe_to_retry,
         allow_failure: raw.allow_failure.unwrap_or(false),
         deploy_gate_exempt,
         env,
@@ -2412,6 +2431,7 @@ struct RawDefaultsConfig {
     timeout_secs: Option<u32>,
     max_attempts: Option<u32>,
     retries: Option<u32>,
+    safe_to_retry: Option<bool>,
     allow_failure: Option<bool>,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
@@ -2432,6 +2452,7 @@ struct RawTemplateConfig {
     timeout_secs: Option<u32>,
     max_attempts: Option<u32>,
     retries: Option<u32>,
+    safe_to_retry: Option<bool>,
     allow_failure: Option<bool>,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
@@ -2450,6 +2471,7 @@ struct RawStepLayer {
     timeout_secs: Option<u32>,
     max_attempts: Option<u32>,
     retries: Option<u32>,
+    safe_to_retry: Option<bool>,
     allow_failure: Option<bool>,
     env: std::collections::BTreeMap<String, String>,
     secrets: Option<Vec<String>>,
@@ -2468,6 +2490,7 @@ impl RawStepLayer {
             timeout_secs: raw.timeout_secs,
             max_attempts: raw.max_attempts,
             retries: raw.retries,
+            safe_to_retry: raw.safe_to_retry,
             allow_failure: raw.allow_failure,
             env: raw.env,
             secrets: raw.secrets,
@@ -2486,6 +2509,7 @@ impl RawStepLayer {
             timeout_secs: raw.timeout_secs,
             max_attempts: raw.max_attempts,
             retries: raw.retries,
+            safe_to_retry: raw.safe_to_retry,
             allow_failure: raw.allow_failure,
             env: raw.env.clone(),
             secrets: raw.secrets.clone(),
@@ -2506,6 +2530,9 @@ impl RawStepLayer {
             self.timeout_secs = Some(timeout_secs);
         }
         merge_retries(&mut self.max_attempts, &mut self.retries, layer.max_attempts, layer.retries);
+        if let Some(safe_to_retry) = layer.safe_to_retry {
+            self.safe_to_retry = Some(safe_to_retry);
+        }
         if let Some(allow_failure) = layer.allow_failure {
             self.allow_failure = Some(allow_failure);
         }
@@ -2724,6 +2751,7 @@ fn resolve_raw_step(
         timeout_secs: step.timeout_secs.take(),
         max_attempts: step.max_attempts.take(),
         retries: step.retries.take(),
+        safe_to_retry: step.safe_to_retry.take(),
         allow_failure: step.allow_failure.take(),
         env: std::mem::take(&mut step.env),
         secrets: step.secrets.take(),
@@ -2740,6 +2768,7 @@ fn resolve_raw_step(
     step.timeout_secs = merged.timeout_secs;
     step.max_attempts = merged.max_attempts;
     step.retries = merged.retries;
+    step.safe_to_retry = merged.safe_to_retry;
     step.allow_failure = merged.allow_failure;
     step.env = merged.env;
     step.secrets = merged.secrets;
@@ -2781,6 +2810,7 @@ struct RawStepConfig {
     timeout_secs: Option<u32>,
     max_attempts: Option<u32>,
     retries: Option<u32>,
+    safe_to_retry: Option<bool>,
     allow_failure: Option<bool>,
     deploy_gate_exempt: Option<String>,
     #[serde(default)]
@@ -2813,6 +2843,7 @@ impl RawStepConfig {
             timeout_secs: _,
             max_attempts: _,
             retries: _,
+            safe_to_retry: _,
             allow_failure: _,
             deploy_gate_exempt: _,
             env,
@@ -3496,6 +3527,43 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
         }
         for invalid in ["retries = -1", "retries = 4", "retries = 0\nmax_attempts = 2"] {
             assert!(parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn a_step_that_asks_for_more_attempts_is_safe_to_retry() {
+        let parse = |settings: &str| {
+            crate::config::CiConfig::parse_toml(&format!(
+                "[[steps]]\nname = 'test'\ncommand = 'true'\n{settings}"
+            ))
+        };
+        for (settings, safe) in [
+            ("", None),
+            ("max_attempts = 1", None),
+            ("max_attempts = 2", Some(true)),
+            ("retries = 0", Some(false)),
+            ("retries = 1", Some(true)),
+            ("safe_to_retry = true", Some(true)),
+            ("safe_to_retry = false", Some(false)),
+            ("safe_to_retry = true\nretries = 1", Some(true)),
+            ("safe_to_retry = false\nretries = 0", Some(false)),
+            ("safe_to_retry = false\nmax_attempts = 1", Some(false)),
+        ] {
+            assert_eq!(parse(settings).unwrap().steps[0].safe_to_retry, safe, "{settings}");
+        }
+        for (conflict, declared) in [
+            ("safe_to_retry = true\nretries = 0", true),
+            ("safe_to_retry = false\nretries = 1", false),
+            ("safe_to_retry = false\nmax_attempts = 2", false),
+        ] {
+            assert!(
+                matches!(
+                    parse(conflict),
+                    Err(crate::config::ConfigError::ConflictingSafeToRetry { safe, .. })
+                        if safe == declared
+                ),
+                "{conflict}"
+            );
         }
     }
 

@@ -11,54 +11,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'schedule' && 'cache' || github.ref }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && github.ref || 'cache' }}
   cancel-in-progress: false
 
 jobs:
   nix:
-    if: ${{ github.event_name != 'schedule' }}
-    runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
       contents: read
     steps:
-      - name: Validate workflow variables
-        env:
-          SELF_HOSTED_RUNNER: ${{ vars.SELF_HOSTED_RUNNER }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
-            jq_expr='type == "array" and length > 0 and all(.[]; type == "string" and length > 0)'
-            if ! jq -e "$jq_expr" >/dev/null 2>&1 <<< "$SELF_HOSTED_RUNNER"; then
-              echo "SELF_HOSTED_RUNNER must be a JSON array of non-empty strings" >&2
-              exit 1
-            fi
-            expected="self-hosted"
-          else
-            expected="github-hosted"
-          fi
-          if [[ "$RUNNER_ENVIRONMENT" != "$expected" ]]; then
-            echo "Expected a $expected runner, got $RUNNER_ENVIRONMENT" >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Check for pre-installed Nix
-        id: nix-check
-        run: |
-          set -euo pipefail
-          if command -v nix >/dev/null 2>&1; then
-            echo "installed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "installed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install Nix (GitHub-hosted fallback)
-        if: ${{ steps.nix-check.outputs.installed != 'true' }}
+      - name: Install Nix
         uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
         with:
           extra_nix_config: |
@@ -67,8 +35,7 @@ jobs:
             connect-timeout = 5
             fallback = true
 
-      - name: Cache Nix store (GitHub-hosted fallback)
-        if: ${{ runner.environment == 'github-hosted' }}
+      - name: Cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with: &nix_cache
           primary-key: >-
@@ -85,7 +52,7 @@ jobs:
           args=(
             --flake .
             --eval-workers 1
-            --eval-max-memory-size 2048
+            --eval-max-memory-size 6144
             --extra-output packages.x86_64-linux.default
             --extra-output packages.x86_64-linux.image
             --extra-output packages.x86_64-linux.workerImage
@@ -96,11 +63,8 @@ jobs:
 
   warm-github-cache:
     if: >-
-      ${{ vars.SELF_HOSTED_RUNNER != ''
-      && github.ref == 'refs/heads/main'
-      && (github.event_name == 'push'
-          || github.event_name == 'schedule'
-          || github.event_name == 'workflow_dispatch') }}
+      ${{ github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -156,17 +120,8 @@ jobs:
   publish:
     needs: [nix]
     if: >-
-      ${{ github.ref == 'refs/heads/main'
-      && (github.event_name == 'workflow_dispatch'
-          || (github.event_name == 'push' && vars.DEPLOY_FROM_GITHUB != 'off')) }}
-    runs-on: >-
-      ${{
-        (vars.SELF_HOSTED_RUNNER != ''
-         && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-         && github.ref == 'refs/heads/main')
-        && fromJSON(vars.SELF_HOSTED_RUNNER)
-        || 'ubuntu-latest'
-      }}
+      ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
@@ -180,57 +135,12 @@ jobs:
     concurrency:
       group: publish-${{ github.repository }}
       cancel-in-progress: false
-    env:
-      TRUSTED_SELF_HOSTED: >-
-        ${{
-          vars.SELF_HOSTED_RUNNER != ''
-          && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-          && github.ref == 'refs/heads/main'
-        }}
     steps:
-      - name: Validate workflow variables
-        env:
-          SELF_HOSTED_RUNNER: ${{ vars.SELF_HOSTED_RUNNER }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
-            jq_expr='type == "array" and length > 0 and all(.[]; type == "string" and length > 0)'
-            if ! jq -e "$jq_expr" >/dev/null 2>&1 <<< "$SELF_HOSTED_RUNNER"; then
-              echo "SELF_HOSTED_RUNNER must be a JSON array of non-empty strings" >&2
-              exit 1
-            fi
-          fi
-          case "$TRUSTED_SELF_HOSTED" in
-            true) expected_env="self-hosted" ;;
-            false) expected_env="github-hosted" ;;
-            *)
-              echo "unexpected TRUSTED_SELF_HOSTED value: $TRUSTED_SELF_HOSTED" >&2
-              exit 1
-              ;;
-          esac
-          if [[ "$RUNNER_ENVIRONMENT" != "$expected_env" ]]; then
-            echo "TRUSTED_SELF_HOSTED=$TRUSTED_SELF_HOSTED, but the job runs on a" \
-              "$RUNNER_ENVIRONMENT runner: runs-on and TRUSTED_SELF_HOSTED disagree" >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Check for pre-installed Nix
-        id: nix-check
-        run: |
-          set -euo pipefail
-          if command -v nix >/dev/null 2>&1; then
-            echo "installed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "installed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install Nix (GitHub-hosted fallback)
-        if: ${{ steps.nix-check.outputs.installed != 'true' }}
+      - name: Install Nix
         uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
         with:
           extra_nix_config: |
@@ -239,8 +149,7 @@ jobs:
             connect-timeout = 5
             fallback = true
 
-      - name: Restore Nix store cache (GitHub-hosted fallback)
-        if: ${{ env.TRUSTED_SELF_HOSTED != 'true' }}
+      - name: Restore Nix store cache
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
@@ -480,7 +389,8 @@ jobs:
           deploy_worker=false
           deploy_analyst=false
           if [[ "$status" != "behind" ]]; then
-            worker_inputs='^(worker|runner|artifacts|project_config|proto_build|proto)/'
+            worker_inputs='^(worker|runner|artifacts|json_logging|nix_cache_core'
+            worker_inputs+='|project_config|proto_build|proto)/'
             worker_inputs+="|^($build_files|nix/worker-image\.nix)\$"
             if needs_deploy garimpo-worker apps/garimpo/worker.yaml "$worker_inputs"; then
               deploy_worker=true
@@ -499,13 +409,14 @@ jobs:
             echo "deploy_analyst=$deploy_analyst"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Deploy through a homelab pull request
+      - name: Deploy to homelab
         if: >-
           ${{ steps.compare.outputs.deploy_app == 'true'
           || steps.compare.outputs.deploy_worker == 'true'
           || steps.compare.outputs.deploy_analyst == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          HOMELAB_DEPLOY_KEY: ${{ secrets.HOMELAB_DEPLOY_KEY }}
           DEPLOY_APP: ${{ steps.compare.outputs.deploy_app }}
           DEPLOY_WORKER: ${{ steps.compare.outputs.deploy_worker }}
           DEPLOY_ANALYST: ${{ steps.compare.outputs.deploy_analyst }}

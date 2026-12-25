@@ -36,7 +36,7 @@ const DELETE_SCHEDULE_SLOTS_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(DELETE_SC
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::schedules)]
 pub struct ScheduleRow {
     pub id: crate::types::ScheduleId,
     pub public_id: crate::types::Uuidv7,
@@ -83,7 +83,7 @@ impl ScheduleRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::slots)]
 pub struct SlotRow {
     pub id: crate::types::SlotId,
     pub public_id: crate::types::Uuidv7,
@@ -580,14 +580,14 @@ fn extract_schedule_failure_reason(summary: &crate::types::SummaryMarkdown) -> O
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::slots)]
 struct ScheduleLatestSlotRunRow {
     schedule_id: Option<crate::types::ScheduleId>,
     run_id: Option<crate::types::RunId>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct RunFailureJobRow {
     run_id: crate::types::RunId,
     name: crate::types::JobName,
@@ -746,7 +746,7 @@ pub async fn list_schedules_by_ids(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::schedules)]
 struct ScheduleRecentShardsRow {
     id: crate::types::ScheduleId,
     #[diesel(
@@ -911,10 +911,11 @@ pub async fn list_slots_in_range(
     query.load_up_to(connection, capped).await
 }
 
-pub async fn list_existing_schedule_dates(
+async fn list_schedule_dates(
     connection: &mut crate::ReadConnection<'_>,
     schedule_id: crate::types::ScheduleId,
     dates: &[time::Date],
+    exclude_deletable_after: Option<time::OffsetDateTime>,
 ) -> Result<std::collections::BTreeSet<time::Date>, crate::Error> {
     if dates.is_empty() {
         return Ok(std::collections::BTreeSet::new());
@@ -923,16 +924,31 @@ pub async fn list_existing_schedule_dates(
     let count = u16::try_from(dates.len())
         .unwrap_or_else(|_| unreachable!("bounded by MATERIALIZE_DATES_MAX"));
     let date_opts: Vec<Option<time::Date>> = dates.iter().copied().map(Some).collect();
-    let rows: Vec<Option<time::Date>> = crate::schema::slots::table
+    let mut query = crate::schema::slots::table
         .filter(
             crate::schema::slots::schedule_id
                 .eq(Some(schedule_id))
                 .and(crate::schema::slots::schedule_date.eq_any(date_opts)),
         )
         .select(crate::schema::slots::schedule_date)
-        .load_at_most(connection, count)
-        .await?;
+        .into_boxed();
+    if let Some(after) = exclude_deletable_after {
+        query = query.filter(
+            crate::schema::slots::status
+                .ne(crate::types::SlotStatus::Scheduled)
+                .or(crate::schema::slots::starts_at.le(after)),
+        );
+    }
+    let rows: Vec<Option<time::Date>> = query.load_at_most(connection, count).await?;
     Ok(rows.into_iter().flatten().collect())
+}
+
+pub async fn list_existing_schedule_dates(
+    connection: &mut crate::ReadConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+    dates: &[time::Date],
+) -> Result<std::collections::BTreeSet<time::Date>, crate::Error> {
+    list_schedule_dates(connection, schedule_id, dates, None).await
 }
 
 pub async fn list_non_deletable_schedule_dates(
@@ -941,28 +957,7 @@ pub async fn list_non_deletable_schedule_dates(
     dates: &[time::Date],
     after: time::OffsetDateTime,
 ) -> Result<std::collections::BTreeSet<time::Date>, crate::Error> {
-    if dates.is_empty() {
-        return Ok(std::collections::BTreeSet::new());
-    }
-    assert!(dates.len() <= MATERIALIZE_DATES_MAX);
-    let count = u16::try_from(dates.len())
-        .unwrap_or_else(|_| unreachable!("bounded by MATERIALIZE_DATES_MAX"));
-    let date_opts: Vec<Option<time::Date>> = dates.iter().copied().map(Some).collect();
-    let rows: Vec<Option<time::Date>> = crate::schema::slots::table
-        .filter(
-            crate::schema::slots::schedule_id
-                .eq(Some(schedule_id))
-                .and(crate::schema::slots::schedule_date.eq_any(date_opts))
-                .and(
-                    crate::schema::slots::status
-                        .ne(crate::types::SlotStatus::Scheduled)
-                        .or(crate::schema::slots::starts_at.le(after)),
-                ),
-        )
-        .select(crate::schema::slots::schedule_date)
-        .load_at_most(connection, count)
-        .await?;
-    Ok(rows.into_iter().flatten().collect())
+    list_schedule_dates(connection, schedule_id, dates, Some(after)).await
 }
 
 pub async fn find_first_overlapping_holding_slot(
@@ -1148,24 +1143,35 @@ pub async fn activate_slot(
     Ok(row)
 }
 
+async fn transition_slot_status(
+    connection: &mut crate::WriteConnection<'_>,
+    slot_id: crate::types::SlotId,
+    allowed_from: &[crate::types::SlotStatus],
+    next_status: crate::types::SlotStatus,
+) -> Result<Option<SlotRow>, crate::Error> {
+    assert_ne!(allowed_from, []);
+    assert!(allowed_from.iter().all(|status| !status.is_terminal()));
+    assert!(next_status.is_terminal(), "activate_slot also sets the run and the window");
+    let now = connection.now();
+    diesel::update(crate::schema::slots::table.filter(
+        crate::schema::slots::id.eq(slot_id).and(crate::schema::slots::status.eq_any(allowed_from)),
+    ))
+    .set((crate::schema::slots::status.eq(next_status), crate::schema::slots::updated_at.eq(now)))
+    .returning(SlotRow::as_returning())
+    .get_at_most_one(connection)
+    .await
+}
+
 pub async fn complete_slot(
     connection: &mut crate::WriteConnection<'_>,
     slot_id: crate::types::SlotId,
 ) -> Result<Option<SlotRow>, crate::Error> {
-    let now = connection.now();
-    diesel::update(
-        crate::schema::slots::table.filter(
-            crate::schema::slots::id
-                .eq(slot_id)
-                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Active)),
-        ),
+    transition_slot_status(
+        connection,
+        slot_id,
+        &[crate::types::SlotStatus::Active],
+        crate::types::SlotStatus::Completed,
     )
-    .set((
-        crate::schema::slots::status.eq(crate::types::SlotStatus::Completed),
-        crate::schema::slots::updated_at.eq(now),
-    ))
-    .returning(SlotRow::as_returning())
-    .get_at_most_one(connection)
     .await
 }
 
@@ -1173,17 +1179,12 @@ pub async fn cancel_slot(
     connection: &mut crate::WriteConnection<'_>,
     slot_id: crate::types::SlotId,
 ) -> Result<Option<SlotRow>, crate::Error> {
-    let now = connection.now();
-    let cancellable = [crate::types::SlotStatus::Scheduled, crate::types::SlotStatus::Active];
-    diesel::update(crate::schema::slots::table.filter(
-        crate::schema::slots::id.eq(slot_id).and(crate::schema::slots::status.eq_any(cancellable)),
-    ))
-    .set((
-        crate::schema::slots::status.eq(crate::types::SlotStatus::Cancelled),
-        crate::schema::slots::updated_at.eq(now),
-    ))
-    .returning(SlotRow::as_returning())
-    .get_at_most_one(connection)
+    transition_slot_status(
+        connection,
+        slot_id,
+        &[crate::types::SlotStatus::Scheduled, crate::types::SlotStatus::Active],
+        crate::types::SlotStatus::Cancelled,
+    )
     .await
 }
 
@@ -1191,20 +1192,12 @@ pub async fn mark_slot_missed(
     connection: &mut crate::WriteConnection<'_>,
     slot_id: crate::types::SlotId,
 ) -> Result<Option<SlotRow>, crate::Error> {
-    let now = connection.now();
-    diesel::update(
-        crate::schema::slots::table.filter(
-            crate::schema::slots::id
-                .eq(slot_id)
-                .and(crate::schema::slots::status.eq(crate::types::SlotStatus::Scheduled)),
-        ),
+    transition_slot_status(
+        connection,
+        slot_id,
+        &[crate::types::SlotStatus::Scheduled],
+        crate::types::SlotStatus::Missed,
     )
-    .set((
-        crate::schema::slots::status.eq(crate::types::SlotStatus::Missed),
-        crate::schema::slots::updated_at.eq(now),
-    ))
-    .returning(SlotRow::as_returning())
-    .get_at_most_one(connection)
     .await
 }
 
@@ -1318,7 +1311,7 @@ pub struct TargetLastRun {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct TargetLastRunRow {
     target_id: Option<crate::types::TargetId>,
     run_id: crate::types::RunId,
@@ -1425,13 +1418,13 @@ fn slot_end_summary(
         .unwrap_or_else(|error| unreachable!("the text is bounded and not empty: {error}"))
 }
 
+type SlotEndSummaries =
+    std::collections::BTreeMap<crate::types::JobId, crate::types::SummaryMarkdown>;
+
 async fn load_slot_end_summaries(
     connection: &mut crate::ReadConnection<'_>,
     jobs: &[crate::queries::runs::JobRow],
-) -> Result<
-    std::collections::BTreeMap<crate::types::JobId, crate::types::SummaryMarkdown>,
-    crate::Error,
-> {
+) -> Result<SlotEndSummaries, crate::Error> {
     let mut targets = Vec::new();
     for job in jobs {
         targets.extend(job.to_wait_target()?);
@@ -1447,6 +1440,45 @@ async fn load_slot_end_summaries(
         .collect())
 }
 
+async fn load_slot_end_jobs(
+    connection: &mut crate::ReadConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<(Vec<crate::queries::runs::JobRow>, SlotEndSummaries), crate::Error> {
+    let jobs = crate::queries::runs::list_jobs_for_run(connection, run_id).await?;
+    let summaries = load_slot_end_summaries(connection, &jobs).await?;
+    Ok((jobs, summaries))
+}
+
+async fn cancel_slot_end_job(
+    connection: &mut crate::WriteConnection<'_>,
+    job: &crate::queries::runs::JobRow,
+    summary: Option<&crate::types::SummaryMarkdown>,
+) -> Result<usize, crate::Error> {
+    assert!(
+        matches!(job.state, crate::types::JobState::Queued | crate::types::JobState::Leased),
+        "a started job stops or is preempted",
+    );
+    let now = connection.now();
+    diesel::update(
+        crate::schema::jobs::table.filter(
+            crate::schema::jobs::id
+                .eq(job.id)
+                .and(crate::schema::jobs::lease_id.eq(job.lease_id))
+                .and(crate::schema::jobs::state.eq(job.state)),
+        ),
+    )
+    .set((
+        crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+        crate::schema::jobs::summary_markdown.eq(summary),
+        crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+        crate::schema::jobs::finished_at.eq(Some(now)),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_at_most(connection, 1)
+    .await
+}
+
 pub async fn request_graceful_stop_for_run(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
@@ -1456,13 +1488,7 @@ pub async fn request_graceful_stop_for_run(
     let grace = time::Duration::try_from(grace_period)
         .unwrap_or_else(|_| unreachable!("bounded grace_period fits in time::Duration"));
     let now = connection.now();
-    let jobs = crate::schema::jobs::table
-        .filter(crate::schema::jobs::run_id.eq(run_id))
-        .order(crate::schema::jobs::id.asc())
-        .select(crate::queries::runs::JobRow::as_select())
-        .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
-        .await?;
-    let summaries = load_slot_end_summaries(connection, &jobs).await?;
+    let (jobs, summaries) = load_slot_end_jobs(connection, run_id).await?;
 
     let mut cancelled = 0_usize;
     let mut moved_to_stopping = 0_usize;
@@ -1471,24 +1497,7 @@ pub async fn request_graceful_stop_for_run(
     for job in jobs {
         match job.state {
             crate::types::JobState::Queued | crate::types::JobState::Leased => {
-                let updated = diesel::update(
-                    crate::schema::jobs::table.filter(
-                        crate::schema::jobs::id
-                            .eq(job.id)
-                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
-                            .and(crate::schema::jobs::state.eq(job.state)),
-                    ),
-                )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
-                    crate::schema::jobs::summary_markdown.eq(summaries.get(&job.id)),
-                    crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
-                    crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
-                    crate::schema::jobs::finished_at.eq(Some(now)),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_at_most(connection, 1)
-                .await?;
+                let updated = cancel_slot_end_job(connection, &job, summaries.get(&job.id)).await?;
                 cancelled = cancelled.saturating_add(updated);
             },
             crate::types::JobState::Running => {
@@ -1550,13 +1559,7 @@ pub async fn force_kill_run_for_slot(
     run_id: crate::types::RunId,
 ) -> Result<ForceKillOutcome, crate::Error> {
     let now = connection.now();
-    let jobs = crate::schema::jobs::table
-        .filter(crate::schema::jobs::run_id.eq(run_id))
-        .order(crate::schema::jobs::id.asc())
-        .select(crate::queries::runs::JobRow::as_select())
-        .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
-        .await?;
-    let summaries = load_slot_end_summaries(connection, &jobs).await?;
+    let (jobs, summaries) = load_slot_end_jobs(connection, run_id).await?;
 
     let mut cancelled = 0_usize;
     let mut preempted_count = 0_usize;
@@ -1565,24 +1568,7 @@ pub async fn force_kill_run_for_slot(
     for job in jobs {
         match job.state {
             crate::types::JobState::Queued => {
-                let updated = diesel::update(
-                    crate::schema::jobs::table.filter(
-                        crate::schema::jobs::id
-                            .eq(job.id)
-                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
-                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Queued)),
-                    ),
-                )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
-                    crate::schema::jobs::summary_markdown.eq(summaries.get(&job.id)),
-                    crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
-                    crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
-                    crate::schema::jobs::finished_at.eq(Some(now)),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_at_most(connection, 1)
-                .await?;
+                let updated = cancel_slot_end_job(connection, &job, summaries.get(&job.id)).await?;
                 cancelled = cancelled.saturating_add(updated);
             },
             crate::types::JobState::Leased
@@ -1600,6 +1586,8 @@ pub async fn force_kill_run_for_slot(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+                    crate::schema::jobs::failure_cause
+                        .eq(Some(crate::types::FailureCause::Infrastructure)),
                     crate::schema::jobs::summary_markdown.eq(Some(summary)),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
@@ -1650,35 +1638,10 @@ async fn reconcile_terminal_run(
     else {
         return Ok(false);
     };
-    let next_raw = (*run.version)
-        .checked_add(1)
-        .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
-    let next_version = crate::types::PositiveBigint::try_from(next_raw)
-        .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
 
-    match run.state {
+    let (final_state, cancel_reason) = match run.state {
         crate::types::RunState::Held | crate::types::RunState::Pending => {
-            let updated = diesel::update(
-                crate::schema::runs::table.filter(
-                    crate::schema::runs::id
-                        .eq(run.id)
-                        .and(crate::schema::runs::state.eq(run.state))
-                        .and(crate::schema::runs::version.eq(run.version)),
-                ),
-            )
-            .set((
-                crate::schema::runs::state.eq(crate::types::RunState::Cancelled),
-                crate::schema::runs::cancel_reason.eq(Some(pending_cancel_reason)),
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::finished_at.eq(Some(now)),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .execute_at_most(connection, 1)
-            .await?;
-            if updated > 0 {
-                notify_run_changed(connection, run.id).await?;
-            }
-            Ok(updated > 0)
+            (crate::types::RunState::Cancelled, Some(pending_cancel_reason))
         },
         crate::types::RunState::Waiting | crate::types::RunState::Running => {
             let jobs = crate::schema::jobs::table
@@ -1691,31 +1654,40 @@ async fn reconcile_terminal_run(
             else {
                 return Ok(false);
             };
-            let updated = diesel::update(
-                crate::schema::runs::table.filter(
-                    crate::schema::runs::id
-                        .eq(run.id)
-                        .and(crate::schema::runs::state.eq(run.state))
-                        .and(crate::schema::runs::version.eq(run.version)),
-                ),
-            )
-            .set((
-                crate::schema::runs::state.eq(final_state),
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::finished_at.eq(Some(now)),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .execute_at_most(connection, 1)
-            .await?;
-            if updated > 0 {
-                notify_run_changed(connection, run.id).await?;
-            }
-            Ok(updated > 0)
+            (final_state, None)
         },
         crate::types::RunState::Succeeded
         | crate::types::RunState::Failed
-        | crate::types::RunState::Cancelled => Ok(false),
+        | crate::types::RunState::Cancelled => return Ok(false),
+    };
+    assert!(final_state.is_terminal(), "a run finishes in a terminal state");
+
+    let next_raw = (*run.version)
+        .checked_add(1)
+        .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
+    let next_version = crate::types::PositiveBigint::try_from(next_raw)
+        .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
+    let updated = diesel::update(
+        crate::schema::runs::table.filter(
+            crate::schema::runs::id
+                .eq(run.id)
+                .and(crate::schema::runs::state.eq(run.state))
+                .and(crate::schema::runs::version.eq(run.version)),
+        ),
+    )
+    .set((
+        crate::schema::runs::state.eq(final_state),
+        crate::schema::runs::cancel_reason.eq(cancel_reason),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::finished_at.eq(Some(now)),
+        crate::schema::runs::updated_at.eq(now),
+    ))
+    .execute_at_most(connection, 1)
+    .await?;
+    if updated > 0 {
+        notify_run_changed(connection, run.id).await?;
     }
+    Ok(updated > 0)
 }
 
 #[cfg(test)]

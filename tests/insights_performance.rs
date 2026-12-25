@@ -1435,6 +1435,17 @@ struct RecordingIssueOpener {
 }
 
 impl features::insights::IssueOpener for RecordingIssueOpener {
+    fn answer_issue<'a>(
+        &'a self,
+        _: &'a database::types::GithubLogin,
+        _: &'a database::types::GithubRepoName,
+        _: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        _: features::insights::IssueAnswer<'a>,
+    ) -> features::insights::Answering<'a> {
+        unreachable!("nothing answers issue #{} here", *issue_number)
+    }
+
     fn open_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,
@@ -2672,7 +2683,7 @@ async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
 }
 
 #[tokio::test]
-async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
+async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
     let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(10)));
@@ -2942,7 +2953,7 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
             panic!("project exists")
         },
     };
-    assert!(first_sweep.created >= 5, "expected suggestions from all 5 signals: {first_sweep:?}");
+    assert_eq!(first_sweep.created, 3, "a crash, a mutant and a slow check: {first_sweep:?}");
     assert_eq!(first_sweep.updated, 0);
 
     let second_sweep = match database::within(
@@ -2976,11 +2987,12 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     .unwrap();
     let kinds: std::collections::BTreeSet<_> =
         all_insights.iter().map(|insight| insight.signal_kind).collect();
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Fuzz));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Mutation));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Metrics));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Logs));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Traces));
+    let own = [
+        database::types::insights::InsightSignalKind::Fuzz,
+        database::types::insights::InsightSignalKind::Mutation,
+        database::types::insights::InsightSignalKind::Metrics,
+    ];
+    assert_eq!(kinds, own.into(), "the two Sentinel findings stay findings");
     for insight in &all_insights {
         assert!((2..=3).contains(&insight.options.as_slice().len()));
         assert_ne!(insight.evidence.summary(), "");
@@ -3066,8 +3078,8 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
 
     let to_dismiss = all_insights
         .iter()
-        .find(|i| i.signal_kind == database::types::insights::InsightSignalKind::Logs)
-        .expect("logs suggestion present");
+        .find(|i| i.signal_kind == database::types::insights::InsightSignalKind::Mutation)
+        .expect("mutation suggestion present");
     let dismissed = database::within(
         database::Budget::of(1),
         features::insights::dismiss_insight(&pool, to_dismiss.id),
@@ -3093,7 +3105,7 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
         features::insights::list_insights_filtered(
             &pool,
             Some(project_id),
-            Some(database::types::insights::InsightSignalKind::Logs),
+            Some(database::types::insights::InsightSignalKind::Mutation),
             true,
             None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
@@ -3959,6 +3971,130 @@ async fn create_mutation_insight_sets_mutation_signal_kind() {
     close.close();
 }
 
+fn unix_seconds(at: time::OffsetDateTime) -> f64 {
+    f64::from(u32::try_from(at.unix_timestamp()).unwrap())
+}
+
+struct FuzzSeeder<'client> {
+    client: &'client tokio_postgres::Client,
+    project_id: database::types::ProjectId,
+    worker_id: database::types::WorkerId,
+}
+
+impl FuzzSeeder<'_> {
+    async fn add_target(&self, name: &str, enabled: bool, at: time::OffsetDateTime) {
+        self.client
+            .execute(
+                "INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, \
+                 memory_mib, default_duration_seconds, enabled, created_at, updated_at) \
+                 VALUES (uuidv7(), $1, $2::text::target_name, 'fuzz', 1000, 512, 60, $3, \
+                 to_timestamp($4), to_timestamp($4))",
+                &[&*self.project_id, &name, &enabled, &unix_seconds(at)],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn add_run(&self, at: time::OffsetDateTime) -> i64 {
+        self.client
+            .query_one(
+                "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, \
+                 actor, state, version, priority, created_at, started_at, finished_at, \
+                 updated_at) VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, \
+                 'lorenzolfm', 'failed', 1, 'low', to_timestamp($3), to_timestamp($3), \
+                 to_timestamp($3), to_timestamp($3)) RETURNING id",
+                &[&*self.project_id, &fixed_sha(9001).as_str(), &unix_seconds(at)],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    async fn add_job(
+        &self,
+        run_id: i64,
+        target: &str,
+        state: &str,
+        summary: &str,
+        at: time::OffsetDateTime,
+    ) -> i64 {
+        let (name, linked_target) = if state == "crashed" {
+            ("triggered".to_owned(), Some(target))
+        } else {
+            (format!("fuzz:{target}"), None)
+        };
+        self.client
+            .query_one(
+                "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on, \
+                 required_arch, required_labels, spec_json, state, attempt, max_attempts, \
+                 worker_id, lease_id, summary_json, created_at, started_at, finished_at, \
+                 updated_at) VALUES (uuidv7(), $1, (SELECT id FROM targets \
+                 WHERE project_id = $7 AND name = $8::text), $2::text, 'fuzz', ARRAY[]::text[], \
+                 'x86_64', ARRAY[]::text[], '{}'::jsonb, $3::text::job_state, 1, 1, $4, 1, \
+                 $5::text::jsonb, to_timestamp($6), to_timestamp($6), to_timestamp($6), \
+                 to_timestamp($6)) RETURNING id",
+                &[
+                    &run_id,
+                    &name,
+                    &state,
+                    &*self.worker_id,
+                    &summary,
+                    &unix_seconds(at),
+                    &*self.project_id,
+                    &linked_target,
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    async fn add_night(&self, at: time::OffsetDateTime, results: &[(&str, u32, u32)]) {
+        let run_id = self.add_run(at).await;
+        for (target, speed, edges) in results {
+            let summary = format!(
+                r#"{{"executions":{speed}000,"execs_per_sec":{speed},"coverage_edges":{edges}}}"#
+            );
+            self.add_job(run_id, target, "succeeded", &summary, at).await;
+        }
+    }
+}
+
+async fn sweep_projects(
+    pool: &database::Pool,
+) -> Result<features::insights::suggest::SweepSummary, database::Error> {
+    database::within(
+        database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
+        features::insights::suggest::sweep_all_projects(
+            pool,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+}
+
+async fn cards_by_fingerprint(
+    pool: &database::Pool,
+    history: bool,
+) -> std::collections::BTreeMap<String, database::queries::insights::Insight> {
+    database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            pool,
+            None,
+            None,
+            history,
+            None,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|card| (card.fingerprint.as_ref().unwrap().as_str().to_owned(), card))
+    .collect()
+}
+
 #[tokio::test]
 async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     const WORKED: &str = r#"{"executions":50000,"crash_count":0}"#;
@@ -3973,91 +4109,13 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
         tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
 
-    let seconds = |at: time::OffsetDateTime| f64::from(u32::try_from(at.unix_timestamp()).unwrap());
-    let add_target = async |name: &str, enabled: bool| {
-        client
-            .execute(
-                "INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, \
-                 memory_mib, default_duration_seconds, enabled, created_at, updated_at) \
-                 VALUES (uuidv7(), $1, $2::text::target_name, 'fuzz', 1000, 512, 60, $3, \
-                 to_timestamp($4), to_timestamp($4))",
-                &[&*project_id, &name, &enabled, &seconds(now)],
-            )
-            .await
-            .unwrap();
-    };
+    let fuzzing = FuzzSeeder { client: &client, project_id, worker_id };
     let add_run = async |target: &str, state: &str, summary: &str, at: time::OffsetDateTime| {
-        let run_id: i64 = client
-            .query_one(
-                "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, \
-                 actor, state, version, priority, created_at, started_at, finished_at, \
-                 updated_at) VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, \
-                 'lorenzolfm', 'failed', 1, 'low', to_timestamp($3), to_timestamp($3), \
-                 to_timestamp($3), to_timestamp($3)) RETURNING id",
-                &[&*project_id, &fixed_sha(9001).as_str(), &seconds(at)],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        let (name, linked_target) = if state == "crashed" {
-            ("triggered".to_owned(), Some(target))
-        } else {
-            (format!("fuzz:{target}"), None)
-        };
-        let job_id: i64 = client
-            .query_one(
-                "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on, \
-                 required_arch, required_labels, spec_json, state, attempt, max_attempts, \
-                 worker_id, lease_id, summary_json, created_at, started_at, finished_at, \
-                 updated_at) VALUES (uuidv7(), $1, (SELECT id FROM targets \
-                 WHERE project_id = $7 AND name = $8::text), $2::text, 'fuzz', ARRAY[]::text[], \
-                 'x86_64', ARRAY[]::text[], '{}'::jsonb, $3::text::job_state, 1, 1, $4, 1, \
-                 $5::text::jsonb, to_timestamp($6), to_timestamp($6), to_timestamp($6), \
-                 to_timestamp($6)) RETURNING id",
-                &[
-                    &run_id,
-                    &name,
-                    &state,
-                    &*worker_id,
-                    &summary,
-                    &seconds(at),
-                    &*project_id,
-                    &linked_target,
-                ],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        job_id
+        let run_id = fuzzing.add_run(at).await;
+        fuzzing.add_job(run_id, target, state, summary, at).await
     };
-    let sweep = || {
-        database::within(
-            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
-            features::insights::suggest::sweep_all_projects(
-                &pool,
-                features::insights::BaselineDays::DEFAULT,
-            ),
-        )
-    };
-    let list = async |history| {
-        let cards = database::within(
-            database::Budget::of(1),
-            features::insights::list_insights_filtered(
-                &pool,
-                None,
-                None,
-                history,
-                None,
-                database::queries::insights::LIST_LIMIT_MAX_NZ,
-            ),
-        )
-        .await
-        .unwrap();
-        cards
-            .into_iter()
-            .map(|card| (card.fingerprint.as_ref().unwrap().as_str().to_owned(), card))
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
+    let sweep = || sweep_projects(&pool);
+    let list = async |history| cards_by_fingerprint(&pool, history).await;
     let keys = |cards: &std::collections::BTreeMap<String, _>| -> Vec<String> {
         cards.keys().cloned().collect()
     };
@@ -4066,7 +4124,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     for (name, enabled) in
         [("idle", true), ("busy", true), ("crasher", true), ("retired", false), ("second", true)]
     {
-        add_target(name, enabled).await;
+        fuzzing.add_target(name, enabled, now).await;
     }
     for state in ["failed", "timed_out", "timed_out"] {
         add_run("idle", state, NOTHING, earlier).await;
@@ -4084,7 +4142,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
              sha256, metadata_json, created_at, acknowledged_at) \
              VALUES (uuidv7(), $1, 'crash', 'crashes/crash-01', 16, \
              decode(repeat('ab', 32), 'hex'), '{}'::jsonb, to_timestamp($2), to_timestamp($2))",
-            &[&late_crash, &seconds(earlier)],
+            &[&late_crash, &unix_seconds(earlier)],
         )
         .await
         .unwrap();
@@ -4100,7 +4158,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
              0.67, to_timestamp($2) - interval '30 days', to_timestamp($2), 3, 0.1, 7, 50, \
              'open', to_timestamp($2), to_timestamp($2) \
              FROM unnest(ARRAY['idle', 'busy', 'unknown']) AS name",
-            &[&*project_id, &seconds(earlier)],
+            &[&*project_id, &unix_seconds(earlier)],
         )
         .await
         .unwrap();
@@ -4158,7 +4216,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
              FROM (VALUES ('fuzz:crash-rate:idle', 'check', 'fuzz:idle', 701), \
              ('fuzz:no-work', 'project', NULL, 702)) \
              AS card (fingerprint, scope, check_name, issue)",
-            &[&*project_id, &seconds(now)],
+            &[&*project_id, &unix_seconds(now)],
         )
         .await
         .unwrap();
@@ -4189,6 +4247,164 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
         values,
         [("fuzz:crash-rate:idle".to_owned(), 0.25, 4), ("fuzz:no-work".to_owned(), 0.5, 4)]
     );
+    close.close();
+}
+
+#[tokio::test]
+async fn stuck_and_slower_fuzz_targets_share_a_card_until_none_is_left() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let fuzzing = FuzzSeeder { client: &client, project_id, worker_id };
+    let night = |number: i64| now - time::Duration::days(20 - number);
+    let add_cards = async |state: &str, issue: Option<i32>, fingerprints: &[&str]| {
+        client
+            .execute(
+                "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+                 scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+                 rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                 baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+                 state, github_issue_number, tracking_started_at, created_at, updated_at) \
+                 SELECT uuidv7(), $1, 'fuzz', card.key, 'failure_rate', 'project', NULL, \
+                 'Fuzz card', 'Fix it', '{}', '[]', 0.5, 50, 1.0, \
+                 to_timestamp($2) - interval '30 days', to_timestamp($2), 3, 0.1, 7, 1, \
+                 $3::text::insight_state, $4::int + card.position::int, \
+                 CASE WHEN $3 = 'tracking' THEN to_timestamp($2) END, \
+                 to_timestamp($2), to_timestamp($2) \
+                 FROM unnest($5::text[]) WITH ORDINALITY AS card (key, position)",
+                &[&*project_id, &unix_seconds(now), &state, &issue, &fingerprints],
+            )
+            .await
+            .unwrap();
+    };
+    let targets_of = |card: &database::queries::insights::Insight| -> Vec<String> {
+        let details = card.evidence.details().iter();
+        details.map(|line| line.split(':').next().unwrap().to_owned()).collect()
+    };
+
+    for (name, enabled) in [("frame", true), ("parser", true), ("rpc", true), ("retired", false)] {
+        fuzzing.add_target(name, enabled, night(0)).await;
+    }
+    for number in 1..=8 {
+        let rpc = if number > 6 { 500 } else { 1_000 };
+        let results = [
+            ("frame", 3_000, 70),
+            ("parser", 2_000, 50),
+            ("rpc", rpc, 103),
+            ("retired", 1_000, 10),
+        ];
+        fuzzing.add_night(night(number), &results).await;
+    }
+    let replaced = ["fuzz:stagnant-corpus:parser", "fuzz:exec-rate:frame"];
+    add_cards("open", None, &replaced).await;
+    add_cards("open", Some(800), &["fuzz:stagnant-corpus:frame"]).await;
+
+    sweep_projects(&pool).await.unwrap();
+    let open = cards_by_fingerprint(&pool, false).await;
+    assert_eq!(
+        open.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["fuzz:slower", "fuzz:stagnant-corpus:frame", "fuzz:stuck"]
+    );
+    assert_eq!(targets_of(&open["fuzz:slower"]), ["rpc"]);
+    assert_eq!(open["fuzz:slower"].title.as_str(), "Fuzz target rpc got 50% slower");
+    assert_eq!(targets_of(&open["fuzz:stuck"]), ["frame", "parser", "rpc"]);
+    let started = &open["fuzz:stagnant-corpus:frame"];
+    assert!(started.resolution.is_none());
+    assert_eq!(started.lifecycle.github_issue_number().map(|number| *number), Some(801));
+    let closed = cards_by_fingerprint(&pool, true).await;
+    for fingerprint in replaced {
+        let reason = closed[fingerprint].expiry_reason.as_deref().unwrap();
+        assert!(reason.contains("One card for the whole project"), "{reason}");
+    }
+
+    let results = [("frame", 3_000, 70), ("parser", 2_000, 51), ("rpc", 990, 103)];
+    fuzzing.add_night(night(9), &results).await;
+    sweep_projects(&pool).await.unwrap();
+    let open_now = cards_by_fingerprint(&pool, false).await;
+    assert!(!open_now.contains_key("fuzz:slower"));
+    assert_eq!(open_now["fuzz:stuck"].id, open["fuzz:stuck"].id);
+    assert_eq!(targets_of(&open_now["fuzz:stuck"]), ["frame", "rpc"]);
+
+    let results = [("frame", 3_000, 71), ("parser", 2_000, 52), ("rpc", 990, 104)];
+    fuzzing.add_night(night(10), &results).await;
+    sweep_projects(&pool).await.unwrap();
+    let open_now = cards_by_fingerprint(&pool, false).await;
+    assert_eq!(open_now.into_keys().collect::<Vec<_>>(), ["fuzz:stagnant-corpus:frame"]);
+    let closed = cards_by_fingerprint(&pool, true).await;
+    for (fingerprint, why) in [("fuzz:slower", "clearly slower"), ("fuzz:stuck", "is stuck")] {
+        let card = &closed[fingerprint];
+        assert_eq!(card.id, open[fingerprint].id);
+        let reason = card.expiry_reason.as_deref().unwrap();
+        assert!(reason.contains(why), "{reason}");
+    }
+
+    add_cards("tracking", Some(900), &["fuzz:slower", "fuzz:stuck"]).await;
+    for number in 21..=23 {
+        let results = [("frame", 3_000, 71), ("parser", 900, 52)];
+        fuzzing.add_night(night(number), &results).await;
+    }
+    *clock.lock().unwrap() = now + time::Duration::days(8);
+    let reflected =
+        database::within(database::Budget::of(3), features::insights::reflect_once(&pool, None))
+            .await
+            .unwrap();
+    assert_eq!(reflected.evaluated, 2);
+    let values: Vec<(String, f64, i32)> = client
+        .query(
+            "SELECT fingerprint, result_value, result_sample_count FROM insights \
+             WHERE evaluated_at IS NOT NULL ORDER BY fingerprint",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(values, [("fuzz:slower".to_owned(), 0.5, 2), ("fuzz:stuck".to_owned(), 1.0, 2)]);
+    close.close();
+}
+
+#[tokio::test]
+async fn a_disabled_fuzz_target_is_neither_listed_nor_compared_with() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), clock);
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let fuzzing = FuzzSeeder { client: &client, project_id, worker_id };
+    let night = |number: i64| now - time::Duration::days(20 - number);
+    for (name, enabled) in [("parser", true), ("retired", false)] {
+        fuzzing.add_target(name, enabled, night(0)).await;
+    }
+    for number in 1..=4 {
+        let results = [("parser", 1_000, 50), ("retired", 1_000, 10)];
+        fuzzing.add_night(night(number), &results).await;
+    }
+    for number in 5..=8 {
+        let speed = if number > 6 { 400 } else { 1_000 };
+        fuzzing.add_night(night(number), &[("parser", speed, 50)]).await;
+    }
+
+    sweep_projects(&pool).await.unwrap();
+    let open = cards_by_fingerprint(&pool, false).await;
+    assert_eq!(open.keys().collect::<Vec<_>>(), ["fuzz:slower", "fuzz:stuck"]);
+    for card in open.values() {
+        let details = card.evidence.details();
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(details[0].starts_with("parser: "), "{details:?}");
+        assert!(!details[0].contains("other targets"), "{details:?}");
+        assert!((card.baseline_value.get() - 1.0).abs() < 1e-9);
+    }
     close.close();
 }
 
@@ -4569,7 +4785,7 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
             }
 
             assert_eq!(read_txs, 5);
-            assert_eq!(write_txs, 4);
+            assert_eq!(write_txs, 5);
             assert_eq!(write_log_chunk_queries, 0);
             assert_eq!(write_mutation_queries, 0);
             assert_eq!(read_log_chunk_queries, 7);

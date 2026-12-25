@@ -1,7 +1,10 @@
-: "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}"
+: "${CACHIX_AUTH_TOKEN:?}" "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}"
+: "${HOMELAB_REPO_TOKEN:?}" "${HOMELAB_DEPLOY_KEY:?}"
+cachix_token="$CACHIX_AUTH_TOKEN"
 ghcr_login="$GHCR_USERNAME:$GHCR_TOKEN"
 homelab_token="$HOMELAB_REPO_TOKEN"
-unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN
+homelab_deploy_key="$HOMELAB_DEPLOY_KEY"
+unset CACHIX_AUTH_TOKEN GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN HOMELAB_DEPLOY_KEY
 
 doing=deploying
 declare -A manifests=(
@@ -10,6 +13,7 @@ declare -A manifests=(
   [garimpo-worker]=apps/garimpo/worker.yaml
   [garimpo-analyst]=apps/garimpo/analyst.yaml
 )
+observer_manifests=(apps/garimpo/nix-daemon.yaml apps/github-runner/app.yaml)
 declare -A pinned=()
 moves=()
 
@@ -44,7 +48,7 @@ read_pins() {
     if [ "${BASH_REMATCH[1]}" = "${manifests[$name]:-}" ]; then
       pinned[$name]="${BASH_REMATCH[6]%%@*}"
     elif [ "$name" != garimpo-worker ] ||
-      [ "${BASH_REMATCH[1]}" != apps/github-runner/app.yaml ]; then
+      [[ " ${observer_manifests[*]} " != *" ${BASH_REMATCH[1]} "* ]]; then
       stop "homelab pins $name outside ${manifests[$name]:-its manifests}: $line"
     fi
     if [ "${found[$name]:-${BASH_REMATCH[6]}}" != "${BASH_REMATCH[6]}" ]; then
@@ -128,9 +132,31 @@ deploy() {
     "homelab's pins then say whether it deployed, and a rerun is safe."
   (
     cd "$homelab"
-    with_homelab_token python3 .github/scripts/image_deploy.py \
+    HOMELAB_DEPLOY_KEY="$homelab_deploy_key" with_homelab_token \
+      python3 .github/scripts/image_deploy.py \
       --app garimpo --source lorenzolfm/garimpo --sha "$sha" --wait 900 "${pins[@]}"
   )
+}
+
+publish_package() {
+  local name="$1" path
+  path="$(readlink "$PACKAGES/$name")"
+  CACHIX_AUTH_TOKEN="$cachix_token" timeout 3m cachix push garimpo "$path" >&2 &&
+    CACHIX_AUTH_TOKEN="$cachix_token" timeout 30s \
+      cachix pin garimpo "$name" "$path" --keep-revisions 3 >&2
+}
+
+publish_packages() {
+  local link name
+  for link in "$PACKAGES"/*; do
+    name="${link##*/}"
+    if publish_package "$name"; then
+      echo "published $name of $sha to garimpo.cachix.org"
+    else
+      echo "can't publish $name to garimpo.cachix.org: deploying without it, so whoever installs" \
+        "$sha compiles it" >&2
+    fi
+  done
 }
 
 enter
@@ -138,6 +164,7 @@ homelab="$work/homelab"
 check_homelab
 push_images
 keep_builds
+publish_packages
 for _ in 1 2; do
   check_homelab
   deploy

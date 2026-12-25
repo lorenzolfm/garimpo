@@ -4,6 +4,7 @@ const FASTER: &str =
     "The check got clearly faster, and its recent runs no longer confirm this suggestion.";
 const SHARED_REPLACED: &str = "The insight about a shared derivation now covers this check.";
 const FLEET_REPLACED: &str = "The fleet queue insight now covers shared worker capacity.";
+const COPIED: &str = "The inbox shows its Sentinel finding instead of this copy.";
 
 pub(super) type Confirmed =
     std::collections::BTreeSet<database::types::insights::InsightFingerprint>;
@@ -42,13 +43,32 @@ fn unless_too_few(
     database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED.into())
 }
 
+pub(super) fn judge_open(
+    inputs: &crate::insights::suggest::SuggestionInputs,
+    findings: &crate::insights::suggest::derivations::BuildFindings,
+    confirmed: &Confirmed,
+    card: &database::queries::insights::OpenSuggestion,
+) -> database::queries::insights::RecheckVerdict {
+    if card.fingerprint.copied_finding().is_some() {
+        return database::queries::insights::RecheckVerdict::Expire(COPIED.into());
+    }
+    if crate::insights::suggest::fuzz_trends::is_about_a_single_target(&card.fingerprint) {
+        return database::queries::insights::RecheckVerdict::Expire(
+            crate::insights::suggest::fuzz_trends::SINGLE_TARGET_REPLACED.into(),
+        );
+    }
+    judge_check(inputs, findings, confirmed, card)
+}
+
 pub(super) fn judge_check(
     inputs: &crate::insights::suggest::SuggestionInputs,
     findings: &crate::insights::suggest::derivations::BuildFindings,
     confirmed: &Confirmed,
     card: &database::queries::insights::OpenSuggestion,
 ) -> database::queries::insights::RecheckVerdict {
-    if let Some(verdict) = crate::insights::suggest::fuzzing::judge(inputs, confirmed, card) {
+    if let Some(verdict) = crate::insights::suggest::fuzzing::judge(inputs, confirmed, card)
+        .or_else(|| crate::insights::suggest::fuzz_trends::judge(inputs, confirmed, card))
+    {
         return verdict;
     }
     let Some(kind) = crate::insights::suggest::CheckCard::of(&card.fingerprint) else {

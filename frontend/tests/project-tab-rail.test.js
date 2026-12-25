@@ -44,6 +44,7 @@ function makeProjectData(unackedCount = 0) {
     defaultBranch: "main",
     visibility: "private",
     enabled: true,
+    appVisible: true,
     mode: "gate",
     configSyncError: null,
     configSyncErrorAt: null,
@@ -80,57 +81,6 @@ describe("project tab rail helpers", () => {
       }
     }
     assert.equal(projectTabs.isProjectTabActive("overview", null), false);
-  });
-
-  it("computes horizontal scroll fade visibility for overflowing and fitting rails", () => {
-    assert.deepEqual(
-      projectTabs.computeHorizontalScrollFades({
-        scrollLeft: 0,
-        clientWidth: 800,
-        scrollWidth: 640,
-      }),
-      { showStartFade: false, showEndFade: false },
-    );
-    assert.deepEqual(
-      projectTabs.computeHorizontalScrollFades({
-        scrollLeft: 0,
-        clientWidth: 342,
-        scrollWidth: 680,
-      }),
-      { showStartFade: false, showEndFade: true },
-    );
-    assert.deepEqual(
-      projectTabs.computeHorizontalScrollFades({
-        scrollLeft: 120,
-        clientWidth: 342,
-        scrollWidth: 680,
-      }),
-      { showStartFade: true, showEndFade: true },
-    );
-    assert.deepEqual(
-      projectTabs.computeHorizontalScrollFades({
-        scrollLeft: 338,
-        clientWidth: 342,
-        scrollWidth: 680,
-      }),
-      { showStartFade: true, showEndFade: false },
-    );
-    assert.deepEqual(
-      projectTabs.computeHorizontalScrollFades({
-        scrollLeft: 0.5,
-        clientWidth: 342,
-        scrollWidth: 680,
-      }),
-      { showStartFade: false, showEndFade: true },
-    );
-    assert.deepEqual(
-      projectTabs.computeHorizontalScrollFades({
-        scrollLeft: 0,
-        clientWidth: 0,
-        scrollWidth: 0,
-      }),
-      { showStartFade: false, showEndFade: false },
-    );
   });
 
   it("scrolls only the rail horizontally when revealing the current tab", () => {
@@ -201,7 +151,7 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
     for (const [href, label] of [
       ["/runs?project=garimpo", "Runs"],
       ["/schedule?project=garimpo&amp;book=0", "Schedule"],
-      ["/insights?project=garimpo", "Insights"],
+      ["/inbox?project=garimpo", "Inbox"],
     ]) {
       const escapedHref = href.replaceAll("/", "\\/").replaceAll("?", "\\?");
       assert.match(

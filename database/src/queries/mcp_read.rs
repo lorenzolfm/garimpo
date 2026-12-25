@@ -62,7 +62,7 @@ pair_not_equal!(crate::schema::insights::table, crate::schema::projects::table);
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct ProjectRefRow {
     pub id: crate::types::ProjectId,
     pub public_id: crate::types::Uuidv7,
@@ -72,7 +72,7 @@ pub struct ProjectRefRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 pub struct WorkerNameRow {
     pub id: crate::types::WorkerId,
     pub name: crate::types::WorkerName,
@@ -87,7 +87,7 @@ pub struct WorkerNameRow {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct JobIdentityRow {
     pub id: crate::types::JobId,
     pub public_id: crate::types::Uuidv7,
@@ -104,7 +104,7 @@ pub struct JobIdentityRow {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct RunPublicIdRow {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,
@@ -113,7 +113,7 @@ pub struct RunPublicIdRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 pub struct LogChunkRow {
     pub received_at: Option<time::OffsetDateTime>,
     pub seq: crate::types::NonNegativeBigint,
@@ -129,7 +129,7 @@ pub struct LogChunkRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 pub struct WorkerSummaryRow {
     pub id: crate::types::WorkerId,
     pub name: crate::types::WorkerName,
@@ -165,6 +165,8 @@ pub struct WorkerSummaryRow {
     pub budget_max_jobs: Option<crate::types::PositiveSmallint>,
     pub budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
     pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
+    pub budget_limit_cores_millicores: Option<crate::types::PositiveInteger>,
+    pub budget_limit_memory_mib: Option<crate::types::PositiveInteger>,
     pub code_rule: crate::types::WorkerCodeRule,
     pub code_projects: Option<crate::types::ci::CodeProjects>,
 }
@@ -226,10 +228,20 @@ impl WorkerSummaryRow {
             self.budget_memory_floor_mib,
         )
     }
+
+    pub fn budget_limit(
+        &self,
+    ) -> Result<Option<crate::queries::ci_workers::WorkerBudgetLimit>, crate::Error> {
+        crate::queries::ci_workers::WorkerBudgetLimit::from_columns(
+            self.id,
+            self.budget_limit_cores_millicores,
+            self.budget_limit_memory_mib,
+        )
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct ActiveWorkerJobRow {
     id: crate::types::JobId,
     public_id: crate::types::Uuidv7,
@@ -256,7 +268,7 @@ pub struct ActiveWorkerJob {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct CrashJobRefRow {
     pub id: crate::types::JobId,
     pub public_id: crate::types::Uuidv7,
@@ -266,13 +278,13 @@ struct CrashJobRefRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct CrashRunRefRow {
     pub public_id: crate::types::Uuidv7,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_artifacts, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_artifacts)]
 struct JoinedCrashRow {
     #[diesel(embed)]
     artifact: crate::queries::runs::JobArtifactRow,
@@ -406,7 +418,7 @@ type LogChunkOctetLength =
     crate::queries::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 struct LogChunkTailRow {
     byte_offset: crate::types::NonNegativeInteger,
     #[diesel(
@@ -659,14 +671,14 @@ pub async fn list_unacknowledged_crashes(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::targets, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::targets)]
 pub struct TargetNameRow {
     pub id: crate::types::TargetId,
     pub name: crate::types::TargetName,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::targets, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::targets)]
 struct JoinedTargetRow {
     #[diesel(embed)]
     target: crate::queries::projects::TargetRow,
@@ -684,14 +696,14 @@ pub struct TargetWithProjectRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct BatchJobRunRefRow {
     pub public_id: crate::types::Uuidv7,
     pub head_sha: crate::types::Commit,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct JoinedBatchJobRow {
     #[diesel(embed)]
     job: crate::queries::runs::JobRow,
@@ -713,7 +725,7 @@ pub struct BatchJobWithRunRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct InsightProjectRefRow {
     pub public_id: crate::types::Uuidv7,
     pub slug: crate::types::ProjectSlug,
@@ -722,7 +734,7 @@ struct InsightProjectRefRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::insights)]
 struct InsightFieldsRow {
     pub id: crate::types::InsightId,
     pub public_id: crate::types::Uuidv7,
@@ -753,7 +765,7 @@ struct InsightFieldsRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::insights)]
 struct JoinedInsightRow {
     #[diesel(embed)]
     insight: InsightFieldsRow,

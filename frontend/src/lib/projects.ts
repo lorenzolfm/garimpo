@@ -1,4 +1,4 @@
-import type { ButtonVariant, StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui";
 
 export const GITHUB_APP_SETTINGS_URL = "https://github.com/settings/installations";
 export const DEFAULT_BRANCH_PROJECTS_MAX = 200;
@@ -64,23 +64,12 @@ export const STARTER_CI_TEMPLATES: readonly StarterCiTemplate[] = [
   },
 ];
 
-const STARTER_CI_COPY_PREFIX = "starter-ci:";
-const STARTER_INIT_CMD_COPY_PREFIX = "starter-init-cmd:";
-
 export function starterCiTemplate(id: StarterCiTemplateId): StarterCiTemplate {
   const found = STARTER_CI_TEMPLATES.find((template) => template.id === id);
   if (found === undefined) {
     throw new Error(`Invariant violation: unknown starter CI template ${String(id)}`);
   }
   return found;
-}
-
-export function starterCiCopyKey(id: StarterCiTemplateId): string {
-  return `${STARTER_CI_COPY_PREFIX}${starterCiTemplate(id).id}`;
-}
-
-export function starterInitCommandCopyKey(id: StarterCiTemplateId): string {
-  return `${STARTER_INIT_CMD_COPY_PREFIX}${starterCiTemplate(id).id}`;
 }
 
 export type DefaultBranchRunSummary = {
@@ -103,8 +92,6 @@ export type ProjectBranchRef = {
   readonly id: string;
   readonly defaultBranch: string;
 };
-
-export type CopyButtonIdleVariant = "primary" | "secondary";
 
 export type ProjectStatusKind =
   | "disabled"
@@ -159,10 +146,6 @@ const PROJECT_STATUSES = {
 };
 
 export type ProjectStatus = (typeof PROJECT_STATUSES)[ProjectStatusKind];
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
-}
 
 function assertBoolean(value: boolean, fieldName: string): void {
   if (typeof value !== "boolean") {
@@ -337,294 +320,4 @@ export function matchDefaultBranchRuns(
     matched[projectId] = entry === null ? null : entry.summary;
   }
   return matched;
-}
-
-export type CopyFeedback =
-  | { readonly kind: "idle" }
-  | { readonly kind: "copied"; readonly repository: string }
-  | { readonly kind: "failed"; readonly repository: string };
-
-export type CopyAttemptOutcome = "copied" | "failed" | "superseded";
-
-export type ClipboardWriter = {
-  readonly writeText?: (text: string) => Promise<void>;
-};
-
-export type TimerHandle = ReturnType<typeof setTimeout>;
-
-export type CopyControllerOptions = {
-  readonly resetDelayMs?: number;
-  readonly getClipboard?: () => ClipboardWriter | undefined;
-  readonly flushTick?: () => Promise<void>;
-  readonly setTimer?: (callback: () => void, delayMs: number) => TimerHandle;
-  readonly clearTimer?: (handle: TimerHandle) => void;
-  readonly onChange?: (state: CopyFeedback) => void;
-  readonly onError?: (error: unknown) => void;
-};
-
-export type CopyController = {
-  readonly getState: () => CopyFeedback;
-  readonly copy: (repository: string, snippet: string) => Promise<CopyAttemptOutcome>;
-  readonly dispose: () => void;
-};
-
-type ClipboardWriteOutcome =
-  { readonly ok: true } | { readonly ok: false; readonly error: unknown };
-
-export const COPY_RESET_DELAY_MS = 2_000;
-
-export const INITIAL_COPY_FEEDBACK: CopyFeedback = { kind: "idle" };
-
-function defaultClipboard(): ClipboardWriter | undefined {
-  return typeof navigator === "undefined" ? undefined : navigator.clipboard;
-}
-
-function startClipboardWrite(
-  getClipboard: () => ClipboardWriter | undefined,
-  snippet: string,
-): Promise<ClipboardWriteOutcome> {
-  assertString(snippet, "snippet");
-  if (snippet.length === 0) {
-    return Promise.resolve({
-      ok: false,
-      error: new Error("Cannot copy an empty projects.toml snippet."),
-    });
-  }
-
-  let clipboard: ClipboardWriter | undefined;
-  try {
-    clipboard = getClipboard();
-  } catch (error: unknown) {
-    return Promise.resolve({ ok: false, error });
-  }
-
-  if (clipboard === undefined || typeof clipboard.writeText !== "function") {
-    return Promise.resolve({
-      ok: false,
-      error: new Error("Clipboard API is unavailable in this browser context."),
-    });
-  }
-
-  try {
-    return Promise.resolve(clipboard.writeText(snippet)).then(
-      () => ({ ok: true }),
-      (error: unknown) => ({ ok: false, error }),
-    );
-  } catch (error: unknown) {
-    return Promise.resolve({ ok: false, error });
-  }
-}
-
-export function createCopyController(options: CopyControllerOptions = {}): CopyController {
-  const resetDelayMs = options.resetDelayMs ?? COPY_RESET_DELAY_MS;
-  if (!Number.isFinite(resetDelayMs)) {
-    throw new Error(`Invariant violation: resetDelayMs must be finite, got ${resetDelayMs}`);
-  }
-  if (resetDelayMs <= 0) {
-    throw new Error(`Invariant violation: resetDelayMs must be > 0, got ${resetDelayMs}`);
-  }
-
-  const getClipboard = options.getClipboard ?? defaultClipboard;
-  const flushTick = options.flushTick ?? (() => Promise.resolve());
-  const setTimer = options.setTimer ?? ((cb, delay) => setTimeout(cb, delay));
-  const clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle));
-  const onChange = options.onChange;
-  const onError = options.onError;
-
-  let state: CopyFeedback = INITIAL_COPY_FEEDBACK;
-  let disposed = false;
-  let attemptSequence = 0;
-  let timerId: TimerHandle | null = null;
-
-  function cancelTimer(): void {
-    if (timerId !== null) {
-      const currentTimer = timerId;
-      timerId = null;
-      clearTimer(currentTimer);
-    }
-  }
-
-  function emit(next: CopyFeedback): void {
-    state = next;
-    onChange?.(state);
-  }
-
-  function scheduleReset(attemptId: number): void {
-    if (!Number.isSafeInteger(attemptId) || attemptId <= 0) {
-      throw new Error(
-        `Invariant violation: attemptId must be a positive integer, got ${attemptId}`,
-      );
-    }
-    cancelTimer();
-    let fired = false;
-    let handle: TimerHandle | undefined;
-    handle = setTimer(() => {
-      fired = true;
-      if (handle !== undefined && timerId === handle) {
-        timerId = null;
-      }
-      if (disposed || attemptId !== attemptSequence) {
-        return;
-      }
-      emit(INITIAL_COPY_FEEDBACK);
-    }, resetDelayMs);
-    if (!fired) {
-      timerId = handle;
-    }
-  }
-
-  async function copy(repository: string, snippet: string): Promise<CopyAttemptOutcome> {
-    assertNonEmptyString(repository, "repository");
-    assertString(snippet, "snippet");
-
-    if (disposed) {
-      return "superseded";
-    }
-
-    attemptSequence += 1;
-    const attemptId = attemptSequence;
-    cancelTimer();
-
-    const hadFeedback = state.kind !== "idle";
-    if (hadFeedback) {
-      emit(INITIAL_COPY_FEEDBACK);
-    }
-
-    const writePromise = startClipboardWrite(getClipboard, snippet);
-
-    if (hadFeedback) {
-      await flushTick();
-    }
-
-    const outcome = await writePromise;
-
-    if (!outcome.ok) {
-      onError?.(outcome.error);
-    }
-
-    if (disposed || attemptId !== attemptSequence) {
-      return "superseded";
-    }
-
-    const nextState: CopyFeedback = outcome.ok
-      ? { kind: "copied", repository }
-      : { kind: "failed", repository };
-    emit(nextState);
-    scheduleReset(attemptId);
-    return nextState.kind;
-  }
-
-  function dispose(): void {
-    if (disposed) {
-      return;
-    }
-    disposed = true;
-    attemptSequence += 1;
-    cancelTimer();
-    state = INITIAL_COPY_FEEDBACK;
-  }
-
-  return {
-    getState: () => state,
-    copy,
-    dispose,
-  };
-}
-
-export function copyButtonLabel(
-  state: CopyFeedback,
-  repository: string,
-  idleLabel = "Copy TOML",
-): string {
-  assertNonEmptyString(repository, "repository");
-  assertNonEmptyString(idleLabel, "idleLabel");
-  switch (state.kind) {
-    case "idle":
-      return idleLabel;
-    case "copied":
-      assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "Copied" : idleLabel;
-    case "failed":
-      assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "Copy failed" : idleLabel;
-    default:
-      return assertNever(state);
-  }
-}
-
-export function copyButtonAriaLabel(
-  state: CopyFeedback,
-  repository: string,
-  subject?: string,
-): string {
-  assertNonEmptyString(repository, "repository");
-  const target = subject ?? `TOML snippet for ${repository}`;
-  assertNonEmptyString(target, "subject");
-  switch (state.kind) {
-    case "idle":
-      return `Copy ${target}`;
-    case "copied":
-      assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? `Copied ${target}` : `Copy ${target}`;
-    case "failed":
-      assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository
-        ? `Copy failed for ${subject ?? repository}`
-        : `Copy ${target}`;
-    default:
-      return assertNever(state);
-  }
-}
-
-export function copyButtonVariant(
-  state: CopyFeedback,
-  repository: string,
-  idleVariant: CopyButtonIdleVariant = "secondary",
-): ButtonVariant {
-  assertNonEmptyString(repository, "repository");
-  if (idleVariant !== "primary" && idleVariant !== "secondary") {
-    throw new Error(
-      "Invariant violation: idleVariant must be 'primary' or 'secondary', " +
-        `got ${String(idleVariant)}`,
-    );
-  }
-  switch (state.kind) {
-    case "idle":
-      return idleVariant;
-    case "copied":
-      assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "success" : idleVariant;
-    case "failed":
-      assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "destructive" : idleVariant;
-    default:
-      return assertNever(state);
-  }
-}
-
-function copyAnnouncementSubject(repository: string): string {
-  if (repository.startsWith(STARTER_CI_COPY_PREFIX)) {
-    const preset = repository.slice(STARTER_CI_COPY_PREFIX.length);
-    return `starter ci.toml (${preset})`;
-  }
-  if (repository.startsWith(STARTER_INIT_CMD_COPY_PREFIX)) {
-    const preset = repository.slice(STARTER_INIT_CMD_COPY_PREFIX.length);
-    return `garimpo-worker init command (${preset})`;
-  }
-  return `projects.toml snippet for ${repository}`;
-}
-
-export function copyAnnouncement(state: CopyFeedback): string {
-  switch (state.kind) {
-    case "idle":
-      return "";
-    case "copied":
-      assertNonEmptyString(state.repository, "state.repository");
-      return `Copied ${copyAnnouncementSubject(state.repository)}.`;
-    case "failed":
-      assertNonEmptyString(state.repository, "state.repository");
-      return `Unable to copy ${copyAnnouncementSubject(state.repository)}.`;
-    default:
-      return assertNever(state);
-  }
 }

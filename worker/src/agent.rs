@@ -11,7 +11,15 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 const NIX_PROBE_FLAG: &str = "--version";
 const NIX_EVAL_JOBS_PROBE_FLAG: &str = "--help";
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PODMAN_PROBE_FLAG: &str = "--version";
+const NIX_PROBE_LIMITS: ProbeLimits = ProbeLimits {
+    timeout: std::time::Duration::from_secs(10),
+    attempts_max: std::num::NonZeroU32::MIN,
+};
+const PODMAN_PROBE_LIMITS: ProbeLimits = ProbeLimits {
+    timeout: std::time::Duration::from_secs(30),
+    attempts_max: std::num::NonZeroU32::MIN.saturating_add(2),
+};
 pub const CREDENTIAL_FILE: &str = "credential";
 pub const JOBS_DIR: &str = "jobs";
 pub const CACHE_DIR: &str = "cache";
@@ -29,6 +37,9 @@ const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX <= FLAKE_PROBE_TASKS_MAX);
 const _: () = assert!(NIX_EVAL_LANES > 0);
 const _: () = assert!(NIX_CACHED_BUILD_LANES > 0);
+const _: () = assert!(!NIX_PROBE_LIMITS.timeout.is_zero());
+const _: () = assert!(!PODMAN_PROBE_LIMITS.timeout.is_zero());
+const _: () = assert!(PODMAN_PROBE_LIMITS.attempts_max.get() == 3);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
@@ -336,10 +347,45 @@ pub struct Context {
     pub local_work: crate::local_work::LocalWork,
     pub gate: std::sync::Arc<crate::gate::GateController>,
     pub headroom: crate::headroom::HeadroomSampler,
-    pub workstation: Option<crate::workstation::Workstation>,
+    pub machine_watch: MachineWatch,
     pub running_jobs: crate::workstation::RunningJobs,
     pub nix_gc: crate::nix_gc::NixGc,
     pub has_nix: bool,
+}
+
+pub enum MachineWatch {
+    Nothing,
+    Workstation(crate::workstation::Workstation),
+    Node(crate::node::NodeWatch),
+}
+
+impl MachineWatch {
+    async fn start(
+        role: &crate::options::Role,
+        headroom: &crate::headroom::HeadroomSampler,
+    ) -> Self {
+        match role {
+            crate::options::Role::Deploy => Self::Nothing,
+            crate::options::Role::Workstation(config) => {
+                Self::Workstation(crate::workstation::Workstation::new(config.clone()))
+            },
+            crate::options::Role::Server(config) => {
+                let node_watch = crate::node::NodeWatch::start(config, headroom).await;
+                node_watch.map_or(Self::Nothing, Self::Node)
+            },
+        }
+    }
+
+    const fn supports_budget_leasing(&self) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Workstation(_) | Self::Node(_) => true,
+        }
+    }
+
+    const fn is_workstation(&self) -> bool {
+        matches!(self, Self::Workstation(_))
+    }
 }
 
 impl Context {
@@ -493,57 +539,79 @@ async fn hardware(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProbeLimits {
+    timeout: std::time::Duration,
+    attempts_max: std::num::NonZeroU32,
+}
+
 async fn has_tool(
     binary: &str,
     probe_flag: &str,
     capability: &str,
     home: &std::path::Path,
+    limits: ProbeLimits,
 ) -> bool {
+    let attempts_max = limits.attempts_max.get();
     assert!(home.is_absolute(), "tool probe HOME must be an absolute path: {}", home.display());
     assert!(home.is_dir(), "tool probe HOME must be an existing directory: {}", home.display());
-    let probed = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        tokio::process::Command::new(binary)
-            .arg(probe_flag)
-            .env("HOME", home)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await;
-    match probed {
-        Ok(Ok(status)) if status.success() => true,
-        Ok(Ok(status)) => {
-            tracing::warn!(
-                %status,
-                binary,
-                probe_flag,
-                capability,
-                "tool probe failed; pairing without capability"
-            );
-            false
-        },
-        Ok(Err(error)) => {
-            tracing::warn!(
-                %error,
-                binary,
-                capability,
-                "tool unavailable; pairing without capability"
-            );
-            false
-        },
-        Err(_) => {
-            tracing::warn!(
-                binary,
-                probe_flag,
-                capability,
-                "tool probe hung; pairing without capability"
-            );
-            false
-        },
+    for attempt in 1..=attempts_max {
+        let probed = tokio::time::timeout(
+            limits.timeout,
+            tokio::process::Command::new(binary)
+                .arg(probe_flag)
+                .env("HOME", home)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await;
+        match probed {
+            Ok(Ok(status)) if status.success() => return true,
+            Ok(Ok(status)) => {
+                tracing::warn!(
+                    %status,
+                    binary,
+                    probe_flag,
+                    capability,
+                    "tool probe failed; pairing without capability"
+                );
+                return false;
+            },
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    binary,
+                    capability,
+                    "tool unavailable; pairing without capability"
+                );
+                return false;
+            },
+            Err(_) if attempt < attempts_max => {
+                tracing::warn!(
+                    binary,
+                    probe_flag,
+                    capability,
+                    attempt,
+                    attempts_max,
+                    "tool probe hung; trying again"
+                );
+            },
+            Err(_) => {
+                tracing::warn!(
+                    binary,
+                    probe_flag,
+                    capability,
+                    attempt,
+                    attempts_max,
+                    "tool probe hung; pairing without capability"
+                );
+            },
+        }
     }
+    false
 }
 
 fn private_dir(path: &std::path::Path) -> Result<(), Error> {
@@ -664,6 +732,7 @@ async fn credential(
     options: &crate::options::RunOptions,
     channel: &tonic::transport::Channel,
     probe: Probe,
+    supports_budget_leasing: bool,
 ) -> Result<Bearer, Error> {
     let path = options.state_dir.join(CREDENTIAL_FILE);
     match std::fs::metadata(&path) {
@@ -700,7 +769,7 @@ async fn credential(
             max_jobs: Some(u32::from(budget.max_jobs.get())),
             memory_floor_mib: Some(budget.memory_floor_mib.get()),
         }),
-        supports_budget_leasing: !options.is_deploy_worker(),
+        supports_budget_leasing,
     });
     request.set_timeout(RPC_TIMEOUT);
     let paired = client.pair(request).await.map_err(Error::Pair)?.into_inner();
@@ -727,11 +796,20 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     };
     let blocked = context.slots.blocked_snapshot();
     let veto = context.gate.current_veto();
-    let headroom = match &context.workstation {
-        None => context.headroom.sample(veto.as_ref()).await,
-        Some(workstation) => {
+    let headroom = match &context.machine_watch {
+        MachineWatch::Nothing | MachineWatch::Node(_) => {
+            context.headroom.sample(veto.as_ref()).await
+        },
+        MachineWatch::Workstation(workstation) => {
             let is_present = workstation.presence() == crate::workstation::Presence::Present;
             context.headroom.sample_for_known_owner(veto.as_ref(), is_present).await
+        },
+    };
+    let (owner_budget, budget_limit) = match &context.machine_watch {
+        MachineWatch::Nothing => (None, None),
+        MachineWatch::Workstation(workstation) => (Some(workstation.budget_report()), None),
+        MachineWatch::Node(node_watch) => {
+            (None, node_watch.budget_limit().map(crate::node::BudgetLimit::to_proto))
         },
     };
     let accepting_work =
@@ -746,14 +824,21 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         rooted_run_ids: rooted.keys().copied().collect(),
         gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
         headroom,
-        supports_budget_leasing: !context.options.is_deploy_worker(),
-        owner_budget: context
-            .workstation
-            .as_ref()
-            .map(crate::workstation::Workstation::budget_report),
+        supports_budget_leasing: context.machine_watch.supports_budget_leasing(),
+        owner_budget,
+        build: crate::BUILD.map(str::to_owned),
+        budget_limit,
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
+    if let MachineWatch::Node(node_watch) = &context.machine_watch {
+        let worker = response.worker.as_ref().filter(|worker| worker.budget_leasing);
+        let budget = worker.and_then(|worker| worker.budget.as_ref());
+        if node_watch.follow(budget, &context.gate) {
+            check_machine(context).await;
+            context.request_heartbeat();
+        }
+    }
     if !context.options.is_deploy_worker()
         && let Some(raw_limit) = response.build_concurrency_limit
     {
@@ -872,15 +957,15 @@ async fn gate_monitor(context: std::sync::Arc<Context>) {
     }
 }
 
-async fn check_owner(context: &Context) -> bool {
+async fn check_machine(context: &Context) -> bool {
     let pause_changed = context
         .options
         .pause_file
         .as_deref()
         .is_some_and(|path| crate::workstation::check_pause(path, &context.gate));
-    let budget_changed = match &context.workstation {
-        None => false,
-        Some(workstation) => {
+    let watch_changed = match &context.machine_watch {
+        MachineWatch::Nothing => false,
+        MachineWatch::Workstation(workstation) => {
             workstation
                 .check(
                     &context.headroom,
@@ -890,36 +975,39 @@ async fn check_owner(context: &Context) -> bool {
                 )
                 .await
         },
+        MachineWatch::Node(node_watch) => {
+            node_watch.check(&context.headroom, &context.gate, &context.running_jobs).await
+        },
     };
-    pause_changed || budget_changed
+    pause_changed || watch_changed
 }
 
-async fn owner_monitor(context: std::sync::Arc<Context>) {
-    tokio::join!(watch_owner(&context), collect_garbage_for_workstation(&context));
+async fn machine_monitor(context: std::sync::Arc<Context>) {
+    tokio::join!(watch_machine(&context), collect_garbage_for_workstation(&context));
 }
 
-async fn watch_owner(context: &Context) {
+async fn watch_machine(context: &Context) {
     loop {
         tokio::select! {
             biased;
             () = context.shutdown.cancelled() => return,
-            () = tokio::time::sleep(crate::workstation::CHECK_EVERY) => {},
+            () = tokio::time::sleep(crate::pressure::CHECK_EVERY) => {},
         }
-        if check_owner(context).await {
+        if check_machine(context).await {
             context.request_heartbeat();
         }
     }
 }
 
 async fn collect_garbage_for_workstation(context: &Context) {
-    if context.workstation.is_none() {
+    if !context.machine_watch.is_workstation() {
         return;
     }
     loop {
         tokio::select! {
             biased;
             () = context.shutdown.cancelled() => return,
-            () = tokio::time::sleep(crate::workstation::CHECK_EVERY) => {},
+            () = tokio::time::sleep(crate::pressure::CHECK_EVERY) => {},
         }
         collect_garbage_when_idle(context).await;
     }
@@ -998,7 +1086,7 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                     context.options.ci_slot_memory_mib,
                     context.options.max_concurrency,
                 ) {
-                    let weight = if context.workstation.is_some() { 0 } else { weight };
+                    let weight = if context.machine_watch.is_workstation() { 0 } else { weight };
                     permit.into_batch(weight, &held_by);
                 } else {
                     permit.into_ci();
@@ -1265,17 +1353,21 @@ pub async fn serve_with_runtime(
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Error> {
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
+    let has_deploy_label = options.labels.iter().any(|label| label == crate::options::DEPLOY_LABEL);
+    assert_eq!(options.is_deploy_worker(), has_deploy_label, "the deploy label sets the role");
     let local_work = crate::local_work::LocalWork::contain();
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
-    let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir).await
-        && has_tool("nix-store", NIX_PROBE_FLAG, "nix", &jobs_dir).await;
+    let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir, NIX_PROBE_LIMITS)
+        .await
+        && has_tool("nix-store", NIX_PROBE_FLAG, "nix", &jobs_dir, NIX_PROBE_LIMITS).await;
     let nix_eval_jobs = nix
         && has_tool(
             &options.nix_eval_jobs_binary,
             NIX_EVAL_JOBS_PROBE_FLAG,
             "nix_eval_jobs",
             &jobs_dir,
+            NIX_PROBE_LIMITS,
         )
         .await;
     let batch = if let Some(batch_cfg) = &options.batch {
@@ -1283,7 +1375,16 @@ pub async fn serve_with_runtime(
         let podman_available = match &batch_cfg.backend {
             crate::batch::BatchBackend::Podman { binary } => {
                 let binary_str = binary.to_string_lossy();
-                has_tool(&binary_str, "--version", "podman", &jobs_dir).await
+                tokio::select! {
+                    () = shutdown.cancelled() => return Ok(()),
+                    available = has_tool(
+                        &binary_str,
+                        PODMAN_PROBE_FLAG,
+                        "podman",
+                        &jobs_dir,
+                        PODMAN_PROBE_LIMITS,
+                    ) => available,
+                }
             },
             crate::batch::BatchBackend::Kubernetes { .. } | crate::batch::BatchBackend::Local => {
                 true
@@ -1321,7 +1422,16 @@ pub async fn serve_with_runtime(
         .http2_keep_alive_interval(KEEPALIVE)
         .keep_alive_while_idle(true)
         .connect_lazy();
-    let bearer = credential(&options, &channel, probe).await?;
+    let headroom = crate::headroom::HeadroomSampler::new(
+        host.cpu_cores().get(),
+        probe.nix,
+        options.nix_daemon_cgroup.clone(),
+        options.owner_active_cmd.clone(),
+    )
+    .with_nix_daemon_observer(options.nix_daemon_observer.clone());
+    let machine_watch = MachineWatch::start(&options.role, &headroom).await;
+    let supports_budget_leasing = machine_watch.supports_budget_leasing();
+    let bearer = credential(&options, &channel, probe, supports_budget_leasing).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
     let max_poller_slots = if options.is_deploy_worker() {
@@ -1338,13 +1448,6 @@ pub async fn serve_with_runtime(
         batch_lane.is_some(),
     );
     let gate = std::sync::Arc::new(crate::gate::GateController::new(options.gate.clone()));
-    let headroom = crate::headroom::HeadroomSampler::new(
-        host.cpu_cores().get(),
-        probe.nix,
-        options.nix_daemon_cgroup.clone(),
-        options.owner_active_cmd.clone(),
-    )
-    .with_nix_daemon_observer(options.nix_daemon_observer.clone());
     let nix_gc = crate::nix_gc::NixGc::new(options.nix_gc);
     gate.check_initial().await;
     let context = std::sync::Arc::new(Context {
@@ -1375,13 +1478,13 @@ pub async fn serve_with_runtime(
         local_work,
         gate,
         headroom,
-        workstation: options.workstation.clone().map(crate::workstation::Workstation::new),
+        machine_watch,
         running_jobs: crate::workstation::RunningJobs::default(),
         nix_gc,
         has_nix: probe.nix,
         options,
     });
-    check_owner(&context).await;
+    check_machine(&context).await;
     loop {
         match heartbeat_once(&context, probe).await {
             Ok(drain_requested) => {
@@ -1451,8 +1554,10 @@ pub async fn serve_with_runtime(
         .gate
         .is_configured()
         .then(|| tokio::spawn(gate_monitor(std::sync::Arc::clone(&context))));
-    let owner_task = (context.workstation.is_some() || context.options.pause_file.is_some())
-        .then(|| tokio::spawn(owner_monitor(std::sync::Arc::clone(&context))));
+    let watches_machine =
+        context.machine_watch.supports_budget_leasing() || context.options.pause_file.is_some();
+    let machine_task =
+        watches_machine.then(|| tokio::spawn(machine_monitor(std::sync::Arc::clone(&context))));
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
         if let Err(error) = joined.map_err(Error::Task).flatten() {
@@ -1461,7 +1566,7 @@ pub async fn serve_with_runtime(
         }
     }
     context.shutdown.cancel();
-    for task in [gate_task, owner_task].into_iter().flatten() {
+    for task in [gate_task, machine_task].into_iter().flatten() {
         task.await.map_err(Error::Task)?;
     }
     context.flake_probes.drain().await;
@@ -1499,8 +1604,42 @@ mod tests {
         let binary = tool.to_str().unwrap();
 
         let flag = crate::agent::NIX_EVAL_JOBS_PROBE_FLAG;
-        assert!(crate::agent::has_tool(binary, flag, "nix_eval_jobs", &dir).await);
-        assert!(!crate::agent::has_tool(binary, "--version", "nix_eval_jobs", &dir).await);
+        let limits = crate::agent::NIX_PROBE_LIMITS;
+        assert!(crate::agent::has_tool(binary, flag, "nix_eval_jobs", &dir, limits).await);
+        assert!(!crate::agent::has_tool(binary, "--version", "nix_eval_jobs", &dir, limits).await);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probes_a_tool_again_only_when_it_hangs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-worker-hung-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_tool = |name: &str, script: &str| {
+            let tool = dir.join(name);
+            std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            tool.to_str().unwrap().to_owned()
+        };
+        let slow_once = write_tool(
+            "slow-once",
+            "[ -e \"$HOME/started\" ] && exit 0\n: > \"$HOME/started\"\nexec sleep 600",
+        );
+        let broken = write_tool("broken", "echo run >> \"$HOME/broken-runs\"\nexit 1");
+        let limits = |attempts_max| crate::agent::ProbeLimits {
+            timeout: std::time::Duration::from_secs(2),
+            attempts_max: std::num::NonZeroU32::new(attempts_max).unwrap(),
+        };
+
+        assert!(!crate::agent::has_tool(&slow_once, "--version", "podman", &dir, limits(1)).await);
+        let _ = std::fs::remove_file(dir.join("started"));
+        assert!(crate::agent::has_tool(&slow_once, "--version", "podman", &dir, limits(10)).await);
+
+        let patient = crate::agent::PODMAN_PROBE_LIMITS;
+        assert!(!crate::agent::has_tool(&broken, "--version", "podman", &dir, patient).await);
+        assert_eq!(std::fs::read_to_string(dir.join("broken-runs")).unwrap(), "run\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

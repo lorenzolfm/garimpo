@@ -15,14 +15,16 @@ Nothing installs or starts the runner for you.
 | --- | --- |
 | `observe` | Probes for the project |
 | `investigate` | An explanation of one finding, or a review of the project |
-| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options |
+| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options. For a loop with a page to redesign, designs of it |
+| `revise` | A new version of one [design](design/010-design-canvas.md), from a person's comments |
 
 An analysis is queued by:
 
 - **Propose probes** or **Review project**, on the project's Observability page.
-- A new finding of the project, less than 24 hours old.
+- A new finding of the project, less than 24 hours old. The most severe ones go first.
 - Each new day (UTC), as one review.
 - **Run now** on a loop, or the loop's cadence.
+- **Ask for a revision**, on the canvas of a design.
 
 The `enqueue-analyses` cron queues what no person asked for. It runs every 5 minutes.
 
@@ -35,8 +37,9 @@ tokens. A disabled project is never analyzed.
 Loops are apart from this switch. Creating a loop is its opt-in, it needs no enabled scope unless it
 reads signals, and pausing it cancels its open run and revokes the token.
 
-**What the agent reads goes to the harness's provider.** That includes job logs, log lines and span
-attributes. garimpo masks secrets of known shapes first. This catches accidents and isn't a boundary:
+**What the agent reads goes to the harness's provider.** That includes job logs, log lines, span
+attributes, and what the project's [integrations](integrations.md) allow. garimpo masks secrets of
+known shapes first. This catches accidents and isn't a boundary:
 a secret of an unknown shape passes.
 
 ### Budgets
@@ -48,7 +51,8 @@ a secret of an unknown shape passes.
 | One finding, per 7 days | 2 |
 
 Days are UTC. The page shows the two daily budgets and says when one is reached. Runs of loops count
-in both, and each loop also has its own weekly budget of runs and tokens.
+in both, and each loop also has its own weekly budget of runs and tokens. A revision of a design
+counts in all of them but the project's.
 
 ### Leases
 
@@ -61,6 +65,9 @@ expires one minute after the run's deadline. For a loop, garimpo also refuses th
 the loop may read. garimpo revokes it as soon as the attempt ends, so an old
 attempt can't keep reading.
 
+One tool call can take up to 3 minutes. The runner sets that limit because Claude Code drops a call
+to a remote server after one minute, and [a website audit](integrations.md) can take two.
+
 ## Verification
 
 The agent returns JSON that matches a schema. garimpo then checks each item, and lists what it
@@ -71,18 +78,73 @@ again, through the same scope, and rejects the insight when:
 
 - it cites nothing, or a result from elsewhere
 - a cited value is more than 5% away from what the query returns now
-- an open insight has the same title
+- an earlier insight has the same title or cites the same evidence, unless its outcome was measured. A
+  dismissed one counts too
 - the project already has 100 open insights
+
+An explanation of a finding also has one to three [solutions](design/007-sentinel.md#solutions) when its
+evidence shows a cause. garimpo drops them all when no insight survives, or when one of them cites a
+result that no surviving insight cites. The explanation and the solutions show on the finding's page,
+and the explanation and the recommended solution go into the text of its waiting suggestion. Nothing is
+filed until a person presses **Start**. See [Sentinel](design/007-sentinel.md#investigations).
 
 A proposed probe must run inside the project's scope and return data. It is rejected when it would have
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals
 are already waiting.
 
-A suggestion must have two or three options and cite a signal or a CI run of the project. See
-[what is checked](design/009-loops.md#what-is-checked).
+A suggestion must have two or three options and cite a signal, a CI run of the project or a page that
+the run visited. See [what is checked](design/009-loops.md#what-is-checked).
 
-Proposed probes are stored and shown, and don't run. Accepting them is
-[#375](https://github.com/lorenzolfm/garimpo/issues/375).
+Proposed probes and insights wait for a person. See [Review](#review).
+
+## Review
+
+The project's Observability page lists the proposed probes and the insights. A proposed probe doesn't
+run, and no issue is filed, until a signed-in person presses the button.
+
+### Proposed Probes
+
+Each one shows what it watches and why, its query, and the last 7 days of data with the threshold on
+the chart and how often it would have fired. A link opens the same query in Grafana.
+
+- Edit the query, threshold or window, and **Try on the last 7 days** to see the week again. garimpo
+  keeps an edited query inside the project's scope, both when you try it and when you accept it.
+- **Accept** makes it a [project probe](observability.md#data-sources), which the next sweep runs.
+- **Reject** asks why. Later `observe` runs get the last 40 rejected probes with their reasons.
+
+### Insights
+
+An insight says what is happening, why it matters, how confident the agent is, and two or three ways
+to deal with it, with one recommended. It charts each cited query, links it to Grafana, and names the
+harness and the model that wrote it. The most severe and most confident ones come first.
+
+**Dismiss** asks why: wrong, already known, or not worth it. The next analyses get the title, the reason
+and your note. Insights that share a query with one that was wrong or not worth it rank lower.
+
+**File this issue** shows the exact text first, and you can edit it. garimpo never files one alone. The
+issue gets the label `garimpo-insight` and a link back. The text leaves out:
+
+| What | When |
+| --- | --- |
+| Log lines that the agent copied | Always |
+| Log queries, as they can quote a line | Always |
+| Personal details of known shapes | In a public repository |
+| The cited queries of the project's database, with their numbers | In a public repository |
+
+To find copied log lines, garimpo reads again the logs and the CI job logs that the analysis read, and
+replaces each run of 5 or more of their words with `[log line left out]`. A shorter line counts from
+3 words. It does that before it stores the insight. When it can't read the logs again, the analysis goes
+back to the queue. An agent can still describe a line in other words, or write a number that it read in
+the database, so read the text before you file it.
+
+### Did It Help?
+
+An agent can name one of the cited queries as the one that shows whether the work paid off. When the
+issue closes, garimpo waits for that query's window and one more hour, and runs it again. It says
+whether the value improved, got worse or didn't change, with 10% as the least change that counts, and
+shows both charts. It measures again every 7 days, for 28 days. Later analyses get the outcome.
+
+The `reflect-insights` cron does this every 5 minutes, together with the [CI insights](ci-insights.md).
 
 ## Run It
 
@@ -117,6 +179,31 @@ that file, with mode 0600.
 `--server` is plain `http://`, so reach it inside the cluster or over the tailnet. Choose the model with
 `--claude-model`, and the binary with `--claude-binary`.
 
+### Pages Need a Browser
+
+A loop with pages needs a runner that can open them. Name a Chrome or Chromium:
+
+```sh
+garimpo-analyst run … --browser-binary google-chrome
+```
+
+The runner starts it once to check it, and exits with an error when it doesn't answer. Without the
+option, the runner never gets such a loop, and it waits in the queue for a runner that has it.
+
+For more accessibility checks on [the pages of a tour](design/011-loop-templates.md#pages), give it
+axe-core. garimpo doesn't ship it, because it has its own license, MPL-2.0:
+
+```sh
+axe="$(nix build --no-link --print-out-paths github:lorenzolfm/garimpo#axe-core)"
+garimpo-analyst run … --browser-binary google-chrome --axe-script "$axe/axe.min.js"
+```
+
+The runner drives the browser, and the agent never does: it only sees the screenshots. Each capture
+starts the browser headless, with a new profile that is deleted after it and a `HOME` of its own, so
+it has none of your cookies, logins or extensions. The two talk over pipes, so no debugging port is
+open. The browser keeps its own sandbox. It runs with your network, so it can open what the
+machine can: give a loop only pages that you would open yourself.
+
 `garimpo admin analyst list` shows the runners. `garimpo admin analyst revoke --name desktop` cuts one
 off.
 
@@ -125,6 +212,10 @@ off.
 CI publishes the private image `ghcr.io/lorenzolfm/garimpo-analyst` from `main`. It holds
 `garimpo-analyst`, a `claude` pinned by `flake.lock`, and CA certificates. It has no shell and no
 login. Build it with `nix build .#analystImage`.
+
+The image has no browser, so it takes no designs and no loops with pages. A browser that opens web pages doesn't belong
+in the pod that holds the Claude login, where its own sandbox can't start either. Run a second
+runner with `--browser-binary` on a workstation for them.
 
 Run one replica, replaced with `Recreate`, so that two runners never share a login. Keep it out of the
 garimpo server's pod, which holds the database password and the keys.
@@ -217,11 +308,12 @@ The environment is cleared too. Only `HOME`,
 | --- | --- |
 | `--tools ""` | No shell, file or web tool |
 | `--strict-mcp-config`, `--mcp-config` | garimpo is the only MCP server |
-| `--allowedTools` | Only garimpo's read and signal tools |
+| `--allowedTools` | Only garimpo's read, signal and integration tools |
 | `--permission-mode dontAsk`, `--permission-prompts none` | Anything else is refused |
 | `--setting-sources ""`, `--restricted`, `--disable-slash-commands` | No settings, hooks or skills |
 | `--no-session-persistence` | The run isn't saved as a session |
 | `--json-schema`, `--output-format json`, `--verbose` | A checked answer, and the limit's reset time |
+| `--input-format stream-json`, `--output-format stream-json` | For designs and pages: the screenshots go in on stdin, beside the prompt |
 | `--max-turns` | A bound on the run |
 
 Before each run, the runner asks `claude auth status --json`. It goes on only with a subscription login

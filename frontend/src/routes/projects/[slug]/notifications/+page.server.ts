@@ -1,4 +1,3 @@
-import { isValidProjectSlug } from "$lib/fuzz";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   parseChannelKind,
@@ -15,7 +14,6 @@ import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import {
   createProjectNotificationChannel,
   deleteProjectNotificationChannel,
-  getProjectIdBySlug,
   grpcCode,
   grpcProblem,
   listProjectNotificationChannels,
@@ -23,33 +21,100 @@ import {
   testProjectNotificationChannel,
   updateProjectNotificationChannel,
 } from "$lib/server/ci";
+import { resolveProjectIdBySlug } from "$lib/server/project-routes";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-async function resolveProjectIdBySlug(
-  slug: string,
-  expectedId: string,
-): Promise<{ ok: true; projectId: bigint } | { ok: false; status: number; problem: string }> {
-  if (!isValidProjectSlug(slug)) {
-    return { ok: false, status: 404, problem: "Project not found." };
-  }
-  try {
-    const projectId = await getProjectIdBySlug(slug);
-    if (projectId.toString() !== expectedId) {
-      return { ok: false, status: 409, problem: "Project changed. Reload before continuing." };
-    }
-    return { ok: true, projectId };
-  } catch (caught) {
-    if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
-      return { ok: false, status: 404, problem: "Project not found." };
-    }
-    return { ok: false, status: 502, problem: grpcProblem(caught) };
-  }
-}
-
 function readCheckbox(form: FormData, name: string): boolean {
   return form.get(name) === "on" || form.get(name) === "true";
+}
+
+type NotificationDraftIdentity =
+  | { intent: "create"; projectId: string }
+  | { intent: "update"; projectId: string; channelId: string };
+
+function parseNotificationChannelForm<TIdentity extends NotificationDraftIdentity>(
+  form: FormData,
+  identity: TIdentity,
+) {
+  const kind = parseChannelKind(form.get("kind"));
+  if (kind === null) {
+    return {
+      ok: false as const,
+      failure: fail(400, { intent: "error" as const, problem: "Invalid channel kind." }),
+    };
+  }
+
+  const subscription = {
+    enabled: readCheckbox(form, "enabled"),
+    notifyOnFailure: readCheckbox(form, "notifyOnFailure"),
+    notifyOnRecovery: readCheckbox(form, "notifyOnRecovery"),
+    notifyOnFuzzCrash: readCheckbox(form, "notifyOnFuzzCrash"),
+    triggerEvents: parseTriggerEvents(form.getAll("triggerEvents")),
+  };
+  const draft = {
+    ...identity,
+    kind,
+    name: readFormString(form, "name"),
+    branchPattern: readFormString(form, "branchPattern"),
+    telegramChatId: readFormString(form, "telegramChatId"),
+    ...subscription,
+  };
+
+  const nameCheck = validateChannelName(draft.name);
+  if (!nameCheck.ok) {
+    return { ok: false as const, failure: fail(400, { ...draft, problem: nameCheck.error }) };
+  }
+  const branchCheck = validateOptionalBranchPattern(draft.branchPattern);
+  if (!branchCheck.ok) {
+    return { ok: false as const, failure: fail(400, { ...draft, problem: branchCheck.error }) };
+  }
+  if (
+    !subscription.notifyOnFailure &&
+    !subscription.notifyOnRecovery &&
+    !subscription.notifyOnFuzzCrash
+  ) {
+    return {
+      ok: false as const,
+      failure: fail(400, { ...draft, problem: "Select at least one notification event." }),
+    };
+  }
+
+  return {
+    ok: true as const,
+    draft,
+    settings: { name: nameCheck.value, branchPattern: branchCheck.value, ...subscription },
+  };
+}
+
+function mapNotificationWriteError<TDraft extends { intent: "create" | "update" }>(
+  caught: unknown,
+  draft: TDraft,
+) {
+  const code = grpcCode(caught);
+  if (code === GrpcStatus.ALREADY_EXISTS) {
+    const problem =
+      draft.intent === "create"
+        ? "A channel with this name already exists."
+        : "Another channel already uses that name.";
+    return fail(409, { ...draft, problem });
+  }
+  if (code === GrpcStatus.INVALID_ARGUMENT) {
+    return fail(400, { ...draft, problem: grpcProblem(caught) });
+  }
+  if (draft.intent === "create" && code === GrpcStatus.RESOURCE_EXHAUSTED) {
+    return fail(409, {
+      ...draft,
+      problem:
+        `Project reached the maximum of ${NOTIFICATION_CHANNELS_PER_PROJECT_MAX} channels. ` +
+        "Delete an unused channel before adding another.",
+    });
+  }
+  if (draft.intent === "update" && code === GrpcStatus.NOT_FOUND) {
+    return fail(404, { intent: "error" as const, problem: "Channel not found or deleted." });
+  }
+  return fail(502, { ...draft, problem: grpcProblem(caught) });
 }
 
 export const load: PageServerLoad = async ({ parent, locals, params }) => {
@@ -87,56 +152,23 @@ export const actions: Actions = {
     if (parseId(projectId) === null) {
       return fail(400, { intent: "error" as const, problem: "Invalid project identifier." });
     }
-    const kind = parseChannelKind(form.get("kind"));
-    if (kind === null) {
-      return fail(400, { intent: "error" as const, problem: "Invalid channel kind." });
-    }
 
-    const name = readFormString(form, "name");
-    const branchPatternRaw = readFormString(form, "branchPattern");
-    const enabled = readCheckbox(form, "enabled");
-    const notifyOnFailure = readCheckbox(form, "notifyOnFailure");
-    const notifyOnRecovery = readCheckbox(form, "notifyOnRecovery");
-    const notifyOnFuzzCrash = readCheckbox(form, "notifyOnFuzzCrash");
-    const triggerEvents = parseTriggerEvents(form.getAll("triggerEvents"));
-    const telegramChatIdRaw = readFormString(form, "telegramChatId");
-
-    const draft = {
-      intent: "create" as const,
-      projectId,
-      kind,
-      name,
-      branchPattern: branchPatternRaw,
-      telegramChatId: telegramChatIdRaw,
-      enabled,
-      notifyOnFailure,
-      notifyOnRecovery,
-      notifyOnFuzzCrash,
-      triggerEvents,
-    };
-
-    const nameCheck = validateChannelName(name);
-    if (!nameCheck.ok) {
-      return fail(400, { ...draft, problem: nameCheck.error });
+    const parsed = parseNotificationChannelForm(form, { intent: "create" as const, projectId });
+    if (!parsed.ok) {
+      return parsed.failure;
     }
-    const branchCheck = validateOptionalBranchPattern(branchPatternRaw);
-    if (!branchCheck.ok) {
-      return fail(400, { ...draft, problem: branchCheck.error });
-    }
-    if (!notifyOnFailure && !notifyOnRecovery && !notifyOnFuzzCrash) {
-      return fail(400, { ...draft, problem: "Select at least one notification event." });
-    }
+    const { draft, settings } = parsed;
 
     let target:
       | { kind: "telegram"; botToken: string; chatId: string }
       | { kind: "webhook"; url: string; signingSecret: Uint8Array | null };
 
-    if (kind === "telegram") {
+    if (draft.kind === "telegram") {
       const tokenCheck = validateTelegramBotToken(readFormString(form, "telegramBotToken"));
       if (!tokenCheck.ok) {
         return fail(400, { ...draft, problem: tokenCheck.error });
       }
-      const chatCheck = validateTelegramChatId(telegramChatIdRaw);
+      const chatCheck = validateTelegramChatId(draft.telegramChatId);
       if (!chatCheck.ok) {
         return fail(400, { ...draft, problem: chatCheck.error });
       }
@@ -160,34 +192,13 @@ export const actions: Actions = {
 
     try {
       const channel = await createProjectNotificationChannel(session.token, {
+        ...settings,
         projectId: resolved.projectId,
-        name: nameCheck.value,
         target,
-        enabled,
-        notifyOnFailure,
-        notifyOnRecovery,
-        notifyOnFuzzCrash,
-        branchPattern: branchCheck.value,
-        triggerEvents,
       });
       return { intent: "create" as const, saved: true as const, channel };
     } catch (caught) {
-      const code = grpcCode(caught);
-      if (code === GrpcStatus.ALREADY_EXISTS) {
-        return fail(409, { ...draft, problem: "A channel with this name already exists." });
-      }
-      if (code === GrpcStatus.INVALID_ARGUMENT) {
-        return fail(400, { ...draft, problem: grpcProblem(caught) });
-      }
-      if (code === GrpcStatus.RESOURCE_EXHAUSTED) {
-        return fail(409, {
-          ...draft,
-          problem:
-            `Project reached the maximum of ${NOTIFICATION_CHANNELS_PER_PROJECT_MAX} channels. ` +
-            "Delete an unused channel before adding another.",
-        });
-      }
-      return fail(502, { ...draft, problem: grpcProblem(caught) });
+      return mapNotificationWriteError(caught, draft);
     }
   },
 
@@ -200,53 +211,23 @@ export const actions: Actions = {
     if (parseId(projectId) === null || channelId === null) {
       return fail(400, { intent: "error" as const, problem: "Invalid channel identifier." });
     }
-    const kind = parseChannelKind(form.get("kind"));
-    if (kind === null) {
-      return fail(400, { intent: "error" as const, problem: "Invalid channel kind." });
-    }
 
-    const name = readFormString(form, "name");
-    const branchPatternRaw = readFormString(form, "branchPattern");
-    const enabled = readCheckbox(form, "enabled");
-    const notifyOnFailure = readCheckbox(form, "notifyOnFailure");
-    const notifyOnRecovery = readCheckbox(form, "notifyOnRecovery");
-    const notifyOnFuzzCrash = readCheckbox(form, "notifyOnFuzzCrash");
-    const triggerEvents = parseTriggerEvents(form.getAll("triggerEvents"));
-    const telegramChatIdRaw = readFormString(form, "telegramChatId");
-    const clearSigningSecret = readCheckbox(form, "clearSigningSecret");
-
-    const draft = {
+    const parsed = parseNotificationChannelForm(form, {
       intent: "update" as const,
       projectId,
       channelId: channelIdRaw,
-      kind,
-      name,
-      branchPattern: branchPatternRaw,
-      telegramChatId: telegramChatIdRaw,
-      enabled,
-      notifyOnFailure,
-      notifyOnRecovery,
-      notifyOnFuzzCrash,
-      triggerEvents,
-    };
-
-    const nameCheck = validateChannelName(name);
-    if (!nameCheck.ok) {
-      return fail(400, { ...draft, problem: nameCheck.error });
+    });
+    if (!parsed.ok) {
+      return parsed.failure;
     }
-    const branchCheck = validateOptionalBranchPattern(branchPatternRaw);
-    if (!branchCheck.ok) {
-      return fail(400, { ...draft, problem: branchCheck.error });
-    }
-    if (!notifyOnFailure && !notifyOnRecovery && !notifyOnFuzzCrash) {
-      return fail(400, { ...draft, problem: "Select at least one notification event." });
-    }
+    const { draft, settings } = parsed;
+    const clearSigningSecret = readCheckbox(form, "clearSigningSecret");
 
     let rotateTarget: string | undefined;
     let telegramChatId: string | undefined;
     let replaceSigningSecret: Uint8Array | undefined;
 
-    if (kind === "telegram") {
+    if (draft.kind === "telegram") {
       const rotateTokenRaw = readFormString(form, "rotateTarget");
       if (rotateTokenRaw.trim().length > 0) {
         const tokenCheck = validateTelegramBotToken(rotateTokenRaw);
@@ -255,8 +236,8 @@ export const actions: Actions = {
         }
         rotateTarget = tokenCheck.value;
       }
-      if (telegramChatIdRaw.trim().length > 0) {
-        const chatCheck = validateTelegramChatId(telegramChatIdRaw);
+      if (draft.telegramChatId.trim().length > 0) {
+        const chatCheck = validateTelegramChatId(draft.telegramChatId);
         if (!chatCheck.ok) {
           return fail(400, { ...draft, problem: chatCheck.error });
         }
@@ -288,33 +269,17 @@ export const actions: Actions = {
 
     try {
       const channel = await updateProjectNotificationChannel(session.token, {
+        ...settings,
         projectId: resolved.projectId,
         channelId,
-        name: nameCheck.value,
         rotateTarget,
         telegramChatId,
         replaceSigningSecret,
-        clearSigningSecret: kind === "webhook" && clearSigningSecret && !replaceSigningSecret,
-        enabled,
-        notifyOnFailure,
-        notifyOnRecovery,
-        notifyOnFuzzCrash,
-        branchPattern: branchCheck.value,
-        triggerEvents,
+        clearSigningSecret: draft.kind === "webhook" && clearSigningSecret && !replaceSigningSecret,
       });
       return { intent: "update" as const, saved: true as const, channel };
     } catch (caught) {
-      const code = grpcCode(caught);
-      if (code === GrpcStatus.ALREADY_EXISTS) {
-        return fail(409, { ...draft, problem: "Another channel already uses that name." });
-      }
-      if (code === GrpcStatus.INVALID_ARGUMENT) {
-        return fail(400, { ...draft, problem: grpcProblem(caught) });
-      }
-      if (code === GrpcStatus.NOT_FOUND) {
-        return fail(404, { intent: "error" as const, problem: "Channel not found or deleted." });
-      }
-      return fail(502, { ...draft, problem: grpcProblem(caught) });
+      return mapNotificationWriteError(caught, draft);
     }
   },
 

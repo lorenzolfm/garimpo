@@ -3,6 +3,7 @@
   root,
   revision,
   images,
+  publicPackages,
   batchImages,
   batchChecks,
   ci,
@@ -45,15 +46,22 @@ in
   deploy = pkgs.writeShellApplication {
     name = "deploy";
     runtimeInputs = [
+      pkgs.cachix
       pkgs.coreutils
       pkgs.gh
       pkgs.git
       pkgs.gnugrep
+      pkgs.openssh
       pkgs.python3
       pkgs.skopeo
       migrationsOnlyGrow
     ];
-    runtimeEnv = inputs // pushes "garimpo-images" images;
+    runtimeEnv =
+      inputs
+      // pushes "garimpo-images" images
+      // {
+        PACKAGES = pkgs.linkFarm "garimpo-public-packages" publicPackages;
+      };
     text = scripts.deploy;
   };
 
@@ -78,6 +86,7 @@ in
       ci
       ;
     images = lib.attrNames images;
+    publicPackages = lib.attrNames publicPackages;
     batchImages = lib.attrNames batchImages;
   };
 }

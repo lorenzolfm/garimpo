@@ -30,8 +30,8 @@
   <input
     {id}
     type="checkbox"
-    bind:checked
     {...rest}
+    bind:checked
     class="mt-0.5 h-4 w-4 shrink-0 rounded border border-border-default bg-canvas accent-accent
            focus:ring-2 focus:ring-accent/40 disabled:cursor-not-allowed
            disabled:opacity-60"

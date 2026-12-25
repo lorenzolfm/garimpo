@@ -11,6 +11,10 @@ service SentinelService {
   rpc SweepNow(SweepNowRequest) returns (SweepNowResponse);
   rpc FileIssue(FileIssueRequest) returns (FileIssueResponse);
   rpc Mute(MuteRequest) returns (MuteResponse);
+  rpc Snooze(SnoozeRequest) returns (SnoozeResponse);
+  rpc GetSentinelStatus(GetSentinelStatusRequest) returns (GetSentinelStatusResponse);
+  rpc GetLearning(GetLearningRequest) returns (GetLearningResponse);
+  rpc DecideChange(DecideChangeRequest) returns (DecideChangeResponse);
 }
 
 enum SentinelProbeKind {
@@ -22,6 +26,8 @@ enum SentinelProbeKind {
   SENTINEL_PROBE_KIND_MUTANTS = 5;
   SENTINEL_PROBE_KIND_FAILURES = 6;
   SENTINEL_PROBE_KIND_TRACES = 7;
+  SENTINEL_PROBE_KIND_FLAKY = 8;
+  SENTINEL_PROBE_KIND_DIGEST = 9;
 }
 
 enum SentinelSeverity {
@@ -51,6 +57,8 @@ enum SentinelActionKind {
   SENTINEL_ACTION_KIND_HOLD = 6;
   SENTINEL_ACTION_KIND_FILE_ISSUE = 7;
   SENTINEL_ACTION_KIND_MUTE = 8;
+  SENTINEL_ACTION_KIND_SNOOZE = 9;
+  SENTINEL_ACTION_KIND_UNMUTE = 10;
 }
 
 enum SentinelActionStatus {
@@ -59,6 +67,8 @@ enum SentinelActionStatus {
   SENTINEL_ACTION_STATUS_ENQUEUED = 2;
   SENTINEL_ACTION_STATUS_SUCCEEDED = 3;
   SENTINEL_ACTION_STATUS_FAILED = 4;
+  SENTINEL_ACTION_STATUS_SUGGESTED = 5;
+  SENTINEL_ACTION_STATUS_WITHDRAWN = 6;
 }
 
 message SentinelFindingStateChoice {
@@ -85,6 +95,7 @@ message ListFindingsRequest {
   optional SentinelSeverityChoice min_severity = 2;
   optional uint32 limit = 3;
   optional string page_token = 4;
+  bool suggested_only = 5;
 }
 
 message ListFindingsResponse {
@@ -100,6 +111,41 @@ message GetFindingResponse {
   SentinelFinding finding = 1;
   repeated SentinelSighting sightings = 2;
   repeated SentinelAction actions = 3;
+  optional SentinelSuggestion suggestion = 4;
+  optional SentinelInvestigation investigation = 5;
+}
+
+message SentinelCause {
+  string title = 1;
+  string summary = 2;
+  string action = 3;
+  repeated string evidence = 4;
+}
+
+message SentinelFix {
+  string title = 1;
+  string brief = 2;
+}
+
+message SentinelInvestigation {
+  string analysis_id = 1;
+  google.protobuf.Timestamp finished_at = 2;
+  string summary = 3;
+  repeated SentinelCause causes = 4;
+  optional SentinelFix fix = 5;
+}
+
+message SentinelSuggestion {
+  int64 id = 1;
+  SentinelActionKind kind = 2;
+  google.protobuf.Timestamp created_at = 3;
+  string repo = 4;
+  optional uint64 issue_number = 5;
+  optional string title = 6;
+  string body = 7;
+  repeated string labels = 8;
+  bool closes_issue = 9;
+  string digest = 10;
 }
 
 message GetFilingStatusRequest {
@@ -115,6 +161,8 @@ message GetFilingStatusResponse {
     SentinelLink filed_issue = 4;
     google.protobuf.Empty failed = 5;
   }
+  optional SentinelSuggestion suggestion = 6;
+  optional SentinelInvestigation investigation = 7;
 }
 
 message SweepNowRequest {}
@@ -126,6 +174,7 @@ message SentinelTally {
   uint32 quieted = 4;
   uint32 kept = 5;
   uint32 held = 6;
+  uint32 waiting = 7;
 }
 
 message SweepNowResponse {
@@ -137,6 +186,7 @@ message SweepNowResponse {
 
 message FileIssueRequest {
   string fingerprint = 1;
+  optional string suggestion_digest = 2;
 }
 
 message FileIssueResponse {
@@ -152,6 +202,166 @@ message MuteRequest {
 message MuteResponse {
   SentinelFinding finding = 1;
   SentinelAction action = 2;
+}
+
+message SnoozeRequest {
+  string fingerprint = 1;
+  uint32 hours = 2;
+}
+
+message SnoozeResponse {
+  SentinelFinding finding = 1;
+  SentinelAction action = 2;
+}
+
+message GetSentinelStatusRequest {}
+
+message SentinelPause {
+  google.protobuf.Timestamp paused_at = 1;
+  string reason = 2;
+}
+
+message SentinelBudget {
+  uint32 suggested_last_hour = 1;
+  uint32 max_per_hour = 2;
+  uint32 suggested_last_day = 3;
+  uint32 max_per_day = 4;
+  uint32 critical_last_hour = 5;
+  uint32 critical_last_day = 6;
+}
+
+enum SentinelDecided {
+  SENTINEL_DECIDED_UNSPECIFIED = 0;
+  SENTINEL_DECIDED_SUGGESTED = 1;
+  SENTINEL_DECIDED_STARTED = 2;
+  SENTINEL_DECIDED_KEPT = 3;
+  SENTINEL_DECIDED_HELD = 4;
+}
+
+message SentinelPlanStep {
+  string fingerprint = 1;
+  string title = 2;
+  SentinelDecided decided = 3;
+  optional string reason = 4;
+  optional string issue_url = 5;
+}
+
+message SentinelFailedProbe {
+  string probe = 1;
+  string error = 2;
+}
+
+message SentinelSweepReport {
+  uint32 findings_observed = 1;
+  uint32 probe_failures = 2;
+  repeated SentinelFailedProbe failed_probes = 3;
+  SentinelTally tally = 4;
+  uint32 steps_total = 5;
+  repeated SentinelPlanStep steps = 6;
+}
+
+message GetSentinelStatusResponse {
+  optional SentinelPause pause = 1;
+  optional google.protobuf.Timestamp swept_at = 2;
+  uint32 waiting = 3;
+  optional SentinelBudget budget = 4;
+  optional SentinelSweepReport last_sweep = 5;
+}
+
+message GetLearningRequest {}
+
+message SentinelTallies {
+  uint32 raised = 1;
+  uint32 acted = 2;
+  uint32 dismissed = 3;
+  uint32 ignored = 4;
+  uint32 undecided = 5;
+  optional double precision = 6;
+  optional uint32 minutes_to_action = 7;
+}
+
+message SentinelProbeScore {
+  string probe = 1;
+  optional string project = 2;
+  SentinelProbeKind kind = 3;
+  SentinelTallies tallies = 4;
+  SentinelRegrades regrades = 5;
+  SentinelOpinions opinions = 6;
+}
+
+message SentinelOpinions {
+  uint32 useful = 1;
+  uint32 not_worth_it = 2;
+  uint32 expected = 3;
+  uint32 wrong = 4;
+}
+
+message SentinelRegrades {
+  uint32 up = 1;
+  uint32 down = 2;
+}
+
+message SentinelFixes {
+  uint32 gone = 1;
+  uint32 reduced = 2;
+  uint32 unchanged = 3;
+  uint32 too_early = 4;
+  uint32 unknown = 5;
+}
+
+message SentinelScorecard {
+  google.protobuf.Timestamp since = 1;
+  google.protobuf.Timestamp until = 2;
+  SentinelTallies total = 3;
+  SentinelFixes fixes = 4;
+  repeated SentinelProbeScore probes = 5;
+  SentinelRegrades regrades = 6;
+  SentinelOpinions opinions = 7;
+}
+
+enum SentinelChangeStatus {
+  SENTINEL_CHANGE_STATUS_UNSPECIFIED = 0;
+  SENTINEL_CHANGE_STATUS_SUGGESTED = 1;
+  SENTINEL_CHANGE_STATUS_ACCEPTED = 2;
+  SENTINEL_CHANGE_STATUS_REJECTED = 3;
+  SENTINEL_CHANGE_STATUS_REVERTED = 4;
+  SENTINEL_CHANGE_STATUS_WITHDRAWN = 5;
+}
+
+message SentinelChange {
+  int64 id = 1;
+  string title = 2;
+  SentinelChangeStatus status = 3;
+  repeated string evidence = 4;
+  uint32 affected = 5;
+  optional string file_text = 6;
+  repeated string fingerprints = 7;
+  string digest = 8;
+  google.protobuf.Timestamp suggested_at = 9;
+  optional google.protobuf.Timestamp decided_at = 10;
+  optional google.protobuf.Timestamp reverted_at = 11;
+}
+
+message GetLearningResponse {
+  optional SentinelScorecard scorecard = 1;
+  repeated SentinelChange changes = 2;
+}
+
+enum SentinelChangeDecision {
+  SENTINEL_CHANGE_DECISION_UNSPECIFIED = 0;
+  SENTINEL_CHANGE_DECISION_ACCEPT = 1;
+  SENTINEL_CHANGE_DECISION_REJECT = 2;
+  SENTINEL_CHANGE_DECISION_REVERT = 3;
+}
+
+message DecideChangeRequest {
+  int64 id = 1;
+  SentinelChangeDecision decision = 2;
+  string digest = 3;
+}
+
+message DecideChangeResponse {
+  SentinelChange change = 1;
 }
 
 message SentinelLink {
@@ -180,6 +390,8 @@ message SentinelFinding {
   uint32 absent_sweeps = 18;
   optional google.protobuf.Timestamp quiet_notified_at = 19;
   google.protobuf.Timestamp updated_at = 20;
+  optional google.protobuf.Timestamp snoozed_until = 21;
+  optional SentinelActionKind suggested = 22;
 }
 
 message SentinelSighting {

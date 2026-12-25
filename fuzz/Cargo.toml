@@ -23,6 +23,7 @@ features = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 libfuzzer-sys = { workspace = true, optional = true }
+nix_cache_core = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["trace"] }
 p256 = { workspace = true }
