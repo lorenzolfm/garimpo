@@ -1175,6 +1175,50 @@ async fn k8s_client_submit_finds_the_job_that_an_unanswered_request_created() {
     assert_eq!(server.await.unwrap().unwrap(), ["GET", "POST", "GET"]);
 }
 
+#[tokio::test]
+async fn k8s_client_submit_tells_an_existing_job_from_a_lost_quota_update() {
+    const QUOTA_CONFLICT: &str = "Operation cannot be fulfilled on resourcequotas \
+        \"garimpo-batch\": the object has been modified";
+    let spec = sample_k8s_spec();
+    let no_jobs = || MockReply {
+        status: 200,
+        content_type: "application/json",
+        body: serde_json::json!({ "items": [] }).to_string(),
+    };
+    let conflict = |reason: &str, message: &str| MockReply {
+        status: 409,
+        content_type: "application/json",
+        body: serde_json::json!({ "status": "Failure", "reason": reason, "message": message })
+            .to_string(),
+    };
+    let replies = vec![
+        no_jobs(),
+        conflict("AlreadyExists", "jobs.batch already exists"),
+        no_jobs(),
+        conflict("Conflict", QUOTA_CONFLICT),
+    ];
+    let (addr, server_task) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+
+    let exists = client.submit(&spec).await.unwrap_err();
+    assert!(matches!(exists, runner::RunnerError::AlreadyExists { .. }), "{exists:?}");
+
+    let lost_update = client.submit(&spec).await.unwrap_err();
+    let runner::RunnerError::KubernetesApi { status, reason, message } = &lost_update else {
+        panic!("expected KubernetesApi for a quota conflict, got {lost_update:?}");
+    };
+    assert_eq!((*status, reason.as_str(), message.as_str()), (409, "Conflict", QUOTA_CONFLICT));
+
+    let stats = server_task.await.unwrap().unwrap();
+    assert_eq!(stats.recorded.len(), 4);
+}
+
 enum BadServer {
     NeverAnswers,
     HangsUp,

@@ -17,6 +17,7 @@ const ACTIVE_JOBS_LIST_MAX: usize = 1_024;
 const POD_CONDITIONS_MAX: usize = 32;
 const NORMAL_WAITING_REASONS: [&str; 2] = ["ContainerCreating", "PodInitializing"];
 const DEADLINE_EXCEEDED_REASON: &str = "DeadlineExceeded";
+const ALREADY_EXISTS_REASON: &str = "AlreadyExists";
 const POOL_IDLE_MAX: usize = 4;
 const POOL_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -548,13 +549,8 @@ impl crate::spec::Runner for K8sClient {
         let path = format!("/apis/batch/v1/namespaces/{}/jobs", self.config.namespace);
         let (status, body) =
             self.send_request(http::Method::POST, &path, "application/json", Some(payload)).await?;
-        if status == http::StatusCode::CONFLICT {
-            return Err(crate::error::RunnerError::AlreadyExists {
-                handle: expected_handle.as_str().to_owned(),
-            });
-        }
         if !status.is_success() {
-            return Err(parse_submit_error(status, &body));
+            return Err(parse_submit_error(status, &body, &expected_handle));
         }
         let created: K8sJob =
             serde_json::from_slice(&body).map_err(|error| crate::error::RunnerError::Parse {
@@ -997,8 +993,16 @@ fn parse_api_error(status: http::StatusCode, body: &[u8]) -> crate::error::Runne
     crate::error::RunnerError::KubernetesApi { status, reason, message }
 }
 
-fn parse_submit_error(status: http::StatusCode, body: &[u8]) -> crate::error::RunnerError {
+fn parse_submit_error(
+    status: http::StatusCode,
+    body: &[u8],
+    handle: &crate::spec::JobHandle,
+) -> crate::error::RunnerError {
+    assert!(!status.is_success());
     let (code, reason, message) = parse_api_error_parts(status, body);
+    if status == http::StatusCode::CONFLICT && reason == ALREADY_EXISTS_REASON {
+        return crate::error::RunnerError::AlreadyExists { handle: handle.as_str().to_owned() };
+    }
     if matches!(
         status,
         http::StatusCode::BAD_REQUEST
