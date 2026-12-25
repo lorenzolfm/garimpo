@@ -362,6 +362,49 @@ the worker keeps trying to release its leases. A shorter stop grace period
 `terminationGracePeriodSeconds` on Kubernetes) ends those attempts, and the leases then
 have to expire.
 
+## Conditions for flake checks
+
+Every flake check runs in every run, unless `ci.toml` limits it under `[nix.when]`:
+
+```toml
+[nix.when."checks.{system}.quickstart"]
+event = ["push", "schedule"]
+branch = ["main"]
+
+[nix.when."checks.{system}.nixosWorkstationBatch"]
+paths = ["nix/modules/**", "worker/**"]
+```
+
+`event`, `branch` and `paths` mean the same as [in a step's `when`](../README.md), and a check runs
+only if it meets all that are set. `branch` never matches a pull request.
+
+- **A push to the default branch runs every check**, whatever `[nix.when]` says. `main` stays the
+  full gate, and a deploy still waits for every check. The exception is a fast-forward to a commit
+  that already ran for a pull request, a tag or another branch: garimpo reuses that run, with its
+  skipped checks and without a deploy. GitHub's merge buttons make a new commit, so they always get
+  a full run.
+- **When in doubt, a check runs.** `paths` skips nothing if the worker has no base commit to compare
+  with or can't fetch it. Manual and scheduled runs have no base commit.
+- **A skipped check counts as passed** for `garimpo / all`. The run page and its own GitHub check
+  show it as skipped, with the condition that it didn't meet, and the log of the evaluation lists
+  it. A check that was cancelled for any other reason still fails `garimpo / all`.
+- **A step that needs a skipped check is left out of the run**, as when it needs a skipped step.
+- Rerunning a run doesn't run its skipped checks.
+
+A name matches like one under [`nix.timeout_secs`](../README.md), so it can also name one of the
+`extra_outputs`. At most 256 names can have a condition. The evaluation fails if a name matches no
+check and no extra output. If the name is for another system, such as `checks.aarch64-darwin.ios`
+on Linux, the log only mentions it, so write the system out for a check that only one system has.
+`garimpo-worker eval-nix` and `run-local` also fail on an unknown name. `validate-config` can't find
+one, because it doesn't evaluate the flake.
+
+Garimpo still evaluates a skipped check, so a condition saves its build and not its evaluation.
+`run-local` applies `event` and `branch`, but not `paths`. It reads the default branch from
+`garimpo.toml`, or takes `main` if there is no such file.
+
+Upgrade the server and every worker before using `[nix.when]`. Older workers reject the key, and an
+older server refuses the skipped checks that a worker reports.
+
 ## Step environment variables
 
 The worker sets these variables in every step, including steps in a container sandbox:

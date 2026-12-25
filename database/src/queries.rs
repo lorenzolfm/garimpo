@@ -359,6 +359,34 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        fn expected_job_duration_ms(
+            target_project_id: diesel::sql_types::BigInt,
+            target_job_name: crate::schema::sql_types::JobName,
+            target_required_arch: crate::schema::sql_types::WorkerArch,
+            target_from_cache: diesel::sql_types::Bool,
+            cutoff: diesel::sql_types::Timestamptz,
+            window_limit: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>;
+    }
+
+    diesel::define_sql_function! {
+        fn average_job_duration_ms(
+            target_kinds: diesel::sql_types::Array<crate::schema::sql_types::JobKind>,
+            target_from_cache: diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+            cutoff: diesel::sql_types::Timestamptz,
+            window_limit: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "coalesce"]
+        fn coalesce_optional_bigint(
+            value: diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
+            fallback: diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>;
+    }
+
+    diesel::define_sql_function! {
         #[sql_name = "record_job_offers"]
         fn record_job_offers(
             job_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,

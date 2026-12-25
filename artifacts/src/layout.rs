@@ -287,18 +287,6 @@ impl Layout {
         path
     }
 
-    pub fn crash_artifact_for_bytes(
-        &self,
-        run_id: &str,
-        target: &str,
-        commit: &str,
-        kind: crate::libfuzzer::CrashKind,
-        bytes: &[u8],
-    ) -> Result<RelativePath, PathError> {
-        let digest = Sha256Hex::digest(bytes);
-        self.crash_artifact(run_id, target, commit, kind, &digest)
-    }
-
     pub fn report_dir(&self, run_id: &str) -> Result<RelativePath, PathError> {
         validate_component(run_id, "run_id")?;
         RelativePath::parse(&format!("projects/{}/reports/{run_id}", self.project_slug))
@@ -310,15 +298,6 @@ impl Layout {
             "projects/{}/reports/{run_id}/outcomes.json",
             self.project_slug
         ))
-    }
-
-    pub fn run_log(&self, run_id: &str) -> Result<RelativePath, PathError> {
-        validate_component(run_id, "run_id")?;
-        let file = format!("{run_id}.log");
-        if file.len() > SEGMENT_BYTES_MAX {
-            return Err(PathError::TooLong { len: file.len(), max: SEGMENT_BYTES_MAX });
-        }
-        RelativePath::parse(&format!("projects/{}/logs/{file}", self.project_slug))
     }
 }
 

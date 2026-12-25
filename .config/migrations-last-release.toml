@@ -75,5 +75,6 @@ migrations = [
   "2026-12-25-120000-0000_job_retries",
   "2026-12-25-123000-0000_ci_schedule_firings",
   "2026-12-25-130000-0000_run_annotations_version",
-  "2026-12-25-133000-0000_matrix_controls",
+  "2026-12-25-180000-0000_check_skips",
+  "2026-12-25-183000-0000_matrix_controls",
 ]
