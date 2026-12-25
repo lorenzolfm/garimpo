@@ -1,3 +1,4 @@
+use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
@@ -35,6 +36,63 @@ async fn health(
         statuses.push(response.into_inner().status());
     }
     statuses
+}
+
+type Watches = Vec<(String, tonic::Streaming<tonic_health::pb::HealthCheckResponse>)>;
+
+async fn watches_of_the_serving(channel: tonic::transport::Channel) -> Watches {
+    let mut services = crate::list_services(channel.clone()).await;
+    services.retain(|service| !UNREPORTED.contains(&service.as_str()));
+    let mut watches = Vec::new();
+    for service in [String::new()].into_iter().chain(services) {
+        let request = tonic_health::pb::HealthCheckRequest { service: service.clone() };
+        let watch = tonic_health::pb::health_client::HealthClient::new(channel.clone())
+            .watch(request)
+            .await
+            .unwrap();
+        let mut watch = watch.into_inner();
+        let first = watch.message().await.unwrap().unwrap();
+        assert_eq!(
+            first.status(),
+            tonic_health::pb::health_check_response::ServingStatus::Serving,
+            "{service:?}"
+        );
+        watches.push((service, watch));
+    }
+    assert_eq!(watches.len(), 14);
+    watches
+}
+
+async fn each_next_is_not_serving(watches: &mut Watches) {
+    for (service, watch) in watches {
+        let next = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap().unwrap();
+        assert_eq!(
+            next.unwrap().status(),
+            tonic_health::pb::health_check_response::ServingStatus::NotServing,
+            "{service:?}"
+        );
+    }
+}
+
+struct InFlight(tokio::net::TcpStream);
+
+impl InFlight {
+    async fn readyz(rest_address: std::net::SocketAddr) -> Self {
+        let mut stream = tokio::net::TcpStream::connect(rest_address).await.unwrap();
+        stream.write_all(b"GET /readyz HTTP/1.1\r\nHost: garimpo\r\n").await.unwrap();
+        Self(stream)
+    }
+
+    async fn finish(self) -> String {
+        let Self(mut stream) = self;
+        stream.write_all(b"Connection: close\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(crate::WAIT_MAX, stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        response.lines().next().unwrap().to_owned()
+    }
 }
 
 const HELD_MAX: usize = 64;
@@ -79,28 +137,23 @@ async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_c
     let mut booted =
         crate::booted::Booted::start_on_its_own("after_the_signal_not_ready", &environment).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
-    let channel = booted.channel().await;
-    assert_eq!(
-        health(channel.clone()).await,
-        [tonic_health::pb::health_check_response::ServingStatus::Serving; 14]
-    );
+    let mut watches = watches_of_the_serving(booted.channel().await).await;
     assert_eq!(readyz(rest_address).await, "HTTP/1.1 200 OK");
+    let in_flight = InFlight::readyz(rest_address).await;
 
     let signalled = booted.signal("TERM").await;
-    let not_serving = async || {
-        health(channel.clone()).await
-            == [tonic_health::pb::health_check_response::ServingStatus::NotServing; 14]
+    each_next_is_not_serving(&mut watches).await;
+    assert_eq!(in_flight.finish().await, "HTTP/1.1 503 Service Unavailable");
+    let closed_after = async |server: &str, address: std::net::SocketAddr| {
+        until(&format!("{server}'s listener closed"), async || refuses(address).await).await;
+        signalled.elapsed()
     };
-    until("gRPC's health not serving", not_serving).await;
-    let not_ready = async || readyz(rest_address).await == "HTTP/1.1 503 Service Unavailable";
-    until("/readyz not ready", not_ready).await;
-    assert!(signalled.elapsed() + MARGIN < DRAIN, "{:?}", signalled.elapsed());
-    assert!(!refuses(grpc_address).await);
-    assert!(!refuses(rest_address).await);
+    let (grpc_closed_after, rest_closed_after) =
+        tokio::join!(closed_after("gRPC", grpc_address), closed_after("REST", rest_address));
+    assert!(grpc_closed_after >= DRAIN, "{grpc_closed_after:?}");
+    assert!(rest_closed_after >= DRAIN, "{rest_closed_after:?}");
 
-    let ended = booted.ended(signalled).await;
-    ended.well();
-    assert!(ended.took >= DRAIN, "{:?}", ended.took);
+    booted.ended(signalled).await.well();
 }
 
 #[tokio::test]
@@ -109,36 +162,10 @@ async fn each_watch_of_the_health_ends_at_the_stop_and_the_exit_is_0() {
     let environment = [("DRAIN_SECONDS", "1")];
     let mut booted =
         crate::booted::Booted::start_on_its_own("each_watch_of_the_health", &environment).await;
-    let channel = booted.channel().await;
-    let mut services = crate::list_services(channel.clone()).await;
-    services.retain(|service| !UNREPORTED.contains(&service.as_str()));
-    let mut watches = Vec::new();
-    for service in [String::new()].into_iter().chain(services) {
-        let request = tonic_health::pb::HealthCheckRequest { service: service.clone() };
-        let watch = tonic_health::pb::health_client::HealthClient::new(channel.clone())
-            .watch(request)
-            .await
-            .unwrap();
-        let mut watch = watch.into_inner();
-        let first = watch.message().await.unwrap().unwrap();
-        assert_eq!(
-            first.status(),
-            tonic_health::pb::health_check_response::ServingStatus::Serving,
-            "{service:?}"
-        );
-        watches.push((service, watch));
-    }
-    assert_eq!(watches.len(), 14);
+    let mut watches = watches_of_the_serving(booted.channel().await).await;
 
     let signalled = booted.signal("TERM").await;
-    for (service, watch) in &mut watches {
-        let next = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap().unwrap();
-        assert_eq!(
-            next.unwrap().status(),
-            tonic_health::pb::health_check_response::ServingStatus::NotServing,
-            "{service:?}"
-        );
-    }
+    each_next_is_not_serving(&mut watches).await;
     for (service, watch) in &mut watches {
         let last = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap();
         assert!(matches!(last, Ok(None)), "{service:?}: {last:?}");

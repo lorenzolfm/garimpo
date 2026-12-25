@@ -8825,6 +8825,40 @@ async fn store_step_artifact(
 }
 
 #[tokio::test]
+async fn one_lease_stores_its_concurrent_step_artifacts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "uploads", vec!["nix".to_owned()], 1).await?;
+    let build = ci_step("build", vec![], 1, serde_json::json!({}))?;
+    let created = create_run_with_jobs(pool, project.id, 1, vec![build]).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+
+    let payload = vec![7; database::queries::runs::ARTIFACT_PAYLOAD_BYTES_MAX];
+    let store = async |index: u8| {
+        let path = format!("step-artifacts/attempt-1/files/{index}");
+        store_step_artifact(pool, worker.id, &lease, &path, &payload).await
+    };
+    let (first, second, third, fourth) = tokio::join!(store(0), store(1), store(2), store(3));
+    for stored in [first?, second?, third?, fourth?] {
+        assert!(matches!(stored, database::queries::runs::RecordJobArtifactOutcome::Created(_)));
+    }
+
+    let stored = pool
+        .read(async |connection| {
+            database::queries::runs::list_artifacts_for_run(connection, created.run.id, None, false)
+                .await
+        })
+        .await?;
+    assert_eq!(stored.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
 async fn step_artifacts_belong_to_one_attempt_and_reach_only_dependents()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
@@ -9098,6 +9132,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 &database::queries::ci_runs::JobCompletion::Incomplete {
                     summary_markdown: Some(summary_md.clone()),
                 },
+                None,
                 Some(&summary_json),
                 None,
                 None,
@@ -9120,6 +9155,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 &database::queries::ci_runs::JobCompletion::Incomplete {
                     summary_markdown: Some(summary_md.clone()),
                 },
+                None,
                 Some(&summary_json),
                 None,
                 None,
@@ -9777,6 +9813,13 @@ async fn a_pull_request_that_asks_for_the_deploy_label_and_secrets_fails_without
     assert_eq!(
         failure_summary(&ended.jobs[0]).unwrap(),
         "Step `steal` needs secrets, which a pull request run never gets."
+    );
+    assert_eq!(
+        ended.jobs.iter().map(|job| job.failure_cause).collect::<Vec<_>>(),
+        [
+            Some(database::types::FailureCause::Code),
+            Some(database::types::FailureCause::Dependency),
+        ]
     );
     assert_eq!(ended.jobs[1].lifecycle.state(), database::types::JobState::Cancelled);
     assert_eq!(

@@ -35,7 +35,7 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tokio-stream = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
 tonic-prost = { workspace = true }
@@ -49,8 +49,11 @@ zstd = { workspace = true }
 proto_build = { workspace = true }
 
 [dev-dependencies]
+hyper-util = { workspace = true }
 rustix = { workspace = true, features = ["time"] }
 tokio = { workspace = true, features = ["test-util"] }
+tonic = { workspace = true, features = ["server"] }
+tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [lints]

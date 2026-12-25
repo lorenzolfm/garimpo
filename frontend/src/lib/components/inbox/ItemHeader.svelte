@@ -12,9 +12,11 @@
     TextInput,
   } from "$lib/components/ui";
   import {
+    COMEBACKS_WINDOW,
     INBOX_GRADES,
     INBOX_KINDS,
     activityText,
+    comebacksText,
     itemHref,
     labelIn,
     placeText,
@@ -110,6 +112,12 @@
     {/if}
     {#if member.changedAt}
       <span>last activity <RelativeTime iso={member.changedAt} {now} text={activityText} /></span>
+    {/if}
+    {#if member.stoppedAt}
+      <span>stopped <RelativeTime iso={member.stoppedAt} {now} text={activityText} /></span>
+    {/if}
+    {#if member.comebacks > 0}
+      <span>{comebacksText(member.comebacks)} {COMEBACKS_WINDOW}</span>
     {/if}
   </div>
 

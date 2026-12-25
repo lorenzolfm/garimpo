@@ -433,6 +433,8 @@ message InboxMember {
   google.protobuf.Timestamp started_at = 13;
   google.protobuf.Timestamp changed_at = 14;
   string issue_url = 15;
+  google.protobuf.Timestamp stopped_at = 16;
+  uint32 comebacks = 17;
 }
 
 message InboxRow {
@@ -500,6 +502,8 @@ message ListInboxResponse {
   bool is_cut = 12;
   bool sentinel_paused = 13;
   repeated InboxCheck checks = 14;
+  repeated InboxRow stopped = 15;
+  uint32 stopped_total = 16;
 }
 
 message CountActNowRequest {}

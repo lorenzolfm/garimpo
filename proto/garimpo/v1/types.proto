@@ -128,6 +128,17 @@ enum JobState {
   JOB_STATE_SKIPPED = 13;
 }
 
+enum FailureCause {
+  FAILURE_CAUSE_UNSPECIFIED = 0;
+  FAILURE_CAUSE_CODE = 1;
+  FAILURE_CAUSE_DEPLOY = 2;
+  FAILURE_CAUSE_INFRASTRUCTURE = 3;
+  FAILURE_CAUSE_NETWORK = 4;
+  FAILURE_CAUSE_TIMEOUT = 5;
+  FAILURE_CAUSE_UNKNOWN = 6;
+  FAILURE_CAUSE_DEPENDENCY = 7;
+}
+
 enum JobLogStream {
   JOB_LOG_STREAM_UNSPECIFIED = 0;
   JOB_LOG_STREAM_STDOUT = 1;
@@ -402,6 +413,7 @@ message Run {
   map<string, string> inputs = 21;
   optional bool pr_prior_human_push = 22;
   RunActivity activity = 23;
+  FailureCause failure_cause = 24;
 }
 
 message Job {
@@ -433,6 +445,8 @@ message Job {
   optional JobExpectedSize expected_size = 26;
   optional string placement = 27;
   bool network_failure = 28;
+  FailureCause failure_cause = 29;
+  optional string failure_line = 30;
 }
 
 message JobLogChunk {

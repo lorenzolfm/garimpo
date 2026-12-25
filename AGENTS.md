@@ -176,8 +176,9 @@ in homelab, it skips the analyst.
 ## Deploying from garimpo
 
 On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the four images that
-homelab pins and moves the pins in one pull request. Once a day, and in a manual run of `main`, the
-`publish-batch-images` step (`nix/publish-batch-images.sh`) pushes `garimpo-fuzz` and
+homelab pins, uploads the server, the web app and the worker to the public cache
+`garimpo.cachix.org`, and moves the pins in one pull request. Once a day, and in a manual run of
+`main`, the `publish-batch-images` step (`nix/publish-batch-images.sh`) pushes `garimpo-fuzz` and
 `garimpo-mutants`. [The runbook](docs/gitops-runbook.md#7-deploy-garimpo) says how the deploy
 decides, what it builds, what happens when garimpo restarts itself, and how to deploy when garimpo
 is broken.

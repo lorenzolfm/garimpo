@@ -7,10 +7,14 @@ pub const FLAKES_MAX: usize = 50;
 const BRANCHES_MIN: usize = 3;
 const PASSES_BETWEEN_MIN: usize = 3;
 const CHECK_COMMITS_MIN: usize = 2;
+const LUCK_MAX: f64 = 0.05;
+const STREAK_MIN: u32 = 5;
 
 const _: () = assert!(WINDOW.is_positive());
 const _: () = assert!(TESTS_PER_FAILURE_MAX > 0);
 const _: () = assert!(RUNS_SHOWN_MAX > 0);
+const _: () = assert!(LUCK_MAX > 0.0 && LUCK_MAX < 1.0);
+const _: () = assert!(STREAK_MIN > 1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -82,6 +86,13 @@ pub enum Proof {
     SameCommit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Streak {
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_failed_at: time::OffsetDateTime,
+    pub passes: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flake {
     pub name: Name,
@@ -90,14 +101,29 @@ pub struct Flake {
     pub failures: u32,
     pub attempts: u32,
     pub commits: u32,
+    pub streak: Streak,
     pub runs: Vec<String>,
 }
 
+impl Flake {
+    fn is_gone(&self) -> bool {
+        let attempts_until_last_failure = self.attempts - self.streak.passes;
+        assert!(self.failures > 0);
+        assert!(self.failures <= attempts_until_last_failure);
+        let rate = f64::from(self.failures) / f64::from(attempts_until_last_failure);
+        let luck = (1.0 - rate).powf(f64::from(self.streak.passes));
+        self.streak.passes >= STREAK_MIN && luck < LUCK_MAX
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Past {
+    pub fixed_at: Option<time::OffsetDateTime>,
+    pub left_after: Option<time::OffsetDateTime>,
+}
+
 #[must_use]
-pub fn detect(
-    attempts: &[Attempt],
-    fixed_at: impl Fn(&Name) -> Option<time::OffsetDateTime>,
-) -> Vec<Flake> {
+pub fn detect(attempts: &[Attempt], past: impl Fn(&Name) -> Past) -> Vec<Flake> {
     let mut names = std::collections::BTreeSet::new();
     for attempt in attempts {
         let Outcome::Failed { tests } = &attempt.outcome else { continue };
@@ -112,8 +138,8 @@ pub fn detect(
     let mut flakes: Vec<Flake> = names
         .into_iter()
         .filter_map(|name| {
-            let since = fixed_at(&name).map(|at| at + FIX_GRACE);
-            examine(name, &ordered, since)
+            let past = past(&name);
+            examine(name, &ordered, past)
         })
         .collect();
     flakes.sort_by(|left, right| {
@@ -125,7 +151,8 @@ pub fn detect(
     flakes
 }
 
-fn examine(name: Name, ordered: &[&Attempt], since: Option<time::OffsetDateTime>) -> Option<Flake> {
+fn examine(name: Name, ordered: &[&Attempt], past: Past) -> Option<Flake> {
+    let since = past.fixed_at.map(|at| at + FIX_GRACE);
     let recent = ordered.iter().copied().filter(|item| since.is_none_or(|since| item.at > since));
     let failures: Vec<&Attempt> = recent.clone().filter(|item| item.failed(&name)).collect();
     let checks: std::collections::BTreeSet<&str> =
@@ -133,6 +160,9 @@ fn examine(name: Name, ordered: &[&Attempt], since: Option<time::OffsetDateTime>
     let passes: Vec<&Attempt> =
         recent.filter(|item| item.passed() && checks.contains(item.check.as_str())).collect();
     let (first, last) = (failures.first()?, failures.last()?);
+    if past.left_after.is_some_and(|failed_at| last.at <= failed_at) {
+        return None;
+    }
 
     let healed = |failure: &Attempt| {
         passes.iter().any(|pass| pass.at > failure.at && pass.same_code(failure))
@@ -174,12 +204,15 @@ fn examine(name: Name, ordered: &[&Attempt], since: Option<time::OffsetDateTime>
         failures: count(failures.len()),
         attempts: count(failures.len() + passes.len()),
         commits: count(commits.len()),
+        streak: Streak {
+            last_failed_at: last.at,
+            passes: count(passes.iter().filter(|pass| pass.at > last.at).count()),
+        },
         runs,
         name,
     };
-    assert!(flake.failures > 0 && flake.failures <= flake.attempts);
     assert!(flake.commits <= flake.failures);
-    Some(flake)
+    (!flake.is_gone()).then_some(flake)
 }
 
 fn count(length: usize) -> u32 {

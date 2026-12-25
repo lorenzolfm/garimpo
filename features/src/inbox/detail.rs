@@ -181,11 +181,16 @@ pub struct Detail {
     pub chart: Option<Chart>,
     pub activity: String,
     pub events: Vec<Event>,
-    pub people: std::collections::BTreeMap<database::types::AdminUserId, String>,
     pub is_hearted: bool,
     pub can_unmute: bool,
     pub same_problem: Vec<crate::inbox::problem::Other>,
     pub covered_by: Option<database::types::sentinel::SentinelFingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub detail: Detail,
+    pub people: std::collections::BTreeMap<database::types::AdminUserId, String>,
     pub previous: Option<Neighbour>,
     pub next: Option<Neighbour>,
 }
@@ -197,6 +202,32 @@ pub struct Around<'a> {
     pub can_file: bool,
 }
 
+#[derive(Clone, Default)]
+pub struct Surroundings {
+    pub config: Option<std::sync::Arc<sentinel::config::Config>>,
+    pub base_url: Option<String>,
+    pub can_file: bool,
+}
+
+impl Surroundings {
+    #[must_use]
+    pub fn around(&self) -> Around<'_> {
+        Around {
+            config: self.config.as_ref(),
+            base_url: self.base_url.as_deref(),
+            can_file: self.can_file,
+        }
+    }
+
+    fn of(around: Around<'_>) -> Self {
+        Self {
+            config: around.config.cloned(),
+            base_url: around.base_url.map(str::to_owned),
+            can_file: around.can_file,
+        }
+    }
+}
+
 pub struct Keys<'a, C> {
     pub cipher: &'a C,
     pub indexes: &'a blind_index::Indexes,
@@ -205,19 +236,20 @@ pub struct Keys<'a, C> {
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
 pub enum GetOutcome {
+    Found(Box<Page>),
+    NotFound,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq)]
+pub enum GetAloneOutcome {
     Found(Box<Detail>),
     NotFound,
 }
 
 struct Read {
-    item: crate::inbox::item::Item,
-    found: Found,
-    plan: Option<sentinel::check::Plan>,
-    fix: Option<crate::fixes::view::Fix>,
+    detail: Box<Detail>,
     is_again: bool,
-    is_hearted: bool,
-    same_problem: Vec<crate::inbox::problem::Other>,
-    covered_by: Option<database::types::sentinel::SentinelFingerprint>,
     emails: Vec<(database::types::AdminUserId, database::queries::admin_users::StoredEmail)>,
 }
 
@@ -403,17 +435,36 @@ async fn read(
     for id in people {
         emails.push((id, database::queries::admin_users::email(connection, id).await?));
     }
-    Ok(Some(Read {
+    let detail = Box::new(Detail {
+        goal: crate::inbox::view::Group::Goal(item.goal.clone()).name().to_owned(),
         item,
-        found,
+        claims: found.claims,
+        sources: found.sources,
+        offers: found.offers,
+        recommended: found.recommended,
+        chosen: found.chosen,
+        origin: found.origin,
+        start: found.start,
         plan,
         fix,
-        is_again,
+        chart: found.chart,
+        activity: found.activity,
+        events: found.events,
         is_hearted,
+        can_unmute: found.can_unmute,
         same_problem,
         covered_by,
-        emails,
-    }))
+    });
+    Ok(Some(Read { detail, is_again, emails }))
+}
+
+async fn read_in(
+    pool: &database::Pool,
+    around: Around<'_>,
+    id: crate::inbox::item::ItemId,
+) -> Result<Option<Read>, database::Error> {
+    let shared = Surroundings::of(around);
+    pool.read(async move |connection| read(connection, &id, shared.around()).await).await
 }
 
 pub(crate) async fn plan_of(
@@ -421,19 +472,19 @@ pub(crate) async fn plan_of(
     around: Around<'_>,
     id: crate::inbox::item::ItemId,
 ) -> Result<Option<(Option<sentinel::check::Plan>, bool)>, database::Error> {
-    let shared = (around.config.cloned(), around.base_url.map(str::to_owned), around.can_file);
-    let read = pool
-        .read(async move |connection| {
-            let (config, base_url, can_file) = &shared;
-            let around = Around {
-                config: config.as_ref(),
-                base_url: base_url.as_deref(),
-                can_file: *can_file,
-            };
-            read(connection, &id, around).await
-        })
-        .await?;
-    Ok(read.map(|read| (read.plan, read.is_again)))
+    let read = read_in(pool, around, id).await?;
+    Ok(read.map(|read| (read.detail.plan, read.is_again)))
+}
+
+pub async fn get_alone(
+    pool: &database::Pool,
+    around: Around<'_>,
+    id: crate::inbox::item::ItemId,
+) -> Result<GetAloneOutcome, database::Error> {
+    Ok(match read_in(pool, around, id).await? {
+        Some(read) => GetAloneOutcome::Found(read.detail),
+        None => GetAloneOutcome::NotFound,
+    })
 }
 
 fn neighbours(
@@ -458,20 +509,11 @@ pub async fn get<C: seal::Open>(
     around: Around<'_>,
     id: crate::inbox::item::ItemId,
 ) -> Result<GetOutcome, database::Error> {
-    let shared = (around.config.cloned(), around.base_url.map(str::to_owned), around.can_file);
-    let wanted = id.clone();
-    let detail = pool.read(async move |connection| {
-        let (config, base_url, can_file) = &shared;
-        let around =
-            Around { config: config.as_ref(), base_url: base_url.as_deref(), can_file: *can_file };
-        read(connection, &wanted, around).await
-    });
-    let (detail, inbox) = tokio::join!(detail, crate::inbox::load(pool));
-    let Some(read) = detail? else {
+    let reading = read_in(pool, around, id.clone());
+    let (read, inbox) = tokio::join!(reading, crate::inbox::load(pool));
+    let Some(Read { detail, is_again: _, emails }) = read? else {
         return Ok(GetOutcome::NotFound);
     };
-    let Read { item, found, plan, fix, is_again: _, is_hearted, same_problem, covered_by, emails } =
-        read;
     let (previous, next) = match inbox {
         Ok(everything) => neighbours(&crate::inbox::view::rows(everything.items), &id),
         Err(error) => {
@@ -491,27 +533,5 @@ pub async fn get<C: seal::Open>(
             }
         })
         .collect();
-    Ok(GetOutcome::Found(Box::new(Detail {
-        goal: crate::inbox::view::Group::Goal(item.goal.clone()).name().to_owned(),
-        item,
-        claims: found.claims,
-        sources: found.sources,
-        offers: found.offers,
-        recommended: found.recommended,
-        chosen: found.chosen,
-        origin: found.origin,
-        start: found.start,
-        plan,
-        fix,
-        chart: found.chart,
-        activity: found.activity,
-        events: found.events,
-        people,
-        is_hearted,
-        can_unmute: found.can_unmute,
-        same_problem,
-        covered_by,
-        previous,
-        next,
-    })))
+    Ok(GetOutcome::Found(Box::new(Page { detail: *detail, people, previous, next })))
 }

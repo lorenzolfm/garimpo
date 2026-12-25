@@ -197,6 +197,9 @@ and nothing is filed from the list.
 What isn't a list of problems is on [the checks page](#check-now): the last sweeps, what Sentinel
 decided and why, its budgets, and Learning.
 
+An agent reads the same rows and items over MCP with [`list_inbox` and
+`get_inbox_item`](../mcp.md#list_inbox). It can't start, archive, snooze or grade anything.
+
 ### Trays
 
 | Tray | Sentinel findings | CI insights | Suggestions |
@@ -207,14 +210,30 @@ decided and why, its budgets, and Learning.
 | **Snoozed** | Snoozed | | |
 | **Done** | Fixed, muted, closed, or stopped by itself | Fixed, resolved, measured or dismissed | Fixed, reflected or dismissed |
 
-A held finding that nobody acted on, and that Sentinel hasn't seen for 24 hours, stopped by itself.
-
 An insight that stopped being true before anyone started it says **Stopped by itself**, with the
 reason. Only a person's answer says **Dismissed**.
 
 A muted finding is in **Done**, and the state filter finds it. **Unmute** on its page puts it back: it
 is held until the next sweep decides what to do with it. A finding that `sentinel.toml` or an accepted
 change mutes has no such button, because the rule would mute it again. The page says which one it is.
+
+### Stopped on Its Own
+
+A finding that [stopped](007-sentinel.md#a-finding-that-stops) before anyone acted leaves **Needs you**
+and the number in the navigation, and goes to **Done** as **Stopped by itself**. For a day it is also in
+**Stopped on its own**, a closed group at the end of **Needs you**, with when it started and when it
+stopped. So an incident at night isn't lost, and doesn't hide what still needs you. The search and the
+filters apply to the group too.
+
+**A finding that keeps coming back stays in the list.** It came back when Sentinel saw it again after it
+had stopped. Its row and its page say how often that was in the last 7 days. With 2 times or more it
+stays in **Needs you** when it stops, held with the reason "it stopped for now, but it keeps coming
+back". Its suggestion is withdrawn like any other, and a person can still press **Start**. It leaves
+the list once fewer than 2 of those times are in the last 7 days.
+
+A finding that came back a day or more after its issue was closed as completed follows the same rules.
+Until it stops, it stays in the list. The weekly digest never comes back, and a finding that a rule
+mutes stays in **Done**, however often it comes back.
 
 ### One Problem, One Item
 

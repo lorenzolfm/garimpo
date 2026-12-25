@@ -224,6 +224,7 @@ pub(crate) async fn conclude_cancelled_run(
             crate::metrics::TerminalJobLookup {
                 check_name: job.name.clone(),
                 state: database::types::TerminalJobState::Cancelled,
+                failure_cause: None,
                 worker,
                 finished_at,
             }
@@ -897,6 +898,7 @@ pub async fn complete_job_with_summary(
             from_cache,
         }
     });
+    let reading = crate::failures::read_completion(pool, job_id, &completion).await?;
     let (outcome, completed_metrics) = pool
         .write(async move |connection| {
             let outcome = database::queries::ci_runs::complete_job_with_summary(
@@ -905,6 +907,7 @@ pub async fn complete_job_with_summary(
                 job_id,
                 lease_id,
                 &completion,
+                reading.as_ref(),
                 summary_json.as_ref(),
                 root_flake_has_x86_64_linux_checks,
                 resource_report.as_ref(),
@@ -1075,6 +1078,7 @@ pub async fn complete_job_with_summary(
                 lookups.push(crate::metrics::TerminalJobLookup {
                     check_name: job.name.clone(),
                     state,
+                    failure_cause: job.failure_cause,
                     worker,
                     finished_at,
                 });
@@ -1082,6 +1086,7 @@ pub async fn complete_job_with_summary(
                     lookups.push(crate::metrics::TerminalJobLookup {
                         check_name: cancelled.job_name.clone(),
                         state: cancelled.state,
+                        failure_cause: cancelled.failure_cause,
                         worker: cancelled.worker,
                         finished_at: cancelled.finished_at,
                     });
@@ -1256,6 +1261,7 @@ pub async fn release_lease(
                     lookups.push(crate::metrics::TerminalJobLookup {
                         check_name: job.name.clone(),
                         state: database::types::TerminalJobState::WorkerLost,
+                        failure_cause: job.failure_cause,
                         worker: Some(database::queries::ci_runs::TerminatedJobWorker {
                             worker_id: lost_worker_id,
                             started_at,
@@ -1266,6 +1272,7 @@ pub async fn release_lease(
                         lookups.push(crate::metrics::TerminalJobLookup {
                             check_name: cancelled.job_name.clone(),
                             state: cancelled.state,
+                            failure_cause: cancelled.failure_cause,
                             worker: cancelled.worker,
                             finished_at: cancelled.finished_at,
                         });

@@ -25,6 +25,7 @@ pub mod crons;
 pub mod data_sources;
 pub mod delivery;
 pub mod designs;
+pub mod failures;
 pub mod fixes;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
@@ -176,6 +177,32 @@ pub(crate) mod sql_functions {
         fn max_non_negative_bigint(
             value: crate::schema::sql_types::NonNegativeBigint,
         ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+    }
+
+    diesel::define_sql_function! {
+        fn utc_day(at: diesel::sql_types::Timestamptz) -> diesel::sql_types::Date;
+    }
+
+    diesel::define_sql_function! {
+        fn run_failure_cause(
+            target_run_id: diesel::sql_types::BigInt,
+            target_state: crate::schema::sql_types::RunState,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::JobFailureCause>;
+    }
+
+    pub(crate) type RunCause =
+        run_failure_cause<crate::schema::runs::id, crate::schema::runs::state>;
+
+    pub(crate) fn run_cause() -> RunCause {
+        run_failure_cause(crate::schema::runs::id, crate::schema::runs::state)
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "concat"]
+        fn branch_ref(
+            prefix: diesel::sql_types::Text,
+            branch: crate::schema::sql_types::NonEmptyText,
+        ) -> crate::schema::sql_types::GitRefName;
     }
 
     diesel::define_sql_function! {

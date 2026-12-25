@@ -25,6 +25,34 @@ impl ItemId {
             Self::Suggestion(_) => Kind::Suggestion,
         }
     }
+
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self {
+            Self::Finding(fingerprint) => fingerprint.as_str().to_owned(),
+            Self::Insight(id) => (**id).to_string(),
+            Self::Suggestion(public_id) => public_id.to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> String {
+        let kind = match self.kind() {
+            Kind::Finding => "finding",
+            Kind::Insight => "insight",
+            Kind::Suggestion => "suggestion",
+        };
+        format!("/inbox/{kind}/{}", self.text())
+    }
+
+    #[must_use]
+    pub fn parse(kind: Kind, raw: &str) -> Option<Self> {
+        match kind {
+            Kind::Finding => raw.parse().ok().map(Self::Finding),
+            Kind::Insight => raw.parse::<i64>().ok()?.try_into().ok().map(Self::Insight),
+            Kind::Suggestion => raw.parse().ok().map(Self::Suggestion),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +92,29 @@ pub enum State {
 }
 
 impl State {
+    pub const ALL: [Self; 20] = [
+        Self::GotWorse,
+        Self::NotFixed,
+        Self::CheckNow,
+        Self::CantTell,
+        Self::ReadyForReview,
+        Self::Suggested,
+        Self::Held,
+        Self::Reflect,
+        Self::Filing,
+        Self::Filed,
+        Self::InProgress,
+        Self::Measuring,
+        Self::Verifying,
+        Self::Fixed,
+        Self::Snoozed,
+        Self::Muted,
+        Self::Closed,
+        Self::Stopped,
+        Self::Resolved,
+        Self::Dismissed,
+    ];
+
     #[must_use]
     pub const fn tray(self) -> Tray {
         match self {
@@ -164,7 +215,10 @@ pub struct Item {
     pub started_at: time::OffsetDateTime,
     pub raised_at: time::OffsetDateTime,
     pub changed_at: time::OffsetDateTime,
+    pub stopped_at: Option<time::OffsetDateTime>,
+    pub comebacks: u32,
     pub issue_url: Option<String>,
+    pub pull_request_url: Option<String>,
     pub signal: Option<Signal>,
     pub repeats: Option<database::types::sentinel::SentinelFingerprint>,
 }

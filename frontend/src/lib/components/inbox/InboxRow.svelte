@@ -3,9 +3,11 @@
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { Button, HiddenInput, SelectInput } from "$lib/components/ui";
   import {
+    COMEBACKS_WINDOW,
     INBOX_GRADES,
     INBOX_KINDS,
     activityText,
+    comebacksText,
     itemHref,
     labelIn,
     openForText,
@@ -71,6 +73,14 @@
         </a>
       {/if}
     </dd>
+    {#if item.stoppedAt}
+      <dt class="text-fg-muted">Stopped</dt>
+      <dd><RelativeTime iso={item.stoppedAt} {now} text={activityText} /></dd>
+    {/if}
+    {#if item.comebacks > 0}
+      <dt class="text-fg-muted">Recurrence</dt>
+      <dd>It {comebacksText(item.comebacks)} {COMEBACKS_WINDOW}</dd>
+    {/if}
     <dt class="text-fg-muted">{labelIn(INBOX_GRADES, item.grade)} because</dt>
     <dd class="wrap-anywhere">{item.reason}</dd>
     <dt class="text-fg-muted">Found by</dt>
@@ -140,6 +150,11 @@
       class="order-last flex basis-full items-center gap-3 pb-2 pl-7 text-xs text-fg-secondary
              sm:order-none sm:basis-auto sm:pb-0 sm:pl-0"
     >
+      {#if !row.sharesCause && head.comebacks > 0}
+        <span class="whitespace-nowrap" title={COMEBACKS_WINDOW}>
+          {comebacksText(head.comebacks)}
+        </span>
+      {/if}
       <span class="whitespace-nowrap sm:w-18">
         {row.problems > 1 ? `${row.problems} together` : labelIn(INBOX_KINDS, head.kind)}
       </span>

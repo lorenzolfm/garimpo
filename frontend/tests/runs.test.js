@@ -1218,6 +1218,7 @@ describe("run detail page", () => {
       headSha: "a".repeat(40),
       actor: "lorenzolfm",
       state: RunState.RUNNING,
+      failureCause: 0,
     };
     const protoJob = {
       id: 10n,
@@ -1225,6 +1226,7 @@ describe("run detail page", () => {
       name: "build-worker",
       kind: JobKind.STEP,
       state: JobState.QUEUED,
+      failureCause: 0,
       attempt: 1,
       maxAttempts: 2,
       dependsOn: [],
@@ -1388,6 +1390,7 @@ describe("run detail page", () => {
       headSha: "a".repeat(40),
       actor: "lorenzolfm",
       state: RunState.CANCELLED,
+      failureCause: 0,
       cancelReason: RunCancelReason.SUPERSEDED,
       version: 1n,
       priority: RunPriority.NORMAL,

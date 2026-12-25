@@ -1,4 +1,5 @@
 mod learning;
+mod stopped;
 
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -9,6 +10,8 @@ const GRAFANA_DATASOURCES: &str = r#"[
     {"uid":"tempo","name":"Tempo","type":"tempo"},
     {"uid":"db","name":"Postgres","type":"grafana-postgresql-datasource"}
 ]"#;
+
+const NO_LOG_LINES: &str = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
 
 #[derive(Debug, Clone)]
 pub(super) struct RecordedRequest {
@@ -31,6 +34,7 @@ struct MockGithubIssue {
 struct MockState {
     alerts_json: String,
     mimir_json: String,
+    loki_json: String,
     tempo_json: String,
     issues: Vec<MockGithubIssue>,
     next_issue_number: u64,
@@ -61,6 +65,7 @@ impl MockServers {
             alerts_json: initial_alerts,
             mimir_json: r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
                 .to_owned(),
+            loki_json: NO_LOG_LINES.to_owned(),
             tempo_json: r#"{"traces":[]}"#.to_owned(),
             issues: Vec::new(),
             next_issue_number: 1,
@@ -88,6 +93,14 @@ impl MockServers {
                         (200_u16, state.lock().unwrap().alerts_json.clone())
                     } else if req.target.contains("/api/datasources/proxy/uid/mimir/api/v1/query") {
                         (200_u16, state.lock().unwrap().mimir_json.clone())
+                    } else if req.target.contains("/uid/loki/loki/api/v1/query?") {
+                        if req.target.contains("offset") {
+                            (200_u16, NO_LOG_LINES.to_owned())
+                        } else {
+                            (200_u16, state.lock().unwrap().loki_json.clone())
+                        }
+                    } else if req.target.contains("/uid/loki/loki/api/v1/query_range?") {
+                        (200_u16, NO_LOG_LINES.replace("vector", "streams"))
                     } else if req.target.contains("/api/datasources/proxy/uid/tempo/api/search") {
                         (200_u16, state.lock().unwrap().tempo_json.clone())
                     } else if req.target == "/api/health" {
@@ -135,6 +148,10 @@ impl MockServers {
 
     fn set_mimir(&self, mimir_json: String) {
         self.state.lock().unwrap().mimir_json = mimir_json;
+    }
+
+    fn set_loki(&self, loki_json: String) {
+        self.state.lock().unwrap().loki_json = loki_json;
     }
 
     fn set_tempo(&self, tempo_json: String) {

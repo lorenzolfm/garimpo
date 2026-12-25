@@ -717,10 +717,10 @@ async fn the_solutions_of_an_investigation_reach_the_page_only_with_evidence_it_
         let id = features::inbox::item::ItemId::Finding(FINGERPRINT.parse().unwrap());
         let getting = features::inbox::detail::get(&bench.signals.pool, keys, around, id);
         let found = Box::pin(database::within(database::Budget::of(4), getting)).await.unwrap();
-        let features::inbox::detail::GetOutcome::Found(detail) = found else {
+        let features::inbox::detail::GetOutcome::Found(page) = found else {
             panic!("the finding exists");
         };
-        shown.push(detail);
+        shown.push(page.detail);
     }
     let [refused, proven] = &shown[..] else { panic!("two investigations") };
     assert_eq!(refused.origin, features::inbox::detail::Origin::Runbook);

@@ -1,5 +1,6 @@
 pub const SERVICE_NAME: &str = "garimpo";
 
+pub mod admin_login;
 pub mod admin_logs;
 pub mod admin_passkey_sign_in;
 pub mod admin_passkeys;
@@ -21,6 +22,7 @@ pub mod crons;
 pub mod data_sources;
 pub mod delivery;
 pub mod designs;
+pub mod failures;
 pub mod fixes;
 pub mod forwarded;
 pub mod fuzz;

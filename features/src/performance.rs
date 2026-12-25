@@ -47,85 +47,23 @@ pub enum TargetMeasurement {
 
 const NO_WORK_SECONDS_MAX: f64 = 1.0;
 
-const CACHE_ERROR_PATTERNS: &[&str] = &[
-    "pushing build outputs to garimpo cache failed",
-    "unable to download '",
-    "error: unable to download",
-    "failed to query substituter",
-    "binary cache error",
-    "binary cache unreachable",
-    "cache.nixos.org",
-];
-
-const HTTP_ERROR_PATTERNS: &[&str] = &[
-    "500 internal server error",
-    "502 bad gateway",
-    "503 service unavailable",
-    "504 gateway timeout",
-    "429 too many requests",
-    "http error 5",
-    "http status 5",
-    "http 500",
-    "http 502",
-    "http 503",
-    "http 504",
-    "http 429",
-    "returned http 5",
-    "returned status 5",
-    "status code 5",
-    "connection refused",
-    "connection reset by peer",
-    "connection timed out",
-    "operation timed out",
-    "tls handshake",
-    "temporary failure in name resolution",
-    "could not resolve host",
-    "unexpected eof while reading",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InfraFailureReason {
-    WorkerLost,
-    TimedOut,
-    Preempted,
-    CacheError,
-    HttpError,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobOutcomeClass {
     Succeeded,
     Cancelled,
     Pending,
-    InfrastructureFailure(InfraFailureReason),
+    InfrastructureFailure(database::types::FailureCause),
     CodeFailure,
 }
 
-fn contains_any(haystack: &str, patterns: &[&str]) -> bool {
-    patterns.iter().any(|pattern| haystack.contains(pattern))
-}
-
-fn looks_like_cache_error(lower: &str) -> bool {
-    if contains_any(lower, CACHE_ERROR_PATTERNS) {
-        return true;
-    }
-    if lower.contains("narinfo")
-        && (lower.contains("failed")
-            || lower.contains("error")
-            || lower.contains("http")
-            || lower.contains("timed out"))
-    {
-        return true;
-    }
-    if lower.contains("substituter") && (lower.contains("failed") || lower.contains("error")) {
-        return true;
-    }
-    false
+fn class_of(job: &database::queries::performance::PerformanceJob) -> JobOutcomeClass {
+    classify_job_outcome(job.state, job.failure_cause, job.summary_markdown.as_deref())
 }
 
 #[must_use]
 pub fn classify_job_outcome(
     state: database::types::JobState,
+    cause: Option<database::types::FailureCause>,
     summary_markdown: Option<&str>,
 ) -> JobOutcomeClass {
     match state {
@@ -135,30 +73,29 @@ pub fn classify_job_outcome(
         | database::types::JobState::Leased
         | database::types::JobState::Running
         | database::types::JobState::Stopping => JobOutcomeClass::Pending,
-        database::types::JobState::WorkerLost => {
-            JobOutcomeClass::InfrastructureFailure(InfraFailureReason::WorkerLost)
+        database::types::JobState::WorkerLost | database::types::JobState::Preempted => {
+            JobOutcomeClass::InfrastructureFailure(
+                cause.unwrap_or(database::types::FailureCause::Infrastructure),
+            )
         },
         database::types::JobState::TimedOut => {
-            JobOutcomeClass::InfrastructureFailure(InfraFailureReason::TimedOut)
-        },
-        database::types::JobState::Preempted => {
-            JobOutcomeClass::InfrastructureFailure(InfraFailureReason::Preempted)
+            JobOutcomeClass::InfrastructureFailure(database::types::FailureCause::Timeout)
         },
         database::types::JobState::Crashed | database::types::JobState::Incomplete => {
             JobOutcomeClass::CodeFailure
         },
         database::types::JobState::Failed => {
-            let Some(summary) = summary_markdown else {
-                return JobOutcomeClass::CodeFailure;
-            };
-            let lower = summary.to_ascii_lowercase();
-            if looks_like_cache_error(&lower) {
-                return JobOutcomeClass::InfrastructureFailure(InfraFailureReason::CacheError);
+            match cause.unwrap_or_else(|| crate::failures::read(summary_markdown, b"").cause) {
+                cause @ (database::types::FailureCause::Infrastructure
+                | database::types::FailureCause::Network
+                | database::types::FailureCause::Deploy
+                | database::types::FailureCause::Timeout) => {
+                    JobOutcomeClass::InfrastructureFailure(cause)
+                },
+                database::types::FailureCause::Code
+                | database::types::FailureCause::Dependency
+                | database::types::FailureCause::Unknown => JobOutcomeClass::CodeFailure,
             }
-            if contains_any(&lower, HTTP_ERROR_PATTERNS) {
-                return JobOutcomeClass::InfrastructureFailure(InfraFailureReason::HttpError);
-            }
-            JobOutcomeClass::CodeFailure
         },
     }
 }
@@ -462,14 +399,14 @@ fn attempt_outcomes(
     job: &database::queries::performance::PerformanceJob,
 ) -> impl Iterator<Item = DatedOutcome> {
     let latest = DatedOutcome {
-        class: classify_job_outcome(job.state, job.summary_markdown.as_deref()),
+        class: class_of(job),
         at: job.finished_at.unwrap_or(job.created_at),
         job_id: job.id,
     };
     job.earlier_attempts
         .iter()
         .map(|attempt| DatedOutcome {
-            class: classify_job_outcome(attempt.state, attempt.summary_markdown.as_deref()),
+            class: classify_job_outcome(attempt.state, None, attempt.summary_markdown.as_deref()),
             at: attempt.finished_at,
             job_id: job.id,
         })
@@ -822,7 +759,7 @@ pub(crate) fn compute_daily_check_durations(
     for job in jobs {
         let name = job.name.as_str();
         let day = job.created_at.date();
-        let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
+        let class = class_of(job);
         if !matches!(class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled)
             && let (Some(started_at), Some(finished_at)) = (job.started_at, job.finished_at)
         {
@@ -998,7 +935,7 @@ pub fn compute_project_performance(
     for job in jobs {
         let name = job.name.as_str();
         let day = job.created_at.date();
-        let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
+        let class = class_of(job);
         match class {
             JobOutcomeClass::Succeeded => {
                 total_succeeded = total_succeeded.saturating_add(1);
@@ -1158,7 +1095,7 @@ fn measure_failure_rate(
     let mut infra: u32 = 0;
     let mut code: u32 = 0;
     for job in scoped_jobs {
-        match classify_job_outcome(job.state, job.summary_markdown.as_deref()) {
+        match class_of(job) {
             JobOutcomeClass::Succeeded => succeeded = succeeded.saturating_add(1),
             JobOutcomeClass::InfrastructureFailure(_) => infra = infra.saturating_add(1),
             JobOutcomeClass::CodeFailure => code = code.saturating_add(1),
@@ -1248,7 +1185,7 @@ pub fn compute_target_metric(
             let samples: Vec<f64> = scoped_jobs
                 .iter()
                 .filter_map(|job| {
-                    let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
+                    let class = class_of(job);
                     if !matches!(class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled)
                         && let (Some(started), Some(finished)) = (job.started_at, job.finished_at)
                     {
@@ -1491,6 +1428,7 @@ mod tests {
             state,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             worker_id: Some(database::types::WorkerId::try_from(1).unwrap()),
+            failure_cause: None,
             summary_markdown: summary
                 .map(|text| database::types::SummaryMarkdown::try_from(text).unwrap()),
             created_at,
@@ -1627,89 +1565,70 @@ mod tests {
 
     #[test]
     fn infrastructure_vs_code_failure_classification() {
-        assert_eq!(
-            crate::performance::classify_job_outcome(database::types::JobState::Succeeded, None),
-            crate::performance::JobOutcomeClass::Succeeded
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(database::types::JobState::Cancelled, None),
-            crate::performance::JobOutcomeClass::Cancelled
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(database::types::JobState::WorkerLost, None),
-            crate::performance::JobOutcomeClass::InfrastructureFailure(
-                crate::performance::InfraFailureReason::WorkerLost
-            )
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(database::types::JobState::TimedOut, None),
-            crate::performance::JobOutcomeClass::InfrastructureFailure(
-                crate::performance::InfraFailureReason::TimedOut
-            )
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(database::types::JobState::Preempted, None),
-            crate::performance::JobOutcomeClass::InfrastructureFailure(
-                crate::performance::InfraFailureReason::Preempted
-            )
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(
-                database::types::JobState::Failed,
-                Some("Pushing build outputs to Garimpo cache failed: HTTP 503 Service Unavailable"),
+        fn class(
+            state: database::types::JobState,
+            cause: Option<database::types::FailureCause>,
+            summary: Option<&str>,
+        ) -> crate::performance::JobOutcomeClass {
+            crate::performance::classify_job_outcome(state, cause, summary)
+        }
+        let infrastructure = crate::performance::JobOutcomeClass::InfrastructureFailure;
+        let code = crate::performance::JobOutcomeClass::CodeFailure;
+        for (state, expected) in [
+            (database::types::JobState::Succeeded, crate::performance::JobOutcomeClass::Succeeded),
+            (database::types::JobState::Cancelled, crate::performance::JobOutcomeClass::Cancelled),
+            (
+                database::types::JobState::WorkerLost,
+                infrastructure(database::types::FailureCause::Infrastructure),
             ),
-            crate::performance::JobOutcomeClass::InfrastructureFailure(
-                crate::performance::InfraFailureReason::CacheError
-            )
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(
-                database::types::JobState::Failed,
-                Some("error: unable to download 'https://cache.nixos.org/abc.narinfo': 502"),
+            (
+                database::types::JobState::Preempted,
+                infrastructure(database::types::FailureCause::Infrastructure),
             ),
-            crate::performance::JobOutcomeClass::InfrastructureFailure(
-                crate::performance::InfraFailureReason::CacheError
-            )
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(
-                database::types::JobState::Failed,
-                Some("fatal: unable to access repo: HTTP 502 Bad Gateway"),
+            (
+                database::types::JobState::TimedOut,
+                infrastructure(database::types::FailureCause::Timeout),
             ),
-            crate::performance::JobOutcomeClass::InfrastructureFailure(
-                crate::performance::InfraFailureReason::HttpError
-            )
-        );
+            (database::types::JobState::Crashed, code),
+            (database::types::JobState::Failed, code),
+        ] {
+            assert_eq!(class(state, None, None), expected, "{state}");
+        }
+        for &cause in database::types::FailureCause::ALL {
+            let expected = match cause {
+                database::types::FailureCause::Code
+                | database::types::FailureCause::Dependency
+                | database::types::FailureCause::Unknown => code,
+                database::types::FailureCause::Deploy
+                | database::types::FailureCause::Infrastructure
+                | database::types::FailureCause::Network
+                | database::types::FailureCause::Timeout => infrastructure(cause),
+            };
+            assert_eq!(class(database::types::JobState::Failed, Some(cause), None), expected);
+        }
         assert_eq!(
-            crate::performance::classify_job_outcome(
-                database::types::JobState::Failed,
-                Some("curl: connection refused while fetching index"),
+            class(
+                database::types::JobState::WorkerLost,
+                Some(database::types::FailureCause::Network),
+                None
             ),
-            crate::performance::JobOutcomeClass::InfrastructureFailure(
-                crate::performance::InfraFailureReason::HttpError
-            )
+            infrastructure(database::types::FailureCause::Network)
         );
         assert_eq!(
-            crate::performance::classify_job_outcome(
+            class(
                 database::types::JobState::Failed,
+                None,
+                Some("error: unable to download 'https://github.com/a.tar.gz': HTTP error 502"),
+            ),
+            infrastructure(database::types::FailureCause::Network)
+        );
+        assert_eq!(
+            class(
+                database::types::JobState::Failed,
+                None,
                 Some("test http_cache_test ... FAILED\nassertion left == right failed"),
             ),
-            crate::performance::JobOutcomeClass::CodeFailure
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(
-                database::types::JobState::Failed,
-                Some("error[E0308]: mismatched types"),
-            ),
-            crate::performance::JobOutcomeClass::CodeFailure
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(database::types::JobState::Failed, None),
-            crate::performance::JobOutcomeClass::CodeFailure
-        );
-        assert_eq!(
-            crate::performance::classify_job_outcome(database::types::JobState::Crashed, None),
-            crate::performance::JobOutcomeClass::CodeFailure
+            code
         );
     }
 

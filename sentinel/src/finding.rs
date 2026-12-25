@@ -299,6 +299,8 @@ pub enum TestSignal {
         failures: u32,
         attempts: u32,
         commits: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streak: Option<crate::flaky::Streak>,
         runs: Vec<String>,
     },
 }

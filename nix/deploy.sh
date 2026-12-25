@@ -1,7 +1,10 @@
-: "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}"
+: "${CACHIX_AUTH_TOKEN:?}" "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}"
+: "${HOMELAB_REPO_TOKEN:?}" "${HOMELAB_DEPLOY_KEY:?}"
+cachix_token="$CACHIX_AUTH_TOKEN"
 ghcr_login="$GHCR_USERNAME:$GHCR_TOKEN"
 homelab_token="$HOMELAB_REPO_TOKEN"
-unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN
+homelab_deploy_key="$HOMELAB_DEPLOY_KEY"
+unset CACHIX_AUTH_TOKEN GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN HOMELAB_DEPLOY_KEY
 
 doing=deploying
 declare -A manifests=(
@@ -128,9 +131,31 @@ deploy() {
     "homelab's pins then say whether it deployed, and a rerun is safe."
   (
     cd "$homelab"
-    with_homelab_token python3 .github/scripts/image_deploy.py \
+    HOMELAB_DEPLOY_KEY="$homelab_deploy_key" with_homelab_token \
+      python3 .github/scripts/image_deploy.py \
       --app garimpo --source lorenzolfm/garimpo --sha "$sha" --wait 900 "${pins[@]}"
   )
+}
+
+publish_package() {
+  local name="$1" path
+  path="$(readlink "$PACKAGES/$name")"
+  CACHIX_AUTH_TOKEN="$cachix_token" timeout 3m cachix push garimpo "$path" >&2 &&
+    CACHIX_AUTH_TOKEN="$cachix_token" timeout 30s \
+      cachix pin garimpo "$name" "$path" --keep-revisions 3 >&2
+}
+
+publish_packages() {
+  local link name
+  for link in "$PACKAGES"/*; do
+    name="${link##*/}"
+    if publish_package "$name"; then
+      echo "published $name of $sha to garimpo.cachix.org"
+    else
+      echo "can't publish $name to garimpo.cachix.org: deploying without it, so whoever installs" \
+        "$sha compiles it" >&2
+    fi
+  done
 }
 
 enter
@@ -138,6 +163,7 @@ homelab="$work/homelab"
 check_homelab
 push_images
 keep_builds
+publish_packages
 for _ in 1 2; do
   check_homelab
   deploy

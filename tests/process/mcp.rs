@@ -142,6 +142,8 @@ async fn cli_mints_read_token_server_answers_mcp_logs_token_name_and_revoke_cuts
             "list_fuzz_targets_and_runs",
             "list_mutation_runs",
             "list_insights",
+            "list_inbox",
+            "get_inbox_item",
             "get_project_observability",
         ]
     );

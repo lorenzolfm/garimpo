@@ -1634,6 +1634,11 @@
               ;
             root = ./.;
             images = deployImages;
+            publicPackages = {
+              garimpo = ciServer;
+              garimpo-web = web;
+              garimpo-worker = ciWorker;
+            };
             batchChecks = [
               fuzzImageBundle.check
               mutantsImageBundle.check

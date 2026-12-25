@@ -436,7 +436,25 @@ A job that still fails ends as `worker_lost`. Its summary starts with `Network f
 Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`. As
 after other infrastructure failures, Garimpo leases it again while it has attempts left, deploys
 included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
-fails inside a Nix build, like a crate or a source tarball, isn't recognised.
+fails inside a Nix build, like a crate or a source tarball, isn't recognised and isn't tried again,
+but its [cause](ci-insights.md#why-jobs-failed) can still be `network`.
+
+### Status of fuzz and mutation runs
+
+While a fuzz or mutation run is active, the worker keeps asking Kubernetes or Podman for its state.
+A timeout, a refused or dropped connection, HTTP 429 or HTTP 5xx doesn't end the job, because the
+run itself may be fine.
+
+- The worker asks again after 1, 2, 4, 8 and 16 seconds, then after 30 seconds each time, until 5
+  minutes after the first failure. The run's deadline, a cancellation and a lost lease still apply.
+- The job's log says when the status can't be read and when it can be read again. Output from the
+  run in between arrives after that.
+- If the status still can't be read after 5 minutes, the job ends as `worker_lost` with the last
+  error.
+- If the run was still waiting to start, its time to start begins again once the status can be read,
+  because the worker can't tell what happened in between.
+- Any other error, like a missing job, a refused permission or an invalid answer, ends the job at
+  once.
 
 ### Measure how often deploys need the network
 
