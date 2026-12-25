@@ -5,10 +5,18 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pair_not_equal!(crate::schema::ci_schedules::table, crate::schema::projects::table);
+pair_not_equal!(crate::schema::ci_schedule_firings::table, crate::schema::ci_schedules::table);
+pair_not_equal!(crate::schema::ci_schedule_firings::table, crate::schema::projects::table);
+pair_not_equal!(crate::schema::ci_schedule_firings::table, crate::schema::runs::table);
 
 pub const CI_SCHEDULES_PER_PROJECT_MAX: u16 = 16;
 pub const CI_SCHEDULES_SCAN_MAX: u16 =
     crate::queries::ci_projects::DECLARED_PROJECTS_MAX * CI_SCHEDULES_PER_PROJECT_MAX;
+
+pub const FIRINGS_PER_DAY_MAX: u16 = 24 * 60 / 5;
+pub const FIRINGS_RANGE_DAYS_MAX: u16 = 14;
+pub const FIRINGS_PER_RANGE_MAX: u16 = (FIRINGS_RANGE_DAYS_MAX + 1) * FIRINGS_PER_DAY_MAX;
+pub const REMOVED_SCHEDULES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
 
 const _: () = assert!(CI_SCHEDULES_PER_PROJECT_MAX > 0);
 const _: () = assert!(CI_SCHEDULES_SCAN_MAX >= CI_SCHEDULES_PER_PROJECT_MAX);
@@ -28,6 +36,35 @@ pub struct CiScheduleRow {
     pub last_fired_minute: Option<time::OffsetDateTime>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+    pub firings_unknown_before: Option<time::OffsetDateTime>,
+}
+
+impl CiScheduleRow {
+    #[must_use]
+    pub fn spec(&self) -> CiScheduleSpec {
+        CiScheduleSpec {
+            project_id: self.project_id,
+            cron_expression: self.cron_expression.clone(),
+            ref_name: self.ref_name.clone(),
+            time_zone: self.time_zone.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn firings_known_from(&self) -> time::OffsetDateTime {
+        self.firings_unknown_before.map_or(self.created_at, |at| at.max(self.created_at))
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::ci_schedule_firings)]
+pub struct CiScheduleSpec {
+    pub project_id: crate::types::ProjectId,
+    pub cron_expression: crate::types::NonEmptyText,
+    pub ref_name: crate::types::GitRefName,
+    pub time_zone: crate::types::IanaTimeZone,
 }
 
 #[derive(Debug, Clone)]
@@ -228,4 +265,236 @@ pub async fn mark_fired(
     .await?;
     assert!(updated <= 1);
     Ok(updated == 1)
+}
+
+pub async fn record_started(
+    connection: &mut crate::WriteConnection<'_>,
+    spec: &CiScheduleSpec,
+    scheduled_at: time::OffsetDateTime,
+    run_id: crate::types::RunId,
+) -> Result<(), crate::Error> {
+    let recorded = diesel::insert_into(crate::schema::ci_schedule_firings::table)
+        .values((
+            crate::schema::ci_schedule_firings::project_id.eq(spec.project_id),
+            crate::schema::ci_schedule_firings::cron_expression.eq(&spec.cron_expression),
+            crate::schema::ci_schedule_firings::ref_name.eq(&spec.ref_name),
+            crate::schema::ci_schedule_firings::time_zone.eq(&spec.time_zone),
+            crate::schema::ci_schedule_firings::scheduled_at.eq(scheduled_at),
+            crate::schema::ci_schedule_firings::run_id.eq(Some(run_id)),
+        ))
+        .on_conflict((
+            crate::schema::ci_schedule_firings::project_id,
+            crate::schema::ci_schedule_firings::cron_expression,
+            crate::schema::ci_schedule_firings::ref_name,
+            crate::schema::ci_schedule_firings::time_zone,
+            crate::schema::ci_schedule_firings::scheduled_at,
+        ))
+        .do_update()
+        .set((
+            crate::schema::ci_schedule_firings::run_id.eq(Some(run_id)),
+            crate::schema::ci_schedule_firings::skip_reason
+                .eq(None::<crate::types::CiScheduleSkipReason>),
+        ))
+        .execute_at_most(connection, 1)
+        .await?;
+    assert_eq!(recorded, 1);
+    Ok(())
+}
+
+pub async fn record_skipped(
+    connection: &mut crate::WriteConnection<'_>,
+    spec: &CiScheduleSpec,
+    scheduled_at: time::OffsetDateTime,
+    reason: crate::types::CiScheduleSkipReason,
+) -> Result<(), crate::Error> {
+    let recorded = diesel::insert_into(crate::schema::ci_schedule_firings::table)
+        .values((
+            crate::schema::ci_schedule_firings::project_id.eq(spec.project_id),
+            crate::schema::ci_schedule_firings::cron_expression.eq(&spec.cron_expression),
+            crate::schema::ci_schedule_firings::ref_name.eq(&spec.ref_name),
+            crate::schema::ci_schedule_firings::time_zone.eq(&spec.time_zone),
+            crate::schema::ci_schedule_firings::scheduled_at.eq(scheduled_at),
+            crate::schema::ci_schedule_firings::skip_reason.eq(Some(reason)),
+        ))
+        .on_conflict_do_nothing()
+        .execute_at_most(connection, 1)
+        .await?;
+    assert!(recorded <= 1);
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiScheduleRun {
+    pub scheduled_at: time::OffsetDateTime,
+    pub run_id: crate::types::RunId,
+    pub run_public_id: crate::types::Uuidv7,
+    pub state: crate::types::RunState,
+    pub schedule_name: Option<crate::types::NonEmptyText>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiScheduleFiring {
+    Started(CiScheduleRun),
+    Skipped { scheduled_at: time::OffsetDateTime, reason: crate::types::CiScheduleSkipReason },
+}
+
+impl CiScheduleFiring {
+    #[must_use]
+    pub const fn scheduled_at(&self) -> time::OffsetDateTime {
+        match self {
+            Self::Started(run) => run.scheduled_at,
+            Self::Skipped { scheduled_at, .. } => *scheduled_at,
+        }
+    }
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs)]
+struct FiredRunRow {
+    id: crate::types::RunId,
+    public_id: crate::types::Uuidv7,
+    state: crate::types::RunState,
+    ci_schedule_name: Option<crate::types::NonEmptyText>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::ci_schedule_firings)]
+struct FiringRow {
+    scheduled_at: time::OffsetDateTime,
+    skip_reason: Option<crate::types::CiScheduleSkipReason>,
+    #[diesel(embed)]
+    run: Option<FiredRunRow>,
+}
+
+impl TryFrom<FiringRow> for CiScheduleFiring {
+    type Error = crate::Error;
+
+    fn try_from(row: FiringRow) -> Result<Self, Self::Error> {
+        let FiringRow { scheduled_at, skip_reason, run } = row;
+        match (skip_reason, run) {
+            (None, Some(run)) => Ok(Self::Started(CiScheduleRun {
+                scheduled_at,
+                run_id: run.id,
+                run_public_id: run.public_id,
+                state: run.state,
+                schedule_name: run.ci_schedule_name,
+            })),
+            (Some(reason), None) => Ok(Self::Skipped { scheduled_at, reason }),
+            (None, None) | (Some(_), Some(_)) => {
+                Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!("the firing at {scheduled_at} needs a run or a skip reason").into(),
+                )))
+            },
+        }
+    }
+}
+
+pub async fn list_firings(
+    connection: &mut crate::ReadConnection<'_>,
+    spec: &CiScheduleSpec,
+    from: time::OffsetDateTime,
+    before: time::OffsetDateTime,
+) -> Result<Vec<CiScheduleFiring>, crate::Error> {
+    assert!(from < before);
+    assert!(before - from <= time::Duration::days(i64::from(FIRINGS_RANGE_DAYS_MAX)));
+    let rows: Vec<FiringRow> = crate::schema::ci_schedule_firings::table
+        .left_join(crate::schema::runs::table)
+        .filter(
+            crate::schema::ci_schedule_firings::project_id
+                .eq(spec.project_id)
+                .and(crate::schema::ci_schedule_firings::cron_expression.eq(&spec.cron_expression))
+                .and(crate::schema::ci_schedule_firings::ref_name.eq(&spec.ref_name))
+                .and(crate::schema::ci_schedule_firings::time_zone.eq(&spec.time_zone))
+                .and(crate::schema::ci_schedule_firings::scheduled_at.ge(from))
+                .and(crate::schema::ci_schedule_firings::scheduled_at.lt(before)),
+        )
+        .order(crate::schema::ci_schedule_firings::scheduled_at.asc())
+        .select(FiringRow::as_select())
+        .load_at_most(connection, FIRINGS_PER_RANGE_MAX)
+        .await?;
+    rows.into_iter().map(CiScheduleFiring::try_from).collect()
+}
+
+pub async fn find_last_run(
+    connection: &mut crate::ReadConnection<'_>,
+    spec: &CiScheduleSpec,
+) -> Result<Option<CiScheduleRun>, crate::Error> {
+    let row: Option<FiringRow> = crate::schema::ci_schedule_firings::table
+        .left_join(crate::schema::runs::table)
+        .filter(
+            crate::schema::ci_schedule_firings::project_id
+                .eq(spec.project_id)
+                .and(crate::schema::ci_schedule_firings::cron_expression.eq(&spec.cron_expression))
+                .and(crate::schema::ci_schedule_firings::ref_name.eq(&spec.ref_name))
+                .and(crate::schema::ci_schedule_firings::time_zone.eq(&spec.time_zone))
+                .and(crate::schema::ci_schedule_firings::run_id.is_not_null()),
+        )
+        .order(crate::schema::ci_schedule_firings::scheduled_at.desc())
+        .limit(1)
+        .select(FiringRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    match row.map(CiScheduleFiring::try_from).transpose()? {
+        Some(CiScheduleFiring::Started(run)) => Ok(Some(run)),
+        Some(CiScheduleFiring::Skipped { .. }) => unreachable!("filtered run_id IS NOT NULL"),
+        None => Ok(None),
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::ci_schedule_firings)]
+pub struct RemovedCiScheduleRow {
+    #[diesel(embed)]
+    pub spec: CiScheduleSpec,
+    #[diesel(embed)]
+    pub project: CiScheduleProjectRow,
+}
+
+pub async fn list_removed_with_firings(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: Option<crate::types::ProjectId>,
+    from: time::OffsetDateTime,
+    before: time::OffsetDateTime,
+) -> Result<Vec<RemovedCiScheduleRow>, crate::Error> {
+    assert!(from < before);
+    assert!(before - from <= time::Duration::days(i64::from(FIRINGS_RANGE_DAYS_MAX)));
+    let current = crate::schema::ci_schedules::table.filter(
+        crate::schema::ci_schedules::project_id
+            .eq(crate::schema::ci_schedule_firings::project_id)
+            .and(
+                crate::schema::ci_schedules::cron_expression
+                    .eq(crate::schema::ci_schedule_firings::cron_expression),
+            )
+            .and(
+                crate::schema::ci_schedules::ref_name
+                    .eq(crate::schema::ci_schedule_firings::ref_name),
+            )
+            .and(
+                crate::schema::ci_schedules::time_zone
+                    .eq(crate::schema::ci_schedule_firings::time_zone),
+            ),
+    );
+    let mut query = crate::schema::ci_schedule_firings::table
+        .inner_join(crate::schema::projects::table)
+        .filter(
+            crate::schema::ci_schedule_firings::scheduled_at
+                .ge(from)
+                .and(crate::schema::ci_schedule_firings::scheduled_at.lt(before))
+                .and(diesel::dsl::not(diesel::dsl::exists(current))),
+        )
+        .select(RemovedCiScheduleRow::as_select())
+        .distinct()
+        .order((
+            crate::schema::ci_schedule_firings::project_id.asc(),
+            crate::schema::ci_schedule_firings::cron_expression.asc(),
+            crate::schema::ci_schedule_firings::ref_name.asc(),
+            crate::schema::ci_schedule_firings::time_zone.asc(),
+        ))
+        .into_boxed();
+    if let Some(id) = project_id {
+        query = query.filter(crate::schema::ci_schedule_firings::project_id.eq(id));
+    }
+    query.load_up_to(connection, REMOVED_SCHEDULES_MAX).await
 }

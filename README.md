@@ -42,8 +42,9 @@ Garimpo runs CI for trusted pushes to the project's default branch and for non-d
 they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
 target branch, push a new commit to get a check against the current target.
 
-Trusted tag pushes also start CI by default. To limit tags or enable additional branches, add a
-`[triggers]` table to the project's `garimpo.toml` on the default branch.
+Trusted tag pushes also start CI by default. To limit tags, enable additional branches, or opt into
+CI runs on draft PRs, add a `[triggers]` table to the project's `garimpo.toml` on the default
+branch.
 
 ```toml
 [triggers]
@@ -51,11 +52,13 @@ on_push = true
 branches = ["release/*"]
 on_tag = true
 tags = ["v*"]
+on_draft_pull_request = true
 ```
 
 Patterns match the whole name without the Git ref prefix. A `*` matches any sequence, including
 slashes. An empty branch list adds no branches. An empty tag list allows all tags. Set
-`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs.
+`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs. Set
+`on_draft_pull_request = true` to run CI on draft PRs (draft PRs are skipped by default).
 Default-branch pushes still run CI and sync the manifest. A tag with the same name never syncs it.
 In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
 steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.
@@ -77,7 +80,31 @@ clock change skips does not run, and one that it repeats runs twice.
 The run uses the branch's last commit that garimpo accepted from a push or a same-repository PR.
 Until there is one, the schedule is skipped with a warning in the server log, so a branch other
 than the default usually needs `on_push = true` and an entry in `triggers.branches`. A minute
-missed while the server is down is not made up. Schedules come only from the synced `garimpo.toml`, not from `config_override_toml`.
+missed while the server is down is not made up. Schedules come only from the synced
+`garimpo.toml`, not from `config_override_toml`.
+
+`when.event = ["schedule"]` in `ci.toml` runs a step on every schedule. To run a step only on some
+of them, give each schedule a `name` and list the names in `when.schedule`:
+
+```toml
+[[steps]]
+name = "advisories"
+command = "cargo deny check advisories"
+when.schedule = ["weekly-audit"]
+```
+
+`when.schedule` implies `when.event = ["schedule"]`. If you also set `when.event`, it must contain
+`"schedule"`, and the names restrict only the scheduled runs. Every run of a commit fails, also on a
+push or pull request, if the `garimpo.toml` in that commit has no schedule with that name, or if
+`when.branch` excludes the schedule's branch. `garimpo-worker validate-config` finds both mistakes.
+A step can read the name of the schedule in `GARIMPO_SCHEDULE`.
+
+**Upgrade every worker, including the MacBook, before using `when.schedule` in a repository.** Older
+workers reject unknown keys in `ci.toml`, so every run that they take fails.
+
+The schedule page shows each run of these schedules in its week calendar, above the hours, because
+they reserve no machine. A past run links to its CI run, or says that it was missed or why it was
+skipped. A schedule that runs more than five times a day gets one entry per day with the counts.
 
 Each step runs once by default. Set `retries` from 0 to 3 for extra attempts after a failure or
 timeout. With `retries = 2`, garimpo waits one minute before the second attempt and five minutes
@@ -246,9 +273,9 @@ include = [{ arch = "x86_64-linux", profile = "bench" }]
 This creates `test/x86_64-linux/dev`, `test/x86_64-linux/release`, `test/aarch64-darwin/dev` and
 `test/x86_64-linux/bench`. Names list the values in alphabetical order of their keys. To choose the
 names yourself, put placeholders in `name`. Placeholders also work in `needs`, `when.branch`,
-`when.paths`, `arch`, `labels`, `env` values, commands, the container `image`, `junit_reports`,
-`artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one step, not a
-whole matrix.
+`when.paths`, `when.schedule`, `arch`, `labels`, `env` values, commands, the container `image`,
+`junit_reports`, `artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one
+step, not a whole matrix.
 
 An `include` entry adds its extra keys to every combination that matches its dimension values. If
 none match, it adds a new combination. Use `needs = ["test"]` to wait for the whole matrix or

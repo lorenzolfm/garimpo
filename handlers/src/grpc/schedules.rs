@@ -24,15 +24,15 @@ fn proto_ci_schedule_readiness(readiness: features::ci_schedules::CiScheduleRead
         features::ci_schedules::CiScheduleReadiness::Ready => {
             crate::proto::CiScheduleReadiness::Ready.into()
         },
-        features::ci_schedules::CiScheduleReadiness::ProjectDisabled => {
-            crate::proto::CiScheduleReadiness::ProjectDisabled.into()
-        },
-        features::ci_schedules::CiScheduleReadiness::AppNotInstalled => {
-            crate::proto::CiScheduleReadiness::AppNotInstalled.into()
-        },
-        features::ci_schedules::CiScheduleReadiness::MissingBranchHead => {
-            crate::proto::CiScheduleReadiness::MissingBranchHead.into()
-        },
+        features::ci_schedules::CiScheduleReadiness::Blocked(
+            database::types::CiScheduleSkipReason::ProjectDisabled,
+        ) => crate::proto::CiScheduleReadiness::ProjectDisabled.into(),
+        features::ci_schedules::CiScheduleReadiness::Blocked(
+            database::types::CiScheduleSkipReason::AppNotInstalled,
+        ) => crate::proto::CiScheduleReadiness::AppNotInstalled.into(),
+        features::ci_schedules::CiScheduleReadiness::Blocked(
+            database::types::CiScheduleSkipReason::MissingBranchHead,
+        ) => crate::proto::CiScheduleReadiness::MissingBranchHead.into(),
     }
 }
 
@@ -50,6 +50,93 @@ fn proto_ci_schedule(view: &features::ci_schedules::CiScheduleView) -> crate::pr
         readiness: proto_ci_schedule_readiness(view.readiness),
         created_at: Some(crate::grpc::timestamp(view.schedule.created_at)),
         updated_at: Some(crate::grpc::timestamp(view.schedule.updated_at)),
+        last_run: view.last_run.as_ref().map(|run| crate::proto::CiScheduleLastRun {
+            scheduled_at: Some(crate::grpc::timestamp(run.scheduled_at)),
+            run_id: *run.run_id,
+            run_public_id: run.run_public_id.to_string(),
+            state: crate::grpc::domain::proto_run_state(run.state),
+        }),
+    }
+}
+
+fn proto_ci_schedule_skip_reason(reason: database::types::CiScheduleSkipReason) -> i32 {
+    match reason {
+        database::types::CiScheduleSkipReason::ProjectDisabled => {
+            crate::proto::CiScheduleSkipReason::ProjectDisabled.into()
+        },
+        database::types::CiScheduleSkipReason::AppNotInstalled => {
+            crate::proto::CiScheduleSkipReason::AppNotInstalled.into()
+        },
+        database::types::CiScheduleSkipReason::MissingBranchHead => {
+            crate::proto::CiScheduleSkipReason::MissingBranchHead.into()
+        },
+    }
+}
+
+fn proto_ci_schedule_occurrence(
+    occurrence: &features::ci_schedules::CiScheduleOccurrence,
+) -> crate::proto::CiScheduleOccurrence {
+    let outcome = match &occurrence.outcome {
+        features::ci_schedules::CiScheduleRunOutcome::Upcoming => {
+            crate::proto::ci_schedule_occurrence::Outcome::Upcoming(())
+        },
+        features::ci_schedules::CiScheduleRunOutcome::Started(run) => {
+            crate::proto::ci_schedule_occurrence::Outcome::Started(
+                crate::proto::CiScheduleStarted {
+                    run_id: *run.run_id,
+                    run_public_id: run.run_public_id.to_string(),
+                    state: crate::grpc::domain::proto_run_state(run.state),
+                },
+            )
+        },
+        features::ci_schedules::CiScheduleRunOutcome::Skipped(reason) => {
+            crate::proto::ci_schedule_occurrence::Outcome::Skipped(proto_ci_schedule_skip_reason(
+                *reason,
+            ))
+        },
+        features::ci_schedules::CiScheduleRunOutcome::Missed => {
+            crate::proto::ci_schedule_occurrence::Outcome::Missed(())
+        },
+    };
+    crate::proto::CiScheduleOccurrence {
+        scheduled_at: Some(crate::grpc::timestamp(occurrence.scheduled_at)),
+        outcome: Some(outcome),
+    }
+}
+
+fn proto_ci_schedule_runs(
+    runs: &features::ci_schedules::CiScheduleRuns,
+) -> crate::proto::CiScheduleRuns {
+    let occurrences = match &runs.occurrences {
+        features::ci_schedules::CiScheduleOccurrences::Each(occurrences) => {
+            crate::proto::ci_schedule_runs::Occurrences::Each(crate::proto::CiScheduleOccurrences {
+                occurrences: occurrences.iter().map(proto_ci_schedule_occurrence).collect(),
+            })
+        },
+        features::ci_schedules::CiScheduleOccurrences::Hourly(hours) => {
+            crate::proto::ci_schedule_runs::Occurrences::Hourly(crate::proto::CiScheduleHours {
+                hours: hours
+                    .iter()
+                    .map(|hour| crate::proto::CiScheduleHour {
+                        starts_at: Some(crate::grpc::timestamp(hour.starts_at)),
+                        upcoming: hour.upcoming,
+                        started: hour.started,
+                        skipped: hour.skipped,
+                        missed: hour.missed,
+                    })
+                    .collect(),
+            })
+        },
+    };
+    crate::proto::CiScheduleRuns {
+        ci_schedule_public_id: runs.schedule_public_id.map(|id| id.to_string()),
+        project_public_id: runs.project_public_id.to_string(),
+        project_slug: runs.project_slug.clone().into_string(),
+        name: runs.name.as_deref().map(str::to_owned),
+        cron_expression: (*runs.spec.cron_expression).to_owned(),
+        ref_name: runs.spec.ref_name.as_str().to_owned(),
+        time_zone: runs.spec.time_zone.as_str().to_owned(),
+        occurrences: Some(occurrences),
     }
 }
 
@@ -385,6 +472,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
     const CANCEL_SLOT_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const START_SLOT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const LIST_CI_SCHEDULES_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_CI_SCHEDULE_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     async fn list_schedules(
         &self,
@@ -441,6 +529,39 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 }))
             },
             features::ci_schedules::ListCiSchedulesOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn list_ci_schedule_runs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListCiScheduleRunsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListCiScheduleRunsResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let range_start = crate::grpc::parse_timestamp("range_start", req.range_start)?;
+        let range_end = crate::grpc::parse_timestamp("range_end", req.range_end)?;
+        let window = features::ci_schedules::CiScheduleWindow::new(range_start, range_end)
+            .map_err(|error| tonic::Status::invalid_argument(format!("range_end: {error}")))?;
+        let project_public_id = req
+            .project_public_id
+            .as_deref()
+            .map(|raw| crate::grpc::domain::parse_uuid("project_public_id", raw))
+            .transpose()?;
+        let outcome = features::ci_schedules::list_ci_schedule_runs(
+            &self.state.database,
+            project_public_id,
+            window,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::ci_schedules::ListCiScheduleRunsOutcome::Listed(schedules) => {
+                Ok(tonic::Response::new(crate::proto::ListCiScheduleRunsResponse {
+                    schedules: schedules.iter().map(proto_ci_schedule_runs).collect(),
+                }))
+            },
+            features::ci_schedules::ListCiScheduleRunsOutcome::ProjectNotFound => {
                 Err(tonic::Status::not_found("project not found"))
             },
         }
