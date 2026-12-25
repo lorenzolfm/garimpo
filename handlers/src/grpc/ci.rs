@@ -1348,6 +1348,36 @@ const fn proto_failure_cause(
     }
 }
 
+const fn proto_run_priority_reason(
+    reason: database::types::ci::RunPriorityReason,
+) -> crate::proto::RunPriorityReason {
+    match reason {
+        database::types::ci::RunPriorityReason::Push => crate::proto::RunPriorityReason::Push,
+        database::types::ci::RunPriorityReason::ProjectSetting => {
+            crate::proto::RunPriorityReason::ProjectSetting
+        },
+        database::types::ci::RunPriorityReason::HumanSender => {
+            crate::proto::RunPriorityReason::HumanSender
+        },
+        database::types::ci::RunPriorityReason::EarlierHumanPush => {
+            crate::proto::RunPriorityReason::EarlierHumanPush
+        },
+        database::types::ci::RunPriorityReason::BotSender => {
+            crate::proto::RunPriorityReason::BotSender
+        },
+        database::types::ci::RunPriorityReason::StartedByPerson => {
+            crate::proto::RunPriorityReason::StartedByPerson
+        },
+        database::types::ci::RunPriorityReason::SenderTypeUnavailable => {
+            crate::proto::RunPriorityReason::SenderTypeUnavailable
+        },
+        database::types::ci::RunPriorityReason::BotActor => {
+            crate::proto::RunPriorityReason::BotActor
+        },
+        database::types::ci::RunPriorityReason::Default => crate::proto::RunPriorityReason::Default,
+    }
+}
+
 fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     let trigger_event = match run.trigger.event() {
         database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
@@ -1437,6 +1467,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             database::types::ci::RunPriority::Low => crate::proto::RunPriority::Low,
         }
         .into(),
+        priority_reason: proto_run_priority_reason(run.priority_reason()).into(),
         state: state.into(),
         cancel_reason,
         superseded_by_run_id,

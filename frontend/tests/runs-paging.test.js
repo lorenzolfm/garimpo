@@ -33,6 +33,7 @@ function protoRun(id) {
     projectId: 1n,
     triggerEvent: 1,
     priority: 1,
+    priorityReason: 1,
     refName: "refs/heads/main",
     headSha: "a".repeat(40),
     actor: "lorenzolfm",
@@ -134,6 +135,27 @@ describe("runView", () => {
     assert.deepEqual(
       priorities.map((priority) => runView({ ...protoRun(1n), priority }).priority),
       ["high", "normal", "low", null, null],
+    );
+  });
+
+  it("names every priority reason and omits unspecified or unfamiliar values", async () => {
+    const { runView } = await vite.ssrLoadModule("/src/lib/server/ci.ts");
+    const reasons = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 99];
+    assert.deepEqual(
+      reasons.map((priorityReason) => runView({ ...protoRun(1n), priorityReason }).priorityReason),
+      [
+        "push",
+        "project_setting",
+        "human_sender",
+        "earlier_human_push",
+        "bot_sender",
+        "started_by_person",
+        "sender_type_unavailable",
+        "bot_actor",
+        "default",
+        null,
+        null,
+      ],
     );
   });
 });
