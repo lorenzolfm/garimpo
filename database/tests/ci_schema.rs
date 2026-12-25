@@ -778,3 +778,66 @@ async fn succeeded_rerun_requires_both_a_queued_job_and_an_open_run() {
         assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
     }
 }
+
+#[tokio::test]
+async fn the_firings_migration_names_earlier_runs_only_when_one_schedule_can_have_started_them()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_test_database, client) = setup().await?;
+    client
+        .batch_execute(
+            "INSERT INTO ci_schedules (
+               public_id, project_id, name, cron_expression, ref_name, time_zone, created_at,
+               updated_at
+             )
+             SELECT uuidv7(), id, name, cron, ref, 'UTC', '2026-12-13', '2026-12-13'
+             FROM projects, (VALUES
+               ('nightly', '0 3 * * *', 'refs/heads/main'),
+               ('daily', '0 5 * * *', 'refs/heads/release'),
+               ('weekly', '0 6 * * 1', 'refs/heads/release')
+             ) AS schedule (name, cron, ref);
+             INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version,
+               created_at, updated_at
+             )
+             SELECT uuidv7(), id, event::run_trigger_event, ref, repeat(digit, 40), 'garimpo[bot]',
+               'pending', 1, at::timestamptz, at::timestamptz
+             FROM projects, (VALUES
+               ('schedule', 'refs/heads/main', '1', '2026-12-12 03:00:07+00'),
+               ('schedule', 'refs/heads/main', '2', '2026-12-14 03:00:07+00'),
+               ('schedule', 'refs/heads/main', '3', '2026-12-14 12:00:00+00'),
+               ('schedule', 'refs/heads/release', '4', '2026-12-14 05:00:07+00'),
+               ('push', 'refs/heads/main', '5', '2026-12-14 04:00:07+00')
+             ) AS run (event, ref, digit, at);
+             INSERT INTO slots (
+               public_id, project_id, kind, capacity_unit, starts_at, ends_at, status, run_id,
+               created_at, updated_at
+             )
+             SELECT uuidv7(), project_id, 'fuzz', 'homelab-1', created_at,
+               created_at + INTERVAL '1 hour', 'active', id, created_at, created_at
+             FROM runs WHERE head_sha = repeat('3', 40)",
+        )
+        .await?;
+    let migration = [
+        include_str!("../../migrations/2026-12-25-123000-0000_ci_schedule_firings/down.sql"),
+        include_str!("../../migrations/2026-12-25-123000-0000_ci_schedule_firings/up.sql"),
+    ];
+    client.batch_execute(&format!("BEGIN; {} COMMIT;", migration.concat())).await?;
+
+    let texts = async |query: &str| -> Result<Vec<String>, tokio_postgres::Error> {
+        let rows = client.query(query, &[]).await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    };
+    let runs = "SELECT concat_ws(' ', left(head_sha::text, 1), ci_schedule_name, ci_schedule_cron)
+        FROM runs WHERE ci_schedule_cron IS NOT NULL";
+    assert_eq!(texts(runs).await?, ["2 nightly 0 3 * * *"]);
+    let firings = "SELECT concat_ws(' ', cron_expression,
+          to_char(scheduled_at AT TIME ZONE 'UTC', 'MM-DD HH24:MI:SS'), left(head_sha::text, 1))
+        FROM ci_schedule_firings JOIN runs ON runs.id = run_id";
+    assert_eq!(texts(firings).await?, ["0 3 * * * 12-14 03:00:00 2"]);
+    let unknown = "SELECT name::text FROM ci_schedules WHERE firings_unknown_before IS NOT NULL
+        ORDER BY name";
+    assert_eq!(texts(unknown).await?, ["daily", "weekly"]);
+    let guard = "SELECT tgenabled::text FROM pg_trigger WHERE tgname = 'runs_state_transition'";
+    assert_eq!(texts(guard).await?, ["O"]);
+    Ok(())
+}

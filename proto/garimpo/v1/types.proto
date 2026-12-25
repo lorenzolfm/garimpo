@@ -438,9 +438,15 @@ message Run {
   RunActivity activity = 23;
   FailureCause failure_cause = 24;
   RunPriorityReason priority_reason = 25;
-  optional string concurrency_group = 26;
-  optional uint32 concurrency_limit = 27;
-  optional bool cancel_in_progress = 28;
+  optional RunCiSchedule ci_schedule = 26;
+  optional string concurrency_group = 27;
+  optional uint32 concurrency_limit = 28;
+  optional bool cancel_in_progress = 29;
+}
+
+message RunCiSchedule {
+  optional string name = 1;
+  string cron_expression = 2;
 }
 
 message Job {

@@ -1002,7 +1002,10 @@
       {:else}
         {shortSha(run.headSha)}
       {/if}
-      · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
+      · {runTriggerLabel(run.trigger)}{#if run.ciSchedule}
+        {" "}<span class="font-medium text-fg-primary" title={run.ciSchedule.cronExpression}
+          >{run.ciSchedule.name ?? run.ciSchedule.cronExpression}</span
+        >{/if} by {run.actor}{#if run.priority}
         · {runPriorityLabel(run)}{/if}
     </span>
     {#if runInputs.length > 0}

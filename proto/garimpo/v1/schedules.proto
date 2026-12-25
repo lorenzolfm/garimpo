@@ -19,6 +19,7 @@ service SchedulesService {
   rpc CancelSlot(CancelSlotRequest) returns (CancelSlotResponse);
   rpc StartSlotNow(StartSlotNowRequest) returns (StartSlotNowResponse);
   rpc ListCiSchedules(ListCiSchedulesRequest) returns (ListCiSchedulesResponse);
+  rpc ListCiScheduleRuns(ListCiScheduleRunsRequest) returns (ListCiScheduleRunsResponse);
 }
 
 enum BatchKind {
@@ -42,6 +43,13 @@ enum CiScheduleReadiness {
   CI_SCHEDULE_READINESS_PROJECT_DISABLED = 2;
   CI_SCHEDULE_READINESS_MISSING_BRANCH_HEAD = 3;
   CI_SCHEDULE_READINESS_APP_NOT_INSTALLED = 4;
+}
+
+enum CiScheduleSkipReason {
+  CI_SCHEDULE_SKIP_REASON_UNSPECIFIED = 0;
+  CI_SCHEDULE_SKIP_REASON_PROJECT_DISABLED = 1;
+  CI_SCHEDULE_SKIP_REASON_APP_NOT_INSTALLED = 2;
+  CI_SCHEDULE_SKIP_REASON_MISSING_BRANCH_HEAD = 3;
 }
 
 message BatchKindChoice {
@@ -212,6 +220,70 @@ message CiSchedule {
   CiScheduleReadiness readiness = 10;
   google.protobuf.Timestamp created_at = 11;
   google.protobuf.Timestamp updated_at = 12;
+  optional CiScheduleLastRun last_run = 13;
+}
+
+message CiScheduleLastRun {
+  google.protobuf.Timestamp scheduled_at = 1;
+  int64 run_id = 2;
+  string run_public_id = 3;
+  RunState state = 4;
+}
+
+message ListCiScheduleRunsRequest {
+  google.protobuf.Timestamp range_start = 1;
+  google.protobuf.Timestamp range_end = 2;
+  optional string project_public_id = 3;
+}
+
+message ListCiScheduleRunsResponse {
+  repeated CiScheduleRuns schedules = 1;
+}
+
+message CiScheduleRuns {
+  optional string ci_schedule_public_id = 1;
+  string project_public_id = 2;
+  string project_slug = 3;
+  optional string name = 4;
+  string cron_expression = 5;
+  string ref_name = 6;
+  string time_zone = 7;
+  oneof occurrences {
+    CiScheduleOccurrences each = 8;
+    CiScheduleHours hourly = 9;
+  }
+}
+
+message CiScheduleOccurrences {
+  repeated CiScheduleOccurrence occurrences = 1;
+}
+
+message CiScheduleOccurrence {
+  google.protobuf.Timestamp scheduled_at = 1;
+  oneof outcome {
+    google.protobuf.Empty upcoming = 2;
+    CiScheduleStarted started = 3;
+    CiScheduleSkipReason skipped = 4;
+    google.protobuf.Empty missed = 5;
+  }
+}
+
+message CiScheduleStarted {
+  int64 run_id = 1;
+  string run_public_id = 2;
+  RunState state = 3;
+}
+
+message CiScheduleHours {
+  repeated CiScheduleHour hours = 1;
+}
+
+message CiScheduleHour {
+  google.protobuf.Timestamp starts_at = 1;
+  uint32 upcoming = 2;
+  uint32 started = 3;
+  uint32 skipped = 4;
+  uint32 missed = 5;
 }
 
 message ShardCycleCoverage {

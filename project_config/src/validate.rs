@@ -138,6 +138,7 @@ pub(crate) fn validate(
         triggers: crate::schema::TriggerPolicy {
             on_push: raw.triggers.on_push,
             on_pull_request: raw.triggers.on_pull_request,
+            on_draft_pull_request: raw.triggers.on_draft_pull_request,
             on_tag: raw.triggers.on_tag,
             branches: raw.triggers.branches,
             tags: raw.triggers.tags,

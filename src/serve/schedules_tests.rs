@@ -1320,3 +1320,125 @@ memory_mib = 1024
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::NotFound);
 }
+
+#[tokio::test]
+async fn list_ci_schedule_runs_covers_the_range_and_refuses_bad_ones() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let project = projects
+        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
+            slug: "ci-calendar".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "ci-calendar".to_owned(),
+            github_repo_id: 94_002,
+            installation_id: 77_001,
+            default_branch: "main".to_owned(),
+            visibility: Some(crate::proto::ProjectVisibilityChoice {
+                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
+            }),
+            trust_policy: Some(crate::proto::TrustPolicyChoice {
+                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+            }),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: "ci-calendar".to_owned(),
+            config_toml: r#"
+[project]
+slug = "ci-calendar"
+repo_url = "https://github.com/lorenzolfm/ci-calendar"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "nightly"
+cron = "0 4 * * *"
+
+[[triggers.schedules]]
+name = "poll"
+cron = "*/5 * * * *"
+
+[[fuzz_targets]]
+name = "parser"
+image = "ghcr.io/lorenzolfm/ci-calendar:latest"
+binary = "/usr/local/bin/fuzz_parser"
+default_duration_seconds = 60
+cpu_millicores = 1000
+memory_mib = 1024
+"#
+            .to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let midnight = time::Date::from_calendar_date(2040, time::Month::January, 1)
+        .unwrap()
+        .midnight()
+        .assume_utc()
+        .unix_timestamp();
+    let request = |days: i64, project_public_id: Option<&str>| {
+        let at = |seconds: i64| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        crate::proto::ListCiScheduleRunsRequest {
+            range_start: at(midnight),
+            range_end: at(midnight + days * 86_400),
+            project_public_id: project_public_id.map(ToOwned::to_owned),
+        }
+    };
+    let listed = schedules
+        .list_ci_schedule_runs(request(7, Some(&project.public_id)))
+        .await
+        .unwrap()
+        .into_inner()
+        .schedules;
+    let find = |name: &str| {
+        listed.iter().find(|schedule| schedule.name.as_deref() == Some(name)).unwrap().clone()
+    };
+    assert_eq!(listed.len(), 2);
+    let nightly = find("nightly");
+    assert_eq!(nightly.project_slug, "ci-calendar");
+    assert!(nightly.ci_schedule_public_id.is_some());
+    let Some(crate::proto::ci_schedule_runs::Occurrences::Each(each)) = nightly.occurrences else {
+        panic!("a nightly schedule is listed run by run");
+    };
+    let expected: Vec<i64> = (0..7).map(|day| midnight + day * 86_400 + 4 * 3_600).collect();
+    let times: Vec<i64> = each
+        .occurrences
+        .iter()
+        .map(|occurrence| occurrence.scheduled_at.as_ref().unwrap().seconds)
+        .collect();
+    assert_eq!(times, expected);
+    assert!(each.occurrences.iter().all(|occurrence| matches!(
+        occurrence.outcome,
+        Some(crate::proto::ci_schedule_occurrence::Outcome::Upcoming(()))
+    )));
+    let Some(crate::proto::ci_schedule_runs::Occurrences::Hourly(hourly)) =
+        find("poll").occurrences
+    else {
+        panic!("a schedule that fires every five minutes is counted per hour");
+    };
+    assert_eq!(hourly.hours.len(), 7 * 24);
+    assert!(hourly.hours.iter().all(|hour| hour.upcoming == 12 && hour.missed == 0));
+
+    let unknown = "01950000-0000-7000-8000-000000000999";
+    for (refused, code) in [
+        (request(0, None), tonic::Code::InvalidArgument),
+        (request(15, None), tonic::Code::InvalidArgument),
+        (
+            crate::proto::ListCiScheduleRunsRequest { range_end: None, ..request(7, None) },
+            tonic::Code::InvalidArgument,
+        ),
+        (request(7, Some("nonsense")), tonic::Code::InvalidArgument),
+        (request(7, Some(unknown)), tonic::Code::NotFound),
+    ] {
+        let error = schedules.list_ci_schedule_runs(refused.clone()).await.unwrap_err();
+        assert_eq!(error.code(), code, "{refused:?}: {}", error.message());
+    }
+}

@@ -150,6 +150,10 @@ pub mod sql_types {
     pub struct CiConfigToml;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_schedule_skip_reason"))]
+    pub struct CiScheduleSkipReason;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ci_slug"))]
     pub struct CiSlug;
 
@@ -1171,6 +1175,25 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::GitRefName;
+    use super::sql_types::IanaTimeZone;
+    use super::sql_types::CiScheduleSkipReason;
+
+    ci_schedule_firings (id) {
+        id -> Int8,
+        project_id -> Int8,
+        cron_expression -> NonEmptyText,
+        ref_name -> GitRefName,
+        time_zone -> IanaTimeZone,
+        scheduled_at -> Timestamptz,
+        run_id -> Nullable<Int8>,
+        skip_reason -> Nullable<CiScheduleSkipReason>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::NonEmptyText;
     use super::sql_types::GitRefName;
@@ -1187,6 +1210,7 @@ diesel::table! {
         last_fired_minute -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        firings_unknown_before -> Nullable<Timestamptz>,
     }
 }
 
@@ -2481,6 +2505,7 @@ diesel::table! {
     use super::sql_types::WebhookRole;
     use super::sql_types::Tautology;
     use super::sql_types::NonNegativeBigint;
+    use super::sql_types::NonEmptyText;
     use super::sql_types::PositiveSmallint;
 
     runs (id) {
@@ -2513,6 +2538,8 @@ diesel::table! {
         held_micros -> NonNegativeBigint,
         state_since -> Timestamptz,
         released_at -> Nullable<Timestamptz>,
+        ci_schedule_name -> Nullable<NonEmptyText>,
+        ci_schedule_cron -> Nullable<NonEmptyText>,
         concurrency_group -> Nullable<Text>,
         concurrency_limit -> Nullable<PositiveSmallint>,
         cancel_in_progress -> Nullable<Bool>,
@@ -3049,6 +3076,8 @@ diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_database_evidence -> analyst_insights (insight_id));
 diesel::joinable!(analyst_insight_evidence -> data_source_feeds (feed_id));
+diesel::joinable!(ci_schedule_firings -> projects (project_id));
+diesel::joinable!(ci_schedule_firings -> runs (run_id));
 diesel::joinable!(ci_schedules -> projects (project_id));
 diesel::joinable!(commit_pushes -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));

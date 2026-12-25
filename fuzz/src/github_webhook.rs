@@ -274,9 +274,13 @@ pub fn run(data: &[u8]) {
                         project_config::TriggerDecision::Trigger { .. },
                     ) => assert!(input.flags.on_push),
                     (
-                        project_config::WebhookEvent::PullRequest(_),
+                        project_config::WebhookEvent::PullRequest(pull_request),
                         project_config::TriggerDecision::Trigger { .. },
-                    ) => assert!(input.flags.on_pull_request),
+                    ) => {
+                        assert!(input.flags.on_pull_request);
+                        assert!(!config.triggers().on_draft_pull_request());
+                        assert!(!pull_request.is_draft());
+                    },
                     (project_config::WebhookEvent::CheckRerun(_), _) => {
                         assert_eq!(
                             decision,

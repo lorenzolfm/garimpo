@@ -1,5 +1,15 @@
 const NEXT_RUN_STEPS_MAX: u8 = 16;
+const WINDOW_STEPS_MAX: u16 = 4 * database::queries::ci_schedules::FIRINGS_RANGE_DAYS_MAX;
+const FREQUENT_RUNS: usize = 6;
+const FREQUENT_WITHIN: time::Duration = time::Duration::hours(22);
+const MISSED_AFTER: time::Duration = time::Duration::minutes(2);
 pub const TICK_TRANSACTIONS_MAX: u16 = 1 + database::queries::ci_schedules::CI_SCHEDULES_SCAN_MAX;
+
+#[expect(clippy::as_conversions, reason = "a u8 to a u16, which widens, as `From` isn't const")]
+const _: () = assert!(
+    database::queries::ci_schedules::FIRINGS_PER_DAY_MAX
+        == 24 * 60 / project_config::CRON_MIN_INTERVAL_MINUTES as u16
+);
 
 type LocalTimes = std::collections::BTreeMap<
     (database::types::IanaTimeZone, time::OffsetDateTime),
@@ -9,9 +19,31 @@ type LocalTimes = std::collections::BTreeMap<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiScheduleReadiness {
     Ready,
-    ProjectDisabled,
-    AppNotInstalled,
-    MissingBranchHead,
+    Blocked(database::types::CiScheduleSkipReason),
+}
+
+impl CiScheduleReadiness {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Blocked(reason) => reason.as_str(),
+        }
+    }
+}
+
+const fn project_skip_reason(
+    enabled: bool,
+    github_repo_id: Option<database::types::PositiveBigint>,
+    installation_id: Option<database::types::PositiveBigint>,
+) -> Option<database::types::CiScheduleSkipReason> {
+    if !enabled {
+        return Some(database::types::CiScheduleSkipReason::ProjectDisabled);
+    }
+    if github_repo_id.is_none() || installation_id.is_none() {
+        return Some(database::types::CiScheduleSkipReason::AppNotInstalled);
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +52,7 @@ pub struct CiScheduleView {
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
     pub next_run_at: Option<time::OffsetDateTime>,
+    pub last_run: Option<database::queries::ci_schedules::CiScheduleRun>,
     pub readiness: CiScheduleReadiness,
 }
 
@@ -123,7 +156,314 @@ async fn next_run_after(
     Ok(None)
 }
 
-pub(crate) async fn list_ci_schedules_at_in_tx(
+async fn scheduled_times(
+    connection: &mut database::ReadConnection<'_>,
+    cron: &project_config::CronExpression,
+    time_zone: &database::types::IanaTimeZone,
+    window: CiScheduleWindow,
+    local_times: &mut LocalTimes,
+) -> Result<Vec<time::OffsetDateTime>, database::Error> {
+    let last = window.before - time::Duration::MINUTE;
+    let mut times = Vec::new();
+    let mut at = window.from - time::Duration::MINUTE;
+    let mut local = local_time(connection, time_zone, at, local_times).await?;
+    for _ in 0..WINDOW_STEPS_MAX {
+        if at == last {
+            break;
+        }
+        let step = (last - at).min(time::Duration::DAY);
+        assert!(step >= time::Duration::MINUTE);
+        let stepped = local_time(connection, time_zone, at + step, local_times).await?;
+        let (reached, reached_local, next_local) = if stepped == local + step {
+            (at + step, stepped, stepped)
+        } else {
+            let changed =
+                first_minute_after_clock_change(connection, time_zone, at, step, local_times)
+                    .await?;
+            let reached = changed - time::Duration::MINUTE;
+            let changed_local = local_time(connection, time_zone, changed, local_times).await?;
+            (reached, local + (reached - at), changed_local - time::Duration::MINUTE)
+        };
+        let mut previous = local;
+        while let Some(found) = cron.next_after(previous)
+            && found <= reached_local
+        {
+            times.push(at + (found - local));
+            previous = found;
+        }
+        at = reached;
+        local = next_local;
+    }
+    assert_eq!(at, last);
+    assert!(times.is_sorted_by(|left, right| left < right));
+    assert!(times.len() <= usize::from(database::queries::ci_schedules::FIRINGS_PER_RANGE_MAX));
+    Ok(times)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiScheduleWindowError {
+    Empty,
+    TooLong,
+}
+
+impl std::fmt::Display for CiScheduleWindowError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("must be at least one minute after range_start"),
+            Self::TooLong => write!(
+                formatter,
+                "must be at most {} days after range_start",
+                database::queries::ci_schedules::FIRINGS_RANGE_DAYS_MAX
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CiScheduleWindowError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CiScheduleWindow {
+    from: time::OffsetDateTime,
+    before: time::OffsetDateTime,
+}
+
+impl CiScheduleWindow {
+    pub fn new(
+        from: time::OffsetDateTime,
+        before: time::OffsetDateTime,
+    ) -> Result<Self, CiScheduleWindowError> {
+        let from = truncate_to_utc_minute(from);
+        let before = truncate_to_utc_minute(before);
+        if before <= from {
+            return Err(CiScheduleWindowError::Empty);
+        }
+        let days_max = i64::from(database::queries::ci_schedules::FIRINGS_RANGE_DAYS_MAX);
+        if before - from > time::Duration::days(days_max) {
+            return Err(CiScheduleWindowError::TooLong);
+        }
+        Ok(Self { from, before })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum CiScheduleRunOutcome {
+    Upcoming,
+    Started(database::queries::ci_schedules::CiScheduleRun),
+    Skipped(database::types::CiScheduleSkipReason),
+    Missed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiScheduleOccurrence {
+    pub scheduled_at: time::OffsetDateTime,
+    pub outcome: CiScheduleRunOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CiScheduleHour {
+    pub starts_at: time::OffsetDateTime,
+    pub upcoming: u32,
+    pub started: u32,
+    pub skipped: u32,
+    pub missed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiScheduleOccurrences {
+    Each(Vec<CiScheduleOccurrence>),
+    Hourly(Vec<CiScheduleHour>),
+}
+
+impl CiScheduleOccurrences {
+    fn collapse_frequent(occurrences: Vec<CiScheduleOccurrence>) -> Self {
+        assert!(occurrences.is_sorted_by(|left, right| left.scheduled_at < right.scheduled_at));
+        let frequent = occurrences.windows(FREQUENT_RUNS).any(|runs| {
+            let [first, .., last] = runs else {
+                unreachable!("windows of {FREQUENT_RUNS} have a first and a last run");
+            };
+            last.scheduled_at - first.scheduled_at <= FREQUENT_WITHIN
+        });
+        if !frequent {
+            return Self::Each(occurrences);
+        }
+        let mut hours: Vec<CiScheduleHour> = Vec::new();
+        for occurrence in occurrences {
+            let starts_at = occurrence
+                .scheduled_at
+                .replace_minute(0)
+                .unwrap_or_else(|_| unreachable!("0 minutes are always valid"));
+            if hours.last().is_none_or(|hour| hour.starts_at != starts_at) {
+                hours.push(CiScheduleHour {
+                    starts_at,
+                    upcoming: 0,
+                    started: 0,
+                    skipped: 0,
+                    missed: 0,
+                });
+            }
+            let hour =
+                hours.last_mut().unwrap_or_else(|| unreachable!("this hour was just pushed"));
+            let count = match occurrence.outcome {
+                CiScheduleRunOutcome::Upcoming => &mut hour.upcoming,
+                CiScheduleRunOutcome::Started(_) => &mut hour.started,
+                CiScheduleRunOutcome::Skipped(_) => &mut hour.skipped,
+                CiScheduleRunOutcome::Missed => &mut hour.missed,
+            };
+            *count += 1;
+        }
+        Self::Hourly(hours)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiScheduleRuns {
+    pub schedule_public_id: Option<database::types::Uuidv7>,
+    pub project_public_id: database::types::Uuidv7,
+    pub project_slug: database::types::ProjectSlug,
+    pub name: Option<database::types::NonEmptyText>,
+    pub spec: database::queries::ci_schedules::CiScheduleSpec,
+    pub occurrences: CiScheduleOccurrences,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListCiScheduleRunsOutcome {
+    Listed(Vec<CiScheduleRuns>),
+    ProjectNotFound,
+}
+
+pub async fn list_ci_schedule_runs(
+    pool: &database::Pool,
+    project_public_id: Option<database::types::Uuidv7>,
+    window: CiScheduleWindow,
+) -> Result<ListCiScheduleRunsOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let now = connection.now().get();
+        list_ci_schedule_runs_at_in_tx(connection, project_public_id, window, now).await
+    })
+    .await
+}
+
+fn recorded_occurrence(
+    firing: database::queries::ci_schedules::CiScheduleFiring,
+) -> CiScheduleOccurrence {
+    let scheduled_at = firing.scheduled_at();
+    let outcome = match firing {
+        database::queries::ci_schedules::CiScheduleFiring::Started(run) => {
+            CiScheduleRunOutcome::Started(run)
+        },
+        database::queries::ci_schedules::CiScheduleFiring::Skipped { reason, .. } => {
+            CiScheduleRunOutcome::Skipped(reason)
+        },
+    };
+    CiScheduleOccurrence { scheduled_at, outcome }
+}
+
+fn merge_occurrences(
+    scheduled: &[time::OffsetDateTime],
+    firings: Vec<database::queries::ci_schedules::CiScheduleFiring>,
+    known_from: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+) -> Vec<CiScheduleOccurrence> {
+    let mut occurrences: std::collections::BTreeMap<time::OffsetDateTime, CiScheduleOccurrence> =
+        scheduled
+            .iter()
+            .filter_map(|&scheduled_at| {
+                let outcome = if now - scheduled_at < MISSED_AFTER {
+                    CiScheduleRunOutcome::Upcoming
+                } else if scheduled_at >= known_from {
+                    CiScheduleRunOutcome::Missed
+                } else {
+                    return None;
+                };
+                Some((scheduled_at, CiScheduleOccurrence { scheduled_at, outcome }))
+            })
+            .collect();
+    for firing in firings {
+        let recorded = recorded_occurrence(firing);
+        occurrences.insert(recorded.scheduled_at, recorded);
+    }
+    occurrences.into_values().collect()
+}
+
+async fn list_ci_schedule_runs_at_in_tx(
+    connection: &mut database::ReadConnection<'_>,
+    project_public_id: Option<database::types::Uuidv7>,
+    window: CiScheduleWindow,
+    now: time::OffsetDateTime,
+) -> Result<ListCiScheduleRunsOutcome, database::Error> {
+    let project_id = match project_public_id {
+        None => None,
+        Some(public_id) => {
+            let Some(project) =
+                database::queries::projects::get_by_public_id(connection, public_id).await?
+            else {
+                return Ok(ListCiScheduleRunsOutcome::ProjectNotFound);
+            };
+            Some(project.id)
+        },
+    };
+    let CiScheduleWindow { from, before } = window;
+    let rows = database::queries::ci_schedules::list_with_projects(connection, project_id).await?;
+    let mut local_times = LocalTimes::new();
+    let mut listed = Vec::with_capacity(rows.len());
+    for database::queries::ci_schedules::CiScheduleWithProjectRow { schedule, project } in rows {
+        let scheduled = match project_config::CronExpression::parse(&schedule.cron_expression) {
+            Ok(cron) => {
+                scheduled_times(connection, &cron, &schedule.time_zone, window, &mut local_times)
+                    .await?
+            },
+            Err(_) => Vec::new(),
+        };
+        let spec = schedule.spec();
+        let firings =
+            database::queries::ci_schedules::list_firings(connection, &spec, from, before).await?;
+        let occurrences =
+            merge_occurrences(&scheduled, firings, schedule.firings_known_from(), now);
+        listed.push(CiScheduleRuns {
+            schedule_public_id: Some(schedule.public_id),
+            project_public_id: project.public_id,
+            project_slug: project.slug,
+            name: schedule.name,
+            spec,
+            occurrences: CiScheduleOccurrences::collapse_frequent(occurrences),
+        });
+    }
+
+    let removed = database::queries::ci_schedules::list_removed_with_firings(
+        connection, project_id, from, before,
+    )
+    .await?;
+    for database::queries::ci_schedules::RemovedCiScheduleRow { spec, project } in removed {
+        let firings =
+            database::queries::ci_schedules::list_firings(connection, &spec, from, before).await?;
+        let name = firings.iter().rev().find_map(|firing| match firing {
+            database::queries::ci_schedules::CiScheduleFiring::Started(run) => {
+                Some(run.schedule_name.clone())
+            },
+            database::queries::ci_schedules::CiScheduleFiring::Skipped { .. } => None,
+        });
+        let occurrences = firings.into_iter().map(recorded_occurrence).collect();
+        listed.push(CiScheduleRuns {
+            schedule_public_id: None,
+            project_public_id: project.public_id,
+            project_slug: project.slug,
+            name: name.flatten(),
+            spec,
+            occurrences: CiScheduleOccurrences::collapse_frequent(occurrences),
+        });
+    }
+
+    listed.retain(|runs| match &runs.occurrences {
+        CiScheduleOccurrences::Each(occurrences) => !occurrences.is_empty(),
+        CiScheduleOccurrences::Hourly(hours) => !hours.is_empty(),
+    });
+    listed.sort_by(|left, right| left.project_slug.as_str().cmp(right.project_slug.as_str()));
+    Ok(ListCiScheduleRunsOutcome::Listed(listed))
+}
+
+async fn list_ci_schedules_at_in_tx(
     connection: &mut database::ReadConnection<'_>,
     project_public_id: Option<database::types::Uuidv7>,
     at: time::OffsetDateTime,
@@ -139,6 +479,15 @@ pub(crate) async fn list_ci_schedules_at_in_tx(
             Some(project.id)
         },
     };
+    let views = list_views_at_in_tx(connection, project_id, at).await?;
+    Ok(ListCiSchedulesOutcome::Listed(views))
+}
+
+pub(crate) async fn list_views_at_in_tx(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: Option<database::types::ProjectId>,
+    at: time::OffsetDateTime,
+) -> Result<Vec<CiScheduleView>, database::Error> {
     let rows = database::queries::ci_schedules::list_with_projects(connection, project_id).await?;
 
     let current_minute = truncate_to_utc_minute(at);
@@ -150,10 +499,10 @@ pub(crate) async fn list_ci_schedules_at_in_tx(
 
     let mut views = Vec::with_capacity(rows.len());
     for database::queries::ci_schedules::CiScheduleWithProjectRow { schedule, project } in rows {
-        let readiness = if !project.enabled {
-            CiScheduleReadiness::ProjectDisabled
-        } else if project.github_repo_id.is_none() || project.installation_id.is_none() {
-            CiScheduleReadiness::AppNotInstalled
+        let readiness = if let Some(reason) =
+            project_skip_reason(project.enabled, project.github_repo_id, project.installation_id)
+        {
+            CiScheduleReadiness::Blocked(reason)
         } else {
             let key = (schedule.project_id, schedule.ref_name.clone());
             let has_head = if let Some(&known) = branch_heads.get(&key) {
@@ -172,7 +521,9 @@ pub(crate) async fn list_ci_schedules_at_in_tx(
             if has_head {
                 CiScheduleReadiness::Ready
             } else {
-                CiScheduleReadiness::MissingBranchHead
+                CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::MissingBranchHead,
+                )
             }
         };
         let next_run_at = match project_config::CronExpression::parse(&schedule.cron_expression) {
@@ -188,11 +539,14 @@ pub(crate) async fn list_ci_schedules_at_in_tx(
             },
             Err(_) => None,
         };
+        let last_run =
+            database::queries::ci_schedules::find_last_run(connection, &schedule.spec()).await?;
         views.push(CiScheduleView {
             schedule,
             project_public_id: project.public_id,
             project_slug: project.slug,
             next_run_at,
+            last_run,
             readiness,
         });
     }
@@ -204,7 +558,7 @@ pub(crate) async fn list_ci_schedules_at_in_tx(
             .then_with(|| left.schedule.id.cmp(&right.schedule.id))
     });
 
-    Ok(ListCiSchedulesOutcome::Listed(views))
+    Ok(views)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -218,11 +572,9 @@ pub struct CiScheduleTickSummary {
 
 enum DispatchOutcome {
     NotClaimed,
-    ProjectDisabled {
+    Skipped {
         project_slug: database::types::ProjectSlug,
-    },
-    NoHeadSha {
-        project_slug: database::types::ProjectSlug,
+        reason: database::types::CiScheduleSkipReason,
     },
     Answered {
         project_slug: database::types::ProjectSlug,
@@ -318,20 +670,39 @@ async fn dispatch_due_schedule(
     actor: &database::types::GithubActor,
 ) -> Result<DispatchOutcome, database::Error> {
     let schedule_id = schedule.id;
-    let project_id = schedule.project_id;
-    let ref_name = schedule.ref_name.clone();
+    let spec = schedule.spec();
+    let ci_schedule = database::queries::ci_runs::RunCiSchedule {
+        name: schedule.name.clone(),
+        cron_expression: schedule.cron_expression.clone(),
+    };
     let actor = actor.clone();
     pool.write(async move |connection| {
-        let project = database::queries::ci_projects::get_project(connection, project_id).await?;
-        if !project.enabled {
-            return Ok(DispatchOutcome::ProjectDisabled { project_slug: project.slug });
-        }
-
-        let Some(head_sha) =
-            database::queries::ci_schedules::find_branch_head(connection, project.id, &ref_name)
-                .await?
-        else {
-            return Ok(DispatchOutcome::NoHeadSha { project_slug: project.slug });
+        let project =
+            database::queries::ci_projects::get_project(connection, spec.project_id).await?;
+        let blocked =
+            project_skip_reason(project.enabled, project.github_repo_id, project.installation_id);
+        let ready = match blocked {
+            Some(reason) => Err(reason),
+            None => database::queries::ci_schedules::find_branch_head(
+                connection,
+                project.id,
+                &spec.ref_name,
+            )
+            .await?
+            .ok_or(database::types::CiScheduleSkipReason::MissingBranchHead),
+        };
+        let head_sha = match ready {
+            Ok(head_sha) => head_sha,
+            Err(reason) => {
+                database::queries::ci_schedules::record_skipped(
+                    connection,
+                    &spec,
+                    current_minute,
+                    reason,
+                )
+                .await?;
+                return Ok(DispatchOutcome::Skipped { project_slug: project.slug, reason });
+            },
         };
 
         let claimed =
@@ -343,12 +714,24 @@ async fn dispatch_due_schedule(
 
         let input = crate::github::ci_input(
             &project,
-            database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
-            ref_name.clone(),
+            database::queries::ci_runs::RunTrigger::Schedule {
+                base_sha: None,
+                ci_schedule: Some(ci_schedule.clone()),
+            },
+            spec.ref_name.clone(),
             head_sha,
             actor.clone(),
         );
         let answer = database::queries::ci_runs::create_run(connection, &input).await?;
+        if let database::queries::ci_runs::CreateRunOutcome::Created(created) = &answer {
+            database::queries::ci_schedules::record_started(
+                connection,
+                &spec,
+                current_minute,
+                created.run.id,
+            )
+            .await?;
+        }
         Ok(DispatchOutcome::Answered { project_slug: project.slug, answer })
     })
     .await
@@ -361,24 +744,24 @@ fn record_dispatch_outcome(
 ) {
     match outcome {
         DispatchOutcome::NotClaimed => {},
-        DispatchOutcome::ProjectDisabled { project_slug } => {
-            tracing::warn!(
-                schedule_id = *schedule.id,
-                project_id = *schedule.project_id,
-                project = project_slug.as_str(),
-                "skipping due CI schedule for disabled project"
-            );
-            summary.skipped_disabled += 1;
-        },
-        DispatchOutcome::NoHeadSha { project_slug } => {
+        DispatchOutcome::Skipped { project_slug, reason } => {
             tracing::warn!(
                 schedule_id = *schedule.id,
                 project_id = *schedule.project_id,
                 project = project_slug.as_str(),
                 ref_name = schedule.ref_name.as_str(),
-                "skipping due CI schedule without a resolved commit SHA"
+                reason = reason.as_str(),
+                "skipping due CI schedule"
             );
-            summary.skipped_no_head_sha += 1;
+            match reason {
+                database::types::CiScheduleSkipReason::ProjectDisabled
+                | database::types::CiScheduleSkipReason::AppNotInstalled => {
+                    summary.skipped_disabled += 1;
+                },
+                database::types::CiScheduleSkipReason::MissingBranchHead => {
+                    summary.skipped_no_head_sha += 1;
+                },
+            }
         },
         DispatchOutcome::Answered { project_slug, answer } => match answer {
             database::queries::ci_runs::CreateRunOutcome::Created(created) => {
@@ -461,6 +844,10 @@ memory_mib = 256
             time::Date::from_calendar_date(year, month, day).unwrap(),
             time::Time::from_hms(hour, minute, 0).unwrap(),
         )
+    }
+
+    fn text(raw: &str) -> database::types::NonEmptyText {
+        database::types::NonEmptyText::try_from(raw.to_owned()).unwrap()
     }
 
     async fn insert_project(
@@ -780,9 +1167,20 @@ cron = "0 6 * * 1"
             );
 
             for run in page.rows() {
+                let (name, cron) = if run.ref_name.as_str() == "refs/heads/main" {
+                    ("weekly-utc", "0 6 * * 1")
+                } else {
+                    ("ny-release", "0 1 * * 1")
+                };
                 assert_eq!(
                     run.trigger,
-                    database::queries::ci_runs::RecordedRunTrigger::Schedule { base_sha: None }
+                    database::queries::ci_runs::RecordedRunTrigger::Schedule {
+                        base_sha: None,
+                        ci_schedule: Some(database::queries::ci_runs::RunCiSchedule {
+                            name: Some(text(name)),
+                            cron_expression: text(cron),
+                        }),
+                    }
                 );
                 let crate::ci_runs::GetRunOutcome::Found(detail) =
                     crate::ci_runs::get_run(&pool, run.id).await.unwrap()
@@ -913,19 +1311,25 @@ cron = "0 5 * * *"
             assert_eq!(views[2].project_slug.as_str(), "cron-list-disabled");
             assert_eq!(
                 views[2].readiness,
-                crate::ci_schedules::CiScheduleReadiness::ProjectDisabled
+                crate::ci_schedules::CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::ProjectDisabled
+                )
             );
 
             assert_eq!(views[3].project_slug.as_str(), "cron-list-headless");
             assert_eq!(
                 views[3].readiness,
-                crate::ci_schedules::CiScheduleReadiness::MissingBranchHead
+                crate::ci_schedules::CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::MissingBranchHead
+                )
             );
 
             assert_eq!(views[4].project_slug.as_str(), "cron-list-uninstalled");
             assert_eq!(
                 views[4].readiness,
-                crate::ci_schedules::CiScheduleReadiness::AppNotInstalled
+                crate::ci_schedules::CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::AppNotInstalled
+                )
             );
 
             let active_public_id = active.public_id;
@@ -1022,6 +1426,312 @@ cron = "0 5 * * *"
                     views.iter().find(|view| &*view.schedule.cron_expression == cron).unwrap();
                 assert_eq!(view.next_run_at, Some(expected), "{cron} after {at}");
             }
+        }))
+        .await;
+    }
+
+    async fn backdate_schedules(client: &tokio_postgres::Client, date: &str) {
+        client
+            .batch_execute(&format!(
+                "ALTER TABLE ci_schedules DISABLE TRIGGER USER;
+                 UPDATE ci_schedules SET created_at = '{date}T00:00:00Z';
+                 ALTER TABLE ci_schedules ENABLE TRIGGER USER;"
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn list_runs(
+        pool: &database::Pool,
+        window: (time::OffsetDateTime, time::OffsetDateTime),
+        now: time::OffsetDateTime,
+    ) -> Vec<crate::ci_schedules::CiScheduleRuns> {
+        let window = crate::ci_schedules::CiScheduleWindow::new(window.0, window.1).unwrap();
+        let outcome = pool
+            .read(async move |connection| {
+                crate::ci_schedules::list_ci_schedule_runs_at_in_tx(connection, None, window, now)
+                    .await
+            })
+            .await
+            .unwrap();
+        let crate::ci_schedules::ListCiScheduleRunsOutcome::Listed(listed) = outcome else {
+            panic!("expected listed runs");
+        };
+        listed
+    }
+
+    fn described(
+        runs: &crate::ci_schedules::CiScheduleRuns,
+    ) -> Vec<(time::OffsetDateTime, &'static str)> {
+        let crate::ci_schedules::CiScheduleOccurrences::Each(occurrences) = &runs.occurrences
+        else {
+            panic!("{:?} must list each run", runs.name);
+        };
+        occurrences
+            .iter()
+            .map(|occurrence| {
+                let outcome = match &occurrence.outcome {
+                    crate::ci_schedules::CiScheduleRunOutcome::Upcoming => "upcoming",
+                    crate::ci_schedules::CiScheduleRunOutcome::Started(_) => "started",
+                    crate::ci_schedules::CiScheduleRunOutcome::Skipped(reason) => reason.as_str(),
+                    crate::ci_schedules::CiScheduleRunOutcome::Missed => "missed",
+                };
+                (occurrence.scheduled_at, outcome)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_calendar_says_what_became_of_each_run_and_keeps_it_after_the_schedule_goes() {
+        const NIGHTLY: &str =
+            "[[triggers.schedules]]\nname = \"batch-images\"\ncron = \"0 1 * * *\"\n";
+        const WEEKLY: &str =
+            "[[triggers.schedules]]\nname = \"weekly-checks\"\ncron = \"0 3 * * 1\"\n";
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        let (client, connection) =
+            tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        Box::pin(database::within(database::Budget::of(64), async {
+            let project = insert_project(&pool, "cron-calendar", 9601, true).await;
+            let sha = "4444444444444444444444444444444444444444";
+            let sync = async |schedules: &str| {
+                let config = sample_config("cron-calendar", schedules);
+                let synced =
+                    crate::projects::sync_config(&pool, project.slug.clone(), &config).await;
+                assert!(matches!(
+                    synced.unwrap(),
+                    crate::projects::SyncProjectConfigOutcome::Synced { .. }
+                ));
+            };
+            let tick = async |at: time::OffsetDateTime| {
+                crate::ci_schedules::tick_ci_schedules_at(&pool, at).await.unwrap()
+            };
+            sync(&[NIGHTLY, WEEKLY].concat()).await;
+            backdate_schedules(&client, "2026-12-19").await;
+
+            assert_eq!(tick(utc(2026, 12, 20, 1, 0)).await.skipped_no_head_sha, 1);
+            seed_branch_head(&pool, &client, project.id, "refs/heads/main", sha).await;
+            insert_project(&pool, "cron-calendar", 9601, false).await;
+            assert_eq!(tick(utc(2026, 12, 21, 3, 0)).await.skipped_disabled, 1);
+            assert_eq!(tick(utc(2026, 12, 22, 1, 0)).await.skipped_disabled, 1);
+            insert_project(&pool, "cron-calendar", 9601, true).await;
+            assert_eq!(tick(utc(2026, 12, 22, 1, 0)).await.triggered, 1);
+
+            let week = (utc(2026, 12, 18, 0, 0), utc(2026, 12, 29, 0, 0));
+            let listed = list_runs(&pool, week, utc(2026, 12, 25, 1, 1)).await;
+            assert_eq!(listed.len(), 2);
+            assert_eq!(listed[0].name.as_deref(), Some("batch-images"));
+            assert_eq!(listed[0].project_slug.as_str(), "cron-calendar");
+            assert_eq!(
+                described(&listed[0]),
+                [
+                    (utc(2026, 12, 19, 1, 0), "missed"),
+                    (utc(2026, 12, 20, 1, 0), "missing_branch_head"),
+                    (utc(2026, 12, 21, 1, 0), "missed"),
+                    (utc(2026, 12, 22, 1, 0), "started"),
+                    (utc(2026, 12, 23, 1, 0), "missed"),
+                    (utc(2026, 12, 24, 1, 0), "missed"),
+                    (utc(2026, 12, 25, 1, 0), "upcoming"),
+                    (utc(2026, 12, 26, 1, 0), "upcoming"),
+                    (utc(2026, 12, 27, 1, 0), "upcoming"),
+                    (utc(2026, 12, 28, 1, 0), "upcoming"),
+                ]
+            );
+            assert_eq!(listed[1].name.as_deref(), Some("weekly-checks"));
+            assert_eq!(
+                described(&listed[1]),
+                [
+                    (utc(2026, 12, 21, 3, 0), "project_disabled"),
+                    (utc(2026, 12, 28, 3, 0), "upcoming"),
+                ]
+            );
+            let later = list_runs(&pool, week, utc(2026, 12, 25, 1, 2)).await;
+            assert_eq!(described(&later[0])[6], (utc(2026, 12, 25, 1, 0), "missed"));
+
+            let views = pool
+                .read(async move |connection| {
+                    let at = utc(2026, 12, 25, 1, 1);
+                    crate::ci_schedules::list_views_at_in_tx(connection, None, at).await
+                })
+                .await
+                .unwrap();
+            let last_run = views[0].last_run.clone().unwrap();
+            assert_eq!(last_run.scheduled_at, utc(2026, 12, 22, 1, 0));
+            assert_eq!(last_run.schedule_name.as_deref(), Some("batch-images"));
+            assert_eq!(views[1].last_run, None);
+
+            sync(&WEEKLY.replace("weekly-checks", "renamed")).await;
+            let kept = list_runs(&pool, week, utc(2026, 12, 25, 1, 1)).await;
+            assert_eq!(kept.len(), 2);
+            assert_eq!(kept[0].name.as_deref(), Some("renamed"));
+            assert_eq!(kept[1].schedule_public_id, None);
+            assert_eq!(kept[1].name.as_deref(), Some("batch-images"));
+            assert_eq!(
+                described(&kept[1]),
+                [
+                    (utc(2026, 12, 20, 1, 0), "missing_branch_head"),
+                    (utc(2026, 12, 22, 1, 0), "started"),
+                ]
+            );
+
+            sync(&[NIGHTLY, WEEKLY].concat()).await;
+            let views = pool
+                .read(async move |connection| {
+                    let at = utc(2026, 12, 25, 1, 1);
+                    crate::ci_schedules::list_views_at_in_tx(connection, None, at).await
+                })
+                .await
+                .unwrap();
+            let added_again = views
+                .iter()
+                .find(|view| view.schedule.name.as_deref() == Some("batch-images"))
+                .unwrap();
+            assert_eq!(added_again.schedule.last_fired_minute, None);
+            assert_eq!(added_again.last_run.as_ref(), Some(&last_run));
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_calendar_lists_exactly_the_minutes_that_fire_across_clock_changes() {
+        const CRONS: [&str; 5] =
+            ["*/5 * * * *", "30 1 * * *", "30 2 * * *", "0,30 0-3,23 * * *", "15 */6 * * 0"];
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        let crons = CRONS.map(|raw| project_config::CronExpression::parse(raw).unwrap());
+        for (raw_zone, from) in [
+            ("UTC", utc(2026, 12, 24, 23, 0)),
+            ("America/New_York", utc(2026, 3, 8, 0, 0)),
+            ("America/New_York", utc(2026, 11, 1, 0, 0)),
+            ("Asia/Beirut", utc(2026, 10, 24, 12, 0)),
+            ("Australia/Lord_Howe", utc(2026, 4, 4, 3, 0)),
+        ] {
+            let zone = raw_zone.parse::<database::types::IanaTimeZone>().unwrap();
+            let hours = 25;
+            let before = from + time::Duration::hours(hours);
+            let window = crate::ci_schedules::CiScheduleWindow::new(from, before).unwrap();
+            let (listed, fired) = database::within(
+                database::Budget::of(1),
+                pool.read(async move |connection| {
+                    let mut known = crate::ci_schedules::LocalTimes::new();
+                    let mut listed = Vec::new();
+                    for cron in &crons {
+                        let times = crate::ci_schedules::scheduled_times(
+                            connection, cron, &zone, window, &mut known,
+                        )
+                        .await?;
+                        listed.push(times);
+                    }
+                    let mut fired = vec![Vec::new(); crons.len()];
+                    for minute in 0..hours * 60 {
+                        let at = from + time::Duration::minutes(minute);
+                        let local =
+                            crate::ci_schedules::local_time(connection, &zone, at, &mut known)
+                                .await?;
+                        for (cron, times) in crons.iter().zip(&mut fired) {
+                            if cron.matches(
+                                local.minute(),
+                                local.hour(),
+                                local.day(),
+                                u8::from(local.month()),
+                                local.weekday().number_days_from_sunday(),
+                            ) {
+                                times.push(at);
+                            }
+                        }
+                    }
+                    Ok::<_, database::Error>((listed, fired))
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(listed[0].len() > 1, "{raw_zone}");
+            for ((cron, listed), fired) in CRONS.iter().zip(&listed).zip(&fired) {
+                assert_eq!(listed, fired, "{cron} in {raw_zone}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_calendar_window_is_at_least_one_minute_and_at_most_two_weeks() {
+        let new =
+            |before| crate::ci_schedules::CiScheduleWindow::new(utc(2026, 12, 1, 0, 0), before);
+        assert!(new(utc(2026, 12, 1, 0, 1)).is_ok());
+        assert!(new(utc(2026, 12, 15, 0, 0)).is_ok());
+        assert_eq!(
+            new(utc(2026, 12, 1, 0, 0) + time::Duration::seconds(59)),
+            Err(crate::ci_schedules::CiScheduleWindowError::Empty)
+        );
+        assert_eq!(
+            new(utc(2026, 12, 15, 0, 1)),
+            Err(crate::ci_schedules::CiScheduleWindowError::TooLong)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frequent_schedule_is_counted_per_hour_and_five_runs_a_day_are_listed() {
+        const EVERY_FIVE_MINUTES: &str = "*/5 * * * *";
+        const FIVE_A_DAY: &str = "0 0,5,10,15,20 * * *";
+        const SIX_A_DAY: &str = "0 */4 * * *";
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        let (client, connection) =
+            tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        Box::pin(database::within(database::Budget::of(32), async {
+            let project = insert_project(&pool, "cron-often", 9701, true).await;
+            let schedules = [EVERY_FIVE_MINUTES, FIVE_A_DAY, SIX_A_DAY]
+                .map(|cron| {
+                    format!(
+                        "[[triggers.schedules]]\ncron = \"{cron}\"\ntime_zone = \
+                         \"America/New_York\"\n"
+                    )
+                })
+                .concat();
+            let config = sample_config("cron-often", &schedules);
+            let synced = crate::projects::sync_config(&pool, project.slug.clone(), &config).await;
+            assert!(matches!(
+                synced.unwrap(),
+                crate::projects::SyncProjectConfigOutcome::Synced { .. }
+            ));
+            backdate_schedules(&client, "2026-01-01").await;
+            let now = utc(2026, 3, 8, 12, 0);
+            assert_eq!(
+                crate::ci_schedules::tick_ci_schedules_at(&pool, now)
+                    .await
+                    .unwrap()
+                    .skipped_no_head_sha,
+                2
+            );
+
+            let spring = (utc(2026, 3, 1, 0, 0), utc(2026, 3, 15, 0, 0));
+            let listed = list_runs(&pool, spring, now + time::Duration::MINUTE).await;
+            let by_cron = |cron: &str| {
+                let runs = listed.iter().find(|runs| &*runs.spec.cron_expression == cron);
+                runs.unwrap().occurrences.clone()
+            };
+            let crate::ci_schedules::CiScheduleOccurrences::Hourly(hours) =
+                by_cron(EVERY_FIVE_MINUTES)
+            else {
+                panic!("a run every five minutes must be counted per hour");
+            };
+            assert_eq!(hours.len(), 14 * 24);
+            assert!(
+                hours.iter().all(|hour| {
+                    hour.upcoming + hour.started + hour.skipped + hour.missed == 12
+                })
+            );
+            let this_hour = hours.iter().find(|hour| hour.starts_at == now).unwrap();
+            assert_eq!((this_hour.skipped, this_hour.upcoming), (1, 11));
+            assert!(matches!(
+                by_cron(FIVE_A_DAY),
+                crate::ci_schedules::CiScheduleOccurrences::Each(_)
+            ));
+            assert!(matches!(
+                by_cron(SIX_A_DAY),
+                crate::ci_schedules::CiScheduleOccurrences::Hourly(_)
+            ));
         }))
         .await;
     }

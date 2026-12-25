@@ -573,12 +573,17 @@ pub(crate) async fn enqueue_project_config_sync_if_absent(
     enqueue_project_config_sync(connection, project_id, ConfigSyncDedup::AnyLive).await
 }
 
-async fn accepts_additional_push(
+enum LoadedProjectConfig {
+    Loaded(Box<project_config::ProjectConfig>),
+    Missing,
+    Invalid,
+}
+
+async fn load_project_trigger_config(
     connection: &mut database::ReadConnection<'_>,
     project: &database::queries::ci_projects::Project,
-    push: &project_config::PushEvent,
-) -> Result<bool, database::Error> {
-    assert_ne!(push.branch(), Some(&*project.default_branch));
+    repo_url: &str,
+) -> Result<LoadedProjectConfig, database::Error> {
     let config = match project.config_override_toml.as_deref() {
         Some(raw) => project_config::parse_project_override(raw),
         None => Ok(None),
@@ -588,7 +593,7 @@ async fn accepts_additional_push(
             let Some(raw) =
                 database::queries::ci_projects::get_synced_config(connection, project.id).await?
             else {
-                return Ok(push.is_tag());
+                return Ok(LoadedProjectConfig::Missing);
             };
             project_config::parse(&raw)
         },
@@ -596,17 +601,42 @@ async fn accepts_additional_push(
         Err(error) => Err(error),
     };
     let Ok(config) = config else {
-        tracing::warn!(project = project.slug.as_str(), "invalid project config for push triggers");
-        return Ok(false);
+        tracing::warn!(project = project.slug.as_str(), "invalid project config for triggers");
+        return Ok(LoadedProjectConfig::Invalid);
     };
-    if !config.project().matches_github_project(project.slug.as_str(), push.repo_url()) {
+    if !config.project().matches_github_project(project.slug.as_str(), repo_url) {
         tracing::warn!(
             project = project.slug.as_str(),
-            "push trigger config belongs to another project"
+            "trigger config belongs to another project"
         );
-        return Ok(false);
+        return Ok(LoadedProjectConfig::Invalid);
     }
-    Ok(push.matches_ci_triggers(config.triggers()))
+    Ok(LoadedProjectConfig::Loaded(Box::new(config)))
+}
+
+async fn accepts_additional_push(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    push: &project_config::PushEvent,
+) -> Result<bool, database::Error> {
+    assert_ne!(push.branch(), Some(&*project.default_branch));
+    match load_project_trigger_config(connection, project, push.repo_url()).await? {
+        LoadedProjectConfig::Loaded(config) => Ok(push.matches_ci_triggers(config.triggers())),
+        LoadedProjectConfig::Missing => Ok(push.is_tag()),
+        LoadedProjectConfig::Invalid => Ok(false),
+    }
+}
+
+async fn accepts_draft_pull_request(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    pull_request: &project_config::PullRequestEvent,
+) -> Result<bool, database::Error> {
+    assert!(pull_request.is_draft());
+    match load_project_trigger_config(connection, project, pull_request.repo_url()).await? {
+        LoadedProjectConfig::Loaded(config) => Ok(config.triggers().on_draft_pull_request()),
+        LoadedProjectConfig::Missing | LoadedProjectConfig::Invalid => Ok(false),
+    }
 }
 
 #[must_use]
@@ -2910,6 +2940,27 @@ fn pushed_commit(
     Some((commit_sha.parse().ok()?, pusher))
 }
 
+async fn reset_pull_request_priority(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
+    project_id: database::types::ProjectId,
+    number: std::num::NonZeroU64,
+) -> Result<(), database::Error> {
+    let Some(pr_number) = i32::try_from(number.get())
+        .ok()
+        .and_then(|raw| database::types::PositiveInteger::try_from(raw).ok())
+    else {
+        tracing::warn!(
+            delivery_id = delivery_id.as_str(),
+            project_id = *project_id,
+            pr_number = number.get(),
+            "skipped pull request priority reset: invalid pull request number"
+        );
+        return Ok(());
+    };
+    database::queries::ci_runs::clear_pr_human_push(connection, project_id, pr_number).await
+}
+
 async fn evaluate_parsed_webhook_in_tx(
     connection: &mut database::WriteConnection<'_>,
     delivery_id_ref: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
@@ -2963,27 +3014,20 @@ async fn evaluate_parsed_webhook_in_tx(
                     );
                     let repo_matches = u64::try_from(*repo_id) == Ok(reset.repository_id.get())
                         && reset.repo_url.eq_ignore_ascii_case(&expected_repo_url);
-                    if !repo_matches {
-                        tracing::warn!(
-                            delivery_id = delivery_id_ref.as_str(),
-                            project_id = *project.id,
-                            webhook_url = reset.repo_url.as_str(),
-                            "skipped pull request priority reset: repository mismatch"
-                        );
-                    } else if let Ok(raw_number) = i32::try_from(reset.number.get())
-                        && let Ok(pr_number) =
-                            database::types::PositiveInteger::try_from(raw_number)
-                    {
-                        database::queries::ci_runs::clear_pr_human_push(
-                            connection, project.id, pr_number,
+                    if repo_matches {
+                        reset_pull_request_priority(
+                            connection,
+                            delivery_id_ref,
+                            project.id,
+                            reset.number,
                         )
                         .await?;
                     } else {
                         tracing::warn!(
                             delivery_id = delivery_id_ref.as_str(),
                             project_id = *project.id,
-                            pr_number = reset.number.get(),
-                            "skipped pull request priority reset: invalid pull request number"
+                            webhook_url = reset.repo_url.as_str(),
+                            "skipped pull request priority reset: repository mismatch"
                         );
                     }
                 }
@@ -3161,41 +3205,77 @@ async fn evaluate_parsed_webhook_in_tx(
         database::queries::ci_runs::record_commit_push(connection, project.id, &head_sha, pusher)
             .await?;
     }
-    let sync_config = if let project_config::WebhookEvent::Push(push) = event {
-        let branch = push.branch();
-        if branch.is_some()
-            && trust == project_config::TrustCheck::Trusted
-            && let Ok(input) = build_push_run_input(&project, push)
-        {
-            database::queries::mcp_actions::remember_push(connection, repo_id, &input).await?;
-        }
-        let is_default = branch == Some(&*project.default_branch);
-        if !is_default && !accepts_additional_push(connection, &project, push).await? {
-            let reason = if push.is_tag() {
-                "tag excluded by push triggers"
-            } else {
-                "push to a branch other than the default branch"
-            };
-            tracing::info!(
-                delivery_id = delivery_id_ref.as_str(),
-                project = project.slug.as_str(),
-                ref_name = push.ref_name(),
-                reason,
-                "ignored GitHub push"
-            );
-            return Ok(EvaluatedWebhook {
-                outcome: IngestWebhookOutcome::Ignored {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason: reason.to_owned(),
-                },
-                project_slug,
-                superseded_events: Vec::new(),
-                metadata,
-            });
-        }
-        is_default
-    } else {
-        false
+    let sync_config = match event {
+        project_config::WebhookEvent::Push(push) => {
+            let branch = push.branch();
+            if branch.is_some()
+                && trust == project_config::TrustCheck::Trusted
+                && let Ok(input) = build_push_run_input(&project, push)
+            {
+                database::queries::mcp_actions::remember_push(connection, repo_id, &input).await?;
+            }
+            let is_default = branch == Some(&*project.default_branch);
+            if !is_default && !accepts_additional_push(connection, &project, push).await? {
+                let reason = if push.is_tag() {
+                    "tag excluded by push triggers"
+                } else {
+                    "push to a branch other than the default branch"
+                };
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    project = project.slug.as_str(),
+                    ref_name = push.ref_name(),
+                    reason,
+                    "ignored GitHub push"
+                );
+                return Ok(EvaluatedWebhook {
+                    outcome: IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason: reason.to_owned(),
+                    },
+                    project_slug,
+                    superseded_events: Vec::new(),
+                    metadata,
+                });
+            }
+            is_default
+        },
+        project_config::WebhookEvent::PullRequest(pull_request) => {
+            if pull_request.is_draft()
+                && !accepts_draft_pull_request(connection, &project, pull_request).await?
+            {
+                if original.is_none()
+                    && pull_request.action() == project_config::PullRequestAction::Reopened
+                {
+                    reset_pull_request_priority(
+                        connection,
+                        delivery_id_ref,
+                        project.id,
+                        pull_request.number(),
+                    )
+                    .await?;
+                }
+                let reason = project_config::SkipReason::PullRequestDraft.to_string();
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    project = project.slug.as_str(),
+                    pull_request = pull_request.number().get(),
+                    %reason,
+                    "ignored GitHub pull request"
+                );
+                return Ok(EvaluatedWebhook {
+                    outcome: IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    superseded_events: Vec::new(),
+                    metadata,
+                });
+            }
+            false
+        },
+        project_config::WebhookEvent::CheckRerun(_) => false,
     };
 
     if effective_trusted.is_empty() {

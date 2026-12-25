@@ -4638,6 +4638,39 @@ default_labels = ["homelab-2"]
     assert_eq!(bot_after_replayed_human.priority(), crate::proto::RunPriority::Low);
     assert_eq!(bot_after_replayed_human.pr_prior_human_push, None);
 
+    let draft_reopen_sha = "15".repeat(20);
+    let human_opened_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("opened", 15, person, "User", &draft_reopen_sha),
+        )
+        .await,
+    );
+    let human_opened = assert_run_queued(&mut control, human_opened_id).await;
+    assert_eq!(human_opened.priority(), crate::proto::RunPriority::Normal);
+
+    let mut draft_reopen: serde_json::Value =
+        serde_json::from_slice(&pr_event("reopened", 15, person, "User", &draft_reopen_sha))
+            .unwrap();
+    draft_reopen["pull_request"]["draft"] = serde_json::json!(true);
+    let draft_reopened =
+        deliver_webhook(&harness, "pull_request", serde_json::to_vec(&draft_reopen).unwrap()).await;
+    assert_ignored(&draft_reopened);
+    assert_eq!(draft_reopened["reason"], "draft pull request");
+
+    let bot_after_draft_reopen_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 15, bot, "Bot", &"51".repeat(20)),
+        )
+        .await,
+    );
+    let bot_after_draft_reopen = assert_run_queued(&mut control, bot_after_draft_reopen_id).await;
+    assert_eq!(bot_after_draft_reopen.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(bot_after_draft_reopen.pr_prior_human_push, None);
+
     mcp_closer.close();
 }
 
@@ -5221,6 +5254,161 @@ default_branch = \"trunk\"
             );
         }
     }
+}
+
+#[tokio::test]
+async fn draft_pull_requests_require_opt_in_enforce_trust_and_deduplicate_ready_for_review() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let db_project_id = database::types::ProjectId::try_from(project_id).unwrap();
+
+    let draft_pr_body = |action: &str,
+                         number: u64,
+                         head_sha: &str,
+                         draft: bool,
+                         sender: &str,
+                         head_repo_id: i64| {
+        let head_repo = serde_json::json!({
+            "id": head_repo_id,
+            "owner": { "login": sender },
+        });
+        let body = pr_payload(
+            REPO_ID,
+            &head_repo,
+            sender,
+            sender,
+            number,
+            head_sha,
+            "0000000000000000000000000000000000000001",
+        );
+        let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        payload["action"] = serde_json::json!(action);
+        payload["pull_request"]["draft"] = serde_json::json!(draft);
+        payload["pull_request"]["head"]["ref"] = serde_json::json!("feat/draft-opt-in");
+        payload["pull_request"]["base"]["ref"] = serde_json::json!("main");
+        serde_json::to_vec(&payload).unwrap()
+    };
+
+    let sha = |sequence: u64| format!("d4af{sequence:036x}");
+
+    let default_ignored = deliver_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 20, &sha(1), true, "lorenzolfm", REPO_ID),
+    )
+    .await;
+    assert_ignored(&default_ignored);
+    assert_eq!(default_ignored["reason"], "draft pull request");
+
+    let save_synced = |raw: String| {
+        let pool = harness.public_db.clone();
+        async move {
+            let config = database::types::ConfigToml::try_from(raw.as_str()).unwrap();
+            database::within(database::Budget::of(1), async move {
+                pool.write(async |connection| {
+                    database::queries::projects::save_synced_config(
+                        connection,
+                        db_project_id,
+                        &config,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    let base_toml = sample_project_garimpo_toml("garimpo", &["frame"]);
+    save_synced(base_toml.clone()).await;
+    let disabled_ignored = deliver_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 20, &sha(1), true, "lorenzolfm", REPO_ID),
+    )
+    .await;
+    assert_ignored(&disabled_ignored);
+    assert_eq!(disabled_ignored["reason"], "draft pull request");
+
+    let opt_in_toml = base_toml.replace(
+        "on_pull_request = false",
+        "on_pull_request = false\non_draft_pull_request = true",
+    );
+    save_synced(opt_in_toml.clone()).await;
+
+    let draft_opened = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("opened", 20, &sha(2), true, "lorenzolfm", REPO_ID),
+        )
+        .await,
+    );
+    assert_eq!(assert_run_queued(&mut control, draft_opened).await.ref_name, "refs/pull/20/head");
+
+    let draft_synced = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("synchronize", 20, &sha(3), true, "lorenzolfm", REPO_ID),
+        )
+        .await,
+    );
+    assert_eq!(assert_run_queued(&mut control, draft_synced).await.ref_name, "refs/pull/20/head");
+
+    assert_deduplicated(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("ready_for_review", 20, &sha(3), false, "lorenzolfm", REPO_ID),
+        )
+        .await,
+        draft_synced,
+    );
+
+    assert_ignored(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("converted_to_draft", 20, &sha(3), true, "lorenzolfm", REPO_ID),
+        )
+        .await,
+    );
+
+    let (untrusted_status, untrusted_body) = post_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 21, &sha(4), true, "outsider", REPO_ID),
+    )
+    .await;
+    assert_eq!(untrusted_status, http::StatusCode::FORBIDDEN);
+    let untrusted_json: serde_json::Value = serde_json::from_slice(&untrusted_body).unwrap();
+    assert_eq!(untrusted_json["status"], "rejected");
+
+    let (fork_status, fork_body) = post_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 22, &sha(5), true, "lorenzolfm", REPO_ID + 999),
+    )
+    .await;
+    assert_eq!(fork_status, http::StatusCode::FORBIDDEN);
+    let fork_json: serde_json::Value = serde_json::from_slice(&fork_body).unwrap();
+    assert_eq!(fork_json["status"], "rejected");
+
+    let foreign_toml = opt_in_toml.replace("lorenzolfm/garimpo", "other/garimpo");
+    save_synced(foreign_toml).await;
+    let foreign_ignored = deliver_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 23, &sha(6), true, "lorenzolfm", REPO_ID),
+    )
+    .await;
+    assert_ignored(&foreign_ignored);
+    assert_eq!(foreign_ignored["reason"], "draft pull request");
+
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 2);
 }
 
 #[test]
@@ -6541,6 +6729,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         max_attempts: Some(1),
                     },
                 ],
+                run_concurrency: None,
             },
             &bearer,
         ))

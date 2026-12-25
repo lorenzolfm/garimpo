@@ -31,6 +31,7 @@ fn ts(seconds: i64) -> prost_types::Timestamp {
 
 fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::proto::Run {
     garimpo_cli::proto::Run {
+        ci_schedule: None,
         failure_cause: 0,
         id,
         project_id: 7,

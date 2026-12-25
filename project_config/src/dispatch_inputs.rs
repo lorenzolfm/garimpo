@@ -10,7 +10,7 @@ const _: () = assert!(DISPATCH_INPUTS_PAYLOAD_BYTES_MAX > 0);
 const _: () = assert!(DISPATCH_INPUT_NAME_MAX_LEN > 0);
 const _: () = assert!(DISPATCH_INPUT_OPTIONS_MAX > 0);
 
-const RESERVED_ENV_KEYS: [&str; 38] = [
+const RESERVED_ENV_KEYS: [&str; 39] = [
     "GARIMPO_WORKER_TOKEN",
     "GARIMPO_PAIRING_TOKEN",
     "GARIMPO_SANDBOX",
@@ -19,6 +19,7 @@ const RESERVED_ENV_KEYS: [&str; 38] = [
     "GARIMPO_REF",
     "GARIMPO_REF_NAME",
     "GARIMPO_EVENT",
+    "GARIMPO_SCHEDULE",
     "GARIMPO_PR_NUMBER",
     "GARIMPO_RUN_ID",
     "GARIMPO_JOB_ID",
