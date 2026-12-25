@@ -159,7 +159,8 @@ crates than the others together.
 ## Why jobs failed
 
 Each job that failed keeps one cause. The run page and `get_run` in [MCP](mcp.md#get_run) show it with
-the log line that gave it, `garimpo.jobs.completed` has it as the label `failure.cause`, and
+the log line that gave it, also for each earlier attempt that was retried,
+`garimpo.jobs.completed` has it as the label `failure.cause`, and
 `/performance` shows the failed runs of each day by cause.
 
 | Cause | What it means |
@@ -175,6 +176,10 @@ the log line that gave it, `garimpo.jobs.completed` has it as the label `failure
 A run counts once, under the cause of its root: `dependency` only when none of its jobs has another
 cause. When root jobs failed for different causes, the first one in the table counts. A step with
 `allow_failure` never gives the run its cause. A failed run with no cause yet counts as `unknown`.
+
+An `infrastructure` or `network` failure is [retried by itself](worker.md#automatic-retries), so it
+fails the run only when the retries fail too. A wrong pattern can therefore run a failed test again,
+or leave a lost worker without a retry.
 
 The state of a job gives its cause when it says enough: lost, preempted, timed out, crashed, refused
 for a missing secret, or cancelled because of a job it needs. For a job that ended as `failed`,
@@ -203,6 +208,35 @@ GROUP BY failure_line
 ORDER BY count(*) DESC
 LIMIT 20;
 ```
+
+### Runs that a retry saved
+
+`job_retries` has one row for each failed attempt that was retried, with its cause, its worker and
+why it ran again. This counts the runs of the last 3 days that turned green only because of
+[automatic retries](worker.md#automatic-retries), and the runs that still failed on a cause that
+garimpo retries:
+
+```sql
+SELECT
+  count(*) FILTER (WHERE r.state = 'succeeded' AND t.automatic > 0 AND t.manual = 0) AS saved,
+  count(*) FILTER (
+    WHERE run_failure_cause(r.id, r.state) IN ('infrastructure', 'network')
+  ) AS still_failed,
+  count(*) AS finished
+FROM runs AS r
+CROSS JOIN LATERAL (
+  SELECT
+    count(*) FILTER (WHERE a.kind = 'automatic') AS automatic,
+    count(*) FILTER (WHERE a.kind = 'manual') AS manual
+  FROM jobs AS j
+  JOIN job_retries AS a ON a.job_id = j.id
+  WHERE j.run_id = r.id
+) AS t
+WHERE r.finished_at >= now() - interval '3 days';
+```
+
+A run that failed for a retried cause was out of retries, or had a step that isn't safe to run again.
+When the budget or the step was the reason, the summary of the job says so.
 
 ## Fuzz targets
 

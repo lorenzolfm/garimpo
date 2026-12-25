@@ -29,12 +29,16 @@ pub(super) struct PlacementJob {
     pub(super) project_id: crate::types::ProjectId,
     #[diesel(select_expression = crate::schema::runs::priority)]
     pub(super) priority: crate::types::ci::RunPriority,
+    #[diesel(select_expression = crate::schema::runs::trigger_event)]
+    pub(super) trigger_event: crate::types::RunTriggerEvent,
     pub(super) name: crate::types::JobName,
     pub(super) kind: crate::types::JobKind,
     pub(super) required_arch: crate::types::WorkerArch,
     pub(super) required_labels: crate::types::ci::Labels,
     pub(super) attempt: crate::types::NonNegativeSmallint,
     pub(super) lost_on_workers: Option<crate::types::ci::LostWorkers>,
+    pub(super) avoid_worker_id: Option<crate::types::WorkerId>,
+    pub(super) avoid_worker_until: Option<time::OffsetDateTime>,
     pub(super) offered_at: Option<time::OffsetDateTime>,
     pub(super) offered_to_worker_id: Option<crate::types::WorkerId>,
     #[diesel(
@@ -64,6 +68,14 @@ impl PlacementJob {
                 &self.required_labels,
                 false,
             )
+    }
+
+    fn avoided_worker(&self, now: time::OffsetDateTime) -> Option<crate::types::WorkerId> {
+        self.avoid_worker_id.filter(|_| self.avoid_worker_until.is_some_and(|until| now < until))
+    }
+
+    fn prefers_fallback(&self, now: time::OffsetDateTime) -> bool {
+        self.lost_on_workers.is_some() || self.avoided_worker(now).is_some()
     }
 
     fn offer_is_open(&self, now: time::OffsetDateTime) -> bool {
@@ -355,7 +367,10 @@ impl Seat {
             crate::types::JobLeaseLane::NixEval => {
                 self.evals_free > 0
                     && self.rooted_nix_runs
-                        < crate::queries::ci_runs::nix_rooted_runs_limit_sql(job.priority)
+                        < crate::queries::ci_runs::nix_rooted_runs_limit_sql(
+                            job.trigger_event,
+                            job.priority,
+                        )
             },
             crate::types::JobLeaseLane::CachedBuild => self.cached_builds_free > 0,
             crate::types::JobLeaseLane::Batch => false,
@@ -755,8 +770,9 @@ impl Round {
     fn is_able_peer(&self, seat: &Seat, job: &PlacementJob) -> bool {
         assert_ne!(seat.worker.id, self.asker.worker.id);
         let keeps_fallback =
-            !(self.asker.worker.fallback && job.lost_on_workers.is_some()) || seat.worker.fallback;
+            !(self.asker.worker.fallback && job.prefers_fallback(self.now)) || seat.worker.fallback;
         keeps_fallback
+            && job.avoided_worker(self.now) != Some(seat.worker.id)
             && seat.takes_ci_jobs()
             && job.matches(&seat.worker)
             && self.facts.accepts(&seat.worker, job)
@@ -917,7 +933,7 @@ fn names(seats: &[&Seat]) -> String {
 }
 
 fn refusal(worker: &crate::queries::ci_workers::Worker, origin: &CommitOrigin) -> String {
-    let why = match &worker.code_rule {
+    let why = match &*worker.code_rule {
         crate::types::ci::CodeRule::AnyRun => unreachable!("any run is never refused"),
         crate::types::ci::CodeRule::PersonPushed => match origin.pusher {
             crate::types::CommitPusher::Bot => "a bot pushed it".to_owned(),
@@ -1084,7 +1100,11 @@ impl WaitingJob<'_> {
             }
             return Some(with_refusals(format!("not taking jobs: {}", names(&accepting))));
         }
-        if self.job.lost_on_workers.is_some() && running.iter().any(|seat| seat.worker.fallback) {
+        let avoided = self.job.avoided_worker(now);
+        if running.iter().any(|seat| Some(seat.worker.id) != avoided) {
+            running.retain(|seat| Some(seat.worker.id) != avoided);
+        }
+        if self.job.prefers_fallback(now) && running.iter().any(|seat| seat.worker.fallback) {
             running.retain(|seat| seat.worker.fallback);
         }
         if self.lane == crate::types::JobLeaseLane::Batch {

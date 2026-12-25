@@ -1071,6 +1071,16 @@ pub(crate) struct McpJobExpectedSizeOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpJobEarlierAttemptOutput {
+    pub(crate) attempt: i16,
+    pub(crate) failure_cause: String,
+    pub(crate) failure_line: Option<String>,
+    pub(crate) worker_name: String,
+    pub(crate) retry: String,
+    pub(crate) retried_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpJobOutput {
     pub(crate) id: i64,
     pub(crate) public_id: String,
@@ -1087,6 +1097,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) network_failure: bool,
     pub(crate) failure_cause: Option<String>,
     pub(crate) failure_line: Option<String>,
+    pub(crate) earlier_attempts: Vec<McpJobEarlierAttemptOutput>,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -1200,6 +1211,12 @@ pub(crate) struct McpWorkerBudgetOutput {
     pub(crate) memory_floor_mib: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerBudgetLimitOutput {
+    pub(crate) cores_millicores: u32,
+    pub(crate) memory_mib: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
@@ -1216,6 +1233,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) budget: Option<McpWorkerBudgetOutput>,
     pub(crate) supports_budget_leasing: bool,
     pub(crate) owner_budget: Option<String>,
+    pub(crate) budget_limit: Option<McpWorkerBudgetLimitOutput>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -1930,6 +1948,19 @@ fn parse_job_log_request(args: &JobLogArgs) -> Result<features::mcp::JobLogReque
     }
 }
 
+fn map_earlier_attempt(
+    earlier: database::queries::retries::EarlierAttempt,
+) -> McpJobEarlierAttemptOutput {
+    McpJobEarlierAttemptOutput {
+        attempt: *earlier.attempt,
+        failure_cause: earlier.cause.as_str().to_owned(),
+        failure_line: earlier.line.as_deref().map(str::to_owned),
+        worker_name: earlier.worker_name.into_string(),
+        retry: earlier.kind.as_str().to_owned(),
+        retried_at: format_timestamp(earlier.retried_at),
+    }
+}
+
 fn map_run(
     project_public_id: database::types::Uuidv7,
     project_slug: &database::types::ProjectSlug,
@@ -2211,6 +2242,11 @@ async fn execute_json(
                                     .failure_cause
                                     .map(|cause| cause.as_str().to_owned()),
                                 failure_line: item.job.failure_line.as_deref().map(str::to_owned),
+                                earlier_attempts: item
+                                    .earlier_attempts
+                                    .into_iter()
+                                    .map(map_earlier_attempt)
+                                    .collect(),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {
@@ -2418,6 +2454,13 @@ async fn execute_json(
                                 memory_floor_mib: budget.memory_floor_mib_u32(),
                             }
                         });
+                    let budget_limit =
+                        item.worker.budget_limit().map_err(ToolCallError::Database)?.map(|limit| {
+                            McpWorkerBudgetLimitOutput {
+                                cores_millicores: limit.cores_millicores_u32(),
+                                memory_mib: limit.memory_mib_u32(),
+                            }
+                        });
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2432,6 +2475,7 @@ async fn execute_json(
                             .worker
                             .owner_budget
                             .map(|applies| applies.as_str().to_owned()),
+                        budget_limit,
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker

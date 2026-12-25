@@ -33,6 +33,8 @@ import {
   type AnnotationStyle as AnnotationStyleName,
   type DispatchInputSpecView,
   type DispatchInputTypeName,
+  type JobEarlierAttemptView,
+  type JobRetryName,
   type JobView,
   type LogChunkView,
   type LogStreamName,
@@ -70,6 +72,7 @@ import type {
   InsightMetricInput,
   InsightScope,
   Job,
+  JobEarlierAttempt,
   JobLogChunk,
   NewJobInput,
   Project,
@@ -89,11 +92,13 @@ import {
   JobExpectedSizeSource,
   JobKind,
   JobLogStream,
+  JobRetryKind,
   JobState,
   NotificationChannelKind,
   NotificationDeliveryStatus,
   RunCancelReason,
   RunPriority,
+  RunPriorityReason,
   RunSender,
   RunState,
   RunTriggerEvent,
@@ -168,6 +173,31 @@ function runPriority(priority: RunPriority): RunView["priority"] {
   }
 }
 
+function runPriorityReason(reason: RunPriorityReason): RunView["priorityReason"] {
+  switch (reason) {
+    case RunPriorityReason.PUSH:
+      return "push";
+    case RunPriorityReason.PROJECT_SETTING:
+      return "project_setting";
+    case RunPriorityReason.HUMAN_SENDER:
+      return "human_sender";
+    case RunPriorityReason.EARLIER_HUMAN_PUSH:
+      return "earlier_human_push";
+    case RunPriorityReason.BOT_SENDER:
+      return "bot_sender";
+    case RunPriorityReason.STARTED_BY_PERSON:
+      return "started_by_person";
+    case RunPriorityReason.SENDER_TYPE_UNAVAILABLE:
+      return "sender_type_unavailable";
+    case RunPriorityReason.BOT_ACTOR:
+      return "bot_actor";
+    case RunPriorityReason.DEFAULT:
+      return "default";
+    default:
+      return null;
+  }
+}
+
 function durationSeconds(duration: Duration | undefined): number {
   return duration === undefined ? 0 : Number(duration.seconds) + duration.nanos / 1e9;
 }
@@ -216,6 +246,30 @@ function failureCauseName(cause: FailureCause): FailureCauseName | null {
   }
 }
 
+function jobRetryName(retry: JobRetryKind): JobRetryName {
+  switch (retry) {
+    case JobRetryKind.AUTOMATIC:
+      return "automatic";
+    case JobRetryKind.SETTING:
+      return "setting";
+    case JobRetryKind.MANUAL:
+      return "manual";
+    default:
+      throw new InvalidResponseError(`Unknown JobRetryKind: ${String(retry)}`);
+  }
+}
+
+function earlierAttemptView(earlier: JobEarlierAttempt): JobEarlierAttemptView {
+  return {
+    attempt: earlier.attempt,
+    cause: failureCauseName(earlier.cause) ?? "unknown",
+    line: earlier.line ?? null,
+    workerName: earlier.workerName,
+    retry: jobRetryName(earlier.retry),
+    retriedAt: iso(earlier.retriedAt),
+  };
+}
+
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
@@ -226,8 +280,8 @@ export function runView(run: Run): RunView {
     headSha: run.headSha,
     actor: run.actor,
     priority: runPriority(run.priority),
+    priorityReason: runPriorityReason(run.priorityReason),
     prSenderIsBot: run.prSenderIsBot,
-    prPriorHumanPush: run.prPriorHumanPush,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
@@ -340,6 +394,7 @@ export function jobView(job: Job): JobView {
     networkFailure: job.networkFailure,
     failureCause: failureCauseName(job.failureCause),
     failureLine: job.failureLine ?? null,
+    earlierAttempts: (job.earlierAttempts ?? []).map(earlierAttemptView),
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),
@@ -951,6 +1006,13 @@ export function workerView(worker: Worker): WorkerView {
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
     ownerBudget: ownerBudgetName(worker.ownerBudget),
+    budgetLimit:
+      worker.budgetLimit === undefined
+        ? null
+        : {
+            coresMillicores: worker.budgetLimit.coresMillicores,
+            memoryMib: worker.budgetLimit.memoryMib,
+          },
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),

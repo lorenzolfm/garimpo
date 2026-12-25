@@ -59,6 +59,7 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         pr_prior_human_push: None,
         activity: None,
         priority: i32::from(garimpo_cli::proto::RunPriority::Normal),
+        priority_reason: i32::from(garimpo_cli::proto::RunPriorityReason::Default),
         superseded_by_run_id: None,
         public_id: None,
         inputs: std::collections::HashMap::new(),
@@ -72,6 +73,7 @@ fn sample_job(
     exit_code: Option<i32>,
 ) -> garimpo_cli::proto::Job {
     garimpo_cli::proto::Job {
+        earlier_attempts: Vec::new(),
         failure_cause: 0,
         failure_line: None,
         id,

@@ -159,7 +159,7 @@ impl Fleet {
         let database::queries::ci_workers::PairWorkerOutcome::Paired(worker) = paired else {
             return Err(format!("expected paired worker, got {paired:?}").into());
         };
-        assert_eq!(worker.code_rule, *code_rule);
+        assert_eq!(*worker.code_rule, *code_rule);
         Ok(worker.id)
     }
 
@@ -222,7 +222,7 @@ impl Fleet {
     }
 
     async fn heartbeat(&self, worker: database::types::WorkerId, free: Option<Free>) -> TestResult {
-        let report = database::queries::ci_workers::WorkerBudgetReport::Supported;
+        let report = database::queries::ci_workers::WorkerBudgetReport::Supported { limit: None };
         self.heartbeat_with(worker, free, report).await
     }
 

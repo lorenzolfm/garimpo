@@ -64,6 +64,7 @@ message HeartbeatRequest {
   bool supports_budget_leasing = 10;
   optional OwnerBudgetReport owner_budget = 11;
   optional string build = 12;
+  optional WorkerBudgetLimit budget_limit = 13;
 }
 
 message HeartbeatResponse {

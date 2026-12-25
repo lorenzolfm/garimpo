@@ -396,6 +396,7 @@ pub struct DeclaredProject {
     pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub cache_push_branches: crate::types::ci::CachePushBranches,
     pub hold_bot_pull_requests: bool,
+    pub raise_pull_requests: bool,
     pub enabled: bool,
 }
 
@@ -702,6 +703,8 @@ pub async fn reconcile_git_projects(
                     crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                     crate::schema::projects::hold_bot_pull_requests
                         .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
+                    crate::schema::projects::raise_pull_requests
+                        .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
                     crate::schema::projects::updated_at.eq(now),
                 ))
                 .returning(ProjectRow::as_select())
@@ -737,6 +740,8 @@ pub async fn reconcile_git_projects(
                         crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                         crate::schema::projects::hold_bot_pull_requests
                             .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
+                        crate::schema::projects::raise_pull_requests
+                            .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
                         crate::schema::projects::created_at.eq(now),
                         crate::schema::projects::updated_at.eq(now),
                     ))

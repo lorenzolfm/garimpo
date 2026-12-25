@@ -9,12 +9,12 @@ const POLL_GRACE_SECONDS: u32 =
 pub const DEFAULT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const ADAPTIVE_POLL_SCHEDULE: PollSchedule =
     PollSchedule::exponential(DEFAULT_POLL_INTERVAL, std::time::Duration::from_secs(2), 2);
-const POLL_RETRY_SCHEDULE: PollSchedule = PollSchedule::exponential(
+const RETRY_SCHEDULE: PollSchedule = PollSchedule::exponential(
     std::time::Duration::from_secs(1),
     std::time::Duration::from_secs(30),
     2,
 );
-const POLL_OUTAGE_MAX: std::time::Duration = std::time::Duration::from_mins(5);
+const OUTAGE_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 const START_GRACE: std::time::Duration = std::time::Duration::from_secs(1)
     .saturating_mul(runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS);
 const DIR_ENTRIES_MAX: usize = 100_000;
@@ -35,8 +35,8 @@ const _: () = assert!(
 );
 const _: () = assert!(!DEFAULT_POLL_INTERVAL.is_zero());
 const _: () = assert!(
-    POLL_OUTAGE_MAX.as_secs() > runner::k8s_client::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-    "one unanswered status request must leave time to ask again"
+    OUTAGE_MAX.as_secs() > runner::k8s_client::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+    "one unanswered request must leave time to ask again"
 );
 const _: () = assert!(DIR_ENTRIES_MAX > 0);
 const _: () = assert!(LOG_READ_CHUNKS_MAX > 0);
@@ -559,60 +559,77 @@ struct LeasedPollContext<'a> {
     log_offset: &'a mut u64,
 }
 
+struct OutageText {
+    failed: &'static str,
+    recovered: &'static str,
+}
+
+const SUBMIT_OUTAGE: OutageText =
+    OutageText { failed: "can't submit the batch job", recovered: "the batch job is submitted" };
+const STATUS_OUTAGE: OutageText = OutageText {
+    failed: "can't read the batch job's status",
+    recovered: "the batch job's status can be read again",
+};
+const STOP_OUTAGE: OutageText =
+    OutageText { failed: "can't stop the batch job", recovered: "the batch job is stopped" };
+
 #[derive(Debug, Clone, Copy)]
-struct PollOutage {
+struct Outage {
     since: tokio::time::Instant,
     backoff: std::time::Duration,
 }
 
-impl PollOutage {
+impl Outage {
     const fn new(now: tokio::time::Instant) -> Self {
-        Self { since: now, backoff: POLL_RETRY_SCHEDULE.initial }
+        Self { since: now, backoff: RETRY_SCHEDULE.initial }
     }
 
     fn next_wait(&mut self, now: tokio::time::Instant) -> Option<std::time::Duration> {
         assert!(self.since <= now);
-        let left = POLL_OUTAGE_MAX.saturating_sub(now.saturating_duration_since(self.since));
+        let left = OUTAGE_MAX.saturating_sub(now.saturating_duration_since(self.since));
         if left.is_zero() {
             return None;
         }
         let wait = self.backoff.min(left);
-        self.backoff = POLL_RETRY_SCHEDULE.next_interval(self.backoff);
+        self.backoff = RETRY_SCHEDULE.next_interval(self.backoff);
         assert!(!wait.is_zero());
         Some(wait)
     }
 
-    async fn report_start(
-        leased: Option<&LeasedPollContext<'_>>,
-        handle: &runner::JobHandle,
+    async fn wait_after(
+        outage: &mut Option<Self>,
         error: &runner::RunnerError,
-    ) {
-        let limit = crate::job::backoff_text(POLL_OUTAGE_MAX);
-        if let Some(ctx) = leased {
-            let line = format!(
-                "can't read the batch job's status, trying again for up to {limit}: {error}"
-            );
-            ctx.logs.system(&line).await;
-        } else {
-            tracing::warn!(%handle, %error, %limit, "batch job status poll failed, retrying");
+        text: &OutageText,
+        logs: Option<&crate::upload::Sender>,
+        handle: &runner::JobHandle,
+    ) -> Option<std::time::Duration> {
+        assert!(error.is_transient());
+        let now = tokio::time::Instant::now();
+        if outage.is_none() {
+            let limit = crate::job::backoff_text(OUTAGE_MAX);
+            let failed = text.failed;
+            if let Some(logs) = logs {
+                logs.system(&format!("{failed}, trying again for up to {limit}: {error}")).await;
+            } else {
+                tracing::warn!(%handle, %error, %limit, "{failed}, trying again");
+            }
         }
+        outage.get_or_insert(Self::new(now)).next_wait(now)
     }
 
     async fn report_recovery(
         self,
-        leased: Option<&LeasedPollContext<'_>>,
+        text: &OutageText,
+        logs: Option<&crate::upload::Sender>,
         handle: &runner::JobHandle,
-        now: tokio::time::Instant,
     ) {
-        let lasted = std::time::Duration::from_secs(
-            now.saturating_duration_since(self.since).as_secs().max(1),
-        );
+        let lasted = std::time::Duration::from_secs(self.since.elapsed().as_secs().max(1));
         let lasted = crate::job::backoff_text(lasted);
-        if let Some(ctx) = leased {
-            let line = format!("the batch job's status can be read again, after {lasted}");
-            ctx.logs.system(&line).await;
+        let recovered = text.recovered;
+        if let Some(logs) = logs {
+            logs.system(&format!("{recovered}, after {lasted}")).await;
         } else {
-            tracing::warn!(%handle, %lasted, "batch job status poll recovered");
+            tracing::warn!(%handle, %lasted, "{recovered}");
         }
     }
 }
@@ -637,13 +654,84 @@ async fn unless_stopped<T>(
     }
 }
 
+async fn submit_leased<R: runner::Runner>(
+    backend: &R,
+    spec: &runner::RunSpec,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Result<(runner::JobHandle, Option<crate::process::StopCause>), BatchError> {
+    let expected = runner::JobHandle::for_run(spec.run_id);
+    let mut outage: Option<Outage> = None;
+    loop {
+        let error = match backend.submit(spec).await {
+            Ok(handle) => {
+                assert_eq!(handle, expected);
+                break;
+            },
+            Err(runner::RunnerError::AlreadyExists { .. }) if outage.is_some() => break,
+            Err(error) if error.is_transient() && backend.can_repeat_submit() => error,
+            Err(error) => return Err(BatchError::Runner(error)),
+        };
+        let Some(wait) =
+            Outage::wait_after(&mut outage, &error, &SUBMIT_OUTAGE, Some(logs), &expected).await
+        else {
+            return Err(BatchError::Runner(error));
+        };
+        tokio::select! {
+            biased;
+            cause = stopper.wait() => return Ok((expected, Some(cause))),
+            () = tokio::time::sleep(wait) => {},
+        }
+    }
+    if let Some(ended) = outage {
+        ended.report_recovery(&SUBMIT_OUTAGE, Some(logs), &expected).await;
+    }
+    Ok((expected, None))
+}
+
+async fn cancel_timed_out<R: runner::Runner>(
+    backend: &R,
+    handle: &runner::JobHandle,
+    leased: &mut LeasedPollContext<'_>,
+) -> Result<(), runner::RunnerError> {
+    let mut outage: Option<Outage> = None;
+    loop {
+        let error = match backend.cancel(handle).await {
+            Ok(()) => break,
+            Err(error) if error.is_transient() => error,
+            Err(error) => return Err(error),
+        };
+        let Some(wait) =
+            Outage::wait_after(&mut outage, &error, &STOP_OUTAGE, Some(leased.logs), handle).await
+        else {
+            return Err(error);
+        };
+        tokio::select! {
+            biased;
+            _ = leased.stopper.wait_past_deadline() => return Err(error),
+            () = tokio::time::sleep(wait) => {},
+        }
+    }
+    if let Some(ended) = outage {
+        ended.report_recovery(&STOP_OUTAGE, Some(leased.logs), handle).await;
+    }
+    Ok(())
+}
+
 async fn stop_job<R: runner::Runner>(
     backend: &R,
     spec: &runner::RunSpec,
     handle: &runner::JobHandle,
     cause: crate::process::StopCause,
+    leased: Option<&mut LeasedPollContext<'_>>,
 ) -> Result<runner::JobState, BatchError> {
-    if let Err(cancel_error) = backend.cancel(handle).await {
+    let cancelled = match leased {
+        Some(leased) if cause == crate::process::StopCause::TimedOut => {
+            cancel_timed_out(backend, handle, leased).await
+        },
+        _ => backend.cancel(handle).await,
+    };
+    if let Err(cancel_error) = cancelled {
         if spec.kind == runner::RunKind::Mutation {
             return Err(BatchError::Runner(cancel_error));
         }
@@ -671,7 +759,7 @@ async fn poll_until_terminal<R: runner::Runner>(
     let mut current_interval = schedule.initial;
     let mut end = PollEnd::OutOfTime;
     let mut start = StartWatch::Unseen;
-    let mut outage: Option<PollOutage> = None;
+    let mut outage: Option<Outage> = None;
 
     for _ in 0..POLL_ITERATIONS_MAX {
         if outage.is_none()
@@ -697,7 +785,8 @@ async fn poll_until_terminal<R: runner::Runner>(
         let wait = match polled {
             Ok(state) => {
                 if let Some(ended) = outage.take() {
-                    ended.report_recovery(leased.as_ref(), handle, now).await;
+                    let logs = leased.as_ref().map(|ctx| ctx.logs);
+                    ended.report_recovery(&STATUS_OUTAGE, logs, handle).await;
                 }
                 if let Some(block) = start.observe(&state, now) {
                     if let Some(ctx) = leased.as_ref() {
@@ -720,11 +809,11 @@ async fn poll_until_terminal<R: runner::Runner>(
                 wait
             },
             Err(error) if error.is_transient() => {
-                if outage.is_none() {
-                    PollOutage::report_start(leased.as_ref(), handle, &error).await;
-                    start.lose_sight();
-                }
-                let Some(wait) = outage.get_or_insert(PollOutage::new(now)).next_wait(now) else {
+                start.lose_sight();
+                let logs = leased.as_ref().map(|ctx| ctx.logs);
+                let Some(wait) =
+                    Outage::wait_after(&mut outage, &error, &STATUS_OUTAGE, logs, handle).await
+                else {
                     return Err(BatchError::Runner(error));
                 };
                 wait
@@ -747,7 +836,9 @@ async fn poll_until_terminal<R: runner::Runner>(
 
     let (state, stopped_by) = match end {
         PollEnd::Finished(state) => (state, None),
-        PollEnd::Stopped(cause) => (stop_job(backend, spec, handle, cause).await?, Some(cause)),
+        PollEnd::Stopped(cause) => {
+            (stop_job(backend, spec, handle, cause, leased.as_mut()).await?, Some(cause))
+        },
         PollEnd::OutOfTime => {
             backend.cancel(handle).await.map_err(BatchError::Runner)?;
             return Err(BatchError::PollLimitExceeded);
@@ -770,24 +861,22 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     schedule.assert_valid();
     let dirs = prepare_batch_dirs(spec, data_root)?;
 
-    let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
+    let (handle, stopped_early) = submit_leased(backend, spec, logs, stopper).await?;
     let mut log_failures = LogReadFailures::new(handle.clone());
     let mut log_bytes = Vec::new();
     let mut log_offset = 0_u64;
-    let (state, stopped_by) = poll_until_terminal(
-        backend,
-        spec,
-        &handle,
-        schedule,
-        Some(LeasedPollContext {
-            logs,
-            stopper,
-            log_failures: &mut log_failures,
-            log_bytes: &mut log_bytes,
-            log_offset: &mut log_offset,
-        }),
-    )
-    .await?;
+    let mut leased = LeasedPollContext {
+        logs,
+        stopper,
+        log_failures: &mut log_failures,
+        log_bytes: &mut log_bytes,
+        log_offset: &mut log_offset,
+    };
+    let (state, stopped_by) = if let Some(cause) = stopped_early {
+        (stop_job(backend, spec, &handle, cause, Some(&mut leased)).await?, Some(cause))
+    } else {
+        poll_until_terminal(backend, spec, &handle, schedule, Some(leased)).await?
+    };
 
     let abandoned = matches!(
         stopped_by,
@@ -1804,7 +1893,11 @@ mod tests {
         polls: std::sync::Mutex<std::collections::VecDeque<ScriptedPoll>>,
         log_reads: std::sync::Mutex<std::collections::VecDeque<ScriptedLogRead>>,
         poll_times: std::sync::Mutex<Vec<tokio::time::Instant>>,
-        cancelled: std::sync::atomic::AtomicBool,
+        submit_errors: std::sync::Mutex<std::collections::VecDeque<runner::RunnerError>>,
+        submits: std::sync::atomic::AtomicUsize,
+        repeats_submit: bool,
+        cancel_errors: std::sync::Mutex<std::collections::VecDeque<runner::RunnerError>>,
+        cancels: std::sync::atomic::AtomicUsize,
     }
 
     impl ScriptedBatchRunner {
@@ -1813,7 +1906,26 @@ mod tests {
                 polls: std::sync::Mutex::new(std::collections::VecDeque::from(polls)),
                 log_reads: std::sync::Mutex::new(std::collections::VecDeque::from(log_reads)),
                 poll_times: std::sync::Mutex::new(Vec::new()),
-                cancelled: std::sync::atomic::AtomicBool::new(false),
+                submit_errors: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                submits: std::sync::atomic::AtomicUsize::new(0),
+                repeats_submit: true,
+                cancel_errors: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                cancels: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn failing_submits(errors: Vec<runner::RunnerError>) -> Self {
+            Self {
+                submit_errors: std::sync::Mutex::new(std::collections::VecDeque::from(errors)),
+                ..Self::new(Vec::new(), Vec::new())
+            }
+        }
+
+        fn failing_cancels(errors: Vec<runner::RunnerError>) -> Self {
+            let running = std::iter::repeat_with(|| ScriptedPoll::State(runner::JobState::Running));
+            Self {
+                cancel_errors: std::sync::Mutex::new(std::collections::VecDeque::from(errors)),
+                ..Self::new(running.take(1_000).collect(), Vec::new())
             }
         }
     }
@@ -1835,7 +1947,14 @@ mod tests {
             Self: 'async_trait,
         {
             let handle = runner::JobHandle::for_run(spec.run_id);
-            Box::pin(async move { Ok(handle) })
+            Box::pin(async move {
+                self.submits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.submit_errors.lock().unwrap().pop_front().map_or(Ok(handle), Err)
+            })
+        }
+
+        fn can_repeat_submit(&self) -> bool {
+            self.repeats_submit
         }
 
         fn poll<'life0, 'life1, 'async_trait>(
@@ -1881,8 +2000,8 @@ mod tests {
             Self: 'async_trait,
         {
             Box::pin(async move {
-                self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
+                self.cancels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.cancel_errors.lock().unwrap().pop_front().map_or(Ok(()), Err)
             })
         }
 
@@ -1963,16 +2082,26 @@ mod tests {
         log: String,
         elapsed: std::time::Duration,
         polled_after: Vec<std::time::Duration>,
+        submits: usize,
+        cancels: usize,
         cancelled: bool,
     }
 
     async fn run_scripted_polls(
         polls: Vec<ScriptedPoll>,
         deadline_seconds: u32,
+        stopper: crate::process::Stopper,
+    ) -> ScriptedRun {
+        let backend = ScriptedBatchRunner::new(polls, Vec::new());
+        run_scripted_backend(&backend, &sample_spec(deadline_seconds), stopper).await
+    }
+
+    async fn run_scripted_backend(
+        backend: &ScriptedBatchRunner,
+        spec: &runner::RunSpec,
         mut stopper: crate::process::Stopper,
     ) -> ScriptedRun {
         let dir = crate::nix::TempDirGuard::create("garimpo-worker-scripted-polls").unwrap();
-        let backend = ScriptedBatchRunner::new(polls, Vec::new());
         let (logs, mut rx) = crate::upload::channel();
         let drained = tokio::spawn(async move {
             let mut received = Vec::new();
@@ -1983,8 +2112,8 @@ mod tests {
         });
         let started = tokio::time::Instant::now();
         let result = crate::batch::execute_leased_batch_job(
-            &backend,
-            &sample_spec(deadline_seconds),
+            backend,
+            spec,
             dir.path(),
             crate::batch::PollSchedule::fixed(std::time::Duration::from_secs(1)),
             &logs,
@@ -1994,12 +2123,15 @@ mod tests {
         let elapsed = started.elapsed();
         drop(logs);
         let poll_times = backend.poll_times.lock().unwrap().clone();
+        let cancels = backend.cancels.load(std::sync::atomic::Ordering::SeqCst);
         ScriptedRun {
             result,
             log: drained.await.unwrap(),
             elapsed,
             polled_after: poll_times.into_iter().map(|at| at - started).collect(),
-            cancelled: backend.cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            submits: backend.submits.load(std::sync::atomic::Ordering::SeqCst),
+            cancels,
+            cancelled: cancels > 0,
         }
     }
 
@@ -2074,7 +2206,7 @@ mod tests {
         let run = run_scripted_polls(polls, 600, test_stopper()).await;
 
         assert_eq!(run.result.unwrap().state, runner::JobState::Succeeded);
-        assert!(run.elapsed > crate::batch::POLL_OUTAGE_MAX, "{:?}", run.elapsed);
+        assert!(run.elapsed > crate::batch::OUTAGE_MAX, "{:?}", run.elapsed);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2086,7 +2218,7 @@ mod tests {
             "kubernetes api request: timed out after 30s",
         );
         assert_eq!(run.log, POLL_FAILED_LINE);
-        assert_eq!(run.elapsed, crate::batch::POLL_OUTAGE_MAX);
+        assert_eq!(run.elapsed, crate::batch::OUTAGE_MAX);
         assert_eq!(
             run.polled_after,
             [0, 1, 3, 7, 15, 31, 61, 91, 121, 151, 181, 211, 241, 271, 300]
@@ -2098,7 +2230,7 @@ mod tests {
     async fn job_deadline_still_applies_while_polls_fail() {
         let deadline = std::num::NonZeroU32::new(10).unwrap();
         let budget = crate::batch::poll_budget(deadline);
-        assert!(budget < crate::batch::POLL_OUTAGE_MAX);
+        assert!(budget < crate::batch::OUTAGE_MAX);
 
         let run = run_scripted_polls(failing_polls(), deadline.get(), test_stopper()).await;
 
@@ -2162,6 +2294,136 @@ mod tests {
             assert_eq!(run.polled_after.len(), polled);
             assert!(run.cancelled);
         }
+    }
+
+    fn already_exists() -> runner::RunnerError {
+        runner::RunnerError::AlreadyExists { handle: "garimpo-1".to_owned() }
+    }
+
+    const UNANSWERED: &str = "kubernetes api request: timed out after 30s";
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_submit_is_repeated_and_finds_the_job_it_created() {
+        let expected_log = format!(
+            "[garimpo-worker] can't submit the batch job, trying again for up to 5m: \
+             {UNANSWERED}\n\
+             [garimpo-worker] the batch job is submitted, after 3s\n",
+        );
+        for last_answer in [None, Some(already_exists())] {
+            let mut errors = vec![unanswered(), api_error(503, "ServiceUnavailable")];
+            errors.extend(last_answer);
+            let backend = ScriptedBatchRunner::failing_submits(errors);
+            let run = run_scripted_backend(&backend, &sample_spec(400), test_stopper()).await;
+            assert_eq!(run.result.unwrap().state, runner::JobState::Succeeded);
+            assert_eq!(run.log, expected_log);
+            assert_eq!(run.submits, 3);
+            assert!(!run.cancelled);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_is_not_repeated_after_a_refusal_or_on_a_backend_that_cannot() {
+        for error in [already_exists(), api_error(403, "Forbidden")] {
+            let expected = error.to_string();
+            let backend = ScriptedBatchRunner::failing_submits(vec![error]);
+            let run = run_scripted_backend(&backend, &sample_spec(400), test_stopper()).await;
+            assert_eq!(run.result.unwrap_err().to_string(), expected);
+            assert_eq!((run.submits, run.log.as_str()), (1, ""));
+        }
+
+        let backend = ScriptedBatchRunner {
+            repeats_submit: false,
+            ..ScriptedBatchRunner::failing_submits(vec![unanswered()])
+        };
+        let run = run_scripted_backend(&backend, &sample_spec(400), test_stopper()).await;
+        assert_eq!(run.result.unwrap_err().to_string(), UNANSWERED);
+        assert_eq!((run.submits, run.log.as_str()), (1, ""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submits_that_keep_failing_end_at_the_limit_or_when_the_lease_is_lost() {
+        let failing = || std::iter::repeat_with(unanswered).take(1_000).collect();
+
+        let backend = ScriptedBatchRunner::failing_submits(failing());
+        let run = run_scripted_backend(&backend, &sample_spec(400), test_stopper()).await;
+        assert_eq!(run.result.unwrap_err().to_string(), UNANSWERED);
+        assert_eq!(run.elapsed, crate::batch::OUTAGE_MAX);
+
+        let lost_after = std::time::Duration::from_secs(10);
+        let backend = ScriptedBatchRunner::failing_submits(failing());
+        let run =
+            run_scripted_backend(&backend, &sample_spec(400), lease_lost_after(lost_after)).await;
+        let report = run.result.unwrap();
+        assert_eq!(report.state, runner::JobState::Cancelled);
+        assert_eq!(report.stopped_by, Some(crate::process::StopCause::LeaseLost));
+        assert_eq!(run.elapsed, lost_after);
+        assert_eq!(run.cancels, 1);
+        assert_eq!(run.polled_after, Vec::<std::time::Duration>::new());
+    }
+
+    fn mutation_spec() -> runner::RunSpec {
+        runner::RunSpec { kind: runner::RunKind::Mutation, ..sample_spec(3_600) }
+    }
+
+    fn stopper_with_limit(
+        limit: std::time::Duration,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> crate::process::Stopper {
+        crate::process::Stopper::new(shutdown, limit, tokio::spawn(std::future::pending()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_stop_at_the_time_limit_is_repeated_and_keeps_the_results() {
+        let limit = std::time::Duration::from_secs(10);
+        let never = tokio_util::sync::CancellationToken::new();
+
+        let backend = ScriptedBatchRunner::failing_cancels(vec![unanswered(), unanswered()]);
+        let stopper = stopper_with_limit(limit, never.clone());
+        let run = run_scripted_backend(&backend, &mutation_spec(), stopper).await;
+        let report = run.result.unwrap();
+        assert_eq!(report.state, runner::JobState::TimedOut);
+        assert_eq!(report.stopped_by, Some(crate::process::StopCause::TimedOut));
+        assert_eq!(
+            run.log,
+            format!(
+                "[garimpo-worker] can't stop the batch job, trying again for up to 5m: \
+                 {UNANSWERED}\n\
+                 [garimpo-worker] the batch job is stopped, after 3s\n",
+            ),
+        );
+        assert_eq!(run.cancels, 3);
+
+        let failing = std::iter::repeat_with(unanswered).take(1_000).collect();
+        let backend = ScriptedBatchRunner::failing_cancels(failing);
+        let stopper = stopper_with_limit(limit, never);
+        let run = run_scripted_backend(&backend, &mutation_spec(), stopper).await;
+        assert_eq!(run.result.unwrap_err().to_string(), UNANSWERED);
+        assert_eq!(run.elapsed, limit + crate::batch::OUTAGE_MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_is_not_repeated_for_a_lost_lease_or_past_a_shutdown() {
+        let lost_after = std::time::Duration::from_secs(10);
+        let backend = ScriptedBatchRunner::failing_cancels(vec![unanswered()]);
+        let run =
+            run_scripted_backend(&backend, &mutation_spec(), lease_lost_after(lost_after)).await;
+        assert_eq!(run.result.unwrap_err().to_string(), UNANSWERED);
+        assert_eq!((run.cancels, run.elapsed), (1, lost_after));
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let limit = std::time::Duration::from_secs(10);
+        let shutdown_after = std::time::Duration::from_secs(15);
+        let trigger = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(shutdown_after).await;
+            trigger.cancel();
+        });
+        let failing = std::iter::repeat_with(unanswered).take(1_000).collect();
+        let backend = ScriptedBatchRunner::failing_cancels(failing);
+        let stopper = stopper_with_limit(limit, shutdown);
+        let run = run_scripted_backend(&backend, &mutation_spec(), stopper).await;
+        assert_eq!(run.result.unwrap_err().to_string(), UNANSWERED);
+        assert_eq!(run.elapsed, shutdown_after);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2442,7 +2704,7 @@ mod tests {
             "batch job never started: ImagePullBackOff: failed to authorize: 401 Unauthorized",
         );
         assert_eq!(elapsed, std::time::Duration::from_secs(1) + crate::batch::START_GRACE);
-        assert!(backend.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(backend.cancels.load(std::sync::atomic::Ordering::SeqCst), 1);
         let events = lines.json_lines();
         assert_eq!(events.len(), 2, "{events:?}");
         assert_eq!(events[0]["message"], "batch job has not started");
@@ -2473,8 +2735,8 @@ mod tests {
         assert_eq!(report.state, runner::JobState::Succeeded);
         let events = lines.json_lines();
         assert_eq!(events.len(), 2, "{events:?}");
-        assert_eq!(events[0]["message"], "batch job status poll failed, retrying");
-        assert_eq!(events[1]["message"], "batch job status poll recovered");
+        assert_eq!(events[0]["message"], "can't read the batch job's status, trying again");
+        assert_eq!(events[1]["message"], "the batch job's status can be read again");
 
         let deadline_spec = sample_spec(30);
         let deadline_handle = runner::JobHandle::for_run(deadline_spec.run_id);
@@ -2497,7 +2759,7 @@ mod tests {
             deadline_err,
             crate::batch::BatchError::NeverStarted(block) if block.reason() == "DeadlineExceeded"
         ));
-        assert!(deadline_backend.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(deadline_backend.cancels.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

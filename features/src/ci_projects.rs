@@ -71,6 +71,13 @@ impl RawProjectMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawPullRequestPriority {
+    High,
+    Normal,
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawProjectDefaults {
@@ -83,6 +90,7 @@ struct RawProjectDefaults {
     default_labels: Option<Vec<String>>,
     cache: Option<String>,
     hold_bot_pull_requests: Option<bool>,
+    pull_request_priority: Option<RawPullRequestPriority>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -104,6 +112,7 @@ struct RawDeclaredProject {
     #[serde(default)]
     cache_push_branches: Vec<String>,
     hold_bot_pull_requests: Option<bool>,
+    pull_request_priority: Option<RawPullRequestPriority>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -181,6 +190,8 @@ pub fn parse_projects_toml(
         .transpose()?;
     let default_allow_forks = parsed.defaults.allow_forks.unwrap_or(false);
     let default_hold = parsed.defaults.hold_bot_pull_requests.unwrap_or(false);
+    let default_pull_request_priority =
+        parsed.defaults.pull_request_priority.unwrap_or(RawPullRequestPriority::Normal);
     let default_labels = match parsed.defaults.default_labels {
         Some(raw_labels) => database::types::ci::Labels::parse(raw_labels)
             .map_err(|error| invalid_field("defaults.default_labels", error.to_string()))?,
@@ -277,6 +288,8 @@ pub fn parse_projects_toml(
                 |error| invalid_field(format!("{prefix}.cache_push_branches"), error.to_string()),
             )?;
         let enabled = entry.enabled.unwrap_or(true);
+        let pull_request_priority =
+            entry.pull_request_priority.unwrap_or(default_pull_request_priority);
 
         declared.push(database::queries::ci_projects::DeclaredProject {
             slug,
@@ -293,6 +306,7 @@ pub fn parse_projects_toml(
             cache_name,
             cache_push_branches,
             hold_bot_pull_requests: entry.hold_bot_pull_requests.unwrap_or(default_hold),
+            raise_pull_requests: pull_request_priority == RawPullRequestPriority::High,
             enabled,
         });
     }
@@ -841,6 +855,29 @@ enabled = false
             parse("hold_bot_pull_requests = true", "hold_bot_pull_requests = false"),
             [false, true]
         );
+    }
+
+    #[test]
+    fn pull_requests_are_raised_only_where_a_project_asks_for_it() {
+        let parse = |default: &str, first: &str| {
+            let raw = format!(
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n{default}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/homelab\"\ngithub_repo_id = 1\n{first}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 2\n"
+            );
+            crate::ci_projects::parse_projects_toml(&raw)
+                .map(|declared| [0, 1].map(|index| declared.as_slice()[index].raise_pull_requests))
+        };
+        let high = "pull_request_priority = \"high\"";
+        let normal = "pull_request_priority = \"normal\"";
+        assert_eq!(parse("", ""), Ok([false, false]));
+        assert_eq!(parse("", high), Ok([true, false]));
+        assert_eq!(parse(high, ""), Ok([true, true]));
+        assert_eq!(parse(high, normal), Ok([false, true]));
+        for refused in ["\"low\"", "\"High\"", "true"] {
+            let error = parse("", &format!("pull_request_priority = {refused}")).unwrap_err();
+            assert!(matches!(error, crate::ci_projects::ProjectsFileError::Syntax(_)), "{error}");
+        }
     }
 
     #[test]

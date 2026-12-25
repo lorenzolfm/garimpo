@@ -94,6 +94,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
 | `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
+| `[defaults]` | `pull_request_priority` | No | `"normal"` | Default for `pull_request_priority` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -107,6 +108,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
+| `[[projects]]` | `pull_request_priority` | No | `[defaults]` | `"high"` or `"normal"`. Priority of the pull request runs that people start. See [below](#raise-the-priority-of-pull-requests). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -152,6 +154,36 @@ garimpo ignores any other comment, and edits. A newer push from a bot supersedes
 each pull request has at most one. Turning the setting on also holds the pending bot runs of the
 project. Runs that have started continue. Turning it off doesn't start held runs: start them as
 above, or push again.
+
+### Raise the Priority of Pull Requests
+
+With `pull_request_priority = "high"`, the pull request runs that people start in the project get
+`high` priority, the same as pushes. Use it for a project with short checks that unblock other work.
+
+```toml
+[[projects]]
+repo = "lorenzolfm/homelab"
+pull_request_priority = "high"
+```
+
+- It raises each pull request run that would get `normal` priority: a person's push, a bot's push to
+  a pull request that a person has pushed to, and a held run that a person started.
+- Pull requests that only bots have pushed to, scheduled runs, manual runs and pushes keep their
+  priority. A shadow project's runs do too, even when the key is in `[defaults]`.
+- It applies to runs created, or started from held, after the server reads the new file. Other runs
+  keep the priority they have, also when they run again.
+- The run page says `high priority (project setting)`. In the API and in the MCP tools,
+  `priority_reason` is `project_setting`.
+- Jobs of other projects that have waited for more than an hour still get their turn. See
+  [Lease Order](design/002-slots-and-runs.md#lease-order).
+
+The first server version that accepts this key is the merge of
+[#722](https://github.com/lorenzolfm/garimpo/pull/722). An older server refuses to start on
+a key that it doesn't know. Deploy that version first, and add the key to homelab after.
+
+An older server can't read a run that was raised either. Before you roll back to one, remove the key
+and revert the migration `2026-12-25-060000-0000_pull_request_priority`, which sets those runs to
+`normal`.
 
 ---
 
@@ -401,8 +433,8 @@ On a push to `main`, once all deploy gates pass, garimpo's own `deploy` step
 (`ci.toml`, `nix/deploy.sh`) pushes the four images that homelab pins to GHCR (`garimpo`,
 `garimpo-web`, `garimpo-worker` and `garimpo-analyst`) and moves homelab's pins in one pull
 request, with homelab's `image_deploy.py`. The `publish` and `deploy` jobs of
-`.github/workflows/ci.yml` do the same from GitHub. They run on each push to `main` until
-the repository variable `DEPLOY_FROM_GITHUB` is `off`, and after that only when started by hand.
+`.github/workflows/ci.yml` do the same from GitHub, only when [started by
+hand](#when-garimpo-is-broken).
 
 Homelab pins neither `garimpo-fuzz` nor `garimpo-mutants`. The nightly fuzz and mutation runs pull
 their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them once a day.
@@ -412,8 +444,9 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
    move, together. The worker and the analyst move only when their inputs changed since the commit
    homelab pins for them. Homelab's `image_deploy.py` mirrors the worker pin from
-   `apps/garimpo/worker.yaml` to the observer in `apps/github-runner/app.yaml` in the same commit.
-   The observer must match the worker's commit and digest whenever present.
+   `apps/garimpo/worker.yaml` to the observer in `apps/garimpo/nix-daemon.yaml` in the same commit
+   (`apps/github-runner/app.yaml` until lorenzolfm/homelab#2158). The observer must match the
+   worker's commit and digest whenever present.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
@@ -441,8 +474,10 @@ project's Secrets tab, for `refs/heads/main`.
 ### The deploy restarts garimpo
 
 Once the pull request merges, Argo CD replaces the server and, if its pins moved, the worker that
-runs the step. The step can then end as failed or lost although the deploy worked. After the merge
-it only checks homelab again, so nothing is lost:
+runs the step. The step can then end as failed or lost although the deploy worked. Garimpo doesn't
+[run it again by itself](worker.md#automatic-retries), not even when the old worker shuts down
+cleanly, because the step has secrets and doesn't say `safe_to_retry = true`. After the merge it only
+checks homelab again, so nothing is lost:
 
 - **Did it deploy?** Homelab's pins say so. The deploy worked if `garimpo` and `garimpo-web` name the
   commit, or a newer one:
@@ -515,6 +550,39 @@ either image. A failed build or smoke test marks the run as failed.
   that is no branch, so it skips the step. A manual run executes every other step too, as a
   scheduled one does.
 
+### The weekly checks
+
+Two steps check `main` once a week, in the run that the `batch-images` schedule starts on Mondays
+(UTC). On other nights they pass without checking anything, and say so in their summary. A
+manual run of any branch always checks. Pushes and pull requests leave both steps out.
+
+| Step | What it checks | If it fails |
+| --- | --- | --- |
+| `vulnix` | The runtime closures of the services against NVD. It tries three times, 10 minutes apart, if vulnix itself fails, for example because NVD is down or is replacing its archives, which it does daily around 08:15 UTC | Update the package, or list the CVE in `vulnix.toml` |
+| `properties` | The tests on a new random seed, with 2048 cases for each property | Run the command from the log or the step summary in the dev shell, on the same commit |
+
+- `deny` and `npm-audit` run in every run, so also in these.
+- The day is the one on which the run was created. A rerun on Tuesday of Monday's run checks again.
+- `properties` builds the `test` check with other settings. Its Postgres is inside the build, on
+  disk, so Nix removes it however the sweep ends. It doesn't use `dev test` because the worker on
+  homelab-2 has no `/bin/sh`, which Postgres needs to start.
+- `properties` runs only on a worker with the label `big`, which is the desktop. The build needs about
+  10 GiB, but garimpo doesn't count what a step builds, so on homelab-2 it put the sweep beside other
+  builds and the Nix daemon ran out of memory.
+- Every nightly run has the `properties` step, also when it checks nothing. While the desktop is off,
+  no nightly run ends, and garimpo only notifies when a run ends. So until the desktop is back, you
+  also don't hear about a failed scan or a failed push of the nightly images.
+- garimpo doesn't make up for a missed schedule. If it is down at 04:00 UTC on a Monday, nothing
+  checks `main` that week, unless you start a manual run.
+- The deploy never waits for these steps, and `publish-batch-images` doesn't either.
+
+**garimpo reports no scheduled run on GitHub.** A failure reaches you only through a channel on the
+project's **Notifications** page, with the event **Run failed** and the trigger **Schedule**. It also
+covers the nightly images. Without that channel, nobody hears about a failed weekly check.
+
+`.github/workflows/scheduled-checks.yml` still runs `hardening-drift` on GitHub each Monday, because
+it needs a GitHub token. GitHub sends an email when it fails.
+
 ### When garimpo is broken
 
 Neither way out needs garimpo. Start with the revert, which is the fastest.
@@ -541,14 +609,14 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
 **Deploy from GitHub**
 
 1. Cancel garimpo's running `deploy` step, if there is one, so only one side deploys.
-2. Start the workflow. It runs every check, pushes the images and opens the homelab pull request:
+2. Start the workflow. It runs every check, pushes the images and moves homelab's pins:
 
    ```bash
    gh workflow run ci.yml --repo lorenzolfm/garimpo --ref main
    ```
 
-3. It runs on homelab-2's GitHub runner. If that is down too, run `gh variable delete
-   SELF_HOSTED_RUNNER --repo lorenzolfm/garimpo` first, and it runs on GitHub's machines. Set the
-   variable again afterwards.
+3. It runs on GitHub's machines, so homelab-2 can be down. The checks take about an hour if the
+   dependencies or anything in `nix/` changed since the last cached build, and less otherwise. A push
+   to `main` with such a change and a job every five days keep that cache warm.
 
 This needs `HOMELAB_REPO_TOKEN` in the repository's GitHub secrets, so keep it there after the switch.

@@ -57,6 +57,7 @@
     formatRelativeTime,
     formatWorkerBatchLane,
     formatWorkerBudget,
+    formatWorkerBudgetLimit,
     formatWorkerGateLabel,
     formatWorkerHeadroom,
     hasDeployLabel,
@@ -1253,6 +1254,7 @@
         {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
         {@const batchLaneSummary = formatWorkerBatchLane(worker.batchLane)}
         {@const budgetSummary = formatWorkerBudget(worker)}
+        {@const budgetLimitSummary = formatWorkerBudgetLimit(worker.budgetLimit)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1562,6 +1564,9 @@
                 </div>
                 {#if budgetSummary}
                   <div class="text-xs text-fg-secondary">{budgetSummary}</div>
+                {/if}
+                {#if budgetLimitSummary}
+                  <div class="text-xs text-fg-secondary">{budgetLimitSummary}</div>
                 {/if}
                 {#if batchLaneSummary}
                   <div class="text-xs text-fg-secondary">{batchLaneSummary}</div>

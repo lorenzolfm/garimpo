@@ -128,13 +128,17 @@ Fetch one CI run with its jobs, assigned worker names, and artifact metadata.
 | --- | --- | --- | --- |
 | `run_id` | string | yes | Run `public_id` (UUIDv7) or numeric run `id`. |
 
-**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, placement, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, network_failure, failure_cause, failure_line, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, placement, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, network_failure, failure_cause, failure_line, earlier_attempts: [{ attempt, failure_cause, failure_line, worker_name, retry, retried_at }], summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
 
 `network_failure` is `true` if the job [failed only on a network fetch](worker.md#network-failures).
 
 `failure_cause` says [why the job failed](ci-insights.md#why-jobs-failed), and `failure_line` is the
 redacted log line that gave the cause. Both are `null` for a job that didn't fail, and the line also
 for a cause that comes from the job's state.
+
+`earlier_attempts` has the failed attempts that the job was retried after, oldest first. `retry` is
+`automatic` for a retry [because of the cause](worker.md#automatic-retries), `setting` for one that
+`retries` or `max_attempts` allowed, and `manual` for a rerun.
 
 ### `job_log`
 
@@ -167,7 +171,7 @@ List CI workers, hardware capabilities, labels, online status, and active jobs.
 | `after_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_after_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum workers to return. |
 
-**Returns:** `{ workers: [{ id, name, online, status, gate: { kind, reason, since } | null, headroom: { cores_free_millicores, memory_available_mib, root_disk_free_mib, nix_store_disk_free_mib, owner_active, reported_at, age_seconds, stale } | null, budget_leasing, budget: { cores_millicores, memory_mib, max_jobs, memory_floor_mib } | null, owner_budget: "away" | "present" | "suspended" | null, supports_budget_leasing, code_rule, code_projects, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`. When a worker's last headroom report is older than 30 seconds (or the worker is offline/revoked), `stale` is `true` and the resource values read as `null` (unknown, never as free). Older workers that do not report headroom return `headroom: null`.
+**Returns:** `{ workers: [{ id, name, online, status, gate: { kind, reason, since } | null, headroom: { cores_free_millicores, memory_available_mib, root_disk_free_mib, nix_store_disk_free_mib, owner_active, reported_at, age_seconds, stale } | null, budget_leasing, budget: { cores_millicores, memory_mib, max_jobs, memory_floor_mib } | null, owner_budget: "away" | "present" | "suspended" | null, budget_limit: { cores_millicores, memory_mib } | null, supports_budget_leasing, code_rule, code_projects, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`. When a worker's last headroom report is older than 30 seconds (or the worker is offline/revoked), `stale` is `true` and the resource values read as `null` (unknown, never as free). Older workers that do not report headroom return `headroom: null`.
 
 The job lease supplies the [cache upload target](worker.md#binary-cache-uploads). Garimpo [checks access](security-policy.md#garimpo-cache-uploads) on each request.
 
