@@ -386,6 +386,17 @@ async fn measure_target_on_connection(
         )
         .await;
     }
+    if let Some(card) = fingerprint.and_then(suggest::fuzz_trends::TrendCard::of) {
+        return suggest::fuzz_trends::measure(
+            connection,
+            project_id,
+            card,
+            metric,
+            window_start,
+            window_end,
+        )
+        .await;
+    }
     let needs_runs = matches!(
         metric,
         database::types::insights::InsightMetric::RunDurationP50

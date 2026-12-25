@@ -218,9 +218,45 @@ failed, crashed or timed out.
   It names the targets and says how their runs ended. Its metric is the share of runs without work
   across the sampled runs of all enabled targets.
 
+- **Stuck targets** and **slower targets** have one card each per project. See
+  [Stuck and slower targets](#stuck-and-slower-targets).
+
 Follow-up counts runs by the same rules, so a run that only timed out does not look like a crash.
 It reads the project's latest 500 fuzz jobs, so on a busy project it can cover less than the whole
 follow-up window.
+
+### Stuck and slower targets
+
+A project has at most one open card for its stuck targets and one for its slower ones. Each lists
+every such target with its numbers, the worst first. The sweep reads up to 30 finished runs of each
+enabled target, out of the project's latest 500 fuzz jobs, and writes the list again each time. A
+target leaves the card when a later run no longer confirms it, or when someone disables it.
+
+A target is **stuck** when its latest runs all ended with the same number of coverage edges, and at
+least three of them had 10,000 executions or more. A run without a coverage number changes nothing.
+
+A target is **slower** when all of these hold for its latest two or more runs in a row:
+
+- Each ran at most 70% of the usual speed: the median of the three to eight runs before them.
+  Targets that usually do less than 100 executions per second don't count.
+- None reached more coverage edges than those earlier runs did at normal speed. Better seeds reach
+  deeper code, which is slower, and that is what fuzzing is for.
+- Each kept at most 70% of the speed that the project's other targets kept in the same CI run. On a
+  busy machine every target slows down, and none is listed. A project with one target has nothing to
+  compare with, so this rule doesn't apply to it. In other projects, a run of one target alone
+  doesn't count.
+
+Crashed runs end early, so their speed doesn't count. A target that stays slow for more than about
+25 runs leaves the card, because the lower speed is then the usual one.
+
+The metric of both cards is the share of enabled targets that are on the card. Follow-up measures it
+again with the same rules, over the targets that ran in its window.
+
+Dismissing one of these cards also hides the targets that would join it later.
+
+Until [#667](https://github.com/lorenzolfm/garimpo/issues/667), each target had its own cards for a
+stagnant corpus and for a drop in speed. The next sweep closes the ones that nobody started, which
+isn't a dismissal. Started cards keep their issue, their history and their follow-up.
 
 ## Findings of Sentinel
 
@@ -254,9 +290,10 @@ Each applicable sweep checks every unfiled CI suggestion again:
 - It expires when the project's latest complete runs no longer include the check, and no new
   card is raised for that check.
 
-Crash-rate and no-work cards for fuzz targets follow their own rules. They expire when the latest
-finished runs no longer confirm them, and stay open with a note when fewer than three finished runs
-remain to check. A crash-rate card also expires when none of the remaining runs crashed.
+Cards for fuzz targets follow their own rules. They expire when the latest finished runs no longer
+confirm them, and stay open with a note when too few finished runs remain to check: fewer than
+three, or five for the card of slower targets. A crash-rate card also expires when none of the
+remaining runs crashed. The cards of stuck and slower targets expire when no target is left on them.
 
 A card that was filed as a GitHub issue follows the same rules, but it is **resolved** instead of
 expired. It leaves the list when recent runs no longer confirm the problem, and records when and
