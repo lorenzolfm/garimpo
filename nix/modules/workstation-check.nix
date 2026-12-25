@@ -511,14 +511,21 @@ in
         wait_for("two builds", lambda: len(builds()) >= 2)
         assert events("budget")[-1]["applies"] == "away"
         machine.succeed("cp -L $(command -v bash) /tmp/a-game")
-        started = time.monotonic()
         sleep = "${pkgs.coreutils}/bin/sleep"
-        machine.succeed(f"systemd-run --unit=game /tmp/a-game -c '{sleep} 600; true'")
+        started = float(machine.succeed(
+            f"date +%s.%N && systemd-run --unit=game /tmp/a-game -c '{sleep} 600; true'"
+        ))
+        build_procs = f"{SLICE}/garimpo-nix-daemon.service/nix-build-uid-*/cgroup.procs"
+        builds_ended = float(machine.succeed(
+            f"while grep -qs . {build_procs}; do sleep 0.2; done; date +%s.%N", timeout=60
+        ))
         wait_for("no jobs", lambda: running() == [] and builds() == [], 60)
-        took = time.monotonic() - started
+        released = events("released")
+        assert sorted(event["job"] for event in released) == [first, second], released
+        took = max(builds_ended, *(event["at"] for event in released)) - started
         print(f"every job stopped {took:.0f} s after the game started")
         assert took <= 20, took
-        assert not any(event["shed"] for event in events("released")[-2:])
+        assert not any(event["shed"] for event in released), released
         machine.succeed("systemctl stop game.service")
 
     with subtest("the owner pauses for a time, and resumes, without root"):
