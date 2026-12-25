@@ -535,7 +535,7 @@ fn libfuzzer_parses_elo_session_crash_names_and_rejects_malformed() {
 }
 
 #[test]
-fn mutants_parses_outcomes_json_and_diffs_reports_over_time() {
+fn mutants_parses_outcomes_json_and_keys_a_survivor_the_same_in_each_report() {
     let report_v1_json = r#"{
         "outcomes": [
             {
@@ -731,6 +731,10 @@ fn mutants_parses_outcomes_json_and_diffs_reports_over_time() {
     assert_eq!(v2.total(), 3);
     assert_eq!(v2.caught, 1);
     assert_eq!(v2.missed(), 2);
+    assert_eq!(v2.missed_mutants[0].function_name.as_deref(), Some("k_factor"));
+    assert_eq!(v2.missed_mutants[1].function_name.as_deref(), Some("clamp_rating"));
+    assert_ne!(v1.missed_mutants[1].diff, v2.missed_mutants[0].diff);
+    assert_eq!(v1.missed_mutants[1].key(), v2.missed_mutants[0].key());
 
     let failed_baseline = r#"{"outcomes": [{"scenario": "Baseline", "summary": "Failure"}]}"#;
     let baseline = artifacts::mutants::parse_outcomes_json(failed_baseline).unwrap();
