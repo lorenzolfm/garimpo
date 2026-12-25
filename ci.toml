@@ -7,6 +7,11 @@ extra_outputs = [
   "packages.{system}.runnerEntrypoint",
 ]
 
+[inputs.proptest_cases]
+type = "number"
+description = "Base case count of the property sweep (256 to 2147483647)"
+default = 2048
+
 [[steps]]
 name = "deny"
 command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "deny"]
@@ -28,6 +33,29 @@ arch = "x86_64-linux"
 command = [
   "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
   ".#lib.rustBuildsIgnoreCommit.x86_64-linux",
+]
+
+[[steps]]
+name = "vulnix"
+when.event = ["schedule", "workflow_dispatch"]
+arch = "x86_64-linux"
+timeout_secs = 3600
+needs = ["server"]
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "scripts/weekly.sh", "vulnix",
+]
+
+[[steps]]
+name = "properties"
+when.event = ["schedule", "workflow_dispatch"]
+arch = "x86_64-linux"
+labels = ["big"]
+timeout_secs = 7200
+needs = ["test"]
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "scripts/weekly.sh", "properties",
 ]
 
 [[steps]]
@@ -82,6 +110,7 @@ needs = [
   "testPostgres",
   "vulnixWhitelist",
   "webCheck",
+  "weeklyScript",
   "workerDeploy",
   "workerImage",
   "packages.x86_64-linux.axe-core",
@@ -147,6 +176,7 @@ needs = [
   "testPostgres",
   "vulnixWhitelist",
   "webCheck",
+  "weeklyScript",
   "workerDeploy",
   "workerImage",
   "packages.x86_64-linux.axe-core",
