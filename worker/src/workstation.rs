@@ -1,179 +1,5 @@
-pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 pub const AWAY_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
-pub const RESUME_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
-pub const SETTLE_AFTER_SHED: std::time::Duration = std::time::Duration::from_secs(20);
-pub const SHED_AFTER_CHECKS: u8 = 2;
 const PAUSE_FILE_BYTES_MAX: usize = 64;
-const PERCENT_MAX: u32 = 100;
-pub(crate) const LOAD_PERCENT_MAX: u32 = 10_000;
-
-const _: () = assert!(!CHECK_EVERY.is_zero());
-const _: () = assert!(CHECK_EVERY.as_secs() < SETTLE_AFTER_SHED.as_secs());
-const _: () = assert!(SHED_AFTER_CHECKS > 0);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Signal {
-    MemoryAvailable,
-    DiskUsed,
-    CpuStall,
-    MemoryStall,
-    IoStall,
-    Load,
-}
-
-impl Signal {
-    pub const ALL: [Self; 6] = [
-        Self::MemoryAvailable,
-        Self::DiskUsed,
-        Self::CpuStall,
-        Self::MemoryStall,
-        Self::IoStall,
-        Self::Load,
-    ];
-
-    #[must_use]
-    pub const fn flag_name(self) -> &'static str {
-        match self {
-            Self::MemoryAvailable => "memory-available-mib",
-            Self::DiskUsed => "disk-used-percent",
-            Self::CpuStall => "cpu-stall-percent",
-            Self::MemoryStall => "memory-stall-percent",
-            Self::IoStall => "io-stall-percent",
-            Self::Load => "load-percent",
-        }
-    }
-
-    const fn kind(self) -> crate::proto::WorkerGateKind {
-        match self {
-            Self::MemoryAvailable | Self::MemoryStall => crate::proto::WorkerGateKind::Memory,
-            Self::DiskUsed => crate::proto::WorkerGateKind::Disk,
-            Self::CpuStall | Self::IoStall | Self::Load => crate::proto::WorkerGateKind::Pressure,
-        }
-    }
-
-    const fn is_worse_when_low(self) -> bool {
-        matches!(self, Self::MemoryAvailable)
-    }
-
-    const fn value_max(self) -> u32 {
-        match self {
-            Self::MemoryAvailable => crate::options::BUDGET_MEMORY_MIB_MAX,
-            Self::Load => LOAD_PERCENT_MAX,
-            Self::DiskUsed | Self::CpuStall | Self::MemoryStall | Self::IoStall => PERCENT_MAX,
-        }
-    }
-
-    fn describe(self, value: u32, limit: u32) -> String {
-        match self {
-            Self::MemoryAvailable => format!("{value} MiB of memory available, limit {limit} MiB"),
-            Self::DiskUsed => format!("disk {value}% full, limit {limit}%"),
-            Self::CpuStall => {
-                format!("other programs waited for the CPU {value}% of 10 s, limit {limit}%")
-            },
-            Self::MemoryStall => {
-                format!("every task waited for memory {value}% of 10 s, limit {limit}%")
-            },
-            Self::IoStall => format!("every task waited for I/O {value}% of 10 s, limit {limit}%"),
-            Self::Load => format!("load at {value}% of the cores, limit {limit}%"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    hold: u32,
-    shed: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Level {
-    Clear,
-    Near,
-    Hold,
-    Shed,
-}
-
-impl Limits {
-    #[must_use]
-    pub fn try_new(signal: Signal, hold: u32, shed: u32) -> Option<Self> {
-        let ordered = if signal.is_worse_when_low() { shed < hold } else { hold < shed };
-        let in_range = hold > 0 && shed > 0 && hold.max(shed) <= signal.value_max();
-        (ordered && in_range).then_some(Self { hold, shed })
-    }
-
-    #[must_use]
-    pub const fn default_for(signal: Signal) -> Self {
-        let (hold, shed) = match signal {
-            Signal::MemoryAvailable => (4_096, 2_048),
-            Signal::DiskUsed => (80, 85),
-            Signal::CpuStall => (50, 80),
-            Signal::MemoryStall => (5, 10),
-            Signal::IoStall => (20, 40),
-            Signal::Load => (150, 250),
-        };
-        Self { hold, shed }
-    }
-
-    #[must_use]
-    pub const fn hold(self) -> u32 {
-        self.hold
-    }
-
-    #[must_use]
-    pub const fn shed(self) -> u32 {
-        self.shed
-    }
-
-    #[must_use]
-    pub const fn clear(self, signal: Signal) -> u32 {
-        match signal {
-            Signal::MemoryAvailable => self.hold.saturating_add(self.hold / 4),
-            Signal::DiskUsed => self.hold.saturating_sub(2),
-            Signal::CpuStall | Signal::MemoryStall | Signal::IoStall | Signal::Load => {
-                self.hold - self.hold.div_ceil(5)
-            },
-        }
-    }
-
-    fn level(self, signal: Signal, value: u32) -> Level {
-        let reaches = |limit: u32| {
-            if signal.is_worse_when_low() { value < limit } else { value >= limit }
-        };
-        if reaches(self.shed) {
-            Level::Shed
-        } else if reaches(self.hold) {
-            Level::Hold
-        } else if reaches(self.clear(signal)) {
-            Level::Near
-        } else {
-            Level::Clear
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Thresholds(std::collections::BTreeMap<Signal, Limits>);
-
-impl Default for Thresholds {
-    fn default() -> Self {
-        Self(Signal::ALL.map(|signal| (signal, Limits::default_for(signal))).into())
-    }
-}
-
-impl Thresholds {
-    pub fn set(&mut self, signal: Signal, limits: Limits) {
-        self.0.insert(signal, limits);
-        assert_eq!(self.0.len(), Signal::ALL.len());
-    }
-
-    #[must_use]
-    pub fn get(&self, signal: Signal) -> Limits {
-        self.0
-            .get(&signal)
-            .copied()
-            .unwrap_or_else(|| unreachable!("every signal has limits from the start"))
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentBudget {
@@ -185,7 +11,7 @@ pub enum PresentBudget {
 pub struct Config {
     pub away: crate::options::BudgetConfig,
     pub present: PresentBudget,
-    pub thresholds: Thresholds,
+    pub thresholds: crate::pressure::Thresholds,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -297,7 +123,8 @@ impl RunningJobs {
         RunningJobGuard { jobs: self.clone(), key, cancel }
     }
 
-    fn is_stopping_one(&self) -> bool {
+    #[must_use]
+    pub fn is_stopping_one(&self) -> bool {
         self.lock().jobs.values().any(|job| job.cancel.is_cancelled())
     }
 
@@ -322,6 +149,10 @@ impl RunningJobs {
         };
         job.shed(veto);
         true
+    }
+
+    pub(crate) fn shed_one_at_a_time(&self, veto: &crate::gate::GateVeto) -> bool {
+        !self.is_stopping_one() && self.shed_cheapest(veto)
     }
 
     fn shed_larger_than(
@@ -372,15 +203,6 @@ pub enum Presence {
     Present,
 }
 
-pub type Readings = std::collections::BTreeMap<Signal, u32>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Pressure {
-    veto: crate::gate::GateVeto,
-    signal: Signal,
-    clear_since: Option<tokio::time::Instant>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Decision {
     presence: Presence,
@@ -392,21 +214,13 @@ struct Decider {
     config: Config,
     presence: Presence,
     away_since: Option<tokio::time::Instant>,
-    pressure: Option<Pressure>,
-    shed_checks: u8,
-    last_shed: Option<tokio::time::Instant>,
+    pressure: crate::pressure::Watch,
 }
 
 impl Decider {
-    const fn new(config: Config) -> Self {
-        Self {
-            config,
-            presence: Presence::Present,
-            away_since: None,
-            pressure: None,
-            shed_checks: 0,
-            last_shed: None,
-        }
+    fn new(config: Config) -> Self {
+        let pressure = crate::pressure::Watch::new(config.thresholds.clone());
+        Self { config, presence: Presence::Present, away_since: None, pressure }
     }
 
     fn see_owner(&mut self, now: tokio::time::Instant, owner_active: Option<bool>) {
@@ -421,78 +235,23 @@ impl Decider {
         }
     }
 
-    fn see_pressure(
-        &mut self,
-        now: tokio::time::Instant,
-        readings: &Readings,
-        is_stopping_one: bool,
-    ) -> Option<crate::gate::GateVeto> {
-        let worst = readings
-            .iter()
-            .map(|(&signal, &value)| {
-                (self.config.thresholds.get(signal).level(signal, value), signal, value)
-            })
-            .max_by_key(|&(level, signal, _)| (level, std::cmp::Reverse(signal)));
-        let Some((level, signal, value)) = worst else {
-            self.pressure = None;
-            self.shed_checks = 0;
-            return None;
-        };
-        let limits = self.config.thresholds.get(signal);
-        match (level, &mut self.pressure) {
-            (Level::Hold | Level::Shed, Some(pressure)) if pressure.signal == signal => {
-                pressure.clear_since = None;
-            },
-            (Level::Hold | Level::Shed, pressure) => {
-                let reason = signal.describe(value, limits.hold());
-                *pressure = Some(Pressure {
-                    veto: crate::gate::GateVeto { kind: signal.kind(), reason },
-                    signal,
-                    clear_since: None,
-                });
-            },
-            (Level::Near, Some(pressure)) => pressure.clear_since = None,
-            (Level::Clear, Some(pressure)) => {
-                let since = *pressure.clear_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= RESUME_AFTER {
-                    self.pressure = None;
-                }
-            },
-            (Level::Clear | Level::Near, None) => {},
-        }
-        if level != Level::Shed {
-            self.shed_checks = 0;
-            return None;
-        }
-        self.shed_checks = self.shed_checks.saturating_add(1);
-        let settled =
-            self.last_shed.is_none_or(|at| now.saturating_duration_since(at) >= SETTLE_AFTER_SHED);
-        if self.shed_checks < SHED_AFTER_CHECKS || !settled || is_stopping_one {
-            return None;
-        }
-        self.shed_checks = 0;
-        self.last_shed = Some(now);
-        let reason = signal.describe(value, limits.shed());
-        Some(crate::gate::GateVeto { kind: signal.kind(), reason })
-    }
-
     fn step(
         &mut self,
         now: tokio::time::Instant,
         owner_active: Option<bool>,
-        readings: &Readings,
+        readings: &crate::pressure::Readings,
         is_stopping_one: bool,
     ) -> Decision {
         self.see_owner(now, owner_active);
-        let shed_one = self.see_pressure(now, readings, is_stopping_one);
+        let shed_one = self.pressure.see(now, readings, is_stopping_one);
         let suspended = (self.presence == Presence::Present
             && self.config.present == PresentBudget::NoJobs)
             .then(|| crate::gate::GateVeto {
                 kind: crate::proto::WorkerGateKind::Idle,
                 reason: "its owner is using this machine and leaves CI no budget".to_owned(),
             });
-        let pressure = self.pressure.as_ref().map(|pressure| pressure.veto.clone());
-        Decision { presence: self.presence, hold: suspended.or(pressure), shed_one }
+        let hold = suspended.or_else(|| self.pressure.hold());
+        Decision { presence: self.presence, hold, shed_one }
     }
 }
 
@@ -541,7 +300,7 @@ impl Workstation {
         &self,
         now: tokio::time::Instant,
         owner_active: Option<bool>,
-        readings: &Readings,
+        readings: &crate::pressure::Readings,
         gate: &crate::gate::GateController,
         jobs: &RunningJobs,
     ) -> bool {
@@ -555,14 +314,7 @@ impl Workstation {
         if before != decision.presence {
             tracing::info!(presence = ?decision.presence, "the owner's presence changed");
         }
-        let hold_changed = gate.set_hold(decision.hold.clone());
-        if hold_changed {
-            if let Some(veto) = &decision.hold {
-                tracing::warn!(reason = %veto.reason, "taking no new jobs");
-            } else {
-                tracing::info!("taking new jobs again");
-            }
-        }
+        let hold_changed = crate::pressure::apply_hold(gate, decision.hold);
         if decision.presence == Presence::Present {
             let kind = crate::proto::WorkerGateKind::Idle;
             match &self.config.present {
@@ -577,10 +329,8 @@ impl Workstation {
                 },
             }
         }
-        if let Some(veto) = &decision.shed_one
-            && !jobs.is_stopping_one()
-        {
-            jobs.shed_cheapest(veto);
+        if let Some(veto) = &decision.shed_one {
+            jobs.shed_one_at_a_time(veto);
         }
         hold_changed || before != decision.presence
     }
@@ -686,7 +436,7 @@ mod tests {
         crate::workstation::Config {
             away: budget(24, 40_960, 8),
             present,
-            thresholds: crate::workstation::Thresholds::default(),
+            thresholds: crate::pressure::Thresholds::default(),
         }
     }
 
@@ -728,16 +478,16 @@ mod tests {
         fn check(
             &mut self,
             owner_active: Option<bool>,
-            readings: &[(crate::workstation::Signal, u32)],
+            readings: &[(crate::pressure::Signal, u32)],
         ) -> bool {
-            self.now += crate::workstation::CHECK_EVERY;
+            self.now += crate::pressure::CHECK_EVERY;
             let readings = readings.iter().copied().collect();
             self.workstation.apply(self.now, owner_active, &readings, &self.gate, &self.jobs)
         }
 
         fn leave(&mut self) {
             for _ in 0..=12 {
-                self.check(Some(false), &[(crate::workstation::Signal::MemoryAvailable, MIB_FREE)]);
+                self.check(Some(false), &[(crate::pressure::Signal::MemoryAvailable, MIB_FREE)]);
             }
             assert_eq!(self.workstation.presence(), crate::workstation::Presence::Away);
         }
@@ -851,10 +601,10 @@ mod tests {
         let older = machine.run(1, size(2, 4_096));
         tokio::time::advance(std::time::Duration::from_mins(5)).await;
         let newer = machine.run(2, size(2, 4_096));
-        machine.check(Some(false), &[(crate::workstation::Signal::MemoryAvailable, 4_095)]);
+        machine.check(Some(false), &[(crate::pressure::Signal::MemoryAvailable, 4_095)]);
         assert_eq!(machine.hold_kind(), Some(crate::proto::WorkerGateKind::Memory));
         assert!(!is_shed(&newer), "the first step only takes no new job");
-        let low = [(crate::workstation::Signal::MemoryAvailable, 2_047)];
+        let low = [(crate::pressure::Signal::MemoryAvailable, 2_047)];
         machine.check(Some(false), &low);
         assert!(!is_shed(&newer), "one bad reading sheds nothing");
         machine.check(Some(false), &low);
@@ -876,7 +626,7 @@ mod tests {
         let older = machine.run_with_unknown_size(1);
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         let newer = machine.run_with_unknown_size(2);
-        let low = [(crate::workstation::Signal::CpuStall, 80)];
+        let low = [(crate::pressure::Signal::CpuStall, 80)];
         machine.check(Some(false), &low);
         machine.check(Some(false), &low);
         assert!(is_shed(&newer));
@@ -893,31 +643,18 @@ mod tests {
     async fn a_hold_ends_after_a_minute_below_the_clear_line() {
         let mut machine = Machine::new(crate::workstation::PresentBudget::NoJobs);
         machine.leave();
-        machine.check(Some(false), &[(crate::workstation::Signal::DiskUsed, 80)]);
+        machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 80)]);
         assert_eq!(machine.hold_kind(), Some(crate::proto::WorkerGateKind::Disk));
         for _ in 0..20 {
-            machine.check(Some(false), &[(crate::workstation::Signal::DiskUsed, 78)]);
+            machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 78)]);
         }
         assert!(machine.gate.is_vetoed(), "just below the hold line is not clear");
         for _ in 0..12 {
-            machine.check(Some(false), &[(crate::workstation::Signal::DiskUsed, 77)]);
+            machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 77)]);
         }
         assert!(machine.gate.is_vetoed());
-        machine.check(Some(false), &[(crate::workstation::Signal::DiskUsed, 77)]);
+        machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 77)]);
         assert!(!machine.gate.is_vetoed());
-    }
-
-    #[test]
-    fn every_signal_has_ordered_default_limits() {
-        for signal in crate::workstation::Signal::ALL {
-            let limits = crate::workstation::Limits::default_for(signal);
-            let (hold, shed) = (limits.hold(), limits.shed());
-            assert!(crate::workstation::Limits::try_new(signal, hold, shed).is_some());
-            assert!(crate::workstation::Limits::try_new(signal, shed, hold).is_none());
-            assert!(crate::workstation::Limits::try_new(signal, hold, hold).is_none());
-            let clear = limits.clear(signal);
-            assert!(if signal.is_worse_when_low() { clear > hold } else { clear < hold });
-        }
     }
 
     #[test]
