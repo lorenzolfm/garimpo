@@ -83,6 +83,19 @@ enum RunPriority {
   RUN_PRIORITY_LOW = 3;
 }
 
+enum RunPriorityReason {
+  RUN_PRIORITY_REASON_UNSPECIFIED = 0;
+  RUN_PRIORITY_REASON_PUSH = 1;
+  RUN_PRIORITY_REASON_PROJECT_SETTING = 2;
+  RUN_PRIORITY_REASON_HUMAN_SENDER = 3;
+  RUN_PRIORITY_REASON_EARLIER_HUMAN_PUSH = 4;
+  RUN_PRIORITY_REASON_BOT_SENDER = 5;
+  RUN_PRIORITY_REASON_STARTED_BY_PERSON = 6;
+  RUN_PRIORITY_REASON_SENDER_TYPE_UNAVAILABLE = 7;
+  RUN_PRIORITY_REASON_BOT_ACTOR = 8;
+  RUN_PRIORITY_REASON_DEFAULT = 9;
+}
+
 enum RunState {
   RUN_STATE_UNSPECIFIED = 0;
   RUN_STATE_PENDING = 1;
@@ -411,6 +424,7 @@ message Run {
   optional bool pr_prior_human_push = 22;
   RunActivity activity = 23;
   FailureCause failure_cause = 24;
+  RunPriorityReason priority_reason = 25;
 }
 
 message Job {

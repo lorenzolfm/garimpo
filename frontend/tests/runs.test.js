@@ -246,7 +246,7 @@ describe("runs helpers", () => {
 
   it("formats compact priority badges and ranks", () => {
     const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
-      runsLib.runPriorityBadge({ priority, trigger: "manual" });
+      runsLib.runPriorityBadge({ priority, priorityReason: null });
     assert.deepEqual(badge("high"), { tone: "warning", label: "High", title: "high priority" });
     assert.deepEqual(badge("normal"), {
       tone: "neutral",
@@ -418,6 +418,7 @@ describe("runs list page", () => {
       actor: "lorenzolfm",
       state: "failed",
       priority: "normal",
+      priorityReason: "default",
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: "2026-12-13T10:00:02.000Z",
@@ -432,6 +433,7 @@ describe("runs list page", () => {
       actor: "lorenzolfm",
       state: "succeeded",
       priority: "normal",
+      priorityReason: "default",
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:00:01.000Z",
@@ -492,6 +494,7 @@ describe("runs list page", () => {
       projectId: "1",
       trigger: "pull_request",
       priority: "low",
+      priorityReason: "bot_sender",
       prSenderIsBot: true,
       refName: "refs/heads/renovate/rust-1.88",
       headSha: "a4f91c2000000000000000000000000000000000",
@@ -777,6 +780,7 @@ describe("runs list page", () => {
       actor: "dependabot[bot]",
       state: "held",
       priority: "low",
+      priorityReason: "bot_sender",
       prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
@@ -799,6 +803,7 @@ describe("runs list page", () => {
       actor: "dependabot[bot]",
       state: "succeeded",
       priority: "normal",
+      priorityReason: "started_by_person",
       prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
@@ -871,6 +876,16 @@ describe("runs list page", () => {
               id: "418",
               trigger: "push",
               priority: "high",
+              priorityReason: "push",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "417",
+              trigger: "pull_request",
+              priority: "high",
+              priorityReason: "project_setting",
+              prSenderIsBot: false,
               state: "pending",
             },
             {
@@ -878,6 +893,7 @@ describe("runs list page", () => {
               id: "416",
               trigger: "pull_request",
               priority: "normal",
+              priorityReason: "human_sender",
               prSenderIsBot: false,
               state: "pending",
             },
@@ -886,6 +902,7 @@ describe("runs list page", () => {
               id: "415",
               trigger: "pull_request",
               priority: "low",
+              priorityReason: "bot_sender",
               prSenderIsBot: true,
               actor: "dependabot[bot]",
               state: "pending",
@@ -921,6 +938,7 @@ describe("runs list page", () => {
 
     assert.match(body, /<th[^>]*>[\s\S]*?priority[\s\S]*?<\/th>/);
     assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
+    assert.match(body, /title="high priority \(project setting\)"[^>]*>[\s\S]*?High/);
     assert.match(body, /title="normal priority \(human sender\)"[^>]*>[\s\S]*?Normal/);
     assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
     assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
@@ -933,6 +951,7 @@ describe("run detail page", () => {
     projectId: "1",
     trigger: "push",
     priority: "high",
+    priorityReason: /** @type {const} */ ("push"),
     refName: "refs/heads/main",
     headSha: "a1b2c3d4e5f60000000000000000000000000000",
     actor: "lorenzolfm",
@@ -987,32 +1006,24 @@ describe("run detail page", () => {
     assert.doesNotMatch(page("pending"), /action="\?\/release"/);
   });
 
-  it("explains pull request priority using sender type and earlier human pushes", () => {
+  it("says what decided the priority, and nothing when the server gave no reason", () => {
     const label = (
-      /** @type {boolean | undefined} */ prSenderIsBot,
-      /** @type {boolean | undefined} */ prPriorHumanPush = undefined,
-    ) =>
-      runsLib.runPriorityLabel({
-        ...baseRun,
-        trigger: "pull_request",
-        priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
-        prSenderIsBot,
-        prPriorHumanPush,
-      });
-    assert.equal(label(false), "normal priority (human sender)");
-    assert.equal(label(true, true), "normal priority (earlier push by a person)");
-    assert.equal(label(undefined, true), "normal priority (earlier push by a person)");
-    assert.equal(label(true), "low priority (bot sender)");
-    assert.equal(label(undefined), "low priority (sender type unavailable)");
+      /** @type {import("../src/lib/runs").RunPriority} */ priority,
+      /** @type {import("../src/lib/runs").RunPriorityReason | null} */ priorityReason,
+    ) => runsLib.runPriorityLabel({ ...baseRun, priority, priorityReason });
+    assert.equal(label("high", "push"), "high priority (push)");
+    assert.equal(label("high", "project_setting"), "high priority (project setting)");
+    assert.equal(label("normal", "human_sender"), "normal priority (human sender)");
     assert.equal(
-      runsLib.runPriorityLabel({
-        ...baseRun,
-        trigger: "pull_request",
-        priority: "normal",
-        prSenderIsBot: true,
-      }),
-      "normal priority (started by a person)",
+      label("normal", "earlier_human_push"),
+      "normal priority (earlier push by a person)",
     );
+    assert.equal(label("normal", "started_by_person"), "normal priority (started by a person)");
+    assert.equal(label("low", "bot_sender"), "low priority (bot sender)");
+    assert.equal(label("low", "sender_type_unavailable"), "low priority (sender type unavailable)");
+    assert.equal(label("low", "bot_actor"), "low priority");
+    assert.equal(label("normal", "default"), "normal priority");
+    assert.equal(label("normal", null), "normal priority");
 
     const { body } = render(runDetailPage, {
       props: {
@@ -1023,9 +1034,9 @@ describe("run detail page", () => {
             id: "143",
             trigger: "pull_request",
             actor: "example-bot[bot]",
-            priority: "normal",
+            priority: "high",
+            priorityReason: "project_setting",
             prSenderIsBot: true,
-            prPriorHumanPush: true,
           },
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
           workerNames: {},
@@ -1035,7 +1046,7 @@ describe("run detail page", () => {
         },
       },
     });
-    assert.match(body, /normal priority \(earlier push by a person\)/);
+    assert.match(body, /high priority \(project setting\)/);
   });
 
   it("renders worker names, rerun action, escaped markdown summary, and log toolbar", () => {

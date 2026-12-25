@@ -161,6 +161,7 @@ const sampleRun = {
   actor: "lorenzo",
   state: "running",
   priority: "high",
+  priorityReason: "push",
   cancelReason: null,
   createdAt: "2026-12-14T14:22:08.000Z",
   startedAt: "2026-12-14T14:22:10.000Z",
