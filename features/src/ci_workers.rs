@@ -83,6 +83,7 @@ pub enum PairOutcome {
     NameTaken,
     TooManyLabels,
     DeployBudgetUnsupported,
+    BudgetRefused(String),
 }
 
 #[expect(
@@ -172,6 +173,9 @@ pub async fn pair_worker_with_budget(
         },
         database::queries::ci_workers::PairWorkerOutcome::DeployBudgetUnsupported => {
             PairOutcome::DeployBudgetUnsupported
+        },
+        database::queries::ci_workers::PairWorkerOutcome::BudgetRefused(refusal) => {
+            PairOutcome::BudgetRefused(refusal)
         },
     })
 }
@@ -415,6 +419,7 @@ async fn finish_revoke(
         database::queries::ci_workers::RevokeWorkerDetailedOutcome::Revoked {
             worker,
             requeued_jobs,
+            retried_attempts,
             terminated_jobs,
             terminated_runs,
         } => {
@@ -444,8 +449,11 @@ async fn finish_revoke(
                 terminated_runs.iter().map(|terminated_run| terminated_run.run_id).collect();
             crate::notifications::enqueue_runs_notifications(connection, &terminated_run_ids)
                 .await?;
-            let events =
+            let mut events =
                 crate::metrics::resolve_terminated_events(connection, &terminated_jobs).await?;
+            events.extend(
+                crate::metrics::resolve_retried_events(connection, &retried_attempts).await?,
+            );
             let changed = requeued_jobs
                 .into_iter()
                 .chain(terminated_jobs.iter().map(|ended| (ended.run_id, ended.job_name.clone())));

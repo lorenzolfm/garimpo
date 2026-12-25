@@ -55,6 +55,7 @@ const sampleRun = {
   projectId: "1",
   trigger: "push",
   priority: "normal",
+  priorityReason: "default",
   refName: "refs/heads/main",
   headSha: "c50994cb1234567890abcdef1234567890abcdef",
   actor: "lorenzolfm",

@@ -2,9 +2,12 @@
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
   import { navigating } from "$app/state";
+  import CheckNow from "$lib/components/inbox/CheckNow.svelte";
+  import FailingSources from "$lib/components/inbox/FailingSources.svelte";
   import InboxCard from "$lib/components/inbox/InboxCard.svelte";
   import InboxIcon from "$lib/components/inbox/InboxIcon.svelte";
   import InboxRow from "$lib/components/inbox/InboxRow.svelte";
+  import StoppedGroup from "$lib/components/inbox/StoppedGroup.svelte";
   import {
     AlertBanner,
     Button,
@@ -13,8 +16,11 @@
     SelectInput,
     SurfaceCard,
     TextInput,
+    type AlertTone,
   } from "$lib/components/ui";
   import {
+    CHECKED_SOURCES,
+    CHECKS_HREF,
     INBOX_GRADES,
     INBOX_GROUPINGS,
     INBOX_KINDS,
@@ -24,9 +30,13 @@
     SEARCH_MAX_LENGTH,
     inboxHref,
     isFiltered,
+    labelIn,
     nextRowIndex,
     parseInboxQuery,
+    problemsIn,
     rowKey,
+    type CheckResultView,
+    type CheckedSourceName,
   } from "$lib/inbox";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
   import { onMount } from "svelte";
@@ -34,6 +44,16 @@
 
   let { data, form }: PageProps = $props();
 
+  const CHECK_TONES: Record<CheckResultView["outcome"], AlertTone> = {
+    worked: "ok",
+    skipped: "status",
+    failed: "error",
+  };
+  const CHECK_TITLES: Record<CheckResultView["outcome"], (source: CheckedSourceName) => string> = {
+    worked: (source) => `${labelIn(CHECKED_SOURCES, source)} checked`,
+    skipped: (source) => `${labelIn(CHECKED_SOURCES, source)} skipped`,
+    failed: (source) => `${labelIn(CHECKED_SOURCES, source)} failed`,
+  };
   const COLLAPSED_KEY = "inbox-collapsed";
   const CLOCK_MS = 30_000;
 
@@ -59,6 +79,7 @@
     INBOX_KINDS.filter(({ id }) => data.missing.includes(id)).map(({ plural }) => plural),
   );
   const findingsMissing = $derived(data.missing.includes("finding"));
+  const pinned = $derived(problemsIn(data.actNow));
   const openGroup = $derived(query.group === null ? null : (data.groups[0] ?? null));
 
   onMount(() => {
@@ -134,9 +155,12 @@
 <div bind:this={main} class="space-y-6">
   <PageHeader title="Inbox">
     What garimpo found, the most urgent first. You start every change.
-    <a class={link} href="/sentinel">Sentinel</a> and
-    <a class={link} href="/insights">CI insights</a> keep their own pages.
+    {#snippet status()}
+      <CheckNow checks={data.checks} {now} action={`?/check${actionQuery}`} />
+    {/snippet}
   </PageHeader>
+
+  <FailingSources checks={data.checks} />
 
   {#if missing.length > 0}
     <AlertBanner tone="warning" title={`${missing.join(" and ")} didn't load`}>
@@ -152,6 +176,12 @@
     <AlertBanner tone="error">{form.error}</AlertBanner>
   {:else if form && "regraded" in form && form.regraded}
     <AlertBanner tone="ok">{form.regraded}</AlertBanner>
+  {:else if form && "checked" in form && form.checked}
+    {#each form.checked as { source, outcome, text } (source)}
+      <AlertBanner tone={CHECK_TONES[outcome]} title={CHECK_TITLES[outcome](source)}>
+        <p class="wrap-anywhere">{text}</p>
+      </AlertBanner>
+    {/each}
   {/if}
 
   <section aria-labelledby="act-now" class="space-y-2">
@@ -172,9 +202,9 @@
           <InboxRow {row} {now} {gradeAction} isPinned />
         {/each}
       </ul>
-      {#if data.actNowTotal > data.actNow.length}
+      {#if data.actNowTotal > pinned}
         <p class="text-sm text-fg-secondary">
-          Only the {data.actNow.length} that have been open for longest are here.
+          Only the {pinned} that have been open for longest are here.
         </p>
       {/if}
     {:else}
@@ -189,7 +219,8 @@
       </p>
     {:else if data.sentinelPaused}
       <p class="text-sm text-fg-secondary">
-        <a class={link} href="/sentinel">Sentinel is paused</a>, so a new problem doesn't show here.
+        <a class={link} href={CHECKS_HREF}>Sentinel is paused</a>, so a new problem doesn't show
+        here.
       </p>
     {/if}
   </section>
@@ -343,7 +374,7 @@
       <SurfaceCard as="section" ariaLabelledby="empty-inbox" class="space-y-2">
         <h2 id="empty-inbox" class="text-lg font-semibold">
           {#if isFiltered(query) || query.group !== null}
-            Nothing matches
+            {data.stopped.length > 0 ? "Nothing that needs you matches" : "Nothing matches"}
           {:else if missing.length > 0}
             Nothing from the sources that loaded
           {:else if query.tray === "needs-you"}
@@ -372,10 +403,18 @@
           {:else if query.tray === "snoozed"}
             A finding that you snooze waits here until its time is up.
           {:else}
-            What was fixed, dismissed or muted ends here.
+            What was fixed, dismissed or muted ends here. You can unmute a finding on its page.
           {/if}
         </p>
       </SurfaceCard>
+    {/if}
+    {#if data.stopped.length > 0}
+      <StoppedGroup
+        rows={data.stopped}
+        total={data.stoppedTotal}
+        {now}
+        allHref={inboxHref(query, { tray: "done", state: "stopped" })}
+      />
     {/if}
   </div>
 </div>

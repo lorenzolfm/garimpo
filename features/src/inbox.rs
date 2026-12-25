@@ -1,15 +1,18 @@
 pub mod deeds;
 pub mod detail;
 pub mod item;
+pub(crate) mod past;
+pub mod problem;
 pub(crate) mod sources;
 pub mod view;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Inbox {
-    pub view: view::View,
+pub struct Inbox<V> {
+    pub view: V,
     pub missing: Vec<item::Kind>,
     pub is_cut: bool,
     pub paused: bool,
+    pub checks: Vec<crate::checks::SourceCheck>,
 }
 
 struct Everything {
@@ -48,45 +51,111 @@ fn put_together(
     }
 }
 
-async fn load(pool: &database::Pool) -> Result<(Everything, bool), database::Error> {
-    let findings = pool.read(async move |connection| {
-        let paused = database::queries::sentinel::control(connection).await?.paused();
-        Ok((sources::findings(connection).await?, paused))
-    });
+async fn load(pool: &database::Pool) -> Result<Everything, database::Error> {
+    let findings = pool.read(async move |connection| sources::findings(connection).await);
     let insights = pool.read(async move |connection| sources::insights(connection).await);
     let suggestions = pool.read(async move |connection| sources::suggestions(connection).await);
     let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
-    let paused = findings.as_ref().is_ok_and(|(_, paused)| *paused);
-    let everything = put_together([
-        (item::Kind::Finding, findings.map(|(loaded, _)| loaded)),
+    put_together([
+        (item::Kind::Finding, findings),
         (item::Kind::Insight, insights),
         (item::Kind::Suggestion, suggestions),
-    ])?;
-    Ok((everything, paused))
+    ])
 }
 
-pub async fn inbox(pool: &database::Pool, query: &view::Query) -> Result<Inbox, database::Error> {
-    let (everything, paused) = load(pool).await?;
+async fn load_with_checks(
+    pool: &database::Pool,
+) -> Result<(Everything, bool, Vec<crate::checks::SourceCheck>), database::Error> {
+    let around = pool.read(async move |connection| {
+        let paused = database::queries::sentinel::control(connection).await?.paused();
+        Ok((paused, database::queries::source_checks::list(connection).await?))
+    });
+    let (everything, around) = tokio::join!(load(pool), around);
+    let (everything, (paused, checks)) = (everything?, around?);
+    Ok((everything, paused, checks))
+}
+
+pub async fn inbox(
+    pool: &database::Pool,
+    query: &view::Query,
+) -> Result<Inbox<view::View>, database::Error> {
+    let (everything, paused, checks) = load_with_checks(pool).await?;
     let rows = view::rows(everything.items);
     Ok(Inbox {
         view: view::view(&rows, query, everything.read_at),
         missing: everything.missing,
         is_cut: everything.is_cut,
         paused,
+        checks,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub tray: item::Tray,
+    pub project: Option<crate::mcp::ProjectFilter>,
+    pub kind: Option<item::Kind>,
+    pub grade: Option<sentinel::grade::Grade>,
+    pub state: Option<item::State>,
+    pub skip: usize,
+    pub take: std::num::NonZeroUsize,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListOutcome {
+    Listed(Box<Inbox<view::Listed>>),
+    ProjectNotFound,
+}
+
+async fn slug_of(
+    pool: &database::Pool,
+    rows: &[view::Row],
+    asked: crate::mcp::ProjectFilter,
+) -> Result<Option<String>, database::Error> {
+    if let crate::mcp::ProjectFilter::Slug(slug) = &asked
+        && let Some(shown) = view::projects(rows).into_iter().find(|shown| *shown == slug.as_str())
+    {
+        return Ok(Some(shown.clone()));
+    }
+    let project = pool
+        .read(async move |connection| crate::mcp::resolve_project_filter(connection, &asked).await)
+        .await?;
+    Ok(project.map(|project| project.slug.into_string()))
+}
+
+pub async fn list(pool: &database::Pool, asked: Asked) -> Result<ListOutcome, database::Error> {
+    let Asked { tray, project, kind, grade, state, skip, take } = asked;
+    let (everything, paused, checks) = load_with_checks(pool).await?;
+    let rows = view::rows(everything.items);
+    let project = match project {
+        Some(project) => match slug_of(pool, &rows, project).await? {
+            Some(slug) => Some(slug),
+            None => return Ok(ListOutcome::ProjectNotFound),
+        },
+        None => None,
+    };
+    let filter = view::Filter { search: String::new(), project, kind, grade, state };
+    Ok(ListOutcome::Listed(Box::new(Inbox {
+        view: view::list(&rows, &view::Listing { tray, filter, skip, take }),
+        missing: everything.missing,
+        is_cut: everything.is_cut,
+        paused,
+        checks,
+    })))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActNow {
-    pub rows: u32,
+    pub problems: u32,
     pub is_partial: bool,
 }
 
 pub async fn count_act_now(pool: &database::Pool) -> Result<ActNow, database::Error> {
-    let (everything, _) = load(pool).await?;
+    let everything = load(pool).await?;
     let rows = view::rows(everything.items);
     Ok(ActNow {
-        rows: u32::try_from(view::act_now(&rows).len()).unwrap_or(u32::MAX),
+        problems: view::count_problems(view::act_now(&rows)),
         is_partial: !everything.missing.is_empty(),
     })
 }
@@ -105,10 +174,11 @@ async fn find(
     Ok(match id {
         item::ItemId::Finding(fingerprint) => {
             match database::queries::sentinel::get_finding(connection, fingerprint).await? {
-                Some(row) => Some((
-                    database::queries::inbox::Item::Finding(fingerprint.clone()),
-                    sources::finding_items(connection, vec![row]).await?,
-                )),
+                Some(row) => {
+                    let mut items = sources::finding_items(connection, vec![row]).await?;
+                    items.extend(sources::copies_of(connection, fingerprint).await?);
+                    Some((database::queries::inbox::Item::Finding(fingerprint.clone()), items))
+                },
                 None => None,
             }
         },
@@ -122,6 +192,10 @@ async fn find(
                     database::queries::sentinel::get_finding(connection, &fingerprint).await?
             {
                 items.extend(sources::finding_items(connection, vec![row]).await?);
+                let copies = sources::copies_of(connection, &fingerprint).await?;
+                items.extend(
+                    copies.into_iter().filter(|copy| copy.id != item::ItemId::Insight(*id)),
+                );
             }
             Some((database::queries::inbox::Item::Insight(*id), items))
         },

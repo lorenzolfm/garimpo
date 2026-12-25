@@ -33,8 +33,8 @@ The shape comes from Stitch Loop. What garimpo keeps, changes and leaves out:
 
 | Part | What it does | What happens to it |
 | --- | --- | --- |
-| Sentinel ([007](007-sentinel.md)) | Fixed rules over telemetry, with its own ledger and policy for GitHub issues | Unchanged. The inbox lists its findings |
-| CI insights ([#156](https://github.com/lorenzolfm/garimpo/issues/156)) | Fixed rules over CI timings, measured again after the issue closes | Unchanged. The inbox lists them, and a loop may read them |
+| Sentinel ([007](007-sentinel.md)) | Fixed rules over telemetry, with its own ledger and policy for GitHub issues | Its rules stay. The inbox is the only page that lists its findings |
+| CI insights ([#156](https://github.com/lorenzolfm/garimpo/issues/156)) | Fixed rules over CI timings, measured again after the issue closes | Its rules stay. The inbox is the only page that lists them, and a loop may read them |
 | Analyst ([#250](https://github.com/lorenzolfm/garimpo/issues/250)) | An agent under a lease, with a read-only token, whose answers are verified | Reused. A loop run is a third kind of analysis |
 
 Sentinel and CI insights keep their own tables. They come from rules, repeat, and are deduplicated by
@@ -189,10 +189,16 @@ Start needs an admin session and is written to the audit log, like handing off a
 
 ## The Inbox
 
-`/inbox` is the one list of what garimpo found: Sentinel findings, CI insights and the suggestions of
+`/inbox` is the only list of what garimpo found: Sentinel findings, CI insights and the suggestions of
 loops. Each kind keeps its own table, its own actions and its own policy for filing issues. The inbox
 only reads them, grades them and groups them. A row opens [the item's page](#one-page-for-each-item),
 and nothing is filed from the list.
+
+What isn't a list of problems is on [the checks page](#check-now): the last sweeps, what Sentinel
+decided and why, its budgets, and Learning.
+
+An agent reads the same rows and items over MCP with [`list_inbox` and
+`get_inbox_item`](../mcp.md#list_inbox). It can't start, archive, snooze or grade anything.
 
 ### Trays
 
@@ -204,11 +210,56 @@ and nothing is filed from the list.
 | **Snoozed** | Snoozed | | |
 | **Done** | Fixed, muted, closed, or stopped by itself | Fixed, resolved, measured or dismissed | Fixed, reflected or dismissed |
 
-A held finding that nobody acted on, and that Sentinel hasn't seen for 24 hours, stopped by itself.
+An insight that stopped being true before anyone started it says **Stopped by itself**, with the
+reason. Only a person's answer says **Dismissed**.
 
-An insight that repeats a finding follows that finding until it has an issue of its own: it takes the
-finding's tray and grade, and shows inside the finding's row. So muting a finding also takes its
-insight out of the way, and changing the grade of either changes the finding's.
+A muted finding is in **Done**, and the state filter finds it. **Unmute** on its page puts it back: it
+is held until the next sweep decides what to do with it. A finding that `sentinel.toml` or an accepted
+change mutes has no such button, because the rule would mute it again. The page says which one it is.
+
+### Stopped on Its Own
+
+A finding that [stopped](007-sentinel.md#a-finding-that-stops) before anyone acted leaves **Needs you**
+and the number in the navigation, and goes to **Done** as **Stopped by itself**. For a day it is also in
+**Stopped on its own**, a closed group at the end of **Needs you**, with when it started and when it
+stopped. So an incident at night isn't lost, and doesn't hide what still needs you. The search and the
+filters apply to the group too.
+
+**A finding that keeps coming back stays in the list.** It came back when Sentinel saw it again after it
+had stopped. Its row and its page say how often that was in the last 7 days. With 2 times or more it
+stays in **Needs you** when it stops, held with the reason "it stopped for now, but it keeps coming
+back". Its suggestion is withdrawn like any other, and a person can still press **Start**. It leaves
+the list once fewer than 2 of those times are in the last 7 days.
+
+A finding that came back a day or more after its issue was closed as completed follows the same rules.
+Until it stops, it stays in the list. The weekly digest never comes back, and a finding that a rule
+mutes stays in **Done**, however often it comes back.
+
+### One Problem, One Item
+
+A **problem** is one finding, one insight or one suggestion. The number on each tray, the numbers of a
+group, "4 together" and the number in the navigation all count problems, and each problem once.
+
+Until [#650](https://github.com/lorenzolfm/garimpo/issues/650), garimpo also made an insight from each
+metric, log and trace finding. It was a copy of the finding, one for each project that matched. garimpo
+doesn't make them any more, and the finding stays:
+
+| The copy | What happens to it |
+| --- | --- |
+| Open, and nobody started it | It is closed, and leaves the inbox. That isn't a dismissal, so nothing learns from it. Its address opens the finding |
+| Started | It stays in **In flight** with its issue and its history, until its fix is measured |
+| Finished or dismissed by a person | It stays in **Done** with its history |
+
+A copy and its finding are still one problem:
+
+- In the same tray they're one row, with one grade: the finding's.
+- A finding that would wait in **Needs you** follows its started copy to the copy's tray.
+- Nobody can start the same problem twice. While an item of a problem has work under way, **Start** on
+  the others is blocked, says why, and links to that item. The server checks it again when it files,
+  so the CLI and the API follow the same rule. Reopening an issue after a failed fix is a start too. A
+  comment on an issue, or the note that a finding stopped, isn't.
+- A started copy whose fix failed still blocks its finding, but not another copy in the same state, so
+  one of them can always be started again.
 
 ### Grades
 
@@ -226,7 +277,7 @@ The rules for findings are in [Sentinel's design](007-sentinel.md#grades). The o
 
 | Item | Grade |
 | --- | --- |
-| Insight that repeats a finding | The grade of the finding, or Medium when the finding is gone |
+| [Old copy of a finding](#one-problem-one-item) | The grade of the finding, or Medium when the finding is gone |
 | Insight about something that was fixed and came back | High |
 | Insight about a fuzz crash | High |
 | Insight about flaky checks, crash rate, fuzzing speed, queue wait or a trace anomaly | Medium |
@@ -248,8 +299,8 @@ isn't hidden by an old "Low".
 
 Critical items in **Needs you** and **In flight** are pinned above everything in their own lane, the
 one that has been open for longest first. The lane ignores the search and the filters, so a filter
-that someone forgot can't hide an outage. The navigation shows how many rows it has on every page, and
-refreshes the number each minute. It stops after 5 minutes without input, so an open page that nobody
+that someone forgot can't hide an outage. The navigation shows how many problems it has on every page,
+and refreshes the number each minute. It stops after 5 minutes without input, so an open page that nobody
 uses doesn't keep its session alive, and starts again at the next input. With none, the lane is one
 quiet line. When Sentinel is paused, or its findings can't be loaded, the page says so instead of
 claiming that all is well.
@@ -266,8 +317,8 @@ Below the lane, each item is in one group, and each group is a card:
 | **Performance** | Findings and insights about traces, latency or speed |
 | One for each loop | The suggestions of that loop |
 
-A card shows its name, how many items are new in each of the last 14 days, and the last 7 days
-against the 7 before. Then it counts its suggestions, what is in progress and what is ready for
+A card shows its name, how many problems are new in each of the last 14 days, and the last 7 days
+against the 7 before. Then it counts the problems that are suggested, in progress and ready for
 review, and shows its first three rows. **Show all** opens the whole group, 50 rows at a time. Cards
 collapse.
 
@@ -291,17 +342,41 @@ Rows are sorted by:
 
 Findings that share a probable cause are one row, such as "4 services restarting since 20:05", that
 opens to its members. [The rules](007-sentinel.md#one-cause-one-row) are fixed, and when they are
-unsure they don't merge. A row has the highest grade of its members.
+unsure they don't merge. A row has the highest grade of its members. It holds several problems, so it
+says "4 together", and the counts count 4.
+
+### Check Now
+
+garimpo looks for problems every 5 minutes. **Check now** in the inbox does it at once: it runs the
+Sentinel sweep and the sweep of CI insights side by side, and then says what each found. When one
+fails, the other's result still counts, and the inbox names the one that failed and why. A paused
+Sentinel is skipped, and the inbox says so. Without a `sentinel.toml` it still checks the probes and the
+test results of each project.
+
+Beside the button, the inbox says when garimpo last checked. That is the older of the two sweeps, so a
+source that stopped can't hide behind the other. When the last sweep of a source failed, on schedule or
+by hand, the inbox names it and says since when until that source works again. Both are kept in
+`source_checks`, one row for each source.
+
+`/inbox/checks` is the quiet page behind it. Nothing on it waits for a person, except the changes that
+Learning suggests:
+
+- when each source was last checked, and what failed
+- whether Sentinel is paused, and why
+- [its budgets](007-sentinel.md#4-triage-plan-against-the-ledger), and how much of them is used
+- the plan of its last sweep: what it suggested, kept and held, with each reason
+- [Learning](007-sentinel.md#6-learn-how-your-answers-teach-sentinel)
 
 ### One Page for Each Item
 
-A finding, an insight and a suggestion open the same page, at `/inbox/<kind>/<id>`. The old addresses
-of the three redirect to it. From top to bottom:
+A finding, an insight and a suggestion open the same page, at `/inbox/<kind>/<id>`.
+[The old addresses](#old-addresses) redirect to it. From top to bottom:
 
 1. The goal and the kind, with arrows to the previous and the next item of the same tray.
 2. The grade, the goal, the state and the date issued.
 3. A title, then two or three sentences. Each ends with a chip that opens its source.
-4. **Archive**, **Useful** (a heart) and, for a finding, **Snooze**.
+4. **Archive**, **Useful** (a heart) and, for a finding, **Snooze**. A muted finding has **Unmute**
+   instead.
 5. Three tabs:
 
 | Tab | Shows |
@@ -327,8 +402,8 @@ isn't possible, the page says why and the prompt can still be copied.
 | Suggestion | The options of the loop's agent |
 
 **Archive** asks why: *not worth it*, *expected* or *wrong*, with an optional note. It mutes a
-finding and dismisses an insight or a suggestion. The reason, the heart and the start are kept in
-`inbox_deeds` with who did it, and are written to the audit log. Sentinel
+finding and dismisses an insight or a suggestion. The reason, the heart, the start, the snooze and the
+unmute are kept in `inbox_deeds` with who did it, and are written to the audit log. Sentinel
 [learns from them](007-sentinel.md#outcomes).
 
 After an insight or a finding has an issue in a repository that is a project, the `track-suggestions`
@@ -414,6 +489,7 @@ What garimpo can't see:
 | --- | --- |
 | `/inbox` | [The inbox](#the-inbox): the Act now lane, then a card for each group |
 | `/inbox?group=<key>` | One group with all its rows |
+| `/inbox/checks` | [The last sweeps, Sentinel's budgets and plan, and Learning](#check-now) |
 | `/projects/<slug>/loops` | The project's context, its loops with their last run, and the templates for a new one |
 | `/projects/<slug>/loops/<loop>` | The loop's board by lifecycle, its runs with tokens and cost, and its settings |
 | `/inbox/<kind>/<id>` | [The page of one item](#one-page-for-each-item). A design suggestion also has [a canvas](010-design-canvas.md) |
@@ -422,7 +498,7 @@ What garimpo can't see:
   opens the item where its issue text is read and filed. The details of a row hold the reason of its
   grade, its state in words, its members and the control to change the grade.
 - One search box covers titles, subjects, projects, loops and probes. The filters are tray, project,
-  kind, grade and state. They are in the address, so a filtered inbox can be linked.
+  kind (the source), grade and state. They are in the address, so a filtered inbox can be linked.
 - The inbox works from the keyboard: `j` and `k` move, `Enter` opens, `/` searches, `?` lists the
   shortcuts. Each row is also a plain link. On an item's page, `j` and `k` open the next and the
   previous item, and `1` to `3` go to a solution.
@@ -431,6 +507,23 @@ What garimpo can't see:
   theme, which follow the system setting.
 - The board's columns and the cards stack on a phone. States have a label and not only a color.
 - Each page has its empty, loading and error states. An empty one says what to do next.
+
+### Old Addresses
+
+The Insights and Sentinel pages are gone. Issues, alerts and bookmarks still link to them, so their
+addresses redirect, with the filters that the inbox has too:
+
+| Old address | Opens | Filters that stay |
+| --- | --- | --- |
+| `/insights` | The inbox, with CI insights only | `project`, and `stage` as the tray and state. `dismissed=1` opens **Done** |
+| `/insights?focus=<id>` | The insight's page | |
+| `/sentinel` | The inbox, with findings only | `state`, as the tray and state |
+| `/sentinel/<fingerprint>` | The finding's page | |
+| `/sentinel/learning` | Learning on `/inbox/checks` | |
+| `/suggestions/<id>` | The suggestion's page | |
+
+The inbox has no filter for the kind of signal, the severity or the page of the old lists, so those are
+dropped.
 
 ## Slices
 

@@ -253,6 +253,16 @@ describe("item page", () => {
     assert.match(body, /href="\/inbox\/insight\/12"[^>]*aria-label="Next item: After it"/);
   });
 
+  it("says when a finding stopped and how often it came back", async () => {
+    assert.doesNotMatch((await visit(path)).body, /came back|>stopped </);
+    assert.ok(item.member);
+    item.member.stoppedAt = at;
+    item.member.comebacks = 2;
+    const { body } = await visit(path);
+    assert.match(body, /stopped <time[^>]*>[^<]* ago</);
+    assert.match(body, /came back 2 times in the last 7 days/);
+  });
+
   it("shows one, two or three solutions, and the first is the recommended one", async () => {
     const headings = [
       ["Recommended solution"],
@@ -380,17 +390,114 @@ describe("item page", () => {
 });
 
 describe("old addresses", () => {
+  /** @param {string[][]} addresses */
+  async function leadTo(addresses) {
+    for (const [old, now] of addresses) {
+      const { status: code, location } = await visit(old);
+      assert.deepEqual([code, location], [308, now], old);
+    }
+  }
+
   it("lead to the item, and keep what they carried", async () => {
     const suggestion = "01900000-0000-7000-8000-000000000003";
-    for (const [old, now] of [
+    await leadTo([
       [`/sentinel/${fingerprint}`, path],
       [`/sentinel/${fingerprint}?action=99`, `${path}?action=99`],
       [`/suggestions/${suggestion}`, `/inbox/suggestion/${suggestion}`],
       ["/insights?focus=12", "/inbox/insight/12"],
+      ["/insights?project=elo&signal=metrics&focus=12", "/inbox/insight/12"],
+    ]);
+  });
+
+  it("of the insights lead to the inbox with the project and the stage", async () => {
+    const insights = "/inbox?kind=insight";
+    const flying = "/inbox?tray=in-flight";
+    const done = "/inbox?tray=done&kind=insight";
+    await leadTo([
+      ["/insights", insights],
+      ["/insights?signal=fuzz", insights],
+      ["/insights?project=elo", "/inbox?project=elo&kind=insight"],
+      ["/insights?project=elo&signal=mutation", "/inbox?project=elo&kind=insight"],
+      ["/insights?stage=open", `${insights}&state=suggested`],
+      ["/insights?stage=issue_filed", `${flying}&kind=insight&state=filed`],
+      [
+        "/insights?stage=tracking&project=elo",
+        `${flying}&project=elo&kind=insight&state=measuring`,
+      ],
+      ["/insights?stage=improved", `${done}&state=resolved`],
+      ["/insights?stage=no_change", `${done}&state=resolved`],
+      ["/insights?stage=worse&dismissed=1", `${done}&state=resolved`],
+      ["/insights?dismissed=1", done],
+      ["/insights?stage=constructor&focus=../admin", insights],
+    ]);
+  });
+
+  it("of Sentinel lead to the inbox with the state", async () => {
+    const findings = "/inbox?kind=finding";
+    const flying = "/inbox?tray=in-flight&kind=finding&state=filed";
+    const done = "/inbox?tray=done&kind=finding";
+    await leadTo([
+      ["/sentinel", findings],
+      ["/sentinel?state=suggested", `${findings}&state=suggested`],
+      ["/sentinel?state=held&severity=warning", `${findings}&state=held`],
+      ["/sentinel?state=open&after=1700000000000000:1234567890abcdef", flying],
+      ["/sentinel?state=quiet", flying],
+      ["/sentinel?state=closedCompleted", `${done}&state=closed`],
+      ["/sentinel?state=closedNotPlanned", `${done}&state=closed`],
+      ["/sentinel?state=muted", `${done}&state=muted`],
+      ["/sentinel?state=__proto__", findings],
+      ["/sentinel/learning", "/inbox/checks#learning"],
+    ]);
+    assert.equal(calls.length, 0);
+  });
+
+  it("keep every filter that the inbox reads", async () => {
+    const { parseInboxQuery, inboxHref } = await vite.ssrLoadModule("/src/lib/inbox.ts");
+    const { insightsAddress, sentinelAddress } = await vite.ssrLoadModule(
+      "/src/lib/old-addresses.ts",
+    );
+    const stages = ["open", "issue_filed", "tracking", "improved", "no_change", "worse"];
+    const states = [
+      "suggested",
+      "held",
+      "open",
+      "quiet",
+      "closedCompleted",
+      "closedNotPlanned",
+      "muted",
+    ];
+    for (const address of [
+      ...stages.map((stage) => insightsAddress(new URLSearchParams({ stage }))),
+      ...states.map((state) => sentinelAddress(new URLSearchParams({ state }))),
     ]) {
-      const { status: code, location } = await visit(old);
-      assert.deepEqual([code, location], [308, now]);
+      const query = parseInboxQuery(new URL(address, origin).searchParams);
+      assert.ok(query.state, address);
+      assert.equal(inboxHref(query), address);
     }
+  });
+});
+
+describe("one problem", () => {
+  it("leads from the copy that nobody started to the finding", async () => {
+    item.coveringFingerprint = fingerprint;
+    const { status: code, location } = await visit("/inbox/insight/12");
+    assert.deepEqual([code, location], [307, path]);
+  });
+
+  it("names the other item of the problem and says who started it", async () => {
+    item.start = { oneofKind: "blockedReason", blockedReason: "Someone already started it." };
+    item.sameProblem = [
+      {
+        item: { kind: proto.InboxKind.INSIGHT, id: "12" },
+        title: "Give the <pool> room",
+        isUnderWay: true,
+      },
+    ];
+    const { body } = await visit(path);
+    assert.match(body, /You can't start it: Someone already started it\./);
+    assert.match(body, /Same problem: <a[^>]*href="\/inbox\/insight\/12"[^>]*>Give the &lt;pool>/);
+    assert.match(body, /\(CI insight, already started\)/);
+    assert.doesNotMatch(body, /aria-label="Start solution/);
   });
 });
 
@@ -473,6 +580,49 @@ describe("item actions", () => {
     assert.equal((await visit(`${path}?/snooze`, { fields: [["hours", "25"]] })).status, 400);
     await visit(`${path}?/snooze`, { fields: [["hours", "168"]] });
     assert.equal(requestOf("SnoozeInboxItem").hours, 168);
+  });
+
+  it("mutes and snoozes a finding in every state but muted, and unmutes that one", async () => {
+    const { InboxState: State } = proto;
+    assert.ok(item.member);
+    for (const state of [State.SUGGESTED, State.HELD, State.FILED, State.SNOOZED, State.CLOSED]) {
+      item.member.state = state;
+      const { body } = await visit(path);
+      assert.match(body, /<button[^>]*aria-expanded="false"[^>]*>\s*Archive/, State[state]);
+      assert.match(body, /action="\?\/snooze"/, State[state]);
+      assert.doesNotMatch(body, /action="\?\/unmute"/, State[state]);
+    }
+    item.member.state = State.MUTED;
+    item.canUnmute = true;
+    const { body } = await visit(path);
+    assert.doesNotMatch(body, /action="\?\/snooze"|>\s*Archive\s*</);
+    assert.match(body, /action="\?\/unmute"[^]*?<button[^>]*min-h-11[^>]*>\s*Unmute/);
+    const unmuted = await visit(`${path}?/unmute`, { fields: [] });
+    assert.equal(unmuted.status, 200);
+    assert.match(unmuted.body, /Unmuted\. It is held until the next sweep decides\./);
+    assert.equal(requestOf("UnmuteInboxItem").item.id, fingerprint);
+  });
+
+  it("dismisses an insight and hands it off from its page", async () => {
+    const insight = "/inbox/insight/12";
+    assert.ok(item.member);
+    item.member.item = { kind: proto.InboxKind.INSIGHT, id: "12" };
+    const started = await visit(`${insight}?/start`, {
+      fields: start.filter(([name]) => name !== "digest"),
+    });
+    assert.equal(started.status, 200);
+    assert.match(started.body, /Started\. The issue is filed\./);
+    assert.equal(requestOf("StartInboxItem").item.id, "12");
+    const dismissed = await visit(`${insight}?/archive`, { fields: [["reason", "not-worth-it"]] });
+    assert.equal(dismissed.status, 200);
+    const sent = requestOf("ArchiveInboxItem");
+    assert.deepEqual([sent.item.kind, sent.item.id], [proto.InboxKind.INSIGHT, "12"]);
+  });
+
+  it("says why a finding couldn't be unmuted", async () => {
+    refusals.UnmuteInboxItem = { code: status.FAILED_PRECONDITION, message: "It isn't muted." };
+    const { body } = await visit(`${path}?/unmute`, { fields: [] });
+    assert.match(body, /It isn't muted\./);
   });
 });
 

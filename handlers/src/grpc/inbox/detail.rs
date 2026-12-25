@@ -140,14 +140,23 @@ fn proto_event(
 
 fn proto_neighbour(neighbour: features::inbox::detail::Neighbour) -> crate::proto::InboxNeighbour {
     crate::proto::InboxNeighbour {
-        item: Some(crate::grpc::inbox::proto_ref(neighbour.id)),
+        item: Some(crate::grpc::inbox::proto_ref(&neighbour.id)),
         title: neighbour.title,
     }
 }
 
+fn proto_same_problem(other: features::inbox::problem::Other) -> crate::proto::InboxSameProblem {
+    crate::proto::InboxSameProblem {
+        item: Some(crate::grpc::inbox::proto_ref(&other.id)),
+        title: other.title,
+        is_under_way: other.is_under_way,
+    }
+}
+
 pub(in crate::grpc) fn proto_detail(
-    detail: features::inbox::detail::Detail,
+    page: features::inbox::detail::Page,
 ) -> crate::proto::GetInboxItemResponse {
+    let features::inbox::detail::Page { detail, people, previous, next } = page;
     let start = match detail.start {
         features::inbox::detail::Start::Ready(ready) => {
             crate::proto::get_inbox_item_response::Start::Ready(proto_ready(*ready))
@@ -159,7 +168,6 @@ pub(in crate::grpc) fn proto_detail(
             crate::proto::get_inbox_item_response::Start::BlockedReason(why.to_owned())
         },
     };
-    let people = detail.people;
     crate::proto::GetInboxItemResponse {
         member: Some(crate::grpc::inbox::proto_member(detail.item)),
         goal: detail.goal,
@@ -178,9 +186,14 @@ pub(in crate::grpc) fn proto_detail(
         activity: detail.activity,
         events: detail.events.into_iter().map(|event| proto_event(event, &people)).collect(),
         is_hearted: detail.is_hearted,
-        previous: detail.previous.map(proto_neighbour),
-        next: detail.next.map(proto_neighbour),
+        previous: previous.map(proto_neighbour),
+        next: next.map(proto_neighbour),
         plan: detail.plan.map(crate::grpc::inbox::fix::proto_plan),
         fix: detail.fix.map(crate::grpc::inbox::fix::proto_fix),
+        can_unmute: detail.can_unmute,
+        same_problem: detail.same_problem.into_iter().map(proto_same_problem).collect(),
+        covering_fingerprint: detail
+            .covered_by
+            .map(database::types::sentinel::SentinelFingerprint::into_string),
     }
 }

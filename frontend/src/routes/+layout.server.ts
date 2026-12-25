@@ -14,6 +14,7 @@ function adminView(session: App.AdminSession | null): App.AdminView | null {
     status: "authenticated",
     publicId: session.publicId,
     totpEnabled: session.totpEnabled,
+    withoutLogin: session.withoutLogin,
   };
 }
 

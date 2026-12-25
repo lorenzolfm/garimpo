@@ -237,6 +237,7 @@
 
                 __darwinAllowLocalNetworking = true;
 
+                NEXTEST_PROFILE = "ci";
                 NEXTEST_SHOW_PROGRESS = "counter";
                 buildPhaseCargoCommand = ''
                   cargo nextest run --no-run --locked ${testRun}
@@ -274,8 +275,7 @@
                     trap 'test-postgres remove' EXIT
 
                     ${onTestPostgres ''
-                      cargo nextest run --profile ci --test-threads "$test_threads" \
-                        --locked ${testRun}
+                      cargo nextest run --test-threads "$test_threads" --locked ${testRun}
                     ''}
                   )
 
@@ -498,6 +498,11 @@
               '';
 
           workerDeploy = import ./nix/worker-deploy-check.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
+          weeklyScript = import ./nix/weekly-check.nix {
             inherit pkgs;
             root = ./.;
           };
@@ -1634,11 +1639,25 @@
               ;
             root = ./.;
             images = deployImages;
+            publicPackages = {
+              garimpo = ciServer;
+              garimpo-web = web;
+              garimpo-worker = ciWorker;
+            };
             batchChecks = [
               fuzzImageBundle.check
               mutantsImageBundle.check
             ];
           };
+
+          serverBuilds = {
+            inherit (moduleChecks) quickstart quickstartFlags;
+            inherit serviceClosures;
+          }
+          // pkgs.lib.optionalAttrs deploys { inherit (deployBundle) deploy; };
+
+          server = pkgs.linkFarm "garimpo-server" serverBuilds // serverBuilds;
+
           lintChecks = import ./nix/lint-checks.nix {
             inherit pkgs;
             root = ./.;
@@ -1738,6 +1757,7 @@
               sentinelProbes
               testOnlyQueries
               vulnixWhitelist
+              weeklyScript
               ;
             runnerEntrypoint = runnerEntrypointBundle.check;
             test = tested;
@@ -1747,9 +1767,10 @@
           }
           // clippyChecks
           // lintChecks
-          // moduleChecks
+          // builtins.removeAttrs moduleChecks (builtins.attrNames serverBuilds)
           // sharedCiChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit server;
             workerImage = workerImageBundle.check;
             analystImage = analystImageBundle.check;
           }
@@ -1763,6 +1784,7 @@
               checks
               packages
               services
+              serverBuilds
               deployImages
               batchImages
               dev
@@ -1790,7 +1812,10 @@
             assert mutantsRunDefaultProfile;
             assert mutantsPassNoNextestConfig;
             assert !deploys || deployGates.configuration;
-            checks;
+            checks
+            // pkgs.lib.optionalAttrs deploys {
+              server = pkgs.lib.extendDerivation deployGates.valid { } checks.server;
+            };
 
           eloMutantsImage = import ./nix/elo-mutants-image.nix {
             inherit pkgs craneLib;

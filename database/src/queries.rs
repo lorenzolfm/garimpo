@@ -25,6 +25,7 @@ pub mod crons;
 pub mod data_sources;
 pub mod delivery;
 pub mod designs;
+pub mod failures;
 pub mod fixes;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
@@ -48,12 +49,14 @@ pub mod performance;
 pub mod placement;
 pub mod projects;
 pub mod pull_requests;
+pub mod retries;
 pub mod reviews;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
 pub mod sentinel_learning;
 pub mod signal_queries;
+pub mod source_checks;
 pub mod suggestions;
 pub mod tours;
 
@@ -170,6 +173,32 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        fn utc_day(at: diesel::sql_types::Timestamptz) -> diesel::sql_types::Date;
+    }
+
+    diesel::define_sql_function! {
+        fn run_failure_cause(
+            target_run_id: diesel::sql_types::BigInt,
+            target_state: crate::schema::sql_types::RunState,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::JobFailureCause>;
+    }
+
+    pub(crate) type RunCause =
+        run_failure_cause<crate::schema::runs::id, crate::schema::runs::state>;
+
+    pub(crate) fn run_cause() -> RunCause {
+        run_failure_cause(crate::schema::runs::id, crate::schema::runs::state)
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "concat"]
+        fn branch_ref(
+            prefix: diesel::sql_types::Text,
+            branch: crate::schema::sql_types::NonEmptyText,
+        ) -> crate::schema::sql_types::GitRefName;
+    }
+
+    diesel::define_sql_function! {
         #[aggregate]
         #[sql_name = "min"]
         fn min_non_negative_bigint(
@@ -256,6 +285,16 @@ pub(crate) mod sql_functions {
             left: diesel::sql_types::Timestamptz,
             right: diesel::sql_types::Timestamptz,
         ) -> diesel::sql_types::Timestamptz;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "starts_with"]
+        fn insight_fingerprint_starts_with(
+            fingerprint: diesel::sql_types::Nullable<
+                crate::schema::sql_types::InsightFingerprint,
+            >,
+            prefix: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Bool>;
     }
 
     diesel::define_sql_function! {

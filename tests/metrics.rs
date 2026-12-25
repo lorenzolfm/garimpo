@@ -499,6 +499,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     let refused = features::sentinel::SweepSummary {
         findings_observed: 4,
         probe_failures: 2,
+        failed_probes: Vec::new(),
         tally: sentinel::triage::Tally::default(),
         refusals: std::collections::BTreeMap::from([("hour", 3)]),
         slow: false,
@@ -970,6 +971,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
             jobs: vec![
                 make_job("unit", database::types::JobKind::Step),
                 make_job("slow-check", database::types::JobKind::Step),
+                make_job("unlucky", database::types::JobKind::Step),
                 make_job("lost-check", database::types::JobKind::Mutation),
             ],
         },
@@ -981,7 +983,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
     let lease_ttl =
         database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
     let mut leased_jobs = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } =
             features::ci_runs::lease_job(
                 &pool,
@@ -1015,7 +1017,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         leased_jobs[0].lease_id,
         &database::queries::ci_runs::JobCompletion::Failed {
             exit_code: std::num::NonZeroI32::new(1),
-            summary_markdown: None,
+            summary_markdown: Some("error: test failed".try_into().unwrap()),
         },
         None,
         None,
@@ -1036,6 +1038,19 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
     .await
     .unwrap();
     assert!(matches!(timed_out, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let retried = features::ci_runs::complete_job(
+        &pool,
+        worker.id,
+        leased_jobs[2].job.id,
+        leased_jobs[2].lease_id,
+        &database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(retried, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
 
     let revoked = features::ci_workers::revoke_worker(&pool, worker.id).await.unwrap();
     assert!(matches!(revoked, database::queries::ci_workers::RevokeWorkerOutcome::Revoked(_)));
@@ -1082,23 +1097,36 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
 
     let completed_counts: std::collections::BTreeMap<_, _> =
         u64_counter_points(&snapshot, features::metrics::JOBS_COMPLETED).into_iter().collect();
-    for (check_name, state) in [
-        (leased_jobs[0].job.name.as_str(), "failed"),
-        (leased_jobs[1].job.name.as_str(), "timed_out"),
-        (leased_jobs[2].job.name.as_str(), "worker_lost"),
-        ("fuzz-nightly", "preempted"),
+    for (check_name, state, cause) in [
+        (leased_jobs[0].job.name.as_str(), "failed", "code"),
+        (leased_jobs[1].job.name.as_str(), "timed_out", "timeout"),
+        (leased_jobs[3].job.name.as_str(), "worker_lost", "infrastructure"),
+        ("fuzz-nightly", "preempted", "infrastructure"),
     ] {
         assert_eq!(
             completed_counts.get(&bt(&[
                 (features::metrics::ATTR_PROJECT_SLUG, "elo"),
                 (features::metrics::ATTR_CHECK_NAME, check_name),
                 (features::metrics::ATTR_JOB_STATE, state),
+                (features::metrics::ATTR_FAILURE_CAUSE, cause),
                 (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
             ])),
             Some(&1),
             "missing completed count for {check_name} in {state}: {completed_counts:?}"
         );
     }
+    assert_eq!(
+        completed_counts.get(&bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+            (features::metrics::ATTR_CHECK_NAME, leased_jobs[2].job.name.as_str()),
+            (features::metrics::ATTR_JOB_STATE, "worker_lost"),
+            (features::metrics::ATTR_FAILURE_CAUSE, "infrastructure"),
+            (features::metrics::ATTR_JOB_RETRIED, "automatic"),
+            (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
+        ])),
+        Some(&1),
+        "{completed_counts:?}"
+    );
 
     let durations: std::collections::BTreeMap<_, _> =
         f64_histogram_points(&snapshot, features::metrics::JOB_RUN_DURATION)

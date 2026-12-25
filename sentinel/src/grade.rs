@@ -21,6 +21,15 @@ impl Grade {
             Self::Critical => "Critical",
         }
     }
+
+    #[must_use]
+    pub const fn above(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High | Self::Critical => Self::Critical,
+        }
+    }
 }
 
 impl std::fmt::Display for Grade {
@@ -30,6 +39,7 @@ impl std::fmt::Display for Grade {
 }
 
 pub const SWEEPS_MISSED_MAX: u32 = 2;
+pub const SWEEPS_MISSED_TO_STOP: std::num::NonZeroU16 = std::num::NonZeroU16::new(2).unwrap();
 pub const RESTARTS_CRITICAL: f64 = 5.0;
 pub const CAME_BACK_AFTER: time::Duration = time::Duration::days(1);
 
@@ -50,6 +60,73 @@ impl Graded {
 pub struct Course {
     pub now: bool,
     pub came_back: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    pub grade: Grade,
+    pub ruled_then: Grade,
+}
+
+impl Choice {
+    #[must_use]
+    pub fn apply(self, ruled: &Graded) -> Graded {
+        let Self { grade, ruled_then } = self;
+        if ruled.grade > ruled_then && ruled.grade > grade {
+            let reason = format!("{} It got worse after someone graded it {grade}.", ruled.reason);
+            Graded::new(ruled.grade, reason)
+        } else if grade == ruled.grade {
+            ruled.clone()
+        } else {
+            let reason = format!("Someone graded it {grade}. By the rules it's {}.", ruled.grade);
+            Graded::new(grade, reason)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedFix {
+    NotFixed,
+    Worse,
+}
+
+impl FailedFix {
+    #[must_use]
+    pub fn apply(self, ruled: &Graded) -> Graded {
+        match self {
+            Self::NotFixed => {
+                let reason = format!("A fix was tried and didn't work. {}", ruled.reason);
+                Graded::new(ruled.grade.above(), reason)
+            },
+            Self::Worse => Graded::new(Grade::Critical, "It got worse after its fix was deployed."),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Past {
+    pub completed_at: Option<time::OffsetDateTime>,
+    pub failed_fix: Option<FailedFix>,
+    pub choice: Option<Choice>,
+}
+
+impl Past {
+    #[must_use]
+    pub fn came_back(&self, seen_at: time::OffsetDateTime) -> bool {
+        self.completed_at.is_some_and(|at| seen_at - at >= CAME_BACK_AFTER)
+    }
+
+    #[must_use]
+    pub fn grade_now(
+        &self,
+        seen: &crate::finding::Finding,
+        seen_at: time::OffsetDateTime,
+    ) -> Grade {
+        let course = Course { now: true, came_back: self.came_back(seen_at) };
+        let ruled = finding(seen, course);
+        let ruled = self.failed_fix.map_or_else(|| ruled.clone(), |failed| failed.apply(&ruled));
+        self.choice.map_or(ruled.grade, |choice| choice.apply(&ruled).grade)
+    }
 }
 
 #[must_use]

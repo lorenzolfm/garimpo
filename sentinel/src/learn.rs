@@ -1,5 +1,6 @@
 pub const WINDOW: time::Duration = time::Duration::days(28);
 pub const IGNORED_AFTER: time::Duration = time::Duration::days(7);
+pub const LEFT_AFTER: time::Duration = time::Duration::days(1);
 pub const SUMMARISED_AFTER: time::Duration = time::Duration::days(14);
 pub const SNOOZE_DAYS: u16 = 30;
 pub const ASK_AGAIN_AFTER: time::Duration = time::Duration::days(90);
@@ -16,6 +17,7 @@ pub const CONSECUTIVE_FAILURES: std::num::NonZeroU16 = std::num::NonZeroU16::new
 const EXAMPLES_SHOWN: usize = 3;
 const SNOOZED_AT_ONCE_MAX: usize = 100;
 
+const _: () = assert!(LEFT_AFTER.whole_days() < IGNORED_AFTER.whole_days());
 const _: () = assert!(IGNORED_AFTER.whole_days() < SUMMARISED_AFTER.whole_days());
 const _: () = assert!(SUMMARISED_AFTER.whole_days() < WINDOW.whole_days());
 const _: () = assert!(DISMISSED_MIN <= DECIDED_MIN);
@@ -256,6 +258,7 @@ impl Record {
             Place::Filed => Standing::Acted,
             Place::Snoozed => Standing::Undecided,
             Place::Waiting if now - self.raised_at < IGNORED_AFTER => Standing::Undecided,
+            Place::Left if now - self.raised_at < LEFT_AFTER => Standing::Undecided,
             Place::Waiting | Place::Left => Standing::Ignored,
         }
     }

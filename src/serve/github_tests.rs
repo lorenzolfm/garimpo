@@ -4642,6 +4642,39 @@ default_labels = ["homelab-2"]
     assert_eq!(bot_after_replayed_human.priority(), crate::proto::RunPriority::Low);
     assert_eq!(bot_after_replayed_human.pr_prior_human_push, None);
 
+    let draft_reopen_sha = "15".repeat(20);
+    let human_opened_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("opened", 15, person, "User", &draft_reopen_sha),
+        )
+        .await,
+    );
+    let human_opened = assert_run_queued(&mut control, human_opened_id).await;
+    assert_eq!(human_opened.priority(), crate::proto::RunPriority::Normal);
+
+    let mut draft_reopen: serde_json::Value =
+        serde_json::from_slice(&pr_event("reopened", 15, person, "User", &draft_reopen_sha))
+            .unwrap();
+    draft_reopen["pull_request"]["draft"] = serde_json::json!(true);
+    let draft_reopened =
+        deliver_webhook(&harness, "pull_request", serde_json::to_vec(&draft_reopen).unwrap()).await;
+    assert_ignored(&draft_reopened);
+    assert_eq!(draft_reopened["reason"], "draft pull request");
+
+    let bot_after_draft_reopen_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 15, bot, "Bot", &"51".repeat(20)),
+        )
+        .await,
+    );
+    let bot_after_draft_reopen = assert_run_queued(&mut control, bot_after_draft_reopen_id).await;
+    assert_eq!(bot_after_draft_reopen.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(bot_after_draft_reopen.pr_prior_human_push, None);
+
     mcp_closer.close();
 }
 
@@ -5227,6 +5260,161 @@ default_branch = \"trunk\"
     }
 }
 
+#[tokio::test]
+async fn draft_pull_requests_require_opt_in_enforce_trust_and_deduplicate_ready_for_review() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let db_project_id = database::types::ProjectId::try_from(project_id).unwrap();
+
+    let draft_pr_body = |action: &str,
+                         number: u64,
+                         head_sha: &str,
+                         draft: bool,
+                         sender: &str,
+                         head_repo_id: i64| {
+        let head_repo = serde_json::json!({
+            "id": head_repo_id,
+            "owner": { "login": sender },
+        });
+        let body = pr_payload(
+            REPO_ID,
+            &head_repo,
+            sender,
+            sender,
+            number,
+            head_sha,
+            "0000000000000000000000000000000000000001",
+        );
+        let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        payload["action"] = serde_json::json!(action);
+        payload["pull_request"]["draft"] = serde_json::json!(draft);
+        payload["pull_request"]["head"]["ref"] = serde_json::json!("feat/draft-opt-in");
+        payload["pull_request"]["base"]["ref"] = serde_json::json!("main");
+        serde_json::to_vec(&payload).unwrap()
+    };
+
+    let sha = |sequence: u64| format!("d4af{sequence:036x}");
+
+    let default_ignored = deliver_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 20, &sha(1), true, "lorenzolfm", REPO_ID),
+    )
+    .await;
+    assert_ignored(&default_ignored);
+    assert_eq!(default_ignored["reason"], "draft pull request");
+
+    let save_synced = |raw: String| {
+        let pool = harness.public_db.clone();
+        async move {
+            let config = database::types::ConfigToml::try_from(raw.as_str()).unwrap();
+            database::within(database::Budget::of(1), async move {
+                pool.write(async |connection| {
+                    database::queries::projects::save_synced_config(
+                        connection,
+                        db_project_id,
+                        &config,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    let base_toml = sample_project_garimpo_toml("garimpo", &["frame"]);
+    save_synced(base_toml.clone()).await;
+    let disabled_ignored = deliver_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 20, &sha(1), true, "lorenzolfm", REPO_ID),
+    )
+    .await;
+    assert_ignored(&disabled_ignored);
+    assert_eq!(disabled_ignored["reason"], "draft pull request");
+
+    let opt_in_toml = base_toml.replace(
+        "on_pull_request = false",
+        "on_pull_request = false\non_draft_pull_request = true",
+    );
+    save_synced(opt_in_toml.clone()).await;
+
+    let draft_opened = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("opened", 20, &sha(2), true, "lorenzolfm", REPO_ID),
+        )
+        .await,
+    );
+    assert_eq!(assert_run_queued(&mut control, draft_opened).await.ref_name, "refs/pull/20/head");
+
+    let draft_synced = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("synchronize", 20, &sha(3), true, "lorenzolfm", REPO_ID),
+        )
+        .await,
+    );
+    assert_eq!(assert_run_queued(&mut control, draft_synced).await.ref_name, "refs/pull/20/head");
+
+    assert_deduplicated(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("ready_for_review", 20, &sha(3), false, "lorenzolfm", REPO_ID),
+        )
+        .await,
+        draft_synced,
+    );
+
+    assert_ignored(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            draft_pr_body("converted_to_draft", 20, &sha(3), true, "lorenzolfm", REPO_ID),
+        )
+        .await,
+    );
+
+    let (untrusted_status, untrusted_body) = post_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 21, &sha(4), true, "outsider", REPO_ID),
+    )
+    .await;
+    assert_eq!(untrusted_status, http::StatusCode::FORBIDDEN);
+    let untrusted_json: serde_json::Value = serde_json::from_slice(&untrusted_body).unwrap();
+    assert_eq!(untrusted_json["status"], "rejected");
+
+    let (fork_status, fork_body) = post_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 22, &sha(5), true, "lorenzolfm", REPO_ID + 999),
+    )
+    .await;
+    assert_eq!(fork_status, http::StatusCode::FORBIDDEN);
+    let fork_json: serde_json::Value = serde_json::from_slice(&fork_body).unwrap();
+    assert_eq!(fork_json["status"], "rejected");
+
+    let foreign_toml = opt_in_toml.replace("lorenzolfm/garimpo", "other/garimpo");
+    save_synced(foreign_toml).await;
+    let foreign_ignored = deliver_webhook(
+        &harness,
+        "pull_request",
+        draft_pr_body("opened", 23, &sha(6), true, "lorenzolfm", REPO_ID),
+    )
+    .await;
+    assert_ignored(&foreign_ignored);
+    assert_eq!(foreign_ignored["reason"], "draft pull request");
+
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 2);
+}
+
 #[test]
 fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
     use opentelemetry::trace::TracerProvider as _;
@@ -5457,7 +5645,7 @@ async fn spawn_test_worker(
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
@@ -6008,7 +6196,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     let completed = wait_for_completed_job_check(&harness.mock_state).await;
     let title = completed.body["output"]["title"].as_str().unwrap();
     let summary = completed.body["output"]["summary"].as_str().unwrap();
-    assert_eq!(title, "garimpo / nix-eval: infrastructure failure");
+    assert_eq!(title, "garimpo / nix-eval: infrastructure failure (attempt 3/3)");
     assert!(summary.contains("Infrastructure failure"), "{summary}");
     assert!(summary.contains("Nix daemon disconnected"), "{summary}");
 
@@ -6017,6 +6205,20 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     assert_eq!(final_run.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
     assert_eq!(final_run.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
     assert_eq!(final_run.jobs[0].attempt, 3);
+    let automatic = i32::from(crate::proto::JobRetryKind::Automatic);
+    let infrastructure = i32::from(crate::proto::FailureCause::Infrastructure);
+    let earlier: Vec<_> = final_run.jobs[0]
+        .earlier_attempts
+        .iter()
+        .map(|earlier| (earlier.attempt, earlier.retry, earlier.cause))
+        .collect();
+    assert_eq!(earlier, [(1, automatic, infrastructure), (2, automatic, infrastructure)]);
+    for earlier in &final_run.jobs[0].earlier_attempts {
+        assert_eq!(earlier.worker_name, "homelab-exhaust");
+        let line = earlier.line.as_deref().unwrap();
+        assert!(line.contains("Nix daemon disconnected"), "{line}");
+        assert!(earlier.retried_at.is_some());
+    }
 
     worker_stop.cancel();
     worker_task.await.unwrap().unwrap();
@@ -6214,7 +6416,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
     assert!(!any_failure_during_stop, "worker stop must never report a failed GitHub check");
 
     let worker2_options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: harness.grpc_url.clone(),
         name: "homelab-restart".to_owned(),
@@ -8540,6 +8742,61 @@ async fn push_to_pull_request(
     payload["action"] = serde_json::json!("synchronize");
     payload["sender"] = serde_json::json!({ "login": sender, "type": kind });
     deliver_webhook(harness, "pull_request", serde_json::to_vec(&payload).unwrap()).await
+}
+
+#[tokio::test]
+async fn a_run_says_when_its_projects_setting_raised_it() {
+    let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let pool = harness.public_db.pool();
+    let router = mcp_router(&harness).await;
+    let reader = crate::serve::mcp_tests::mint_writer(&pool, "person").await;
+    let normal = (crate::proto::RunPriority::Normal, crate::proto::RunPriorityReason::HumanSender);
+    let raised = (crate::proto::RunPriority::High, crate::proto::RunPriorityReason::ProjectSetting);
+
+    for (number, key, expected, expected_mcp) in [
+        (30, "", normal, ("normal", "human_sender")),
+        (31, r#"pull_request_priority = "high""#, raised, ("high", "project_setting")),
+        (32, r#"pull_request_priority = "normal""#, normal, ("normal", "human_sender")),
+    ] {
+        let projects = format!(
+            r#"
+[defaults]
+trusted_authors = ["{HELD_BOT}", "{HELD_PERSON}"]
+
+[[projects]]
+repo = "lorenzolfm/garimpo"
+github_repo_id = {REPO_ID}
+installation_id = {INSTALLATION_ID}
+default_labels = ["homelab-2"]
+{key}
+"#
+        );
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::ci_projects::reconcile_projects_toml(&pool, &projects),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)));
+
+        let head_sha = format!("{number:040x}");
+        let pushed = push_to_pull_request(&harness, number, HELD_PERSON, &head_sha).await;
+        let run_id = accepted_run_id(&pushed);
+        let run = assert_run_queued(&mut control, run_id).await;
+        assert_eq!((run.priority(), run.priority_reason()), expected, "{key}");
+        let response = crate::serve::mcp_tests::call_tool(
+            &router,
+            &reader,
+            "get_run",
+            serde_json::json!({ "run_id": run_id.to_string() }),
+        )
+        .await;
+        let run = &crate::serve::mcp_tests::tool_json(&response)["run"];
+        assert_eq!(run["priority"], expected_mcp.0, "{run}");
+        assert_eq!(run["priority_reason"], expected_mcp.1, "{run}");
+    }
 }
 
 fn run_comment(number: u64, sender: &str, kind: &str, body: &str) -> serde_json::Value {

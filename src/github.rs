@@ -376,7 +376,7 @@ fn terminal_run_info(
         | database::queries::ci_runs::RunLifecycle::Waiting { .. }
         | database::queries::ci_runs::RunLifecycle::Running { .. } => None,
         database::queries::ci_runs::RunLifecycle::Succeeded { started_at, finished_at }
-        | database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => {
+        | database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at, .. } => {
             Some((conclusion, Some(*started_at), *finished_at))
         },
         database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, .. } => {

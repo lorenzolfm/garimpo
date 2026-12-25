@@ -12,7 +12,7 @@ pub const INSIGHT_OPTION_TRADEOFFS_BYTES_MAX: usize = 512;
 pub const INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX: usize = 512;
 pub const INSIGHT_EVIDENCE_QUERY_BYTES_MAX: usize = 1024;
 pub const INSIGHT_EVIDENCE_LINK_BYTES_MAX: usize = 512;
-pub const INSIGHT_EVIDENCE_DETAILS_MAX: usize = 12;
+pub const INSIGHT_EVIDENCE_DETAILS_MAX: usize = 128;
 pub const INSIGHT_EVIDENCE_DETAIL_BYTES_MAX: usize = 256;
 pub const INSIGHT_CONFIDENCE_DEFAULT: f64 = 0.5;
 pub const REFLECT_WINDOW_DAYS_DEFAULT: i16 = 7;
@@ -227,6 +227,9 @@ insight_sql_enum! {
     }
 }
 
+pub(crate) const FINDING_COPY_PREFIXES: [&str; 3] =
+    ["logs:sentinel:", "metrics:sentinel:", "traces:sentinel:"];
+
 #[derive(
     Debug,
     Clone,
@@ -263,6 +266,17 @@ impl InsightFingerprint {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    #[must_use]
+    pub fn copied_finding(&self) -> Option<crate::types::sentinel::SentinelFingerprint> {
+        let mut prefixes = FINDING_COPY_PREFIXES.into_iter();
+        prefixes.find_map(|prefix| self.0.strip_prefix(prefix)).and_then(|rest| rest.parse().ok())
+    }
+
+    #[must_use]
+    pub fn copies_of(finding: &crate::types::sentinel::SentinelFingerprint) -> [Self; 3] {
+        FINDING_COPY_PREFIXES.map(|prefix| Self(format!("{prefix}{finding}")))
     }
 }
 

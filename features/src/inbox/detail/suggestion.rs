@@ -151,6 +151,28 @@ fn start(
     }))
 }
 
+fn draft(
+    detail: &database::queries::suggestions::Detail,
+    option: usize,
+    base_url: Option<&str>,
+) -> crate::loops::brief::Draft {
+    let chosen = detail.listed.suggestion.chosen_version_id;
+    let shown = detail.design.as_ref().and_then(|design| {
+        let of_option =
+            || design.versions.iter().filter(|version| position(version.position) == option);
+        let version = of_option()
+            .find(|version| Some(version.id) == chosen)
+            .or_else(|| of_option().rfind(|version| version.accessible))?;
+        Some((design, version))
+    });
+    match shown {
+        Some((design, version)) => {
+            crate::loops::brief::draft_design(detail, design, version, base_url)
+        },
+        None => crate::loops::brief::draft(detail, option, base_url),
+    }
+}
+
 pub(super) async fn read(
     connection: &mut database::ReadConnection<'_>,
     public_id: database::types::Uuidv7,
@@ -175,7 +197,7 @@ pub(super) async fn read(
             impact: rating(found.impact_level.or(Some(suggestion.impact)), &found.impact),
             scope: rating(found.scope_level, &found.scope),
             risk: rating(Some(found.risk_level), &found.risk),
-            draft: crate::loops::brief::draft(&detail, option, base_url),
+            draft: draft(&detail, option, base_url),
             checks: Vec::new(),
         })
         .collect();
@@ -201,5 +223,6 @@ pub(super) async fn read(
         ),
         events: events(&detail),
         issue: None,
+        can_unmute: false,
     }))
 }

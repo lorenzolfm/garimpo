@@ -281,6 +281,7 @@ const fn wanted(kind: database::types::sentinel::SentinelActionKind) -> Option<&
         | database::types::sentinel::SentinelActionKind::Hold
         | database::types::sentinel::SentinelActionKind::FileIssue
         | database::types::sentinel::SentinelActionKind::Mute
+        | database::types::sentinel::SentinelActionKind::Unmute
         | database::types::sentinel::SentinelActionKind::Snooze => None,
     }
 }
@@ -316,6 +317,7 @@ fn acted(action: &database::queries::sentinel::SentinelAction) -> Vec<crate::inb
                 format!("Issue{issue} already tracks it")
             },
             database::types::sentinel::SentinelActionKind::Mute => "Muted".to_owned(),
+            database::types::sentinel::SentinelActionKind::Unmute => "Unmuted".to_owned(),
             database::types::sentinel::SentinelActionKind::Snooze => "Snoozed".to_owned(),
             _ => "Sentinel held it back".to_owned(),
         },
@@ -369,7 +371,9 @@ fn activity(
         count if count >= max => format!("Sentinel saw it in {max} sweeps or more."),
         count => format!("Sentinel saw it in {count} sweeps."),
     };
-    if *row.absent_sweeps > 0 {
+    if row.stopped {
+        text.push_str(" It stopped.");
+    } else if *row.absent_sweeps > 0 {
         text.push_str(" The newest sweep didn't see it.");
     }
     text.push_str(match (&known.investigation, &known.explanation) {
@@ -538,5 +542,6 @@ pub(super) async fn read(
         origin,
         start,
         events,
+        can_unmute: row.state == database::types::sentinel::SentinelFindingState::Muted,
     }))
 }

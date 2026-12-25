@@ -51,9 +51,17 @@ export const INBOX_GROUPINGS = [
 ] as const;
 export type InboxGroupingName = (typeof INBOX_GROUPINGS)[number]["id"];
 
+export const CHECKED_SOURCES = [
+  { id: "sentinel", label: "Sentinel" },
+  { id: "insights", label: "CI insights" },
+] as const;
+export type CheckedSourceName = (typeof CHECKED_SOURCES)[number]["id"];
+
+export const CHECKS_HREF = "/inbox/checks";
 export const GROUPING_COOKIE = "inbox-grouping";
 export const SEARCH_MAX_LENGTH = 200;
 export const ROWS_PER_PAGE = 50;
+export const COMEBACKS_WINDOW = "in the last 7 days";
 export const ACT_NOW_KEY = "garimpo:act-now";
 export const ACT_NOW_REFRESH_MS = 60_000;
 export const AWAY_AFTER_MS = 5 * 60_000;
@@ -74,6 +82,8 @@ export interface InboxMemberView {
   chosenGrade: InboxGradeName | null;
   startedAt: string | null;
   changedAt: string | null;
+  stoppedAt: string | null;
+  comebacks: number;
   issueUrl: string | null;
 }
 
@@ -83,6 +93,7 @@ export interface InboxRowView {
   grade: InboxGradeName;
   reason: string;
   startedAt: string | null;
+  problems: number;
   members: InboxMemberView[];
 }
 
@@ -97,10 +108,25 @@ export interface InboxGroupView {
   rows: InboxRowView[];
 }
 
+export interface SourceCheckView {
+  source: CheckedSourceName;
+  checkedAt: string | null;
+  failure: { since: string | null; error: string } | null;
+}
+
+export interface CheckResultView {
+  source: CheckedSourceName;
+  outcome: "worked" | "skipped" | "failed";
+  text: string;
+}
+
 export interface InboxView {
+  checks: SourceCheckView[];
   counts: Record<InboxTrayName, number>;
   actNow: InboxRowView[];
   actNowTotal: number;
+  stopped: InboxRowView[];
+  stoppedTotal: number;
   groups: InboxGroupView[];
   projectSlugs: string[];
   missing: InboxKindName[];
@@ -171,6 +197,10 @@ export function inboxHref(query: InboxQuery, change: Partial<InboxQuery> = {}): 
   return text === "" ? "/inbox" : `/inbox?${text}`;
 }
 
+export function kindHref(kind: InboxKindName | null, project: string | null = null): string {
+  return inboxHref({ ...parseInboxQuery(new URLSearchParams()), kind, project });
+}
+
 export function isFiltered(query: InboxQuery): boolean {
   return (
     query.search !== "" ||
@@ -204,6 +234,10 @@ export function startHref(item: Pick<InboxMemberView, "kind" | "id" | "state">):
 export function stateText(item: Pick<InboxMemberView, "state" | "note">): string {
   const label = labelIn(INBOX_STATES, item.state);
   return item.note === null ? label : `${label}: ${item.note}`;
+}
+
+export function comebacksText(comebacks: number): string {
+  return comebacks === 1 ? "came back once" : `came back ${comebacks} times`;
 }
 
 export function placeText(row: InboxRowView): string {
@@ -247,7 +281,7 @@ export function openForText(iso: string, now: number): string {
   return minutes > 0 ? `${minutes} min` : "less than a minute";
 }
 
-export function sinceText(iso: string, now: number, zone: string): string {
+export function momentText(iso: string, now: number, zone: string): string {
   const date = new Date(iso);
   const day = new Intl.DateTimeFormat("en-CA", { timeZone: zone });
   const clock = new Intl.DateTimeFormat("en-GB", {
@@ -256,14 +290,18 @@ export function sinceText(iso: string, now: number, zone: string): string {
     minute: "2-digit",
   }).format(date);
   if (day.format(date) === day.format(new Date(now))) {
-    return `since ${clock}`;
+    return clock;
   }
   const month = new Intl.DateTimeFormat("en-US", {
     timeZone: zone,
     month: "short",
     day: "numeric",
   }).format(date);
-  return `since ${month}, ${clock}`;
+  return `${month}, ${clock}`;
+}
+
+export function sinceText(iso: string, now: number, zone: string): string {
+  return `since ${momentText(iso, now, zone)}`;
 }
 
 export interface WeekView {
@@ -301,12 +339,28 @@ export function rowKey(row: InboxRowView): string {
 }
 
 export interface ActNowView {
-  rows: number;
+  problems: number;
   isPartial: boolean;
 }
 
-export function actNowText({ rows, isPartial }: ActNowView): string {
-  return isPartial ? `at least ${rows} to act on now` : `${rows} to act on now`;
+export function actNowText({ problems, isPartial }: ActNowView): string {
+  return isPartial ? `at least ${problems} to act on now` : `${problems} to act on now`;
+}
+
+export function problemsIn(rows: readonly InboxRowView[]): number {
+  return rows.reduce((total, row) => total + row.problems, 0);
+}
+
+export function lastCheckedAt(checks: readonly SourceCheckView[]): string | null {
+  const times = checks.map(({ checkedAt }) => checkedAt).filter((time) => time !== null);
+  return times.sort()[0] ?? null;
+}
+
+export function neverChecked(checks: readonly SourceCheckView[]): string[] {
+  const checked = checks.filter(({ checkedAt }) => checkedAt !== null);
+  return CHECKED_SOURCES.filter(({ id }) => !checked.some(({ source }) => source === id)).map(
+    ({ label }) => label,
+  );
 }
 
 export function isAway(lastActiveAt: number, now: number): boolean {

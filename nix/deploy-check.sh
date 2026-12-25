@@ -10,10 +10,13 @@ roots="$work/roots"
 mkdir "$HOME" "$roots"
 deployed=(garimpo garimpo-{analyst,web,worker})
 published=(garimpo-{fuzz,mutants})
+packages=(garimpo garimpo-{web,worker})
 declare -A fake_secrets=(
+  [CACHIX_AUTH_TOKEN]=cachix-secret
   [GHCR_USERNAME]=user-secret
   [GHCR_TOKEN]=ghcr-secret
   [HOMELAB_REPO_TOKEN]=homelab-secret
+  [HOMELAB_DEPLOY_KEY]=deploy-key-secret
 )
 cat >"$GIT_CONFIG_GLOBAL" <<CONFIG
 [user]
@@ -63,6 +66,8 @@ unknown=1234567890123456789012345678901234567890
 digest="sha256:$(printf 'a%.0s' {1..64})"
 other_digest="sha256:$(printf 'b%.0s' {1..64})"
 
+export OBSERVER=apps/garimpo/nix-daemon.yaml
+
 pin() {
   echo "$1: ghcr.io/lorenzolfm/$2:${commits[$3]:-$3}@${4:-$digest}"
 }
@@ -72,7 +77,7 @@ homelab() {
   mkdir "$FAKES"
   git init --quiet "$work/homelab"
   cd "$work/homelab"
-  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site apps/github-runner
+  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site "$(dirname "$OBSERVER")"
   cp "$image_deploy" .github/scripts/image_deploy.py
   {
     pin '          image' garimpo "$1"
@@ -84,7 +89,7 @@ homelab() {
     pin '            reference' garimpo-worker "$2"
     echo '# see ghcr.io/lorenzolfm/garimpo-worker:main'
   } >apps/garimpo/worker.yaml
-  pin '          image' garimpo-worker "$2" >apps/github-runner/app.yaml
+  pin '          image' garimpo-worker "$2" >"$OBSERVER"
   pin '          image' garimpo-analyst "$3" >apps/garimpo/analyst.yaml
   pin '          image' garimpo-site "$unknown" >apps/garimpo-site/app.yaml
   save
@@ -113,13 +118,13 @@ run() {
     REVISION="${commits[$name]}" "$@" \
     bash -o errexit -o nounset -o pipefail "$script" >"$FAKES/log" 2>&1 || status=$?
   if cat "$FAKES"/{log,arguments,environment} 2>/dev/null |
-    grep --extended-regexp '(user|ghcr|homelab)-secret|dXNlci1zZWNyZXQ'; then
+    grep --extended-regexp '(cachix|user|ghcr|homelab|deploy-key)-secret|dXNlci1zZWNyZXQ'; then
     fail "a secret is in the log, an argument or skopeo's environment"
   fi
 }
 
 deploy() {
-  run "$DEPLOY" "$DEPLOY_IMAGES" "$DEPLOY_SECRETS" "$@"
+  run "$DEPLOY" "$DEPLOY_IMAGES" "$DEPLOY_SECRETS" "$@" PACKAGES="$DEPLOY_PACKAGES"
 }
 
 publish() {
@@ -185,6 +190,12 @@ expect_roots() {
     fail "expected the roots $expected and found $found"
   fi
   for name in "$@"; do
+    if [ "$name" = packages ]; then
+      if [ "$(readlink "$roots/$name")" != "$DEPLOY_PACKAGES" ]; then
+        fail "the root of the packages is not the packages"
+      fi
+      continue
+    fi
     images="$DEPLOY_IMAGES"
     if [ ! -e "$images/$name" ]; then
       images="$PUBLISH_IMAGES"
@@ -193,6 +204,21 @@ expect_roots() {
       fail "the root of $name is not its image"
     fi
   done
+}
+
+expect_published() {
+  local found expected name path
+  found="$(cat "$FAKES/cachix" 2>/dev/null || true)"
+  expected="$(
+    for name in "$@"; do
+      path="$(readlink "$DEPLOY_PACKAGES/$name")"
+      echo "push garimpo $path"
+      echo "pin garimpo $name $path --keep-revisions 3"
+    done
+  )"
+  if [ "$found" != "$expected" ]; then
+    fail "expected Cachix to get $expected and it got $found"
+  fi
 }
 
 expect_refusal() {
@@ -213,6 +239,7 @@ expect_nothing_pushed() {
   if [ -s "$FAKES/registry" ]; then
     fail "it pushed an image"
   fi
+  expect_published
 }
 
 current="only the server changed"
@@ -221,7 +248,25 @@ deploy server
 expect server old old
 expect_merges 1
 expect_tags deployed "${commits[server]}" "sha-${commits[server]}"
-expect_roots "${deployed[@]}"
+expect_roots "${deployed[@]}" packages
+expect_published "${packages[@]}"
+
+current="Cachix refuses one package"
+homelab old old old
+deploy server FAIL_CACHIX='^push .*garimpo-web$'
+expect server old old
+expect_merges 1
+expect_published garimpo garimpo-worker
+if ! grep --quiet --fixed-strings "can't publish garimpo-web" "$FAKES/log"; then
+  fail "its log doesn't say which package is missing"
+fi
+
+current="Cachix is down"
+homelab old old old
+deploy server FAIL_CACHIX=.
+expect server old old
+expect_merges 1
+expect_published
 
 current="only the frontend changed, on the tip of main"
 homelab edited edited edited
@@ -234,7 +279,8 @@ current="the batch images of the tip of main"
 no_homelab
 publish tip
 expect_tags published "${commits[tip]}" "sha-${commits[tip]}" main
-expect_roots "${deployed[@]}" "${published[@]}"
+expect_roots "${deployed[@]}" "${published[@]}" packages
+expect_published
 
 current="the batch images of an older commit of main"
 no_homelab
@@ -245,7 +291,7 @@ current="a deploy after the batch images"
 homelab old old old
 deploy server
 expect server old old
-expect_roots "${deployed[@]}" "${published[@]}"
+expect_roots "${deployed[@]}" "${published[@]}" packages
 
 current="the batch images with nowhere to keep them"
 no_homelab
@@ -286,13 +332,26 @@ deploy runner
 expect runner runner old
 expect_merges 1
 
-worker_image="$(git -C "$work/homelab.git" show main:apps/garimpo/worker.yaml | head -1)"
-observer_image="$(git -C "$work/homelab.git" show main:apps/github-runner/app.yaml)"
-[ "$observer_image" = "$worker_image" ] || fail "the observer did not move with the worker"
+expect_observer_moved() {
+  local worker_image observer_image
+  worker_image="$(git -C "$work/homelab.git" show main:apps/garimpo/worker.yaml | head -1)"
+  observer_image="$(git -C "$work/homelab.git" show "main:$OBSERVER")"
+  [ "$observer_image" = "$worker_image" ] || fail "the observer did not move with the worker"
+}
+expect_observer_moved
+
+current="the observer is still in homelab's apps/github-runner"
+OBSERVER=apps/github-runner/app.yaml
+homelab migration old old
+deploy runner
+expect runner runner old
+expect_merges 1
+expect_observer_moved
+OBSERVER=apps/garimpo/nix-daemon.yaml
 
 current="the worker changed before homelab added the observer"
 homelab migration old old
-echo 'image: nix-daemon:latest' >"$work/homelab/apps/github-runner/app.yaml"
+echo 'image: nix-daemon:latest' >"$work/homelab/$OBSERVER"
 save
 deploy runner LEGACY_HOMELAB=1
 expect runner runner old
@@ -362,6 +421,7 @@ status=0
 expect proto proto proto
 expect_merges 1
 : >"$FAKES/registry"
+: >"$FAKES/cachix"
 deploy proto
 expect proto proto proto
 expect_merges 1
@@ -405,12 +465,15 @@ edit "the worker's digests disagree" worker.yaml "2s/$digest/$other_digest/"
 refuse "homelab's pins of garimpo-worker disagree"
 edit "only the observer pins the worker" worker.yaml '1,3d'
 refuse 'apps/garimpo/worker.yaml in homelab does not pin garimpo-worker'
-edit "the observer commit differs" ../github-runner/app.yaml "s/${commits[old]}/${commits[base]}/"
+edit "the observer commit differs" nix-daemon.yaml "s/${commits[old]}/${commits[base]}/"
 refuse "homelab's pins of garimpo-worker disagree"
-edit "the observer digest differs" ../github-runner/app.yaml "s/$digest/$other_digest/"
+edit "the observer digest differs" nix-daemon.yaml "s/$digest/$other_digest/"
 refuse "homelab's pins of garimpo-worker disagree"
-edit "the observer pins the server" ../github-runner/app.yaml "\$a $(pin image garimpo old)"
+edit "the observer pins the server" nix-daemon.yaml "\$a $(pin image garimpo old)"
 refuse 'homelab pins garimpo outside'
+edit "another manifest pins the worker" ../garimpo-site/app.yaml \
+  "\$a $(pin image garimpo-worker old)"
+refuse 'homelab pins garimpo-worker outside'
 edit "a pin has no digest" worker.yaml '2s/@.*//'
 refuse 'a pin that is not <commit>@<digest>'
 edit "a pin is a moving tag" app.yaml "1s/${commits[old]}/main/"

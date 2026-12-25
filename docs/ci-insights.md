@@ -156,6 +156,88 @@ only when it ran before the rebuild, because a later one can reuse what the rebu
 When a run has several causes, aligning is recommended only when it accounts for more rebuilt
 crates than the others together.
 
+## Why jobs failed
+
+Each job that failed keeps one cause. The run page and `get_run` in [MCP](mcp.md#get_run) show it with
+the log line that gave it, also for each earlier attempt that was retried,
+`garimpo.jobs.completed` has it as the label `failure.cause`, and
+`/performance` shows the failed runs of each day by cause.
+
+| Cause | What it means |
+| --- | --- |
+| `code` | The build, test, lint or check itself failed. |
+| `deploy` | The hand-off of a deploy failed, such as a pull request that didn't merge in time. |
+| `infrastructure` | The worker, its Nix daemon or its machine failed: a lost lease, a preempted slot, no memory or no disk. |
+| `network` | GitHub, a registry, a binary cache or a flake input didn't answer, answered HTTP 5xx, or refused for a rate limit. |
+| `timeout` | The job reached its time limit. |
+| `dependency` | A job, or a derivation in the same build, failed because one that it needs failed. |
+| `unknown` | No pattern matched. The line is the last one of the log that isn't from the worker. |
+
+A run counts once, under the cause of its root: `dependency` only when none of its jobs has another
+cause. When root jobs failed for different causes, the first one in the table counts. A step with
+`allow_failure` never gives the run its cause. A failed run with no cause yet counts as `unknown`.
+
+An `infrastructure` or `network` failure is [retried by itself](worker.md#automatic-retries), so it
+fails the run only when the retries fail too. A wrong pattern can therefore run a failed test again,
+or leave a lost worker without a retry.
+
+The state of a job gives its cause when it says enough: lost, preempted, timed out, crashed, refused
+for a missing secret, or cancelled because of a job it needs. For a job that ended as `failed`,
+garimpo reads the summary and the last 64 KiB of the log of that attempt when the job completes. The
+last line that matches a pattern of `ROOTS` decides, then the first pattern of `FALLBACKS` that
+matches any line. The stored line is redacted.
+
+To add a pattern, in `features/src/failures.rs`:
+
+1. Add it to `ROOTS`, or to `FALLBACKS` if the line only says that something failed. Write its parts in
+   lowercase. Use `by_the_job` for lines that the step or Nix prints itself, and `anywhere` for lines
+   that a build prints too. Tests print network errors of their own, so a network pattern is rarely
+   `anywhere`.
+2. Add a real log line to `LINES` in the tests, without names, tokens or addresses. A test fails while
+   a pattern has no line.
+3. Raise `PATTERNS_VERSION`. The `reflect-insights` cron then reads the failures of the last 90 days
+   again, 512 every 5 minutes, newest first. The counter keeps the causes it already counted.
+
+This lists what to add next:
+
+```sql
+SELECT failure_line, count(*)
+FROM jobs
+WHERE failure_cause = 'unknown' AND finished_at >= now() - interval '14 days'
+GROUP BY failure_line
+ORDER BY count(*) DESC
+LIMIT 20;
+```
+
+### Runs that a retry saved
+
+`job_retries` has one row for each failed attempt that was retried, with its cause, its worker and
+why it ran again. This counts the runs of the last 3 days that turned green only because of
+[automatic retries](worker.md#automatic-retries), and the runs that still failed on a cause that
+garimpo retries:
+
+```sql
+SELECT
+  count(*) FILTER (WHERE r.state = 'succeeded' AND t.automatic > 0 AND t.manual = 0) AS saved,
+  count(*) FILTER (
+    WHERE run_failure_cause(r.id, r.state) IN ('infrastructure', 'network')
+  ) AS still_failed,
+  count(*) AS finished
+FROM runs AS r
+CROSS JOIN LATERAL (
+  SELECT
+    count(*) FILTER (WHERE a.kind = 'automatic') AS automatic,
+    count(*) FILTER (WHERE a.kind = 'manual') AS manual
+  FROM jobs AS j
+  JOIN job_retries AS a ON a.job_id = j.id
+  WHERE j.run_id = r.id
+) AS t
+WHERE r.finished_at >= now() - interval '3 days';
+```
+
+A run that failed for a retried cause was out of retries, or had a step that isn't safe to run again.
+When the budget or the step was the reason, the summary of the job says so.
+
 ## Fuzz targets
 
 Each sweep reads the latest ten finished runs of every fuzz target. A finished run succeeded,
@@ -169,10 +251,54 @@ failed, crashed or timed out.
   fuzzed until its time limit recorded executions, so it does not count. Each project has one card.
   It names the targets and says how their runs ended. Its metric is the share of runs without work
   across the sampled runs of all enabled targets.
+- **Stuck targets** and **slower targets** have one card each per project. See
+  [Stuck and slower targets](#stuck-and-slower-targets).
 
 Follow-up counts runs by the same rules, so a run that only timed out does not look like a crash.
 It reads the project's latest 500 fuzz jobs, so on a busy project it can cover less than the whole
 follow-up window.
+
+### Stuck and slower targets
+
+A project has at most one open card for its stuck targets and one for its slower ones. Each lists
+every such target with its numbers, the worst first. The sweep reads up to 30 finished runs of each
+enabled target, out of the project's latest 500 fuzz jobs, and writes the list again each time. A
+target leaves the card when a later run no longer confirms it, or when someone disables it.
+
+A target is **stuck** when its latest runs all ended with the same number of coverage edges, and at
+least three of them had 10,000 executions or more. A run without a coverage number changes nothing.
+
+A target is **slower** when all of these hold for its latest two or more runs in a row:
+
+- Each ran at most 70% of the usual speed: the median of the three to eight runs before them.
+  Targets that usually do less than 100 executions per second don't count.
+- None reached more coverage edges than those earlier runs did at normal speed. Better seeds reach
+  deeper code, which is slower, and that is what fuzzing is for.
+- Each kept at most 70% of the speed that the project's other targets kept in the same CI run. On a
+  busy machine every target slows down, and none is listed. A project with one enabled target has
+  nothing to compare with, so this rule doesn't apply to it. In other projects, a run of one enabled
+  target alone doesn't count.
+
+Crashed runs end early, so their speed doesn't count. A target that stays slow leaves the card once
+the sweep reads too few runs from before the drop, because the lower speed is then the usual one.
+That takes about 25 runs, or fewer when the project has more than 16 targets, because they share the
+500 jobs.
+
+The metric of both cards is the share of enabled targets that are on the card. Follow-up measures it
+again with the same rules, over the targets that ran in its window.
+
+Dismissing one of these cards also hides the targets that would join it later.
+
+Until [#667](https://github.com/lorenzolfm/garimpo/issues/667), each target had its own cards for a
+stagnant corpus and for a drop in speed. The next sweep closes the ones that nobody started, which
+isn't a dismissal. Started cards keep their issue, their history and their follow-up.
+
+## Findings of Sentinel
+
+The sweep makes no card from a Sentinel finding, because the finding is already in the inbox. It used
+to, and it closes the old cards that nobody started: they expire, so they don't count as dismissed.
+Cards that someone started keep their issue and their follow-up. See
+[One Problem, One Item](design/009-loops.md#one-problem-one-item).
 
 ## History and ownership
 
@@ -199,9 +325,10 @@ Each applicable sweep checks every unfiled CI suggestion again:
 - It expires when the project's latest complete runs no longer include the check, and no new
   card is raised for that check.
 
-Crash-rate and no-work cards for fuzz targets follow their own rules. They expire when the latest
-finished runs no longer confirm them, and stay open with a note when fewer than three finished runs
-remain to check. A crash-rate card also expires when none of the remaining runs crashed.
+Cards for fuzz targets follow their own rules. They expire when the latest finished runs no longer
+confirm them, and stay open with a note when too few finished runs remain to check: fewer than
+three, or five for the card of slower targets. A crash-rate card also expires when none of the
+remaining runs crashed. The cards of stuck and slower targets expire when no target is left on them.
 
 A card that was filed as a GitHub issue follows the same rules, but it is **resolved** instead of
 expired. It leaves the list when recent runs no longer confirm the problem, and records when and
@@ -224,6 +351,6 @@ removed only when none of those runs has it, so one pull request that deletes a 
 hide it while other refs still run it. Without a complete run, no check counts as removed. Fuzz
 and mutation batch jobs never count as removed because their runs list only scheduled targets.
 
-**Show resolved, expired and dismissed** includes the reason and the original evidence. A recurrence
-links to the previous occurrence. Explicit dismissal keeps suppressing the same problem.
+**Done** in [the inbox](design/009-loops.md#the-inbox) lists the resolved, expired and dismissed cards,
+with the reason and the original evidence. Explicit dismissal keeps suppressing the same problem.
 Manual insights and suggestions linked to GitHub issues never expire, but they can be resolved.

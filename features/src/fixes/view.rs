@@ -5,16 +5,6 @@ pub(crate) struct Checked {
     archives: Vec<database::queries::inbox::Done>,
 }
 
-const fn above(grade: sentinel::grade::Grade) -> sentinel::grade::Grade {
-    match grade {
-        sentinel::grade::Grade::Low => sentinel::grade::Grade::Medium,
-        sentinel::grade::Grade::Medium => sentinel::grade::Grade::High,
-        sentinel::grade::Grade::High | sentinel::grade::Grade::Critical => {
-            sentinel::grade::Grade::Critical
-        },
-    }
-}
-
 impl Checked {
     pub(crate) async fn load(
         connection: &mut database::ReadConnection<'_>,
@@ -29,16 +19,60 @@ impl Checked {
         Ok(Self { watches, archives })
     }
 
+    fn watch_of(
+        &self,
+        id: &database::queries::inbox::Item,
+    ) -> Option<&database::queries::fixes::Watch> {
+        self.watches.iter().find(|watch| watch.item == *id)
+    }
+
+    pub(crate) fn pull_request(
+        &self,
+        id: &database::queries::inbox::Item,
+    ) -> Option<database::types::PositiveInteger> {
+        self.watch_of(id)?.merge.as_ref().map(|merge| merge.pull_request)
+    }
+
     pub(crate) fn apply(
         &self,
         item: &mut crate::inbox::item::Item,
         id: &database::queries::inbox::Item,
         changed_at: time::OffsetDateTime,
     ) {
-        let Some(watch) = self.watches.iter().find(|watch| watch.item == *id) else { return };
+        let Some(watch) = self.watch_of(id) else { return };
         let archived_at =
             self.archives.iter().find(|done| done.item == *id).map(|archived| archived.at);
         overlay(item, watch, archived_at, changed_at);
+    }
+
+    pub(crate) fn failed_fix(
+        &self,
+        id: &database::queries::inbox::Item,
+    ) -> Option<sentinel::grade::FailedFix> {
+        let watch = self.watch_of(id)?;
+        let database::queries::fixes::Phase::Judged { judged, .. } = &watch.phase else {
+            return None;
+        };
+        let (verdict, at) = settled(judged);
+        let is_archived = self.archives.iter().any(|done| done.item == *id && done.at > at);
+        if is_archived { None } else { failed(verdict) }
+    }
+}
+
+fn settled(
+    judged: &database::queries::fixes::Judged,
+) -> (database::types::fixes::FixVerdict, time::OffsetDateTime) {
+    judged
+        .overruled
+        .map_or((judged.verdict, judged.at), |overruled| (overruled.verdict, overruled.at))
+}
+
+const fn failed(verdict: database::types::fixes::FixVerdict) -> Option<sentinel::grade::FailedFix> {
+    match verdict {
+        database::types::fixes::FixVerdict::NotFixed => Some(sentinel::grade::FailedFix::NotFixed),
+        database::types::fixes::FixVerdict::Worse => Some(sentinel::grade::FailedFix::Worse),
+        database::types::fixes::FixVerdict::Fixed
+        | database::types::fixes::FixVerdict::CantTell => None,
     }
 }
 
@@ -98,13 +132,12 @@ fn overlay(
             (crate::inbox::item::State::Verifying, note, deployed.at)
         },
         database::queries::fixes::Phase::Judged { judged, .. } => {
-            let at = judged.overruled.map_or(judged.at, |overruled| overruled.at);
+            let (verdict, at) = settled(judged);
             if archived_at.is_some_and(|archived| archived > at) {
                 item.state = crate::inbox::item::State::Dismissed;
                 item.note = Some("archived after its check".to_owned());
                 return;
             }
-            let verdict = judged.overruled.map_or(judged.verdict, |overruled| overruled.verdict);
             let state = match verdict {
                 database::types::fixes::FixVerdict::Fixed => {
                     let came_back =
@@ -123,21 +156,12 @@ fn overlay(
             } else {
                 (*judged.reason).to_owned()
             };
+            if let Some(failed) = failed(verdict) {
+                item.grade_by(failed.apply(&item.ruled));
+            }
             (state, note, at)
         },
     };
-    match state {
-        crate::inbox::item::State::NotFixed => {
-            let grade = above(item.ruled.grade);
-            let reason = format!("A fix was tried and didn't work. {}", item.ruled.reason);
-            item.grade_by(sentinel::grade::Graded::new(grade, reason));
-        },
-        crate::inbox::item::State::GotWorse => {
-            let reason = "It got worse after its fix was deployed.";
-            item.grade_by(sentinel::grade::Graded::new(sentinel::grade::Grade::Critical, reason));
-        },
-        _ => {},
-    }
     item.state = state;
     item.note = Some(note);
     item.changed_at = item.changed_at.max(at);
@@ -476,12 +500,7 @@ fn shown(
 }
 
 pub(crate) fn link(base_url: Option<&str>, item: &crate::inbox::item::ItemId) -> Option<String> {
-    let base = base_url?.trim_end_matches('/');
-    Some(match item {
-        crate::inbox::item::ItemId::Finding(id) => format!("{base}/inbox/finding/{}", id.as_str()),
-        crate::inbox::item::ItemId::Insight(id) => format!("{base}/inbox/insight/{}", **id),
-        crate::inbox::item::ItemId::Suggestion(id) => format!("{base}/inbox/suggestion/{}", **id),
-    })
+    Some(format!("{}{}", base_url?.trim_end_matches('/'), item.path()))
 }
 
 pub(crate) async fn history(

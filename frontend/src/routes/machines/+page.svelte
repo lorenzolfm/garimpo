@@ -57,6 +57,7 @@
     formatRelativeTime,
     formatWorkerBatchLane,
     formatWorkerBudget,
+    formatWorkerBudgetLimit,
     formatWorkerGateLabel,
     formatWorkerHeadroom,
     hasDeployLabel,
@@ -609,7 +610,6 @@
               size="sm"
               disabled={pending?.action === "pair"}
               bind:value={pairTtl}
-              class="font-mono"
             >
               <option value="15m">15m</option>
               <option value="1h">1h</option>
@@ -630,7 +630,6 @@
               size="sm"
               disabled={pending?.action === "pair"}
               bind:value={pairCodeRule}
-              class="font-mono"
             >
               {@render codeRuleOptions()}
             </SelectInput>
@@ -827,7 +826,6 @@
                     name="onboardingPreset"
                     size="sm"
                     bind:value={onboardingPreset}
-                    class="font-mono"
                   >
                     <option value="dedicated">dedicated</option>
                     <option value="workstation">workstation</option>
@@ -1256,6 +1254,7 @@
         {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
         {@const batchLaneSummary = formatWorkerBatchLane(worker.batchLane)}
         {@const budgetSummary = formatWorkerBudget(worker)}
+        {@const budgetLimitSummary = formatWorkerBudgetLimit(worker.budgetLimit)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1566,6 +1565,9 @@
                 {#if budgetSummary}
                   <div class="text-xs text-fg-secondary">{budgetSummary}</div>
                 {/if}
+                {#if budgetLimitSummary}
+                  <div class="text-xs text-fg-secondary">{budgetLimitSummary}</div>
+                {/if}
                 {#if batchLaneSummary}
                   <div class="text-xs text-fg-secondary">{batchLaneSummary}</div>
                 {/if}
@@ -1746,7 +1748,6 @@
                         size="sm"
                         disabled={busy}
                         bind:value={row.codeRule}
-                        class="font-mono"
                       >
                         {@render codeRuleOptions()}
                       </SelectInput>

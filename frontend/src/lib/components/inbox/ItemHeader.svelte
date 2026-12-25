@@ -12,9 +12,11 @@
     TextInput,
   } from "$lib/components/ui";
   import {
+    COMEBACKS_WINDOW,
     INBOX_GRADES,
     INBOX_KINDS,
     activityText,
+    comebacksText,
     itemHref,
     labelIn,
     placeText,
@@ -47,7 +49,7 @@
 
   const member = $derived(item.member);
   const place = $derived(
-    placeText({ ...member, sharesCause: false, startedAt: null, members: [member] }),
+    placeText({ ...member, sharesCause: false, startedAt: null, problems: 1, members: [member] }),
   );
   const sources = $derived(new Map(item.sources.map((source) => [source.id, source])));
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
@@ -110,6 +112,12 @@
     {/if}
     {#if member.changedAt}
       <span>last activity <RelativeTime iso={member.changedAt} {now} text={activityText} /></span>
+    {/if}
+    {#if member.stoppedAt}
+      <span>stopped <RelativeTime iso={member.stoppedAt} {now} text={activityText} /></span>
+    {/if}
+    {#if member.comebacks > 0}
+      <span>{comebacksText(member.comebacks)} {COMEBACKS_WINDOW}</span>
     {/if}
   </div>
 
@@ -174,6 +182,19 @@
         Useful
       </Button>
     </form>
+    {#if item.canUnmute}
+      <form method="POST" action="?/unmute" use:enhance={submitting}>
+        <Button
+          type="submit"
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          disabled={isPending}
+        >
+          Unmute
+        </Button>
+      </form>
+    {/if}
     {#if canSnooze(member)}
       <form
         method="POST"

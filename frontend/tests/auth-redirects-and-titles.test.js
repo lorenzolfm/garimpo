@@ -47,6 +47,7 @@ function rawMethod(path) {
 
 let listPasskeysShouldFail = false;
 let passwordMustChange = false;
+let sessionsWithoutLogin = 0;
 
 /** @type {import("@grpc/grpc-js").Server | undefined} */
 let adminService;
@@ -72,6 +73,7 @@ before(async () => {
       listPasskeys: rawMethod("/garimpo.admin.v1.AdminService/ListPasskeys"),
       listPermissions: rawMethod("/garimpo.admin.v1.AdminService/ListPermissions"),
       listCrons: rawMethod("/garimpo.admin.v1.AdminService/ListCrons"),
+      openNoLoginSession: rawMethod("/garimpo.admin.v1.AdminService/OpenNoLoginSession"),
     },
     {
       whoAmI: (
@@ -112,6 +114,13 @@ before(async () => {
         /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
       ) => {
         callback(null, Buffer.alloc(0));
+      },
+      openNoLoginSession: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+      ) => {
+        sessionsWithoutLogin += 1;
+        callback(null, encodeStringField1(SESSION_TOKEN));
       },
       listCrons: (
         /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
@@ -255,6 +264,16 @@ describe("login redirects", () => {
     const response = await fetch(`${origin}/`, { redirect: "manual" });
     assert.equal(response.status, 303);
     assert.equal(response.headers.get("location"), "/login");
+  });
+
+  it("asks for a login on every page unless GARIMPO_LOGIN turns it off", async () => {
+    assert.equal(process.env.GARIMPO_LOGIN, undefined);
+    for (const path of ["/runs", "/schedule", "/projects/demo/secrets", "/admin"]) {
+      const response = await fetch(`${origin}${path}`, { redirect: "manual" });
+      assert.equal(response.status, 303, path);
+      assert.equal(response.headers.get("location"), `/login?next=${encodeURIComponent(path)}`);
+    }
+    assert.equal(sessionsWithoutLogin, 0);
   });
 
   it("renders /login with Sign in title and next=/ by default", async () => {

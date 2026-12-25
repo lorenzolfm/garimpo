@@ -14,6 +14,7 @@ import type {
 } from "$lib/fix-check";
 import type {
   ActNowView,
+  CheckedSourceName,
   InboxGradeName,
   InboxGroupingName,
   InboxKindName,
@@ -23,6 +24,7 @@ import type {
   InboxStateName,
   InboxTrayName,
   InboxView,
+  SourceCheckView,
 } from "$lib/inbox";
 import type {
   ArchiveReasonName,
@@ -30,6 +32,7 @@ import type {
   LevelName,
   OriginName,
   RatingView,
+  SameProblemView,
   SourceView,
   StartView,
   VerbName,
@@ -43,6 +46,7 @@ import {
   FixStage,
   FixVerdict,
   InboxArchiveReason,
+  InboxCheckSource,
   InboxGrade,
   InboxGrouping,
   InboxKind,
@@ -55,12 +59,14 @@ import {
   type FixProposal,
   type FixReading,
   type GetInboxItemResponse,
+  type InboxCheck,
   type InboxFix,
   type InboxMember,
   type InboxNeighbour,
   type InboxRating,
   type InboxReady,
   type InboxRow,
+  type InboxSameProblem,
   type InboxSource,
 } from "$lib/proto/garimpo/v1/loops";
 import { authMetadata, InvalidResponseError, loops, unary } from "./grpc";
@@ -179,6 +185,11 @@ const CHECK_SOURCES: Record<CheckSourceName, FixSource> = {
   database: FixSource.DATABASE,
 };
 
+const CHECKED: Record<CheckedSourceName, InboxCheckSource> = {
+  sentinel: InboxCheckSource.SENTINEL,
+  insights: InboxCheckSource.INSIGHTS,
+};
+
 const ANSWERS = { comment: FixAnswer.COMMENT, reopen: FixAnswer.REOPEN } as const;
 export type FixAnswerName = keyof typeof ANSWERS;
 
@@ -215,6 +226,8 @@ function memberView(member: InboxMember): InboxMemberView {
       member.chosenGrade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, member.chosenGrade),
     startedAt: timestampToIso(member.startedAt),
     changedAt: timestampToIso(member.changedAt),
+    stoppedAt: timestampToIso(member.stoppedAt),
+    comebacks: member.comebacks,
     issueUrl: webUrl(member.issueUrl),
   };
 }
@@ -229,7 +242,16 @@ function rowView(row: InboxRow): InboxRowView {
     grade: nameOf(GRADES, row.grade),
     reason: row.reason,
     startedAt: timestampToIso(row.startedAt),
+    problems: row.problems,
     members: row.members.map(memberView),
+  };
+}
+
+function sourceCheckView({ source, checkedAt, failure }: InboxCheck): SourceCheckView {
+  return {
+    source: nameOf(CHECKED, source),
+    checkedAt: timestampToIso(checkedAt),
+    failure: failure ? { since: timestampToIso(failure.since), error: failure.error } : null,
   };
 }
 
@@ -256,6 +278,7 @@ export async function listInbox(
     { metadata: authMetadata(token) },
   );
   return {
+    checks: response.checks.map(sourceCheckView),
     counts: {
       "needs-you": response.needsYou,
       "in-flight": response.inFlight,
@@ -264,6 +287,8 @@ export async function listInbox(
     },
     actNow: response.actNow.map(rowView),
     actNowTotal: response.actNowTotal,
+    stopped: response.stopped.map(rowView),
+    stoppedTotal: response.stoppedTotal,
     groups: response.groups.map((group) => ({
       key: group.key,
       name: group.name,
@@ -284,15 +309,15 @@ export async function listInbox(
 export async function countActNow(token: string): Promise<ActNowView | null> {
   try {
     const client = loops();
-    const { rows, isPartial } = await unary(
+    const { problems, isPartial } = await unary(
       client,
       client.countActNow,
       {},
       { metadata: authMetadata(token), timeoutMs: ACT_NOW_TIMEOUT_MS },
     );
-    return { rows, isPartial };
+    return { problems, isPartial };
   } catch (caught) {
-    console.error("Counting the Act now rows failed:", caught);
+    console.error("Counting the Act now problems failed:", caught);
     return null;
   }
 }
@@ -494,6 +519,13 @@ function neighbourView(neighbour: InboxNeighbour | undefined) {
   return { kind: nameOf(KINDS, kind), id, title: neighbour.title };
 }
 
+function sameProblemView({ item, title, isUnderWay }: InboxSameProblem): SameProblemView {
+  if (!item) {
+    throw new InvalidResponseError("An item with the same problem has no reference");
+  }
+  return { kind: nameOf(KINDS, item.kind), id: item.id, title, isUnderWay };
+}
+
 export async function getInboxItem(token: string, item: ItemRef): Promise<ItemView> {
   const client = loops();
   const found = await unary(
@@ -548,6 +580,9 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
       return { at, title, text, points, url: linkOf(event.url), isByPerson, email };
     }),
     isHearted: found.isHearted,
+    canUnmute: found.canUnmute,
+    sameProblem: found.sameProblem.map(sameProblemView),
+    coveringFinding: found.coveringFingerprint ?? null,
     previous: neighbourView(found.previous),
     next: neighbourView(found.next),
   };
@@ -614,6 +649,16 @@ export async function snoozeInboxItem(token: string, item: ItemRef, hours: numbe
     client,
     client.snoozeInboxItem,
     { item: toRef(item), hours },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function unmuteInboxItem(token: string, item: ItemRef) {
+  const client = loops();
+  await unary(
+    client,
+    client.unmuteInboxItem,
+    { item: toRef(item) },
     { metadata: authMetadata(token) },
   );
 }

@@ -159,18 +159,12 @@ pub(super) fn parse_query(
     })
 }
 
-fn proto_ref(id: features::inbox::item::ItemId) -> crate::proto::InboxRef {
-    let kind = proto_kind(id.kind()).into();
-    let id = match id {
-        features::inbox::item::ItemId::Finding(fingerprint) => fingerprint.into_string(),
-        features::inbox::item::ItemId::Insight(id) => (*id).to_string(),
-        features::inbox::item::ItemId::Suggestion(public_id) => public_id.to_string(),
-    };
-    crate::proto::InboxRef { kind, id }
+fn proto_ref(id: &features::inbox::item::ItemId) -> crate::proto::InboxRef {
+    crate::proto::InboxRef { kind: proto_kind(id.kind()).into(), id: id.text() }
 }
 
 fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember {
-    let id = proto_ref(item.id);
+    let id = proto_ref(&item.id);
     let chosen = item
         .choice
         .map_or(crate::proto::InboxGrade::Unspecified, |choice| proto_grade(choice.grade));
@@ -196,6 +190,8 @@ fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember 
         started_at: Some(crate::grpc::timestamp(item.started_at)),
         changed_at: Some(crate::grpc::timestamp(item.changed_at)),
         issue_url: item.issue_url.unwrap_or_default(),
+        stopped_at: item.stopped_at.map(crate::grpc::timestamp),
+        comebacks: item.comebacks,
     }
 }
 
@@ -207,6 +203,22 @@ fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
         reason: row.reason,
         started_at: Some(crate::grpc::timestamp(row.started_at)),
         members: row.members.into_iter().map(proto_member).collect(),
+        problems: row.problems,
+    }
+}
+
+fn proto_check(check: features::checks::SourceCheck) -> crate::proto::InboxCheck {
+    let source = match check.source {
+        database::types::inbox::CheckSource::Sentinel => crate::proto::InboxCheckSource::Sentinel,
+        database::types::inbox::CheckSource::Insights => crate::proto::InboxCheckSource::Insights,
+    };
+    crate::proto::InboxCheck {
+        source: source.into(),
+        checked_at: check.checked_at.map(crate::grpc::timestamp),
+        failure: check.failure.map(|failure| crate::proto::InboxCheckFailure {
+            since: Some(crate::grpc::timestamp(failure.since)),
+            error: failure.error.to_string(),
+        }),
     }
 }
 
@@ -223,7 +235,9 @@ fn proto_group(card: features::inbox::view::Card) -> crate::proto::InboxGroup {
     }
 }
 
-pub(super) fn proto_inbox(inbox: features::inbox::Inbox) -> crate::proto::ListInboxResponse {
+pub(super) fn proto_inbox(
+    inbox: features::inbox::Inbox<features::inbox::view::View>,
+) -> crate::proto::ListInboxResponse {
     let view = inbox.view;
     let count = |wanted: features::inbox::item::Tray| {
         view.counts.iter().find(|(tray, _)| *tray == wanted).map_or(0, |(_, count)| *count)
@@ -240,5 +254,8 @@ pub(super) fn proto_inbox(inbox: features::inbox::Inbox) -> crate::proto::ListIn
         missing: inbox.missing.into_iter().map(|kind| proto_kind(kind).into()).collect(),
         is_cut: inbox.is_cut,
         sentinel_paused: inbox.paused,
+        checks: inbox.checks.into_iter().map(proto_check).collect(),
+        stopped: view.stopped.into_iter().map(proto_row).collect(),
+        stopped_total: view.stopped_total,
     }
 }

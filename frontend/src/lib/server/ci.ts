@@ -1,13 +1,6 @@
 import * as env from "$app/env/private";
-import type {
-  InsightEvidenceView,
-  InsightOptionView,
-  InsightSignalKindName,
-  OptionEffortName,
-  InsightCardLifecycleView,
-  InsightCardView,
-  SweepInsightsResult,
-} from "$lib/insights";
+import type { FailureCauseName, FailureTrendDayView, FailureTrendRunsName } from "$lib/failures";
+import type { InsightSignalKindName, ListedInsightView } from "$lib/insights";
 import type {
   CacheMachineInventoryView,
   CacheMachineView,
@@ -40,6 +33,8 @@ import {
   type AnnotationStyle as AnnotationStyleName,
   type DispatchInputSpecView,
   type DispatchInputTypeName,
+  type JobEarlierAttemptView,
+  type JobRetryName,
   type JobView,
   type LogChunkView,
   type LogStreamName,
@@ -62,6 +57,7 @@ import type {
 } from "$lib/webhooks";
 import {
   DispatchInputType,
+  FailureTrendRuns,
   type DispatchInputSpec,
   type GetProjectPerformanceResponse,
   type GetRunResponse,
@@ -70,11 +66,13 @@ import {
   type ListUndeclaredReposResponse,
   type RegisteredCacheMachine,
 } from "$lib/proto/garimpo/v1/control";
+import type { FailureTrendDay } from "$lib/proto/garimpo/v1/control";
 import type {
   Insight,
   InsightMetricInput,
   InsightScope,
   Job,
+  JobEarlierAttempt,
   JobLogChunk,
   NewJobInput,
   Project,
@@ -87,18 +85,20 @@ import type {
   Worker,
 } from "$lib/proto/garimpo/v1/types";
 import {
+  FailureCause,
   AnnotationStyle,
   InsightMetric,
-  InsightOptionEffort,
   InsightSignalKind,
   JobExpectedSizeSource,
   JobKind,
   JobLogStream,
+  JobRetryKind,
   JobState,
   NotificationChannelKind,
   NotificationDeliveryStatus,
   RunCancelReason,
   RunPriority,
+  RunPriorityReason,
   RunSender,
   RunState,
   RunTriggerEvent,
@@ -110,6 +110,7 @@ import {
 import type { Duration } from "$lib/proto/google/protobuf/duration";
 import {
   InvalidResponseError,
+  SWEEP_TIMEOUT_MS,
   ServerConfigError,
   authMetadata,
   control,
@@ -172,6 +173,31 @@ function runPriority(priority: RunPriority): RunView["priority"] {
   }
 }
 
+function runPriorityReason(reason: RunPriorityReason): RunView["priorityReason"] {
+  switch (reason) {
+    case RunPriorityReason.PUSH:
+      return "push";
+    case RunPriorityReason.PROJECT_SETTING:
+      return "project_setting";
+    case RunPriorityReason.HUMAN_SENDER:
+      return "human_sender";
+    case RunPriorityReason.EARLIER_HUMAN_PUSH:
+      return "earlier_human_push";
+    case RunPriorityReason.BOT_SENDER:
+      return "bot_sender";
+    case RunPriorityReason.STARTED_BY_PERSON:
+      return "started_by_person";
+    case RunPriorityReason.SENDER_TYPE_UNAVAILABLE:
+      return "sender_type_unavailable";
+    case RunPriorityReason.BOT_ACTOR:
+      return "bot_actor";
+    case RunPriorityReason.DEFAULT:
+      return "default";
+    default:
+      return null;
+  }
+}
+
 function durationSeconds(duration: Duration | undefined): number {
   return duration === undefined ? 0 : Number(duration.seconds) + duration.nanos / 1e9;
 }
@@ -197,6 +223,53 @@ function runSenderName(sender: RunSender): "person" | "bot" {
   }
 }
 
+function failureCauseName(cause: FailureCause): FailureCauseName | null {
+  switch (cause) {
+    case FailureCause.UNSPECIFIED:
+      return null;
+    case FailureCause.CODE:
+      return "code";
+    case FailureCause.DEPLOY:
+      return "deploy";
+    case FailureCause.INFRASTRUCTURE:
+      return "infrastructure";
+    case FailureCause.NETWORK:
+      return "network";
+    case FailureCause.TIMEOUT:
+      return "timeout";
+    case FailureCause.UNKNOWN:
+      return "unknown";
+    case FailureCause.DEPENDENCY:
+      return "dependency";
+    default:
+      throw new InvalidResponseError(`Unknown FailureCause: ${String(cause)}`);
+  }
+}
+
+function jobRetryName(retry: JobRetryKind): JobRetryName {
+  switch (retry) {
+    case JobRetryKind.AUTOMATIC:
+      return "automatic";
+    case JobRetryKind.SETTING:
+      return "setting";
+    case JobRetryKind.MANUAL:
+      return "manual";
+    default:
+      throw new InvalidResponseError(`Unknown JobRetryKind: ${String(retry)}`);
+  }
+}
+
+function earlierAttemptView(earlier: JobEarlierAttempt): JobEarlierAttemptView {
+  return {
+    attempt: earlier.attempt,
+    cause: failureCauseName(earlier.cause) ?? "unknown",
+    line: earlier.line ?? null,
+    workerName: earlier.workerName,
+    retry: jobRetryName(earlier.retry),
+    retriedAt: iso(earlier.retriedAt),
+  };
+}
+
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
@@ -207,11 +280,12 @@ export function runView(run: Run): RunView {
     headSha: run.headSha,
     actor: run.actor,
     priority: runPriority(run.priority),
+    priorityReason: runPriorityReason(run.priorityReason),
     prSenderIsBot: run.prSenderIsBot,
-    prPriorHumanPush: run.prPriorHumanPush,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
+    failureCause: failureCauseName(run.failureCause),
     supersededByRunId:
       run.supersededByRunId === undefined ? null : run.supersededByRunId.toString(),
     createdAt: iso(run.createdAt),
@@ -318,6 +392,9 @@ export function jobView(job: Job): JobView {
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
     networkFailure: job.networkFailure,
+    failureCause: failureCauseName(job.failureCause),
+    failureLine: job.failureLine ?? null,
+    earlierAttempts: (job.earlierAttempts ?? []).map(earlierAttemptView),
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),
@@ -929,6 +1006,13 @@ export function workerView(worker: Worker): WorkerView {
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
     ownerBudget: ownerBudgetName(worker.ownerBudget),
+    budgetLimit:
+      worker.budgetLimit === undefined
+        ? null
+        : {
+            coresMillicores: worker.budgetLimit.coresMillicores,
+            memoryMib: worker.budgetLimit.memoryMib,
+          },
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
@@ -1131,78 +1215,15 @@ function insightSignalKindName(kind: InsightSignalKind): InsightSignalKindName {
   }
 }
 
-function insightOptionEffortName(effort: InsightOptionEffort): OptionEffortName {
-  switch (effort) {
-    case InsightOptionEffort.LOW:
-      return "low";
-    case InsightOptionEffort.MEDIUM:
-      return "medium";
-    case InsightOptionEffort.HIGH:
-      return "high";
-    default:
-      throw new Error(`unexpected InsightOptionEffort enum value: ${String(effort)}`);
-  }
-}
-
-function insightCardLifecycleView(lifecycle: Insight["lifecycle"]): InsightCardLifecycleView {
-  if (lifecycle.oneofKind === "dismissed") {
-    return {
-      state: "dismissed",
-      githubIssueNumber: lifecycle.dismissed.githubIssueNumber ?? null,
-    };
-  }
-  return insightLifecycleView(lifecycle);
-}
-
-export function insightCardView(insight: Insight): InsightCardView {
-  const lifecycle = insightCardLifecycleView(insight.lifecycle);
-  const evidence: InsightEvidenceView = {
-    summary: insight.evidence?.summary ?? "",
-    metricName: insight.evidence?.metricName ?? null,
-    query: insight.evidence?.query ?? null,
-    link: insight.evidence?.link ?? null,
-    linkLabel: insight.evidence?.linkLabel ?? null,
-    sampleCount: insight.evidence?.sampleCount ?? 0,
-    details: insight.evidence?.details ?? [],
-    affectedProjects: insight.evidence?.affectedProjects ?? [],
-  };
-  const options: InsightOptionView[] = insight.options.map((option) => ({
-    title: option.title,
-    tradeoffs: option.tradeoffs,
-    effort: insightOptionEffortName(option.effort),
-    recommended: option.recommended,
-  }));
+function listedInsightView(insight: Insight): ListedInsightView {
   return {
     id: insight.id.toString(),
     projectId: insight.projectId.toString(),
     signalKind: insightSignalKindName(insight.signalKind),
-    fingerprint: insight.fingerprint ?? null,
-    metric: insightMetricName(insight.metric),
-    scope: insightScopeView(insight.scope),
     title: insight.title,
-    summary: insight.summary ?? null,
-    action: insight.action,
-    evidence,
-    options,
-    expectedImpact: insight.expectedImpact ?? null,
     confidence: insight.confidence,
     rankScore: insight.rankScore,
-    expiryReason: insight.expiryReason,
-    previousInsightId: insight.previousInsightId?.toString(),
-    recheckNote: insight.recheckNote,
-    resolvedAt: iso(insight.resolvedAt) ?? undefined,
-    resolvedReason: insight.resolvedReason,
-    chosenOption: insight.chosenOption ?? null,
-    baselineValue: insight.baselineValue,
-    baselineWindowStart: iso(insight.baselineWindowStart),
-    baselineWindowEnd: iso(insight.baselineWindowEnd),
-    baselineSampleCount: insight.baselineSampleCount,
-    thresholdRatio: insight.thresholdRatio,
-    reflectWindowDays: insight.reflectWindowDays,
-    reflectMinRuns: insight.reflectMinRuns,
-    createdAt: iso(insight.createdAt),
-    updatedAt: iso(insight.updatedAt),
-    ...lifecycle,
+    state: insightLifecycleView(insight.lifecycle).state,
   };
 }
 
@@ -1346,6 +1367,43 @@ export async function getProjectPerformance(
   return projectPerformanceView(response);
 }
 
+function failureTrendRuns(runs: FailureTrendRunsName): FailureTrendRuns {
+  switch (runs) {
+    case "all":
+      return FailureTrendRuns.ALL;
+    case "main":
+      return FailureTrendRuns.DEFAULT_BRANCH;
+    case "pull_requests":
+      return FailureTrendRuns.PULL_REQUESTS;
+  }
+}
+
+function failureTrendDay(day: FailureTrendDay): FailureTrendDayView {
+  const failedRuns: FailureTrendDayView["failedRuns"] = {};
+  for (const { cause, runs } of day.failedRuns) {
+    const name = failureCauseName(cause);
+    if (name === null) {
+      throw new InvalidResponseError("GetFailureTrend returned failed runs without a cause.");
+    }
+    failedRuns[name] = runs;
+  }
+  return { date: day.date, finishedRuns: day.finishedRuns, failedRuns };
+}
+
+export async function getFailureTrend(
+  projectId: bigint | undefined,
+  runs: FailureTrendRunsName,
+  windowDays: number,
+): Promise<FailureTrendDayView[]> {
+  const client = control();
+  const response = await unary(client, client.getFailureTrend, {
+    projectId,
+    runs: failureTrendRuns(runs),
+    windowDays,
+  });
+  return response.days.map(failureTrendDay);
+}
+
 function insightMetricInput(metric: InsightMetricName): InsightMetricInput {
   switch (metric) {
     case "run_duration_p50":
@@ -1417,70 +1475,21 @@ export async function createInsight(params: CreateInsightParams): Promise<Insigh
   return insightView(response.insight);
 }
 
-export type ListInsightsParams = {
-  focusId?: bigint;
-  projectId?: bigint;
-  includeDismissed?: boolean;
-  limit?: number;
-};
-
-export async function listInsights(params: ListInsightsParams = {}): Promise<InsightCardView[]> {
+export async function listInsights(limit: number): Promise<ListedInsightView[]> {
   const client = control();
-  const response = await unary(client, client.listInsights, {
-    projectId: params.projectId,
-    includeDismissed: params.includeDismissed,
-    focusId: params.focusId,
-    limit: params.limit ?? 200,
-  });
-  return response.insights.map(insightCardView);
+  const response = await unary(client, client.listInsights, { limit });
+  return response.insights.map(listedInsightView);
 }
 
-export async function sweepInsights(
-  params: {
-    projectId?: bigint;
-    windowDays?: number;
-  } = {},
-): Promise<SweepInsightsResult> {
+export async function sweepInsights(): Promise<{ created: number; updated: number }> {
   const client = control();
-  const response = await unary(client, client.sweepInsights, {
-    projectId: params.projectId,
-    windowDays: params.windowDays,
-  });
-  return {
-    projectsScanned: response.projectsScanned,
-    suggestionsGenerated: response.suggestionsGenerated,
-    created: response.created,
-    updated: response.updated,
-    skipped: response.skipped,
-  };
-}
-
-export async function handoffInsight(params: {
-  insightId: bigint;
-  optionIndex?: number;
-}): Promise<{ insight: InsightCardView; githubIssueNumber: number; issueUrl: string }> {
-  const client = control();
-  const response = await unary(client, client.handoffInsight, {
-    insightId: params.insightId,
-    optionIndex: params.optionIndex,
-  });
-  if (!response.insight) {
-    throw new Error("HandoffInsight response missing insight payload");
-  }
-  return {
-    insight: insightCardView(response.insight),
-    githubIssueNumber: response.githubIssueNumber,
-    issueUrl: response.issueUrl,
-  };
-}
-
-export async function dismissInsight(insightId: bigint): Promise<InsightCardView> {
-  const client = control();
-  const response = await unary(client, client.dismissInsight, { insightId });
-  if (!response.insight) {
-    throw new Error("DismissInsight response missing insight payload");
-  }
-  return insightCardView(response.insight);
+  const { created, updated } = await unary(
+    client,
+    client.sweepInsights,
+    {},
+    { timeoutMs: SWEEP_TIMEOUT_MS },
+  );
+  return { created, updated };
 }
 
 function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView {

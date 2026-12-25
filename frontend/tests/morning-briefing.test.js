@@ -75,6 +75,7 @@ function makeRun(overrides = {}) {
     projectId: "1",
     trigger: "push",
     priority: "normal",
+    priorityReason: "default",
     refName: "refs/heads/main",
     headSha: "abcdef1234567890abcdef1234567890abcdef12",
     actor: "lorenzolfm",
@@ -89,47 +90,20 @@ function makeRun(overrides = {}) {
 }
 
 /**
- * @param {Record<string, unknown>} overrides
- * @returns {import("../src/lib/insights").InsightCardView}
+ * @param {Partial<import("../src/lib/insights").ListedInsightView>} overrides
+ * @returns {import("../src/lib/insights").ListedInsightView}
  */
 function makeInsight(overrides = {}) {
-  return /** @type {import("../src/lib/insights").InsightCardView} */ ({
+  return {
     id: "10",
     projectId: "1",
     signalKind: "fuzz",
-    fingerprint: "fp-1",
-    metric: "failure_rate",
-    scope: { kind: "project" },
     title: "Crash in parser fuzz target",
-    summary: "Reproducible crash in parser.",
-    action: "Fix bounds check",
-    evidence: {
-      summary: "3 crashes overnight",
-      metricName: null,
-      query: null,
-      link: null,
-      linkLabel: null,
-      sampleCount: 3,
-      details: [],
-    },
-    options: [],
-    expectedImpact: null,
     confidence: 0.9,
     rankScore: 85,
-    chosenOption: null,
-    baselineValue: 0,
-    baselineWindowStart: null,
-    baselineWindowEnd: null,
-    baselineSampleCount: 10,
-    thresholdRatio: 1.5,
-    reflectWindowDays: 7,
-    reflectMinRuns: 5,
-    createdAt: "2026-12-17T06:00:00.000Z",
-    updatedAt: "2026-12-17T06:00:00.000Z",
     state: "open",
-    githubIssueNumber: null,
     ...overrides,
-  });
+  };
 }
 
 /**
@@ -204,8 +178,8 @@ describe("morning briefing branch matching and parsers", () => {
       briefing.findingHref(VALID_FINGERPRINT_A),
       `/inbox/finding/${VALID_FINGERPRINT_A}`,
     );
-    assert.equal(briefing.findingHref("short"), "/sentinel");
-    assert.equal(briefing.findingHref("../admin"), "/sentinel");
+    assert.equal(briefing.findingHref("short"), "/inbox?kind=finding");
+    assert.equal(briefing.findingHref("../admin"), "/inbox?kind=finding");
   });
 
   it("derives closed BriefingViewState variants from overview state and briefing", () => {
@@ -415,7 +389,7 @@ describe("deriveMorningBriefing", () => {
           data: [
             makeInsight({ id: "1", title: "Lower rank", rankScore: 40, state: "open" }),
             makeInsight({ id: "2", title: "Highest rank", rankScore: 95, state: "open" }),
-            makeInsight({ id: "3", title: "Dismissed item", rankScore: 99, state: "dismissed" }),
+            makeInsight({ id: "3", title: "Finished item", rankScore: 99, state: "improved" }),
           ],
         },
         findings: {
@@ -484,6 +458,20 @@ describe("deriveMorningBriefing", () => {
         [VALID_FINGERPRINT_D, "warning", `/inbox/finding/${VALID_FINGERPRINT_D}`],
         [VALID_FINGERPRINT_A, "info", `/inbox/finding/${VALID_FINGERPRINT_A}`],
       ],
+    );
+  });
+
+  it("puts the surest and then the newest insight first when their ranks are equal", async () => {
+    const { rankInsights } = await vite.ssrLoadModule("/src/lib/insights.ts");
+    const ranked = rankInsights([
+      makeInsight({ id: "99" }),
+      makeInsight({ id: "100" }),
+      makeInsight({ id: "3", confidence: 0.95 }),
+      makeInsight({ id: "2", rankScore: 90, confidence: 0.1 }),
+    ]);
+    assert.deepEqual(
+      ranked.map((/** @type {{ id: string }} */ { id }) => id),
+      ["2", "3", "100", "99"],
     );
   });
 
@@ -701,8 +689,9 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /href="\/runs\/501"/);
     assert.match(body, /href="\/runs\/500"/);
     assert.match(body, /href="\/projects"/);
-    assert.match(body, /href="\/insights"/);
-    assert.match(body, /href="\/sentinel"/);
+    assert.match(body, /href="\/inbox\?kind=insight"/);
+    assert.match(body, /href="\/inbox\?kind=finding"/);
+    assert.match(body, /href="\/inbox\/insight\/11"/);
     assert.match(body, new RegExp(`href="/inbox/finding/${VALID_FINGERPRINT_A}"`));
     assert.match(body, /href="\/schedule"/);
     assert.match(body, /href="\/schedule\?slot=slot-1"/);
@@ -713,7 +702,14 @@ describe("MorningBriefingCards SSR", () => {
 
     const targetSizePattern =
       '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
-    for (const label of ["Machines", "All runs", "Projects", "Insights", "Sentinel", "Schedule"]) {
+    for (const label of [
+      "Machines",
+      "All runs",
+      "Projects",
+      "All insights",
+      "All findings",
+      "Schedule",
+    ]) {
       assert.match(
         body,
         new RegExp(`${targetSizePattern}${label}</a>`),
@@ -942,6 +938,7 @@ describe("MorningBriefingCards SSR", () => {
               state: "pending",
               trigger: "pull_request",
               priority: "low",
+              priorityReason: "bot_sender",
               prSenderIsBot: true,
               createdAt: "2026-12-17T07:20:00.000Z",
             }),
@@ -951,6 +948,7 @@ describe("MorningBriefingCards SSR", () => {
               state: "pending",
               trigger: "push",
               priority: "high",
+              priorityReason: "push",
               createdAt: "2026-12-17T07:25:00.000Z",
             }),
           ],

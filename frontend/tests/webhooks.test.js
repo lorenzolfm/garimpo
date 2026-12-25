@@ -6,6 +6,14 @@ import { createServer } from "vite";
 let vite;
 /** @type {Record<string, any>} */
 let webhooks;
+/** @type {typeof import("../src/lib/server/webhooks")} */
+let serverWebhooks;
+/** @type {typeof import("../src/lib/server/grpc")} */
+let grpc;
+/** @type {typeof import("../src/routes/admin/webhooks/+page.server")} */
+let adminWebhooksRoute;
+/** @type {typeof import("../src/routes/projects/[slug]/webhooks/+page.server")} */
+let projectWebhooksRoute;
 /** @type {typeof import("svelte/server").render} */
 let render;
 /** @type {typeof import("svelte").createRawSnippet} */
@@ -24,6 +32,16 @@ before(async () => {
     logLevel: "error",
   });
   webhooks = await vite.ssrLoadModule("/src/lib/webhooks.ts");
+  serverWebhooks = /** @type {typeof serverWebhooks} */ (
+    await vite.ssrLoadModule("/src/lib/server/webhooks.ts")
+  );
+  grpc = /** @type {typeof grpc} */ (await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
+  adminWebhooksRoute = /** @type {typeof adminWebhooksRoute} */ (
+    await vite.ssrLoadModule("/src/routes/admin/webhooks/+page.server.ts")
+  );
+  projectWebhooksRoute = /** @type {typeof projectWebhooksRoute} */ (
+    await vite.ssrLoadModule("/src/routes/projects/[slug]/webhooks/+page.server.ts")
+  );
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   AdminLayout = (await vite.ssrLoadModule("/src/routes/admin/+layout.svelte")).default;
@@ -259,5 +277,269 @@ describe("webhook admin shell and delivery table", () => {
         `[^>]*bg-surface-subtle[^>]*>(?:<!---->|\\s)*Replay(?:<!---->|\\s)*</button>`,
     );
     assert.match(inspectedHtml, replayButtonPattern);
+  });
+});
+
+describe("shared webhook server helpers and route actions", () => {
+  const authedLocals = {
+    session: {
+      status: "authenticated",
+      publicId: "0195a100-0000-7000-8000-000000000001",
+      totpEnabled: false,
+      token: "valid-token",
+    },
+  };
+
+  /** @param {Record<string, string>} fields */
+  function formRequest(fields) {
+    return new Request("https://garimpo.local/admin/webhooks", {
+      method: "POST",
+      body: new URLSearchParams(fields),
+    });
+  }
+
+  function protoDelivery(id = "del_1") {
+    return {
+      deliveryId: id,
+      eventName: "push",
+      receivedAt: { seconds: 1_700_000_000n, nanos: 0 },
+      status: 1,
+      httpStatus: 202,
+      payloadAvailable: true,
+      payloadExpired: false,
+    };
+  }
+
+  it("parses webhook delivery query filters from URLSearchParams", () => {
+    assert.deepEqual(
+      serverWebhooks.parseWebhookDeliveryFilters(
+        new URLSearchParams("status=REJECTED&event=%20push%20&before=%20cur-9%20"),
+      ),
+      {
+        selectedStatus: "rejected",
+        selectedEvent: "push",
+        beforeDeliveryId: "cur-9",
+      },
+    );
+    assert.deepEqual(
+      serverWebhooks.parseWebhookDeliveryFilters(new URLSearchParams("status=bad&event=&before=")),
+      {
+        selectedStatus: null,
+        selectedEvent: null,
+        beforeDeliveryId: null,
+      },
+    );
+  });
+
+  it("loads webhook deliveries state and honors onNotFound callback", async () => {
+    const loaded = await serverWebhooks.loadWebhookDeliveriesState(async () => ({
+      deliveries: [],
+      nextBeforeDeliveryId: "del_next",
+    }));
+    assert.deepEqual(loaded, {
+      kind: "loaded",
+      deliveries: [],
+      nextBeforeDeliveryId: "del_next",
+    });
+
+    const notFoundErr = Object.assign(new Error("missing"), {
+      code: grpc.GrpcStatus.NOT_FOUND,
+      details: "missing",
+    });
+    const fallbackError = await serverWebhooks.loadWebhookDeliveriesState(async () => {
+      throw notFoundErr;
+    });
+    assert.equal(fallbackError.kind, "error");
+
+    const sentinel = new Error("project-404");
+    await assert.rejects(
+      serverWebhooks.loadWebhookDeliveriesState(
+        async () => {
+          throw notFoundErr;
+        },
+        {
+          onNotFound: () => {
+            throw sentinel;
+          },
+        },
+      ),
+      sentinel,
+    );
+
+    const unavailable = await serverWebhooks.loadWebhookDeliveriesState(
+      async () => {
+        throw Object.assign(new Error("offline"), {
+          code: grpc.GrpcStatus.UNAVAILABLE,
+          details: "offline",
+        });
+      },
+      {
+        onNotFound: () => {
+          throw sentinel;
+        },
+      },
+    );
+    assert.equal(unavailable.kind, "error");
+  });
+
+  it("shares inspect and replay actions across admin and project webhook routes", async (t) => {
+    assert.equal(adminWebhooksRoute.actions, serverWebhooks.webhookDeliveryActions);
+    assert.equal(projectWebhooksRoute.actions, serverWebhooks.webhookDeliveryActions);
+
+    const missingInspect = await serverWebhooks.webhookDeliveryActions.inspect(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({ deliveryId: "   " }) }),
+    );
+    assert.equal(/** @type {any} */ (missingInspect).status, 400);
+    assert.deepEqual(/** @type {any} */ (missingInspect).data, {
+      intent: "error",
+      problem: "Missing webhook delivery ID.",
+    });
+
+    const missingReplay = await serverWebhooks.webhookDeliveryActions.replay(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({}) }),
+    );
+    assert.equal(/** @type {any} */ (missingReplay).status, 400);
+    assert.deepEqual(/** @type {any} */ (missingReplay).data, {
+      intent: "error",
+      problem: "Missing webhook delivery ID.",
+    });
+
+    const client = grpc.control();
+    /** @type {any} */
+    let inspectBehavior = () => ({ delivery: protoDelivery("del_1"), payloadJson: "{}" });
+    /** @type {any} */
+    let replayBehavior = () => ({ delivery: protoDelivery("del_2") });
+
+    t.mock.method(client, "getWebhookDelivery", (/** @type {unknown[]} */ ...args) => {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      try {
+        reply(null, inspectBehavior());
+      } catch (caught) {
+        reply(caught);
+      }
+    });
+    t.mock.method(client, "replayWebhookDelivery", (/** @type {unknown[]} */ ...args) => {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      try {
+        reply(null, replayBehavior());
+      } catch (caught) {
+        reply(caught);
+      }
+    });
+
+    const inspected = await serverWebhooks.webhookDeliveryActions.inspect(
+      /** @type {any} */ ({
+        locals: authedLocals,
+        request: formRequest({ deliveryId: " del_1 " }),
+      }),
+    );
+    assert.equal(/** @type {any} */ (inspected).intent, "inspect");
+    assert.equal(/** @type {any} */ (inspected).inspected.delivery.deliveryId, "del_1");
+
+    inspectBehavior = () => {
+      throw Object.assign(new Error("not found"), {
+        code: grpc.GrpcStatus.NOT_FOUND,
+        details: "not found",
+      });
+    };
+    const inspectNotFound = await serverWebhooks.webhookDeliveryActions.inspect(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({ deliveryId: "del_1" }) }),
+    );
+    assert.equal(/** @type {any} */ (inspectNotFound).status, 404);
+
+    inspectBehavior = () => {
+      throw Object.assign(new Error("down"), {
+        code: grpc.GrpcStatus.UNAVAILABLE,
+        details: "down",
+      });
+    };
+    const inspectUnavailable = await serverWebhooks.webhookDeliveryActions.inspect(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({ deliveryId: "del_1" }) }),
+    );
+    assert.equal(/** @type {any} */ (inspectUnavailable).status, 502);
+
+    const replayed = await serverWebhooks.webhookDeliveryActions.replay(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({ deliveryId: "del_1" }) }),
+    );
+    assert.equal(/** @type {any} */ (replayed).intent, "replay");
+    assert.equal(/** @type {any} */ (replayed).replayed.deliveryId, "del_2");
+    assert.equal(/** @type {any} */ (replayed).replayedSourceId, "del_1");
+
+    replayBehavior = () => {
+      throw Object.assign(new Error("missing"), {
+        code: grpc.GrpcStatus.NOT_FOUND,
+        details: "missing",
+      });
+    };
+    const replayNotFound = await serverWebhooks.webhookDeliveryActions.replay(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({ deliveryId: "del_1" }) }),
+    );
+    assert.equal(/** @type {any} */ (replayNotFound).status, 404);
+
+    replayBehavior = () => {
+      throw Object.assign(new Error("expired"), {
+        code: grpc.GrpcStatus.FAILED_PRECONDITION,
+        details: "expired",
+      });
+    };
+    const replayConflict = await serverWebhooks.webhookDeliveryActions.replay(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({ deliveryId: "del_1" }) }),
+    );
+    assert.equal(/** @type {any} */ (replayConflict).status, 409);
+
+    replayBehavior = () => {
+      throw Object.assign(new Error("down"), {
+        code: grpc.GrpcStatus.UNAVAILABLE,
+        details: "down",
+      });
+    };
+    const replayUnavailable = await serverWebhooks.webhookDeliveryActions.replay(
+      /** @type {any} */ ({ locals: authedLocals, request: formRequest({ deliveryId: "del_1" }) }),
+    );
+    assert.equal(/** @type {any} */ (replayUnavailable).status, 502);
+  });
+
+  it("keeps project slug checks and 404 errors in the project webhooks route", async (t) => {
+    const mismatch = await projectWebhooksRoute.load(
+      /** @type {any} */ ({
+        locals: authedLocals,
+        params: { slug: "demo" },
+        url: new URL("https://garimpo.local/projects/demo/webhooks"),
+        parent: async () => ({ project: { id: "7", slug: "other" } }),
+      }),
+    );
+    assert.ok(mismatch);
+    assert.deepEqual(mismatch.deliveriesState, {
+      kind: "error",
+      problem: "Invalid project identifier.",
+    });
+
+    const client = grpc.control();
+    t.mock.method(client, "listWebhookDeliveries", (/** @type {unknown[]} */ ...args) => {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply(
+        Object.assign(new Error("missing"), {
+          code: grpc.GrpcStatus.NOT_FOUND,
+          details: "missing",
+        }),
+      );
+    });
+
+    await assert.rejects(
+      async () => {
+        await projectWebhooksRoute.load(
+          /** @type {any} */ ({
+            locals: authedLocals,
+            params: { slug: "demo" },
+            url: new URL("https://garimpo.local/projects/demo/webhooks"),
+            parent: async () => ({ project: { id: "7", slug: "demo" } }),
+          }),
+        );
+      },
+      { status: 404, body: { status: 404, message: "No such project." } },
+    );
   });
 });

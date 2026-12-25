@@ -101,6 +101,13 @@ def call(tool, **arguments):
     return json.loads(result["content"][0]["text"])
 
 
+def web_status(path, options="", host="garimpo-host.your-tailnet.ts.net"):
+    return server.succeed(
+        f"curl -sS -o /dev/null -w '%{{http_code}}' -H 'Host: {host}' {options} "
+        f"http://127.0.0.1:3000{path}"
+    )
+
+
 def mcp_token(output):
     return re.findall(r"gmcp_\S+", output)[0]
 
@@ -134,11 +141,14 @@ with subtest("3. the server, Postgres and the web app"):
         found = [address for address in listening if address.endswith(f":{port}")]
         assert found == [f"127.0.0.1:{port}"], found
     unsigned = follow(
-        "-X POST",
+        ":8443/webhooks/github",
         {"https://garimpo-host.your-tailnet.ts.net:8443": "http://127.0.0.1:8081"},
     )
     assert unsigned.strip() == "401", unsigned
-    print(follow("garimpo admin create"))
+    created = follow("garimpo admin create")
+    print(created)
+    admin_id = re.findall(r"^public id: (\S+)$", created, re.M)[0]
+    assert web_status("/runs") == "303"
 
 with subtest("4. the first worker"):
     follow("--machine builder-1 --accept any-run --ttl")
@@ -302,3 +312,35 @@ with subtest("7. a worker that accepts nothing"):
     retry(explained, timeout_seconds=TIMEOUT_SECONDS)
     follow("worker update --machine builder-1 --accept any-run")
     wait_for_check(last, concluded("success"))
+
+with subtest("3. without a login"):
+    server.succeed(
+        "sed 's/^GARIMPO_LOGIN_ADMIN=.*/GARIMPO_LOGIN_ADMIN=" + admin_id + "/' "
+        "/root/garimpo-setup/no-login.env >> /etc/garimpo/settings.env"
+    )
+    rebuild(server, "no-login")
+    follow("systemctl restart garimpo garimpo-web")
+    server.wait_until_succeeds("curl -fsS http://127.0.0.1:8080/readyz")
+    server.wait_for_open_port(3000)
+    tunnel = {"https://garimpo-host.your-tailnet.ts.net": "http://127.0.0.1:3000"}
+    with_host = {"curl -sS": "curl -sS -H 'Host: garimpo-host.your-tailnet.ts.net'"}
+    assert follow("Origin: https://example.com", tunnel | with_host).split() == ["200", "403"]
+    for path in ("/runs", "/schedule", "/projects/demo/secrets", "/admin"):
+        page = f"curl -fsS -H 'Host: garimpo-host.your-tailnet.ts.net' http://127.0.0.1:3000{path}"
+        body = server.succeed(page)
+        assert "Sign out" not in body, path
+    assert admin_id in body, body
+    assert web_status("/runs", host="example.com") == "403"
+    own = "-X POST -H 'Origin: https://garimpo-host.your-tailnet.ts.net' -H 'Accept: text/html'"
+    assert web_status("/login", own) == "303"
+    drop_in = "/run/systemd/system/garimpo-web.service.d"
+    server.succeed(
+        f"mkdir -p {drop_in}",
+        f"printf '[Service]\\nUnsetEnvironment=NODE_ENV ORIGIN\\n' > {drop_in}/no-origin.conf",
+        "systemctl daemon-reload",
+        "systemctl restart --no-block garimpo-web",
+    )
+    server.wait_until_succeeds("journalctl -u garimpo-web | grep 'ORIGIN is required'")
+    server.succeed("sed -i 's/^GARIMPO_LOGIN=none$/GARIMPO_LOGIN=off/' /etc/garimpo/settings.env")
+    server.succeed("systemctl restart --no-block garimpo")
+    server.wait_until_succeeds("journalctl -u garimpo | grep 'expected required or none'")

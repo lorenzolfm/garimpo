@@ -8,8 +8,6 @@ export type NavSectionIcon =
   | "runs"
   | "schedule"
   | "performance"
-  | "insights"
-  | "sentinel"
   | "data-sources"
   | "admin";
 
@@ -21,12 +19,10 @@ export type NavSectionHref =
   | "/runs"
   | "/schedule"
   | "/performance"
-  | "/insights"
-  | "/sentinel"
   | "/data-sources"
   | "/admin";
 
-export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "d" | "a";
+export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "d" | "a";
 
 export type NavSectionTier = "primary" | "secondary";
 
@@ -63,7 +59,16 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     icon: "inbox",
     tier: "primary",
     chordKey: "b",
-    keywords: ["loops", "suggestions", "review", "findings", "insights", "act now"],
+    keywords: [
+      "loops",
+      "suggestions",
+      "review",
+      "sentinel",
+      "findings",
+      "insights",
+      "alerts",
+      "act now",
+    ],
     owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
   },
   {
@@ -110,24 +115,6 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     chordKey: "f",
     keywords: ["benchmarks", "trends", "metrics"],
     owns: (id: string) => id === "/performance",
-  },
-  {
-    href: "/insights",
-    label: "Insights",
-    icon: "insights",
-    tier: "primary",
-    chordKey: "i",
-    keywords: ["analysis", "findings", "reports"],
-    owns: (id: string) => id === "/insights" || id.startsWith("/insights/"),
-  },
-  {
-    href: "/sentinel",
-    label: "Sentinel",
-    icon: "sentinel",
-    tier: "secondary",
-    chordKey: "n",
-    keywords: ["alerts", "findings", "sweeps"],
-    owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
   },
   {
     href: "/data-sources",

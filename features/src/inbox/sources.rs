@@ -1,4 +1,6 @@
-const GONE_AFTER: time::Duration = time::Duration::days(1);
+const COMEBACKS_WINDOW: time::Duration = time::Duration::days(7);
+const COMEBACKS_TO_STAY: u32 = 2;
+const COMES_BACK_NOTE: &str = "it stopped for now, but it keeps coming back";
 const UNCOUNTED_GONE_AFTER: time::Duration = time::Duration::hours(3);
 
 const _: () = assert!(
@@ -56,6 +58,43 @@ impl Projects {
     }
 }
 
+type Issue = (database::types::ProjectId, database::types::PositiveInteger);
+
+struct Closing(std::collections::BTreeMap<Issue, database::types::PositiveInteger>);
+
+impl Closing {
+    async fn load(
+        connection: &mut database::ReadConnection<'_>,
+        issues: impl Iterator<Item = database::types::PositiveInteger>,
+    ) -> Result<Self, database::Error> {
+        let numbers: Vec<_> = issues.collect();
+        if numbers.is_empty() {
+            return Ok(Self(std::collections::BTreeMap::new()));
+        }
+        let found = database::queries::inbox::last_pull_requests(connection, &numbers).await?;
+        let found =
+            found.into_iter().map(|pull| ((pull.project_id, pull.issue_number), pull.number));
+        Ok(Self(found.collect()))
+    }
+
+    fn of(&self, issue: Option<Issue>) -> Option<database::types::PositiveInteger> {
+        self.0.get(&issue?).copied()
+    }
+}
+
+fn pull_request_url(
+    repository: Option<String>,
+    number: Option<database::types::PositiveInteger>,
+) -> Option<String> {
+    Some(format!("https://github.com/{}/pull/{}", repository?, *number?))
+}
+
+fn issue_number(
+    row: &database::queries::sentinel::SentinelFinding,
+) -> Option<database::types::PositiveInteger> {
+    i32::try_from(*row.issue_number?).ok()?.try_into().ok()
+}
+
 fn goal_of_finding(finding: &sentinel::finding::Finding) -> crate::inbox::item::Goal {
     let delivery =
         ["ci", "runner", "runners", "worker", "workers", "build", "builds", "deploy", "deploys"];
@@ -81,15 +120,11 @@ fn goal_of_finding(finding: &sentinel::finding::Finding) -> crate::inbox::item::
     }
 }
 
-const fn counts_missed_sweeps(state: database::types::sentinel::SentinelFindingState) -> bool {
-    match state {
-        database::types::sentinel::SentinelFindingState::Held
-        | database::types::sentinel::SentinelFindingState::Open
-        | database::types::sentinel::SentinelFindingState::Quiet => true,
-        database::types::sentinel::SentinelFindingState::Muted
-        | database::types::sentinel::SentinelFindingState::ClosedCompleted
-        | database::types::sentinel::SentinelFindingState::ClosedNotPlanned => false,
-    }
+fn comebacks_of(
+    row: &database::queries::sentinel::SentinelFinding,
+    now: time::OffsetDateTime,
+) -> u32 {
+    row.times_it_came_back_since(now - COMEBACKS_WINDOW)
 }
 
 fn is_finding_now(
@@ -98,14 +133,14 @@ fn is_finding_now(
     now: time::OffsetDateTime,
 ) -> bool {
     let absent = u32::try_from(*row.absent_sweeps).unwrap_or(u32::MAX);
-    let is_recent = counts_missed_sweeps(row.state) || now - row.last_seen <= UNCOUNTED_GONE_AFTER;
-    is_recent && sentinel::grade::is_now(finding.evidence(), absent)
+    let is_recent = row.state.counts_missed_sweeps() || now - row.last_seen <= UNCOUNTED_GONE_AFTER;
+    !row.stopped && is_recent && sentinel::grade::is_now(finding.evidence(), absent)
 }
 
 fn state_of_finding(
     row: &database::queries::sentinel::SentinelFinding,
     is_waiting: bool,
-    is_now: bool,
+    course: sentinel::grade::Course,
     now: time::OffsetDateTime,
 ) -> crate::inbox::item::State {
     if row.snoozed_until.is_some_and(|until| until > now) {
@@ -121,25 +156,34 @@ fn state_of_finding(
             crate::inbox::item::State::Held
         }
     });
+    let undecided = match reason_held {
+        Some(crate::inbox::item::State::Muted) => Some(crate::inbox::item::State::Muted),
+        _ if row.stopped && comebacks_of(row, now) >= COMEBACKS_TO_STAY => {
+            Some(crate::inbox::item::State::Held)
+        },
+        _ if row.stopped => Some(crate::inbox::item::State::Stopped),
+        held => held,
+    };
     match row.state {
         database::types::sentinel::SentinelFindingState::Muted => crate::inbox::item::State::Muted,
         database::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
             crate::inbox::item::State::Closed
         },
         database::types::sentinel::SentinelFindingState::ClosedCompleted => {
-            reason_held.filter(|_| is_now).unwrap_or(crate::inbox::item::State::Closed)
+            let is_back = course.now || course.came_back;
+            undecided.filter(|_| is_back).unwrap_or(crate::inbox::item::State::Closed)
         },
         database::types::sentinel::SentinelFindingState::Open
         | database::types::sentinel::SentinelFindingState::Quiet => {
             crate::inbox::item::State::Filed
         },
-        database::types::sentinel::SentinelFindingState::Held => match reason_held {
-            Some(crate::inbox::item::State::Muted) => crate::inbox::item::State::Muted,
-            _ if !is_now && now - row.last_seen >= GONE_AFTER => crate::inbox::item::State::Stopped,
-            Some(held) => held,
-            None if is_now => crate::inbox::item::State::Filing,
-            None => crate::inbox::item::State::Stopped,
-        },
+        database::types::sentinel::SentinelFindingState::Held => undecided.unwrap_or({
+            if course.now {
+                crate::inbox::item::State::Filing
+            } else {
+                crate::inbox::item::State::Stopped
+            }
+        }),
     }
 }
 
@@ -149,6 +193,7 @@ fn note_of_finding(
 ) -> Option<String> {
     let refused = database::types::sentinel::SentinelFindingState::ClosedNotPlanned;
     match state {
+        crate::inbox::item::State::Held if row.stopped => Some(COMES_BACK_NOTE.to_owned()),
         crate::inbox::item::State::Held => row.hold_reason.as_deref().map(str::to_owned),
         crate::inbox::item::State::Muted => {
             row.mute_reason.as_deref().or(row.hold_reason.as_deref()).map(str::to_owned)
@@ -178,8 +223,8 @@ fn note_of_finding(
 struct Around {
     projects: Projects,
     waiting: std::collections::BTreeMap<Fingerprint, Option<String>>,
-    completed: std::collections::BTreeMap<Fingerprint, time::OffsetDateTime>,
-    regrades: Vec<database::queries::inbox::Regrade>,
+    pasts: crate::inbox::past::Pasts,
+    closing: Closing,
     now: time::OffsetDateTime,
 }
 
@@ -189,14 +234,13 @@ fn item_of_finding(
     around: &Around,
 ) -> crate::inbox::item::Item {
     let is_now = is_finding_now(row, &finding, around.now);
-    let came_back = around
-        .completed
-        .get(&row.fingerprint)
-        .is_some_and(|at| row.last_seen - *at >= sentinel::grade::CAME_BACK_AFTER);
-    let ruled =
-        sentinel::grade::finding(&finding, sentinel::grade::Course { now: is_now, came_back });
+    let past = around.pasts.of(&row.fingerprint);
+    let is_digest = finding.kind() == sentinel::finding::ProbeKind::Digest;
+    let came_back = !is_digest && past.came_back(row.last_seen);
+    let course = sentinel::grade::Course { now: is_now, came_back };
+    let ruled = sentinel::grade::finding(&finding, course);
     let waiting = around.waiting.get(&row.fingerprint);
-    let state = state_of_finding(row, waiting.is_some(), is_now, around.now);
+    let state = state_of_finding(row, waiting.is_some(), course, around.now);
     let started_at =
         finding.alert().map_or(row.active_since, sentinel::finding::AlertEvidence::starts_at);
     let test_repo = finding.project_repo().map(ToString::to_string);
@@ -205,11 +249,15 @@ fn item_of_finding(
         .project_slug()
         .map(str::to_owned)
         .or_else(|| around.projects.of_repo(&test_repo?))
-        .or_else(|| around.projects.of_repo(&issue_repo?))
+        .or_else(|| around.projects.of_repo(issue_repo.as_deref()?))
         .or_else(|| around.projects.of_repo(waiting?.as_ref()?))
         .or_else(|| around.projects.of_subject(row.subject.as_str()));
     let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
-    let choice = crate::inbox::item::Choice::of(&around.regrades, &id);
+    let issue = issue_repo
+        .as_deref()
+        .and_then(|repo| around.projects.id_of_repo(repo))
+        .zip(issue_number(row));
+    let pull_request = around.pasts.checked.pull_request(&id).or_else(|| around.closing.of(issue));
     let mut item = crate::inbox::item::Item {
         id: crate::inbox::item::ItemId::Finding(row.fingerprint.clone()),
         title: row.title.as_str().to_owned(),
@@ -222,16 +270,20 @@ fn item_of_finding(
         grade: ruled.grade,
         reason: String::new(),
         ruled: ruled.clone(),
-        choice,
+        choice: past.choice,
         weight: 0.0,
         started_at,
         raised_at: row.first_seen,
         changed_at: row.issue_updated_at.unwrap_or(row.last_seen),
+        stopped_at: row.stopped.then_some(row.last_seen),
+        comebacks: comebacks_of(row, around.now),
         issue_url: row.issue_url.as_deref().map(str::to_owned),
+        pull_request_url: pull_request_url(issue_repo, pull_request),
         signal: is_now.then_some(crate::inbox::item::Signal { finding, started_at }),
         repeats: None,
     };
     item.grade_by(ruled);
+    around.pasts.checked.apply(&mut item, &id, row.last_seen);
     item
 }
 
@@ -252,30 +304,14 @@ pub(super) async fn finding_items(
                 )
             })
             .collect(),
-        completed: database::queries::inbox::last_completed(connection, &fingerprints)
-            .await?
-            .into_iter()
-            .map(|row| (row.fingerprint, row.happened_at))
-            .collect(),
-        regrades: database::queries::inbox::last_regrades(
-            connection,
-            database::queries::inbox::Kind::Finding,
-        )
-        .await?,
+        pasts: crate::inbox::past::Pasts::load(connection, &fingerprints).await?,
+        closing: Closing::load(connection, rows.iter().filter_map(issue_number)).await?,
         now: connection.now().get(),
     };
-    let checked =
-        crate::fixes::view::Checked::load(connection, database::queries::inbox::Kind::Finding)
-            .await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| match crate::sentinel::reconstruct_finding(&row) {
-            Ok(finding) => {
-                let mut item = item_of_finding(&row, finding, &around);
-                let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
-                checked.apply(&mut item, &id, row.last_seen);
-                Some(item)
-            },
+            Ok(finding) => Some(item_of_finding(&row, finding, &around)),
             Err(error) => {
                 let fingerprint = row.fingerprint.as_str();
                 tracing::error!(fingerprint, %error, "the inbox can't show a stored finding");
@@ -299,14 +335,6 @@ pub(super) async fn findings(
     Ok(Loaded { items: finding_items(connection, rows).await?, is_cut, read_at })
 }
 
-#[must_use]
-pub(super) fn repeated_finding(fingerprint: &str) -> Option<Fingerprint> {
-    ["logs:sentinel:", "metrics:sentinel:", "traces:sentinel:"]
-        .into_iter()
-        .find_map(|prefix| fingerprint.strip_prefix(prefix))
-        .and_then(|rest| rest.parse().ok())
-}
-
 fn grade_insight(
     insight: &database::queries::insights::Insight,
     came_back: bool,
@@ -314,22 +342,21 @@ fn grade_insight(
     let high = |reason: &str| sentinel::grade::Graded::new(sentinel::grade::Grade::High, reason);
     let medium =
         |reason: &str| sentinel::grade::Graded::new(sentinel::grade::Grade::Medium, reason);
-    let Some(fingerprint) =
-        insight.fingerprint.as_ref().map(database::types::insights::InsightFingerprint::as_str)
-    else {
+    let Some(found) = insight.fingerprint.as_ref() else {
         return medium("Someone wrote it down to fix it.");
     };
+    let fingerprint = found.as_str();
     let is_one_of =
         |prefixes: &[&str]| prefixes.iter().any(|prefix| fingerprint.starts_with(prefix));
     if is_one_of(&["fuzz:crash:"]) {
         high("Fuzzing found an input that crashes the code.")
     } else if came_back {
         high("It was fixed and came back.")
-    } else if repeated_finding(fingerprint).is_some() {
-        medium("Sentinel found it, and doesn't see it now.")
+    } else if found.copied_finding().is_some() {
+        medium("Sentinel found it, and its finding is gone.")
     } else if is_one_of(&["metrics:flaky-check"]) {
         medium("A check passes and fails on the same code.")
-    } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work"]) {
+    } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work", "fuzz:slower"]) {
         medium("Fuzzing finds less than it could.")
     } else if fingerprint.starts_with("metrics:queue-wait") {
         medium("CI jobs wait long for a worker.")
@@ -348,10 +375,7 @@ fn goal_of_insight(insight: &database::queries::insights::Insight) -> crate::inb
         .fingerprint
         .as_ref()
         .is_some_and(|found| found.as_str().starts_with("metrics:flaky-check"));
-    let repeats = insight
-        .fingerprint
-        .as_ref()
-        .is_some_and(|found| repeated_finding(found.as_str()).is_some());
+    let repeats = insight.is_copy();
     match insight.signal_kind {
         database::types::insights::InsightSignalKind::Fuzz
         | database::types::insights::InsightSignalKind::Mutation => crate::inbox::item::Goal::Tests,
@@ -374,7 +398,10 @@ fn state_of_insight(
     let resolved = insight.resolution.as_ref().map(|resolution| resolution.reason.to_string());
     match &insight.lifecycle {
         database::types::insights::InsightLifecycle::Dismissed { .. } => {
-            (crate::inbox::item::State::Dismissed, None)
+            match &insight.expiry_reason {
+                Some(reason) => (crate::inbox::item::State::Stopped, Some(reason.to_string())),
+                None => (crate::inbox::item::State::Dismissed, None),
+            }
         },
         database::types::insights::InsightLifecycle::Improved { .. } => {
             (crate::inbox::item::State::Resolved, Some("the metric improved".to_owned()))
@@ -414,6 +441,8 @@ pub(super) async fn insight_items(
     let kind = database::queries::inbox::Kind::Insight;
     let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
     let checked = crate::fixes::view::Checked::load(connection, kind).await?;
+    let issues = insights.iter().filter_map(|insight| insight.lifecycle.github_issue_number());
+    let closing = Closing::load(connection, issues).await?;
     Ok(insights
         .into_iter()
         .map(|insight| {
@@ -421,13 +450,19 @@ pub(super) async fn insight_items(
             let ruled = grade_insight(&insight, came_back);
             let (state, note) = state_of_insight(&insight);
             let id = database::queries::inbox::Item::Insight(insight.id);
-            let choice = crate::inbox::item::Choice::of(&regrades, &id);
+            let choice = crate::inbox::item::choice_in(&regrades, &id);
             let project = projects.of_id(insight.project_id);
-            let issue_url = insight.lifecycle.github_issue_number().and_then(|number| {
-                let found = projects.0.iter().find(|found| found.id == insight.project_id)?;
-                let (owner, repo) = (found.github_owner.as_str(), found.github_repo.as_str());
-                Some(format!("https://github.com/{owner}/{repo}/issues/{}", *number))
-            });
+            let issue_number = insight.lifecycle.github_issue_number();
+            let repository =
+                projects.0.iter().find(|found| found.id == insight.project_id).map(|found| {
+                    format!("{}/{}", found.github_owner.as_str(), found.github_repo.as_str())
+                });
+            let issue_url = repository
+                .as_ref()
+                .zip(issue_number)
+                .map(|(repo, number)| format!("https://github.com/{repo}/issues/{}", *number));
+            let issue = issue_number.map(|number| (insight.project_id, number));
+            let pull_request = checked.pull_request(&id).or_else(|| closing.of(issue));
             let mut item = crate::inbox::item::Item {
                 id: crate::inbox::item::ItemId::Insight(insight.id),
                 title: insight.title.as_str().to_owned(),
@@ -445,18 +480,29 @@ pub(super) async fn insight_items(
                 started_at: insight.created_at,
                 raised_at: insight.created_at,
                 changed_at: insight.updated_at,
+                stopped_at: None,
+                comebacks: 0,
                 issue_url,
+                pull_request_url: pull_request_url(repository, pull_request),
                 signal: None,
                 repeats: insight
                     .fingerprint
                     .as_ref()
-                    .and_then(|fingerprint| repeated_finding(fingerprint.as_str())),
+                    .and_then(database::types::insights::InsightFingerprint::copied_finding),
             };
             item.grade_by(ruled);
             checked.apply(&mut item, &id, insight.created_at);
             item
         })
         .collect())
+}
+
+pub(super) async fn copies_of(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprint: &Fingerprint,
+) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
+    let copies = database::queries::insights::shown_copies_of(connection, fingerprint).await?;
+    insight_items(connection, copies).await
 }
 
 pub(super) async fn insights(
@@ -546,7 +592,7 @@ pub(super) async fn suggestion_items(
             let suggestion = &listed.suggestion;
             let ruled = grade_suggestion(suggestion.impact, measured.contains(&suggestion.id));
             let id = database::queries::inbox::Item::Suggestion(suggestion.id);
-            let choice = crate::inbox::item::Choice::of(&regrades, &id);
+            let choice = crate::inbox::item::choice_in(&regrades, &id);
             let weight = match suggestion.impact {
                 database::types::loops::SuggestionLevel::Low => 0.0,
                 database::types::loops::SuggestionLevel::Medium => 1.0,
@@ -572,10 +618,20 @@ pub(super) async fn suggestion_items(
                 started_at: suggestion.created_at,
                 raised_at: suggestion.created_at,
                 changed_at: suggestion.state_changed_at,
+                stopped_at: None,
+                comebacks: 0,
                 issue_url: suggestion
                     .issue_url
                     .clone()
                     .map(database::types::loops::GithubIssueUrl::into_string),
+                pull_request_url: pull_request_url(
+                    Some(format!(
+                        "{}/{}",
+                        listed.github_owner.as_str(),
+                        listed.github_repo.as_str()
+                    )),
+                    checked.pull_request(&id).or(suggestion.pull_request_number),
+                ),
                 signal: None,
                 repeats: None,
             };

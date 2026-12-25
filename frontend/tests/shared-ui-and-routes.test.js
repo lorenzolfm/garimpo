@@ -133,6 +133,7 @@ describe("accessible table headers and UTC timestamps", () => {
               actor: "lorenzolfm",
               state: "succeeded",
               priority: "normal",
+              priorityReason: "default",
               cancelReason: null,
               createdAt: "2026-12-13T18:40:00.000Z",
               startedAt: "2026-12-13T18:40:05.000Z",

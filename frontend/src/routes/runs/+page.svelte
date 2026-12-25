@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { failureCauseDescription } from "$lib/failures";
   import { enhance } from "$app/forms";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
@@ -17,7 +18,7 @@
     TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import { runStateLabel, runTriggerLabel } from "$lib/labels";
+  import { failureCauseLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     RUN_TRIGGERS,
     buildRunsUrl,
@@ -348,7 +349,7 @@
         label="Project"
         aria-label="Filter by project"
         size="sm"
-        class="min-h-9 font-mono"
+        class="min-h-9"
         bind:value={projectInput}
         disabled={applyingFilters}
         onchange={(event) => void applyFilters({ projectId: event.currentTarget.value || null })}
@@ -368,7 +369,7 @@
         label="Trigger"
         aria-label="Filter by trigger"
         size="sm"
-        class="min-h-9 font-mono"
+        class="min-h-9"
         bind:value={triggerInput}
         disabled={applyingFilters}
         onchange={(event) =>
@@ -554,6 +555,14 @@
               size="sm"
               live={false}
             />
+            {#if run.failureCause}
+              <span
+                class="mt-1 block text-xs text-fg-secondary"
+                title={failureCauseDescription(run.failureCause)}
+              >
+                {failureCauseLabel(run.failureCause)}
+              </span>
+            {/if}
           </td>
           <td class="px-4 py-3">
             {#if run.priority !== null}

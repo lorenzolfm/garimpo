@@ -1,12 +1,7 @@
 import type { StatusTone } from "$lib/components/ui";
+import { itemHref, kindHref } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";
-import {
-  filterAndRankInsights,
-  insightStage,
-  type InsightSignalKindName,
-  type InsightCardView,
-  type InsightStage,
-} from "$lib/insights";
+import { rankInsights, type InsightSignalKindName, type ListedInsightView } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
 import {
@@ -151,7 +146,6 @@ export interface BriefingInsightItem {
   readonly projectSlug: string;
   readonly title: string;
   readonly signalKind: InsightSignalKindName;
-  readonly stage: InsightStage;
   readonly href: string;
 }
 
@@ -221,7 +215,7 @@ export interface MorningBriefingSources {
   readonly projects: BriefingSource<readonly BriefingProject[]>;
   readonly runs: BriefingSource<readonly RunView[]>;
   readonly heldRuns: BriefingSource<BriefingHeldRuns>;
-  readonly insights: BriefingSource<readonly InsightCardView[]>;
+  readonly insights: BriefingSource<readonly ListedInsightView[]>;
   readonly findings: BriefingSource<BriefingFindingsPayload>;
   readonly slots: BriefingSource<readonly SlotView[]>;
 }
@@ -280,9 +274,9 @@ export function findingHref(fingerprint: string): string {
   assertInvariant(typeof fingerprint === "string", "finding fingerprint must be a string");
   const normalized = fingerprint.trim();
   if (SENTINEL_FINGERPRINT_PATTERN.test(normalized)) {
-    return `/inbox/finding/${encodeURIComponent(normalized)}`;
+    return itemHref({ kind: "finding", id: normalized });
   }
-  return "/sentinel";
+  return kindHref("finding");
 }
 
 export function normalizeBranchRef(refName: string): string {
@@ -472,10 +466,9 @@ function activeRunItem(
     shortRef: normalizeBranchRef(run.refName),
     headSha: run.headSha,
     state,
-    trigger: run.trigger,
     priority: run.priority,
+    priorityReason: run.priorityReason,
     prSenderIsBot: run.prSenderIsBot,
-    prPriorHumanPush: run.prPriorHumanPush,
     createdAt: run.createdAt,
     startedAt: run.startedAt,
     href: `/runs/${encodeURIComponent(run.id)}`,
@@ -640,7 +633,7 @@ function deriveDefaultBranchFailures(
 }
 
 function deriveInsights(
-  insightsSource: BriefingSource<readonly InsightCardView[]>,
+  insightsSource: BriefingSource<readonly ListedInsightView[]>,
   projectsById: ReadonlyMap<string, BriefingProject>,
 ): BriefingSource<InsightsBriefing> {
   if (insightsSource.status === "error") {
@@ -653,14 +646,13 @@ function deriveInsights(
   );
 
   const openInsights = insightsSource.data.filter((insight) => insight.state === "open");
-  const ranked = filterAndRankInsights(openInsights, "all");
+  const ranked = rankInsights(openInsights);
   const items = ranked.slice(0, BRIEFING_INSIGHTS_MAX).map((insight) => ({
     id: insight.id,
     projectSlug: projectsById.get(insight.projectId)?.slug ?? `project #${insight.projectId}`,
     title: insight.title,
     signalKind: insight.signalKind,
-    stage: insightStage(insight),
-    href: "/insights",
+    href: itemHref({ kind: "insight", id: insight.id }),
   }));
 
   assertInvariant(

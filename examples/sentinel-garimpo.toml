@@ -10,6 +10,7 @@ max_suggestions_per_repo_per_hour = 3
 max_suggestions_per_repo_per_day = 10
 max_model_calls_per_day = 20
 recurrence_after_hours = 24
+withdraw_after_hours = 1
 
 [[route]]
 subjects = ["garimpo", "garimpo-*"]
@@ -182,18 +183,21 @@ label_replace(
     clamp_min(
       garimpo_jobs_completed_total{
         job="garimpo/garimpo",
-        job_state=~"worker_lost|timed_out|crashed"
+        job_state=~"worker_lost|timed_out|crashed",
+        job_retried=""
       }
       - (
         last_over_time(
           garimpo_jobs_completed_total{
             job="garimpo/garimpo",
-            job_state=~"worker_lost|timed_out|crashed"
+            job_state=~"worker_lost|timed_out|crashed",
+            job_retried=""
           }[2h] offset 1h
         )
         or garimpo_jobs_completed_total{
           job="garimpo/garimpo",
-          job_state=~"worker_lost|timed_out|crashed"
+          job_state=~"worker_lost|timed_out|crashed",
+          job_retried=""
         } * 0
       ),
       0

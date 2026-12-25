@@ -270,7 +270,13 @@ fn add_test(sources: &mut Sources, signal: &crate::finding::TestSignal) {
             runs(sources, failed);
         },
         crate::finding::TestSignal::Flaky {
-            test, check, failures, attempts, runs: failed, ..
+            test,
+            check,
+            failures,
+            attempts,
+            streak,
+            runs: failed,
+            ..
         } => {
             let name = match test {
                 Some(test) => format!(
@@ -280,7 +286,9 @@ fn add_test(sources: &mut Sources, signal: &crate::finding::TestSignal) {
                 ),
                 None => format!("Check {}", crate::render::code(check)),
             };
-            sources.add("Runs", &format!("{name} failed {failures} of {attempts} times"), None);
+            let since = crate::render::since_last_failure(*streak);
+            let text = format!("{name} failed {failures} of {attempts} times.{since}");
+            sources.add("Runs", &text, None);
             runs(sources, failed);
         },
     }

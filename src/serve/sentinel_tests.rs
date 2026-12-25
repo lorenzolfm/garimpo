@@ -1,4 +1,5 @@
 mod learning;
+mod stopped;
 
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -9,6 +10,8 @@ const GRAFANA_DATASOURCES: &str = r#"[
     {"uid":"tempo","name":"Tempo","type":"tempo"},
     {"uid":"db","name":"Postgres","type":"grafana-postgresql-datasource"}
 ]"#;
+
+const NO_LOG_LINES: &str = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
 
 #[derive(Debug, Clone)]
 pub(super) struct RecordedRequest {
@@ -31,12 +34,14 @@ struct MockGithubIssue {
 struct MockState {
     alerts_json: String,
     mimir_json: String,
+    loki_json: String,
     tempo_json: String,
     issues: Vec<MockGithubIssue>,
     next_issue_number: u64,
     github_requests: Vec<RecordedRequest>,
     reject_open_status: Option<u16>,
     ops_is_public: bool,
+    github_refuses: bool,
 }
 
 pub(super) struct MockServers {
@@ -60,12 +65,14 @@ impl MockServers {
             alerts_json: initial_alerts,
             mimir_json: r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
                 .to_owned(),
+            loki_json: NO_LOG_LINES.to_owned(),
             tempo_json: r#"{"traces":[]}"#.to_owned(),
             issues: Vec::new(),
             next_issue_number: 1,
             github_requests: Vec::new(),
             reject_open_status: None,
             ops_is_public: false,
+            github_refuses: false,
         }));
 
         let grafana_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -86,6 +93,14 @@ impl MockServers {
                         (200_u16, state.lock().unwrap().alerts_json.clone())
                     } else if req.target.contains("/api/datasources/proxy/uid/mimir/api/v1/query") {
                         (200_u16, state.lock().unwrap().mimir_json.clone())
+                    } else if req.target.contains("/uid/loki/loki/api/v1/query?") {
+                        if req.target.contains("offset") {
+                            (200_u16, NO_LOG_LINES.to_owned())
+                        } else {
+                            (200_u16, state.lock().unwrap().loki_json.clone())
+                        }
+                    } else if req.target.contains("/uid/loki/loki/api/v1/query_range?") {
+                        (200_u16, NO_LOG_LINES.replace("vector", "streams"))
                     } else if req.target.contains("/api/datasources/proxy/uid/tempo/api/search") {
                         (200_u16, state.lock().unwrap().tempo_json.clone())
                     } else if req.target == "/api/health" {
@@ -127,12 +142,16 @@ impl MockServers {
         }
     }
 
-    fn set_alerts(&self, alerts_json: String) {
+    pub(super) fn set_alerts(&self, alerts_json: String) {
         self.state.lock().unwrap().alerts_json = alerts_json;
     }
 
     fn set_mimir(&self, mimir_json: String) {
         self.state.lock().unwrap().mimir_json = mimir_json;
+    }
+
+    fn set_loki(&self, loki_json: String) {
+        self.state.lock().unwrap().loki_json = loki_json;
     }
 
     fn set_tempo(&self, tempo_json: String) {
@@ -158,6 +177,10 @@ impl MockServers {
             .collect()
     }
 
+    pub(super) fn set_github_refuses(&self, refuses: bool) {
+        self.state.lock().unwrap().github_refuses = refuses;
+    }
+
     fn set_reject_open_status(&self, status: Option<u16>) {
         self.state.lock().unwrap().reject_open_status = status;
     }
@@ -166,6 +189,9 @@ impl MockServers {
 fn handle_github(state: &std::sync::Mutex<MockState>, req: &RecordedRequest) -> (u16, String) {
     let mut guard = state.lock().unwrap();
     guard.github_requests.push(req.clone());
+    if guard.github_refuses {
+        return (403, r#"{"message":"no"}"#.to_owned());
+    }
     if req.method == "GET" && req.target == "/user" {
         return (200, r#"{"login":"sentinel-bot"}"#.to_owned());
     }
@@ -284,7 +310,8 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, body: &str)
 
 pub(super) struct SentinelHarness {
     router: axum::Router,
-    client: crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
+    pub(super) client:
+        crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
     observability_client: crate::proto::observability_service_client::ObservabilityServiceClient<
         tonic::transport::Channel,
     >,
@@ -512,7 +539,7 @@ impl SentinelHarness {
         queued.id
     }
 
-    async fn file(
+    pub(super) async fn file(
         &mut self,
         fingerprint: &str,
         suggestion_digest: Option<String>,
@@ -524,7 +551,7 @@ impl SentinelHarness {
             .map(tonic::Response::into_inner)
     }
 
-    async fn detail(&mut self, fingerprint: &str) -> crate::proto::GetFindingResponse {
+    pub(super) async fn detail(&mut self, fingerprint: &str) -> crate::proto::GetFindingResponse {
         self.client
             .get_finding(crate::proto::GetFindingRequest { fingerprint: fingerprint.to_owned() })
             .await
@@ -536,7 +563,7 @@ impl SentinelHarness {
         self.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner()
     }
 
-    async fn status(&mut self) -> crate::proto::GetSentinelStatusResponse {
+    pub(super) async fn status(&mut self) -> crate::proto::GetSentinelStatusResponse {
         self.client
             .get_sentinel_status(crate::proto::GetSentinelStatusRequest {})
             .await
@@ -549,7 +576,7 @@ impl SentinelHarness {
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
         let trigger = features::sentinel::Trigger::Schedule;
         let sweep = self.runtime.run_sweep(&self.pool, trigger);
-        Box::pin(database::within(database::Budget::of(6), sweep)).await
+        Box::pin(database::within(database::Budget::of(7), sweep)).await
     }
 
     pub(super) async fn sql(&self) -> tokio_postgres::Client {

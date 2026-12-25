@@ -42,8 +42,9 @@ Garimpo runs CI for trusted pushes to the project's default branch and for non-d
 they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
 target branch, push a new commit to get a check against the current target.
 
-Trusted tag pushes also start CI by default. To limit tags or enable additional branches, add a
-`[triggers]` table to the project's `garimpo.toml` on the default branch.
+Trusted tag pushes also start CI by default. To limit tags, enable additional branches, or opt into
+CI runs on draft PRs, add a `[triggers]` table to the project's `garimpo.toml` on the default
+branch.
 
 ```toml
 [triggers]
@@ -51,11 +52,13 @@ on_push = true
 branches = ["release/*"]
 on_tag = true
 tags = ["v*"]
+on_draft_pull_request = true
 ```
 
 Patterns match the whole name without the Git ref prefix. A `*` matches any sequence, including
 slashes. An empty branch list adds no branches. An empty tag list allows all tags. Set
-`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs.
+`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs. Set
+`on_draft_pull_request = true` to run CI on draft PRs (draft PRs are skipped by default).
 Default-branch pushes still run CI and sync the manifest. A tag with the same name never syncs it.
 In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
 steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.
@@ -88,7 +91,31 @@ attempt limit and retries immediately.
 
 Only retry steps that are safe to run twice, even after a partial failure. Garimpo's deploy
 checks what homelab already pins before changing it. Upgrade every worker, including the MacBook,
-before using `retries` in a repository. Older workers reject unknown keys in `ci.toml`.
+before using `retries` or `safe_to_retry` in a repository. Older workers reject unknown keys in
+`ci.toml`.
+
+Without any setting, garimpo also retries a job that failed on
+[the infrastructure or the network](docs/worker.md#automatic-retries), and never one that failed
+on its code. `safe_to_retry` says whether that may run a step again after it started:
+
+```toml
+[[steps]]
+name = "deploy"
+command = "./scripts/deploy.sh"
+secrets = ["DEPLOY_TOKEN"]
+safe_to_retry = true
+```
+
+| Step | Default |
+| --- | --- |
+| No `secrets` | `true` |
+| With `secrets` | `false`, because it may already have changed something |
+| `retries` from 1 to 3, or `max_attempts` above 1 | `true` |
+| `retries = 0` | `false` |
+
+Set `safe_to_retry = false`, or `retries = 0`, for a step without secrets that must not run twice.
+Set `safe_to_retry = true` only when running the step again after it stopped at any point does no
+harm. A setting that contradicts `retries` or `max_attempts` is an error.
 
 For immediate retries, `max_attempts` still accepts 1 to 100 including the first attempt.
 Choose either `retries` or `max_attempts`. With `allow_failure = true`, an exhausted failure or
@@ -275,6 +302,8 @@ decides the priority. A person (`User`) gets normal priority even on a bot's pul
 Once a person has pushed to an open pull request, later pushes by a `Bot` or an unknown sender
 type to that pull request keep normal priority while the pull request stays open; closing or
 reopening it resets that state. A pull request that only bots have pushed to stays low priority.
+A project can [raise the runs that people start on its pull
+requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high priority.
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 

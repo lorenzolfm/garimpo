@@ -717,6 +717,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: cargo_scans
                 .iter()
@@ -727,7 +728,6 @@ mod tests {
                 .collect(),
             build_scans: Vec::new(),
             cargo_scans,
-            sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
         }

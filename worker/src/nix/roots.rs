@@ -72,12 +72,17 @@ pub enum RootPriority {
 }
 
 impl RootPriority {
-    pub fn try_from_proto(raw: i32) -> Result<Self, i32> {
-        match crate::proto::RunPriority::try_from(raw) {
+    pub fn for_run(run: &crate::proto::Run) -> Result<Self, i32> {
+        match crate::proto::RunPriority::try_from(run.priority) {
+            Ok(crate::proto::RunPriority::High)
+                if run.trigger_event() == crate::proto::RunTriggerEvent::PullRequest =>
+            {
+                Ok(Self::Normal)
+            },
             Ok(crate::proto::RunPriority::High) => Ok(Self::High),
             Ok(crate::proto::RunPriority::Normal) => Ok(Self::Normal),
             Ok(crate::proto::RunPriority::Low) => Ok(Self::Low),
-            Ok(crate::proto::RunPriority::Unspecified) | Err(_) => Err(raw),
+            Ok(crate::proto::RunPriority::Unspecified) | Err(_) => Err(run.priority),
         }
     }
 
@@ -374,24 +379,25 @@ mod tests {
     }
 
     #[test]
-    fn root_priority_rejects_unspecified_and_unknown_proto_values() {
-        assert_eq!(
-            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::High)),
-            Ok(super::RootPriority::High)
-        );
-        assert_eq!(
-            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::Normal)),
-            Ok(super::RootPriority::Normal)
-        );
-        assert_eq!(
-            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::Low)),
-            Ok(super::RootPriority::Low)
-        );
-        assert_eq!(
-            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::Unspecified)),
-            Err(i32::from(crate::proto::RunPriority::Unspecified))
-        );
-        assert_eq!(super::RootPriority::try_from_proto(99), Err(99));
-        assert_eq!(super::RootPriority::try_from_proto(-1), Err(-1));
+    fn a_run_takes_roots_by_its_priority_and_only_a_push_uses_the_reserved_ones() {
+        let root_priority = |priority: i32, event: crate::proto::RunTriggerEvent| {
+            super::RootPriority::for_run(&crate::proto::Run {
+                priority,
+                trigger_event: i32::from(event),
+                ..crate::proto::Run::default()
+            })
+        };
+        let push = crate::proto::RunTriggerEvent::Push;
+        let pull_request = crate::proto::RunTriggerEvent::PullRequest;
+        let high = i32::from(crate::proto::RunPriority::High);
+        let normal = i32::from(crate::proto::RunPriority::Normal);
+        let low = i32::from(crate::proto::RunPriority::Low);
+        assert_eq!(root_priority(high, push), Ok(super::RootPriority::High));
+        assert_eq!(root_priority(high, pull_request), Ok(super::RootPriority::Normal));
+        assert_eq!(root_priority(normal, pull_request), Ok(super::RootPriority::Normal));
+        assert_eq!(root_priority(low, pull_request), Ok(super::RootPriority::Low));
+        for unknown in [i32::from(crate::proto::RunPriority::Unspecified), 99, -1] {
+            assert_eq!(root_priority(unknown, push), Err(unknown));
+        }
     }
 }
