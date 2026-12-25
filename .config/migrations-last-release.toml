@@ -73,4 +73,5 @@ migrations = [
   "2026-12-25-060000-0000_pull_request_priority",
   "2026-12-25-061500-0000_worker_budget_limit",
   "2026-12-25-120000-0000_job_retries",
+  "2026-12-25-123000-0000_ci_schedule_firings",
 ]
