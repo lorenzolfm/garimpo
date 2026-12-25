@@ -99,7 +99,7 @@ BEGIN
   NEW.state_since := changed_at;
   IF NEW.state = 'pending' AND NEW.pr_sender_is_bot IS TRUE THEN
     NEW.released_at := changed_at;
-    IF OLD.state = 'held' OR OLD.held_micros > 0 THEN
+    IF OLD.released_at IS NULL AND (OLD.state = 'held' OR OLD.held_micros > 0) THEN
       NEW.priority := person_pull_request_priority(NEW.project_id);
     END IF;
   END IF;

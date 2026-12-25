@@ -466,7 +466,6 @@ function activeRunItem(
     shortRef: normalizeBranchRef(run.refName),
     headSha: run.headSha,
     state,
-    trigger: run.trigger,
     priority: run.priority,
     priorityReason: run.priorityReason,
     prSenderIsBot: run.prSenderIsBot,

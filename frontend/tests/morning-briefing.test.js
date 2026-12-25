@@ -75,6 +75,7 @@ function makeRun(overrides = {}) {
     projectId: "1",
     trigger: "push",
     priority: "normal",
+    priorityReason: "default",
     refName: "refs/heads/main",
     headSha: "abcdef1234567890abcdef1234567890abcdef12",
     actor: "lorenzolfm",

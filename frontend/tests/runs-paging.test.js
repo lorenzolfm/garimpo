@@ -54,6 +54,7 @@ function sampleRunView(id) {
     projectId: "1",
     trigger: "push",
     priority: "high",
+    priorityReason: "push",
     refName: "refs/heads/main",
     headSha: "a".repeat(40),
     actor: "lorenzolfm",

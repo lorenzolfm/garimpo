@@ -93,11 +93,12 @@ A worker that has a free slot leases one job per request. Gate projects come bef
 projects. Within each group, jobs go by the run's priority (`high`, `normal`, `low`), then by age.
 
 Run priority is assigned when a run is created. It changes only when a person starts a held run,
-which gives the run the priority of a person's pull request. Pushes get `high` priority. For pull requests, a delivery whose GitHub sender is a `User` gets `normal` priority
-and marks that open pull request as human-touched: later pushes by a `Bot` or an unknown sender
-type to the same pull request keep `normal` priority while it stays open. Closing the pull
-request clears that mark, and reopening it without a `User` sender starts fresh at `low`. Pull
-requests that only bots have pushed to stay `low`.
+which gives the run the priority of a person's pull request. A rerun keeps it. Pushes get `high`
+priority. For pull requests, a delivery whose GitHub sender is a `User` gets `normal` priority and
+marks that open pull request as human-touched: later pushes by a `Bot` or an unknown sender type to
+the same pull request keep `normal` priority while it stays open. Closing the pull request clears
+that mark, and reopening it without a `User` sender starts fresh at `low`. Pull requests that only
+bots have pushed to stay `low`.
 
 A project can [raise its pull requests](../gitops-runbook.md#raise-the-priority-of-pull-requests)
 with `pull_request_priority = "high"` in `projects.toml`. Each of its pull request runs that would
@@ -123,8 +124,8 @@ This gives a bound. Suppose no job stays active for more than `H` later leases f
 `H` at least 1. Once a job is aged and `n` older jobs wait ahead of it in the same queue, it is
 leased within `(n + 1) * (2 * H + 1)` leases. If no aged job is active and aging did not decide the
 last lease, `1 + n * (2 * H + 1)` leases are enough. The bound does not cover a shadow project's job
-while gate work is ready. It holds for any stream of `high` jobs, so raised pull requests can't starve
-another gate project.
+while gate work is ready. It holds for any stream of `high` jobs, so raised pull requests can't
+starve another gate project.
 
 ### Budget-Based Build Leasing and Skipping
 
@@ -253,11 +254,11 @@ higher-priority runs:
 - `high` runs may take any free root up to the 64-run limit, except raised pull requests. Those have
   the limit of `normal` runs.
 
-Raised and `normal` runs thus wait for the same roots. If raised runs could take the last 16, a steady
-stream of them would keep 48 or more roots in use, and no `normal` run could start an evaluation. With
-one limit, each root that frees up below 48 is open to both, and the aging bound decides between them.
-The last 16 roots stay free for pushes, and `low` runs wait behind raised runs as they do behind
-`normal` ones.
+Raised and `normal` runs thus wait for the same roots. If raised runs could take the last 16, a
+steady stream of them would keep 48 or more roots in use, and no `normal` run could start an
+evaluation. With one limit, each root that frees up below 48 is open to both, and the aging bound
+decides between them. The last 16 roots stay free for pushes, and `low` runs wait behind raised runs
+as they do behind `normal` ones.
 
 The server counts the worker's rooted runs (runs evaluated by the worker with unfinished
 `nix_build` jobs plus active `nix_eval` jobs on that worker) and filters `nix_eval` eligibility by

@@ -4330,17 +4330,33 @@ async fn find_eligible_jobs(
             crate::schema::runs::head_sha,
         ))
         .filter(diesel::dsl::not(diesel::dsl::exists(held_for_fallback)));
+    let rooted_runs_limit = |trigger_event, priority| {
+        nix_rooted_runs_limit_sql(trigger_event, priority).into_sql::<diesel::sql_types::Integer>()
+    };
     let eval_limit = diesel::dsl::case_when(
-        crate::schema::runs::priority.eq(crate::types::ci::RunPriority::Low),
-        NIX_ROOTED_RUNS_LOW_MAX_SQL.into_sql::<diesel::sql_types::Integer>(),
+        crate::schema::runs::priority
+            .eq(crate::types::ci::RunPriority::High)
+            .and(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::PullRequest)),
+        rooted_runs_limit(
+            crate::types::RunTriggerEvent::PullRequest,
+            crate::types::ci::RunPriority::High,
+        ),
     )
     .when(
-        crate::schema::runs::priority
-            .eq(crate::types::ci::RunPriority::Normal)
-            .or(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::PullRequest)),
-        NIX_ROOTED_RUNS_NORMAL_MAX_SQL.into_sql::<diesel::sql_types::Integer>(),
+        crate::schema::runs::priority.eq(crate::types::ci::RunPriority::High),
+        rooted_runs_limit(crate::types::RunTriggerEvent::Push, crate::types::ci::RunPriority::High),
     )
-    .otherwise(NIX_ROOTED_RUNS_MAX_SQL.into_sql::<diesel::sql_types::Integer>());
+    .when(
+        crate::schema::runs::priority.eq(crate::types::ci::RunPriority::Normal),
+        rooted_runs_limit(
+            crate::types::RunTriggerEvent::PullRequest,
+            crate::types::ci::RunPriority::Normal,
+        ),
+    )
+    .otherwise(rooted_runs_limit(
+        crate::types::RunTriggerEvent::PullRequest,
+        crate::types::ci::RunPriority::Low,
+    ));
     let cache_status = crate::schema::jobs::spec_json.retrieve_as_text("cache_status");
     let rebuild = crate::schema::jobs::spec_json.retrieve_as_text("rebuild");
     let cached_build_eligible = crate::schema::jobs::kind

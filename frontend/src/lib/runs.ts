@@ -25,7 +25,7 @@ export type RunView = {
   trigger: string;
   prSenderIsBot?: boolean;
   priority: RunPriority | null;
-  priorityReason?: RunPriorityReason | null;
+  priorityReason: RunPriorityReason | null;
   refName: string;
   headSha: string;
   actor: string;
@@ -197,10 +197,7 @@ export function branchFromRefName(refName: string): string | null {
   return refName.slice(prefix.length);
 }
 
-export type RunPriorityContext = Pick<
-  RunView,
-  "priority" | "priorityReason" | "trigger" | "prSenderIsBot"
->;
+export type RunPriorityContext = Pick<RunView, "priority" | "priorityReason" | "prSenderIsBot">;
 
 const RUN_PRIORITY_REASON_LABELS: Readonly<Record<RunPriorityReason, string | null>> = {
   push: "push",
@@ -216,7 +213,8 @@ const RUN_PRIORITY_REASON_LABELS: Readonly<Record<RunPriorityReason, string | nu
 
 export function runPriorityLabel(run: RunPriorityContext): string {
   const label = `${run.priority} priority`;
-  const reason = run.priorityReason ? RUN_PRIORITY_REASON_LABELS[run.priorityReason] : null;
+  const reason =
+    run.priorityReason === null ? null : RUN_PRIORITY_REASON_LABELS[run.priorityReason];
   return reason === null ? label : `${label} (${reason})`;
 }
 

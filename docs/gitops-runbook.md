@@ -171,7 +171,7 @@ pull_request_priority = "high"
 - Pull requests that only bots have pushed to, scheduled runs, manual runs and pushes keep their
   priority. A shadow project's runs do too, even when the key is in `[defaults]`.
 - It applies to runs created, or started from held, after the server reads the new file. Other runs
-  keep the priority they have.
+  keep the priority they have, also when they run again.
 - The run page says `high priority (project setting)`. In the API and in the MCP tools,
   `priority_reason` is `project_setting`.
 - Jobs of other projects that have waited for more than an hour still get their turn. See

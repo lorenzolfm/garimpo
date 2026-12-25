@@ -246,7 +246,7 @@ describe("runs helpers", () => {
 
   it("formats compact priority badges and ranks", () => {
     const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
-      runsLib.runPriorityBadge({ priority, trigger: "manual" });
+      runsLib.runPriorityBadge({ priority, priorityReason: null });
     assert.deepEqual(badge("high"), { tone: "warning", label: "High", title: "high priority" });
     assert.deepEqual(badge("normal"), {
       tone: "neutral",
@@ -418,6 +418,7 @@ describe("runs list page", () => {
       actor: "lorenzolfm",
       state: "failed",
       priority: "normal",
+      priorityReason: "default",
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: "2026-12-13T10:00:02.000Z",
@@ -432,6 +433,7 @@ describe("runs list page", () => {
       actor: "lorenzolfm",
       state: "succeeded",
       priority: "normal",
+      priorityReason: "default",
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:00:01.000Z",
@@ -492,6 +494,7 @@ describe("runs list page", () => {
       projectId: "1",
       trigger: "pull_request",
       priority: "low",
+      priorityReason: "bot_sender",
       prSenderIsBot: true,
       refName: "refs/heads/renovate/rust-1.88",
       headSha: "a4f91c2000000000000000000000000000000000",
@@ -777,6 +780,7 @@ describe("runs list page", () => {
       actor: "dependabot[bot]",
       state: "held",
       priority: "low",
+      priorityReason: "bot_sender",
       prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
@@ -799,6 +803,7 @@ describe("runs list page", () => {
       actor: "dependabot[bot]",
       state: "succeeded",
       priority: "normal",
+      priorityReason: "started_by_person",
       prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",

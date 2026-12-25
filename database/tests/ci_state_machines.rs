@@ -13067,13 +13067,11 @@ async fn budget_leasing_memory_floor_and_hard_reservation_block_batch_jobs()
     Ok(())
 }
 
-async fn project_that_holds_bots(
+async fn reconcile_projects(
     pool: &database::Pool,
-    hold: bool,
-) -> Result<database::types::ProjectId, Box<dyn std::error::Error>> {
-    let mut declared = declared_project("holds-bots", "lorenzolfm", "holds-bots", 560)?;
-    declared.hold_bot_pull_requests = hold;
-    let declared = database::queries::ci_projects::DeclaredProjects::try_new(vec![declared])
+    declared: Vec<database::queries::ci_projects::DeclaredProject>,
+) -> Result<Vec<database::queries::ci_projects::Project>, Box<dyn std::error::Error>> {
+    let declared = database::queries::ci_projects::DeclaredProjects::try_new(declared)
         .map_err(|error| format!("{error:?}"))?;
     let outcome = pool
         .write(async |connection| {
@@ -13086,6 +13084,17 @@ async fn project_that_holds_bots(
     else {
         return Err(format!("expected Reconciled, got {outcome:?}").into());
     };
+    assert_eq!(upserted.len(), declared.as_slice().len());
+    Ok(upserted)
+}
+
+async fn project_that_holds_bots(
+    pool: &database::Pool,
+    hold: bool,
+) -> Result<database::types::ProjectId, Box<dyn std::error::Error>> {
+    let mut declared = declared_project("holds-bots", "lorenzolfm", "holds-bots", 560)?;
+    declared.hold_bot_pull_requests = hold;
+    let upserted = reconcile_projects(pool, vec![declared]).await?;
     assert_eq!(upserted[0].hold_bot_pull_requests, hold);
     Ok(upserted[0].id)
 }
@@ -13291,20 +13300,7 @@ async fn raised_projects(
     let mut raised_shadow = declared_project("lune", "lorenzolfm", "lune", 684)?;
     raised_shadow.raise_pull_requests = true;
     raised_shadow.mode = database::types::ProjectMode::Shadow;
-    let declared = vec![raised, normal, raised_shadow];
-    let declared = database::queries::ci_projects::DeclaredProjects::try_new(declared)
-        .map_err(|error| format!("{error:?}"))?;
-    let outcome = pool
-        .write(async |connection| {
-            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
-        })
-        .await?;
-    let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
-        upserted, ..
-    } = outcome
-    else {
-        return Err(format!("expected Reconciled, got {outcome:?}").into());
-    };
+    let upserted = reconcile_projects(pool, vec![raised, normal, raised_shadow]).await?;
     let [raised, normal, raised_shadow] = <[_; 3]>::try_from(upserted)
         .map_err(|projects| format!("expected three projects, got {projects:?}"))?
         .map(|project| project.id);
@@ -13437,6 +13433,74 @@ async fn a_raised_project_raises_only_the_runs_that_a_person_started()
         let run =
             create_triggered_run_as(pool, raised, trigger, "refs/heads/main", seed, actor).await?;
         assert_eq!(decided(&run.run), expected, "{actor}");
+    }
+    Ok(())
+}
+
+async fn cancel_and_rerun(
+    pool: &database::Pool,
+    run_id: database::types::RunId,
+) -> Result<database::queries::ci_runs::RunRecord, Box<dyn std::error::Error>> {
+    let cancelled = pool
+        .write(async |connection| {
+            let reason = database::types::RunCancelReason::UserRequested;
+            database::queries::ci_runs::cancel_run(connection, run_id, reason).await
+        })
+        .await?;
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+    let rerun = pool
+        .write(async |connection| {
+            let mode = database::queries::ci_runs::RerunRunMode::All;
+            database::queries::ci_runs::rerun_run(connection, run_id, mode).await
+        })
+        .await?;
+    let database::queries::ci_runs::RerunRunOutcome::Requeued(rerun) = rerun else {
+        return Err(format!("expected Requeued, got {rerun:?}").into());
+    };
+    assert_eq!(rerun.run.lifecycle, database::queries::ci_runs::RunLifecycle::Pending);
+    Ok(rerun.run)
+}
+
+#[tokio::test]
+async fn the_setting_decides_when_a_person_starts_a_held_run_and_a_rerun_keeps_the_priority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let declare = async |raise| -> Result<_, Box<dyn std::error::Error>> {
+        let mut declared = declared_project("homelab", "lorenzolfm", "homelab", 682)?;
+        declared.hold_bot_pull_requests = true;
+        declared.raise_pull_requests = raise;
+        Ok(reconcile_projects(pool, vec![declared]).await?[0].id)
+    };
+    let priority_when = |raised| {
+        if raised {
+            database::types::ci::RunPriority::High
+        } else {
+            database::types::ci::RunPriority::Normal
+        }
+    };
+
+    for (number, raised) in [(1, true), (2, false)] {
+        let project = declare(raised).await?;
+        let held = push_to_pull_request(pool, project, number, true).await?.run.id;
+        setup.advance(std::time::Duration::from_secs(1));
+        let released = release(pool, held).await?.ok_or("the run was held")?;
+        assert_eq!(released.run.priority, priority_when(raised));
+
+        declare(!raised).await?;
+        setup.advance(std::time::Duration::from_secs(1));
+        let rerun = cancel_and_rerun(pool, held).await?;
+        assert_eq!(rerun.priority, priority_when(raised), "the rerun of run {number}");
+    }
+
+    for (number, raised) in [(3, true), (4, false)] {
+        let project = declare(!raised).await?;
+        let held = push_to_pull_request(pool, project, number, true).await?.run;
+        assert_eq!(held.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
+        setup.advance(std::time::Duration::from_secs(1));
+        declare(raised).await?;
+        let started = cancel_and_rerun(pool, held.id).await?;
+        assert_eq!(started.priority, priority_when(raised), "the first start of run {number}");
     }
     Ok(())
 }
