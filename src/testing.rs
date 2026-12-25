@@ -24,6 +24,8 @@ pub(crate) struct Served {
     pub(crate) drain: stop::Drain,
     pub(crate) tasks: stop::Tasks,
     router: axum::Router,
+    admin: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
+    draining: stop::Draining,
 }
 
 impl Served {
@@ -79,6 +81,7 @@ impl Served {
             error_floor,
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
+            login: features::admin_login::Login::Required,
             schedule,
             commit: COMMIT.parse()?,
         };
@@ -126,9 +129,32 @@ impl Served {
         let mut tasks = stop::Tasks::new();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
         let (draining, drain) =
-            crate::serve::spawn_drained(&mut tasks, listeners, state.clone(), admin);
-        let router = handlers::rest::router(state, draining);
-        Ok(Self { test_database, grpc_url, admin_url, rest_address, drain, tasks, router })
+            crate::serve::spawn_drained(&mut tasks, listeners, state.clone(), admin.clone());
+        let router = handlers::rest::router(state, draining.clone());
+        Ok(Self {
+            test_database,
+            grpc_url,
+            admin_url,
+            rest_address,
+            drain,
+            tasks,
+            router,
+            admin,
+            draining,
+        })
+    }
+
+    pub(crate) async fn without_login(
+        &self,
+        admin: database::types::Uuidv7,
+    ) -> Result<String, std::io::Error> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let login = features::admin_login::Login::None { admin };
+        let state = handlers::grpc::admin::AdminState { login, ..self.admin.clone() };
+        let draining = self.draining.clone();
+        tokio::spawn(crate::serve::admin_grpc(listener, state, draining, std::future::pending()));
+        Ok(format!("http://{address}"))
     }
 
     pub(crate) async fn rest(

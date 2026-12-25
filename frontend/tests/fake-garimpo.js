@@ -7,7 +7,7 @@ import { createServer } from "vite";
 export const token = "test-admin-token";
 
 /**
- * @typedef {(name: string, request: any) => object} Answer
+ * @typedef {(name: string, request: any, authorization: string[]) => object} Answer
  * @typedef {import("@protobuf-ts/runtime-rpc").ServiceType} ServiceType
  */
 
@@ -38,7 +38,7 @@ export async function startFakeGarimpo() {
   /**
    * @param {ServiceType} service
    * @param {Answer} answer
-   * @param {boolean} needsSession
+   * @param {boolean | "any"} needsSession "any" leaves the check to the answer
    */
   function register(service, answer, needsSession = true) {
     /** @type {Record<string, import("@grpc/grpc-js").MethodDefinition<any, any>>} */
@@ -60,9 +60,11 @@ export async function startFakeGarimpo() {
         /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
       ) => {
         try {
-          const sent = needsSession ? [`Bearer ${token}`] : [];
-          assert.deepEqual(call.metadata.get("authorization"), sent);
-          reply(null, method.O.create(answer(method.name, call.request)));
+          const authorization = call.metadata.get("authorization").map(String);
+          if (needsSession !== "any") {
+            assert.deepEqual(authorization, needsSession ? [`Bearer ${token}`] : []);
+          }
+          reply(null, method.O.create(answer(method.name, call.request, authorization)));
         } catch (error) {
           reply(/** @type {Error} */ (error));
         }

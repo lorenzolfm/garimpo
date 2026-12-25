@@ -1,5 +1,6 @@
 pub const SERVICE_NAME: &str = "garimpo";
 
+pub mod admin_login;
 pub mod admin_logs;
 pub mod admin_passkey_sign_in;
 pub mod admin_passkeys;

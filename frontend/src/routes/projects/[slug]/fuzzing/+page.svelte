@@ -368,7 +368,7 @@
           name="target"
           aria-label="Filter by target"
           size="sm"
-          class="min-h-9 font-mono"
+          class="min-h-9"
           bind:value={selectedTarget}
         >
           <option value="">Target: All targets</option>
@@ -381,7 +381,7 @@
           name="kind"
           aria-label="Filter by kind"
           size="sm"
-          class="min-h-9 font-mono"
+          class="min-h-9"
           bind:value={selectedKind}
         >
           <option value="">Kind: All kinds</option>

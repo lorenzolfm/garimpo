@@ -91,6 +91,7 @@ let
 
   setup = lib.genAttrs [ "settings.env" "make-secrets.sh" "projects.toml" ] file // {
     "new-project.toml" = file "projects.toml, new entry";
+    "no-login.env" = file "settings.env, new entries";
   };
 
   directory = name: files: pkgs.linkFarm name (lib.mapAttrs pkgs.writeText files);
@@ -140,6 +141,16 @@ let
     systemd.services.garimpo.environment.GITHUB_API_BASE_URL = "http://127.0.0.1:9000";
   };
 
+  withWorker = [
+    serverModule
+    (module "garimpo-worker.nix")
+    (cloneFrom "127.0.0.1")
+  ];
+
+  noLogin.systemd.services.garimpo-web.environment = import (
+    builtins.toFile "no-login.nix" "{ ${file "garimpo-server.nix, new entry"} }"
+  );
+
   server = {
     imports = [ offline ];
     networking.firewall.allowedTCPPorts = [
@@ -175,11 +186,8 @@ let
     };
     specialisation = {
       server.configuration = serverModule;
-      worker.configuration.imports = [
-        serverModule
-        (module "garimpo-worker.nix")
-        (cloneFrom "127.0.0.1")
-      ];
+      worker.configuration.imports = withWorker;
+      no-login.configuration.imports = withWorker ++ [ noLogin ];
     };
   };
 

@@ -91,12 +91,7 @@ fn proto_check(check: sentinel::check::Check) -> crate::proto::FixCheck {
 
 pub(super) fn proto_plan(plan: sentinel::check::Plan) -> crate::proto::FixPlan {
     let digest = features::fixes::plan::digest(&plan);
-    let starts = match &plan.deploy {
-        sentinel::check::Deploy::Merge => "It takes effect when the pull request is merged.",
-        sentinel::check::Deploy::Cluster { .. } => {
-            "The check starts when the version that contains the fix runs."
-        },
-    };
+    let starts = features::fixes::plan::starts(&plan);
     let checks_max = u32::try_from(sentinel::check::CHECKS_MAX)
         .unwrap_or_else(|_| unreachable!("a plan has few checks"));
     crate::proto::FixPlan {

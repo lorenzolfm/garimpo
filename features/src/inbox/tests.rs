@@ -35,6 +35,7 @@ fn plain(
         raised_at: ago(60),
         changed_at: ago(60),
         issue_url: None,
+        pull_request_url: None,
         signal: None,
         repeats: None,
     }
@@ -172,6 +173,28 @@ fn what_is_done_shows_the_latest_first() {
 }
 
 #[test]
+fn what_is_done_comes_last_when_its_grades_and_times_disagree() {
+    let items: Vec<_> = (1..=60_u8)
+        .map(|number| {
+            let (grade, state) = match number % 3 {
+                0 => (sentinel::grade::Grade::Critical, crate::inbox::item::State::Closed),
+                1 => (sentinel::grade::Grade::Medium, crate::inbox::item::State::Suggested),
+                _ => (sentinel::grade::Grade::Low, crate::inbox::item::State::Dismissed),
+            };
+            crate::inbox::item::Item {
+                changed_at: ago(i64::from(number) * 37 % 61),
+                ..finding(number, grade, state)
+            }
+        })
+        .collect();
+    let (open, mut done): (Vec<_>, Vec<_>) =
+        items.iter().partition(|item| item.state == crate::inbox::item::State::Suggested);
+    done.sort_by_key(|item| std::cmp::Reverse(item.changed_at));
+    let wanted: Vec<_> = open.into_iter().chain(done).map(|item| item.id.clone()).collect();
+    assert_eq!(ids(&crate::inbox::view::rows(items.clone())), wanted);
+}
+
+#[test]
 fn critical_rows_are_pinned_oldest_first_and_no_filter_hides_them() {
     let critical = sentinel::grade::Grade::Critical;
     let high = sentinel::grade::Grade::High;
@@ -225,6 +248,7 @@ fn copy(number: i64, finding: u8, state: crate::inbox::item::State) -> crate::in
         title: "Resolve metric regression: a title".to_owned(),
         repeats: Some(fingerprint(finding)),
         issue_url: is_filed.then(|| "https://github.com/acme/web/issues/1".to_owned()),
+        pull_request_url: is_filed.then(|| "https://github.com/acme/web/pull/2".to_owned()),
         ..insight(number, sentinel::grade::Grade::Low, state)
     }
 }
@@ -248,6 +272,7 @@ fn a_finding_and_its_started_copy_are_one_problem_in_flight() {
         assert_eq!(rows[0].head().id, started.id, "the started item leads");
         assert!(rows[0].members.iter().all(|item| item.choice == Some(choice)));
         assert_eq!(rows[0].members[1].issue_url, started.issue_url);
+        assert_eq!(rows[0].members[1].pull_request_url, started.pull_request_url);
         let shown =
             crate::inbox::view::view(&rows, &query(crate::inbox::item::Tray::InFlight), NOW);
         assert_eq!(shown.counts.map(|(_, count)| count), [0, 1, 0, 0]);
@@ -472,4 +497,150 @@ fn one_failed_source_is_named_and_three_are_an_error() {
         (crate::inbox::item::Kind::Suggestion, failed()),
     ]);
     assert!(nothing.is_err());
+}
+
+fn mixed() -> Vec<crate::inbox::view::Row> {
+    let mut items = vec![
+        restarting(1, "api", 20),
+        restarting(2, "web", 15),
+        restarting(3, "db", 10),
+        finding(30, sentinel::grade::Grade::Critical, crate::inbox::item::State::Held),
+        finding(31, sentinel::grade::Grade::Critical, crate::inbox::item::State::Snoozed),
+        crate::inbox::item::Item {
+            repeats: Some(fingerprint(32)),
+            ..insight(32, sentinel::grade::Grade::Low, crate::inbox::item::State::Suggested)
+        },
+        finding(32, sentinel::grade::Grade::Medium, crate::inbox::item::State::Suggested),
+    ];
+    for (number, state) in crate::inbox::item::State::ALL.into_iter().enumerate() {
+        let grade = sentinel::grade::Grade::ALL[number % 3];
+        let number = u8::try_from(number).unwrap();
+        let project = ["elo", "lune"][usize::from(number % 2)].to_owned();
+        for item in [
+            finding(100 + number, grade, state),
+            insight(i64::from(100 + number), grade, state),
+            suggestion(100 + number, grade, state),
+        ] {
+            items.push(crate::inbox::item::Item { project: Some(project.clone()), ..item });
+        }
+    }
+    crate::inbox::view::rows(items)
+}
+
+fn filters() -> Vec<crate::inbox::view::Filter> {
+    let all = crate::inbox::view::Filter::default;
+    let mut filters = vec![
+        all(),
+        crate::inbox::view::Filter { project: Some("lune".to_owned()), ..all() },
+        crate::inbox::view::Filter {
+            project: Some("elo".to_owned()),
+            kind: Some(crate::inbox::item::Kind::Finding),
+            grade: Some(sentinel::grade::Grade::Low),
+            ..all()
+        },
+        crate::inbox::view::Filter { project: Some("nothing".to_owned()), ..all() },
+    ];
+    filters.extend(
+        crate::inbox::item::Kind::ALL
+            .map(|kind| crate::inbox::view::Filter { kind: Some(kind), ..all() }),
+    );
+    filters.extend(
+        sentinel::grade::Grade::ALL
+            .map(|grade| crate::inbox::view::Filter { grade: Some(grade), ..all() }),
+    );
+    filters.extend(
+        crate::inbox::item::State::ALL
+            .map(|state| crate::inbox::view::Filter { state: Some(state), ..all() }),
+    );
+    filters
+}
+
+#[test]
+fn a_listing_has_the_rows_the_order_the_groups_and_the_counts_of_the_page() {
+    let rows = mixed();
+    for (filter, tray) in filters()
+        .into_iter()
+        .flat_map(|filter| crate::inbox::item::Tray::ALL.map(|tray| (filter.clone(), tray)))
+    {
+        let asked = crate::inbox::view::Query { filter: filter.clone(), ..query(tray) };
+        let page = crate::inbox::view::view(&rows, &asked, NOW);
+        let mut wanted = Vec::new();
+        for card in &page.cards {
+            let key = Some(card.group.key());
+            let mut open = crate::inbox::view::Query { group: key, ..asked.clone() };
+            loop {
+                let shown = crate::inbox::view::view(&rows, &open, NOW).cards.remove(0).rows;
+                if shown.is_empty() {
+                    break;
+                }
+                open.skip += shown.len();
+                wanted.extend(shown.into_iter().map(|row| (card.group.clone(), row)));
+            }
+        }
+        let mut listing = crate::inbox::view::Listing {
+            tray,
+            filter: filter.clone(),
+            skip: 0,
+            take: std::num::NonZeroUsize::new(4).unwrap(),
+        };
+        let mut found = Vec::new();
+        loop {
+            let listed = crate::inbox::view::list(&rows, &listing);
+            assert_eq!(listed.counts, page.counts);
+            assert_eq!(listed.act_now_total, page.act_now_total);
+            let pinned = if listing.skip == 0 { &page.act_now[..] } else { &[] };
+            assert_eq!(listed.act_now, pinned, "only the first page repeats them");
+            let groups: Vec<_> = page
+                .cards
+                .iter()
+                .map(|card| crate::inbox::view::ListedGroup {
+                    group: card.group.clone(),
+                    suggested: card.suggested,
+                    in_progress: card.in_progress,
+                    ready_for_review: card.ready_for_review,
+                    rows_total: card.rows_total,
+                })
+                .collect();
+            assert_eq!(listed.groups, groups);
+            assert!(listed.rows.len() <= 4);
+            found.extend(listed.rows);
+            let Some(next) = listed.next_skip else { break };
+            assert_eq!(next, found.len());
+            listing.skip = next;
+        }
+        assert_eq!(found, wanted, "{filter:?} in {tray:?}");
+        listing.skip = usize::MAX;
+        let after = crate::inbox::view::list(&rows, &listing);
+        assert_eq!((after.rows.len(), after.next_skip), (0, None));
+    }
+}
+
+#[test]
+fn an_id_is_read_from_its_own_text_and_only_as_its_own_kind() {
+    let suggested = crate::inbox::item::State::Suggested;
+    let low = sentinel::grade::Grade::Low;
+    let ids = [
+        finding(1, low, suggested).id,
+        insight(2, low, suggested).id,
+        suggestion(3, low, suggested).id,
+    ];
+    let paths = [
+        "/inbox/finding/0000000000000001",
+        "/inbox/insight/2",
+        "/inbox/suggestion/0198b2f0-0000-7000-8000-000000000003",
+    ];
+    for (id, path) in ids.iter().zip(paths) {
+        assert_eq!(id.path(), path);
+        assert_eq!(crate::inbox::item::ItemId::parse(id.kind(), &id.text()).as_ref(), Some(id));
+    }
+    for (kind, raw) in [
+        (crate::inbox::item::Kind::Finding, "2"),
+        (crate::inbox::item::Kind::Insight, "0"),
+        (crate::inbox::item::Kind::Insight, "-2"),
+        (crate::inbox::item::Kind::Insight, "0000000000000001x"),
+        (crate::inbox::item::Kind::Suggestion, "0000000000000001"),
+        (crate::inbox::item::Kind::Suggestion, ""),
+    ] {
+        assert_eq!(crate::inbox::item::ItemId::parse(kind, raw), None, "{raw}");
+    }
 }

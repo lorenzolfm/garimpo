@@ -348,7 +348,7 @@
         label="Project"
         aria-label="Filter by project"
         size="sm"
-        class="min-h-9 font-mono"
+        class="min-h-9"
         bind:value={projectInput}
         disabled={applyingFilters}
         onchange={(event) => void applyFilters({ projectId: event.currentTarget.value || null })}
@@ -368,7 +368,7 @@
         label="Trigger"
         aria-label="Filter by trigger"
         size="sm"
-        class="min-h-9 font-mono"
+        class="min-h-9"
         bind:value={triggerInput}
         disabled={applyingFilters}
         onchange={(event) =>

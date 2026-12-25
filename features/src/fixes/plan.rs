@@ -496,6 +496,16 @@ pub(crate) async fn default_plan(
 }
 
 #[must_use]
+pub const fn starts(plan: &sentinel::check::Plan) -> &'static str {
+    match &plan.deploy {
+        sentinel::check::Deploy::Merge => "It takes effect when the pull request is merged.",
+        sentinel::check::Deploy::Cluster { .. } => {
+            "The check starts when the version that contains the fix runs."
+        },
+    }
+}
+
+#[must_use]
 pub fn digest(plan: &sentinel::check::Plan) -> String {
     let mut shape = String::new();
     for check in &plan.checks {

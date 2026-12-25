@@ -362,13 +362,13 @@ title = "Errors"
             self.deploy(&[FIX]).await;
         }
 
-        async fn detail(&self) -> Box<features::inbox::detail::Detail> {
+        async fn detail(&self) -> features::inbox::detail::Detail {
             let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
             let keys = features::inbox::detail::Keys { cipher: &cipher, indexes: &indexes };
             let pool = self.pool();
             let getting = features::inbox::detail::get(&pool, keys, self.around(), id());
             match Box::pin(database::within(database::Budget::of(4), getting)).await.unwrap() {
-                features::inbox::detail::GetOutcome::Found(detail) => detail,
+                features::inbox::detail::GetOutcome::Found(page) => page.detail,
                 features::inbox::detail::GetOutcome::NotFound => panic!("the item exists"),
             }
         }
