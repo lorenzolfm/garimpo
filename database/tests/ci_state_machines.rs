@@ -1264,6 +1264,7 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
             .unwrap()
             .unwrap();
         assert_eq!(requeued_detail.annotations, Vec::new());
+        assert_eq!(*requeued_detail.run.annotations_version, 4);
         let database::queries::ci_runs::LeaseJobOutcome::Leased(next) = setup
             .database
             .write(async |connection| {
@@ -1299,6 +1300,7 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     };
     assert_eq!(job.lifecycle.state(), database::types::JobState::WorkerLost);
     assert_eq!(run.lifecycle.state(), database::types::RunState::Failed);
+    assert_eq!(*run.annotations_version, 5);
 
     let rerun = setup
         .database
@@ -1314,6 +1316,7 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     assert_eq!(requeued.max_attempts.get(), 4);
     assert!(requeued.lost_on_workers.is_none());
     assert_eq!(reopened.lifecycle.state(), database::types::RunState::Waiting);
+    assert_eq!(*reopened.annotations_version, 6);
 
     let detail = setup
         .database
@@ -13250,7 +13253,10 @@ async fn annotations_version_tracks_only_annotation_writes_and_watch_skips_annot
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Schedule {
+            base_sha: None,
+            ci_schedule: None,
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -14019,6 +14025,81 @@ async fn add_job_annotation(
     Ok(())
 }
 
+#[tokio::test]
+async fn each_new_attempt_that_clears_annotations_bumps_their_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "annotator", vec!["nix".into()], 2).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let steps = vec![ci_step("a", vec![], 5, serde_json::json!({}))?];
+    let run_id = create_run_with_jobs(pool, project.id, 1, steps).await?.run.id;
+    let annotate = async |lease: &database::queries::ci_runs::LeasedJob| {
+        add_job_annotation(pool, worker.id, lease.job.id, lease.lease_id, "note").await
+    };
+    let version_and_count = async || -> Result<(i64, usize), Box<dyn std::error::Error>> {
+        let run = read_run(pool, run_id).await?;
+        Ok((*run.run.annotations_version, run.annotations.len()))
+    };
+
+    let unstarted = lease_ready_job(pool, worker.id, ttl).await?;
+    annotate(&unstarted).await?;
+    assert_eq!(version_and_count().await?, (1, 1));
+    let released = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_unstarted_lease(
+                connection,
+                worker.id,
+                unstarted.job.id,
+                unstarted.lease_id,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(released, database::queries::ci_runs::ReleaseUnstartedLeaseOutcome::Requeued);
+    assert_eq!(version_and_count().await?, (2, 0));
+
+    let given_back = lease_and_start_job(pool, worker.id, ttl).await?;
+    annotate(&given_back).await?;
+    assert_eq!(version_and_count().await?, (3, 1));
+    let released = give_back(pool, worker.id, &given_back).await?;
+    assert!(matches!(released, database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }));
+    assert_eq!(version_and_count().await?, (4, 0));
+
+    let without_annotations = lease_and_start_job(pool, worker.id, ttl).await?;
+    let released = give_back(pool, worker.id, &without_annotations).await?;
+    assert!(matches!(released, database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }));
+    assert_eq!(version_and_count().await?, (4, 0));
+
+    let failed = lease_and_start_job(pool, worker.id, ttl).await?;
+    annotate(&failed).await?;
+    assert_eq!(version_and_count().await?, (5, 1));
+    retried(finish_step(pool, worker.id, &failed, failed_step()).await?)?;
+    assert_eq!(version_and_count().await?, (6, 0));
+
+    let succeeded = lease_and_start_job(pool, worker.id, ttl).await?;
+    annotate(&succeeded).await?;
+    let completion =
+        database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let completed = finish_step(pool, worker.id, &succeeded, completion).await?;
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+    assert_eq!(version_and_count().await?, (7, 1));
+    let rerun = pool
+        .write(async |connection| {
+            let mode = database::queries::ci_runs::RerunRunMode::All;
+            database::queries::ci_runs::rerun_run(connection, run_id, mode).await
+        })
+        .await?;
+    let database::queries::ci_runs::RerunRunOutcome::Requeued(rerun) = rerun else {
+        return Err(format!("expected Requeued, got {rerun:?}").into());
+    };
+    assert_eq!(*rerun.run.annotations_version, 8);
+    assert_eq!(rerun.annotations, Vec::new());
+    assert_eq!(version_and_count().await?, (8, 0));
+    Ok(())
+}
+
 async fn enable_worker_fuzz(
     pool: &database::Pool,
     worker: &database::queries::ci_workers::Worker,
@@ -14163,6 +14244,7 @@ async fn expire_stale_leases_detailed_uses_bounded_queries_for_mixed_32_job_reap
     }
 
     setup.advance(std::time::Duration::from_secs(31));
+    let annotations_version_before = *read_run(pool, run_id).await?.run.annotations_version;
     let recorded = RecordedSpans::start();
     recorded.reset();
     let batch = std::num::NonZeroU16::new(32).unwrap();
@@ -14235,6 +14317,7 @@ async fn expire_stale_leases_detailed_uses_bounded_queries_for_mixed_32_job_reap
         .expect("run should exist");
     assert_eq!(snapshot.annotations.len(), 1);
     assert_eq!(snapshot.annotations[0].context.as_str(), "step-lost-0");
+    assert_eq!(*snapshot.annotations_version, annotations_version_before + 1);
     Ok(())
 }
 
@@ -14325,6 +14408,7 @@ async fn revoke_worker_detailed_uses_bounded_queries_for_mixed_multi_job_run()
         }
     }
 
+    let annotations_version_before = *read_run(pool, run_id).await?.run.annotations_version;
     let recorded = RecordedSpans::start();
     recorded.reset();
     let outcome = pool
@@ -14363,6 +14447,7 @@ async fn revoke_worker_detailed_uses_bounded_queries_for_mixed_multi_job_run()
         .await?
         .expect("run should exist");
     assert_eq!(snapshot.annotations, Vec::new());
+    assert_eq!(*snapshot.annotations_version, annotations_version_before + 1);
     Ok(())
 }
 
