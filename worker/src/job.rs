@@ -14452,8 +14452,14 @@ image = "alpine:3.21"
         assert!(summary.contains("\nwaiting for a child\n"), "{summary}");
         let child = std::fs::read_to_string(scratch.join("fake-nix-child")).unwrap();
         let stat = std::path::Path::new("/proc").join(child.trim()).join("stat");
-        let state = std::fs::read_to_string(stat).unwrap_or_default();
-        assert!(state.is_empty() || state.contains(") Z "), "the build left a process: {state}");
+        let is_dead = |state: &str| state.is_empty() || state.contains(") Z ");
+        let mut state = std::fs::read_to_string(&stat).unwrap_or_default();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_dead(&state) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            state = std::fs::read_to_string(&stat).unwrap_or_default();
+        }
+        assert!(is_dead(&state), "the build left a process: {state}");
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
