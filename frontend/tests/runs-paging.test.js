@@ -40,6 +40,7 @@ function protoRun(id) {
     state: 3,
     failureCause: 0,
     version: 1n,
+    annotationsVersion: 0n,
     inputs: {},
   };
 }

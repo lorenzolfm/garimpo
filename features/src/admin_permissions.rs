@@ -214,6 +214,10 @@ impl Permission {
     pub const CONTROL_GET_RUN: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlGetRun);
 
+    pub const CONTROL_LIST_RUN_ANNOTATIONS: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlListRunAnnotations,
+    );
+
     pub const CONTROL_GET_DISPATCH_INPUTS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlGetDispatchInputs);
 
@@ -334,7 +338,7 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 56] = [
+    pub const CONTROL_PLANE: [Self; 57] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_LIST_CACHE_MACHINES,
@@ -354,6 +358,7 @@ impl Permission {
         Self::CONTROL_TEST_NOTIFY_CHANNEL,
         Self::CONTROL_LIST_RUNS,
         Self::CONTROL_GET_RUN,
+        Self::CONTROL_LIST_RUN_ANNOTATIONS,
         Self::CONTROL_GET_DISPATCH_INPUTS,
         Self::CONTROL_TRIGGER_RUN,
         Self::CONTROL_CANCEL_RUN,

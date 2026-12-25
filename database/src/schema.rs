@@ -2536,6 +2536,7 @@ diesel::table! {
         released_at -> Nullable<Timestamptz>,
         ci_schedule_name -> Nullable<NonEmptyText>,
         ci_schedule_cron -> Nullable<NonEmptyText>,
+        annotations_version -> NonNegativeBigint,
     }
 }
 

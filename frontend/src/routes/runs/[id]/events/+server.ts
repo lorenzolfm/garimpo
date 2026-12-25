@@ -12,6 +12,8 @@ function runStreamClient(sessionToken: string): RunStreamClient {
     watchRun: (request) => client.watchRun(request, metadata),
     streamJobLogs: (request) => client.streamJobLogs(request, metadata),
     getJobTestTimings: (request) => unary(client, client.getJobTestTimings, request, { metadata }),
+    listRunAnnotations: (request) =>
+      unary(client, client.listRunAnnotations, request, { metadata }),
   };
 }
 

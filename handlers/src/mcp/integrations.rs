@@ -320,13 +320,6 @@ fn invalid(error: impl std::fmt::Display) -> crate::mcp::tools::ToolCallError {
     crate::mcp::tools::ToolCallError::InvalidArguments(error.to_string())
 }
 
-fn parse_args<Args: serde::de::DeserializeOwned>(
-    arguments: serde_json::Value,
-) -> Result<Args, crate::mcp::tools::ToolCallError> {
-    serde_json::from_value(arguments)
-        .map_err(|error| invalid(format!("invalid arguments: {error}")))
-}
-
 fn read<T>(
     outcome: Result<features::integrations::Outcome<T>, database::Error>,
 ) -> Result<T, crate::mcp::tools::ToolCallError> {
@@ -336,11 +329,6 @@ fn read<T>(
             Err(crate::mcp::tools::ToolCallError::Refused(refusal.to_string()))
         },
     }
-}
-
-fn json(output: impl serde::Serialize) -> serde_json::Value {
-    serde_json::to_value(output)
-        .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}"))
 }
 
 fn rows_output(answer: features::integrations::DatabaseAnswer) -> RowsOutput {
@@ -360,7 +348,11 @@ fn read_output<T: serde::Serialize>(
     result_id: database::types::Uuidv7,
     result: T,
 ) -> serde_json::Value {
-    json(ReadOutput { notice: NOTICE, result_id: result_id.to_string(), result })
+    crate::mcp::tools::encode_output(ReadOutput {
+        notice: NOTICE,
+        result_id: result_id.to_string(),
+        result,
+    })
 }
 
 fn saved_query_output(query: &integrations::config::SavedQuery) -> SavedQueryOutput {
@@ -394,7 +386,7 @@ async fn list(
         .map_err(crate::mcp::tools::ToolCallError::Database)?;
     let mut may_read: Vec<String> = ALWAYS.iter().map(|line| (*line).to_owned()).collect();
     may_read.extend(described.config.into_iter().flat_map(integrations::statement::lines));
-    Ok(json(ListIntegrationsOutput {
+    Ok(crate::mcp::tools::encode_output(ListIntegrationsOutput {
         project: described.project.as_str().to_owned(),
         configured: described.config.is_some(),
         reads: described.config.map(|config| config.reads().to_owned()),
@@ -588,11 +580,11 @@ pub(crate) async fn execute(
     let asker = features::signals::Asker { token_id: token.id, project_id };
     match tool {
         IntegrationTool::List => {
-            let NoArgs {} = parse_args(arguments)?;
+            let NoArgs {} = crate::mcp::tools::parse_args(arguments)?;
             list(integrations, asker).await.map(Output::from)
         },
         IntegrationTool::RunSavedQuery => {
-            let args: RunSavedQueryArgs = parse_args(arguments)?;
+            let args: RunSavedQueryArgs = crate::mcp::tools::parse_args(arguments)?;
             let signals = state.signals.as_ref().map(|reader| features::signals::Garimpo {
                 pool: &state.database,
                 cipher: &state.cipher,
@@ -604,24 +596,26 @@ pub(crate) async fn execute(
             Ok(saved_output(read(run)?).into())
         },
         IntegrationTool::QueryDatabase => {
-            let args: QueryDatabaseArgs = parse_args(arguments)?;
+            let args: QueryDatabaseArgs = crate::mcp::tools::parse_args(arguments)?;
             let answered =
                 features::integrations::query_database(integrations, asker, &args.sql).await;
             let features::integrations::Answered { result_id, answer } = read(answered)?;
             Ok(read_output(result_id, rows_output(answer)).into())
         },
         IntegrationTool::ReadGithub => {
-            let ask = github_ask(parse_args(arguments)?)?;
+            let ask = github_ask(crate::mcp::tools::parse_args(arguments)?)?;
             let answered = features::integrations::read_github(integrations, asker, &ask).await;
             let features::integrations::Answered { result_id, answer } = read(answered)?;
             Ok(read_output(result_id, github_output(answer)).into())
         },
         IntegrationTool::ReadPage => {
-            let args: ReadPageArgs = parse_args(arguments)?;
+            let args: ReadPageArgs = crate::mcp::tools::parse_args(arguments)?;
             let answered = features::integrations::read_page(integrations, asker, &args.path).await;
             let features::integrations::Answered { result_id, answer } = read(answered)?;
             Ok(read_output(result_id, page_output(answer)).into())
         },
-        IntegrationTool::AuditPage => audit_page(integrations, asker, parse_args(arguments)?).await,
+        IntegrationTool::AuditPage => {
+            audit_page(integrations, asker, crate::mcp::tools::parse_args(arguments)?).await
+        },
     }
 }

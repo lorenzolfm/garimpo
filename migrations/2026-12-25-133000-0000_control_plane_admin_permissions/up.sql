@@ -41,6 +41,7 @@ ALTER DOMAIN admin_permission_method
       '/garimpo.v1.ControlService/TestNotifyChannel',
       '/garimpo.v1.ControlService/ListRuns',
       '/garimpo.v1.ControlService/GetRun',
+      '/garimpo.v1.ControlService/ListRunAnnotations',
       '/garimpo.v1.ControlService/GetDispatchInputs',
       '/garimpo.v1.ControlService/TriggerRun',
       '/garimpo.v1.ControlService/CancelRun',
