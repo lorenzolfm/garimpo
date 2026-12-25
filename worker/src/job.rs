@@ -3734,7 +3734,7 @@ async fn execute_nix_eval(
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
     }
-    let root_priority = match crate::nix::roots::RootPriority::try_from_proto(run.priority) {
+    let root_priority = match crate::nix::roots::RootPriority::for_run(run) {
         Ok(priority) => priority,
         Err(raw) => {
             return (
@@ -8683,6 +8683,7 @@ mod tests {
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
                 id: run_id,
                 project_id: 1,
                 trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -9711,6 +9712,7 @@ command = "touch {dir}/late-started"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
@@ -10189,6 +10191,7 @@ when.paths = ["docs/**"]
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
@@ -10409,6 +10412,7 @@ command = \"true\"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
@@ -11024,6 +11028,7 @@ command = \"true\"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
@@ -12504,6 +12509,7 @@ command = "echo publish"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
@@ -12635,6 +12641,7 @@ command = "echo publish"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: Some("run-public-42".to_owned()),
             inputs: std::collections::HashMap::new(),
@@ -12999,6 +13006,7 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
@@ -13231,6 +13239,7 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::Low),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::BotSender),
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),

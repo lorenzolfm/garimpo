@@ -534,6 +534,7 @@ describe("dispatch inputs helpers and modal", () => {
               projectId: "7",
               trigger: "manual",
               priority: "normal",
+              priorityReason: "default",
               refName,
               headSha: "0123456789abcdef0123456789abcdef01234567",
               actor: "lorenzo",

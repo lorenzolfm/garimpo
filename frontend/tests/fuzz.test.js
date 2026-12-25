@@ -198,6 +198,7 @@ before(async () => {
           projectId: 7n,
           triggerEvent: 4,
           priority: 2,
+          priorityReason: 9,
           refName: "refs/heads/main",
           headSha: commitSha,
           actor: "garimpo",

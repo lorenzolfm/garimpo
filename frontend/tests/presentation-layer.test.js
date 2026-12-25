@@ -365,6 +365,7 @@ describe("SSR rendering of unified labels and alerts", () => {
       actor: "lorenzolfm",
       state: "cancelled",
       priority: "normal",
+      priorityReason: "human_sender",
       cancelReason: "user_requested",
       createdAt: "2026-12-13T15:00:00.000Z",
       startedAt: "2026-12-13T15:00:05.000Z",

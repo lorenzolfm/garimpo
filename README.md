@@ -275,6 +275,8 @@ decides the priority. A person (`User`) gets normal priority even on a bot's pul
 Once a person has pushed to an open pull request, later pushes by a `Bot` or an unknown sender
 type to that pull request keep normal priority while the pull request stays open; closing or
 reopening it resets that state. A pull request that only bots have pushed to stays low priority.
+A project can [raise the runs that people start on its pull
+requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high priority.
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 
