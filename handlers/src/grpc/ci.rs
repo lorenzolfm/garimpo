@@ -3,7 +3,7 @@ use tracing::Instrument as _;
 const STREAM_LOGS_CHUNKS_MAX: u16 = 4096;
 const WATCH_BUFFER: usize = 32;
 const JOB_LOG_PAGES_MAX: u32 = 65_537;
-const UPLOAD_ARTIFACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const UPLOAD_ARTIFACT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 const UPLOAD_ARTIFACT_CHUNKS_MAX: usize = 4_096;
 const DISPATCH_INPUTS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const DISPATCH_INPUTS_CACHE_ENTRIES_MAX: usize = 256;

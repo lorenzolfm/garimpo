@@ -244,7 +244,8 @@ pub struct PlannedQuietItem {
 pub struct CommitSweepInput {
     pub ledger_started_at: time::OffsetDateTime,
     pub limits: sentinel::budget::Limits,
-    pub stale_after: time::Duration,
+    pub withdraw_after: time::Duration,
+    pub quiet_after: time::Duration,
     pub ledger: Vec<sentinel::ledger::LedgerEntry>,
     pub active_items: Vec<PlannedActiveItem>,
     pub quiet_items: Vec<PlannedQuietItem>,
@@ -916,8 +917,8 @@ pub async fn file_issue(
             return Ok(FileIssueOutcome::SuggestionChanged(Box::new(finding)));
         }
         if let Some(waiting) = waiting {
-            let stale_after = config.policy().quiet_after();
-            if let Some(reason) = suggestions::misfit(waiting.kind, &finding, now, stale_after) {
+            let quiet_after = config.policy().quiet_after();
+            if let Some(reason) = suggestions::misfit(waiting.kind, &finding, now, quiet_after) {
                 suggestions::withdraw(connection, waiting.id, reason).await?;
                 return Ok(FileIssueOutcome::SuggestionChanged(Box::new(finding)));
             }
@@ -1293,6 +1294,10 @@ pub async fn commit_plan(
             &seen_fingerprints,
             &unswept_probes,
             *started_at,
+            database::queries::sentinel::StopsAt {
+                sweeps_missed: sentinel::grade::SWEEPS_MISSED_TO_STOP,
+                last_seen: now - input.withdraw_after,
+            },
         )
         .await?;
     }
@@ -1340,7 +1345,7 @@ pub async fn commit_plan(
     }
 
     if let Coverage::Sweep { started_at, slow, .. } = &input.coverage {
-        suggestions::withdraw_misfits(connection, now, input.stale_after).await?;
+        suggestions::withdraw_misfits(connection, now, input.quiet_after).await?;
         let swept_at = control.swept_at.map_or(*started_at, |at| at.max(*started_at));
         let slow_swept_at = if *slow { Some(*started_at) } else { control.slow_swept_at };
         database::queries::sentinel::record_sweep(connection, swept_at, slow_swept_at).await?;
@@ -1399,7 +1404,7 @@ async fn resolve<'p>(
     if waiting.is_some_and(|row| row.kind == planned.kind) {
         return Ok(Step::Waits(planned));
     }
-    let urgency = sentinel::budget::Urgency::of(planned.grade);
+    let urgency = suggestions::urgency(planned.kind, planned.grade);
     Ok(match budget.try_spend(&planned.write.repo(), urgency) {
         Ok(()) => Step::Suggest(planned),
         Err(hold) => Step::Hold(hold),

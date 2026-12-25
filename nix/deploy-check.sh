@@ -16,6 +16,7 @@ declare -A fake_secrets=(
   [GHCR_USERNAME]=user-secret
   [GHCR_TOKEN]=ghcr-secret
   [HOMELAB_REPO_TOKEN]=homelab-secret
+  [HOMELAB_DEPLOY_KEY]=deploy-key-secret
 )
 cat >"$GIT_CONFIG_GLOBAL" <<CONFIG
 [user]
@@ -115,7 +116,7 @@ run() {
     REVISION="${commits[$name]}" "$@" \
     bash -o errexit -o nounset -o pipefail "$script" >"$FAKES/log" 2>&1 || status=$?
   if cat "$FAKES"/{log,arguments,environment} 2>/dev/null |
-    grep --extended-regexp '(cachix|user|ghcr|homelab)-secret|dXNlci1zZWNyZXQ'; then
+    grep --extended-regexp '(cachix|user|ghcr|homelab|deploy-key)-secret|dXNlci1zZWNyZXQ'; then
     fail "a secret is in the log, an argument or skopeo's environment"
   fi
 }

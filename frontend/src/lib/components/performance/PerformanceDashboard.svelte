@@ -387,7 +387,6 @@
           <SelectInput
             aria-label="Check"
             size="sm"
-            class="font-mono"
             value={activeCheck.checkName}
             onchange={(event) => onSelectCheck(event.currentTarget.value)}
           >

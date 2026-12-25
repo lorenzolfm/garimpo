@@ -114,7 +114,7 @@
             <SelectInput
               aria-label="Project"
               size="sm"
-              class="min-w-0 w-auto font-mono"
+              class="min-w-0 w-auto"
               value={projectControls.selectedSlug}
               onchange={(event) => selectProject(event.currentTarget.value)}
             >

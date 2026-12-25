@@ -251,7 +251,6 @@
           {...fieldAttributes("scope")}
           bind:value={scope}
           disabled={scopeOptions.length === 0}
-          class="font-mono text-xs"
         >
           {#if scopeOptions.length === 0}
             <option value="">No compatible targets available</option>

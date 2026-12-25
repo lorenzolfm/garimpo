@@ -115,6 +115,33 @@
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--color-status-error-dot) 40%, transparent));
 }
 
+/*
+ * A chevron in place of the browser's arrow on a native <select>. The browser ignores the padding
+ * when it places its own. The value is the space before the text and after the chevron, whose two
+ * halves overlap by a pixel at the tip. Forced colors remove the gradients, so the browser's arrow
+ * comes back there.
+ */
+@utility select-chevron-* {
+  --chevron-inset: --spacing(--value(number));
+  --chevron-half: 5px;
+  --chevron-stroke:
+    transparent calc(50% - 0.9px), currentColor calc(50% - 0.5px) calc(50% + 0.5px),
+    transparent calc(50% + 0.9px);
+  appearance: none;
+  padding-inline: var(--chevron-inset) calc(2 * (var(--chevron-inset) + var(--chevron-half)));
+  background-image:
+    linear-gradient(45deg, var(--chevron-stroke)), linear-gradient(-45deg, var(--chevron-stroke));
+  background-position:
+    right calc(var(--chevron-inset) + var(--chevron-half) - 1px) center,
+    right var(--chevron-inset) center;
+  background-size: var(--chevron-half) var(--chevron-half);
+  background-repeat: no-repeat;
+
+  @media (forced-colors: active) {
+    appearance: auto;
+  }
+}
+
 @utility no-scrollbar {
   scrollbar-width: none;
   &::-webkit-scrollbar {

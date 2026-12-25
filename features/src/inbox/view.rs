@@ -1,6 +1,8 @@
 pub const ROWS_PER_CARD: usize = 3;
 pub const ROWS_PER_PAGE: usize = 50;
 pub const ACT_NOW_MAX: usize = 50;
+pub const STOPPED_MAX: usize = 50;
+pub const STOPPED_SHOWN_FOR: time::Duration = time::Duration::days(1);
 pub const DAYS: usize = 14;
 pub const NO_PROJECT: &str = "no-project";
 pub const SEVERAL_PROJECTS: &str = "several-projects";
@@ -53,6 +55,13 @@ impl Row {
                 self.tray(),
                 crate::inbox::item::Tray::NeedsYou | crate::inbox::item::Tray::InFlight
             )
+    }
+
+    fn stopped_at(&self) -> Option<time::OffsetDateTime> {
+        self.members
+            .iter()
+            .filter(|item| item.state == crate::inbox::item::State::Stopped)
+            .find_map(|item| item.stopped_at)
     }
 
     fn matches(&self, filter: &Filter) -> bool {
@@ -117,14 +126,19 @@ fn compare_items(
 }
 
 fn compare_rows(left: &Row, right: &Row) -> std::cmp::Ordering {
+    let is_done = |row: &Row| row.tray() == crate::inbox::item::Tray::Done;
     let (first, second) = (left.head(), right.head());
-    let by_time = || left.started_at.cmp(&right.started_at).then_with(|| first.id.cmp(&second.id));
-    if left.tray() == crate::inbox::item::Tray::Done
-        && right.tray() == crate::inbox::item::Tray::Done
-    {
-        return second.changed_at.cmp(&first.changed_at).then_with(by_time);
-    }
-    compare_rank(first, second).then_with(by_time)
+    let within = || {
+        if is_done(left) {
+            second.changed_at.cmp(&first.changed_at)
+        } else {
+            compare_rank(first, second)
+        }
+    };
+    (is_done(left).cmp(&is_done(right)))
+        .then_with(within)
+        .then_with(|| left.started_at.cmp(&right.started_at))
+        .then_with(|| first.id.cmp(&second.id))
 }
 
 #[derive(Debug)]
@@ -290,6 +304,17 @@ pub fn act_now(rows: &[Row]) -> Vec<&Row> {
     pinned
 }
 
+fn stopped<'r>(rows: impl Iterator<Item = &'r Row>, now: time::OffsetDateTime) -> Vec<&'r Row> {
+    let mut stopped: Vec<(time::OffsetDateTime, &Row)> = rows
+        .filter_map(|row| Some((row.stopped_at()?, row)))
+        .filter(|(stopped_at, _)| now - *stopped_at < STOPPED_SHOWN_FOR)
+        .collect();
+    stopped.sort_by(|(left_at, left), (right_at, right)| {
+        right_at.cmp(left_at).then_with(|| left.head().id.cmp(&right.head().id))
+    });
+    stopped.into_iter().map(|(_, row)| row).collect()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     pub search: String,
@@ -385,6 +410,8 @@ pub struct View {
     pub counts: [(crate::inbox::item::Tray, u32); 4],
     pub act_now: Vec<Row>,
     pub act_now_total: u32,
+    pub stopped: Vec<Row>,
+    pub stopped_total: u32,
     pub cards: Vec<Card>,
     pub projects: Vec<String>,
 }
@@ -493,6 +520,12 @@ fn card(part: Part<'_>, query: &Query, now: time::OffsetDateTime) -> Option<Card
 pub fn view(rows: &[Row], query: &Query, now: time::OffsetDateTime) -> View {
     let pinned = act_now(rows);
     let Sorted { counts, parts } = sort_out(rows, &query.filter, query.tray, query.grouping);
+    let shows_stopped = query.tray == crate::inbox::item::Tray::NeedsYou && query.group.is_none();
+    let stopped = if shows_stopped {
+        stopped(parts.iter().flat_map(|part| part.all.iter().copied()), now)
+    } else {
+        Vec::new()
+    };
     let cards = parts
         .into_iter()
         .filter(|part| query.group.as_ref().is_none_or(|key| part.group.key() == *key))
@@ -502,6 +535,8 @@ pub fn view(rows: &[Row], query: &Query, now: time::OffsetDateTime) -> View {
         counts,
         act_now_total: count_problems(pinned.iter().copied()),
         act_now: pinned.into_iter().take(ACT_NOW_MAX).cloned().collect(),
+        stopped_total: count_problems(stopped.iter().copied()),
+        stopped: stopped.into_iter().take(STOPPED_MAX).cloned().collect(),
         cards,
         projects: projects(rows).into_iter().cloned().collect(),
     }

@@ -419,7 +419,8 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
 4. Uploads the packages `garimpo`, `web` and `garimpo-worker` to the
    [public cache](#the-public-cache). If that fails, it says so in its log and deploys anyway.
-5. Reads homelab again, opens the pull request and waits for its merge.
+5. Reads homelab again and has `image_deploy.py` push the pins to homelab's `main`. If `main` refuses
+   the push, that script merges a pull request instead.
 6. Reads homelab once more. If an older deploy landed on top, it deploys once more.
 
 | homelab pins | The step |
@@ -433,8 +434,9 @@ If the pins disagree, make them agree in homelab, then rerun the step. It also f
 request if a secret is missing or an image upload fails.
 
 The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only), `HOMELAB_REPO_TOKEN`
-(Contents and Pull requests on homelab) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo`
-only), on the project's Secrets tab, for `refs/heads/main`.
+(Contents and Pull requests on homelab), `HOMELAB_DEPLOY_KEY` (homelab's write deploy key, which only
+`image_deploy.py` gets) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo` only), on the
+project's Secrets tab, for `refs/heads/main`.
 
 ### The deploy restarts garimpo
 

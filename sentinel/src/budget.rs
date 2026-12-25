@@ -11,15 +11,31 @@ pub struct Suggested {
     pub repo: crate::config::Repo,
     pub at: time::OffsetDateTime,
     pub urgency: Urgency,
+    pub withdrawn: bool,
+}
+
+impl Suggested {
+    #[must_use]
+    pub fn counts_for_hour(&self, now: time::OffsetDateTime) -> bool {
+        self.at > now - time::Duration::HOUR
+    }
+
+    #[must_use]
+    pub fn counts_for_day(&self, now: time::OffsetDateTime) -> bool {
+        !self.withdrawn && self.at > now - time::Duration::DAY
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Urgency {
     Critical,
     Normal,
+    Stopped,
 }
 
 impl Urgency {
+    pub const ALL: [Self; 3] = [Self::Critical, Self::Normal, Self::Stopped];
+
     #[must_use]
     pub const fn of(grade: Option<crate::grade::Grade>) -> Self {
         match grade {
@@ -39,11 +55,9 @@ struct Used {
 }
 
 impl Used {
-    const fn add(&mut self, within_hour: bool) {
-        self.day = self.day.saturating_add(1);
-        if within_hour {
-            self.hour = self.hour.saturating_add(1);
-        }
+    const fn add(&mut self, taken: Self) {
+        self.hour = self.hour.saturating_add(taken.hour);
+        self.day = self.day.saturating_add(taken.day);
     }
 }
 
@@ -54,9 +68,9 @@ struct Count {
 }
 
 impl Count {
-    fn add(&mut self, repo: &crate::config::Repo, within_hour: bool) {
-        self.total.add(within_hour);
-        self.by_repo.entry(repo.key()).or_default().add(within_hour);
+    fn add(&mut self, repo: &crate::config::Repo, taken: Used) {
+        self.total.add(taken);
+        self.by_repo.entry(repo.key()).or_default().add(taken);
     }
 
     fn check(&self, limits: Limits, repo: &crate::config::Repo) -> Result<(), crate::triage::Hold> {
@@ -81,30 +95,41 @@ impl Count {
 pub struct Budget {
     limits: Limits,
     all: Count,
+    happening: Count,
     critical: Count,
 }
 
 impl Budget {
     #[must_use]
     pub fn new(limits: Limits, suggested: &[Suggested], now: time::OffsetDateTime) -> Self {
-        let mut budget = Self { limits, all: Count::default(), critical: Count::default() };
+        let mut budget = Self {
+            limits,
+            all: Count::default(),
+            happening: Count::default(),
+            critical: Count::default(),
+        };
         for made in suggested {
-            if made.at <= now - time::Duration::DAY {
-                continue;
-            }
-            budget.add(&made.repo, made.urgency, made.at > now - time::Duration::HOUR);
+            let taken = Used {
+                hour: u32::from(made.counts_for_hour(now)),
+                day: u32::from(made.counts_for_day(now)),
+            };
+            budget.add(&made.repo, made.urgency, taken);
         }
-        assert!(budget.all.total.hour <= budget.all.total.day);
         budget
     }
 
-    fn add(&mut self, repo: &crate::config::Repo, urgency: Urgency, within_hour: bool) {
-        self.all.add(repo, within_hour);
+    fn add(&mut self, repo: &crate::config::Repo, urgency: Urgency, taken: Used) {
+        self.all.add(repo, taken);
         match urgency {
-            Urgency::Critical => self.critical.add(repo, within_hour),
-            Urgency::Normal => {},
+            Urgency::Critical => {
+                self.happening.add(repo, taken);
+                self.critical.add(repo, taken);
+            },
+            Urgency::Normal => self.happening.add(repo, taken),
+            Urgency::Stopped => {},
         }
-        assert!(self.critical.total.day <= self.all.total.day);
+        assert!(self.critical.total.day <= self.happening.total.day);
+        assert!(self.happening.total.day <= self.all.total.day);
     }
 
     #[must_use]
@@ -134,10 +159,11 @@ impl Budget {
     ) -> Result<(), crate::triage::Hold> {
         let counted = match urgency {
             Urgency::Critical => &self.critical,
-            Urgency::Normal => &self.all,
+            Urgency::Normal => &self.happening,
+            Urgency::Stopped => &self.all,
         };
         counted.check(self.limits, repo)?;
-        self.add(repo, urgency, true);
+        self.add(repo, urgency, Used { hour: 1, day: 1 });
         assert!(self.critical.total.day <= self.limits.per_day);
         assert!(self.critical.total.hour <= self.limits.per_hour);
         Ok(())
