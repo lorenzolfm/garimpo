@@ -22,6 +22,8 @@ crate::types::ci::sql_enum! {
 crate::types::ci::sql_enum! {
     pub FixStage as crate::schema::sql_types::FixStage, "fix_stage" {
         Before => "before",
+        Waiting => "waiting",
+        BeforeDeploy => "before_deploy",
         Soon => "soon",
         Hour => "hour",
         Last => "last",

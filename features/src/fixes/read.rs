@@ -8,13 +8,35 @@ const _: () = assert!(
 
 const NOTHING_ARRIVES: &str = "its data no longer arrives, so silence proves nothing";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moment {
+    Now(time::OffsetDateTime),
+    BeforeDeploy(time::OffsetDateTime),
+    AfterDeploy { deployed_at: time::OffsetDateTime, now: time::OffsetDateTime },
+}
+
+impl Moment {
+    const fn at(self) -> time::OffsetDateTime {
+        match self {
+            Self::Now(at) | Self::BeforeDeploy(at) | Self::AfterDeploy { now: at, .. } => at,
+        }
+    }
+}
+
+pub(crate) type Wanted = fn(&sentinel::check::Check) -> bool;
+
+pub(crate) const ALL: Wanted = |_| true;
+pub(crate) const WITH_A_PAST: Wanted = |check| !WITHOUT_A_PAST(check);
+pub(crate) const WITHOUT_A_PAST: Wanted = |check| {
+    check.place == sentinel::check::Place::Project { source: sentinel::check::Source::Database }
+};
+
 pub(crate) struct Reader<'a> {
     pub(crate) sources: crate::fixes::Sources<'a>,
     pub(crate) watch: &'a database::queries::fixes::Watch,
     pub(crate) plan: &'a sentinel::check::Plan,
     pub(crate) project_id: Option<database::types::ProjectId>,
-    pub(crate) since: Option<time::OffsetDateTime>,
-    pub(crate) now: time::OffsetDateTime,
+    pub(crate) moment: Moment,
 }
 
 fn unreadable(why: impl std::fmt::Display) -> sentinel::check::Reading {
@@ -66,7 +88,7 @@ impl Reader<'_> {
         let seconds = minutes
             .saturating_mul(60)
             .clamp(crate::signals::WINDOW_SECONDS_MIN, crate::signals::WINDOW_SECONDS_MAX);
-        crate::signals::Window::ending(None, Some(seconds), self.now)
+        crate::signals::Window::ending(None, Some(seconds), self.moment.at())
             .unwrap_or_else(|error| unreachable!("a check's window is valid: {error}"))
     }
 
@@ -89,7 +111,7 @@ impl Reader<'_> {
                     query: &query,
                     window_minutes: check.window_minutes,
                     threshold: check.threshold,
-                    at: self.now,
+                    at: self.moment.at(),
                 };
                 eyes.look(grafana, question).await
             }
@@ -193,6 +215,8 @@ impl Reader<'_> {
         let window = self.window(check.window_minutes);
         let read = if source == sentinel::check::Source::Metrics {
             crate::signals::check_metrics(signals, project_id, &check.query, window).await?
+        } else if check.is_use_of_logs() {
+            crate::signals::check_use_of_logs(signals, project_id, &check.query, window).await?
         } else {
             crate::signals::check_logs(signals, project_id, &check.query, window).await?
         };
@@ -318,7 +342,14 @@ impl Reader<'_> {
         let database::queries::inbox::Item::Finding(fingerprint) = self.watch.item.clone() else {
             return Ok(unreadable("Sentinel doesn't watch this item"));
         };
-        let (config, since) = (self.sources.config.cloned(), self.since);
+        let deployed_at = match self.moment {
+            Moment::Now(_) => None,
+            Moment::BeforeDeploy(_) => {
+                return Ok(unreadable("Sentinel doesn't keep what it saw before"));
+            },
+            Moment::AfterDeploy { deployed_at, .. } => Some(deployed_at),
+        };
+        let config = self.sources.config.cloned();
         let window = time::Duration::minutes(i64::from(check.window_minutes));
         self.sources
             .pool
@@ -328,14 +359,14 @@ impl Reader<'_> {
                 let Some(row) = row else {
                     return Ok(unreadable("Sentinel no longer has this finding"));
                 };
-                let Some(since) = since else {
+                let Some(deployed_at) = deployed_at else {
                     let absent = *row.absent_sweeps > 0;
                     return Ok(found(if absent { 0.0 } else { 1.0 }));
                 };
                 if !is_probe_kept(connection, config.as_ref(), &row).await? {
                     return Ok(unreadable("the probe that found it was removed"));
                 }
-                let from = since + window + SWEEP_MARGIN;
+                let from = deployed_at + window + SWEEP_MARGIN;
                 if row.last_seen >= from {
                     return Ok(found(1.0));
                 }
@@ -356,14 +387,19 @@ impl Reader<'_> {
         let Some(project_id) = self.project_id else {
             return Ok(unreadable("garimpo has no project for this repository"));
         };
-        let since = self
-            .since
-            .unwrap_or_else(|| self.now - time::Duration::hours(i64::from(self.plan.watch_hours)));
+        let until = self.moment.at();
+        let since = match self.moment {
+            Moment::Now(_) | Moment::BeforeDeploy(_) => {
+                until - time::Duration::hours(i64::from(self.plan.watch_hours))
+            },
+            Moment::AfterDeploy { deployed_at, .. } => deployed_at,
+        };
         let count = self
             .sources
             .pool
             .read(async move |connection| {
-                database::queries::fixes::count_finished_runs(connection, project_id, since).await
+                database::queries::fixes::count_finished_runs(connection, project_id, since, until)
+                    .await
             })
             .await?;
         Ok(found(f64::from(count)))
@@ -376,26 +412,34 @@ impl Reader<'_> {
         let database::queries::inbox::Item::Insight(id) = self.watch.item else {
             return Ok(unreadable("this item has no insight"));
         };
-        if self.since.is_none() {
+        let moment = self.moment;
+        if matches!(moment, Moment::Now(_)) {
             return Ok(check.before.map_or(sentinel::check::Reading::Quiet, found));
         }
-        let read = self
-            .sources
+        self.sources
             .pool
             .read(async move |connection| {
-                database::queries::insights::get_insight_with_project(connection, id).await
+                let read =
+                    database::queries::insights::get_insight_with_project(connection, id).await?;
+                let Some(read) = read else {
+                    return Ok(unreadable("the insight was removed"));
+                };
+                if let Moment::BeforeDeploy(at) = moment {
+                    let measured = crate::insights::measure_until(connection, &read.insight, at);
+                    return Ok(measured.await?.map_or_else(
+                        || unreadable("nothing was measured in the days before the deploy"),
+                        |value| found(value.get()),
+                    ));
+                }
+                Ok(evaluation(&read.insight.lifecycle).map_or_else(
+                    || unreadable("garimpo still measures it"),
+                    |evaluation| found(evaluation.result_value().get()),
+                ))
             })
-            .await?;
-        let Some(read) = read else {
-            return Ok(unreadable("the insight was removed"));
-        };
-        Ok(evaluation(&read.insight.lifecycle).map_or_else(
-            || unreadable("garimpo still measures it"),
-            |evaluation| found(evaluation.result_value().get()),
-        ))
+            .await
     }
 
-    pub(crate) async fn read(
+    async fn read(
         &self,
         check: &sentinel::check::Check,
     ) -> Result<sentinel::check::Reading, database::Error> {
@@ -415,14 +459,21 @@ impl Reader<'_> {
         }
     }
 
-    pub(crate) async fn read_all(&self) -> Result<Vec<sentinel::check::Reading>, database::Error> {
+    pub(crate) async fn read_each(
+        &self,
+        is_wanted: Wanted,
+    ) -> Result<Vec<Option<sentinel::check::Reading>>, database::Error> {
         let mut readings = Vec::with_capacity(self.plan.checks.len());
         for check in &self.plan.checks {
+            if !is_wanted(check) {
+                readings.push(None);
+                continue;
+            }
             let reading = self.read(check);
-            readings.push(match tokio::time::timeout(CHECK_TIME_MAX, reading).await {
+            readings.push(Some(match tokio::time::timeout(CHECK_TIME_MAX, reading).await {
                 Ok(reading) => reading?,
                 Err(_) => unreadable("its source took too long to answer"),
-            });
+            }));
         }
         Ok(readings)
     }

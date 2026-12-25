@@ -327,6 +327,22 @@ async fn measurement_projects(
     }
 }
 
+pub(crate) async fn measure_until(
+    connection: &mut database::ReadConnection<'_>,
+    insight: &database::queries::insights::Insight,
+    until: time::OffsetDateTime,
+) -> Result<Option<database::types::insights::MetricValue>, database::Error> {
+    let since = until - insight.reflect_window_days.duration();
+    let (project_id, fingerprint) = (insight.project_id, insight.fingerprint.as_ref());
+    let target = &insight.target;
+    let measured =
+        measure_target_on_connection(connection, project_id, fingerprint, target, since, until);
+    Ok(match measured.await? {
+        crate::performance::TargetMeasurement::Measured { value, .. } => Some(value),
+        crate::performance::TargetMeasurement::NoSamples => None,
+    })
+}
+
 async fn measure_target_on_connection(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,

@@ -125,7 +125,10 @@ fn proto_row(row: features::fixes::view::Row) -> crate::proto::FixRow {
     let verdict = row.verdict.map_or(crate::proto::FixVerdict::Unspecified, proto_verdict);
     crate::proto::FixRow {
         check: Some(proto_check(row.check)),
-        before: row.before.map(|cell| proto_reading("Before", cell)),
+        at_start: row.at_start.map(|cell| proto_reading(features::fixes::view::AT_START, cell)),
+        before_deploy: row
+            .before_deploy
+            .map(|cell| proto_reading(features::fixes::view::BEFORE_DEPLOY, cell)),
         readings: row
             .readings
             .into_iter()

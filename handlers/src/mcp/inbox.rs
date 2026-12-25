@@ -237,7 +237,8 @@ pub(crate) struct InboxReadingOutput {
 #[derive(serde::Serialize)]
 pub(crate) struct InboxCheckResultOutput {
     pub(crate) title: String,
-    pub(crate) before: Option<InboxReadingOutput>,
+    pub(crate) at_start: Option<InboxReadingOutput>,
+    pub(crate) before_deploy: Option<InboxReadingOutput>,
     pub(crate) readings: Vec<InboxReadingOutput>,
     pub(crate) verdict: Option<&'static str>,
 }
@@ -869,11 +870,18 @@ fn map_result(
     cuts: &mut Cuts,
 ) -> InboxCheckResultOutput {
     let part = format!("fix.results[{index}]");
+    let title = cuts.text(format!("{part}.title"), row.check.title, SHORT_TEXT_BYTES_MAX);
+    let mut before = |label, name, cell: Option<features::fixes::view::Cell>| {
+        cell.map(|cell| map_reading(label, cell, format!("{part}.{name}.problem"), cuts))
+    };
     InboxCheckResultOutput {
-        title: cuts.text(format!("{part}.title"), row.check.title, SHORT_TEXT_BYTES_MAX),
-        before: row
-            .before
-            .map(|cell| map_reading("Before", cell, format!("{part}.before.problem"), cuts)),
+        title,
+        at_start: before(features::fixes::view::AT_START, "at_start", row.at_start),
+        before_deploy: before(
+            features::fixes::view::BEFORE_DEPLOY,
+            "before_deploy",
+            row.before_deploy,
+        ),
         readings: row
             .readings
             .into_iter()

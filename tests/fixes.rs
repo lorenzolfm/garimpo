@@ -28,24 +28,77 @@ threshold = 5
 severity = "warning"
 title = "Errors"
 "#;
+    const QUEUE: &str = "SELECT count(*) FROM shop.orders WHERE state = 'waiting'";
+    const INTEGRATIONS: &str = r#"
+project = "shop"
+reads = "How many orders wait."
 
+[postgres]
+host = "127.0.0.1"
+port = 5432
+database = "shop"
+user = "garimpo"
+password_file = "/run/secrets/shop"
+
+[[postgres.table]]
+name = "shop.orders"
+columns = ["state"]
+"#;
+
+    #[derive(Clone)]
     struct Seen {
         errors: Option<f64>,
         is_reporting: bool,
         restarts: f64,
         not_ready: f64,
+        queue: u32,
         running: Vec<&'static str>,
         holds: Vec<&'static str>,
         is_open: bool,
         merged_at: Option<time::OffsetDateTime>,
-        said: Vec<String>,
     }
 
-    struct World(std::sync::Mutex<Seen>);
+    type Clock = std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>;
+
+    struct World {
+        clock: Clock,
+        history: std::sync::Mutex<Vec<(time::OffsetDateTime, Seen)>>,
+        looks: std::sync::Mutex<Vec<(String, time::OffsetDateTime)>>,
+        said: std::sync::Mutex<Vec<String>>,
+    }
 
     impl World {
+        fn new(clock: &Clock, seen: Seen) -> Self {
+            Self {
+                clock: std::sync::Arc::clone(clock),
+                history: std::sync::Mutex::new(vec![(time::OffsetDateTime::UNIX_EPOCH, seen)]),
+                looks: std::sync::Mutex::default(),
+                said: std::sync::Mutex::default(),
+            }
+        }
+
+        fn at(&self, at: time::OffsetDateTime) -> Seen {
+            let history = self.history.lock().unwrap();
+            history.iter().rfind(|(since, _)| *since <= at).unwrap().1.clone()
+        }
+
+        fn now(&self) -> Seen {
+            self.at(*self.clock.lock().unwrap())
+        }
+
         fn set(&self, change: impl FnOnce(&mut Seen)) {
-            change(&mut self.0.lock().unwrap());
+            let mut seen = self.now();
+            change(&mut seen);
+            self.history.lock().unwrap().push((*self.clock.lock().unwrap(), seen));
+        }
+
+        fn said(&self) -> Vec<String> {
+            self.said.lock().unwrap().clone()
+        }
+
+        fn looks_for(&self, query: &str) -> Vec<time::OffsetDateTime> {
+            let looks = std::mem::take(&mut *self.looks.lock().unwrap());
+            looks.into_iter().filter(|(asked, _)| asked == query).map(|(_, at)| at).collect()
         }
     }
 
@@ -64,8 +117,9 @@ title = "Errors"
                     .collect(),
                 value,
             };
-            let seen = self.0.lock().unwrap();
+            let seen = self.at(question.at);
             let query = question.query;
+            self.looks.lock().unwrap().push((query.to_owned(), question.at));
             let samples = if query == QUERY {
                 seen.errors.iter().map(|value| sample(&[], *value)).collect()
             } else if query.starts_with("sum(increase(kube_pod_container_status_restarts") {
@@ -88,6 +142,52 @@ title = "Errors"
         }
     }
 
+    impl features::integrations::Reader for World {
+        fn database<'a>(
+            &'a self,
+            _: &'a integrations::config::Postgres,
+            ask: features::integrations::DatabaseAsk<'a>,
+        ) -> features::integrations::Reading<'a, features::integrations::DatabaseAnswer> {
+            self.looks.lock().unwrap().push((ask.sql.to_owned(), *self.clock.lock().unwrap()));
+            let rows = integrations::answer::Rows {
+                columns: vec!["count".to_owned()],
+                masked: Vec::new(),
+                rows: vec![vec![Some(self.now().queue.to_string())]],
+                redacted: 0,
+                bytes: 2,
+                cut: false,
+            };
+            let answer = features::integrations::DatabaseAnswer { rows, cost: 1.0 };
+            Box::pin(std::future::ready(Ok(answer)))
+        }
+
+        fn github<'a>(
+            &'a self,
+            _: &'a features::integrations::Repository,
+            ask: &'a features::integrations::GithubAsk,
+        ) -> features::integrations::Reading<'a, features::integrations::GithubAnswer> {
+            unreachable!("no check asks GitHub {ask:?}")
+        }
+
+        fn page<'a>(
+            &'a self,
+            _: &'a integrations::config::Site,
+            path: &'a str,
+        ) -> features::integrations::Reading<'a, features::integrations::PageAnswer> {
+            unreachable!("no check reads {path}")
+        }
+
+        fn audit<'a>(
+            &'a self,
+            _: &'a integrations::config::Site,
+            _: &'a integrations::config::Audit,
+            path: &'a str,
+            _: features::integrations::Device,
+        ) -> features::integrations::Reading<'a, integrations::audit::Report> {
+            unreachable!("no check audits {path}")
+        }
+    }
+
     impl features::loops::IssueTracker for World {
         fn track_issue<'a>(
             &'a self,
@@ -97,7 +197,7 @@ title = "Errors"
             issue_number: database::types::PositiveInteger,
         ) -> features::loops::Tracking<'a> {
             assert_eq!(*issue_number, 7);
-            let seen = self.0.lock().unwrap();
+            let seen = self.now();
             let closed_by = seen
                 .merged_at
                 .map(|at| features::loops::ClosingPullRequest {
@@ -125,7 +225,7 @@ title = "Errors"
             version: &'a database::types::fixes::RunningVersion,
         ) -> features::fixes::Comparing<'a> {
             assert_eq!(commit.as_str(), "a".repeat(40));
-            let holds = if self.0.lock().unwrap().holds.contains(&version.as_str()) {
+            let holds = if self.now().holds.contains(&version.as_str()) {
                 features::fixes::Holds::Yes
             } else {
                 features::fixes::Holds::No
@@ -171,11 +271,9 @@ title = "Errors"
         ) -> features::insights::Answering<'a> {
             let issue = format!("{}/{}#{}", owner.as_str(), repo.as_str(), *issue_number);
             assert_eq!(issue, "acme/shop#7");
-            self.set(|seen| {
-                seen.said.push(match answer {
-                    features::insights::IssueAnswer::Comment(text) => text.to_owned(),
-                    features::insights::IssueAnswer::Reopen => "reopened".to_owned(),
-                });
+            self.said.lock().unwrap().push(match answer {
+                features::insights::IssueAnswer::Comment(text) => text.to_owned(),
+                features::insights::IssueAnswer::Reopen => "reopened".to_owned(),
             });
             Box::pin(std::future::ready(Ok(())))
         }
@@ -184,17 +282,15 @@ title = "Errors"
     struct Bench {
         test_database: database::testing::TestDatabase,
         client: tokio_postgres::Client,
-        clock: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
+        clock: Clock,
         database: database_runtime::Database,
         closer: database_runtime::Closer,
         config: std::sync::Arc<sentinel::config::Config>,
+        integrations: features::integrations::Configs,
         world: World,
     }
 
-    fn connect(
-        url: &str,
-        clock: &std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
-    ) -> (database_runtime::Database, database_runtime::Closer) {
+    fn connect(url: &str, clock: &Clock) -> (database_runtime::Database, database_runtime::Closer) {
         let clock = std::sync::Arc::clone(clock);
         let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
         let connections = std::num::NonZeroU16::new(4).unwrap();
@@ -219,19 +315,31 @@ title = "Errors"
             let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
             let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
             let (database, closer) = connect(test_database.url(), &clock);
-            let world = World(std::sync::Mutex::new(Seen {
+            let seen = Seen {
                 errors: Some(9.0),
                 is_reporting: true,
                 restarts: 0.0,
                 not_ready: 0.0,
+                queue: 10,
                 running: vec![OLD],
                 holds: vec![FIX, LATER],
                 is_open: true,
                 merged_at: None,
-                said: Vec::new(),
-            }));
+            };
+            let world = World::new(&clock, seen);
             let config = std::sync::Arc::new(sentinel::config::parse(CONFIG).unwrap());
-            let bench = Self { test_database, client, clock, database, closer, config, world };
+            let integrations = integrations::config::parse(INTEGRATIONS).unwrap();
+            let integrations = features::integrations::Configs::new([integrations]).unwrap();
+            let bench = Self {
+                test_database,
+                client,
+                clock,
+                database,
+                closer,
+                config,
+                integrations,
+                world,
+            };
             let evidence = serde_json::json!({
                 "kind": "metric", "datasource_uid": "mimir", "query": QUERY, "value": 9.0,
                 "comparison": ">", "threshold": 5.0, "labels": [],
@@ -289,7 +397,11 @@ title = "Errors"
         async fn file(&self) {
             let prepared = self.prepare().await;
             assert!(!prepared.is_again);
-            self.open(&prepared.plan.unwrap(), "Add an index").await;
+            self.file_plan(&prepared.plan.unwrap()).await;
+        }
+
+        async fn file_plan(&self, plan: &sentinel::check::Plan) {
+            self.open(plan, "Add an index").await;
             self.sql(
                 "UPDATE sentinel_findings SET state = 'open', hold_reason = NULL,
                      issue_repo = 'acme/shop', issue_number = 7,
@@ -319,6 +431,20 @@ title = "Errors"
         }
 
         async fn look(&self) -> features::fixes::watch::Looked {
+            const LOOKS_MAX: u32 = 4;
+            let mut total = features::fixes::watch::Looked::default();
+            for _ in 0..LOOKS_MAX {
+                let looked = self.look_once().await;
+                if looked.looked_at == 0 {
+                    return total;
+                }
+                total.looked_at += looked.looked_at;
+                total.judged += looked.judged;
+            }
+            panic!("a watch is due again and again: {total:?}")
+        }
+
+        async fn look_once(&self) -> features::fixes::watch::Looked {
             let pool = self.pool();
             let sources = features::fixes::Sources {
                 pool: &pool,
@@ -326,7 +452,11 @@ title = "Errors"
                 eyes: Some(&self.world),
                 github: Some(&self.world),
                 signals: None,
-                integrations: None,
+                integrations: Some(features::integrations::Integrations {
+                    pool: &pool,
+                    configs: &self.integrations,
+                    reader: &self.world,
+                }),
             };
             let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
             let looking = features::fixes::watch::look_at_due(sources, || false);
@@ -340,6 +470,22 @@ title = "Errors"
             self.look().await
         }
 
+        async fn found_at(&self, value: f64, limit: f64) {
+            self.world.set(|seen| seen.errors = Some(value));
+            self.sql(&format!(
+                "UPDATE sentinel_findings SET updated_at = $1, evidence_json = evidence_json
+                     || jsonb_build_object('value', {value}, 'threshold', {limit})"
+            ))
+            .await;
+        }
+
+        async fn end_the_watch(&self) -> (Verdict, String) {
+            *self.clock.lock().unwrap() += DAY + HOUR;
+            self.sweep(self.world.now().errors > Some(5.0)).await;
+            assert_eq!(self.look().await.judged, 1);
+            self.verdict().await
+        }
+
         async fn merge(&self) {
             *self.clock.lock().unwrap() += HOUR;
             let now = self.now();
@@ -351,8 +497,22 @@ title = "Errors"
         }
 
         async fn deploy(&self, versions: &[&'static str]) {
+            *self.clock.lock().unwrap() += MINUTE * 2;
             self.world.set(|seen| seen.running = versions.to_vec());
-            self.after(MINUTE * 5).await;
+            self.after(MINUTE * 3).await;
+        }
+
+        async fn fix(&self) -> features::fixes::view::Fix {
+            self.detail().await.fix.unwrap()
+        }
+
+        async fn check_now(&self) {
+            let pool = self.pool();
+            let asking = features::fixes::acts::check_now(&pool, Some(&self.config), id(), None);
+            let budget = database::Budget::of(1);
+            let outcome = Box::pin(database::within(budget, asking)).await.unwrap();
+            assert_eq!(outcome, features::inbox::deeds::DeedOutcome::Done);
+            self.look().await;
         }
 
         async fn watched(&self) {
@@ -552,7 +712,7 @@ title = "Errors"
             matches!(outcome, features::fixes::acts::AnswerOutcome::Answered { .. }),
             "{outcome:?}"
         );
-        let said = bench.world.0.lock().unwrap().said.clone();
+        let said = bench.world.said();
         assert_eq!(said[0], "reopened");
         assert!(said[1].ends_with("Try the other way."), "{said:?}");
         *bench.clock.lock().unwrap() += MINUTE;
@@ -582,7 +742,7 @@ title = "Errors"
         assert!(text.starts_with("Roll back pull request #8 (commit aaaaaaaaaa) of acme/shop"));
         assert!(text.contains(LATER), "{text}");
         assert!(titles(&detail).contains(&"Another version was deployed: bbbbbbb"));
-        assert_eq!(bench.world.0.lock().unwrap().said, Vec::<String>::new());
+        assert_eq!(bench.world.said(), Vec::<String>::new());
 
         let pool = bench.pool();
         for (answer, budget) in [
@@ -604,7 +764,7 @@ title = "Errors"
                 "{outcome:?}"
             );
         }
-        let said = bench.world.0.lock().unwrap().said.clone();
+        let said = bench.world.said();
         assert!(said[0].contains("**Worse**"), "{said:?}");
         assert_eq!(said[1], "reopened");
         bench.end();
@@ -683,7 +843,7 @@ title = "Errors"
                 "{outcome:?}"
             );
         }
-        assert_eq!(bench.world.0.lock().unwrap().said, Vec::<String>::new());
+        assert_eq!(bench.world.said(), Vec::<String>::new());
         bench.end();
     }
 
@@ -811,6 +971,7 @@ title = "Errors"
         let fix = bench.detail().await.fix.unwrap();
         assert_eq!(fix.stage, Stage::Watching);
         assert_eq!(fix.rows[0].readings, [], "readings of the first deploy don't count");
+        assert_eq!(*before_deploy(&fix.rows[0]), sentinel::check::Reading::Found(1.0));
         *bench.clock.lock().unwrap() += DAY;
         bench.sweep(false).await;
         assert_eq!(bench.look().await.judged, 1);
@@ -906,5 +1067,255 @@ title = "Errors"
         assert_eq!(item.state.tray(), features::inbox::item::Tray::NeedsYou, "{item:?}");
         assert_ne!(item.state, State::Fixed);
         bench.end();
+    }
+
+    fn row<'a>(fix: &'a features::fixes::view::Fix, title: &str) -> &'a features::fixes::view::Row {
+        fix.rows.iter().find(|row| row.check.title.contains(title)).unwrap()
+    }
+
+    fn before_deploy(row: &features::fixes::view::Row) -> &sentinel::check::Reading {
+        &row.before_deploy.as_ref().unwrap().reading
+    }
+
+    #[tokio::test]
+    async fn what_got_worse_before_the_deploy_is_not_blamed_on_the_fix() {
+        let bench = Bench::start().await;
+        bench.found_at(3.0, 2.0).await;
+        bench.file().await;
+        let started_at = bench.now();
+        for _ in 0..6 {
+            bench.look().await;
+            *bench.clock.lock().unwrap() += MINUTE * 5;
+        }
+        bench.merge().await;
+        assert_eq!(bench.world.looks_for(QUERY), [started_at], "read once until the deploy");
+        *bench.clock.lock().unwrap() += HOUR;
+        bench.world.set(|seen| seen.errors = Some(4.0));
+        bench.after(HOUR * 4).await;
+        bench.deploy(&[FIX]).await;
+        let noticed_at = bench.now();
+        assert_eq!(bench.world.looks_for(QUERY), [noticed_at - MINUTE * 5]);
+
+        for wait in [MINUTE * 10, HOUR] {
+            assert_eq!(bench.after(wait).await.judged, 0);
+            let fix = bench.fix().await;
+            assert_eq!((fix.stage, fix.decided.as_ref()), (Stage::Watching, None));
+            let row = row(&fix, "raised it");
+            assert_eq!((row.check.before, row.verdict), (Some(3.0), None));
+            assert_eq!(*before_deploy(row), sentinel::check::Reading::Found(4.0));
+        }
+        let (verdict, reason) = bench.end_the_watch().await;
+        assert_eq!(verdict, Verdict::NotFixed, "{reason}");
+        assert!(reason.contains("raised it: 4 just before the deploy, 4 now."), "{reason}");
+        let comment = bench.fix().await.comment.unwrap();
+        assert!(comment.contains("raised it: 4 before, 4 after"), "{comment}");
+        bench.end();
+    }
+
+    #[tokio::test]
+    async fn a_problem_that_grew_after_the_deploy_is_worse_at_the_last_reading() {
+        let bench = Bench::start().await;
+        bench.watched().await;
+        bench.world.set(|seen| seen.errors = Some(20.0));
+        for wait in [MINUTE * 10, HOUR, HOUR * 6] {
+            assert_eq!(bench.after(wait).await.judged, 0);
+            assert_eq!(row(&bench.fix().await, "raised it").verdict, None);
+        }
+        let (verdict, reason) = bench.end_the_watch().await;
+        assert_eq!(verdict, Verdict::Worse, "{reason}");
+        assert!(reason.contains("raised it: 9 just before the deploy, 20 now."), "{reason}");
+        assert_eq!(row(&bench.fix().await, "raised it").verdict, Some(Verdict::Worse));
+        bench.end();
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_was_as_bad_just_before_the_deploy_is_not_worse() {
+        let bench = Bench::start().await;
+        bench.file().await;
+        bench.look().await;
+        bench.world.set(|seen| seen.restarts = 7.0);
+        bench.merge().await;
+        bench.deploy(&[FIX]).await;
+        bench.world.set(|seen| seen.errors = Some(1.0));
+        for wait in [MINUTE * 10, HOUR] {
+            assert_eq!(bench.after(wait).await.judged, 0);
+        }
+        let fix = bench.fix().await;
+        let restarts = row(&fix, "Restarts");
+        let at_start = &restarts.at_start.as_ref().unwrap().reading;
+        assert_eq!(*at_start, sentinel::check::Reading::Found(0.0));
+        assert_eq!(*before_deploy(restarts), sentinel::check::Reading::Found(7.0));
+        let (verdict, reason) = bench.end_the_watch().await;
+        assert_eq!(verdict, Verdict::Fixed, "{reason}");
+        bench.end();
+    }
+
+    #[tokio::test]
+    async fn without_a_value_from_just_before_the_deploy_nothing_is_worse() {
+        for is_asked in [true, false] {
+            let bench = Bench::start().await;
+            bench.file().await;
+            bench.look().await;
+            bench.world.set(|seen| seen.running = Vec::new());
+            bench.merge().await;
+            if is_asked {
+                bench.check_now().await;
+            } else {
+                *bench.clock.lock().unwrap() += HOUR * 4;
+                bench.deploy(&[FIX]).await;
+            }
+            assert_eq!(bench.fix().await.stage, Stage::Watching);
+            bench.world.set(|seen| (seen.errors, seen.restarts) = (Some(20.0), 7.0));
+            for wait in [MINUTE * 10, HOUR] {
+                assert_eq!(bench.after(wait).await.judged, 0);
+            }
+            let fix = bench.fix().await;
+            for row in &fix.rows {
+                assert_eq!(
+                    *before_deploy(row),
+                    sentinel::check::Reading::Unreadable(
+                        "garimpo doesn't know when the fix began to run".to_owned()
+                    )
+                );
+            }
+            let (verdict, reason) = bench.end_the_watch().await;
+            assert_eq!(verdict, Verdict::NotFixed, "{reason}");
+            assert!(reason.contains("raised it: 9 at the start, 20 now."), "{reason}");
+            bench.end();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fix_that_was_watched_before_an_upgrade_is_compared_with_its_deploy() {
+        let plan = serde_json::json!({
+            "checks": [
+                {
+                    "title": "The value that raised it", "role": "problem",
+                    "place": {
+                        "at": "sentinel", "datasource_uid": "mimir", "language": "promql",
+                    },
+                    "query": QUERY, "window_minutes": 15, "comparison": ">", "threshold": 5.0,
+                    "before": 9.0,
+                },
+                {
+                    "title": "Sentinel still reports it (1 is yes)", "role": "problem",
+                    "place": { "at": "ledger" }, "query": "", "window_minutes": 15,
+                    "comparison": ">", "threshold": 0.0,
+                },
+                {
+                    "title": "Normal log lines in a day, as a sign of use", "role": "traffic",
+                    "place": { "at": "project", "source": "logs" }, "query": "",
+                    "window_minutes": 1_440, "comparison": "<=", "threshold": 0.0,
+                },
+            ],
+            "watch_hours": 24,
+            "deploy": { "on": "cluster", "service": null },
+        });
+        for (after, expected) in [(20.0, Verdict::NotFixed), (30.0, Verdict::Worse)] {
+            let bench = Bench::start().await;
+            let saved = <sentinel::check::Plan as serde::Deserialize>::deserialize(&plan).unwrap();
+            bench.file_plan(&saved).await;
+            bench.world.set(|seen| seen.errors = Some(20.0));
+            *bench.clock.lock().unwrap() += HOUR * 2;
+            bench.world.set(|seen| {
+                (seen.errors, seen.running) = (Some(after), vec![FIX]);
+            });
+            *bench.clock.lock().unwrap() += MINUTE * 3;
+            bench
+                .sql(
+                    "UPDATE fix_watches SET state = 'watching', round = 1, deployed_at = $1,
+                         deployed_version = 'aaaaaaa', pull_request_number = 8,
+                         merge_commit = repeat('a', 40),
+                         merged_at = $1::timestamptz - INTERVAL '1 hour'",
+                )
+                .await;
+            bench
+                .sql(
+                    "INSERT INTO fix_readings
+                         (watch_id, round, stage, position, outcome, value, read_at)
+                     SELECT id, old.round, old.stage::fix_stage, position, 'found', value, $1
+                       FROM fix_watches, (VALUES (0, 'before', 0, 9), (0, 'before', 1, 1),
+                           (0, 'before', 2, 1000000), (1, 'soon', 0, 20), (1, 'soon', 1, 1),
+                           (1, 'soon', 2, 1000000)) AS old (round, stage, position, value)",
+                )
+                .await;
+            assert_eq!(bench.after(HOUR).await.judged, 0, "the old rule said worse here");
+            let fix = bench.fix().await;
+            assert_eq!(
+                *before_deploy(row(&fix, "raised it")),
+                sentinel::check::Reading::Found(20.0)
+            );
+            let (verdict, reason) = bench.end_the_watch().await;
+            assert_eq!(verdict, expected, "{reason}");
+            bench.end();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_is_read_each_hour_between_the_merge_and_the_deploy() {
+        for (blind, after, expected) in [
+            (time::Duration::ZERO, 40, Verdict::NotFixed),
+            (time::Duration::ZERO, 90, Verdict::Worse),
+            (HOUR * 2, 90, Verdict::NotFixed),
+        ] {
+            let bench = Bench::start().await;
+            let project = database::queries::ci_projects::UpsertProjectInput {
+                slug: "shop".try_into().unwrap(),
+                github_owner: "acme".try_into().unwrap(),
+                github_repo: "shop".try_into().unwrap(),
+                github_repo_id: 42.try_into().unwrap(),
+                installation_id: 7.try_into().unwrap(),
+                create_only: false,
+                default_branch: None,
+                visibility: database::types::ProjectVisibility::Private,
+                mode: None,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                default_labels: database::types::ci::Labels::empty(),
+                config_override_toml: None,
+                cache_name: None,
+                enabled: true,
+            };
+            let pool = bench.pool();
+            let adding = features::ci_projects::upsert_project(&pool, &project);
+            let _: database::queries::ci_projects::UpsertProjectOutcome =
+                database::within(database::Budget::of(1), adding).await.unwrap();
+            let mut plan = bench.prepare().await.plan.unwrap();
+            let proposal = sentinel::check::Proposal {
+                title: "Waiting orders".to_owned(),
+                source: sentinel::check::Source::Database,
+                query: QUEUE.to_owned(),
+                comparison: sentinel::config::Comparison::Above,
+                threshold: 5.0,
+            };
+            plan.checks.push(proposal.into_check(60));
+            bench.file_plan(&plan).await;
+            let started_at = bench.now();
+            bench.look().await;
+            bench.merge().await;
+            let merged_at = bench.now();
+            bench.world.set(|seen| seen.queue = 40);
+            for _ in 0..13 {
+                bench.after(MINUTE * 5).await;
+            }
+            let read_at = [started_at, merged_at, merged_at + HOUR];
+            assert_eq!(bench.world.looks_for(QUEUE), read_at);
+            *bench.clock.lock().unwrap() += blind;
+            bench.deploy(&[FIX]).await;
+            let fix = bench.fix().await;
+            let expected_before = if blind.is_zero() {
+                sentinel::check::Reading::Found(40.0)
+            } else {
+                sentinel::check::Reading::Unreadable(
+                    "it wasn't read in the 2 hours before the deploy".to_owned(),
+                )
+            };
+            assert_eq!(*before_deploy(row(&fix, "Waiting orders")), expected_before);
+            assert!(bench.world.looks_for(QUEUE).is_empty(), "a database has no past");
+            bench.world.set(|seen| (seen.errors, seen.queue) = (Some(1.0), after));
+            let (verdict, reason) = bench.end_the_watch().await;
+            assert_eq!(verdict, expected, "{reason}");
+            assert!(reason.contains("Waiting orders"), "{reason}");
+            bench.end();
+        }
     }
 }

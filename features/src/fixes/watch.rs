@@ -11,11 +11,24 @@ const MERGE_WAIT_MAX: time::Duration = time::Duration::days(90);
 const INSIGHT_EXTRA_MAX: time::Duration = time::Duration::days(15);
 const ISSUE_LATE_AFTER: time::Duration = time::Duration::days(1);
 const TRANSACTIONS_PER_WATCH: u16 = 80;
+const STEPS_BACK: [time::Duration; 4] = [
+    time::Duration::minutes(5),
+    time::Duration::minutes(15),
+    time::Duration::hours(1),
+    time::Duration::hours(3),
+];
+const STEPS_BACK_TIME_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+const WAITING_READ_EVERY: time::Duration = time::Duration::hours(1);
+const WAITING_READ_AGE_MAX: time::Duration = time::Duration::hours(2);
 
 pub const LOOK_TRANSACTIONS_MAX: u16 = 1 + LOOKED_AT_MAX * TRANSACTIONS_PER_WATCH;
 pub const LOOK_TIME_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 
-const _: () = assert!(crate::fixes::read::READ_ALL_TIME_MAX.as_secs() < LOOK_TIME_MAX.as_secs());
+const LOOK_TIME_LEFT: std::time::Duration = LOOK_TIME_MAX
+    .checked_sub(crate::fixes::read::READ_ALL_TIME_MAX)
+    .expect("a look reads each check at most once");
+
+const _: () = assert!(STEPS_BACK_TIME_MAX.as_secs() < LOOK_TIME_LEFT.as_secs());
 
 const NO_ISSUE: &str = "garimpo found no issue for this item, so it can't follow the fix.";
 const NO_GITHUB: &str = "garimpo has no GitHub App here, so it can't follow the fix.";
@@ -24,6 +37,8 @@ const CLOSED_WITHOUT_MERGE: &str =
 const NO_CLUSTER: &str = "garimpo has no metrics source for the cluster.";
 const NO_COMMIT: &str = "GitHub doesn't say which commit the merge made.";
 const ROLLED_BACK: &str = "The fix was rolled back: no running version has it any more.";
+const UNKNOWN_DEPLOY: &str = "garimpo doesn't know when the fix began to run";
+const NOT_READ_IN_TIME: &str = "it wasn't read in the 2 hours before the deploy";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Looked {
@@ -35,6 +50,7 @@ pub struct Looked {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Next {
     At(time::OffsetDateTime),
+    Again,
     Judged,
 }
 
@@ -46,17 +62,16 @@ struct Step<'a> {
     now: time::OffsetDateTime,
 }
 
-fn reads(readings: &[sentinel::check::Reading]) -> Vec<database::queries::fixes::Read> {
-    readings
-        .iter()
-        .map(|reading| match reading {
-            sentinel::check::Reading::Found(value) => database::queries::fixes::Read::Found(*value),
-            sentinel::check::Reading::Quiet => database::queries::fixes::Read::Quiet,
-            sentinel::check::Reading::Unreadable(why) => {
-                database::queries::fixes::Read::Unreadable(crate::fixes::text(why))
-            },
-        })
-        .collect()
+type Readings = Vec<Option<sentinel::check::Reading>>;
+
+fn read_of(reading: &sentinel::check::Reading) -> database::queries::fixes::Read {
+    match reading {
+        sentinel::check::Reading::Found(value) => database::queries::fixes::Read::Found(*value),
+        sentinel::check::Reading::Quiet => database::queries::fixes::Read::Quiet,
+        sentinel::check::Reading::Unreadable(why) => {
+            database::queries::fixes::Read::Unreadable(crate::fixes::text(why))
+        },
+    }
 }
 
 pub(crate) fn reading_of(stored: &database::queries::fixes::Reading) -> sentinel::check::Reading {
@@ -77,7 +92,7 @@ pub(crate) fn stage_of(
     round: i16,
     stage: database::types::fixes::FixStage,
     checks: usize,
-) -> Vec<Option<sentinel::check::Reading>> {
+) -> Readings {
     let mut readings = vec![None; checks];
     for reading in stored.iter().filter(|found| *found.round == round && found.stage == stage) {
         let position = usize::try_from(*reading.position)
@@ -89,31 +104,55 @@ pub(crate) fn stage_of(
     readings
 }
 
+const fn checked_when(stage: database::types::fixes::FixStage) -> Option<&'static str> {
+    match stage {
+        database::types::fixes::FixStage::Before
+        | database::types::fixes::FixStage::Waiting
+        | database::types::fixes::FixStage::BeforeDeploy => None,
+        database::types::fixes::FixStage::Soon => Some("soon after the deploy"),
+        database::types::fixes::FixStage::Hour => Some("an hour after the deploy"),
+        database::types::fixes::FixStage::Last => Some("at the end of the watch"),
+        database::types::fixes::FixStage::Asked => Some("because someone asked"),
+    }
+}
+
+struct Read {
+    at_start: Readings,
+    before_deploy: Readings,
+    after: Readings,
+}
+
 #[must_use]
-pub(crate) fn judge(
+fn judge(
     plan: &sentinel::check::Plan,
-    before: &[Option<sentinel::check::Reading>],
-    after: &[Option<sentinel::check::Reading>],
+    read: &Read,
     elapsed: time::Duration,
-) -> sentinel::check::Judged {
+    is_last: bool,
+) -> Option<sentinel::check::Judged> {
     let too_early = sentinel::check::Reading::Unreadable(
         "its window still reaches back before the deploy".to_owned(),
     );
     let measured: Vec<sentinel::check::Measured<'_>> = plan
         .checks
         .iter()
-        .zip(before.iter().zip(after))
-        .map(|(check, (before, after))| {
+        .zip(&read.at_start)
+        .zip(read.before_deploy.iter().zip(&read.after))
+        .map(|((check, at_start), (before_deploy, after))| {
             let is_after =
                 elapsed >= time::Duration::minutes(i64::from(check.settles_after_minutes()));
             sentinel::check::Measured {
                 check,
-                before: before.as_ref(),
+                at_start: at_start.as_ref(),
+                before_deploy: before_deploy.as_ref(),
                 after: if is_after { after.as_ref() } else { Some(&too_early) },
             }
         })
         .collect();
-    sentinel::check::judge(&measured)
+    if is_last {
+        Some(sentinel::check::judge(&measured))
+    } else {
+        sentinel::check::judge_early(&measured)
+    }
 }
 
 fn stages(watch_hours: u32) -> [(database::types::fixes::FixStage, time::Duration); 3] {
@@ -138,40 +177,108 @@ impl Step<'_> {
 
     async fn read(
         &self,
-        since: Option<time::OffsetDateTime>,
-        stage: database::types::fixes::FixStage,
-        is_repeated: bool,
-    ) -> Result<Vec<sentinel::check::Reading>, database::Error> {
+        moment: crate::fixes::read::Moment,
+        is_wanted: crate::fixes::read::Wanted,
+    ) -> Result<Readings, database::Error> {
         let reader = crate::fixes::read::Reader {
             sources: self.sources,
             watch: &self.watch,
             plan: &self.plan,
             project_id: self.target.as_ref().and_then(|target| target.project_id),
-            since,
-            now: self.now,
+            moment,
         };
-        let readings = reader.read_all().await?;
-        let (id, round) = (self.watch.id, self.watch.round);
-        let rows = reads(&readings);
+        reader.read_each(is_wanted).await
+    }
+
+    async fn save(
+        &self,
+        round: database::types::NonNegativeSmallint,
+        stage: database::types::fixes::FixStage,
+        readings: &Readings,
+        say: Option<&'static str>,
+    ) -> Result<(), database::Error> {
+        let (id, say) = (self.watch.id, say.map(crate::fixes::text));
+        let rows: Vec<_> = readings.iter().map(|reading| reading.as_ref().map(read_of)).collect();
         self.pool()
             .write(async move |connection| {
                 database::queries::fixes::save_readings(connection, id, round, stage, &rows)
                     .await?;
-                if is_repeated || stage == database::types::fixes::FixStage::Before {
-                    return Ok(());
+                if let Some(say) = &say {
+                    let kind = database::types::fixes::FixEventKind::Checked;
+                    crate::fixes::note(connection, id, kind, Some(say)).await?;
                 }
-                let title = match stage {
-                    database::types::fixes::FixStage::Before
-                    | database::types::fixes::FixStage::Soon => "soon after the deploy",
-                    database::types::fixes::FixStage::Hour => "an hour after the deploy",
-                    database::types::fixes::FixStage::Last => "at the end of the watch",
-                    database::types::fixes::FixStage::Asked => "because someone asked",
-                };
-                let kind = database::types::fixes::FixEventKind::Checked;
-                crate::fixes::note(connection, id, kind, Some(title)).await
+                Ok(())
             })
-            .await?;
-        Ok(readings)
+            .await
+    }
+
+    async fn read_while_waiting(&self) -> Result<(), database::Error> {
+        let is_read_now = crate::fixes::read::WITHOUT_A_PAST;
+        if *self.watch.round >= database::queries::fixes::ROUNDS_MAX
+            || !self.plan.checks.iter().any(is_read_now)
+        {
+            return Ok(());
+        }
+        let round = self.watch.next_round();
+        let stage = database::types::fixes::FixStage::Waiting;
+        let stored = self.stored().await?;
+        let of_round = stored.iter().filter(|read| read.round == round && read.stage == stage);
+        let last = of_round.map(|read| read.read_at).max();
+        if last.is_some_and(|last| self.now - last < WAITING_READ_EVERY) {
+            return Ok(());
+        }
+        let readings = self.read(crate::fixes::read::Moment::Now(self.now), is_read_now).await?;
+        self.save(round, stage, &readings, None).await
+    }
+
+    async fn moment_before(
+        &self,
+        deployed: &database::queries::fixes::Deployed,
+    ) -> Option<time::OffsetDateTime> {
+        let merge = self.watch.merge.as_ref()?;
+        let service = match &self.plan.deploy {
+            sentinel::check::Deploy::Merge => {
+                return (deployed.at == merge.at).then_some(merge.at);
+            },
+            sentinel::check::Deploy::Cluster { service } => service.as_deref(),
+        };
+        deployed.version.as_ref()?;
+        for step in STEPS_BACK {
+            let at = deployed.at - step;
+            if at <= merge.at {
+                return Some(merge.at);
+            }
+            let rollout = self.rollout(merge, service, None, at).await;
+            if rollout == crate::fixes::rollout::Rollout::NotYet {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    async fn read_before_deploy(
+        &self,
+        deployed: &database::queries::fixes::Deployed,
+        mut stored: Vec<database::queries::fixes::Reading>,
+    ) -> Result<(), database::Error> {
+        let unreadable = |why: &str| Some(sentinel::check::Reading::Unreadable(why.to_owned()));
+        let count = self.plan.checks.len();
+        let finding = tokio::time::timeout(STEPS_BACK_TIME_MAX, self.moment_before(deployed));
+        let readings = if let Some(at) = finding.await.ok().flatten() {
+            let moment = crate::fixes::read::Moment::BeforeDeploy(at);
+            let read = self.read(moment, crate::fixes::read::WITH_A_PAST).await?;
+            stored.retain(|read| deployed.at - read.read_at <= WAITING_READ_AGE_MAX);
+            let waiting = database::types::fixes::FixStage::Waiting;
+            let waited = stage_of(&stored, *self.watch.round, waiting, count);
+            read.into_iter()
+                .zip(waited)
+                .map(|(read, waited)| read.or(waited).or_else(|| unreadable(NOT_READ_IN_TIME)))
+                .collect()
+        } else {
+            vec![unreadable(UNKNOWN_DEPLOY); count]
+        };
+        let stage = database::types::fixes::FixStage::BeforeDeploy;
+        self.save(self.watch.round, stage, &readings, None).await
     }
 
     async fn not_stuck(&self) -> Result<(), database::Error> {
@@ -312,6 +419,7 @@ impl Step<'_> {
         merge: &database::queries::fixes::Merge,
         service: Option<&str>,
         known: Option<&database::types::fixes::RunningVersion>,
+        at: time::OffsetDateTime,
     ) -> crate::fixes::rollout::Rollout {
         let unknown = |why: &str| crate::fixes::rollout::Rollout::Unknown(why.to_owned());
         let cluster = self.sources.config.and_then(sentinel::config::Config::cluster_datasource);
@@ -329,7 +437,7 @@ impl Step<'_> {
             query: &query,
             window_minutes: 5,
             threshold: 0.0,
-            at: self.now,
+            at,
         };
         let samples = match eyes.look(crate::fixes::Grafana::Sentinel, question).await {
             Ok(samples) => samples,
@@ -419,7 +527,7 @@ impl Step<'_> {
             },
             sentinel::check::Deploy::Cluster { service } => service.clone(),
         };
-        match self.rollout(&merge, service.as_deref(), None).await {
+        match self.rollout(&merge, service.as_deref(), None, self.now).await {
             crate::fixes::rollout::Rollout::Runs(version)
                 if *self.watch.round < database::queries::fixes::ROUNDS_MAX =>
             {
@@ -441,7 +549,11 @@ impl Step<'_> {
                 };
                 return self.judged(sentinel::check::Verdict::CantTell, reason).await;
             },
-            crate::fixes::rollout::Rollout::NotYet => {
+            rollout @ (crate::fixes::rollout::Rollout::NotYet
+            | crate::fixes::rollout::Rollout::Partly) => {
+                if rollout == crate::fixes::rollout::Rollout::NotYet {
+                    self.read_while_waiting().await?;
+                }
                 if !was_rolled_back && self.now - merge.at >= DEPLOY_LATE_AFTER {
                     let reason = "It was merged over 6 hours ago, and no running version has it.";
                     self.stuck(reason).await?;
@@ -469,7 +581,7 @@ impl Step<'_> {
             return Ok(false);
         };
         let id = self.watch.id;
-        match self.rollout(merge, service.as_deref(), Some(known)).await {
+        match self.rollout(merge, service.as_deref(), Some(known), self.now).await {
             crate::fixes::rollout::Rollout::Unknown(_) => Ok(false),
             crate::fixes::rollout::Rollout::Runs(version) if version == *known => Ok(false),
             crate::fixes::rollout::Rollout::Runs(version) => {
@@ -491,7 +603,7 @@ impl Step<'_> {
                     .await?;
                 Ok(false)
             },
-            crate::fixes::rollout::Rollout::NotYet => {
+            crate::fixes::rollout::Rollout::NotYet | crate::fixes::rollout::Rollout::Partly => {
                 let reason = crate::fixes::text(ROLLED_BACK);
                 self.pool()
                     .write(async move |connection| {
@@ -507,29 +619,11 @@ impl Step<'_> {
         }
     }
 
-    fn is_measuring_still(&self, readings: &[sentinel::check::Reading]) -> bool {
+    fn is_measuring_still(&self, readings: &Readings) -> bool {
         self.plan.checks.iter().zip(readings).any(|(check, reading)| {
             check.place == sentinel::check::Place::Insight
-                && matches!(reading, sentinel::check::Reading::Unreadable(_))
+                && matches!(reading, Some(sentinel::check::Reading::Unreadable(_)))
         })
-    }
-
-    async fn insight_got_worse(&self) -> Result<bool, database::Error> {
-        let database::queries::inbox::Item::Insight(id) = self.watch.item else {
-            return Ok(false);
-        };
-        let found = self
-            .pool()
-            .read(async move |connection| {
-                database::queries::insights::get_insight_with_project(connection, id).await
-            })
-            .await?;
-        Ok(found.is_some_and(|found| {
-            matches!(
-                found.insight.lifecycle,
-                database::types::insights::InsightLifecycle::Worse { .. }
-            )
-        }))
     }
 
     async fn watching(&mut self) -> Result<Next, database::Error> {
@@ -542,8 +636,11 @@ impl Step<'_> {
         let stored = self.stored().await?;
         let count = self.plan.checks.len();
         let (round, elapsed) = (*self.watch.round, self.now - deployed.at);
-        let before = stage_of(&stored, 0, database::types::fixes::FixStage::Before, count);
         let is_read = |stage| stored.iter().any(|read| *read.round == round && read.stage == stage);
+        if !is_read(database::types::fixes::FixStage::BeforeDeploy) {
+            self.read_before_deploy(&deployed, stored).await?;
+            return Ok(Next::Again);
+        }
         let due = stages(self.plan.watch_hours)
             .into_iter()
             .find(|(_, after)| elapsed >= *after)
@@ -556,21 +653,24 @@ impl Step<'_> {
             _ => None,
         };
         if let Some(stage) = stage {
-            let readings = self.read(Some(deployed.at), stage, is_last && is_read(stage)).await?;
+            let deployed_at = deployed.at;
+            let moment = crate::fixes::read::Moment::AfterDeploy { deployed_at, now: self.now };
+            let after = self.read(moment, crate::fixes::read::ALL).await?;
+            let is_repeated = is_last && is_read(stage);
+            let say = checked_when(stage).filter(|_| !is_repeated);
+            self.save(self.watch.round, stage, &after, say).await?;
             let is_late = elapsed
                 >= time::Duration::hours(i64::from(self.plan.watch_hours)) + INSIGHT_EXTRA_MAX;
-            if is_last && !is_late && self.is_measuring_still(&readings) {
+            if is_last && !is_late && self.is_measuring_still(&after) {
                 return Ok(Next::At(self.now + LOOK_EVERY_LATER * 6));
             }
-            let after: Vec<_> = readings.into_iter().map(Some).collect();
-            let mut judged = judge(&self.plan, &before, &after, elapsed);
-            if is_last
-                && judged.verdict == sentinel::check::Verdict::NotFixed
-                && self.insight_got_worse().await?
-            {
-                judged.verdict = sentinel::check::Verdict::Worse;
-            }
-            if is_last || judged.verdict == sentinel::check::Verdict::Worse {
+            let of = |round, stage| stage_of(&stored, round, stage, count);
+            let read = Read {
+                at_start: of(0, database::types::fixes::FixStage::Before),
+                before_deploy: of(round, database::types::fixes::FixStage::BeforeDeploy),
+                after,
+            };
+            if let Some(judged) = judge(&self.plan, &read, elapsed, is_last) {
                 return self.judged(judged.verdict, &judged.reason).await;
             }
         }
@@ -584,7 +684,11 @@ impl Step<'_> {
 
     async fn step(&mut self) -> Result<Next, database::Error> {
         if *self.watch.round == 0 && self.stored().await?.is_empty() {
-            self.read(None, database::types::fixes::FixStage::Before, false).await?;
+            let now = crate::fixes::read::Moment::Now(self.now);
+            let readings = self.read(now, crate::fixes::read::ALL).await?;
+            let stage = database::types::fixes::FixStage::Before;
+            self.save(self.watch.round, stage, &readings, None).await?;
+            return Ok(Next::Again);
         }
         match &self.watch.phase {
             database::queries::fixes::Phase::Waiting { .. } => self.wait().await,
@@ -629,6 +733,15 @@ async fn look(
     let mut step = Step { sources, watch, plan, target, now };
     match step.step().await? {
         Next::Judged => Ok(true),
+        Next::Again => {
+            sources
+                .pool
+                .write(async move |connection| {
+                    database::queries::fixes::postpone(connection, id, now).await
+                })
+                .await?;
+            Ok(false)
+        },
         Next::At(next) => {
             sources
                 .pool
@@ -646,9 +759,8 @@ pub async fn look_at_due(
     stop: impl Fn() -> bool,
 ) -> Result<Looked, database::Error> {
     let limit = const { std::num::NonZeroU16::new(LOOKED_AT_MAX).unwrap() };
-    let deadline = tokio::time::Instant::now() + LOOK_TIME_MAX
-        - crate::fixes::read::READ_ALL_TIME_MAX
-        - std::time::Duration::from_secs(60);
+    let deadline =
+        tokio::time::Instant::now() + LOOK_TIME_LEFT - std::time::Duration::from_secs(60);
     let due = sources
         .pool
         .read(async move |connection| {
