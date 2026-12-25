@@ -52,6 +52,7 @@
     jobStateLabel,
     runCancelReasonLabel,
     failureCauseLabel,
+    jobRetryLabel,
     runStateLabel,
     runTriggerLabel,
   } from "$lib/labels";
@@ -1643,6 +1644,9 @@
         {#if job.failureCause}
           <span>· {failureCauseLabel(job.failureCause).toLowerCase()}</span>
         {/if}
+        {#if job.earlierAttempts && job.earlierAttempts.length > 0}
+          <span>· attempt {job.attempt}</span>
+        {/if}
         {#if sidebarWorker !== null}
           <span class="truncate">· {sidebarWorker}</span>
         {/if}
@@ -1935,6 +1939,33 @@
               {#if selectedJob.failureLine}
                 <p class="mt-1 font-mono wrap-anywhere">{selectedJob.failureLine}</p>
               {/if}
+            </div>
+          {/if}
+          {#if selectedJob.earlierAttempts && selectedJob.earlierAttempts.length > 0}
+            <div
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
+                     text-fg-secondary"
+            >
+              <h3 id="earlier-attempts-heading" class="font-medium text-fg-primary">
+                Earlier attempts
+              </h3>
+              <ol aria-labelledby="earlier-attempts-heading" class="mt-1 space-y-1.5">
+                {#each selectedJob.earlierAttempts as earlier (earlier.attempt)}
+                  <li>
+                    <p>
+                      Attempt {earlier.attempt} on
+                      <span class="font-mono text-fg-primary">{earlier.workerName}</span>:
+                      <span title={failureCauseDescription(earlier.cause)}>
+                        {failureCauseLabel(earlier.cause).toLowerCase()}.
+                      </span>
+                      {jobRetryLabel(earlier.retry)}, <Timestamp iso={earlier.retriedAt} />
+                    </p>
+                    {#if earlier.line}
+                      <p class="font-mono wrap-anywhere">{earlier.line}</p>
+                    {/if}
+                  </li>
+                {/each}
+              </ol>
             </div>
           {/if}
           {@const measuredSummary = formatJobMeasuredSummary(selectedJob.measuredSize)}

@@ -300,14 +300,48 @@ before the lease expires. A job that ends meanwhile keeps reporting its outcome 
 120 seconds. If a worker dies without releasing its leases, garimpo needs up to the whole
 lease to notice, and only then requeues the jobs or ends them as `worker_lost`.
 
-For CI jobs (`nix_eval`, `nix_build`, and `step`), lost leases are counted apart from
-failed attempts. Garimpo requeues a CI job up to two times after a lost lease even when
-`max_attempts` is `1`, without retrying if the job's own command later fails. On a third
-lost lease, the job ends as `worker_lost` and its summary names the workers it was lost
-on. Jobs belonging to a cancelled run are never requeued. Batch jobs (`fuzz` and
-`mutation`) keep their previous behaviour and requeue only while `attempt < max_attempts`.
+A lost lease counts as an infrastructure failure, so a CI job (`nix_eval`, `nix_build`, and `step`)
+gets [automatic retries](#automatic-retries) after one, even when `max_attempts` is `1`. When it
+can't be retried any more, the job ends as `worker_lost` and its summary names the workers it was
+lost on. Jobs belonging to a cancelled run are never requeued. Batch jobs (`fuzz` and `mutation`)
+requeue only while `attempt < max_attempts`.
 
-To send lost-lease retries to a reliable machine, mark that worker as a fallback:
+## Automatic retries
+
+Garimpo reads [why a job failed](ci-insights.md#why-jobs-failed) and retries only what a second try
+can fix:
+
+| Cause | Retries |
+| --- | --- |
+| `infrastructure` | Up to 2, at once, on another worker if one can take the job |
+| `network` | Up to 2, after 30 seconds and then after 2 minutes, on any worker |
+| `code`, `dependency`, `deploy`, `timeout`, `unknown` | None |
+
+The two retries are for the job, whatever the mix of causes and lost leases. They don't need any
+setting. After a lost lease, they add to `retries` or `max_attempts` of a step. After any other
+failure, they add to them only when those leave no attempt. A step with `retries` or `max_attempts`
+still uses its other attempts for any cause, with its own waits. Fuzz and mutation runs get no
+automatic retries.
+
+**Steps with side effects.** A step that had already started runs again only if that is safe. A step
+without `secrets` is safe unless it says `safe_to_retry = false`. A step with `secrets`, like a
+deploy, isn't safe unless it says `safe_to_retry = true` or sets `retries`. A step whose worker was
+lost before it started always runs again. The [README](../README.md) has the setting.
+
+A worker that shuts down, or stops a job to free its machine, gives the job back. The job then runs
+again without using a retry. A step that had started and isn't safe ends as `worker_lost` instead.
+
+**Budget.** A run gets at most 20 automatic retries, and a project at most 60 in one hour, so a
+broken worker or service doesn't fill the queue. After that, a job fails as usual.
+
+When the budget or the side effects of a step stop a retry, the summary of the job says so. The run
+turns red only when the last attempt fails. The run's page and `get_run` in [MCP](mcp.md) show each
+earlier attempt with its cause and worker, and
+[`garimpo_jobs_completed_total`](observability.md#domain-ci-queue-worker-and-github-metrics) counts it.
+[CI insights](ci-insights.md#runs-that-a-retry-saved) says how to measure what the retries save.
+
+For 5 minutes after an infrastructure failure, the worker that failed takes the job again only if no
+other worker can. To send these retries to a reliable machine, mark that worker as a fallback:
 
 ```sh
 garimpo admin worker update --machine homelab-2 --fallback
@@ -315,8 +349,9 @@ garimpo admin worker update --machine homelab-2 --fallback
 
 Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
 fallback worker that matches its architecture, labels, capabilities, and code rule while such a
-worker is online, not paused, and accepting work. If no matching fallback worker is
-online and accepting work, any matching worker can lease it so the job never gets stuck.
+worker is online, not paused, and accepting work. After another infrastructure failure, that holds
+for the same 5 minutes. If no matching fallback worker is online and accepting work, any matching
+worker can lease it so the job never gets stuck.
 
 [Log uploads](#log-uploads) are retried for a shorter time than outcomes, so a long
 restart can leave a gap in a job's log.
@@ -430,14 +465,16 @@ any other error in the output don't.
   to all tries together.
 - The log says why each try failed and when the next one starts.
 - A step with secrets isn't run again in place, because it may already have changed something. Only
-  the fetch of its [flake inputs](#flake-inputs-of-a-deploy) is retried, with the same limits.
+  the fetch of its [flake inputs](#flake-inputs-of-a-deploy) is retried, with the same limits. A step
+  with `safe_to_retry = false` isn't run again in place either.
 
 A job that still fails ends as `worker_lost`. Its summary starts with `Network failure:`, its Check
-Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`. As
-after other infrastructure failures, Garimpo leases it again while it has attempts left, deploys
-included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
-fails inside a Nix build, like a crate or a source tarball, isn't recognised and isn't tried again,
-but its [cause](ci-insights.md#why-jobs-failed) can still be `network`.
+Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`.
+Before it ends, the job gets its [automatic retries](#automatic-retries), and a step also the
+attempts of its own setting. A commit that `git` can't fetch gets the same mark, but has its own
+retries. A fetch that fails inside a Nix build, like a crate or a source tarball, isn't recognised
+and isn't tried again in place, but its [cause](ci-insights.md#why-jobs-failed) can still be
+`network`, and then the job is retried.
 
 ### Status of fuzz and mutation runs
 
