@@ -7,11 +7,12 @@
     Button,
     DataTable,
     SectionHeading,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { itemHref, kindHref } from "$lib/inbox";
   import { workerStatusTone } from "$lib/machines";
   import {
     buildAnnotations,
@@ -252,15 +253,6 @@
     return `https://github.com/${repository}/issues/${issueNumber}`;
   }
 
-  function insightsUrl(projectSlug: string, focusId?: string): string {
-    const params = new URLSearchParams({ project: projectSlug });
-    if (focusId !== undefined) {
-      params.set("focus", focusId);
-      return `/insights?${params}#insight-card-${encodeURIComponent(focusId)}`;
-    }
-    return `/insights?${params.toString()}`;
-  }
-
   function evaluationOf(insight: InsightView): InsightEvaluationView | null {
     return insight.state === "improved" ||
       insight.state === "no_change" ||
@@ -392,10 +384,9 @@
       {#if activeCheck !== null}
         <label class="flex items-center gap-2 text-xs text-fg-secondary">
           <span class="font-mono uppercase tracking-wider text-fg-muted">check</span>
-          <SelectField
+          <SelectInput
             aria-label="Check"
             size="sm"
-            class="font-mono"
             value={activeCheck.checkName}
             onchange={(event) => onSelectCheck(event.currentTarget.value)}
           >
@@ -404,7 +395,7 @@
                 {check.checkName} ({index + 1} of {perf.checkDurationSeries.length})
               </option>
             {/each}
-          </SelectField>
+          </SelectInput>
         </label>
       {/if}
     </div>
@@ -607,8 +598,13 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button href={insightsUrl(perf.project.slug)} variant="secondary" size="sm" class="gap-1">
-          <span>View all in Insights</span>
+        <Button
+          href={kindHref("insight", perf.project.slug)}
+          variant="secondary"
+          size="sm"
+          class="gap-1"
+        >
+          <span>View all in the inbox</span>
           <span aria-hidden="true">→</span>
         </Button>
         <Button
@@ -725,12 +721,12 @@
                 {/if}
               </div>
               <a
-                href={insightsUrl(perf.project.slug, insight.id)}
+                href={itemHref({ kind: "insight", id: insight.id })}
                 class="inline-flex items-center gap-1 text-xs font-medium text-accent
                        underline-offset-4 transition-colors hover:text-accent-hover
                        hover:underline"
               >
-                <span>Open in Insights</span>
+                <span>Open in the inbox</span>
                 <span aria-hidden="true">→</span>
               </a>
             </div>

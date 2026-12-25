@@ -38,6 +38,7 @@ impl_kept_empty!(
     crate::proto::admin::BeginAddPasskeyRequest,
     crate::proto::admin::ListPasskeysRequest,
     crate::proto::admin::BeginPasskeySignInRequest,
+    crate::proto::admin::OpenNoLoginSessionRequest,
     crate::proto::admin::BeginPasskeyStepUpRequest,
 );
 

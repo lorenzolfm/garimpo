@@ -23,6 +23,8 @@ let hooks;
 let grantRoute;
 /** @type {typeof import("../src/routes/admin/permissions/revoke/+server")} */
 let revokeRoute;
+/** @type {typeof import("../src/lib/server/admin-permissions")} */
+let adminPermissionsServer;
 /** @type {typeof import("svelte/server").render} */
 let render;
 /** @type {import("svelte").Component<any>} */
@@ -102,6 +104,9 @@ before(async () => {
   );
   revokeRoute = /** @type {typeof revokeRoute} */ (
     await vite.ssrLoadModule("/src/routes/admin/permissions/revoke/+server.ts")
+  );
+  adminPermissionsServer = /** @type {typeof adminPermissionsServer} */ (
+    await vite.ssrLoadModule("/src/lib/server/admin-permissions.ts")
   );
   permissionsPage = (await vite.ssrLoadModule("/src/routes/admin/permissions/+page.svelte"))
     .default;
@@ -563,6 +568,143 @@ describe("grant and revoke endpoint validation", () => {
       /** @type {any} */ ({ request: revokeReq, locals: mustChangeLocals }),
     );
     assert.equal(revokeRes.status, 403);
+  });
+
+  it("returns 401 without a session and 400 on malformed or non-object payloads", async () => {
+    for (const handler of [grantRoute.POST, revokeRoute.POST]) {
+      const unauthed = await handler(
+        /** @type {any} */ ({
+          request: new Request("https://garimpo.local/admin/permissions", { method: "POST" }),
+          locals: { session: null },
+        }),
+      );
+      assert.equal(unauthed.status, 401);
+      assert.deepEqual(await unauthed.json(), { error: "Authentication required." });
+
+      const badJson = await handler(
+        /** @type {any} */ ({
+          request: new Request("https://garimpo.local/admin/permissions", {
+            method: "POST",
+            body: "{not-json",
+          }),
+          locals: authedLocals,
+        }),
+      );
+      assert.equal(badJson.status, 400);
+      assert.deepEqual(await badJson.json(), { error: "Invalid request payload." });
+
+      const arrayBody = await handler(
+        /** @type {any} */ ({
+          request: new Request("https://garimpo.local/admin/permissions", {
+            method: "POST",
+            body: JSON.stringify([]),
+          }),
+          locals: authedLocals,
+        }),
+      );
+      assert.equal(arrayBody.status, 400);
+      assert.deepEqual(await arrayBody.json(), { error: "Invalid request payload." });
+    }
+  });
+
+  it("validates grant expiry before step-up proof", async () => {
+    const request = new Request("https://garimpo.local/admin/permissions/grant", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: OTHER_ID,
+        method: auth.SET_CRON_ENABLED_METHOD,
+        expiry: { kind: "expires_at", expiresAt: "2020-01-01T00:00:00.000Z" },
+        stepUp: null,
+      }),
+    });
+    const response = await grantRoute.POST(/** @type {any} */ ({ request, locals: authedLocals }));
+    assert.equal(response.status, 400);
+    const body = await response.json();
+    assert.match(body.error, /strictly in the future/);
+  });
+
+  it("formats gRPC errors identically across grant, revoke, and factory handlers", async (t) => {
+    const client = grpc.admin();
+    t.mock.method(client, "grantPermission", (/** @type {unknown[]} */ ...args) => {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply({
+        code: grpc.GrpcStatus.PERMISSION_DENIED,
+        details: permissions.ADMIN_ERROR_FORBIDDEN,
+      });
+    });
+    t.mock.method(client, "revokePermission", (/** @type {unknown[]} */ ...args) => {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply({
+        code: grpc.GrpcStatus.NOT_FOUND,
+        details: permissions.ADMIN_ERROR_NO_LIVE_GRANT,
+      });
+    });
+
+    const grantReq = new Request("https://garimpo.local/admin/permissions/grant", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: OTHER_ID,
+        method: auth.SET_CRON_ENABLED_METHOD,
+        expiry: { kind: "never" },
+        stepUp: { kind: "password", password: "secret-password-123" },
+      }),
+    });
+    const grantRes = await grantRoute.POST(
+      /** @type {any} */ ({ request: grantReq, locals: authedLocals }),
+    );
+    assert.equal(grantRes.status, 403);
+    assert.deepEqual(await grantRes.json(), {
+      error: "You do not have permission to grant RPC access.",
+      requiredPermission: auth.GRANT_PERMISSION_METHOD,
+    });
+
+    const revokeReq = new Request("https://garimpo.local/admin/permissions/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        publicId: OTHER_ID,
+        method: auth.SET_CRON_ENABLED_METHOD,
+        stepUp: { kind: "password", password: "secret-password-123" },
+      }),
+    });
+    const revokeRes = await revokeRoute.POST(
+      /** @type {any} */ ({ request: revokeReq, locals: authedLocals }),
+    );
+    assert.equal(revokeRes.status, 404);
+    const revokeBody = await revokeRes.json();
+    assert.match(revokeBody.error, /does not hold an active grant/);
+
+    /** @type {any} */
+    let captured = null;
+    const customHandler = adminPermissionsServer.createPermissionMutationHandler({
+      action: "revoke",
+      validatePayload: () => ({ ok: true, value: null }),
+      execute: async (context) => {
+        captured = context;
+      },
+    });
+    const okRes = await customHandler({
+      request: new Request("https://garimpo.local/admin/permissions/revoke", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          publicId: OTHER_ID.toUpperCase(),
+          method: auth.LIST_CRONS_METHOD,
+          stepUp: { kind: "password", password: "secret-password-123" },
+        }),
+      }),
+      locals: /** @type {any} */ (authedLocals),
+    });
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(await okRes.json(), { ok: true });
+    assert.equal(captured.token, "valid-token");
+    assert.equal(captured.publicId, OTHER_ID);
+    assert.equal(captured.method, auth.LIST_CRONS_METHOD);
+    assert.equal(captured.proof.by.oneofKind, "password");
   });
 });
 

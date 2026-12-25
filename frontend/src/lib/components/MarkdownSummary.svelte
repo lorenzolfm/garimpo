@@ -9,11 +9,16 @@
   interface Props {
     content: string;
     embedded?: boolean;
+    tableCaption?: string;
   }
 
-  let { content, embedded = false }: Props = $props();
+  let { content, embedded = false, tableCaption }: Props = $props();
 
   const blocks = $derived(parseMarkdown(content));
+  const resolvedTableCaption = $derived.by(() => {
+    const trimmed = tableCaption?.trim() ?? "";
+    return trimmed.length > 0 ? trimmed : "Summary table";
+  });
 
   function alignClass(alignment: TableAlignment | undefined): string {
     if (alignment === "right") {
@@ -65,10 +70,14 @@
           <h4 class="text-xs font-semibold tracking-tight text-fg-primary">
             {@render renderInline(block.children)}
           </h4>
-        {:else}
+        {:else if block.level === 3}
           <h5 class="font-mono text-[11px] font-medium tracking-wider text-fg-muted uppercase">
             {@render renderInline(block.children)}
           </h5>
+        {:else}
+          <h6 class="font-mono text-[11px] font-medium tracking-wider text-fg-muted uppercase">
+            {@render renderInline(block.children)}
+          </h6>
         {/if}
       {:else if block.level <= 2}
         <h2 class="text-sm font-semibold tracking-tight text-fg-primary">
@@ -94,12 +103,14 @@
         {/each}
       </ul>
     {:else if block.type === "table"}
-      <div class="overflow-x-auto rounded-md border border-border-subtle bg-canvas/70">
+      <div class="relative overflow-x-auto rounded-md border border-border-subtle bg-canvas/70">
         <table class="w-full border-collapse text-xs">
+          <caption class="sr-only">{resolvedTableCaption}</caption>
           <thead>
             <tr class="border-b border-border-subtle bg-surface-header/70">
               {#each block.headers as header, colIdx (colIdx)}
                 <th
+                  scope="col"
                   class={`px-3 py-2 font-mono text-[11px] font-medium text-fg-muted
                           ${alignClass(block.alignments[colIdx])}`}
                 >

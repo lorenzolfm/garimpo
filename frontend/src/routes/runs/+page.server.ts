@@ -21,13 +21,15 @@ import {
   listProjects,
   mapProjectSummaries,
   parseId,
+  releaseHeldRun,
   runView,
   type ProjectSummary,
 } from "$lib/server/ci";
 import { control, invariant, unary } from "$lib/server/grpc";
 import type { ListRunsRequest } from "$lib/proto/garimpo/v1/control";
 import { RunState, RunTriggerEvent, type Project } from "$lib/proto/garimpo/v1/types";
-import type { PageServerLoad } from "./$types";
+import { fail } from "@sveltejs/kit";
+import type { Actions, PageServerLoad } from "./$types";
 
 export type { RunsFilters };
 
@@ -217,4 +219,37 @@ export const load: PageServerLoad = async ({ depends, url }) => {
       problem: validationProblem ?? grpcProblem(caught),
     };
   }
+};
+
+export const actions: Actions = {
+  release: async ({ request }) => {
+    const formData = await request.formData();
+    const rawRunId = formData.get("runId");
+    const runId = typeof rawRunId === "string" ? parseId(rawRunId) : null;
+    if (runId === null) {
+      return fail(400, { problem: "Invalid run ID." });
+    }
+    try {
+      const outcome = await releaseHeldRun(runId);
+      switch (outcome.kind) {
+        case "released":
+          return { release: { kind: "released" as const, runId: runId.toString() } };
+        case "started_another":
+          return {
+            release: {
+              kind: "started_another" as const,
+              runId: runId.toString(),
+              startedRunId: outcome.startedRunId.toString(),
+            },
+          };
+        case "not_held":
+          return fail(409, { problem: `Run #${runId} is no longer held.` });
+        case "project_missing":
+          return fail(404, { problem: `Project not found for run #${runId}.` });
+      }
+    } catch (caught) {
+      console.error("Releasing a held run failed:", caught);
+      return fail(502, { problem: grpcProblem(caught) });
+    }
+  },
 };

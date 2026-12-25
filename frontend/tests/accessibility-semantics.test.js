@@ -4,6 +4,11 @@ import { createServer } from "vite";
 
 const EXTRACTED_ELEMENTS_MAX = 64;
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -512,6 +517,7 @@ describe("machines route accessibility", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [
@@ -542,13 +548,20 @@ describe("machines route accessibility", () => {
     assertAccessibleTable(tables[0], "Machines", [
       "Machine",
       "Status",
-      "Headroom",
-      "Hardware",
-      "Slots",
+      "Capacity",
       "Labels",
-      "Heartbeat",
+      { label: "Heartbeat", align: "right" },
       { label: "Actions", align: "right" },
     ]);
+    assertSingleButton(
+      tables[0],
+      {
+        "aria-label": "Show details for homelab-2",
+        "aria-expanded": "false",
+        "aria-controls": "details-row-7",
+      },
+      "Details",
+    );
     assertSingleButton(tables[0], { "aria-label": "Pause homelab-2" }, "Pause");
     assertSingleButton(tables[0], { "aria-label": "Drain homelab-2" }, "Drain");
     assertSingleButton(
@@ -581,6 +594,7 @@ describe("machines route accessibility", () => {
     const drainingHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [{ ...worker, status: "draining", acceptingWork: false }],
@@ -592,6 +606,7 @@ describe("machines route accessibility", () => {
     const confirmDrainHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: "7", revoke: null },
@@ -609,6 +624,7 @@ describe("machines route accessibility", () => {
     const confirmRevokeHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: null, revoke: "7" },
@@ -645,6 +661,7 @@ describe("runs route accessibility", () => {
               refName: "refs/heads/main",
               headSha: "0123456789abcdef0123456789abcdef01234567",
               trigger: "manual",
+              priority: "normal",
               actor: "lorenzolfm",
               createdAt: "2026-12-13T15:00:00.000Z",
               startedAt: "2026-12-13T15:00:05.000Z",
@@ -660,36 +677,22 @@ describe("runs route accessibility", () => {
     assertAccessibleTable(tables[0], "Runs", [
       "run",
       "state",
+      "priority",
       "project",
       "ref",
       "commit",
       "trigger",
       "created",
+      "held",
       "waited",
       "ran",
+      { label: "actions", align: "right" },
     ]);
   });
 });
 
 describe("projects route accessibility", () => {
-  /**
-   * Assert that an isolated `<fieldset>` block contains the project's sr-only legend and
-   * WCAG 2.5.3 Label-in-Name-compliant submit button.
-   * @param {string} fieldsetHtml
-   * @param {string} slug
-   */
-  function assertProjectFieldset(fieldsetHtml, slug) {
-    assert.ok(slug.length > 0, "slug must be non-empty");
-    assert.match(
-      fieldsetHtml,
-      new RegExp(
-        `<legend[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*>Run ${escapeRegExp(slug)}</legend>`,
-      ),
-    );
-    assertSingleButton(fieldsetHtml, { "aria-label": `Run now for ${slug}` }, "Run now");
-  }
-
-  it("wraps project run forms in fieldsets with sr-only legends and scoped submit labels", () => {
+  it("renders one Run… dialog trigger per project and keeps the local mode fieldset", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -737,14 +740,10 @@ describe("projects route accessibility", () => {
       },
     });
 
+    assertSingleButton(body, { "aria-label": "Run garimpo", "aria-haspopup": "dialog" }, "Run…");
+    assertSingleButton(body, { "aria-label": "Run elo", "aria-haspopup": "dialog" }, "Run…");
     const fieldsets = extractElements(body, "fieldset");
-    assert.equal(
-      fieldsets.length,
-      3,
-      "expected one run fieldset per project plus local project mode fieldset",
-    );
-    assertProjectFieldset(fieldsets[0], "garimpo");
-    assertProjectFieldset(fieldsets[1], "elo");
-    assert.match(fieldsets[2], /<legend[^>]*>Mode<\/legend>/);
+    assert.equal(fieldsets.length, 1, "expected only the local project mode fieldset");
+    assert.match(fieldsets[0], /<legend[^>]*>Mode<\/legend>/);
   });
 });

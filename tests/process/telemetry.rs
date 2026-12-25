@@ -3,11 +3,15 @@ const DURATION_BUCKETS: [f64; 14] =
 
 const KEY_CHECK: &str = "key check";
 
+const NO_LOGIN_SWEEP: &str = "no-login session sweep";
+
 const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
 
 const CI_LEASE_REAP: &str = "ci lease reap";
+
+const DELIVERY_GAUGES: &str = "delivery gauges";
 
 fn traces_of(
     spans: &[(
@@ -29,6 +33,7 @@ fn background_traces(
     let mut traces = traces_of(spans, CRON_SLOT);
     traces.extend(traces_of(spans, OUTBOX_CLAIM));
     traces.extend(traces_of(spans, CI_LEASE_REAP));
+    traces.extend(traces_of(spans, DELIVERY_GAUGES));
     traces
 }
 
@@ -43,6 +48,7 @@ fn without_background(
 )> {
     let mut theirs = background_traces(spans);
     theirs.extend(traces_of(spans, KEY_CHECK));
+    theirs.extend(traces_of(spans, NO_LOGIN_SWEEP));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
 }
@@ -527,6 +533,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let keys = [
         "artifact-retention",
         "batch-scheduler-tick",
+        "check-fixes",
         "ci-schedule-tick",
         "enqueue-analyses",
         "expire-passkey-challenges",
@@ -554,6 +561,8 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let spans = collector.spans();
     assert_eq!(names(&without_background(&spans)), ["read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
+    assert_eq!(traces_of(&spans, NO_LOGIN_SWEEP).len(), 1);
+    assert_eq!(traces_of(&spans, DELIVERY_GAUGES).len(), 1);
     assert_eq!(claimed_cron_keys(&spans), all_keys);
     let runs: std::collections::BTreeSet<_> = spans
         .iter()

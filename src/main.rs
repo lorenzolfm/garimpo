@@ -25,6 +25,8 @@ mod shutdown;
 #[cfg(test)]
 mod testing;
 
+use tracing::Instrument as _;
+
 const _: () =
     assert!(garimpo::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
 
@@ -79,6 +81,18 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_analyst(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::LoopsApply) => {
+            crate::commands::admin_loops_apply(crate::environment::Settings::read()?).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Sentinel(command)) => {
+            Box::pin(crate::commands::admin_sentinel(
+                crate::environment::Settings::read()?,
+                command,
+            ))
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
             crate::commands::PairingTokenCommand::Create(args),
         )) => {
@@ -108,12 +122,19 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
             crate::commands::WorkerCommand::Update(args),
         )) => {
-            crate::commands::admin_worker_update(crate::environment::Settings::read()?, args)
-                .await?;
+            Box::pin(crate::commands::admin_worker_update(
+                crate::environment::Settings::read()?,
+                args,
+            ))
+            .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
-            crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
+            Box::pin(crate::commands::admin_insight(
+                crate::environment::Settings::read()?,
+                command,
+            ))
+            .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(command)) => {
@@ -121,9 +142,12 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
+        crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep) => {
             let settings = crate::environment::SentinelSettings::read()?;
-            Ok(crate::commands::sentinel_sweep(settings, options).await?)
+            Ok(crate::commands::sentinel_sweep(settings).await?)
+        },
+        crate::commands::Command::Integrations(command) => {
+            crate::commands::integrations(command, &mut std::io::stdout()).await
         },
     }
 }
@@ -142,11 +166,13 @@ async fn serve(
         grafana_webhook_secret,
         github_app,
         projects_file,
+        integrations_dir,
         sentinel,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
         relying_party,
+        login,
         database_url,
         cipher,
         indexes,
@@ -202,6 +228,21 @@ async fn serve(
         std::sync::Arc::clone(&grafana_connector),
         std::sync::Arc::clone(&cipher),
     ));
+    let integration_configs = match &integrations_dir {
+        Some(directory) => crate::commands::load_integrations(directory)?,
+        None => features::integrations::Configs::default(),
+    };
+    let integration_source = features::integrations::Source {
+        configs: std::sync::Arc::new(integration_configs),
+        reader: std::sync::Arc::new(garimpo::integrations::Connector::new(
+            garimpo::github::client::SharedTls::new(ca_cert_file.as_deref()),
+            github_client.clone(),
+        )),
+    };
+    let cron_integrations = std::sync::Arc::new(features::integrations::Source {
+        configs: std::sync::Arc::clone(&integration_source.configs),
+        reader: std::sync::Arc::clone(&integration_source.reader),
+    });
     let crons = garimpo::crons::CRONS;
     #[cfg(feature = "testing")]
     let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
@@ -227,6 +268,7 @@ async fn serve(
         error_floor: admin_error_floor,
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
         relying_party: std::sync::Arc::new(relying_party),
+        login,
         schedule: std::sync::Arc::clone(&schedule),
         commit,
     };
@@ -266,7 +308,15 @@ async fn serve(
             }),
             commit,
         })
-        .with_signals(grafana_connector.clone());
+        .with_signals(grafana_connector.clone())
+        .with_integrations(integration_source.clone())
+        .with_inbox(features::inbox::detail::Surroundings {
+            config: sentinel_config.clone(),
+            base_url: issue_opener
+                .as_ref()
+                .and_then(|opener| opener.details_base_url().map(str::to_owned)),
+            can_file: issue_opener.is_some(),
+        });
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {
         Some(crate::environment::CacheSettings { dir, .. }) => {
@@ -322,6 +372,10 @@ async fn serve(
         let lister: std::sync::Arc<dyn features::pull_request_sync::PullRequestLister> = cloned;
         lister
     });
+    let cron_signals = Some(garimpo::cron::Signals {
+        cipher: std::sync::Arc::clone(&cipher),
+        reader: grafana_connector.clone(),
+    });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -347,6 +401,7 @@ async fn serve(
         sentinel_config,
         sentinel_sweeper: Some(sentinel_sweeper),
         signal_reader: Some(grafana_connector.clone()),
+        integrations: Some(integration_source),
         data_source_connector: grafana_connector,
         notification_sender,
         webhook_trusted_senders,
@@ -408,6 +463,31 @@ async fn serve(
         match checked {
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
             Err(error) => break 'ran failed(&error),
+        }
+        let admins = databases.admin.pool();
+        let swept = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            swept = database::within(
+                database::Budget::of(1),
+                features::admin_login::end_sessions(&admins),
+            )
+            .instrument(tracing::info_span!("no-login session sweep")) => swept,
+        };
+        match swept {
+            Ok(0) => {},
+            Ok(count) => tracing::info!(count, "ended the sessions opened without a login"),
+            Err(error) => {
+                break 'ran failed(&format!("ending the sessions opened without a login: {error}"));
+            },
+        }
+        if let features::admin_login::Login::None { admin } = login {
+            tracing::warn!(
+                admin = %*admin,
+                "GARIMPO_LOGIN=none: whoever reaches the web app acts as this admin"
+            );
         }
         if let Some(path) = cache.as_ref().and_then(|settings| settings.signing_key_file.as_ref())
             && let Err(error) =
@@ -533,13 +613,8 @@ async fn serve(
                 garimpo::cache::retention::run(pool, store, policy, stop)
             });
         }
-        let (draining, drain) = stop::Draining::within(&tasks);
-        let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
-        let admin_draining = draining.clone();
-        tasks.spawn("admin gRPC", |stop| {
-            serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
-        });
+        let listeners = serve::DrainedListeners { grpc, admin_grpc, rest };
+        let (draining, drain) = serve::spawn_drained(&mut tasks, listeners, state, admin);
         let (leader_outbox, leader_reaper, leader_sessions, leader_draining) = (
             databases.outbox.clone(),
             databases.crons.clone(),
@@ -551,8 +626,10 @@ async fn serve(
                 database: databases.crons.clone(),
                 github: github_client.clone(),
                 sentinel: Some(std::sync::Arc::clone(&sentinel_runtime)),
+                signals: cron_signals,
+                integrations: Some(cron_integrations),
             },
-            draining.clone(),
+            draining,
         );
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
@@ -573,7 +650,6 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
-        tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
@@ -606,27 +682,11 @@ async fn serve(
             failure = tasks.failure() => break 'ran failed(&failure),
         };
         let signalled = tokio::time::Instant::now();
-        let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
         let drain_seconds = drain_window.get().as_secs();
         tracing::info!(signal = signal.name(), drain_seconds, "draining");
-        drop(drain);
         assert!(drain_window.get() <= crate::shutdown::DRAIN_MAX, "{:?}", drain_window.get());
-        let window = tokio::select! {
-            () = tokio::time::sleep(drain_window.get()) => Window::RanItsCourse,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-            failure = tasks.failure() => {
-                stopped(&failure);
-                Window::CutShort
-            },
-        };
-
-        let stopping = tasks.stop();
-
-        let waited = tokio::select! {
-            waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-        };
-        ended(window, waited, flush_by)
+        let window = tokio::time::sleep(drain_window.get());
+        drain_and_stop(signalled, drain, window, tasks, &mut signals).await
     };
     let (code, flush_by) = match ran {
         Ran::Stopped { flush_by } => (std::process::ExitCode::SUCCESS, flush_by),
@@ -665,6 +725,7 @@ async fn serve(
     Ok(code)
 }
 
+#[derive(Debug)]
 enum Ran {
     Stopped { flush_by: tokio::time::Instant },
     Failed { flush_by: tokio::time::Instant },
@@ -675,6 +736,33 @@ enum Ran {
 enum Window {
     RanItsCourse,
     CutShort,
+}
+
+async fn drain_and_stop(
+    signalled: tokio::time::Instant,
+    drain: stop::Drain,
+    window: impl Future<Output = ()>,
+    mut tasks: stop::Tasks,
+    signals: &mut crate::shutdown::Signals,
+) -> Ran {
+    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+    drop(drain);
+    let window = tokio::select! {
+        () = window => Window::RanItsCourse,
+        signal = signals.next() => return Ran::Interrupted(signal),
+        failure = tasks.failure() => {
+            stopped(&failure);
+            Window::CutShort
+        },
+    };
+
+    let stopping = tasks.stop();
+
+    let waited = tokio::select! {
+        waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
+        signal = signals.next() => return Ran::Interrupted(signal),
+    };
+    ended(window, waited, flush_by)
 }
 
 fn ended(

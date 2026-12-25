@@ -1,3 +1,5 @@
+import { assertInvariant } from "$lib/invariant";
+
 export type NavSectionIcon =
   | "overview"
   | "inbox"
@@ -6,8 +8,6 @@ export type NavSectionIcon =
   | "runs"
   | "schedule"
   | "performance"
-  | "insights"
-  | "sentinel"
   | "data-sources"
   | "admin";
 
@@ -19,12 +19,10 @@ export type NavSectionHref =
   | "/runs"
   | "/schedule"
   | "/performance"
-  | "/insights"
-  | "/sentinel"
   | "/data-sources"
   | "/admin";
 
-export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "d" | "a";
+export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "d" | "a";
 
 export type NavSectionTier = "primary" | "secondary";
 
@@ -45,12 +43,6 @@ export const EXTERNAL_MODAL_ELEMENTS_MAX = 64;
 
 const LOWERCASE_CHORD_KEY_PATTERN = /^[a-z]$/;
 
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
 export const NAV_SECTIONS: readonly NavSection[] = [
   {
     href: "/",
@@ -67,8 +59,17 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     icon: "inbox",
     tier: "primary",
     chordKey: "b",
-    keywords: ["loops", "suggestions", "review"],
-    owns: (id: string) => id === "/inbox" || id.startsWith("/suggestions/"),
+    keywords: [
+      "loops",
+      "suggestions",
+      "review",
+      "sentinel",
+      "findings",
+      "insights",
+      "alerts",
+      "act now",
+    ],
+    owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
   },
   {
     href: "/projects",
@@ -114,24 +115,6 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     chordKey: "f",
     keywords: ["benchmarks", "trends", "metrics"],
     owns: (id: string) => id === "/performance",
-  },
-  {
-    href: "/insights",
-    label: "Insights",
-    icon: "insights",
-    tier: "primary",
-    chordKey: "i",
-    keywords: ["analysis", "findings", "reports"],
-    owns: (id: string) => id === "/insights" || id.startsWith("/insights/"),
-  },
-  {
-    href: "/sentinel",
-    label: "Sentinel",
-    icon: "sentinel",
-    tier: "secondary",
-    chordKey: "n",
-    keywords: ["alerts", "findings", "sweeps"],
-    owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
   },
   {
     href: "/data-sources",

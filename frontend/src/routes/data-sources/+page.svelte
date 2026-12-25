@@ -8,7 +8,7 @@
     HiddenInput,
     PageHeader,
     SectionHeading,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -297,10 +297,10 @@
             />
           </FormField>
           <FormField for="connect-transport" label="Transport">
-            <SelectField id="connect-transport" name="transport" value={values.transport}>
+            <SelectInput id="connect-transport" name="transport" value={values.transport}>
               <option value="https">https only</option>
               <option value="private-http">Allow plain http to a private or in-cluster host</option>
-            </SelectField>
+            </SelectInput>
           </FormField>
         </div>
         <Button type="submit" size="sm" disabled={pending !== null}>

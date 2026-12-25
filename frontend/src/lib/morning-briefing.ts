@@ -1,14 +1,15 @@
 import type { StatusTone } from "$lib/components/ui";
-import {
-  filterAndRankInsights,
-  insightStage,
-  type InsightSignalKindName,
-  type InsightCardView,
-  type InsightStage,
-} from "$lib/insights";
+import { itemHref, kindHref } from "$lib/inbox";
+import { assertInvariant, assertNever } from "$lib/invariant";
+import { rankInsights, type InsightSignalKindName, type ListedInsightView } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
-import type { RunView } from "$lib/runs";
+import {
+  runPriorityRank,
+  type HeldRunCount,
+  type RunPriorityContext,
+  type RunView,
+} from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
 export const BRIEFING_WORKERS_MAX = 200;
@@ -25,16 +26,6 @@ export const BRIEFING_SLOTS_MAX = 5;
 
 const HEADS_PREFIX = "refs/heads/";
 const SENTINEL_FINGERPRINT_PATTERN = /^[0-9a-f]{16}$/;
-
-function assertInvariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
-}
 
 assertInvariant(BRIEFING_WORKERS_MAX > 0, "BRIEFING_WORKERS_MAX must be positive");
 assertInvariant(BRIEFING_PROJECTS_MAX > 0, "BRIEFING_PROJECTS_MAX must be positive");
@@ -101,14 +92,13 @@ export interface CapacityBriefing {
   readonly onlineSlots: number;
 }
 
-export interface ActiveRunItem {
+export interface ActiveRunItem extends Readonly<RunPriorityContext> {
   readonly id: string;
   readonly projectSlug: string;
   readonly refName: string;
   readonly shortRef: string;
   readonly headSha: string;
-  readonly state: "running" | "waiting" | "pending";
-  readonly trigger: string;
+  readonly state: "running" | "waiting" | "pending" | "held";
   readonly createdAt: string | null;
   readonly startedAt: string | null;
   readonly href: string;
@@ -116,7 +106,9 @@ export interface ActiveRunItem {
 
 export interface ActiveRunsBriefing {
   readonly runningCount: number;
+  readonly waitingCount: number;
   readonly pendingCount: number;
+  readonly held: HeldRunCount;
   readonly items: readonly ActiveRunItem[];
 }
 
@@ -154,7 +146,6 @@ export interface BriefingInsightItem {
   readonly projectSlug: string;
   readonly title: string;
   readonly signalKind: InsightSignalKindName;
-  readonly stage: InsightStage;
   readonly href: string;
 }
 
@@ -214,11 +205,17 @@ export type BriefingViewState =
   | { readonly kind: "ready"; readonly briefing: MorningBriefing }
   | { readonly kind: "disconnected" };
 
+export interface BriefingHeldRuns {
+  readonly runs: readonly RunView[];
+  readonly hasMore: boolean;
+}
+
 export interface MorningBriefingSources {
   readonly workers: BriefingSource<readonly WorkerView[]>;
   readonly projects: BriefingSource<readonly BriefingProject[]>;
   readonly runs: BriefingSource<readonly RunView[]>;
-  readonly insights: BriefingSource<readonly InsightCardView[]>;
+  readonly heldRuns: BriefingSource<BriefingHeldRuns>;
+  readonly insights: BriefingSource<readonly ListedInsightView[]>;
   readonly findings: BriefingSource<BriefingFindingsPayload>;
   readonly slots: BriefingSource<readonly SlotView[]>;
 }
@@ -277,9 +274,9 @@ export function findingHref(fingerprint: string): string {
   assertInvariant(typeof fingerprint === "string", "finding fingerprint must be a string");
   const normalized = fingerprint.trim();
   if (SENTINEL_FINGERPRINT_PATTERN.test(normalized)) {
-    return `/sentinel/${encodeURIComponent(normalized)}`;
+    return itemHref({ kind: "finding", id: normalized });
   }
-  return "/sentinel";
+  return kindHref("finding");
 }
 
 export function normalizeBranchRef(refName: string): string {
@@ -436,12 +433,59 @@ function deriveCapacity(
   };
 }
 
+function parsePendingCreatedMs(iso: string | null): number {
+  if (iso === null) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? Number.POSITIVE_INFINITY : parsed;
+}
+
+function comparePendingRuns(left: ActiveRunItem, right: ActiveRunItem): number {
+  const priorityDiff = runPriorityRank(right.priority) - runPriorityRank(left.priority);
+  if (priorityDiff !== 0) {
+    return priorityDiff;
+  }
+  const leftCreated = parsePendingCreatedMs(left.createdAt);
+  const rightCreated = parsePendingCreatedMs(right.createdAt);
+  if (leftCreated !== rightCreated) {
+    return leftCreated - rightCreated;
+  }
+  return 0;
+}
+
+function activeRunItem(
+  run: RunView,
+  state: ActiveRunItem["state"],
+  projectsById: ReadonlyMap<string, BriefingProject>,
+): ActiveRunItem {
+  return {
+    id: run.id,
+    projectSlug: projectsById.get(run.projectId)?.slug ?? `project #${run.projectId}`,
+    refName: run.refName,
+    shortRef: normalizeBranchRef(run.refName),
+    headSha: run.headSha,
+    state,
+    trigger: run.trigger,
+    priority: run.priority,
+    prSenderIsBot: run.prSenderIsBot,
+    prPriorHumanPush: run.prPriorHumanPush,
+    createdAt: run.createdAt,
+    startedAt: run.startedAt,
+    href: `/runs/${encodeURIComponent(run.id)}`,
+  };
+}
+
 function deriveActiveRuns(
   runsSource: BriefingSource<readonly RunView[]>,
+  heldRunsSource: BriefingSource<BriefingHeldRuns>,
   projectsById: ReadonlyMap<string, BriefingProject>,
 ): BriefingSource<ActiveRunsBriefing> {
   if (runsSource.status === "error") {
     return runsSource;
+  }
+  if (heldRunsSource.status === "error") {
+    return heldRunsSource;
   }
   assertInvariant(
     runsSource.data.length <= BRIEFING_RUNS_LIMIT,
@@ -449,38 +493,41 @@ function deriveActiveRuns(
   );
 
   const running: ActiveRunItem[] = [];
+  const waiting: ActiveRunItem[] = [];
   const pending: ActiveRunItem[] = [];
 
   for (const run of runsSource.data) {
-    if (run.state !== "running" && run.state !== "waiting" && run.state !== "pending") {
-      continue;
-    }
-    const item: ActiveRunItem = {
-      id: run.id,
-      projectSlug: projectsById.get(run.projectId)?.slug ?? `project #${run.projectId}`,
-      refName: run.refName,
-      shortRef: normalizeBranchRef(run.refName),
-      headSha: run.headSha,
-      state: run.state,
-      trigger: run.trigger,
-      createdAt: run.createdAt,
-      startedAt: run.startedAt,
-      href: `/runs/${encodeURIComponent(run.id)}`,
-    };
-    if (run.state === "running") {
-      running.push(item);
-    } else {
-      pending.push(item);
+    switch (run.state) {
+      case "running":
+        running.push(activeRunItem(run, run.state, projectsById));
+        break;
+      case "waiting":
+        waiting.push(activeRunItem(run, run.state, projectsById));
+        break;
+      case "pending":
+        pending.push(activeRunItem(run, run.state, projectsById));
+        break;
     }
   }
 
-  const items = [...running, ...pending].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
+  const listedStates = new Map(runsSource.data.map((run) => [run.id, run.state]));
+  const held: ActiveRunItem[] = [];
+  for (const run of heldRunsSource.data.runs) {
+    assertInvariant(run.state === "held", `run #${run.id} in heldRuns is ${run.state}`);
+    if ((listedStates.get(run.id) ?? "held") === "held") {
+      held.push(activeRunItem(run, run.state, projectsById));
+    }
+  }
+
+  pending.sort(comparePendingRuns);
+
+  const items = [...running, ...waiting, ...pending, ...held].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
   assertInvariant(
     items.length <= BRIEFING_ACTIVE_RUNS_MAX,
     "active runs items exceeded BRIEFING_ACTIVE_RUNS_MAX",
   );
   assertInvariant(
-    items.length <= running.length + pending.length,
+    items.length <= running.length + waiting.length + pending.length + held.length,
     "active runs items cannot exceed total active count",
   );
 
@@ -488,7 +535,9 @@ function deriveActiveRuns(
     status: "ok",
     data: {
       runningCount: running.length,
+      waitingCount: waiting.length,
       pendingCount: pending.length,
+      held: { count: held.length, hasMore: heldRunsSource.data.hasMore },
       items,
     },
   };
@@ -585,7 +634,7 @@ function deriveDefaultBranchFailures(
 }
 
 function deriveInsights(
-  insightsSource: BriefingSource<readonly InsightCardView[]>,
+  insightsSource: BriefingSource<readonly ListedInsightView[]>,
   projectsById: ReadonlyMap<string, BriefingProject>,
 ): BriefingSource<InsightsBriefing> {
   if (insightsSource.status === "error") {
@@ -598,14 +647,13 @@ function deriveInsights(
   );
 
   const openInsights = insightsSource.data.filter((insight) => insight.state === "open");
-  const ranked = filterAndRankInsights(openInsights, "all");
+  const ranked = rankInsights(openInsights);
   const items = ranked.slice(0, BRIEFING_INSIGHTS_MAX).map((insight) => ({
     id: insight.id,
     projectSlug: projectsById.get(insight.projectId)?.slug ?? `project #${insight.projectId}`,
     title: insight.title,
     signalKind: insight.signalKind,
-    stage: insightStage(insight),
-    href: "/insights",
+    href: itemHref({ kind: "insight", id: insight.id }),
   }));
 
   assertInvariant(
@@ -766,7 +814,7 @@ export function deriveMorningBriefing(
   return {
     loadedAt: nowIso,
     capacity: deriveCapacity(sources.workers),
-    activeRuns: deriveActiveRuns(sources.runs, projectsById),
+    activeRuns: deriveActiveRuns(sources.runs, sources.heldRuns, projectsById),
     defaultBranchFailures: deriveDefaultBranchFailures(
       sources.runs,
       sources.projects,

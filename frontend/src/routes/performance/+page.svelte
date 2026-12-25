@@ -2,7 +2,7 @@
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
-  import { AlertBanner, Button, PageHeader, SelectField, SurfaceCard } from "$lib/components/ui";
+  import { AlertBanner, Button, PageHeader, SelectInput, SurfaceCard } from "$lib/components/ui";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
   import type { PageData } from "./$types";
 
@@ -111,17 +111,17 @@
         {#if projectControls !== null}
           <label class="flex min-w-0 max-w-full items-center gap-2 text-xs text-fg-secondary">
             <span class="font-mono uppercase tracking-wider text-fg-muted">project</span>
-            <SelectField
+            <SelectInput
               aria-label="Project"
               size="sm"
-              class="min-w-0 w-auto font-mono"
+              class="min-w-0 w-auto"
               value={projectControls.selectedSlug}
               onchange={(event) => selectProject(event.currentTarget.value)}
             >
               {#each projectControls.projects as proj (proj.id)}
                 <option value={proj.slug}>{proj.slug} ({proj.repository})</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </label>
 
           <div class="inline-flex gap-1" role="group" aria-label="Time window">

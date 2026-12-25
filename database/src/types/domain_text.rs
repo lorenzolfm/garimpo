@@ -8,6 +8,8 @@ pub const GIT_REF_NAME_MAX_LEN: usize = 255;
 pub const JOB_NAME_MAX_LEN: usize = 128;
 pub const PULL_REQUEST_AUTHOR_MAX_LEN: usize = 128;
 pub const PULL_REQUEST_GHOST_AUTHOR: &str = "ghost";
+const WORKER_BUILD_MIN_LEN: usize = 8;
+const WORKER_BUILD_MAX_LEN: usize = 64;
 
 const _: () = assert!(CONFIG_TOML_BYTES_MAX == 262_144);
 
@@ -250,6 +252,16 @@ fn check_pull_request_author(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_worker_build(value: &str) -> Result<(), &'static str> {
+    if value.len() < WORKER_BUILD_MIN_LEN || value.len() > WORKER_BUILD_MAX_LEN {
+        return Err("must be 8..=64 bytes");
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()) {
+        return Err("must hold only lowercase ASCII letters and digits");
+    }
+    Ok(())
+}
+
 validated_text_domain!(GithubLogin as "github_login" over GithubLogin, check: check_github_login);
 validated_text_domain!(GithubActor as "github_actor" over GithubActor, check: check_github_actor);
 validated_text_domain!(
@@ -275,6 +287,7 @@ validated_text_domain!(
     SummaryMarkdown as "summary_markdown" over CiSummaryMarkdown,
     check: check_summary_markdown
 );
+validated_text_domain!(WorkerBuild as "worker_build" over WorkerBuild, check: check_worker_build);
 validated_text_domain!(
     AnnotationContext as "annotation_context" over AnnotationContext,
     check: check_annotation_context

@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -184,7 +189,14 @@ describe("LiveRefreshControl", () => {
 describe("monitoring routes adopt LiveRefreshControl", () => {
   it("renders pause and refresh controls on /machines", () => {
     const { body } = render(machinesPage, {
-      props: { data: { pageTitle: "Machines", problem: null, workers: [] } },
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: null,
+          workers: [],
+        },
+      },
     });
     assert.match(body, /aria-pressed="false"/);
     assert.match(body, /Pause updates/);

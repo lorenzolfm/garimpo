@@ -3,6 +3,7 @@ systems = ["x86_64-linux"]
 eval_workers = 1
 max_memory_size_mib = 6144
 extra_outputs = [
+  "packages.{system}.axe-core",
   "packages.{system}.deploy",
   "packages.{system}.runnerEntrypoint",
   "packages.{system}.serviceClosures",
@@ -46,6 +47,8 @@ needs = [
   "actionlint",
   "analystImage",
   "clippy",
+  "clippyFuzz",
+  "clippyIsolated",
   "darwinModule",
   "deployScript",
   "devShell",
@@ -63,11 +66,13 @@ needs = [
   "nixosWorkstationShare",
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
+  "nixosWorkstationStops",
   "preCommitHook",
   "quickstart",
   "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
+  "sentinelProbes",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
   "shared-ci-fmtNix",
@@ -82,11 +87,12 @@ needs = [
   "webCheck",
   "workerDeploy",
   "workerImage",
+  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.runnerEntrypoint",
   "packages.x86_64-linux.serviceClosures",
 ]
-secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
+secrets = ["CACHIX_AUTH_TOKEN", "GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
 command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 
 [[steps]]
@@ -103,6 +109,8 @@ needs = [
   "actionlint",
   "analystImage",
   "clippy",
+  "clippyFuzz",
+  "clippyIsolated",
   "darwinModule",
   "deployScript",
   "devShell",
@@ -120,11 +128,13 @@ needs = [
   "nixosWorkstationShare",
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
+  "nixosWorkstationStops",
   "preCommitHook",
   "quickstart",
   "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
+  "sentinelProbes",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
   "shared-ci-fmtNix",
@@ -139,6 +149,7 @@ needs = [
   "webCheck",
   "workerDeploy",
   "workerImage",
+  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.runnerEntrypoint",
   "packages.x86_64-linux.serviceClosures",

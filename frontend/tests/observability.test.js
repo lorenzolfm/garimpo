@@ -361,6 +361,8 @@ describe("/projects/[slug]/observability SSR rendering", () => {
                   rationale: "Watches sustained 5xx errors.",
                   pointsEvaluated: 168,
                   pointsFired: 3,
+                  points: [],
+                  state: "open",
                 },
               ],
               insights: [
@@ -371,16 +373,23 @@ describe("/projects/[slug]/observability SSR rendering", () => {
                   summary: "Three 5m windows exceeded 6%.",
                   action: "Increase DB_POOL_MAX_CONNS to 32.",
                   evidence: [],
+                  databaseEvidence: [],
+                  state: "open",
                 },
               ],
               rejections: [],
             },
           ],
+          openProbes: [],
+          insights: [],
+          runnerLastSeenAt: null,
+          runnerOnline: true,
         },
       },
       {
         action: "createInsight",
         created: {
+          id: "77",
           title: "Elevated 5xx responses",
         },
       },
@@ -390,10 +399,9 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     assert.equal(enabledCheckboxes.length, 2, "expected 2 enabled checkboxes via CheckboxInput");
     assert.match(body, /id="delete-probe-trigger-01900000-0000-7000-8000-000000000091"/);
     assert.match(body, /Insight added/);
-    assert.match(body, /Open project insights →/);
-    assert.match(body, /href="\/insights\?project=garimpo"/);
-    assert.match(body, /Load into probe editor/);
-    assert.match(body, /Copy query/);
-    assert.match(body, /Track in Insights/);
+    assert.match(body, /Open the insight →/);
+    assert.match(body, /href="\/inbox\/insight\/77"/);
+    assert.match(body, /http-5xx-rate<\/span>:\s+waits for you/);
+    assert.match(body, /href="\/projects\/garimpo\/observability\/insights\/[^"]*"/);
   });
 });

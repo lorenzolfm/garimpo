@@ -523,7 +523,9 @@ async fn mock_github_handler(
         .into_response()
 }
 
-fn mock_client(mock_addr: std::net::SocketAddr) -> std::sync::Arc<garimpo::github::Client> {
+pub(super) fn mock_client(
+    mock_addr: std::net::SocketAddr,
+) -> std::sync::Arc<garimpo::github::Client> {
     std::sync::Arc::new(
         garimpo::github::Client::new(
             database::types::PositiveBigint::try_from(APP_ID).unwrap(),
@@ -623,6 +625,7 @@ impl WalkingHarness {
                 ),
             ),
             signal_reader: None,
+            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
@@ -1393,7 +1396,24 @@ async fn late_check_ids_reuse_pending_job_and_run_completions() {
     .expect("check reports drained");
 
     let requests = harness.mock_state.recorded().await;
-    assert_eq!(requests.iter().filter(|req| req.path.ends_with("/check-runs")).count(), 2);
+    let mut created: Vec<_> = requests
+        .iter()
+        .filter(|req| req.path.ends_with("/check-runs"))
+        .map(|req| {
+            (
+                req.body["name"].as_str().unwrap().to_owned(),
+                req.body["external_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    created.sort_unstable();
+    assert_eq!(
+        created,
+        [
+            ("garimpo / all".to_owned(), format!("run-{}", *run)),
+            ("garimpo / nix-eval".to_owned(), (*job).to_string()),
+        ]
+    );
     let updates: Vec<_> = requests
         .iter()
         .filter(|req| req.path.contains("/check-runs/"))
@@ -5565,15 +5585,16 @@ event = ["pull_request"]
     ] {
         let run_id = accepted_run_id(&response);
         let result = tokio::time::timeout(WAIT_MAX, async {
-            let mut updates = control
-                .watch_run(crate::proto::WatchRunRequest { run_id })
-                .await
-                .unwrap()
-                .into_inner();
             loop {
-                let update = updates.message().await.unwrap().unwrap();
-                if update.run.as_ref().unwrap().finished_at.is_some() {
-                    return update;
+                let mut updates = control
+                    .watch_run(crate::proto::WatchRunRequest { run_id })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                while let Some(update) = updates.message().await.unwrap() {
+                    if update.run.as_ref().unwrap().finished_at.is_some() {
+                        return update;
+                    }
                 }
             }
         })

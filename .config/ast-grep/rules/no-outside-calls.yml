@@ -11,8 +11,8 @@ note: |
   a call outside would be left half made, with no saying whether it was made at all. A handler
   writes an outbox message in its transaction instead, and the outbox makes the call.
   Checked: every source file under `artifacts`, `blind_index`, `doctest_macros`, `features`,
-  `handlers`, `keytext`, `password`, `project_config`, `scheduler`, `seal`, `sentinel`, `stop`,
-  `totp` and `webauthn`.
+  `handlers`, `integrations`, `keytext`, `nix_cache_core`, `password`, `project_config`,
+  `scheduler`, `seal`, `sentinel`, `stop`, `totp` and `webauthn`.
   Not checked: `#[cfg(test)]` modules and compile-fail doctest snippets under `*/src/doctests/**`.
   A path starts at `crate`, `self`, an unconditional top-level module this file declares, a type,
   or one of the crates on this rule's list, which make no call outside; a crate added to Cargo.toml
@@ -39,10 +39,10 @@ utils:
       - regex: ^(bool|char|f32|f64|i8|i16|i32|i64|i128|isize|str|u8|u16|u32|u64|u128|usize)$
       - regex: ^(clippy|rustfmt)$
       - regex: ^(aes_gcm|argon2|artifacts|axum|base64|blind_index|ctutils|database|doctest_macros)$
-      - regex: ^(ed25519_dalek|features|getrandom|hmac|indexmap|keytext|opentelemetry|p256)$
-      - regex: ^(password|project_config|prost|prost_types|scheduler|seal|sentinel|serde)$
-      - regex: ^(serde_json|sha1|sha2|stop|telemetry|time|tokio|tokio_util|toml|tonic|tonic_prost)$
-      - regex: ^(totp|tower|tracing|uuid|webauthn|zeroize)$
+      - regex: ^(ed25519_dalek|features|getrandom|hmac|indexmap|integrations|keytext)$
+      - regex: ^(nix_cache_core|opentelemetry|p256|password|project_config|prost|prost_types)$
+      - regex: ^(scheduler|seal|sentinel|serde|serde_json|sha1|sha2|stop|telemetry|time|tokio)$
+      - regex: ^(tokio_util|toml|tonic|tonic_prost|totp|tower|tracing|uuid|webauthn|zeroize)$
   std-forbidden-module:
     regex: ^(env|fs|os|path|process)$
   std-io-forbidden:
@@ -153,7 +153,9 @@ files:
   - doctest_macros/src/**
   - features/src/**
   - handlers/src/**
+  - integrations/src/**
   - keytext/src/**
+  - nix_cache_core/src/**
   - password/src/**
   - project_config/src/**
   - scheduler/src/**

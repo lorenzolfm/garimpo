@@ -43,6 +43,20 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<R, tonic::Status>>,
 {
+    write_as(state, metadata, method, audit_body, |_| action()).await
+}
+
+pub(super) async fn write_as<R, F, Fut>(
+    state: &crate::state::AppState,
+    metadata: &tonic::metadata::MetadataMap,
+    method: database::queries::admin_logs::Method,
+    audit_body: &serde_json::Value,
+    action: F,
+) -> Result<tonic::Response<R>, tonic::Status>
+where
+    F: FnOnce(database::types::Uuidv7) -> Fut,
+    Fut: std::future::Future<Output = Result<R, tonic::Status>>,
+{
     let token = bearer_token(metadata);
     let body = serialize_body(audit_body);
     let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
@@ -66,8 +80,8 @@ where
         features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
             Err(tonic::Status::permission_denied(crate::grpc::admin::MUST_CHANGE))
         },
-        features::admin_sessions::AuthenticateOutcome::Full(_) => {
-            action().await.map(tonic::Response::new)
+        features::admin_sessions::AuthenticateOutcome::Full(session) => {
+            action(session.public_id()).await.map(tonic::Response::new)
         },
     };
 

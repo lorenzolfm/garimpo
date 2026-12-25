@@ -1,6 +1,22 @@
 const UP: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/up.sql");
 const DOWN: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/down.sql");
 
+const ONE_INBOX_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-150000-0000_one_inbox/down.sql");
+const FIX_CHECKS_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-130000-0000_fix_checks/down.sql");
+const REVIEW_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-120000-0000_review_analyst_output/down.sql");
+const ITEM_DETAIL_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-100000-0000_item_detail/down.sql");
+const INBOX_GRADES_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-030000-0000_inbox_grades/down.sql");
+const INTEGRATION_READS_DOWN: &str =
+    include_str!("../../migrations/2026-12-23-180000-0000_integration_reads/down.sql");
+const LOOP_TEMPLATES_DOWN: &str =
+    include_str!("../../migrations/2026-12-23-120000-0000_loop_templates/down.sql");
+const DESIGN_CANVAS_DOWN: &str =
+    include_str!("../../migrations/2026-12-23-060000-0000_design_canvas/down.sql");
 const LOOPS_DOWN: &str = include_str!("../../migrations/2026-12-23-020000-0000_loops/down.sql");
 const ANALYST_RUNNER_DOWN: &str =
     include_str!("../../migrations/2026-12-19-143000-0000_analyst_runner/down.sql");
@@ -25,6 +41,14 @@ async fn the_migration_refuses_probes_that_name_no_data_source_and_keeps_them() 
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
+    client.batch_execute(ONE_INBOX_DOWN).await.unwrap();
+    client.batch_execute(FIX_CHECKS_DOWN).await.unwrap();
+    client.batch_execute(REVIEW_DOWN).await.unwrap();
+    client.batch_execute(ITEM_DETAIL_DOWN).await.unwrap();
+    client.batch_execute(INBOX_GRADES_DOWN).await.unwrap();
+    client.batch_execute(INTEGRATION_READS_DOWN).await.unwrap();
+    client.batch_execute(LOOP_TEMPLATES_DOWN).await.unwrap();
+    client.batch_execute(DESIGN_CANVAS_DOWN).await.unwrap();
     client.batch_execute(LOOPS_DOWN).await.unwrap();
     client.batch_execute(ANALYST_RUNNER_DOWN).await.unwrap();
     client.batch_execute(SIGNAL_QUERIES_DOWN).await.unwrap();

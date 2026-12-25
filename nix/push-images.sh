@@ -33,25 +33,41 @@ copy_image() {
     copy --quiet --retry-times 3 "$@" >&2
 }
 
+push_image() {
+  local name="$1" digest
+  copy_image --digestfile "$work/digest-$name" \
+    "docker-archive:$IMAGES/$name" "docker://$registry/$name:sha-$sha"
+  digest="$(<"$work/digest-$name")"
+  if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    stop "skopeo gave no digest for $name: $digest"
+  fi
+  copy_image --preserve-digests \
+    "docker://$registry/$name@$digest" "docker://$registry/$name:$sha"
+  echo "pushed $registry/$name:$sha@$digest"
+}
+
 push_images() {
-  local archive name digest
+  local archive name failed=()
+  local -A pushes=()
   export REGISTRY_AUTH_FILE="$work/auth.json"
   printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
     "$(printf '%s' "$ghcr_login" | base64 --wrap=0)" >"$REGISTRY_AUTH_FILE"
 
   for archive in "$IMAGES"/*; do
     name="${archive##*/}"
-    copy_image --digestfile "$work/digest" \
-      "docker-archive:$archive" "docker://$registry/$name:sha-$sha"
-    digest="$(<"$work/digest")"
-    if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-      stop "skopeo gave no digest for $name: $digest"
-    fi
-    digests[$name]="$digest"
-    copy_image --preserve-digests \
-      "docker://$registry/$name@$digest" "docker://$registry/$name:$sha"
-    echo "pushed $registry/$name:$sha@$digest"
+    push_image "$name" &
+    pushes[$name]=$!
   done
+  for name in "${!pushes[@]}"; do
+    if wait "${pushes[$name]}"; then
+      digests[$name]="$(<"$work/digest-$name")"
+    else
+      failed+=("$name")
+    fi
+  done
+  if [ "${#failed[@]}" -ne 0 ]; then
+    stop "these images were not pushed: ${failed[*]}"
+  fi
 
   fetch_main
   if [ "$(git rev-parse FETCH_HEAD)" != "$sha" ]; then
@@ -74,4 +90,7 @@ keep_builds() {
     ln --symbolic --force --no-target-directory \
       "$(readlink "$archive")" "$ROOTS/${archive##*/}"
   done
+  if [ -n "${PACKAGES:-}" ]; then
+    ln --symbolic --force --no-target-directory "$PACKAGES" "$ROOTS/packages"
+  fi
 }

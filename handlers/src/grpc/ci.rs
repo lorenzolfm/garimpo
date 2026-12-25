@@ -3,7 +3,7 @@ use tracing::Instrument as _;
 const STREAM_LOGS_CHUNKS_MAX: u16 = 4096;
 const WATCH_BUFFER: usize = 32;
 const JOB_LOG_PAGES_MAX: u32 = 65_537;
-const UPLOAD_ARTIFACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const UPLOAD_ARTIFACT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 const UPLOAD_ARTIFACT_CHUNKS_MAX: usize = 4_096;
 const DISPATCH_INPUTS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const DISPATCH_INPUTS_CACHE_ENTRIES_MAX: usize = 256;
@@ -724,6 +724,18 @@ fn parse_new_jobs(
     Ok(parsed)
 }
 
+fn proto_cache_machine(
+    machine: &database::queries::nix_cache_machines::Machine,
+) -> crate::proto::RegisteredCacheMachine {
+    crate::proto::RegisteredCacheMachine {
+        id: *machine.id,
+        name: machine.name.as_str().to_owned(),
+        public_key: machine.public_key.as_str().to_owned(),
+        registered_at: Some(crate::grpc::timestamp(machine.registered_at)),
+        revoked_at: machine.revoked_at.map(crate::grpc::timestamp),
+    }
+}
+
 fn proto_worker_gate_kind(kind: database::types::WorkerGateKind) -> crate::proto::WorkerGateKind {
     match kind {
         database::types::WorkerGateKind::Disk => crate::proto::WorkerGateKind::Disk,
@@ -1150,6 +1162,7 @@ fn proto_project(
         default_branch: (*project.default_branch).to_owned(),
         config_sync_error: None,
         config_sync_error_at: None,
+        hold_bot_pull_requests: project.hold_bot_pull_requests,
     }
 }
 
@@ -1879,6 +1892,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let headroom = parse_worker_headroom_report(request.headroom)?;
         let budget_report =
             parse_budget_report(request.supports_budget_leasing, request.owner_budget)?;
+        let build = request
+            .build
+            .map(database::types::WorkerBuild::try_from)
+            .transpose()
+            .map_err(|_| tonic::Status::invalid_argument("invalid worker build"))?;
         if gate.is_some() && request.accepting_work {
             return Err(tonic::Status::invalid_argument(
                 "gated worker must not report accepting_work = true",
@@ -1906,6 +1924,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             gate,
             headroom,
             budget_report,
+            build,
         )
         .await
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
@@ -3527,6 +3546,7 @@ impl tonic::codegen::tokio_stream::Stream for FlakeInputStream {
 impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const CREATE_PAIRING_TOKEN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_WORKERS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_CACHE_MACHINES_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPDATE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REVOKE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3614,6 +3634,21 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListWorkersResponse {
             workers: workers.iter().map(|worker| proto_worker(worker, now)).collect(),
+        }))
+    }
+
+    async fn list_cache_machines(
+        &self,
+        _request: tonic::Request<crate::grpc::whole::public::ListCacheMachinesRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListCacheMachinesResponse>, tonic::Status> {
+        let inventory = features::nix_cache_machines::list_with_usage(&self.state.database)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListCacheMachinesResponse {
+            machines: inventory.machines.iter().map(proto_cache_machine).collect(),
+            machine_bytes_used: inventory.used_bytes,
+            machine_bytes_max: self.state.cache_machine_max_bytes,
+            machines_max: u32::from(database::queries::nix_cache_machines::MACHINES_MAX),
         }))
     }
 
@@ -5223,45 +5258,21 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .transpose()?;
         let opener: Option<&dyn features::insights::IssueOpener> =
             self.state.issue_opener.as_deref();
-        match features::insights::handoff_insight_to_github(
+        let outcome = features::insights::handoff_insight_to_github(
             &self.state.database,
             opener,
             insight_id,
             option_index,
         )
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?
-        {
-            features::insights::HandoffInsightOutcome::Filed {
-                insight,
-                issue_number,
-                issue_url,
-            } => Ok(tonic::Response::new(crate::proto::HandoffInsightResponse {
-                insight: Some(proto_insight(&insight)),
-                github_issue_number: u32::try_from(*issue_number)
-                    .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
-                issue_url,
-            })),
-            features::insights::HandoffInsightOutcome::NotFound => {
-                Err(tonic::Status::not_found("insight not found"))
-            },
-            features::insights::HandoffInsightOutcome::NotOpenOrAlreadyFiled => {
-                Err(tonic::Status::failed_precondition(
-                    "insight is not open or already has a linked GitHub issue",
-                ))
-            },
-            features::insights::HandoffInsightOutcome::InvalidOptionIndex => {
-                Err(tonic::Status::invalid_argument("option_index is out of range"))
-            },
-            features::insights::HandoffInsightOutcome::GithubNotConfigured => {
-                Err(tonic::Status::failed_precondition(
-                    "GitHub App is not configured for issue hand-off",
-                ))
-            },
-            features::insights::HandoffInsightOutcome::GithubError(message) => {
-                Err(tonic::Status::unavailable(message))
-            },
-        }
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let (insight, issue_number, issue_url) = handed_off(outcome)?;
+        Ok(tonic::Response::new(crate::proto::HandoffInsightResponse {
+            insight: Some(proto_insight(&insight)),
+            github_issue_number: u32::try_from(*issue_number)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            issue_url,
+        }))
     }
 
     async fn dismiss_insight(
@@ -5670,6 +5681,36 @@ fn proto_insight_option_effort(effort: database::types::insights::OptionEffort) 
         database::types::insights::OptionEffort::High => crate::proto::InsightOptionEffort::High,
     };
     value.into()
+}
+
+type HandedOff =
+    (Box<database::queries::insights::Insight>, database::types::PositiveInteger, String);
+
+pub(super) fn handed_off(
+    outcome: features::insights::HandoffInsightOutcome,
+) -> Result<HandedOff, tonic::Status> {
+    match outcome {
+        features::insights::HandoffInsightOutcome::Filed { insight, issue_number, issue_url } => {
+            Ok((insight, issue_number, issue_url))
+        },
+        features::insights::HandoffInsightOutcome::NotFound => {
+            Err(tonic::Status::not_found("insight not found"))
+        },
+        features::insights::HandoffInsightOutcome::NotOpenOrAlreadyFiled => {
+            Err(tonic::Status::failed_precondition(
+                "insight is not open or already has a linked GitHub issue",
+            ))
+        },
+        features::insights::HandoffInsightOutcome::InvalidOptionIndex => {
+            Err(tonic::Status::invalid_argument("option_index is out of range"))
+        },
+        features::insights::HandoffInsightOutcome::GithubNotConfigured => Err(
+            tonic::Status::failed_precondition("GitHub App is not configured for issue hand-off"),
+        ),
+        features::insights::HandoffInsightOutcome::GithubError(message) => {
+            Err(tonic::Status::unavailable(message))
+        },
+    }
 }
 
 fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto::Insight {

@@ -89,6 +89,32 @@ describe("runs helpers", () => {
     assert.equal(runsLib.buildRunsUrl({}), "/runs");
   });
 
+  it("detects text filter drafts that differ from the applied filters", () => {
+    const initialApplied = { branch: null, actor: null, sha: null };
+    const drafts = { branch: "release/v2.4", actor: "lorenzo", sha: "9f3a" };
+
+    assert.deepEqual(runsLib.pendingTextFilterFields(drafts, initialApplied), {
+      branch: true,
+      actor: true,
+      sha: true,
+      any: true,
+    });
+    assert.deepEqual(
+      runsLib.pendingTextFilterFields(
+        { branch: " main ", actor: " lorenzo ", sha: " A1B2C3D " },
+        { branch: "main", actor: "lorenzo", sha: "a1b2c3d" },
+      ),
+      { branch: false, actor: false, sha: false, any: false },
+    );
+    assert.deepEqual(
+      runsLib.pendingTextFilterFields(
+        { branch: "", actor: "", sha: "" },
+        { branch: "main", actor: null, sha: null },
+      ),
+      { branch: true, actor: false, sha: false, any: true },
+    );
+  });
+
   it("identifies rerunnable job states", () => {
     for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
       assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);
@@ -107,6 +133,160 @@ describe("runs helpers", () => {
     assert.equal(runsLib.formatWorkerLabel("toString", names), "worker #toString");
     assert.equal(runsLib.formatWorkerLabel(null, names), null);
     assert.throws(() => runsLib.formatWorkerLabel("", names), /Invariant violation/);
+  });
+
+  it("formats plain-language measured and expected sizing and omits unknown fields", () => {
+    assert.equal(runsLib.formatJobMeasuredSize(null), null);
+    assert.equal(
+      runsLib.formatJobMeasuredSize({
+        peakMemoryMib: 2048,
+        cpuTimeMs: null,
+        cpuCoresMillicores: 1000,
+        wallTimeMs: "35000",
+      }),
+      "2.0 GiB peak memory, 1.0 core, 35.0s wall time",
+    );
+    assert.equal(
+      runsLib.formatJobMeasuredSummary({
+        peakMemoryMib: 1536,
+        cpuTimeMs: "70000",
+        cpuCoresMillicores: 2000,
+        wallTimeMs: "35000",
+      }),
+      "1.5 GiB peak memory, 2.0 cores",
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSize({
+        memoryMib: 2048,
+        coresMillicores: 2500,
+        memorySampleCount: 12,
+        coresSampleCount: 12,
+        memorySource: "measured",
+        coresSource: "measured",
+      }),
+      "2.0 GiB memory, 2.5 cores (90th percentile from 12 runs)",
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSize({
+        memoryMib: 1024,
+        coresMillicores: 1000,
+        memorySampleCount: 1,
+        coresSampleCount: 0,
+        memorySource: "measured",
+        coresSource: "default",
+      }),
+      "1.0 GiB memory (90th percentile from 1 run), 1.0 core (default estimate)",
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSize({
+        memoryMib: 0,
+        coresMillicores: 0,
+        memorySampleCount: 0,
+        coresSampleCount: 0,
+        memorySource: "unknown",
+        coresSource: "unknown",
+      }),
+      null,
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSummary({
+        memoryMib: 2048,
+        coresMillicores: 2500,
+        memorySampleCount: 12,
+        coresSampleCount: 12,
+        memorySource: "measured",
+        coresSource: "measured",
+      }),
+      "2.0 GiB memory, 2.5 cores",
+    );
+  });
+
+  it("classifies held, released, and gated wait reasons for banners and indicators", () => {
+    const baseJob = {
+      id: "1",
+      name: "clippy",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...baseJob, waitReason: "held from macbook for 2 more min" }]),
+      "Job clippy is held from a worker",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...baseJob, waitReason: "released by macbook: owner active" }]),
+      "Job clippy was released back to the queue",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...baseJob, waitReason: "waiting for macbook: disk full" }]),
+      "Job clippy is waiting for a gated worker",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([
+        { ...baseJob, waitReason: "held from macbook for 2 more min" },
+        { ...baseJob, id: "2", name: "test", waitReason: "released by macbook: owner active" },
+      ]),
+      "2 queued jobs are waiting for a worker",
+    );
+    assert.throws(() => runsLib.waitBannerTitle([]), /Invariant violation/);
+    assert.equal(runsLib.jobWaitLabel("held from macbook"), "Held from worker");
+    assert.equal(runsLib.jobWaitLabel("released by macbook: busy"), "Released back to queue");
+    assert.equal(runsLib.jobWaitLabel("waiting for macbook: idle"), "Waiting for gated worker");
+  });
+
+  it("formats compact priority badges and ranks", () => {
+    const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
+      runsLib.runPriorityBadge({ priority, trigger: "manual" });
+    assert.deepEqual(badge("high"), { tone: "warning", label: "High", title: "high priority" });
+    assert.deepEqual(badge("normal"), {
+      tone: "neutral",
+      label: "Normal",
+      title: "normal priority",
+    });
+    assert.deepEqual(badge("low"), { tone: "neutral", label: "Low", title: "low priority" });
+    assert.equal(badge(null), null);
+
+    assert.equal(runsLib.runPriorityRank("high"), 3);
+    assert.equal(runsLib.runPriorityRank("normal"), 2);
+    assert.equal(runsLib.runPriorityRank("low"), 1);
+    assert.equal(runsLib.runPriorityRank(null), 0);
+  });
+
+  it("resolves unified job status badges for replaced, deploy-wait, and regular states", () => {
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "skipped", replacedByRunId: "4824" }), {
+      tone: "neutral",
+      label: "Replaced",
+    });
+    assert.deepEqual(
+      runsLib.jobStatusBadge({
+        state: "queued",
+        replacedByRunId: "4824",
+        waitsForDeployWorker: true,
+      }),
+      { tone: "neutral", label: "Replaced" },
+    );
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "queued", waitsForDeployWorker: true }), {
+      tone: "warning",
+      label: "Waiting for a deploy worker",
+    });
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "skipped" }), {
+      tone: "neutral",
+      label: "Skipped",
+    });
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "running" }), {
+      tone: "info",
+      label: "Running",
+    });
   });
 });
 
@@ -237,6 +417,7 @@ describe("runs list page", () => {
       headSha: "a1b2c3d4e5f60000000000000000000000000000",
       actor: "lorenzolfm",
       state: "failed",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: "2026-12-13T10:00:02.000Z",
@@ -250,6 +431,7 @@ describe("runs list page", () => {
       headSha: "f0e1d2c3b4a50000000000000000000000000000",
       actor: "lorenzolfm",
       state: "succeeded",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:00:01.000Z",
@@ -286,11 +468,13 @@ describe("runs list page", () => {
       },
     });
     assert.match(body, /<form[^>]*method="get"[^>]*action="\/runs"/);
-    for (const name of ["project", "state", "trigger", "branch", "actor", "sha"]) {
+    for (const name of ["project", "trigger", "branch", "actor", "sha"]) {
       assert.ok(body.includes(`name="${name}"`), name);
     }
+    assert.match(body, /<input type="hidden" name="state" value="failed"/);
+    assert.doesNotMatch(body, /<select[^>]*name="state"/);
+    assert.doesNotMatch(body, /Filter by state/);
     assert.match(body, /Filter by project/);
-    assert.match(body, /Filter by state/);
     assert.match(body, /Filter by trigger/);
     assert.match(body, /Filter by branch or ref/);
     assert.match(body, /Filter by actor/);
@@ -300,6 +484,177 @@ describe("runs list page", () => {
     assert.match(body, /Load older runs/);
     assert.match(body, /#142/);
     assert.doesNotMatch(body, /#141/);
+  });
+
+  it("renders held duration, Bot PRs held pill, inline Run now button, and release banner", () => {
+    const heldRun = {
+      id: "4821",
+      projectId: "1",
+      trigger: "pull_request",
+      priority: "low",
+      prSenderIsBot: true,
+      refName: "refs/heads/renovate/rust-1.88",
+      headSha: "a4f91c2000000000000000000000000000000000",
+      actor: "renovate[bot]",
+      state: "held",
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 2530,
+        waitingSeconds: 0,
+        runningSeconds: 0,
+        stateSince: null,
+        releasedAt: null,
+      },
+    };
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [heldRun, sampleRuns[1]],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate", holdBotPullRequests: true },
+            2: { slug: "elo", mode: "gate", holdBotPullRequests: false },
+          },
+          projects: [
+            { id: "2", slug: "elo" },
+            { id: "1", slug: "garimpo" },
+          ],
+          filters: {
+            projectId: null,
+            state: "held",
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "done" },
+          problem: null,
+        },
+        form: { release: { kind: "started_another", runId: "4820", startedRunId: "4822" } },
+      },
+    });
+    assert.match(body, />held</);
+    assert.match(body, />actions</);
+    assert.match(body, /42m 10s/);
+    assert.match(body, /Bot PRs held/);
+    assert.match(body, /action="\?\/release"/);
+    assert.match(body, /name="runId" value="4821"/);
+    assert.match(body, /Run now/);
+    assert.match(body, /was no longer held:[\s\S]*?#4820[\s\S]*?View run #4822/);
+    assert.match(body, /href="\/runs\/4822"/);
+    assert.equal((body.match(/Run now/g) ?? []).length, 1);
+  });
+
+  it("releases a held run inline on /runs and returns 409 on conflict", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { RunState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const run = {
+      id: 4820n,
+      projectId: 7n,
+      refName: "refs/pull/12/head",
+      headSha: "b".repeat(40),
+      state: RunState.HELD,
+    };
+    let startedRunId = run.id;
+    const respond =
+      (/** @type {() => unknown} */ make) =>
+      (/** @type {unknown[]} */ ...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, make());
+      };
+    t.mock.method(
+      control(),
+      "getRun",
+      respond(() => ({ run })),
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      respond(() => ({ projects: [{ id: 7n, slug: "garimpo", defaultLabels: [] }] })),
+    );
+    const triggerRpc = t.mock.method(
+      control(),
+      "triggerRun",
+      respond(() => ({ run: { id: startedRunId } })),
+    );
+    const submit = (/** @type {string} */ body) =>
+      actions.release({
+        request: new Request("http://localhost/runs?/release", {
+          method: "POST",
+          body: new URLSearchParams(body),
+        }),
+      });
+
+    assert.equal((await submit("runId=bad")).status, 400);
+    assert.equal(triggerRpc.mock.callCount(), 0);
+
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "released", runId: "4820" },
+    });
+    startedRunId = 4822n;
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "started_another", runId: "4820", startedRunId: "4822" },
+    });
+    assert.equal(triggerRpc.mock.callCount(), 2);
+
+    run.state = RunState.RUNNING;
+    const conflict = await submit("runId=4820");
+    assert.equal(conflict.status, 409);
+    assert.equal(triggerRpc.mock.callCount(), 2);
+  });
+
+  it("counts held runs past the recent runs and keeps those when the count fails", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Run, RunPriority, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const makeRun = (/** @type {number} */ id, /** @type {number} */ state) =>
+      Run.create({
+        id: BigInt(id),
+        projectId: 7n,
+        version: 1n,
+        priority: RunPriority.LOW,
+        triggerEvent: RunTriggerEvent.PULL_REQUEST,
+        refName: "refs/pull/12/head",
+        headSha: "b".repeat(40),
+        actor: "renovate[bot]",
+        state,
+      });
+    let heldFails = false;
+    t.mock.method(control(), "listRuns", (/** @type {any[]} */ ...args) => {
+      const reply = args.at(-1);
+      if (args[0].state !== RunState.HELD) {
+        reply(null, { runs: [makeRun(100, RunState.SUCCEEDED)] });
+      } else if (heldFails) {
+        reply(new Error("held listing failed"));
+      } else {
+        const runs = Array.from({ length: 20 }, (_, index) => makeRun(50 - index, RunState.HELD));
+        reply(null, { runs });
+      }
+    });
+    const visit = () =>
+      load({
+        parent: async () => ({ project: { id: "7", publicId: "", slug: "garimpo" } }),
+        url: new URL("http://localhost/projects/garimpo"),
+      });
+
+    const counted = await visit();
+    assert.deepEqual(counted.heldRuns, { count: 20, hasMore: false });
+    assert.equal(counted.heldRunsProblem, null);
+
+    heldFails = true;
+    const failed = await visit();
+    assert.equal(failed.heldRuns, null);
+    assert.ok(failed.heldRunsProblem);
+    assert.equal(failed.runsProblem, null);
+    assert.equal(failed.recentRuns.length, 1);
   });
 
   it("renders a clear empty state when active metadata filters match zero runs", () => {
@@ -372,14 +727,17 @@ describe("runs list page", () => {
     });
 
     assert.match(body, /aria-label="State presets"/);
+    assert.doesNotMatch(body, /<select[^>]*name="state"/);
     assert.match(body, /<a[^>]*href="\/runs"[^>]*>[\s\S]*?All[\s\S]*?<\/a>/);
     assert.match(
       body,
       /<a[^>]*href="\/runs"[^>]*aria-current="page"[^>]*>[\s\S]*?Failed[\s\S]*?<\/a>/,
     );
-    assert.match(body, /<a[^>]*href="\/runs\?state=running"[^>]*>[\s\S]*?Running[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=pending"[^>]*>[\s\S]*?Pending[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=cancelled"[^>]*>[\s\S]*?Cancelled[\s\S]*?<\/a>/);
+    const presets = body.match(/<nav aria-label="State presets"[\s\S]*?<\/nav>/)?.[0] ?? "";
+    assert.equal(presets.match(/<a\b/g)?.length, runsLib.RUN_STATES.length + 1);
+    for (const state of runsLib.RUN_STATES.filter((state) => state !== "failed")) {
+      assert.match(presets, new RegExp(`<a[^>]*href="/runs\\?state=${state}"`), state);
+    }
 
     assert.match(
       body,
@@ -407,6 +765,165 @@ describe("runs list page", () => {
           "lorenzolfm[\\s\\S]*?</a>",
       ),
     );
+  });
+
+  it("renders held duration, em-dash waited/ran times, and inline release action", () => {
+    const heldRun = {
+      id: "1842",
+      projectId: "1",
+      trigger: "pull_request",
+      refName: "refs/heads/dependabot/cargo/tokio",
+      headSha: "9f3a2c10e4b10000000000000000000000000000",
+      actor: "dependabot[bot]",
+      state: "held",
+      priority: "low",
+      prSenderIsBot: true,
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 840,
+        waitingSeconds: 0,
+        runningSeconds: 0,
+        stateSince: null,
+        releasedAt: null,
+      },
+    };
+    const releasedRun = {
+      id: "1841",
+      projectId: "1",
+      trigger: "pull_request",
+      refName: "refs/heads/dependabot/cargo/serde",
+      headSha: "4c8d1f2a7e900000000000000000000000000000",
+      actor: "dependabot[bot]",
+      state: "succeeded",
+      priority: "normal",
+      prSenderIsBot: true,
+      cancelReason: null,
+      createdAt: "2026-12-13T09:00:00.000Z",
+      startedAt: "2026-12-13T09:05:00.000Z",
+      finishedAt: "2026-12-13T09:08:00.000Z",
+      activity: {
+        heldSeconds: 300,
+        waitingSeconds: 12,
+        runningSeconds: 171,
+        stateSince: null,
+        releasedAt: "2026-12-13T09:05:00.000Z",
+      },
+    };
+
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [heldRun, releasedRun],
+          projectSummaries: { 1: { slug: "acme/api", mode: "gate", holdBotPullRequests: true } },
+          projects: [{ id: "1", slug: "acme/api" }],
+          filters: {
+            projectId: null,
+            state: null,
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+
+    const rows = body.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/g) ?? [];
+    const heldRow = rows.find((row) => row.includes("#1842"));
+    const releasedRow = rows.find((row) => row.includes("#1841"));
+    assert.ok(heldRow, "expected held row #1842");
+    assert.ok(releasedRow, "expected previously held row #1841");
+
+    const heldCells = heldRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+    assert.equal(heldCells.length, 12);
+    assert.match(heldCells[8], /14m/);
+    assert.match(heldCells[9], /—/);
+    assert.doesNotMatch(heldCells[9], /\b0s\b/);
+    assert.match(heldCells[10], /—/);
+    assert.doesNotMatch(heldCells[10], /\b0s\b/);
+    assert.match(heldCells[11], /action="\?\/release"/);
+    assert.match(heldCells[11], /name="runId" value="1842"/);
+    assert.match(heldCells[11], /Run now/);
+
+    const releasedCells = releasedRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+    assert.equal(releasedCells.length, 12);
+    assert.match(releasedCells[8], /5m/);
+    assert.match(releasedCells[9], /12s/);
+    assert.match(releasedCells[10], /2m 51s/);
+    assert.doesNotMatch(releasedCells[11], /Run now/);
+  });
+
+  it("renders priority column badges, tooltips, bot indicator, and null fallback", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [
+            {
+              ...sampleRuns[0],
+              id: "418",
+              trigger: "push",
+              priority: "high",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "416",
+              trigger: "pull_request",
+              priority: "normal",
+              prSenderIsBot: false,
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "415",
+              trigger: "pull_request",
+              priority: "low",
+              prSenderIsBot: true,
+              actor: "dependabot[bot]",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[1],
+              id: "414",
+              priority: null,
+            },
+          ],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate" },
+            2: { slug: "lune", mode: "gate" },
+          },
+          projects: [
+            { id: "1", slug: "garimpo" },
+            { id: "2", slug: "lune" },
+          ],
+          filters: {
+            projectId: null,
+            state: null,
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+
+    assert.match(body, /<th[^>]*>[\s\S]*?priority[\s\S]*?<\/th>/);
+    assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
+    assert.match(body, /title="normal priority \(human sender\)"[^>]*>[\s\S]*?Normal/);
+    assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
+    assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
   });
 });
 
@@ -477,7 +994,6 @@ describe("run detail page", () => {
     ) =>
       runsLib.runPriorityLabel({
         ...baseRun,
-        supersededByRunId: null,
         trigger: "pull_request",
         priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
         prSenderIsBot,
@@ -491,7 +1007,6 @@ describe("run detail page", () => {
     assert.equal(
       runsLib.runPriorityLabel({
         ...baseRun,
-        supersededByRunId: null,
         trigger: "pull_request",
         priority: "normal",
         prSenderIsBot: true,
@@ -578,14 +1093,14 @@ describe("run detail page", () => {
     assert.match(body, /homelab-nix-01/);
     assert.match(body, /worker #99/);
     assert.match(body, /Rerun job/);
-    for (const label of ["Rerun job", "Rerun failed jobs"]) {
-      const button = body
-        .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
-        ?.find((markup) => markup.includes(label));
-      assert.ok(button, `missing button ${label}`);
-      assert.match(button, /\bbg-status-warning-bg\b/);
-      assert.doesNotMatch(button, /\bbg-surface-subtle\b/);
-    }
+    const buttons = body.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    const rerunJobButton = buttons.find((markup) => markup.includes("Rerun job"));
+    assert.ok(rerunJobButton, "missing button Rerun job");
+    assert.match(rerunJobButton, /\bbg-surface-subtle\b/);
+    const rerunFailedButton = buttons.find((markup) => markup.includes("Rerun failed jobs"));
+    assert.ok(rerunFailedButton, "missing button Rerun failed jobs");
+    assert.match(rerunFailedButton, /\bbg-status-warning-bg\b/);
+    assert.doesNotMatch(rerunFailedButton, /\bbg-surface-subtle\b/);
     assert.match(body, /value="501"/);
     assert.doesNotMatch(body, /value="502"/);
     assert.match(body, /cannot rerun job while a dependency is failed or cancelled/);

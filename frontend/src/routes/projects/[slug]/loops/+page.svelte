@@ -19,16 +19,19 @@
     CONTEXT_KINDS,
     LOOP_CADENCES,
     LOOP_NAME_MAX_LENGTH,
-    TRUSTWORTHY_TESTS,
+    OWN_LOOP,
+    WRITABLE_CONTEXT_KINDS,
     labelOf,
+    templatesByArea,
     usageText,
-    type ContextKindName,
+    type WritableContextKindName,
   } from "$lib/loops";
   import type { PageProps } from "./$types";
 
   let { data, form, params }: PageProps = $props();
-  let kind = $state<ContextKindName>("link");
+  let kind = $state<WritableContextKindName>("link");
   let adding = $state(false);
+  const areas = $derived(templatesByArea(data.templates));
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 </script>
@@ -90,12 +93,63 @@
         {/each}
       </ul>
     {/if}
-    <details class="rounded-card border border-border-subtle p-5" open={data.loops.length === 0}>
-      <summary class="cursor-pointer font-medium">New loop</summary>
-      <div class="mt-5">
-        <LoopForm action="?/create" settings={TRUSTWORTHY_TESTS} submitLabel="Create loop" />
-      </div>
-    </details>
+  </section>
+
+  <section aria-labelledby="new-loop" class="space-y-4">
+    <SectionHeading id="new-loop" title="New loop" />
+    {#if data.chosen}
+      {@const { slug, template, settings } = data.chosen}
+      <SurfaceCard class="space-y-5">
+        <div class="space-y-1">
+          <h3 class="font-semibold">{template ? template.settings.name : "Your own loop"}</h3>
+          <p class="text-sm text-fg-secondary">
+            {template ? template.purpose : "Ask your own question. The agent looks for answers."}
+            <a class={link} href={`/projects/${params.slug}/loops#new-loop`}>All templates</a>
+          </p>
+          {#if template && template.pages !== "unused" && template.pages !== "optional"}
+            <p class="text-sm text-fg-secondary">It needs an analyst runner with a browser.</p>
+          {/if}
+        </div>
+        {#if template}
+          <details class="text-sm text-fg-secondary">
+            <summary class="cursor-pointer py-1">What each suggestion must show</summary>
+            <p class="mt-1 max-w-3xl">{template.evidence}</p>
+          </details>
+        {/if}
+        {#key slug}
+          <LoopForm
+            action={`?/create&template=${encodeURIComponent(slug)}`}
+            {settings}
+            pages={template?.pages ?? null}
+            submitLabel="Create loop"
+          />
+        {/key}
+      </SurfaceCard>
+    {:else}
+      <p class="text-sm text-fg-secondary">
+        Start from a template and change what you like, or
+        <a class={link} href={`?template=${OWN_LOOP}#new-loop`}>write your own loop</a>.
+      </p>
+      {#each areas as area (area.id)}
+        <section aria-labelledby={`area-${area.id}`} class="space-y-3">
+          <h3 id={`area-${area.id}`} class="text-sm font-semibold">{area.label}</h3>
+          <ul class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {#each area.templates as template (template.slug)}
+              <li>
+                <a
+                  href={`?template=${encodeURIComponent(template.slug)}#new-loop`}
+                  class="surface-card block h-full space-y-1 rounded-control border
+                         border-border-subtle p-4 transition-colors hover:border-border-strong"
+                >
+                  <span class="block font-medium">{template.settings.name}</span>
+                  <span class="block text-sm text-fg-secondary">{template.purpose}</span>
+                </a>
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/each}
+    {/if}
   </section>
 
   <section aria-labelledby="context" class="space-y-4">
@@ -165,7 +219,7 @@
       >
         <div class="grid gap-4 sm:grid-cols-[12rem_1fr]">
           <SelectInput name="kind" label="Kind" bind:value={kind}>
-            {#each CONTEXT_KINDS as choice (choice.id)}
+            {#each WRITABLE_CONTEXT_KINDS as choice (choice.id)}
               <option value={choice.id}>{choice.label}</option>
             {/each}
           </SelectInput>

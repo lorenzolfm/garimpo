@@ -72,6 +72,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 
     let unauth_hb = worker_client
         .heartbeat(crate::proto::HeartbeatRequest {
+            build: None,
             owner_budget: None,
             hardware: Some(crate::proto::WorkerHardware {
                 cpu_cores: 8,
@@ -99,9 +100,10 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .unwrap_err();
     assert_eq!(unauth_hb.code(), tonic::Code::Unauthenticated);
 
-    let hb = worker_client
-        .heartbeat(bearer_request(
+    let beat = |build: &str| {
+        bearer_request(
             crate::proto::HeartbeatRequest {
+                build: Some(build.to_owned()),
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
@@ -126,11 +128,17 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 supports_budget_leasing: false,
             },
             &bearer,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
+        )
+    };
+    let hb = worker_client.heartbeat(beat("siqjsnab0mxz")).await.unwrap().into_inner();
     assert!(!hb.drain_requested);
+    let malformed = worker_client.heartbeat(beat("not a build")).await.unwrap_err();
+    assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
+    let (client, connection) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    drop(tokio::spawn(connection));
+    let stored = client.query_one("SELECT build::text FROM workers", &[]).await.unwrap();
+    assert_eq!(stored.get::<_, Option<String>>(0).as_deref(), Some("siqjsnab0mxz"));
 
     let project = control
         .upsert_project(crate::proto::UpsertProjectRequest {
@@ -534,6 +542,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let revoked_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
@@ -2471,6 +2480,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     let mut root_client = worker_client.clone();
     let mut released = async || {
         let request = crate::proto::HeartbeatRequest {
+            build: None,
             owner_budget: None,
             hardware: worker.hardware,
             capabilities: worker.capabilities,
@@ -2705,6 +2715,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     let make_hb = |blocked_ci_slots: u32, blocked_ci_slots_by: Option<&str>| {
         bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
@@ -3360,6 +3371,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
@@ -3732,6 +3744,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     let invalid_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
@@ -3768,6 +3781,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
@@ -3879,6 +3893,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
@@ -4184,6 +4199,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
             worker_client
                 .heartbeat(bearer_request(
                     crate::proto::HeartbeatRequest {
+                        build: None,
                         owner_budget: None,
                         hardware: Some(crate::proto::WorkerHardware {
                             cpu_cores: 8,
@@ -4874,6 +4890,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
@@ -4905,6 +4922,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
@@ -5468,6 +5486,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_without_headroom = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
@@ -5505,6 +5524,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
@@ -5702,6 +5722,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_after_rollback = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,

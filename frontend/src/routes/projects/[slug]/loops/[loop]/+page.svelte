@@ -31,6 +31,7 @@
   let { data, form, params }: PageProps = $props();
   let asking = $state(false);
 
+  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
   const loop = $derived(data.loop);
   const board = $derived(boardOf(data.suggestions));
   const blocker = $derived(runBlocker(loop));
@@ -68,6 +69,28 @@
         <p class="text-xs text-fg-secondary">
           {labelOf(LOOP_CADENCES, loop.settings.cadence)} · Last 7 days: {usageText(loop)}
         </p>
+        {#if data.template}
+          <p class="text-xs text-fg-secondary">Template: {data.template.settings.name}</p>
+        {/if}
+        {#if loop.settings.pageUrl}
+          <p class="text-sm">
+            Redesigns
+            <a class={[link, "wrap-anywhere"]} href={loop.settings.pageUrl} rel="noreferrer"
+              >{loop.settings.pageUrl}</a
+            >
+          </p>
+        {/if}
+        {#if loop.settings.tour.length > 0}
+          <p class="text-sm">Visits these pages:</p>
+          <ul class="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+            {#each loop.settings.tour as page (page.url)}
+              <li class="wrap-anywhere">
+                <a class={link} href={page.url} rel="noreferrer">{page.label}</a>
+                {#if page.isCompetitor}<span class="text-fg-secondary">(competitor)</span>{/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
       </div>
       <div class="flex flex-wrap gap-2">
         <form
@@ -136,7 +159,7 @@
                   {@const badge = suggestionBadge(suggestion.state)}
                   <li>
                     <a
-                      href={`/suggestions/${suggestion.publicId}`}
+                      href={`/inbox/suggestion/${suggestion.publicId}`}
                       class="surface-card block space-y-2 rounded-control border
                              border-border-subtle p-4 transition-colors hover:border-border-strong"
                     >
@@ -211,7 +234,12 @@
     <summary class="cursor-pointer font-medium">Settings</summary>
     <div class="mt-5">
       {#key loop.publicId}
-        <LoopForm action="?/save" settings={loop.settings} submitLabel="Save" />
+        <LoopForm
+          action="?/save"
+          settings={loop.settings}
+          pages={data.template?.pages ?? null}
+          submitLabel="Save"
+        />
       {/key}
     </div>
   </details>

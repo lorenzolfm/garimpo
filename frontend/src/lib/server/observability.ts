@@ -7,7 +7,6 @@ import {
   type ProjectObservability,
   type ProjectProbe,
 } from "$lib/proto/garimpo/v1/observability";
-import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
   OBSERVABILITY_SERVICE_NAMES_MAX,
   OBSERVABILITY_WINDOW_SECONDS_MAX,
@@ -39,10 +38,7 @@ import {
   unary,
 } from "$lib/server/grpc";
 import { feedTypeFromProto } from "$lib/server/data-sources";
-
-function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
-}
+import { iso } from "$lib/server/proto";
 
 export function probeKindFromProto(kind: ProjectProbeKind): ProjectProbeKindName {
   switch (kind) {
@@ -129,7 +125,7 @@ export function severityFromProto(severity: ProjectProbeSeverity): ProjectProbeS
   }
 }
 
-function severityToProto(severity: ProjectProbeSeverityName): ProjectProbeSeverity {
+export function severityToProto(severity: ProjectProbeSeverityName): ProjectProbeSeverity {
   switch (severity) {
     case "info":
       return ProjectProbeSeverity.INFO;
@@ -155,6 +151,12 @@ export function thresholdFromProto(
     comparator: comparatorFromProto(threshold.comparator),
     value: threshold.value,
   };
+}
+
+export function thresholdToProto(threshold: ProbeThresholdView | null): ProbeThreshold | undefined {
+  return threshold === null
+    ? undefined
+    : { comparator: comparatorToProto(threshold.comparator), value: threshold.value };
 }
 
 export function observabilityView(raw: ProjectObservability): ProjectObservabilityView {
@@ -325,12 +327,7 @@ export async function upsertProjectProbe(
       kind: probeKindToProto(input.kind),
       feedPublicId: input.feedPublicId,
       query: input.query.trim(),
-      threshold: input.threshold
-        ? {
-            comparator: comparatorToProto(input.threshold.comparator),
-            value: input.threshold.value,
-          }
-        : undefined,
+      threshold: thresholdToProto(input.threshold),
       windowSeconds: input.windowSeconds,
       severity: severityToProto(input.severity),
       enabled: input.enabled,

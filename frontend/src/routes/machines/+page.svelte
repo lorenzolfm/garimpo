@@ -12,45 +12,67 @@
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
-    Select,
+    SectionHeading,
+    SegmentedToggle,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TabList,
     TextInput,
     type DataTableColumns,
+    type SegmentedToggleOption,
   } from "$lib/components/ui";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
-    DEFAULT_WORKER_SERVER_URL,
     CODE_PROJECTS_INPUT_MAX,
     CODE_RULE_DEFAULT,
+    DEFAULT_WORKER_SERVER_URL,
+    DEPLOY_WORKER_LABEL,
     LABELS_INPUT_MAX,
     MACOS_ALWAYS_ON_AC_COMMANDS,
     MACOS_ALWAYS_ON_ALL_COMMANDS,
     MACOS_ALWAYS_ON_CLAMSHELL_COMMAND,
     MACOS_ALWAYS_ON_VERIFY_COMMANDS,
     PAIRING_TTL_DEFAULT,
+    PUBLISHER_EXAMPLE_KEY_NAME,
+    PUBLISHER_EXAMPLE_MACHINE_NAME,
     WORKER_NAME_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
+    applyDeployLabel,
+    buildPublisherDaemonConfig,
+    buildPublisherKeygenCommands,
+    buildPublisherPublishCommand,
+    buildPublisherRegisterCommand,
+    buildPublisherRevokeCommand,
+    buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
     formatBlockedCiSlots,
+    formatBytes,
     formatCodeRule,
     formatExpiryCountdown,
     formatMib,
+    formatPublicKeyPreview,
     formatRelativeTime,
+    formatWorkerBatchLane,
     formatWorkerBudget,
+    formatWorkerGateLabel,
     formatWorkerHeadroom,
+    hasDeployLabel,
     isHttpsServerUrl,
     isPairingTokenExpired,
+    isRefuseAllCodeRule,
     nextRevokeFocusTargetId,
+    pairingWorkerMode,
     parseWorkerServerUrl,
+    summarizeCacheMachines,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
     type OnboardingPreset,
     type PairingTokenView,
+    type PairingWorkerMode,
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
@@ -59,14 +81,25 @@
   const REFRESH_MS = 5_000;
 
   const machineColumns: DataTableColumns = [
+    { label: "Machine" },
+    { label: "Status" },
+    { label: "Capacity" },
+    { label: "Labels" },
+    { label: "Heartbeat", align: "right" },
+    { label: "Actions", align: "right" },
+  ];
+
+  const publisherColumns: DataTableColumns = [
     { label: "Machine", class: "whitespace-nowrap" },
     { label: "Status", class: "whitespace-nowrap" },
-    { label: "Headroom", class: "whitespace-nowrap" },
-    { label: "Hardware", class: "whitespace-nowrap" },
-    { label: "Slots", class: "whitespace-nowrap" },
-    { label: "Labels", class: "whitespace-nowrap" },
-    { label: "Heartbeat", class: "whitespace-nowrap" },
-    { label: "Actions", align: "right", class: "whitespace-nowrap" },
+    { label: "Signing key", class: "whitespace-nowrap" },
+    { label: "Registered", class: "whitespace-nowrap" },
+    { label: "CLI commands", align: "right", class: "whitespace-nowrap" },
+  ];
+
+  const pairingModeOptions: readonly SegmentedToggleOption<PairingWorkerMode>[] = [
+    { value: "standard", label: "Standard worker" },
+    { value: "deploy", label: "Deploy worker (secrets)" },
   ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
@@ -168,7 +201,18 @@
   let pairMachineName = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
   );
-  let pairLabels = $state(untrack(() => (failure?.action === "pair" ? failure.values.labels : "")));
+  let pairLabels = $state(
+    untrack(() => {
+      if (failure?.action === "pair") {
+        return failure.values.labels;
+      }
+      if (form?.action === "pair" && form.ok) {
+        return nextPairLabels(form.pairing);
+      }
+      return data.controls?.preset === "deploy" ? DEPLOY_WORKER_LABEL : "";
+    }),
+  );
+  const pairingMode = $derived(pairingWorkerMode(pairLabels));
   let pairCodeRule = $state<string>(
     untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
   );
@@ -195,9 +239,25 @@
       };
   let pending = $state<Pending | null>(null);
   let now = $state<Date | null>(null);
+  let expandedDetails = $state<Record<string, boolean>>({});
+
+  function toggleDetails(workerId: string) {
+    expandedDetails[workerId] = !expandedDetails[workerId];
+  }
 
   const fleet = $derived(summarizeFleet(data.workers));
+  const publisherKeygenCommand = buildPublisherKeygenCommands(PUBLISHER_EXAMPLE_KEY_NAME);
+  const publisherDaemonConfig = buildPublisherDaemonConfig(PUBLISHER_EXAMPLE_KEY_NAME);
+  const publisherRegisterCommand = buildPublisherRegisterCommand(
+    PUBLISHER_EXAMPLE_MACHINE_NAME,
+    PUBLISHER_EXAMPLE_KEY_NAME,
+  );
   const parsedServerUrl = $derived(parseWorkerServerUrl(serverUrl));
+  const publisherSetupPublishCommand = $derived(
+    parsedServerUrl.ok
+      ? buildPublisherPublishCommand(PUBLISHER_EXAMPLE_MACHINE_NAME, parsedServerUrl.value)
+      : null,
+  );
   const serverUrlUsesHttps = $derived(isHttpsServerUrl(serverUrl));
 
   const activeRow = $derived(
@@ -230,6 +290,14 @@
     }
   }
 
+  function nextPairLabels(issued: PairingTokenView): string {
+    return hasDeployLabel(issued.labels) ? DEPLOY_WORKER_LABEL : "";
+  }
+
+  function handlePairingModeChange(mode: PairingWorkerMode) {
+    pairLabels = applyDeployLabel(pairLabels, mode === "deploy");
+  }
+
   function cancelActiveRow() {
     const targetId = row ? `${row.kind}-btn-${row.id}` : null;
     row = null;
@@ -253,8 +321,9 @@
     cancelActiveRow();
   }
 
-  function mintFreshToken(machineName: string) {
-    pairMachineName = machineName;
+  function mintFreshToken(issued: PairingTokenView) {
+    pairMachineName = issued.machineName;
+    pairLabels = issued.labels.join(", ");
     if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
@@ -332,8 +401,11 @@
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
+              if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
+                setupPlatform = "cli";
+              }
               pairMachineName = "";
-              pairLabels = "";
+              pairLabels = nextPairLabels(result.data.pairing);
               pairCodeRule = CODE_RULE_DEFAULT.kind;
               pairCodeProjects = "";
               pairTtl = PAIRING_TTL_DEFAULT;
@@ -414,11 +486,6 @@
     return () => clearInterval(timer);
   });
 
-  const copyButtonClass =
-    "inline-flex items-center justify-center rounded-control border border-border-default " +
-    "bg-surface-subtle px-3 py-1.5 font-mono text-xs font-medium text-fg-primary " +
-    "transition-colors hover:border-border-strong hover:bg-surface-elevated";
-
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
   const inlineCodeClass = "font-mono text-fg-primary";
 </script>
@@ -469,8 +536,17 @@
   {#if pairingPanelOpen}
     <section id="pairing-panel" aria-label="Create pairing token">
       <SurfaceCard as="div" padding="sm" class="space-y-4">
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-3">
           <h2 class="text-sm font-semibold text-fg-primary">Create pairing token</h2>
+          <SegmentedToggle
+            label="Worker mode"
+            hideLabel
+            tone="accent"
+            options={pairingModeOptions}
+            value={pairingMode}
+            disabled={pending?.action === "pair"}
+            onchange={handlePairingModeChange}
+          />
         </div>
 
         <form
@@ -479,7 +555,7 @@
           class="grid grid-cols-1 items-end gap-3 md:grid-cols-12"
           use:enhance={submit({ action: "pair" })}
         >
-          <div class="space-y-1.5 md:col-span-4">
+          <div class="space-y-1.5 md:col-span-5">
             <label
               for="machine-name"
               class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
@@ -493,14 +569,14 @@
               size="sm"
               mono
               required
-              placeholder="homelab-3"
+              placeholder={pairingMode === "deploy" ? "deploy-linux-1" : "homelab-3"}
               maxlength={WORKER_NAME_SIZE_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairMachineName}
             />
           </div>
 
-          <div class="space-y-1.5 md:col-span-4">
+          <div class="space-y-1.5 md:col-span-5">
             <label
               for="machine-labels"
               class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
@@ -513,7 +589,7 @@
               type="text"
               size="sm"
               mono
-              placeholder="homelab, nix"
+              placeholder={pairingMode === "deploy" ? "deploy, nix" : "homelab, nix"}
               maxlength={LABELS_INPUT_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairLabels}
@@ -527,21 +603,60 @@
             >
               TTL
             </label>
-            <Select
+            <SelectInput
               id="token-ttl"
               name="ttl"
               size="sm"
               disabled={pending?.action === "pair"}
               bind:value={pairTtl}
-              class="font-mono"
             >
               <option value="15m">15m</option>
               <option value="1h">1h</option>
               <option value="24h">24h</option>
-            </Select>
+            </SelectInput>
           </div>
 
-          <div class="md:col-span-2">
+          <div class="space-y-1.5 md:col-span-4">
+            <label
+              for="machine-code-rule"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Accepts
+            </label>
+            <SelectInput
+              id="machine-code-rule"
+              name="codeRule"
+              size="sm"
+              disabled={pending?.action === "pair"}
+              bind:value={pairCodeRule}
+            >
+              {@render codeRuleOptions()}
+            </SelectInput>
+          </div>
+
+          {#if pairCodeRule === "named-projects"}
+            <div class="space-y-1.5 md:col-span-6">
+              <label
+                for="machine-code-projects"
+                class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+              >
+                Accepted projects
+              </label>
+              <TextInput
+                id="machine-code-projects"
+                name="codeProjects"
+                type="text"
+                size="sm"
+                mono
+                placeholder="blank accepts nothing"
+                maxlength={CODE_PROJECTS_INPUT_MAX}
+                disabled={pending?.action === "pair"}
+                bind:value={pairCodeProjects}
+              />
+            </div>
+          {/if}
+
+          <div class={["md:col-span-2", pairCodeRule !== "named-projects" && "md:col-start-11"]}>
             <Button
               type="submit"
               variant="primary"
@@ -553,46 +668,22 @@
               {pending?.action === "pair" ? "Creating…" : "Create token"}
             </Button>
           </div>
-
-          <div class="space-y-1.5 md:col-span-4">
-            <label
-              for="machine-code-rule"
-              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-            >
-              Accepts
-            </label>
-            <Select
-              id="machine-code-rule"
-              name="codeRule"
-              size="sm"
-              disabled={pending?.action === "pair"}
-              bind:value={pairCodeRule}
-              class="font-mono"
-            >
-              {@render codeRuleOptions()}
-            </Select>
-          </div>
-
-          <div class="space-y-1.5 md:col-span-6">
-            <label
-              for="machine-code-projects"
-              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-            >
-              Accepted projects
-            </label>
-            <TextInput
-              id="machine-code-projects"
-              name="codeProjects"
-              type="text"
-              size="sm"
-              mono
-              placeholder="blank accepts nothing"
-              maxlength={CODE_PROJECTS_INPUT_MAX}
-              disabled={pending?.action === "pair"}
-              bind:value={pairCodeProjects}
-            />
-          </div>
         </form>
+
+        {#if pairCodeRule === "named-projects" && pairCodeProjects.trim() === ""}
+          <AlertBanner tone="warning">
+            Leaving Accepted projects blank pairs a worker that accepts nothing yet. Enter project
+            slugs or choose another rule before minting.
+          </AlertBanner>
+        {/if}
+
+        {#if pairingMode === "deploy"}
+          <AlertBanner tone="warning">
+            Deploy workers run only secret-bearing steps on Linux and are isolated from ordinary
+            jobs. Pass <code class={inlineCodeClass}>--label deploy</code> on every start and keep
+            <code class={inlineCodeClass}>services.garimpo-worker.caches</code> empty.
+          </AlertBanner>
+        {/if}
 
         {#if failure?.action === "pair"}
           <AlertBanner tone="error">{failure.problem}</AlertBanner>
@@ -600,10 +691,21 @@
 
         {#if pairingToken}
           {@const issued = pairingToken}
+          {@const issuedHasDeploy = hasDeployLabel(issued.labels)}
+          {@const setupPlatformItems = issuedHasDeploy
+            ? WORKER_SETUP_PLATFORMS.map((platform) =>
+                platform.id === "darwin" ? { ...platform, warning: true } : platform,
+              )
+            : WORKER_SETUP_PLATFORMS}
           {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
           {@const setupSnippets = parsedServerUrl.ok
-            ? buildWorkerSetupSnippets(issued.machineName, parsedServerUrl.value, onboardingPreset)
+            ? buildWorkerSetupSnippets(
+                issued.machineName,
+                parsedServerUrl.value,
+                onboardingPreset,
+                issued.labels,
+              )
             : null}
           <div
             role="group"
@@ -656,7 +758,7 @@
                     variant="primary"
                     size="sm"
                     disabled={pending !== null}
-                    onclick={() => mintFreshToken(issued.machineName)}
+                    onclick={() => mintFreshToken(issued)}
                     class="font-mono"
                   >
                     Mint fresh token
@@ -673,7 +775,9 @@
                     now = new Date();
                     return !isPairingTokenExpired(issued.expiresAt, now);
                   }}
-                  class={copyButtonClass}
+                  variant="secondary"
+                  size="sm"
+                  class="font-mono"
                 />
                 <Button
                   type="submit"
@@ -716,16 +820,15 @@
                   >
                     Role preset
                   </label>
-                  <Select
+                  <SelectInput
                     id="onboarding-preset"
                     name="onboardingPreset"
                     size="sm"
                     bind:value={onboardingPreset}
-                    class="font-mono"
                   >
                     <option value="dedicated">dedicated</option>
                     <option value="workstation">workstation</option>
-                  </Select>
+                  </SelectInput>
                 </div>
               </div>
 
@@ -749,7 +852,7 @@
 
               <TabList
                 label="Worker setup platform"
-                items={WORKER_SETUP_PLATFORMS}
+                items={setupPlatformItems}
                 bind:value={setupPlatform}
                 tabIdPrefix="setup-tab"
                 panelIdPrefix="setup-panel"
@@ -780,7 +883,9 @@
                         label="Copy command"
                         statusMessage="CLI command copied"
                         errorMessage="Could not copy CLI command"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     {/if}
                   </div>
@@ -822,7 +927,9 @@
                       label="Copy sops command"
                       statusMessage="sops command copied"
                       errorMessage="Could not copy sops command"
-                      class={copyButtonClass}
+                      variant="secondary"
+                      size="sm"
+                      class="font-mono"
                     />
                   </div>
                   <pre
@@ -841,7 +948,9 @@
                         label="Copy NixOS config"
                         statusMessage="NixOS config copied"
                         errorMessage="Could not copy NixOS config"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     {/if}
                   </div>
@@ -872,6 +981,14 @@
                 hidden={setupPlatform !== "darwin"}
                 class="space-y-3"
               >
+                {#if issuedHasDeploy}
+                  <AlertBanner tone="warning" title="macOS workers fail secret-bearing steps">
+                    Secret-bearing steps require Linux for leftover-process cleanup and fail on
+                    macOS (<code class={inlineCodeClass}>nix-darwin</code>) workers. Use the Linux
+                    CLI or NixOS setup tab for a
+                    <code class={inlineCodeClass}>--label deploy</code> worker.
+                  </AlertBanner>
+                {/if}
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.darwinModules.garimpo-worker</code
@@ -894,7 +1011,9 @@
                         label="Copy macOS config"
                         statusMessage="macOS config copied"
                         errorMessage="Could not copy macOS config"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     {/if}
                   </div>
@@ -941,7 +1060,9 @@
                         label="Copy checklist commands"
                         statusMessage="Always-on MacBook commands copied"
                         errorMessage="Could not copy checklist commands"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     </div>
                     <div class="space-y-1">
@@ -1045,23 +1166,31 @@
   {:else}
     <section aria-label="Fleet capacity summary">
       <SurfaceCard as="div" padding="sm">
-        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Online</dt>
             <dd
               class={[
-                "font-mono text-sm font-semibold",
+                "font-mono text-sm font-semibold tabular-nums",
                 fleet.online > 0 ? "text-status-ok-text" : "text-fg-primary",
               ]}
             >
               {fleet.online}
+              <span
+                class={[
+                  "ml-1.5 text-[11px] font-normal",
+                  fleet.deployWorkers > 0 ? "text-fg-secondary" : "text-status-warning-text",
+                ]}
+              >
+                ({fleet.deployWorkers} deploy)
+              </span>
             </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Gated</dt>
             <dd
               class={[
-                "font-mono text-sm font-semibold",
+                "font-mono text-sm font-semibold tabular-nums",
                 fleet.gated > 0 ? "text-status-warning-text" : "text-fg-primary",
               ]}
             >
@@ -1074,7 +1203,7 @@
             </dt>
             <dd
               class={[
-                "font-mono text-sm font-semibold",
+                "font-mono text-sm font-semibold tabular-nums",
                 fleet.draining > 0 ? "text-status-warning-text" : "text-fg-primary",
               ]}
             >
@@ -1083,32 +1212,29 @@
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Paused</dt>
-            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.paused}</dd>
+            <dd class="font-mono text-sm font-semibold tabular-nums text-fg-primary">
+              {fleet.paused}
+            </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
               Offline
             </dt>
-            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.offline}</dd>
-          </div>
-          <div class="space-y-0.5">
-            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
-              Ready slots
-            </dt>
-            <dd
-              class={[
-                "font-mono text-sm font-semibold",
-                fleet.readySlots > 0 ? "text-status-ok-text" : "text-fg-primary",
-              ]}
-            >
-              {fleet.readySlots}
+            <dd class="font-mono text-sm font-semibold tabular-nums text-fg-primary">
+              {fleet.offline}
             </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
-              Total slots
+              Ready / total slots
             </dt>
-            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.totalSlots}</dd>
+            <dd class="font-mono text-sm font-semibold tabular-nums text-fg-primary">
+              <span class={fleet.readySlots > 0 ? "text-status-ok-text" : "text-fg-primary"}>
+                {fleet.readySlots}
+              </span>
+              <span class="text-fg-muted"> / </span>
+              <span>{fleet.totalSlots}</span>
+            </dd>
           </div>
         </dl>
       </SurfaceCard>
@@ -1119,19 +1245,22 @@
         {@const isEditing = activeRow?.kind === "edit" && activeRow.id === worker.id}
         {@const isConfirmingDrain = activeRow?.kind === "drain" && activeRow.id === worker.id}
         {@const isConfirmingRevoke = activeRow?.kind === "revoke" && activeRow.id === worker.id}
+        {@const isDetailsOpen = Boolean(expandedDetails[worker.id])}
         {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
+        {@const isRefuseAll = !isRevoked && isRefuseAllCodeRule(worker.codeRule)}
         {@const heldSlots = formatBlockedCiSlots(worker)}
         {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
+        {@const batchLaneSummary = formatWorkerBatchLane(worker.batchLane)}
         {@const budgetSummary = formatWorkerBudget(worker)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
             "transition-colors hover:bg-surface-subtle",
-            isEditing && "bg-surface-elevated/40",
+            (isEditing || isDetailsOpen) && "bg-surface-elevated/40",
           ]}
         >
-          <td class="whitespace-nowrap px-3 py-3">
+          <td class="whitespace-nowrap px-3 py-3 align-top">
             <div
               class={[
                 "font-mono text-xs font-medium",
@@ -1145,7 +1274,7 @@
             </div>
           </td>
 
-          <td class="px-3 py-3">
+          <td class="px-3 py-3 align-top">
             <div class="inline-flex flex-wrap items-center gap-1.5">
               <StatusBadge
                 tone={workerStatusTone(worker.status)}
@@ -1164,21 +1293,21 @@
                   live={false}
                 />
               {/if}
+              {#if isRefuseAll}
+                <StatusBadge tone="warning" label="accepts nothing yet" size="sm" live={false} />
+              {/if}
             </div>
             {#if worker.gate}
-              <div class="mt-1 font-mono text-[11px] text-status-warning-text">
-                {worker.gate.reason}
-                {#if worker.gate.since}
-                  <span class="text-fg-muted">
-                    · since <Timestamp iso={worker.gate.since} />
-                  </span>
-                {/if}
+              <div class="mt-1 text-xs text-status-warning-text">
+                {formatWorkerGateLabel(worker.gate)}
               </div>
             {/if}
           </td>
-          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs">
+
+          <td class="px-3 py-3 align-top">
             <div
               class={[
+                "font-mono text-xs tabular-nums",
                 headroomSummary.stale
                   ? "text-status-warning-text"
                   : headroomSummary.known
@@ -1188,34 +1317,9 @@
             >
               {headroomSummary.primary}
             </div>
-            {#if headroomSummary.secondary}
-              <div class="text-[11px] text-fg-muted">
-                {headroomSummary.secondary}
-              </div>
-            {/if}
-          </td>
-          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
-            <div>
-              {worker.cpuCores}c · {formatMib(worker.memoryMib)} ·
-              {formatMib(worker.diskFreeMib)} free
+            <div class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-secondary">
+              {`${worker.maxConcurrency} ${worker.maxConcurrency === 1 ? "slot" : "slots"}`}
             </div>
-            {#if worker.capabilities.length > 0}
-              <div class="text-[11px] text-fg-muted">
-                {worker.capabilities.join(", ")}
-              </div>
-            {/if}
-          </td>
-
-          <td
-            class={[
-              "px-3 py-3 font-mono text-xs",
-              isRevoked ? "text-fg-secondary" : "text-fg-primary",
-            ]}
-          >
-            <div class="whitespace-nowrap">{worker.maxConcurrency}</div>
-            {#if budgetSummary}
-              <div class="mt-0.5 text-[11px] text-fg-muted">{budgetSummary}</div>
-            {/if}
             {#if heldSlots}
               <div class="mt-0.5 text-[11px]">
                 <a
@@ -1231,29 +1335,52 @@
             {/if}
           </td>
 
-          <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
+          <td class="px-3 py-3 align-top font-mono text-xs text-fg-secondary">
             {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
             {#if worker.codeRule}
-              <div class="mt-0.5 text-[11px] text-fg-muted">
+              <div
+                class={[
+                  "mt-0.5 text-[11px]",
+                  isRefuseAll ? "text-status-warning-text" : "text-fg-muted",
+                ]}
+              >
                 accepts {formatCodeRule(worker.codeRule)}
               </div>
             {/if}
           </td>
 
-          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
+          <td
+            class="whitespace-nowrap px-3 py-3 align-top text-right font-mono text-xs
+                   tabular-nums text-fg-secondary"
+          >
             {formatRelativeTime(worker.lastHeartbeatAt)}
             {#if worker.lastHeartbeatAt}
-              <div><Timestamp iso={worker.lastHeartbeatAt} /></div>
+              <div class="text-[11px] text-fg-muted">
+                <Timestamp iso={worker.lastHeartbeatAt} />
+              </div>
             {/if}
           </td>
 
-          <td class="whitespace-nowrap px-3 py-3 text-right">
-            {#if !canManage(worker)}
-              <span class="font-mono text-[11px] text-fg-muted"
-                >{isRevoked ? "Revoked" : "Unavailable"}</span
+          <td class="px-3 py-3 align-top text-right">
+            <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+              <Button
+                id={`details-btn-${worker.id}`}
+                type="button"
+                variant="secondary"
+                size="sm"
+                aria-expanded={isDetailsOpen}
+                aria-controls={`details-row-${worker.id}`}
+                aria-label={`${isDetailsOpen ? "Hide details" : "Show details"} for ${worker.name}`}
+                onclick={() => toggleDetails(worker.id)}
+                class="font-mono"
               >
-            {:else}
-              <div class="inline-flex items-center justify-end gap-2">
+                {isDetailsOpen ? "Hide details" : "Details"}
+              </Button>
+              {#if !canManage(worker)}
+                <span class="font-mono text-[11px] text-fg-muted"
+                  >{isRevoked ? "Revoked" : "Unavailable"}</span
+                >
+              {:else}
                 <form
                   method="POST"
                   action="?/togglePause"
@@ -1379,8 +1506,88 @@
                 >
                   {isConfirmingRevoke ? "Cancel" : "Revoke"}
                 </Button>
+              {/if}
+            </div>
+          </td>
+        </tr>
+
+        <tr id={`details-row-${worker.id}`} hidden={!isDetailsOpen} class="bg-surface-subtle/60">
+          <td colspan={machineColumns.length} class="px-4 py-3.5">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Gate details
+                </div>
+                {#if worker.gate}
+                  <div class="text-xs text-fg-primary">
+                    {formatWorkerGateLabel(worker.gate)}
+                    {#if worker.gate.since}
+                      <span class="text-fg-secondary">
+                        {" "}since <Timestamp iso={worker.gate.since} />
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="font-mono text-[11px] wrap-anywhere text-fg-secondary">
+                    {worker.gate.reason}
+                  </div>
+                {:else}
+                  <div class="text-xs text-fg-secondary">No active gate</div>
+                {/if}
               </div>
-            {/if}
+
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Disk and owner headroom
+                </div>
+                <div class="font-mono text-xs tabular-nums text-fg-primary">
+                  {headroomSummary.diskSummary ??
+                    (headroomSummary.stale ? "Headroom stale" : "No disk headroom reported")}
+                </div>
+                {#if headroomSummary.ownerSummary || headroomSummary.reportedSummary}
+                  <div class="text-xs text-fg-secondary">
+                    {[headroomSummary.ownerSummary, headroomSummary.reportedSummary]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </div>
+                {/if}
+              </div>
+
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Hardware and budget
+                </div>
+                <div class="font-mono text-xs tabular-nums text-fg-primary">
+                  {`${worker.cpuCores} ${worker.cpuCores === 1 ? "core" : "cores"}`},
+                  {formatMib(worker.memoryMib)} RAM, {formatMib(worker.diskFreeMib)} disk free
+                </div>
+                {#if budgetSummary}
+                  <div class="text-xs text-fg-secondary">{budgetSummary}</div>
+                {/if}
+                {#if batchLaneSummary}
+                  <div class="text-xs text-fg-secondary">{batchLaneSummary}</div>
+                {/if}
+              </div>
+
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Capabilities
+                </div>
+                {#if worker.capabilities.length > 0}
+                  <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {#each worker.capabilities as capability (capability)}
+                      <span
+                        class="rounded-control border border-border-default bg-surface px-2 py-0.5
+                               font-mono text-[11px] text-fg-primary"
+                      >
+                        {capability}
+                      </span>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="text-xs text-fg-secondary">None</div>
+                {/if}
+              </div>
+            </div>
           </td>
         </tr>
 
@@ -1530,30 +1737,31 @@
                       <label for={`edit-code-rule-${worker.id}`} class={editLabelClass}>
                         Accepts
                       </label>
-                      <Select
+                      <SelectInput
                         id={`edit-code-rule-${worker.id}`}
                         name="codeRule"
                         size="sm"
                         disabled={busy}
                         bind:value={row.codeRule}
-                        class="font-mono"
                       >
                         {@render codeRuleOptions()}
-                      </Select>
-                      <TextInput
-                        id={`edit-code-projects-${worker.id}`}
-                        name="codeProjects"
-                        type="text"
-                        size="sm"
-                        mono
-                        placeholder="blank accepts nothing"
-                        aria-label={`Projects that ${worker.name} accepts`}
-                        disabled={busy}
-                        maxlength={CODE_PROJECTS_INPUT_MAX}
-                        bind:value={row.codeProjects}
-                        aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
-                        class="max-w-64"
-                      />
+                      </SelectInput>
+                      {#if row.codeRule === "named-projects"}
+                        <TextInput
+                          id={`edit-code-projects-${worker.id}`}
+                          name="codeProjects"
+                          type="text"
+                          size="sm"
+                          mono
+                          placeholder="blank accepts nothing"
+                          aria-label={`Projects that ${worker.name} accepts`}
+                          disabled={busy}
+                          maxlength={CODE_PROJECTS_INPUT_MAX}
+                          bind:value={row.codeProjects}
+                          aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
+                          class="max-w-64"
+                        />
+                      {/if}
                     </div>
                   </div>
 
@@ -1610,4 +1818,357 @@
       {/each}
     </DataTable>
   {/if}
+
+  <section id="publishers" aria-labelledby="publishers-heading" class="space-y-3">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <SectionHeading id="publishers-heading" title="Trusted Nix build publishers" />
+      <p class="font-mono text-xs text-fg-secondary">Server-wide trust · Managed via CLI</p>
+    </div>
+
+    {#if data.cacheMachinesState.kind === "error"}
+      <AlertBanner tone="error">
+        Could not list Nix build publishers: {data.cacheMachinesState.problem}
+      </AlertBanner>
+    {:else}
+      {@const inventory = data.cacheMachinesState.inventory}
+      {@const publisherSummary = summarizeCacheMachines(inventory.machines)}
+      <section aria-label="Nix build publishers summary">
+        <SurfaceCard as="div" padding="sm">
+          <dl class="grid grid-cols-2 gap-3 tabular-nums sm:grid-cols-4">
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Active
+              </dt>
+              <dd
+                class={[
+                  "font-mono text-sm font-semibold",
+                  publisherSummary.active > 0 ? "text-status-ok-text" : "text-fg-primary",
+                ]}
+              >
+                {publisherSummary.active}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Revoked
+              </dt>
+              <dd
+                class={[
+                  "font-mono text-sm font-semibold",
+                  publisherSummary.revoked > 0 ? "text-status-error-text" : "text-fg-primary",
+                ]}
+              >
+                {publisherSummary.revoked}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Capacity
+              </dt>
+              <dd class="font-mono text-sm font-semibold text-fg-primary">
+                {inventory.machines.length} / {inventory.machinesMax}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Cache budget
+              </dt>
+              <dd class="font-mono text-sm font-semibold text-fg-primary">
+                {formatBytes(inventory.usedBytes)} / {formatBytes(inventory.maxBytes)}
+              </dd>
+            </div>
+          </dl>
+        </SurfaceCard>
+      </section>
+
+      {#if inventory.machines.length === 0}
+        <SurfaceCard as="div" padding="sm">
+          <p class="text-sm text-fg-secondary">
+            No trusted Nix build publishers registered yet. Generate a signing key on your
+            workstation and register it on the server with
+            <code class={inlineCodeClass}>garimpo admin cache machine add</code> below.
+          </p>
+        </SurfaceCard>
+      {:else}
+        <DataTable
+          caption="Trusted Nix build publishers"
+          columns={publisherColumns}
+          density="compact"
+        >
+          {#each inventory.machines as machine (machine.id)}
+            {@const active = machine.revokedAt === null}
+            <tr class="transition-colors hover:bg-surface-subtle">
+              <td class="whitespace-nowrap px-3 py-3">
+                <div
+                  class={[
+                    "font-mono text-xs font-medium",
+                    active ? "text-fg-primary" : "text-fg-secondary",
+                  ]}
+                >
+                  {machine.name}
+                </div>
+                <div class="font-mono text-[11px] text-fg-muted">{machine.keyName}</div>
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3">
+                <StatusBadge
+                  tone={active ? "ok" : "error"}
+                  label={active ? "active" : "revoked"}
+                  size="sm"
+                  live={false}
+                />
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3">
+                <div class="inline-flex items-center gap-2">
+                  <code
+                    title={machine.publicKey}
+                    class={[
+                      "rounded-control border border-border-default bg-canvas",
+                      "px-2 py-0.5 font-mono text-xs",
+                      active ? "text-fg-secondary" : "text-fg-muted",
+                    ]}
+                  >
+                    {formatPublicKeyPreview(machine.publicKey)}
+                  </code>
+                  <CopyButton
+                    value={machine.publicKey}
+                    label="Copy key"
+                    ariaLabels={{
+                      idle: `Copy public key for ${machine.name}`,
+                      copied: `Copied public key for ${machine.name}`,
+                      failed: `Copy failed for public key for ${machine.name}`,
+                    }}
+                    statusMessage={`Public key for ${machine.name} copied`}
+                    errorMessage={`Could not copy public key for ${machine.name}`}
+                    variant="secondary"
+                    size="sm"
+                    class="font-mono"
+                  />
+                </div>
+              </td>
+
+              <td
+                class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary tabular-nums"
+              >
+                <div>
+                  {formatRelativeTime(machine.registeredAt)}
+                  <span class="text-fg-muted">
+                    · <Timestamp iso={machine.registeredAt} />
+                  </span>
+                </div>
+                {#if machine.revokedAt}
+                  <div class="mt-0.5 text-[11px] text-status-error-text">
+                    Revoked {formatRelativeTime(machine.revokedAt)}
+                    · <Timestamp iso={machine.revokedAt} />
+                  </div>
+                {/if}
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3 text-right">
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+                  {#if active}
+                    {#if parsedServerUrl.ok}
+                      <CopyButton
+                        value={buildPublisherPublishCommand(machine.name, parsedServerUrl.value)}
+                        label="Copy publish cmd"
+                        ariaLabels={{
+                          idle: `Copy publish command for ${machine.name}`,
+                          copied: `Copied publish command for ${machine.name}`,
+                          failed: `Copy failed for publish command for ${machine.name}`,
+                        }}
+                        statusMessage={`Publish command for ${machine.name} copied`}
+                        errorMessage={`Could not copy publish command for ${machine.name}`}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
+                      />
+                    {/if}
+                    <CopyButton
+                      value={buildPublisherRevokeCommand(machine.name)}
+                      label="Copy revoke cmd"
+                      ariaLabels={{
+                        idle: `Copy revoke command for ${machine.name}`,
+                        copied: `Copied revoke command for ${machine.name}`,
+                        failed: `Copy failed for revoke command for ${machine.name}`,
+                      }}
+                      statusMessage={`Revoke command for ${machine.name} copied`}
+                      errorMessage={`Could not copy revoke command for ${machine.name}`}
+                      variant="secondary"
+                      size="sm"
+                      class="font-mono"
+                    />
+                  {:else}
+                    <CopyButton
+                      value={buildRevokedPublisherCleanupCommand(machine.keyName)}
+                      label="Copy cleanup cmd"
+                      ariaLabels={{
+                        idle: `Copy worker store cleanup command for ${machine.name}`,
+                        copied: `Copied worker store cleanup command for ${machine.name}`,
+                        failed: `Copy failed for worker store cleanup command for ${machine.name}`,
+                      }}
+                      statusMessage={`Cleanup command for ${machine.name} copied`}
+                      errorMessage={`Could not copy cleanup command for ${machine.name}`}
+                      variant="warning"
+                      size="sm"
+                      class="font-mono"
+                    />
+                  {/if}
+                </div>
+              </td>
+            </tr>
+          {/each}
+        </DataTable>
+      {/if}
+    {/if}
+
+    <SurfaceCard as="div" padding="none" class="overflow-hidden">
+      <details>
+        <summary
+          class="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5
+                 text-sm font-semibold text-fg-primary transition-colors hover:bg-surface-subtle
+                 select-none"
+        >
+          <span>Register a build publisher (CLI)</span>
+          <span class="font-mono text-xs font-normal text-fg-secondary">Setup reference</span>
+        </summary>
+        <div class="space-y-4 border-t border-border-subtle px-5 py-4">
+          <div class="space-y-1.5">
+            <label
+              for="publisher-server-url"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Server URL (plain http:// gRPC)
+            </label>
+            <TextInput
+              id="publisher-server-url"
+              name="publisherServerUrl"
+              type="text"
+              size="sm"
+              mono
+              bind:value={serverUrl}
+              aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+              placeholder={DEFAULT_WORKER_SERVER_URL}
+            />
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                1. Generate a machine signing key (as root on the workstation)
+              </span>
+              <CopyButton
+                value={publisherKeygenCommand}
+                label="Copy keygen"
+                ariaLabels={{
+                  idle: "Copy signing key generation commands",
+                  copied: "Copied signing key generation commands",
+                  failed: "Copy failed for signing key generation commands",
+                }}
+                statusMessage="Key generation commands copied"
+                errorMessage="Could not copy key generation commands"
+                variant="secondary"
+                size="sm"
+                class="font-mono"
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherKeygenCommand}</code
+              ></pre>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                2. Sign builds with the key (nix.conf on the workstation)
+              </span>
+              <CopyButton
+                value={publisherDaemonConfig}
+                label="Copy nix.conf"
+                ariaLabels={{
+                  idle: "Copy Nix daemon signing settings",
+                  copied: "Copied Nix daemon signing settings",
+                  failed: "Copy failed for Nix daemon signing settings",
+                }}
+                statusMessage="Nix daemon signing settings copied"
+                errorMessage="Could not copy Nix daemon signing settings"
+                variant="secondary"
+                size="sm"
+                class="font-mono"
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherDaemonConfig}</code
+              ></pre>
+            <p class="text-xs text-fg-secondary">
+              Then restart the Nix daemon. It signs only what it builds from then on. Keep your own
+              user out of <code class={inlineCodeClass}>trusted-users</code>: a trusted user can
+              make the daemon sign a result that it didn't build.
+            </p>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                3. Register the public key on the server
+              </span>
+              <CopyButton
+                value={publisherRegisterCommand}
+                label="Copy register"
+                ariaLabels={{
+                  idle: "Copy publisher registration command",
+                  copied: "Copied publisher registration command",
+                  failed: "Copy failed for publisher registration command",
+                }}
+                statusMessage="Registration command copied"
+                errorMessage="Could not copy registration command"
+                variant="secondary"
+                size="sm"
+                class="font-mono"
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherRegisterCommand}</code
+              ></pre>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                4. Publish built flake checks from the workstation
+              </span>
+              {#if publisherSetupPublishCommand}
+                <CopyButton
+                  value={publisherSetupPublishCommand}
+                  label="Copy publish"
+                  ariaLabels={{
+                    idle: "Copy garimpo-worker publish command",
+                    copied: "Copied garimpo-worker publish command",
+                    failed: "Copy failed for garimpo-worker publish command",
+                  }}
+                  statusMessage="Publish command copied"
+                  errorMessage="Could not copy publish command"
+                  variant="secondary"
+                  size="sm"
+                  class="font-mono"
+                />
+              {/if}
+            </div>
+            {#if publisherSetupPublishCommand}
+              <pre
+                class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                       p-3 font-mono text-xs text-fg-primary"><code
+                  >{publisherSetupPublishCommand}</code
+                ></pre>
+            {:else}
+              {@render invalidUrlNotice("the publish command")}
+            {/if}
+          </div>
+        </div>
+      </details>
+    </SurfaceCard>
+  </section>
 </div>

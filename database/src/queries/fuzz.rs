@@ -49,7 +49,7 @@ pub const COMPARABLE_FUZZ_JOB_STATES: [crate::types::JobState; 5] = [
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 pub struct JobLogChunkDataRow {
     pub data: crate::types::ci::JobLogChunkData,
 }

@@ -701,6 +701,7 @@ mod tests {
                 .iter()
                 .map(|(check, _)| crate::performance::CheckDurationSeries {
                     check_name: (*check).to_owned(),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: runs,
                     p50_seconds: Some(100.0),
                     p95_seconds: Some(JOB_P95_SECONDS),
@@ -726,7 +727,6 @@ mod tests {
                 .collect(),
             build_scans: Vec::new(),
             cargo_scans,
-            sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
         }

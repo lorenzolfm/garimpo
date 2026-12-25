@@ -1,45 +1,75 @@
 import type { AnalysisStateName } from "$lib/analyses";
+import type {
+  DesignCheckName,
+  DesignCommentView,
+  DesignGoalName,
+  DesignRegionView,
+  DesignScreenView,
+  DesignVersionView,
+  DesignView,
+  DesignViewportName,
+} from "$lib/design-canvas";
 import {
-  CONTEXT_KINDS,
   EVIDENCE_READS,
   LOOP_CADENCES,
   LOOP_READS,
   RUNS_PER_WEEK_MAX,
   TOKENS_PER_WEEK_MAX,
   TOKENS_PER_WEEK_MIN,
+  WRITABLE_CONTEXT_KINDS,
+  readTour,
   type ContextItemView,
   type ContextKindName,
   type InboxItemView,
-  type InboxTrayName,
   type LoopCadenceName,
   type LoopReadName,
   type LoopRunView,
   type LoopSettingsView,
+  type LoopTemplateAreaName,
+  type LoopTemplatePagesName,
+  type LoopTemplateView,
   type LoopView,
   type SuggestionDetailView,
-  type SuggestionLevelName,
   type SuggestionOutcomeName,
   type SuggestionStateName,
   type SuggestionView,
 } from "$lib/loops";
-import { AnalysisFailure } from "$lib/proto/garimpo/v1/analyses";
+import { AnalysisFailure, DesignViewport } from "$lib/proto/garimpo/v1/analyses";
 import {
   ContextKind,
-  InboxTray,
+  DesignCheck,
+  DesignGoal,
   LoopCadence,
   LoopRead,
   LoopSpentBudget,
-  SuggestionLevel,
+  LoopTemplateArea,
+  LoopTemplatePages,
   SuggestionOutcome,
   SuggestionState,
+  type Design,
+  type DesignComment,
+  type DesignScreen,
+  type DesignVersion,
   type InboxItem,
   type Loop,
   type LoopRun,
   type LoopSettings,
+  type LoopTemplate,
   type Suggestion,
 } from "$lib/proto/garimpo/v1/loops";
 import { RunState } from "$lib/proto/garimpo/v1/types";
-import { FAILURES, REJECTIONS, STATES, TRIGGERS, iso, named } from "$lib/server/analyses";
+import {
+  FAILURES,
+  LEVELS,
+  REJECTIONS,
+  STATES,
+  TRIGGERS,
+  iso,
+  named,
+  optionViews,
+  pointViews,
+  webUrl,
+} from "$lib/server/analyses";
 import { readFormString } from "$lib/server/auth";
 import {
   InvalidResponseError,
@@ -49,8 +79,6 @@ import {
   loops,
   unary,
 } from "$lib/server/grpc";
-
-const START_TIMEOUT_MS = 20_000;
 
 const CADENCES: Partial<Record<LoopCadence, LoopCadenceName>> = {
   [LoopCadence.MANUAL]: "manual",
@@ -66,10 +94,43 @@ const READS: Partial<Record<LoopRead, LoopReadName>> = {
   [LoopRead.INSIGHTS]: "insights",
 };
 
+const TEMPLATE_AREAS: Partial<Record<LoopTemplateArea, LoopTemplateAreaName>> = {
+  [LoopTemplateArea.PRODUCT]: "product",
+  [LoopTemplateArea.GROWTH]: "growth",
+  [LoopTemplateArea.ENGINEERING]: "engineering",
+};
+
+const TEMPLATE_PAGES: Partial<Record<LoopTemplatePages, LoopTemplatePagesName>> = {
+  [LoopTemplatePages.UNUSED]: "unused",
+  [LoopTemplatePages.OPTIONAL]: "optional",
+  [LoopTemplatePages.NEEDED]: "needed",
+  [LoopTemplatePages.NEEDED_WITH_COMPETITORS]: "needed_with_competitors",
+  [LoopTemplatePages.REDESIGNED]: "redesigned",
+};
+
 const KINDS: Partial<Record<ContextKind, ContextKindName>> = {
   [ContextKind.LINK]: "link",
   [ContextKind.NOTE]: "note",
   [ContextKind.INSTRUCTION]: "instruction",
+  [ContextKind.DESIGN_SYSTEM]: "design_system",
+};
+
+const VIEWPORTS: Partial<Record<DesignViewport, DesignViewportName>> = {
+  [DesignViewport.DESKTOP]: "desktop",
+  [DesignViewport.MOBILE]: "mobile",
+};
+
+const GOALS: Partial<Record<DesignGoal, DesignGoalName>> = {
+  [DesignGoal.CLARITY]: "clarity",
+  [DesignGoal.CONVERSION]: "conversion",
+  [DesignGoal.ACCESSIBILITY]: "accessibility",
+  [DesignGoal.CONSISTENCY]: "consistency",
+};
+
+const CHECKS: Partial<Record<DesignCheck, DesignCheckName>> = {
+  [DesignCheck.CONTRAST]: "contrast",
+  [DesignCheck.LABELS]: "labels",
+  [DesignCheck.FOCUS_ORDER]: "focus_order",
 };
 
 const SUGGESTION_STATES: Partial<Record<SuggestionState, SuggestionStateName>> = {
@@ -81,12 +142,6 @@ const SUGGESTION_STATES: Partial<Record<SuggestionState, SuggestionStateName>> =
   [SuggestionState.CLOSED]: "closed",
   [SuggestionState.REFLECTED]: "reflected",
   [SuggestionState.DISMISSED]: "dismissed",
-};
-
-const LEVELS: Partial<Record<SuggestionLevel, SuggestionLevelName>> = {
-  [SuggestionLevel.LOW]: "low",
-  [SuggestionLevel.MEDIUM]: "medium",
-  [SuggestionLevel.HIGH]: "high",
 };
 
 const OUTCOMES: Partial<Record<SuggestionOutcome, SuggestionOutcomeName>> = {
@@ -103,12 +158,6 @@ const RUN_STATES: Partial<Record<RunState, string>> = {
   [RunState.CANCELLED]: "cancelled",
   [RunState.HELD]: "held",
   [RunState.WAITING]: "waiting",
-};
-
-const TRAYS: Record<InboxTrayName, InboxTray> = {
-  "needs-you": InboxTray.NEEDS_YOU,
-  "in-flight": InboxTray.IN_FLIGHT,
-  done: InboxTray.DONE,
 };
 
 function valueOf<Value extends number, Name extends string>(
@@ -137,6 +186,25 @@ function settingsView(raw: LoopSettings): LoopSettingsView {
     reads: raw.reads.map((read) => named(READS, read, "LoopRead")),
     runsPerWeekMax: raw.runsPerWeekMax,
     tokensPerWeekMax: Number(raw.tokensPerWeekMax),
+    pageUrl: webUrl(raw.pageUrl),
+    template: raw.template ?? null,
+    tour: raw.tour.map((page) => ({
+      url: knownUrl(page.url),
+      label: page.label,
+      isCompetitor: page.isCompetitor,
+    })),
+  };
+}
+
+function templateView(raw: LoopTemplate): LoopTemplateView {
+  const settings = settingsView(present(raw.settings, "settings of a loop template"));
+  return {
+    slug: present(settings.template ?? undefined, "name of a loop template"),
+    area: named(TEMPLATE_AREAS, raw.area, "LoopTemplateArea"),
+    purpose: raw.purpose,
+    evidence: raw.evidence,
+    pages: named(TEMPLATE_PAGES, raw.pages, "LoopTemplatePages"),
+    settings,
   };
 }
 
@@ -192,14 +260,8 @@ export function loopView(raw: Loop): LoopView {
   };
 }
 
-function webUrl(raw: string | undefined): string | null {
-  if (raw === undefined) {
-    return null;
-  }
-  if (!/^https?:\/\//.test(raw)) {
-    throw new InvalidResponseError("An address in the response isn't http(s)");
-  }
-  return raw;
+function knownUrl(raw: string): string {
+  return present(webUrl(raw) ?? undefined, "address of a page");
 }
 
 export function suggestionView(raw: Suggestion): SuggestionView {
@@ -233,25 +295,6 @@ function itemView(raw: InboxItem): InboxItemView {
   };
 }
 
-export async function listInbox(token: string, tray: InboxTrayName) {
-  const client = loops();
-  const response = await unary(
-    client,
-    client.listInbox,
-    { tray: TRAYS[tray] },
-    { metadata: authMetadata(token) },
-  );
-  return {
-    items: response.items.map(itemView),
-    hasMore: response.hasMore,
-    counts: {
-      "needs-you": response.needsYou,
-      "in-flight": response.inFlight,
-      done: response.done,
-    } satisfies Record<InboxTrayName, number>,
-  };
-}
-
 export async function getProjectLoops(token: string, projectSlug: string) {
   const client = loops();
   const response = await unary(
@@ -263,6 +306,7 @@ export async function getProjectLoops(token: string, projectSlug: string) {
   return {
     projectPublicId: response.projectPublicId,
     loops: response.loops.map(loopView),
+    templates: response.templates.map(templateView),
     context: response.context.map((item): ContextItemView => ({
       publicId: item.publicId,
       kind: named(KINDS, item.kind, "ContextKind"),
@@ -289,6 +333,78 @@ export async function getLoop(token: string, loopPublicId: string) {
   };
 }
 
+function screenView(raw: DesignScreen): DesignScreenView {
+  if (raw.width === 0 || raw.height === 0) {
+    throw new InvalidResponseError("A screen in the response has no size");
+  }
+  return {
+    publicId: raw.publicId,
+    viewport: named(VIEWPORTS, raw.viewport, "DesignViewport"),
+    width: raw.width,
+    height: raw.height,
+  };
+}
+
+function commentView(raw: DesignComment): DesignCommentView {
+  return {
+    publicId: raw.publicId,
+    viewport: named(VIEWPORTS, raw.viewport, "DesignViewport"),
+    region: raw.region ?? null,
+    body: raw.body,
+    createdAt: iso(raw.createdAt),
+  };
+}
+
+function versionView(raw: DesignVersion): DesignVersionView {
+  return {
+    publicId: raw.publicId,
+    option: raw.option,
+    number: raw.number,
+    revisesNumber: raw.revisesNumber ?? null,
+    rationale: raw.rationale,
+    improves: raw.improves.map((goal) => named(GOALS, goal, "DesignGoal")),
+    html: raw.html,
+    css: raw.css,
+    accessible: raw.accessible,
+    findings: raw.findings.map((finding) => ({
+      check: named(CHECKS, finding.check, "DesignCheck"),
+      blocks: finding.blocks,
+      viewport: named(VIEWPORTS, finding.viewport, "DesignViewport"),
+      element: finding.element,
+      detail: finding.detail,
+    })),
+    screens: raw.screens.map(screenView),
+    comments: raw.comments.map(commentView),
+    issueTitle: raw.issueTitle,
+    issueBody: raw.issueBody,
+    createdAt: iso(raw.createdAt),
+  };
+}
+
+function designView(raw: Design): DesignView {
+  const system = present(raw.system, "design system");
+  return {
+    pageUrl: knownUrl(raw.pageUrl),
+    capturedAt: iso(raw.capturedAt),
+    system: {
+      colors: system.colors,
+      fonts: system.fonts,
+      typeSizes: system.typeSizes,
+      spacing: system.spacing,
+      radii: system.radii,
+      components: system.components,
+      inconsistencies: system.inconsistencies,
+    },
+    screens: raw.screens.map(screenView),
+    comments: raw.comments.map(commentView),
+    versions: raw.versions.map(versionView),
+    revision: raw.revision ? runView(raw.revision) : null,
+    revisedVersion: raw.revisedVersionPublicId ?? null,
+    chosenVersion: raw.chosenVersionPublicId ?? null,
+    versionsPerOptionMax: raw.versionsPerOptionMax,
+  };
+}
+
 export async function getSuggestion(
   token: string,
   suggestionPublicId: string,
@@ -305,16 +421,7 @@ export async function getSuggestion(
   }
   return {
     item: itemView(present(response.item, "suggestion")),
-    options: response.options.map((option) => ({
-      title: option.title,
-      summary: option.summary,
-      impact: option.impact,
-      scope: option.scope,
-      risk: option.risk,
-      riskLevel: named(LEVELS, option.riskLevel, "SuggestionLevel"),
-      issueTitle: option.issueTitle,
-      issueBody: option.issueBody,
-    })),
+    options: optionViews(response.options),
     recommended: response.recommendedOption,
     chosen: response.chosenOption ?? null,
     signals: response.signals.map((signal) => ({
@@ -326,7 +433,19 @@ export async function getSuggestion(
       observedValue: signal.observedValue,
       windowStart: iso(signal.windowStart),
       windowEnd: iso(signal.windowEnd),
+      points: pointViews(signal.points),
     })),
+    pages: response.pages.map((page) => ({
+      url: knownUrl(page.url),
+      label: page.label,
+      isCompetitor: page.isCompetitor,
+      note: page.note,
+      screen: screenView(present(page.screen, "screenshot of a page")),
+      capturedAt: iso(page.capturedAt),
+      item: page.item ?? null,
+      measure: page.measure ?? null,
+    })),
+    comparison: response.comparison,
     runs: response.runs.map((run) => ({
       note: run.note,
       runId: String(run.runId),
@@ -344,6 +463,7 @@ export async function getSuggestion(
     canFile: response.canFile,
     beingStarted: response.beingStarted,
     startWasInterrupted: response.startWasInterrupted,
+    design: response.design ? designView(response.design) : null,
   };
 }
 
@@ -355,6 +475,9 @@ function settingsMessage(settings: LoopSettingsView): LoopSettings {
     reads: settings.reads.map((read) => valueOf(READS, read)),
     runsPerWeekMax: settings.runsPerWeekMax,
     tokensPerWeekMax: BigInt(settings.tokensPerWeekMax),
+    pageUrl: settings.pageUrl ?? undefined,
+    template: settings.template ?? undefined,
+    tour: settings.tour,
   };
 }
 
@@ -428,32 +551,6 @@ export async function removeContextItem(token: string, itemPublicId: string) {
   );
 }
 
-export async function startSuggestion(
-  token: string,
-  start: {
-    suggestionPublicId: string;
-    option: number;
-    issueTitle: string;
-    issueBody: string;
-  },
-) {
-  const client = loops();
-  await unary(client, client.startSuggestion, start, {
-    metadata: authMetadata(token),
-    timeoutMs: START_TIMEOUT_MS,
-  });
-}
-
-export async function dismissSuggestion(token: string, suggestionPublicId: string, reason: string) {
-  const client = loops();
-  await unary(
-    client,
-    client.dismissSuggestion,
-    { suggestionPublicId, reason },
-    { metadata: authMetadata(token) },
-  );
-}
-
 export async function reflectSuggestion(
   token: string,
   suggestionPublicId: string,
@@ -473,6 +570,76 @@ export async function reflectSuggestion(
   );
 }
 
+export async function getDesignScreen(
+  token: string,
+  suggestionPublicId: string,
+  screenPublicId: string,
+): Promise<Uint8Array> {
+  const client = loops();
+  const { imageWebp } = await unary(
+    client,
+    client.getDesignScreen,
+    { suggestionPublicId, screenPublicId },
+    { metadata: authMetadata(token) },
+  );
+  return imageWebp;
+}
+
+export interface NewDesignComment {
+  version: string | null;
+  viewport: DesignViewportName;
+  region: DesignRegionView | null;
+  body: string;
+}
+
+export async function commentOnDesign(
+  token: string,
+  suggestionPublicId: string,
+  comment: NewDesignComment,
+) {
+  const client = loops();
+  await unary(
+    client,
+    client.commentOnDesign,
+    {
+      suggestionPublicId,
+      versionPublicId: comment.version ?? undefined,
+      viewport: valueOf(VIEWPORTS, comment.viewport),
+      region: comment.region ?? undefined,
+      body: comment.body,
+    },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function removeDesignComment(
+  token: string,
+  suggestionPublicId: string,
+  commentPublicId: string,
+) {
+  const client = loops();
+  await unary(
+    client,
+    client.removeDesignComment,
+    { suggestionPublicId, commentPublicId },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function reviseDesign(
+  token: string,
+  suggestionPublicId: string,
+  versionPublicId: string,
+) {
+  const client = loops();
+  await unary(
+    client,
+    client.reviseDesign,
+    { suggestionPublicId, versionPublicId },
+    { metadata: authMetadata(token) },
+  );
+}
+
 export function loopsProblem(caught: unknown): { status: number; message: string } {
   const info = describeGrpcError(caught, { service: "control" });
   return { status: grpcStatusToHttp(info.code), message: info.message };
@@ -486,14 +653,33 @@ export function readSettings(form: FormData): LoopSettingsView | string {
   const reads = LOOP_READS.map(({ id }) => id).filter((id) => asked.includes(id));
   const runsPerWeekMax = Number(readFormString(form, "runs_per_week_max"));
   const tokensPerWeekMax = Number(readFormString(form, "tokens_per_week_max"));
+  const pageUrl = readFormString(form, "page_url").trim();
+  const template = readFormString(form, "template").trim();
+  const tour = readTour(
+    readFormString(form, "own_pages"),
+    readFormString(form, "competitor_pages"),
+  );
   if (name === "" || objective === "") {
     return "Give the loop a name and an objective.";
   }
   if (cadence === undefined) {
     return "Choose how often the loop runs.";
   }
-  if (!reads.some((read) => EVIDENCE_READS.includes(read))) {
-    return "Let the loop read runs, fuzzing and mutants, or signals. A suggestion cites them.";
+  if (pageUrl !== "" && !pageUrl.startsWith("https://")) {
+    return "The page needs an https:// address.";
+  }
+  if (typeof tour === "string") {
+    return tour;
+  }
+  if (pageUrl !== "" && tour.length > 0) {
+    return "A loop redesigns one page or visits a list of pages. Choose one of the two.";
+  }
+  const hasPages = pageUrl !== "" || tour.length > 0;
+  if (!hasPages && !reads.some((read) => EVIDENCE_READS.includes(read))) {
+    return (
+      "Let the loop read runs, fuzzing and mutants, or signals, or give it pages to visit. " +
+      "A suggestion cites them."
+    );
   }
   if (
     !Number.isInteger(runsPerWeekMax) ||
@@ -509,11 +695,21 @@ export function readSettings(form: FormData): LoopSettingsView | string {
   ) {
     return "Allow 100,000 to 100,000,000 tokens a week.";
   }
-  return { name, objective, cadence: cadence.id, reads, runsPerWeekMax, tokensPerWeekMax };
+  return {
+    name,
+    objective,
+    cadence: cadence.id,
+    reads,
+    runsPerWeekMax,
+    tokensPerWeekMax,
+    pageUrl: pageUrl === "" ? null : pageUrl,
+    template: template === "" ? null : template,
+    tour,
+  };
 }
 
 export function readContext(form: FormData) {
-  const kind = CONTEXT_KINDS.find(({ id }) => id === readFormString(form, "kind"));
+  const kind = WRITABLE_CONTEXT_KINDS.find(({ id }) => id === readFormString(form, "kind"));
   const title = readFormString(form, "title").trim();
   const url = readFormString(form, "url").trim();
   const body = readFormString(form, "body").trim();

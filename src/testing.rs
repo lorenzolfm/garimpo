@@ -20,9 +20,12 @@ pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
+    pub(crate) rest_address: std::net::SocketAddr,
+    pub(crate) drain: stop::Drain,
+    pub(crate) tasks: stop::Tasks,
     router: axum::Router,
-    _drain: stop::Drain,
-    _tasks: stop::Tasks,
+    admin: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
+    draining: stop::Draining,
 }
 
 impl Served {
@@ -33,18 +36,26 @@ impl Served {
     pub(crate) async fn start_behind(
         trusted_proxies: features::forwarded::TrustedProxies,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(trusted_proxies, "1".parse()?).await
+        Self::start_with(trusted_proxies, "1".parse()?, None).await
     }
 
     pub(crate) async fn start_held(
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(features::forwarded::TrustedProxies::none(), error_floor).await
+        Self::start_with(features::forwarded::TrustedProxies::none(), error_floor, None).await
+    }
+
+    pub(crate) async fn start_reading(
+        integrations: features::integrations::Source,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let trusted_proxies = features::forwarded::TrustedProxies::none();
+        Self::start_with(trusted_proxies, "1".parse()?, Some(integrations)).await
     }
 
     async fn start_with(
         trusted_proxies: features::forwarded::TrustedProxies,
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
+        integrations: Option<features::integrations::Source>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
@@ -70,6 +81,7 @@ impl Served {
             error_floor,
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
+            login: features::admin_login::Login::Required,
             schedule,
             commit: COMMIT.parse()?,
         };
@@ -91,6 +103,7 @@ impl Served {
                 &connector,
             ),
             signal_reader: Some(connector),
+            integrations,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
@@ -105,28 +118,43 @@ impl Served {
             ),
         };
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address: std::net::SocketAddr = listener.local_addr()?;
+        let listeners = crate::serve::DrainedListeners {
+            grpc: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+            admin_grpc: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+            rest: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+        };
+        let grpc_url = format!("http://{}", listeners.grpc.local_addr()?);
+        let admin_url = format!("http://{}", listeners.admin_grpc.local_addr()?);
+        let rest_address = listeners.rest.local_addr()?;
         let mut tasks = stop::Tasks::new();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
-        let (draining, drain) = stop::Draining::within(&tasks);
-        let serve =
-            crate::serve::grpc(listener, state.clone(), draining.clone(), std::future::pending());
-        tokio::spawn(serve);
-        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let admin_address: std::net::SocketAddr = admin_listener.local_addr()?;
-        let serve_admin = crate::serve::admin_grpc(
-            admin_listener,
+        let (draining, drain) =
+            crate::serve::spawn_drained(&mut tasks, listeners, state.clone(), admin.clone());
+        let router = handlers::rest::router(state, draining.clone());
+        Ok(Self {
+            test_database,
+            grpc_url,
+            admin_url,
+            rest_address,
+            drain,
+            tasks,
+            router,
             admin,
-            draining.clone(),
-            std::future::pending(),
-        );
-        tokio::spawn(serve_admin);
+            draining,
+        })
+    }
 
-        let router = handlers::rest::router(state, draining);
-        let grpc_url = format!("http://{address}");
-        let admin_url = format!("http://{admin_address}");
-        Ok(Self { test_database, grpc_url, admin_url, router, _drain: drain, _tasks: tasks })
+    pub(crate) async fn without_login(
+        &self,
+        admin: database::types::Uuidv7,
+    ) -> Result<String, std::io::Error> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let login = features::admin_login::Login::None { admin };
+        let state = handlers::grpc::admin::AdminState { login, ..self.admin.clone() };
+        let draining = self.draining.clone();
+        tokio::spawn(crate::serve::admin_grpc(listener, state, draining, std::future::pending()));
+        Ok(format!("http://{address}"))
     }
 
     pub(crate) async fn rest(

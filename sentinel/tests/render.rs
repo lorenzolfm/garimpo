@@ -91,6 +91,8 @@ fn disk_alert(generator_url: &str) -> serde_json::Value {
 fn bare() -> sentinel::render::Context<'static> {
     sentinel::render::Context {
         grafana_url: None,
+        garimpo_url: None,
+        audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
     }
@@ -99,6 +101,8 @@ fn bare() -> sentinel::render::Context<'static> {
 fn linked(config: &sentinel::config::Config) -> sentinel::render::Context<'_> {
     sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
+        garimpo_url: None,
+        audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
     }
@@ -111,7 +115,7 @@ fn rule_link_shown(config: &sentinel::config::Config, generator_url: &str) -> Re
     if comment.contains(&line) {
         return Ok(true);
     }
-    if comment.contains("Open the alert rule") {
+    if comment.contains("[Open the alert rule") {
         return Err(format!("a mangled rule link: {comment}"));
     }
     Ok(false)
@@ -134,7 +138,7 @@ subject_label = "host"
 title = "wide"
 runbook = "look closer"
 "#,
-        "`".repeat(3_881)
+        "`".repeat(3810)
     ))
 }
 
@@ -166,6 +170,15 @@ fn pad_to_fill_a_comment(config: &sentinel::config::Config) -> Result<usize, Str
 }
 
 #[test]
+fn a_query_in_logql_is_shown_as_logql() {
+    let config = sentinel::config::parse(&DISK.replace("promql = ", "logql = ")).unwrap();
+    let finding = metric_finding(&config, 0, &[("host", "db-1"), ("mount", "/var")]).unwrap();
+    let draft = sentinel::render::issue(&finding, config.route_for(finding.subject()), bare());
+    let query = "```logql\nmax by (host, mount) (disk_used_ratio)\n```";
+    assert!(draft.body.contains(query), "{}", draft.body);
+}
+
+#[test]
 fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_marker() {
     let config = sentinel::config::parse(DISK).unwrap();
     let finding = metric_finding(&config, 0, &[("host", "db-1"), ("mount", "/var")]).unwrap();
@@ -181,7 +194,11 @@ fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_ma
         "| **Probe** | `disk-full` (metric) |",
         "| **Seen** | 2026-12-13 00:40 UTC |",
         "",
-        "#### What Sentinel saw",
+        "#### What happened",
+        "",
+        "At 2026-12-13 00:40 UTC, `db-1` measured `0.95`. The probe reports each value >= `0.9`.",
+        "",
+        "#### Evidence",
         "",
         "The value `0.95` breached >= `0.9` for this query:",
         "",
@@ -194,6 +211,16 @@ fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_ma
         "- `host` = `db-1`",
         "- `mount` = `/var`",
         "",
+        "#### Likely cause",
+        "",
+        "Something changed at about the time the value crossed the threshold: a deploy, a \
+         setting, or the load.",
+        "",
+        "#### Suggested fix",
+        "",
+        "Find when the value crossed the threshold and undo or fix what changed then. If the value \
+         is normal, change the threshold of the probe.",
+        "",
         "#### Runbook",
         "",
         "```text",
@@ -202,8 +229,8 @@ fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_ma
         "",
         "#### Teaching Sentinel",
         "",
-        "- Fixed it? Close this issue as **completed**. If it comes back, Sentinel reopens it as a \
-         regression.",
+        "- Fixed it? Close this issue as **completed**. If it comes back, Sentinel suggests \
+         reopening it as a regression.",
         "- Not worth tracking? Close it as **not planned**. Sentinel mutes this finding until \
          someone reopens the issue.",
         "",
@@ -225,7 +252,11 @@ fn a_recurrence_comment_shows_the_alert_its_age_summary_description_labels_and_r
     let finding = alert_finding(&config, &disk_alert(url)).unwrap();
     let footer =
         format!("<sub>Filed by garimpo sentinel. Fingerprint `{}`.</sub>", finding.fingerprint());
-    let evidence = [
+    let details = [
+        "At 2026-12-13 00:40 UTC, a Grafana alert about `elo` had been firing for 4 h 40 min.",
+        "",
+        "#### Evidence",
+        "",
         "Grafana alert `DiskFull` has been firing since 2026-12-12 20:00 UTC (4 h 40 min).",
         "",
         "> disk \\#3 is \\*full\\*",
@@ -241,6 +272,14 @@ fn a_recurrence_comment_shows_the_alert_its_age_summary_description_labels_and_r
         "- `app` = `elo`",
         "- `severity` = `critical`",
         "",
+        "#### Likely cause",
+        "",
+        "The condition of the alert rule holds. Its summary and labels above say where.",
+        "",
+        "#### Suggested fix",
+        "",
+        "Open the alert rule, find when it started to fire, and undo or fix what changed then.",
+        "",
         "#### Look closer",
         "",
         "- [Open the alert rule in Grafana](https://grafana.example/alerting/abc/view)",
@@ -251,13 +290,12 @@ fn a_recurrence_comment_shows_the_alert_its_age_summary_description_labels_and_r
     .join("\n");
     assert_eq!(
         sentinel::render::recurrence_comment(&finding, linked(&config)),
-        format!("**Still happening** as of 2026-12-13 00:40 UTC.\n\n{evidence}")
+        format!("**Still happening.** {details}")
     );
     assert_eq!(
         sentinel::render::regression_comment(&finding, bare()),
         format!(
-            "**Regressed.** This was closed as completed, and Sentinel saw it again at 2026-12-13 \
-             00:40 UTC. Reopening.\n\n{evidence}"
+            "**Regressed.** This was closed as completed, and Sentinel saw it again. {details}"
         )
     );
 }
@@ -424,7 +462,7 @@ subject_label = "host"
 title = "wide"
 runbook = "{}"
 "#,
-        "`".repeat(3_780),
+        "`".repeat(3810),
         "r".repeat(1_024),
     ))
     .unwrap();
@@ -438,4 +476,69 @@ runbook = "{}"
         sentinel::ledger::parse_marker(&draft.body),
         Some((finding.fingerprint(), finding.probe().clone()))
     );
+}
+
+#[test]
+fn an_alert_summary_is_redacted_before_it_is_escaped() {
+    let config = sentinel::config::parse(DISK).unwrap();
+    let mut alert = disk_alert("");
+    alert["annotations"] = serde_json::json!({
+        "summary": "ghp_0123456789abcdefghijABCDEFGHIJ012345 of ana@example.com on 10.1.2.3",
+        "description": "api_key: hunter2hunter2 of ana@example.com",
+    });
+    alert["labels"]["owner"] = "ana@example.com".into();
+    let finding = alert_finding(&config, &alert).unwrap();
+    let comment = |audience| {
+        let context = sentinel::render::Context { audience, ..bare() };
+        sentinel::render::recurrence_comment(&finding, context)
+    };
+    let private = comment(sentinel::render::Audience::Private);
+    assert!(
+        private.contains("> \\[REDACTED\\] of ana\\@example\\.com on 10\\.1\\.2\\.3"),
+        "{private}"
+    );
+    assert!(!private.contains("0123456789abc") && !private.contains("hunter2"), "{private}");
+    let public = comment(sentinel::render::Audience::Public);
+    assert!(public.contains("> \\[REDACTED\\] of \\<email\\> on \\<ip\\>"), "{public}");
+    assert!(!public.contains("ana@") && !public.contains("hunter2"), "{public}");
+}
+
+fn investigation() -> sentinel::render::Investigation {
+    sentinel::render::Investigation {
+        summary: "The disk filled up.".to_owned(),
+        causes: vec![sentinel::render::Cause {
+            title: "Old quotes stay".to_owned(),
+            summary: "Nothing deletes them.".to_owned(),
+            action: "Delete them.".to_owned(),
+            evidence: vec!["max is 0.95 in disk_used_ratio".to_owned()],
+            database_evidence: vec!["stuck is 41 in SELECT count(*) FROM quotes".to_owned()],
+        }],
+        fix: None,
+    }
+}
+
+#[test]
+fn an_investigation_keeps_database_numbers_out_of_a_public_repository() {
+    let body = "Disk full.\n\n<sub>Filed by garimpo sentinel. Fingerprint 0.</sub>\n";
+    let shown = |audience| sentinel::render::with_investigation(body, &investigation(), audience);
+    let private = shown(sentinel::render::Audience::Private);
+    assert!(private.contains("disk_used_ratio") && private.contains("stuck is 41"), "{private}");
+    let public = shown(sentinel::render::Audience::Public);
+    assert!(public.contains("Old quotes stay") && public.contains("disk_used_ratio"), "{public}");
+    assert!(!public.contains("SELECT"), "{public}");
+    assert!(!public.contains("41"), "{public}");
+    assert!(public.contains("numbers from the project's database"), "{public}");
+    assert_eq!(shown(sentinel::render::Audience::PublicUnclaimed), body);
+}
+
+#[test]
+fn a_runbook_with_its_own_investigation_heading_stays_whole() {
+    let runbook = "Start here.\n#### Investigation\nRun df -h.\n";
+    let body =
+        format!("```text\n{runbook}```\n\n<sub>Filed by garimpo sentinel. Fingerprint 0.</sub>\n");
+    let audience = sentinel::render::Audience::Private;
+    let once = sentinel::render::with_investigation(&body, &investigation(), audience);
+    assert!(once.contains(runbook), "{once}");
+    let twice = sentinel::render::with_investigation(&once, &investigation(), audience);
+    assert_eq!(once, twice, "a new investigation replaces the old one");
 }

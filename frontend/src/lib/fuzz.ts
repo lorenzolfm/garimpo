@@ -1,3 +1,7 @@
+import { isStrictUuid as isValidUuid } from "$lib/uuid";
+
+export { isValidUuid };
+
 export type CrashFilterTab = "unacknowledged" | "acknowledged";
 export type CrashKindName = "panic" | "asan" | "oom" | "timeout" | "leak" | "slow_unit" | "crash";
 
@@ -100,7 +104,9 @@ export type ProjectHeaderView = {
   visibility: "public" | "private";
   mode: "gate" | "shadow";
   enabled: boolean;
+  appVisible: boolean;
   managedInGit: boolean;
+  holdBotPullRequests: boolean;
   configSyncError: string | null;
   configSyncErrorAt: string | null;
   badgeToken: string | null;
@@ -165,14 +171,9 @@ export type MetricDelta = {
   tone: MetricDeltaTone;
 };
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SLUG_MAX_LEN = 64;
 const FILENAME_MAX_LEN = 255;
-
-export function isValidUuid(raw: string): boolean {
-  return UUID_PATTERN.test(raw);
-}
 
 export function isValidProjectSlug(raw: string): boolean {
   return raw.length > 0 && raw.length <= SLUG_MAX_LEN && SLUG_PATTERN.test(raw);

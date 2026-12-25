@@ -4,6 +4,7 @@
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import { AlertBanner, Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { itemHref, kindHref } from "$lib/inbox";
   import {
     buildClusterInsightDraft,
     type MutantClusterView,
@@ -16,9 +17,6 @@
 
   let insightDraft = $state<MutationClusterInsightDraft | null>(null);
 
-  const mutationInsightsHref = $derived(
-    `/insights?project=${encodeURIComponent(data.project.slug)}&signal=mutation`,
-  );
   const manageMutationScheduleHref = $derived(
     `/schedule?project=${encodeURIComponent(data.project.slug)}&kind=mutation&book=0`,
   );
@@ -27,16 +25,6 @@
   );
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
-  const createdInsightHref = $derived(
-    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
-      ? `/insights?project=${encodeURIComponent(data.project.slug)}`
-      : mutationInsightsHref,
-  );
-  const createdInsightLinkLabel = $derived(
-    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
-      ? "Open project insights →"
-      : "Open mutation insights →",
-  );
 
   afterNavigate(() => {
     insightDraft = null;
@@ -112,16 +100,23 @@
   <div class="space-y-4">
     <div class="flex flex-wrap items-baseline justify-between gap-2">
       <h2 class="text-lg font-semibold">Latest mutation results by target</h2>
-      <a href={mutationInsightsHref} class="font-mono text-xs text-accent hover:underline">
-        Mutation insights →
+      <a
+        href={kindHref("insight", data.project.slug)}
+        class="font-mono text-xs text-accent hover:underline"
+      >
+        CI insights in the inbox →
       </a>
     </div>
 
     {#if createdInsight}
       <AlertBanner tone="ok" title="Insight added">
         {#snippet action()}
-          <Button href={createdInsightHref} variant="secondary" size="sm">
-            {createdInsightLinkLabel}
+          <Button
+            href={itemHref({ kind: "insight", id: createdInsight.id })}
+            variant="secondary"
+            size="sm"
+          >
+            Open the insight →
           </Button>
         {/snippet}
         <p class="text-xs text-fg-secondary">

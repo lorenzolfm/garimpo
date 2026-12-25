@@ -95,6 +95,15 @@ impl std::fmt::Display for IssueOpenError {
 
 impl std::error::Error for IssueOpenError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueAnswer<'a> {
+    Comment(&'a str),
+    Reopen,
+}
+
+pub type Answering<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), IssueOpenError>> + Send + 'a>>;
+
 pub trait IssueOpener: Send + Sync + 'static {
     fn details_base_url(&self) -> Option<&str> {
         None
@@ -109,6 +118,15 @@ pub trait IssueOpener: Send + Sync + 'static {
         body: &'a str,
         labels: &'a [String],
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<OpenedIssue, IssueOpenError>> + Send + 'a>>;
+
+    fn answer_issue<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        answer: IssueAnswer<'a>,
+    ) -> Answering<'a>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -566,6 +584,37 @@ fn format_evidence_reference(link: &str, label: &str, details_base_url: Option<&
     format!("- Reference: [{safe_label}]({safe_url})")
 }
 
+pub(crate) fn is_about_the_fleet(insight: &database::queries::insights::Insight) -> bool {
+    insight
+        .fingerprint
+        .as_ref()
+        .is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE)
+}
+
+pub(crate) fn public_action(insight: &database::queries::insights::Insight) -> &str {
+    if is_about_the_fleet(insight) {
+        "Review job overlap and worker capacity in the internal fleet insight."
+    } else {
+        insight.action.as_str()
+    }
+}
+
+pub(crate) fn issue_labels(insight: &database::queries::insights::Insight) -> Vec<String> {
+    vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())]
+}
+
+pub(crate) fn audience(
+    repository: &str,
+    visibilities: &crate::sentinel::suggestions::Visibilities,
+) -> sentinel::render::Audience {
+    let visibility =
+        sentinel::config::Repo::parse(repository).ok().and_then(|repo| visibilities.of(&repo));
+    match visibility {
+        Some(sentinel::config::RepoVisibility::Private) => sentinel::render::Audience::Private,
+        Some(sentinel::config::RepoVisibility::Public) | None => sentinel::render::Audience::Public,
+    }
+}
+
 #[must_use]
 pub fn render_handoff_issue(
     insight: &database::queries::insights::Insight,
@@ -573,15 +622,8 @@ pub fn render_handoff_issue(
     chosen_option: Option<&database::types::insights::InsightOption>,
     details_base_url: Option<&str>,
 ) -> (String, String, Vec<String>) {
-    let fleet = insight
-        .fingerprint
-        .as_ref()
-        .is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE);
-    let action = if fleet {
-        "Review job overlap and worker capacity in the internal fleet insight."
-    } else {
-        insight.action.as_str()
-    };
+    let fleet = is_about_the_fleet(insight);
+    let action = public_action(insight);
     let scope = if fleet { "fleet".to_owned() } else { insight.target.scope().to_string() };
     let title = insight.title.as_str().to_owned();
     assert_ne!(title, "");
@@ -692,8 +734,7 @@ pub fn render_handoff_issue(
     ));
 
     let body = format!("{}\n", lines.join("\n"));
-    let labels =
-        vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())];
+    let labels = issue_labels(insight);
     assert_ne!(body, "");
     assert_eq!(labels.len(), 2);
     (title, body, labels)
@@ -705,9 +746,21 @@ pub async fn handoff_insight_to_github(
     insight_id: database::types::InsightId,
     option_index: Option<usize>,
 ) -> Result<HandoffInsightOutcome, database::Error> {
+    handoff(pool, issue_opener, insight_id, option_index, None, None).await
+}
+
+pub async fn handoff(
+    pool: &database::Pool,
+    issue_opener: Option<&dyn IssueOpener>,
+    insight_id: database::types::InsightId,
+    option_index: Option<usize>,
+    written: Option<&crate::loops::brief::Draft>,
+    by: crate::inbox::deeds::By,
+) -> Result<HandoffInsightOutcome, database::Error> {
     let Some(opener) = issue_opener else {
         return Ok(HandoffInsightOutcome::GithubNotConfigured);
     };
+    let is_written = written.is_some();
     let reservation = pool
         .write(async move |connection| {
             let Some(loaded) =
@@ -722,7 +775,12 @@ pub async fn handoff_insight_to_github(
             ) {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             }
+            if loaded.insight.is_copy() {
+                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
+            }
             let options = loaded.insight.options.as_slice();
+            let option_index =
+                option_index.filter(|idx| *idx > 0 || !is_written || !options.is_empty());
             if option_index.is_some_and(|idx| idx >= options.len()) {
                 return Ok(Err(HandoffInsightOutcome::InvalidOptionIndex));
             }
@@ -744,12 +802,15 @@ pub async fn handoff_insight_to_github(
         .or_else(|| options.iter().find(|opt| opt.recommended()))
         .or_else(|| options.first());
 
-    let (title, body, labels) = render_handoff_issue(
-        &loaded.insight,
-        &loaded.project_slug,
-        chosen,
-        opener.details_base_url(),
-    );
+    let (title, body, labels) = match written {
+        Some(draft) => (draft.title.clone(), draft.body.clone(), issue_labels(&loaded.insight)),
+        None => render_handoff_issue(
+            &loaded.insight,
+            &loaded.project_slug,
+            chosen,
+            opener.details_base_url(),
+        ),
+    };
 
     let created = match opener
         .open_issue(
@@ -776,14 +837,23 @@ pub async fn handoff_insight_to_github(
     let issue_number = created.number;
     let linked = pool
         .write(async move |connection| {
-            database::queries::insights::link_insight_issue(
+            let linked = database::queries::insights::link_insight_issue(
                 connection,
                 insight_id,
                 until,
                 issue_number,
                 chosen_title.as_ref(),
             )
-            .await
+            .await?;
+            if matches!(linked, database::queries::insights::LinkIssueOutcome::Linked(_)) {
+                let item = database::queries::inbox::Item::Insight(insight_id);
+                let deed = database::queries::inbox::Deed::Start;
+                let note = chosen_title
+                    .as_ref()
+                    .and_then(|title| crate::sentinel::non_empty(title.as_str()));
+                crate::inbox::deeds::record(connection, &item, &deed, note.as_ref(), by).await?;
+            }
+            Ok(linked)
         })
         .await?;
     match linked {

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Search</title>
+    <link rel="stylesheet" href="/shop.css" />
+    <script src="/app.js"></script>
+  </head>
+  <body>
+    <div class="bar">
+      <a class="logo" href="/">panfold</a>
+      <a href="/checkout.html">Shopping bag</a>
+    </div>
+    <h1>Products</h1>
+    <input placeholder="Search" />
+    <div id="results"><p class="hint">Loading</p></div>
+    <script>
+      fetch("/api/search?q=pan")
+        .then((answer) => answer.json())
+        .then((pans) => {
+          const card = (pan) =>
+            `<div class="card"><p>${pan.name}</p><b>$${pan.price}</b><i class="plus">+</i></div>`;
+          document.getElementById("results").innerHTML = pans.map(card).join("");
+        });
+    </script>
+  </body>
+</html>

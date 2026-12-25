@@ -95,12 +95,19 @@ impl From<Timeout> for End {
 }
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_sessions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_sessions)]
 struct Row {
     id: crate::types::AdminSessionId,
     admin_user_id: crate::types::AdminUserId,
     created_at: time::OffsetDateTime,
     last_seen_at: time::OffsetDateTime,
+    sign_in_attempt_id: Option<crate::types::AdminAuthAttemptId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenedBy {
+    SignIn,
+    NoLogin,
 }
 
 #[derive(Debug)]
@@ -109,11 +116,12 @@ pub struct Session {
     admin_user_id: crate::types::AdminUserId,
     created_at: time::OffsetDateTime,
     last_seen_at: time::OffsetDateTime,
+    opened_by: OpenedBy,
 }
 
 impl Session {
     fn from_row(row: Row) -> Result<Self, crate::Error> {
-        let Row { id, admin_user_id, created_at, last_seen_at } = row;
+        let Row { id, admin_user_id, created_at, last_seen_at, sign_in_attempt_id } = row;
         if last_seen_at < created_at || last_seen_at >= created_at + LIFE_MAX {
             let message = format!(
                 "session {} was last seen at {last_seen_at}, outside [{created_at}, {})",
@@ -124,7 +132,9 @@ impl Session {
                 message.into(),
             )));
         }
-        Ok(Self { id, admin_user_id, created_at, last_seen_at })
+        let opened_by =
+            if sign_in_attempt_id.is_some() { OpenedBy::SignIn } else { OpenedBy::NoLogin };
+        Ok(Self { id, admin_user_id, created_at, last_seen_at, opened_by })
     }
 
     #[must_use]
@@ -145,6 +155,11 @@ impl Session {
     #[must_use]
     pub const fn last_seen_at(&self) -> time::OffsetDateTime {
         self.last_seen_at
+    }
+
+    #[must_use]
+    pub const fn opened_by(&self) -> OpenedBy {
+        self.opened_by
     }
 
     #[must_use]
@@ -214,6 +229,24 @@ pub async fn create(
         .await
 }
 
+pub async fn create_without_login(
+    connection: &mut crate::WriteConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+    token: &TokenDigest,
+) -> Result<crate::types::AdminSessionId, crate::Error> {
+    let now = connection.now();
+    diesel::insert_into(crate::schema::admin_sessions::table)
+        .values((
+            crate::schema::admin_sessions::admin_user_id.eq(admin_user_id),
+            crate::schema::admin_sessions::token_sha256.eq(token),
+            crate::schema::admin_sessions::created_at.eq(now),
+            crate::schema::admin_sessions::last_seen_at.eq(now),
+        ))
+        .returning(crate::schema::admin_sessions::id)
+        .get_one(connection)
+        .await
+}
+
 pub async fn find_by_token(
     connection: &mut crate::ReadConnection<'_>,
     token: &TokenDigest,
@@ -227,7 +260,7 @@ pub async fn find_by_token(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_sessions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_sessions)]
 struct ActiveSessionRow {
     #[diesel(embed)]
     session: Row,
@@ -311,6 +344,33 @@ pub async fn end_of(
     let Some(row) = session.select(Row::as_select()).load_at_most_one(connection).await? else {
         return Ok(());
     };
+    end_row(connection, row, end).await
+}
+
+pub async fn end_one_without_login(
+    connection: &mut crate::WriteConnection<'_>,
+    end: End,
+) -> Result<bool, crate::Error> {
+    let row = crate::schema::admin_sessions::table
+        .filter(open())
+        .filter(crate::schema::admin_sessions::sign_in_attempt_id.is_null())
+        .order(crate::schema::admin_sessions::id)
+        .limit(1)
+        .select(Row::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    end_row(connection, row, end).await?;
+    Ok(true)
+}
+
+async fn end_row(
+    connection: &mut crate::WriteConnection<'_>,
+    row: Row,
+    end: End,
+) -> Result<(), crate::Error> {
     let session = Session::from_row(row)?;
     let end = session.timed_out(connection.now()).map_or(end, End::from);
     self::end(connection, session.id(), end).await

@@ -1119,6 +1119,88 @@ async fn k8s_client_does_not_retry_non_idempotent_post_on_transport_error() {
     assert_eq!(post_count, 1);
 }
 
+enum BadServer {
+    NeverAnswers,
+    HangsUp,
+    Sends(Vec<u8>),
+}
+
+async fn poll_bad_server(behavior: BadServer) -> Result<runner::RunnerError, TestError> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let handle = runner::JobHandle::for_run(sample_k8s_spec().run_id);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let request_timeout = match behavior {
+        BadServer::NeverAnswers => std::time::Duration::from_millis(50),
+        BadServer::HangsUp | BadServer::Sends(_) => runner::k8s_client::DEFAULT_REQUEST_TIMEOUT,
+    };
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        read_http_request(&mut stream).await?.ok_or("missing request")?;
+        match behavior {
+            BadServer::NeverAnswers => std::future::pending().await,
+            BadServer::HangsUp => {},
+            BadServer::Sends(bytes) => {
+                drop(stream.write_all(&bytes).await);
+            },
+        }
+        Ok::<(), TestError>(())
+    });
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )?
+    .with_request_timeout(request_timeout)?;
+    let polled = client.poll(&handle).await;
+    server.abort();
+    polled.err().ok_or_else(|| "the poll of a bad server must fail".into())
+}
+
+#[tokio::test]
+async fn k8s_client_poll_tells_transient_failures_from_invalid_answers() {
+    let timed_out = poll_bad_server(BadServer::NeverAnswers).await.unwrap();
+    assert_eq!(timed_out.to_string(), "kubernetes api request: timed out after 50ms");
+    assert!(timed_out.is_transient());
+
+    let dropped = poll_bad_server(BadServer::HangsUp).await.unwrap();
+    assert!(dropped.is_transient(), "{dropped:?}");
+
+    let cut_short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec();
+    let cut_short = poll_bad_server(BadServer::Sends(cut_short)).await.unwrap();
+    assert!(cut_short.is_transient(), "{cut_short:?}");
+
+    let not_http =
+        poll_bad_server(BadServer::Sends(b"SSH-2.0-OpenSSH\r\n\r\n".to_vec())).await.unwrap();
+    assert!(matches!(not_http, runner::RunnerError::Parse { .. }), "{not_http:?}");
+    assert!(!not_http.is_transient());
+
+    let body_bytes = 8 * 1024 * 1024 + 1;
+    let mut oversized =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {body_bytes}\r\n\r\n").into_bytes();
+    oversized.resize(oversized.len() + body_bytes, b' ');
+    let oversized = poll_bad_server(BadServer::Sends(oversized)).await.unwrap();
+    assert!(matches!(oversized, runner::RunnerError::Parse { .. }), "{oversized:?}");
+    assert!(!oversized.is_transient());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+    let handle = runner::JobHandle::for_run(sample_k8s_spec().run_id);
+    let refused = client.poll(&handle).await.unwrap_err();
+    assert!(matches!(refused, runner::RunnerError::Io { .. }), "{refused:?}");
+    assert!(refused.is_transient());
+}
+
 #[tokio::test]
 async fn k8s_client_caches_terminal_logs_across_chunked_reads_and_clones() {
     const CHUNK_BYTES: usize = 65_536;

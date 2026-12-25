@@ -1,0 +1,382 @@
+type Bench = crate::serve::loops_tests::Bench;
+
+pub(super) const DOWN: &str = "00000000000000d1";
+pub(super) const SLOW: &str = "00000000000000d2";
+
+const FILE: &str = "UPDATE insights SET github_issue_number = 7";
+
+pub(super) async fn add_alert(bench: &Bench, fingerprint: &str, alertname: &str) {
+    let evidence = serde_json::json!({
+        "kind": "alert", "alertname": alertname, "labels": [], "summary": null,
+        "description": null, "generator_url": null, "starts_at": "2026-12-01T08:00:00Z",
+    });
+    bench
+        .client()
+        .execute(
+            "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+                 state, hold_reason, evidence_json, first_seen, last_seen, absent_sweeps,
+                 updated_at)
+             VALUES ($1::text, 'grafana-alerts', 'alert', 'elo', 'warning', $2::text, 'held',
+                 'today''s suggestions are used up', $3::text::jsonb, now() - INTERVAL '2 hours',
+                 now(), 0, now())",
+            &[&fingerprint, &alertname, &evidence.to_string()],
+        )
+        .await
+        .unwrap();
+}
+
+pub(super) async fn add_insight(bench: &Bench, title: &str, fingerprint: &str) -> String {
+    let row = bench
+        .client()
+        .query_one(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric,
+                 scope_kind, title, action, evidence_json, options_json, confidence, rank_score,
+                 baseline_value, baseline_window_start, baseline_window_end,
+                 baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs,
+                 state, created_at, updated_at)
+             SELECT uuidv7(), id, 'metrics', $2::text, 'run_duration_p95', 'project', $1::text,
+                 'Warm the cache', '{}', '[]', 0.5, 7.0, 240.0, now() - INTERVAL '30 days',
+                 now() - INTERVAL '1 day', 60, 0.1, 7, 50, 'open', now(), now()
+               FROM projects WHERE slug = 'elo'
+             RETURNING id",
+            &[&title, &fingerprint],
+        )
+        .await
+        .unwrap();
+    row.get::<_, i64>(0).to_string()
+}
+
+pub(super) fn asks(tray: crate::proto::InboxTray) -> crate::proto::ListInboxRequest {
+    crate::proto::ListInboxRequest { tray: tray.into(), ..Default::default() }
+}
+
+pub(super) async fn list(
+    bench: &Bench,
+    request: crate::proto::ListInboxRequest,
+) -> Result<crate::proto::ListInboxResponse, tonic::Status> {
+    let request = bench.analyses.with_session(request);
+    Ok(bench.loops.clone().list_inbox(request).await?.into_inner())
+}
+
+async fn count(bench: &Bench) -> (u32, bool) {
+    let request = bench.analyses.with_session(crate::proto::CountActNowRequest {});
+    let found = bench.loops.clone().count_act_now(request).await.unwrap().into_inner();
+    (found.problems, found.is_partial)
+}
+
+async fn set_grade(
+    bench: &Bench,
+    kind: crate::proto::InboxKind,
+    id: &str,
+    grade: crate::proto::InboxGrade,
+) -> Result<crate::proto::SetInboxGradeResponse, tonic::Status> {
+    let item = crate::proto::InboxRef { kind: kind.into(), id: id.to_owned() };
+    let request = crate::proto::SetInboxGradeRequest { item: Some(item), grade: grade.into() };
+    let request = bench.analyses.with_session(request);
+    Ok(bench.loops.clone().set_inbox_grade(request).await?.into_inner())
+}
+
+fn titles(rows: &[crate::proto::InboxRow]) -> Vec<&str> {
+    rows.iter().map(|row| row.title.as_str()).collect()
+}
+
+#[tokio::test]
+async fn the_inbox_lists_the_three_kinds_and_pins_what_is_critical() {
+    let bench = Box::pin(Bench::start()).await;
+    let (_, suggestion) = bench.suggestion().await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    add_alert(&bench, SLOW, "Slow requests").await;
+    add_insight(&bench, "Slow clippy", "metrics:slowest-check:clippy").await;
+    add_insight(&bench, "Slow again", &format!("metrics:sentinel:{SLOW}")).await;
+    add_insight(&bench, "It has no finding", "metrics:sentinel:00000000000000d9").await;
+
+    let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
+    assert_eq!((inbox.needs_you, inbox.in_flight, inbox.snoozed, inbox.done), (4, 0, 0, 0));
+    assert_eq!(titles(&inbox.act_now), ["PublicSiteDown"]);
+    assert_eq!(inbox.act_now[0].reason, "A public site is down.");
+    let pinned = &inbox.act_now[0].members[0];
+    assert_eq!(pinned.note, "today's suggestions are used up");
+    assert_eq!(
+        (pinned.project_slug.as_str(), pinned.state()),
+        ("elo", crate::proto::InboxState::Held)
+    );
+    let cards: Vec<_> =
+        inbox.groups.iter().map(|group| (group.name.as_str(), titles(&group.rows))).collect();
+    assert_eq!(
+        cards,
+        [
+            ("CI and delivery", vec!["Slow clippy"]),
+            ("Performance", vec!["Slow requests"]),
+            ("Tests", vec!["Flaky"]),
+        ]
+    );
+    let repeated = &inbox.groups[1].rows[0];
+    assert_eq!(repeated.members.len(), 1, "nobody started the insight that repeats the finding");
+    let loop_row = &inbox.groups[2].rows[0].members[0];
+    assert_eq!(loop_row.item.as_ref().unwrap().id, suggestion);
+    assert_eq!(loop_row.grade(), crate::proto::InboxGrade::Medium, "high impact and a cited run");
+    assert_eq!((inbox.missing.len(), inbox.is_cut, inbox.sentinel_paused), (0, false, false));
+    assert_eq!(count(&bench).await, (1, false));
+
+    let only_insights = crate::proto::ListInboxRequest {
+        kind: crate::proto::InboxKind::Insight.into(),
+        grouping: crate::proto::InboxGrouping::Project.into(),
+        ..asks(crate::proto::InboxTray::NeedsYou)
+    };
+    let found = list(&bench, only_insights).await.unwrap();
+    assert_eq!((found.needs_you, found.act_now_total), (1, 1));
+    assert_eq!(found.groups[0].key, "project:elo");
+
+    let anonymous = bench.loops.clone().count_act_now(crate::proto::CountActNowRequest {}).await;
+    assert_eq!(anonymous.unwrap_err().code(), tonic::Code::Unauthenticated);
+    for refused in [
+        crate::proto::ListInboxRequest::default(),
+        crate::proto::ListInboxRequest {
+            search: "a".repeat(201),
+            ..asks(crate::proto::InboxTray::Done)
+        },
+    ] {
+        let refused = list(&bench, refused).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    }
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_source_that_fails_is_named_and_the_others_still_show() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    add_insight(&bench, "Slow clippy", "metrics:slowest-check:clippy").await;
+    let hide = async |table: &str| {
+        let sql = format!("ALTER TABLE {table} RENAME TO {table}_gone");
+        bench.client().batch_execute(&sql).await.unwrap();
+    };
+    let sentinel = database::types::inbox::CheckSource::Sentinel;
+    let failing = features::checks::failed(bench.pool(), sentinel, "Grafana is down");
+    database::within(database::Budget::of(1), failing).await;
+    hide("suggestions").await;
+    let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
+    assert_eq!(inbox.missing().collect::<Vec<_>>(), [crate::proto::InboxKind::Suggestion]);
+    assert_eq!((inbox.needs_you, inbox.act_now_total), (2, 1));
+    assert_eq!(count(&bench).await, (1, true));
+    hide("sentinel_findings").await;
+    let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
+    assert_eq!(inbox.missing.len(), 2);
+    assert_eq!((inbox.needs_you, inbox.act_now_total), (1, 0));
+    assert_eq!(inbox.checks.len(), 1, "a missing source doesn't hide when it was last checked");
+    hide("source_checks").await;
+    let unknown = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await;
+    assert!(unknown.is_err(), "garimpo doesn't say that it never checked when it can't know");
+    bench
+        .client()
+        .batch_execute("ALTER TABLE source_checks_gone RENAME TO source_checks")
+        .await
+        .unwrap();
+    hide("insights").await;
+    assert!(list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.is_err());
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_person_changes_a_grade_and_the_scorecard_counts_it() {
+    let bench = Box::pin(Bench::start()).await;
+    let (_, suggestion) = bench.suggestion().await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    let insight = add_insight(&bench, "Slow clippy", "metrics:slowest-check:clippy").await;
+    let low = crate::proto::InboxGrade::Low;
+    let critical = crate::proto::InboxGrade::Critical;
+    let by_rules = crate::proto::InboxGrade::Unspecified;
+    let finding = crate::proto::InboxKind::Finding;
+
+    let lowered = set_grade(&bench, finding, DOWN, low).await.unwrap();
+    assert_eq!(lowered.grade(), low);
+    assert_eq!(lowered.reason, "Someone graded it Low. By the rules it's Critical.");
+    assert_eq!(count(&bench).await, (0, false));
+    for (kind, id) in [
+        (crate::proto::InboxKind::Insight, insight.as_str()),
+        (crate::proto::InboxKind::Suggestion, suggestion.as_str()),
+    ] {
+        assert_eq!(set_grade(&bench, kind, id, critical).await.unwrap().grade(), critical);
+    }
+    assert_eq!(count(&bench).await, (2, false));
+
+    let config = "[sentinel]\ndefault_repo = \"acme/ops\"\ndefault_visibility = \"private\"\n\
+                  garimpo_url = \"https://garimpo.test\"\n\
+                  [[alert_probe]]\nname = \"grafana-alerts\"\n";
+    let config = std::sync::Arc::new(sentinel::config::parse(config).unwrap());
+    let studying = features::sentinel::learning::study(bench.pool(), config, Vec::new());
+    let study = database::within(database::Budget::of(1), studying).await.unwrap();
+    assert_eq!(study.scorecard.regrades, sentinel::learn::Regrades { up: 0, down: 1 });
+    assert_eq!(study.scorecard.probes[0].regrades.down, 1);
+
+    assert_eq!(set_grade(&bench, finding, DOWN, by_rules).await.unwrap().grade(), critical);
+    assert_eq!(count(&bench).await, (3, false));
+    let sql = "SELECT count(*) FROM inbox_regrades WHERE finding_fingerprint = $1::text";
+    let kept: i64 = bench.client().query_one(sql, &[&DOWN]).await.unwrap().get(0);
+    assert_eq!(kept, 2, "each change is kept");
+    let sql = "SELECT count(*) FROM admin_logs WHERE method LIKE '%SetInboxGrade%'";
+    let logged: i64 = bench.client().query_one(sql, &[]).await.unwrap().get(0);
+    assert_eq!(logged, 4);
+
+    for (kind, id, code) in [
+        (finding, SLOW, tonic::Code::NotFound),
+        (finding, "nope", tonic::Code::InvalidArgument),
+        (crate::proto::InboxKind::Insight, "999999", tonic::Code::NotFound),
+        (crate::proto::InboxKind::Insight, "-1", tonic::Code::InvalidArgument),
+        (crate::proto::InboxKind::Suggestion, DOWN, tonic::Code::InvalidArgument),
+        (crate::proto::InboxKind::Unspecified, DOWN, tonic::Code::InvalidArgument),
+    ] {
+        assert_eq!(set_grade(&bench, kind, id, low).await.unwrap_err().code(), code, "{id}");
+    }
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn grading_an_insight_that_follows_a_finding_grades_the_finding() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    let insight = add_insight(&bench, "Site down", &format!("metrics:sentinel:{DOWN}")).await;
+    bench.client().execute(FILE, &[]).await.unwrap();
+    assert_eq!(count(&bench).await, (1, false));
+    let low = crate::proto::InboxGrade::Low;
+    let lowered = set_grade(&bench, crate::proto::InboxKind::Insight, &insight, low).await.unwrap();
+    assert_eq!(lowered.grade(), low);
+    assert_eq!(count(&bench).await, (0, false));
+    let inbox = list(&bench, asks(crate::proto::InboxTray::InFlight)).await.unwrap();
+    assert_eq!((inbox.needs_you, inbox.in_flight), (0, 1));
+    assert_eq!((inbox.groups[0].rows.len(), inbox.groups[0].rows[0].problems), (1, 1));
+    let members = &inbox.groups[0].rows[0].members;
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().all(|item| item.grade() == low && item.chosen_grade() == low));
+    let sql = "SELECT count(*) FROM inbox_regrades WHERE finding_fingerprint = $1::text";
+    let kept: i64 = bench.client().query_one(sql, &[&DOWN]).await.unwrap().get(0);
+    assert_eq!(kept, 1);
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_closed_finding_that_nobody_sees_any_more_leaves_act_now() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    let close = "UPDATE sentinel_findings SET state = 'closed_completed', issue_repo = 'acme/elo',
+                     issue_number = 1, issue_url = 'https://github.com/acme/elo/issues/1',
+                     issue_created_at = now(), issue_updated_at = now()";
+    bench.client().execute(close, &[]).await.unwrap();
+    assert_eq!(count(&bench).await, (1, false), "it came back and its reopening is held");
+    let stop = "UPDATE sentinel_findings SET first_seen = now() - INTERVAL '9 days',
+                    last_seen = now() - INTERVAL '4 hours'";
+    bench.client().execute(stop, &[]).await.unwrap();
+    assert_eq!(count(&bench).await, (0, false));
+    let inbox = list(&bench, asks(crate::proto::InboxTray::Done)).await.unwrap();
+    assert_eq!((inbox.needs_you, inbox.act_now_total, inbox.done), (0, 0, 1));
+    let again = "UPDATE sentinel_findings SET last_seen = now()
+                 RETURNING active_since = last_seen";
+    let restarted: bool = bench.client().query_one(again, &[]).await.unwrap().get(0);
+    assert!(restarted, "missed sweeps of a closed finding aren't counted, so time decides");
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn act_now_counts_what_the_inbox_pins_when_a_followed_finding_is_muted() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    add_insight(&bench, "Site down", &format!("metrics:sentinel:{DOWN}")).await;
+    let mute = "UPDATE sentinel_findings SET state = 'muted', hold_reason = NULL,
+                    mute_reason = 'known'";
+    bench.client().execute(mute, &[]).await.unwrap();
+    bench.client().execute(FILE, &[]).await.unwrap();
+    let inbox = list(&bench, asks(crate::proto::InboxTray::InFlight)).await.unwrap();
+    assert_eq!((inbox.in_flight, inbox.done, inbox.act_now_total), (1, 1, 1));
+    assert_eq!(count(&bench).await, (inbox.act_now_total, false));
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_finding_starts_again_after_three_sweeps_or_a_day_without_it() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    let restarted = async |last_seen: &str, absent: i32| {
+        let reset = "UPDATE sentinel_findings SET first_seen = now() - INTERVAL '9 days',
+                         last_seen = now() - $1::text::interval, absent_sweeps = $2::int";
+        let client = bench.client();
+        client.execute(reset, &[&last_seen, &absent]).await.unwrap();
+        let sql = "UPDATE sentinel_findings SET active_since = first_seen";
+        client.execute(sql, &[]).await.unwrap();
+        let sql = "UPDATE sentinel_findings SET last_seen = now(), absent_sweeps = 0
+                   RETURNING active_since = last_seen";
+        client.query_one(sql, &[]).await.unwrap().get::<_, bool>(0)
+    };
+    assert!(!restarted("1 hour", 0).await);
+    assert!(!restarted("1 hour", 2).await);
+    assert!(restarted("1 hour", 3).await);
+    assert!(!restarted("23 hours", 0).await);
+    assert!(restarted("25 hours", 0).await);
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn an_open_copy_leaves_the_inbox_and_started_or_answered_ones_stay_in_their_tray() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    let add_copy = async |change: &str| {
+        let copy = add_insight(&bench, "Site down", &format!("metrics:sentinel:{DOWN}")).await;
+        let sql = format!("UPDATE insights SET {change} WHERE id = {copy}");
+        bench.client().batch_execute(&sql).await.unwrap();
+        let inbox = list(&bench, asks(crate::proto::InboxTray::Done)).await.unwrap();
+        let shown: Vec<_> = inbox
+            .groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .flat_map(|row| &row.members)
+            .map(crate::proto::InboxMember::state)
+            .collect();
+        ((inbox.needs_you, inbox.in_flight, inbox.done), shown)
+    };
+    assert_eq!(add_copy("title = title").await, ((1, 0, 0), vec![]));
+    bench.client().execute("DELETE FROM insights", &[]).await.unwrap();
+    let expired = "state = 'dismissed', expiry_reason = 'The inbox shows its finding.'";
+    assert_eq!(add_copy(expired).await, ((1, 0, 0), vec![]));
+    let answered = vec![crate::proto::InboxState::Dismissed];
+    assert_eq!(add_copy("state = 'dismissed'").await, ((1, 0, 1), answered));
+    bench.client().execute("DELETE FROM insights", &[]).await.unwrap();
+    let started = add_copy("github_issue_number = 7").await;
+    assert_eq!(started, ((0, 1, 0), vec![]), "the finding follows its started copy");
+    assert_eq!(count(&bench).await, (1, false));
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn the_inbox_names_the_source_whose_sweep_fails_until_it_works_again() {
+    let bench = Box::pin(Bench::start()).await;
+    let sweep = async || {
+        let days = features::insights::BaselineDays::DEFAULT;
+        let sweeping = features::insights::suggest::sweep_all_projects(bench.pool(), days);
+        let most = features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX;
+        Box::pin(database::within(database::Budget::of(most), sweeping)).await
+    };
+    let checks = async || {
+        let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
+        inbox.checks.into_iter().next()
+    };
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        bench.client().batch_execute(&sql).await.unwrap();
+    };
+    assert_eq!(checks().await, None, "nothing was checked yet");
+    sweep().await.unwrap();
+    let worked = checks().await.unwrap();
+    assert_eq!(worked.source(), crate::proto::InboxCheckSource::Insights);
+    assert_eq!(worked.failure, None);
+
+    rename("workers", "workers_gone").await;
+    assert!(sweep().await.is_err());
+    let failing = checks().await.unwrap();
+    assert_eq!(failing.checked_at, worked.checked_at);
+    assert_ne!(failing.failure.unwrap().error, "");
+    rename("workers_gone", "workers").await;
+    sweep().await.unwrap();
+    let again = checks().await.unwrap();
+    assert_eq!(again.failure, None);
+    assert_ne!(again.checked_at, worked.checked_at);
+    bench.analyses.signals.closer.close();
+}

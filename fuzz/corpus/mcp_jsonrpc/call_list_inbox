@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"list_inbox","arguments":{"project":"garimpo","kind":"finding","grade":"high","tray":"needs_you","state":"held","offset":25,"limit":10}}}

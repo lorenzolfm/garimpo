@@ -26,6 +26,18 @@ pub const WORKER_HEADROOM_AGE: &str = "garimpo.worker.headroom.age";
 pub const JOB_PEAK_MEMORY: &str = "garimpo.job.peak_memory";
 pub const JOB_CPU_TIME: &str = "garimpo.job.cpu_time";
 pub const JOB_CPU_CORES: &str = "garimpo.job.cpu_cores";
+pub const SENTINEL_SWEEPS: &str = "garimpo.sentinel.sweeps";
+pub const SENTINEL_PROBE_FAILURES: &str = "garimpo.sentinel.probe.failures";
+pub const SENTINEL_BUDGET_REFUSALS: &str = "garimpo.sentinel.budget.refusals";
+pub const SENTINEL_GITHUB_WRITES: &str = "garimpo.sentinel.github.writes";
+pub const SENTINEL_FINDINGS: &str = "garimpo.sentinel.findings";
+pub const SENTINEL_SUGGESTIONS_WAITING: &str = "garimpo.sentinel.suggestions.waiting";
+pub const SENTINEL_SUGGESTIONS_LAST_DAY: &str = "garimpo.sentinel.suggestions.last_day";
+pub const SENTINEL_PAUSED: &str = "garimpo.sentinel.paused";
+pub const SENTINEL_OUTCOMES: &str = "garimpo.sentinel.outcomes";
+pub const SENTINEL_PRECISION: &str = "garimpo.sentinel.precision";
+pub const SENTINEL_TIME_TO_ACTION: &str = "garimpo.sentinel.time_to_action";
+pub const SENTINEL_FIXES: &str = "garimpo.sentinel.fixes";
 
 pub const ATTR_PROJECT_SLUG: &str = "project.slug";
 pub const ATTR_CHECK_NAME: &str = "check.name";
@@ -43,6 +55,13 @@ pub const ATTR_EVAL_CACHE_STATUS: &str = "eval.cache.status";
 pub const ATTR_WORKER_PHASE: &str = "worker.phase";
 pub const ATTR_PULL_REQUEST_AUTHOR: &str = "pull_request.author";
 pub const ATTR_PULL_REQUEST_STATE: &str = "pull_request.state";
+pub const ATTR_SENTINEL_TRIGGER: &str = "sentinel.trigger";
+pub const ATTR_SENTINEL_RESULT: &str = "sentinel.result";
+pub const ATTR_SENTINEL_BUDGET: &str = "sentinel.budget";
+pub const ATTR_SENTINEL_WRITE: &str = "sentinel.write";
+pub const ATTR_SENTINEL_STATE: &str = "sentinel.state";
+pub const ATTR_SENTINEL_OUTCOME: &str = "sentinel.outcome";
+pub const ATTR_SENTINEL_FIX: &str = "sentinel.fix";
 
 pub const QUEUE_WAIT_BUCKETS: [f64; 13] =
     [0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
@@ -441,6 +460,10 @@ struct Instruments {
     job_peak_memory: opentelemetry::metrics::Histogram<f64>,
     job_cpu_time: opentelemetry::metrics::Histogram<f64>,
     job_cpu_cores: opentelemetry::metrics::Histogram<f64>,
+    sentinel_sweeps: opentelemetry::metrics::Counter<u64>,
+    sentinel_probe_failures: opentelemetry::metrics::Counter<u64>,
+    sentinel_budget_refusals: opentelemetry::metrics::Counter<u64>,
+    sentinel_github_writes: opentelemetry::metrics::Counter<u64>,
 }
 
 fn instruments() -> &'static Instruments {
@@ -548,6 +571,31 @@ fn instruments() -> &'static Instruments {
             .with_unit("{core}")
             .with_boundaries(JOB_CPU_CORES_BUCKETS.to_vec())
             .build();
+        let sentinel_sweeps = meter
+            .u64_counter(SENTINEL_SWEEPS)
+            .with_unit("{sweep}")
+            .with_description("Sentinel sweeps, by what started them and how they ended")
+            .build();
+        let sentinel_probe_failures = meter
+            .u64_counter(SENTINEL_PROBE_FAILURES)
+            .with_unit("{probe}")
+            .with_description("Probes that failed in a Sentinel sweep")
+            .build();
+        let sentinel_budget_refusals = meter
+            .u64_counter(SENTINEL_BUDGET_REFUSALS)
+            .with_unit("{suggestion}")
+            .with_description(
+                "Suggestions that a Sentinel sweep held back, by the budget that was spent",
+            )
+            .build();
+        let sentinel_github_writes = meter
+            .u64_counter(SENTINEL_GITHUB_WRITES)
+            .with_unit("{write}")
+            .with_description(
+                "Suggestions that a person filed and Sentinel delivered to GitHub, by kind and \
+                 result",
+            )
+            .build();
         Instruments {
             nar_upload_duration,
             nar_upload_throughput,
@@ -564,8 +612,78 @@ fn instruments() -> &'static Instruments {
             job_peak_memory,
             job_cpu_time,
             job_cpu_cores,
+            sentinel_sweeps,
+            sentinel_probe_failures,
+            sentinel_budget_refusals,
+            sentinel_github_writes,
         }
     })
+}
+
+pub fn record_sentinel_sweep(
+    trigger: crate::sentinel::Trigger,
+    outcome: &Result<crate::sentinel::SweepSummary, crate::sentinel::SweepError>,
+) {
+    let trigger = match trigger {
+        crate::sentinel::Trigger::Schedule => "schedule",
+        crate::sentinel::Trigger::Person => "person",
+    };
+    let result = match outcome {
+        Ok(_) => "finished",
+        Err(crate::sentinel::SweepError::Paused) => "paused",
+        Err(crate::sentinel::SweepError::AlreadyRunning) => "already_running",
+        Err(crate::sentinel::SweepError::TimedOut) => "timed_out",
+        Err(crate::sentinel::SweepError::Database(_) | crate::sentinel::SweepError::Ledger(_)) => {
+            "failed"
+        },
+    };
+    let metrics = instruments();
+    metrics.sentinel_sweeps.add(
+        1,
+        &[
+            opentelemetry::KeyValue::new(ATTR_SENTINEL_TRIGGER, trigger),
+            opentelemetry::KeyValue::new(ATTR_SENTINEL_RESULT, result),
+        ],
+    );
+    let Ok(summary) = outcome else {
+        return;
+    };
+    metrics.sentinel_probe_failures.add(u64::from(summary.probe_failures), &[]);
+    for (budget, refused) in &summary.refusals {
+        metrics.sentinel_budget_refusals.add(
+            u64::from(*refused),
+            &[opentelemetry::KeyValue::new(ATTR_SENTINEL_BUDGET, *budget)],
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SentinelWriteResult {
+    Written,
+    Refused,
+}
+
+pub(crate) fn record_sentinel_github_write(
+    kind: sentinel::triage::SuggestionKind,
+    result: SentinelWriteResult,
+) {
+    let write = match kind {
+        sentinel::triage::SuggestionKind::Open => "open",
+        sentinel::triage::SuggestionKind::Comment => "comment",
+        sentinel::triage::SuggestionKind::Reopen => "reopen",
+        sentinel::triage::SuggestionKind::Quiet => "quiet",
+    };
+    let result = match result {
+        SentinelWriteResult::Written => "written",
+        SentinelWriteResult::Refused => "refused",
+    };
+    instruments().sentinel_github_writes.add(
+        1,
+        &[
+            opentelemetry::KeyValue::new(ATTR_SENTINEL_WRITE, write),
+            opentelemetry::KeyValue::new(ATTR_SENTINEL_RESULT, result),
+        ],
+    );
 }
 
 #[must_use]
@@ -1132,6 +1250,14 @@ pub struct DomainGauges {
     workers: opentelemetry::metrics::Gauge<u64>,
     worker_ci_slots_blocked: opentelemetry::metrics::Gauge<u64>,
     pull_requests: opentelemetry::metrics::Gauge<u64>,
+    sentinel_findings: opentelemetry::metrics::Gauge<u64>,
+    sentinel_suggestions_waiting: opentelemetry::metrics::Gauge<u64>,
+    sentinel_suggestions_last_day: opentelemetry::metrics::Gauge<u64>,
+    sentinel_paused: opentelemetry::metrics::Gauge<u64>,
+    sentinel_outcomes: opentelemetry::metrics::Gauge<u64>,
+    sentinel_precision: opentelemetry::metrics::Gauge<f64>,
+    sentinel_time_to_action: opentelemetry::metrics::Gauge<f64>,
+    sentinel_fixes: opentelemetry::metrics::Gauge<u64>,
     headroom_state:
         std::sync::Arc<std::sync::Mutex<Vec<database::queries::metrics::WorkerHeadroomMetric>>>,
     _headroom_cores_free: opentelemetry::metrics::ObservableGauge<f64>,
@@ -1205,6 +1331,61 @@ impl DomainGauges {
             .with_description(
                 "GitHub pull requests per project, author (top 8 plus other), and state, \
                  from the leader alone",
+            )
+            .build();
+        let sentinel_findings = meter
+            .u64_gauge(SENTINEL_FINDINGS)
+            .with_unit("{finding}")
+            .with_description("Sentinel findings, by state, from the leader alone")
+            .build();
+        let sentinel_suggestions_waiting = meter
+            .u64_gauge(SENTINEL_SUGGESTIONS_WAITING)
+            .with_unit("{suggestion}")
+            .with_description("Sentinel suggestions that wait for a person, from the leader alone")
+            .build();
+        let sentinel_suggestions_last_day = meter
+            .u64_gauge(SENTINEL_SUGGESTIONS_LAST_DAY)
+            .with_unit("{suggestion}")
+            .with_description(
+                "Sentinel suggestions made in the last 24 hours, which the daily budget counts, \
+                 from the leader alone",
+            )
+            .build();
+        let sentinel_paused = meter
+            .u64_gauge(SENTINEL_PAUSED)
+            .with_unit("{state}")
+            .with_description("Whether Sentinel is paused (1) or not (0), from the leader alone")
+            .build();
+        let sentinel_outcomes = meter
+            .u64_gauge(SENTINEL_OUTCOMES)
+            .with_unit("{finding}")
+            .with_description(
+                "Findings that Sentinel raised in the last 28 days, by what people did with them, \
+                 from the leader alone",
+            )
+            .build();
+        let sentinel_precision = meter
+            .f64_gauge(SENTINEL_PRECISION)
+            .with_unit("1")
+            .with_description(
+                "Share of the decided findings of the last 28 days that someone acted on, from \
+                 the leader alone",
+            )
+            .build();
+        let sentinel_time_to_action = meter
+            .f64_gauge(SENTINEL_TIME_TO_ACTION)
+            .with_unit("s")
+            .with_description(
+                "Median time from raising a finding to acting on it in the last 28 days, from \
+                 the leader alone",
+            )
+            .build();
+        let sentinel_fixes = meter
+            .u64_gauge(SENTINEL_FIXES)
+            .with_unit("{fix}")
+            .with_description(
+                "Fixes of the last 28 days, by what happened to their signal, from the leader \
+                 alone",
             )
             .build();
         let headroom_state: std::sync::Arc<
@@ -1373,6 +1554,14 @@ impl DomainGauges {
             workers,
             worker_ci_slots_blocked,
             pull_requests,
+            sentinel_findings,
+            sentinel_suggestions_waiting,
+            sentinel_suggestions_last_day,
+            sentinel_paused,
+            sentinel_outcomes,
+            sentinel_precision,
+            sentinel_time_to_action,
+            sentinel_fixes,
             headroom_state,
             _headroom_cores_free: headroom_cores_free,
             _headroom_memory_available: headroom_memory_available,
@@ -1384,6 +1573,56 @@ impl DomainGauges {
             shown_workers: std::collections::BTreeSet::new(),
             shown_pull_requests: std::collections::BTreeSet::new(),
         }
+    }
+
+    fn record_scorecard(&self, scorecard: &sentinel::learn::Scorecard) {
+        let sentinel::learn::Tallies { raised: _, acted, dismissed, ignored, undecided } =
+            scorecard.total;
+        for (outcome, count) in [
+            ("acted", acted),
+            ("dismissed", dismissed),
+            ("ignored", ignored),
+            ("undecided", undecided),
+        ] {
+            let attributes = [opentelemetry::KeyValue::new(ATTR_SENTINEL_OUTCOME, outcome)];
+            self.sentinel_outcomes.record(u64::from(count), &attributes);
+        }
+        if let Some(precision) = scorecard.total.precision() {
+            self.sentinel_precision.record(precision, &[]);
+        }
+        if let Some(minutes) = scorecard.minutes_to_action {
+            self.sentinel_time_to_action.record(f64::from(minutes) * 60.0, &[]);
+        }
+        let sentinel::learn::Fixes { gone, reduced, unchanged, too_early, unknown } =
+            scorecard.fixes;
+        for (fix, count) in [
+            ("gone", gone),
+            ("reduced", reduced),
+            ("unchanged", unchanged),
+            ("too_early", too_early),
+            ("unknown", unknown),
+        ] {
+            let attributes = [opentelemetry::KeyValue::new(ATTR_SENTINEL_FIX, fix)];
+            self.sentinel_fixes.record(u64::from(count), &attributes);
+        }
+    }
+
+    fn record_sentinel(
+        &self,
+        findings: &[database::queries::sentinel::FindingStateCount],
+        status: &crate::sentinel::suggestions::Status,
+    ) {
+        for state in database::types::sentinel::SentinelFindingState::ALL.iter().copied() {
+            let counted = findings.iter().find(|group| group.state == state);
+            let count = counted.map_or(0, |group| {
+                u64::try_from(group.count).unwrap_or_else(|_| unreachable!("{}", group.count))
+            });
+            self.sentinel_findings
+                .record(count, &[opentelemetry::KeyValue::new(ATTR_SENTINEL_STATE, state.label())]);
+        }
+        self.sentinel_suggestions_waiting.record(u64::from(status.waiting), &[]);
+        self.sentinel_suggestions_last_day.record(u64::from(status.suggested_last_day.all), &[]);
+        self.sentinel_paused.record(u64::from(status.control.paused()), &[]);
     }
 
     pub fn record(
@@ -1484,7 +1723,7 @@ pub async fn sample_domain_gauges(
     pool: &database::Pool,
     gauges: &mut DomainGauges,
 ) -> Result<(), database::Error> {
-    let (jobs, runs, workers, blocked_slots, headroom, overdue_leases, pull_requests) = pool
+    let (counts, sentinel) = pool
         .read(async move |connection| {
             let jobs = database::queries::metrics::count_jobs_by_state(connection).await?;
             let runs = database::queries::metrics::count_unfinished_runs(connection).await?;
@@ -1499,9 +1738,20 @@ pub async fn sample_domain_gauges(
             .await?;
             let pull_requests =
                 database::queries::pull_requests::count_pull_requests_by_author(connection).await?;
-            Ok((jobs, runs, workers, blocked_slots, headroom, overdue_leases, pull_requests))
+            let findings = database::queries::sentinel::count_findings_by_state(connection).await?;
+            let status = crate::sentinel::suggestions::load_status(connection).await?;
+            let counts =
+                (jobs, runs, workers, blocked_slots, headroom, overdue_leases, pull_requests);
+            let scorecard = crate::sentinel::learning::load_scorecard(connection).await?;
+            Ok((counts, (findings, status, scorecard)))
         })
         .await?;
+    let (jobs, runs, workers, blocked_slots, headroom, overdue_leases, pull_requests) = counts;
+    let (findings, status, scorecard) = sentinel;
+    gauges.record_sentinel(&findings, &status);
+    if let Some(scorecard) = &scorecard {
+        gauges.record_scorecard(scorecard);
+    }
     gauges.record(jobs, &runs, &workers, &blocked_slots, &headroom, overdue_leases, &pull_requests);
     Ok(())
 }

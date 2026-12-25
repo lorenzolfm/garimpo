@@ -1,0 +1,384 @@
+{
+  "answer": {
+    "suggestions": [
+      {
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** `parse_coupon` must not panic on any input, and the key coupon rules must be tested.\n\n**Start:** `src/cart/coupon.rs`. The panic is at line 141, column 22 (`byte index 7 is not a char boundary`). The crash input is in the artifacts of the fuzz runs from Dec 20 to 22, for example `crashes/crash-eccbc87e4b5c`.\n\n**Mutants to kill:** line 97 (`discount` replaced by 0), line 104 (`>` to `>=` in `is_over`), line 131 (`stack` forced to true). The log shows only these three of the 28 in this file, so rerun mutation testing to get the rest.\n\n**Constraints:** don't change which valid coupons are accepted or what they are worth. If a test shows odd behaviour, ask first.\n\n**Done when:** the crash input is a passing test, `parse_coupon` fuzzes for its default hour without a crash, and those three mutants are caught.",
+            "impact": "Stops the known crash. Later changes to discounts, limits and stacking get caught by tests, which also makes a later split safer.",
+            "risk": "The long function stays hard to change. Writing tests may show that current discount behaviour is wrong and needs a product decision.",
+            "risk_level": "low",
+            "scope": "src/cart/coupon.rs and its tests. Small.",
+            "summary": "Fix the slicing at line 141, add the crash input as a regression test, and add tests that kill the listed mutants: discount replaced by 0, > changed to >= in is_over, and stack forced to true.",
+            "title": "Fix the panic and pin it with tests"
+          },
+          {
+            "brief": "**Goal:** make the coupon code cheap and safe to change.\n\n**Start:** `src/cart/coupon.rs`. There is a 412-line function at line 88, a panic at line 141 (`byte index 7 is not a char boundary`), and 28 surviving mutants in the file.\n\n**Order:**\n1. Fix the panic, using `crashes/crash-eccbc87e4b5c` from the Dec 22 fuzz run as a test.\n2. Add tests until the surviving mutants are caught. Include single use: `cart::coupon::tests::a_coupon_is_used_once` failed once on Dec 20 with 2 instead of 1, so check why.\n3. Split parsing, limits and discount or stacking rules.\n\n**Constraints:** no change in discounts or accepted codes without asking.\n\n**Done when:** clippy no longer warns about this function, mutation testing shows few or no survivors in the coupon code, and fuzzing runs clean.",
+            "impact": "Each rule can be changed and tested alone. It also removes the standing clippy warning and narrows where the fuzzer has to look.",
+            "risk": "A refactor of money rules can change totals where tests are still thin.",
+            "risk_level": "medium",
+            "scope": "src/cart/coupon.rs, its tests and its callers if signatures change. Medium.",
+            "summary": "Fix the panic, write tests for the current behaviour until the surviving mutants are caught, then break the 412-line function into parsing, validity limits and discount or stacking rules.",
+            "title": "Test first, then split the coupon code"
+          }
+        ],
+        "problem": "Scheduled fuzzing of parse_coupon on Dec 20, 21 and 22 panicked each time at src/cart/coupon.rs:141:22 with 'byte index 7 is not a char boundary', all on the same commit. That points to text being cut in the middle of a multi-byte character, such as an accented letter. I couldn't see whether a shopper's input reaches this line, but Portuguese speakers could plausibly type such characters. The same file holds 28 of the 31 surviving mutants in the Dec 22 mutation run. Clippy reports a 412-line function (limit 100) at line 88, on Dec 16 and still on Dec 22. A coupon test, a_coupon_is_used_once, also failed one push on Dec 20 (left 2, right 1).",
+        "recommended": 1,
+        "runs": [
+          {
+            "note": "Dec 20 fuzz run: panic at src/cart/coupon.rs:141:22.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000011"
+          },
+          {
+            "note": "Dec 21 fuzz run: same panic.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000021"
+          },
+          {
+            "note": "Dec 22 fuzz run: same panic.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000031"
+          },
+          {
+            "note": "Mutation run: 31 missed mutants, 28 of them in src/cart/coupon.rs.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000032"
+          },
+          {
+            "note": "Clippy job: 412-line function at src/cart/coupon.rs:88.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000024"
+          },
+          {
+            "note": "Push failed on cart::coupon::tests::a_coupon_is_used_once.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000015"
+          }
+        ],
+        "signals": [],
+        "title": "Coupon code crashes and is weakly tested"
+      },
+      {
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** no known vulnerable `panparser`, and an audit step that can fail.\n\n**Start:** `cargo tree -i panparser`. The path is `panparser 0.3.1 <- coupons <- panfold`. Upgrade to 0.3.4 or later, then remove `|| true` after `cargo audit` in the CI config.\n\n**Constraints:** if `coupons` blocks the upgrade, say so and don't silence the audit again without a written, dated exception for this one ID.\n\n**Done when:** the audit job exits 0 with no `|| true`, and tests pass.",
+            "impact": "Closes this advisory, and future ones stop the run instead of hiding.",
+            "risk": "coupons may not allow 0.3.4, and a new unrelated advisory could block pushes.",
+            "risk_level": "low",
+            "scope": "Cargo.lock, possibly the coupons manifest, and the CI audit step. Small.",
+            "summary": "Move panparser to 0.3.4 or later and remove '|| true' from the audit step.",
+            "title": "Upgrade panparser and make audit fail again"
+          },
+          {
+            "brief": "**Goal:** drop `panparser` from the dependency tree, if that is cheap.\n\n**Start:** find how `coupons` uses `panparser 0.3.1` (RUSTSEC-2099-0001). If the use is large, upgrade to 0.3.4 or later instead.\n\n**Constraints:** the same coupon codes must be accepted before and after. Write those tests first, and remove `|| true` from the audit step.\n\n**Done when:** `cargo audit` passes without `|| true` and the coupon tests and fuzzing pass.",
+            "impact": "One less dependency that can hold back updates or bring advisories into coupon handling.",
+            "risk": "A new parser can accept or reject codes differently, and the coupon tests are thin.",
+            "risk_level": "medium",
+            "scope": "The coupons package and its tests. Medium, depending on how much it uses panparser.",
+            "summary": "Check what coupons uses panparser for, and replace it with code you already depend on or a small parser of your own.",
+            "title": "Remove or replace panparser"
+          }
+        ],
+        "problem": "cargo audit reports RUSTSEC-2099-0001 (8.1, high: reads past the end of a buffer) in panparser 0.3.1, pulled in through coupons. The job still passes because of '|| true'. The log shows this on Dec 16 and on Dec 22. The fix listed is 0.3.4 or later. While the step is silenced, a new advisory would also pass as green. I didn't check whether panfold reaches the affected code.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "Dec 16: audit reports the advisory and carries on.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000001"
+          },
+          {
+            "note": "Dec 22: same advisory, job still marked succeeded.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000024"
+          }
+        ],
+        "signals": [],
+        "title": "High-severity advisory is silenced in CI"
+      },
+      {
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "**Goal:** `cart::expiry::tests::an_idle_cart_expires` must pass reliably.\n\n**Start:** the test sleeps 2000 ms for a 2000 ms expiry. Make the sleep clearly longer than the expiry.\n\n**Constraints:** don't change the real cart expiry time.\n\n**Done when:** the test passes many times in a row, including on a busy machine.",
+            "impact": "Should stop most false failures right away.",
+            "risk": "Still depends on the wall clock and doesn't test the exact boundary.",
+            "risk_level": "low",
+            "scope": "One test. Very small.",
+            "summary": "Set a short expiry in the test and sleep clearly past it.",
+            "title": "Give the test a margin"
+          },
+          {
+            "brief": "**Goal:** test cart expiry without real sleeps.\n\n**Start:** the module behind `cart::expiry::tests`. Let `is_expired` use a time the test supplies.\n\n**Constraints:** keep current behaviour for real carts. If the exact-limit case is unclear, ask.\n\n**Done when:** tests cover before, at and after the limit, nothing sleeps, and they pass repeatedly.",
+            "impact": "Expiry rules become quick and exact to test, so changing the expiry later is cheap.",
+            "risk": "Touches production code, and the boundary rule (at the limit, expired or not) must be decided.",
+            "risk_level": "low",
+            "scope": "Cart expiry code and its tests. Small.",
+            "summary": "Pass the current time, or a clock, into the expiry check, and test just before, at and after the limit without sleeping.",
+            "title": "Let the test control time"
+          }
+        ],
+        "problem": "cart::expiry::tests::an_idle_cart_expires failed pushes on Dec 17, 19 and 21. It sleeps exactly 2000 ms of real time for a cart that expires after 2000 ms, so it sits right on the boundary. In each of those runs the other 610 tests passed. This is 3 of the 4 failed pushes listed since Dec 16, and it makes a red run easier to ignore.",
+        "recommended": 1,
+        "runs": [
+          {
+            "note": "Dec 17 push failed only on the expiry test.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000005"
+          },
+          {
+            "note": "Dec 19 push failed only on the expiry test.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000012"
+          },
+          {
+            "note": "Dec 21 push failed only on the expiry test.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000020"
+          }
+        ],
+        "signals": [],
+        "title": "Cart expiry test fails pushes at random"
+      },
+      {
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "**Goal:** get test results without waiting for the image.\n\n**Start:** the CI config, where `test` depends on `image`. The test log says it does not use the image.\n\n**Constraints:** anything that publishes or deploys the image must still require passing tests.\n\n**Done when:** `test` starts at the same time as `clippy` and `audit`.",
+            "impact": "Test results arrive much sooner, even when the cache misses. In the Dec 22 run, tests took about 4 minutes after a 14-minute image job.",
+            "risk": "The image build stays slow, and builds and tests may compete for the one builder seen.",
+            "risk_level": "low",
+            "scope": "CI config. Very small.",
+            "summary": "Remove the test job's dependency on the image job.",
+            "title": "Stop tests waiting for the image"
+          },
+          {
+            "brief": "**Goal:** fast image builds when dependencies don't change.\n\n**Start:** compare the `image` job logs. The Dec 22 run used key `commit-1ff1de77` (miss, 798 s build). A Dec 20 run used `Cargo.lock-4be1` (hit). Find what picks the key. Also remove the `image` dependency from `test`.\n\n**Constraints:** the image must always contain the current source. Deploys must still require passing tests.\n\n**Done when:** two pushes in a row with the same `Cargo.lock` show a cache hit on the second, and the image reflects the new code.",
+            "impact": "Pushes that don't change dependencies can reuse compiled crates, and tests no longer wait.",
+            "risk": "A wrong key can reuse stale layers. Application code must still rebuild on every change.",
+            "risk_level": "medium",
+            "scope": "Dockerfile and CI cache settings. Small to medium.",
+            "summary": "Find why some builds use a commit key, key the dependency layer on Cargo.lock, and also remove the unneeded test dependency.",
+            "title": "Key the cache on dependencies"
+          }
+        ],
+        "problem": "Most push and manual runs listed take about 17 to 19 minutes, while two took about 6. In the Dec 22 run, the image cache was keyed by commit (commit-1ff1de77), missed, and compiled 214 crates for 798 seconds. In a 6-minute run on Dec 20, the key came from Cargo.lock and hit. I read only those two image logs. The test job also waits for the image although its log says it doesn't use it. Every change pays this wait.",
+        "recommended": 1,
+        "runs": [
+          {
+            "note": "Dec 22: cache miss on a commit key, 798 s build, about 18.5 minutes in total.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000024"
+          },
+          {
+            "note": "Dec 20: cache hit on a Cargo.lock key, about 6 minutes in total.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000017"
+          }
+        ],
+        "signals": [],
+        "title": "Image cache misses slow most pipelines"
+      }
+    ],
+    "summary": "I found four things worth your time. The main one is `src/cart/coupon.rs`: repeated fuzz crashes, most of the surviving mutants and an oversized function all point there. The others are a high-severity dependency advisory that CI ignores, a timing-dependent cart test that failed 3 pushes, and an image cache miss that slows the pipeline. I didn't see the source code, so everything here comes from run results and job logs."
+  },
+  "calls": [
+    {
+      "arguments": {
+        "limit": 50,
+        "project": "panfold"
+      },
+      "result_id": null,
+      "tool": "list_runs"
+    },
+    {
+      "arguments": {
+        "project": "panfold",
+        "survivors_per_run": 25
+      },
+      "result_id": null,
+      "tool": "list_mutation_runs"
+    },
+    {
+      "arguments": {
+        "project": "panfold"
+      },
+      "result_id": null,
+      "tool": "list_crashes"
+    },
+    {
+      "arguments": {
+        "project": "panfold"
+      },
+      "result_id": null,
+      "tool": "list_fuzz_targets_and_runs"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000020"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000015"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000012"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000005"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000032"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000031"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000024"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000204"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000154"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000124"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000054"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000032"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000031"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000243"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000241"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000242"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000021"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000011"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000001"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000017"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000172"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000011"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000013"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    }
+  ],
+  "drawn": [],
+  "input_tokens": 177288,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "Image cache misses slow most pipelines",
+      "Cart expiry test fails pushes at random",
+      "High-severity advisory is silenced in CI",
+      "Coupon code crashes and is weakly tested"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 8019,
+  "pages": [],
+  "template": "code-health",
+  "upstream": []
+}
