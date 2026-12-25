@@ -4370,6 +4370,44 @@ async fn stuck_and_slower_fuzz_targets_share_a_card_until_none_is_left() {
     close.close();
 }
 
+#[tokio::test]
+async fn a_disabled_fuzz_target_is_neither_listed_nor_compared_with() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), clock);
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let fuzzing = FuzzSeeder { client: &client, project_id, worker_id };
+    let night = |number: i64| now - time::Duration::days(20 - number);
+    for (name, enabled) in [("parser", true), ("retired", false)] {
+        fuzzing.add_target(name, enabled, night(0)).await;
+    }
+    for number in 1..=4 {
+        let results = [("parser", 1_000, 50), ("retired", 1_000, 10)];
+        fuzzing.add_night(night(number), &results).await;
+    }
+    for number in 5..=8 {
+        let speed = if number > 6 { 400 } else { 1_000 };
+        fuzzing.add_night(night(number), &[("parser", speed, 50)]).await;
+    }
+
+    sweep_projects(&pool).await.unwrap();
+    let open = cards_by_fingerprint(&pool, false).await;
+    assert_eq!(open.keys().collect::<Vec<_>>(), ["fuzz:slower", "fuzz:stuck"]);
+    for card in open.values() {
+        let details = card.evidence.details();
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(details[0].starts_with("parser: "), "{details:?}");
+        assert!(!details[0].contains("other targets"), "{details:?}");
+        assert!((card.baseline_value.get() - 1.0).abs() < 1e-9);
+    }
+    close.close();
+}
+
 #[test]
 fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
     use opentelemetry::trace::TracerProvider as _;

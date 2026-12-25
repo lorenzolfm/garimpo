@@ -13,8 +13,11 @@ const _: () = assert!(STUCK_RUNS_MIN <= RUNS_MAX);
 const _: () = assert!(EARLIER_RUNS_MIN <= EARLIER_RUNS_MAX);
 const _: () = assert!(SLOW_RUNS_MIN + EARLIER_RUNS_MAX <= RUNS_MAX);
 const _: () = assert!(KEPT_SPEED_MAX > 0.0 && KEPT_SPEED_MAX < 1.0);
-const _: () = assert!(database::queries::projects::TARGETS_PER_PROJECT_MAX == 128);
-const _: () = assert!(database::types::insights::INSIGHT_EVIDENCE_DETAILS_MAX >= 128);
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const _: () = assert!(
+    database::types::insights::INSIGHT_EVIDENCE_DETAILS_MAX
+        >= database::queries::projects::TARGETS_PER_PROJECT_MAX as usize
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FuzzRun {
@@ -47,7 +50,6 @@ impl FuzzRun {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzHistory {
     pub target_name: String,
-    pub enabled: bool,
     pub runs: Vec<FuzzRun>,
 }
 
@@ -57,10 +59,9 @@ pub(super) fn histories(
 ) -> Vec<FuzzHistory> {
     targets
         .iter()
-        .filter(|target| target.kind == database::types::JobKind::Fuzz)
+        .filter(|target| target.enabled && target.kind == database::types::JobKind::Fuzz)
         .map(|target| FuzzHistory {
             target_name: target.name.clone().into_string(),
-            enabled: target.enabled,
             runs: crate::insights::suggest::fuzzing::finished(jobs, target)
                 .take(RUNS_MAX)
                 .map(FuzzRun::of)
@@ -80,17 +81,17 @@ struct Stuck<'history> {
 
 impl<'history> Stuck<'history> {
     fn of(history: &'history FuzzHistory) -> Option<Self> {
-        let mut measured = history.runs.iter().filter(|run| run.coverage_edges.is_some());
-        let latest = measured.clone().next()?;
+        let measured = history.runs.iter().filter_map(|run| Some((run.coverage_edges?, run)));
+        let (edges, latest) = measured.clone().next()?;
         let same: Vec<_> = measured
-            .by_ref()
-            .take_while(|run| run.coverage_edges == latest.coverage_edges)
+            .take_while(|(reached, _)| *reached == edges)
+            .map(|(_, run)| run)
             .filter(|run| run.executions >= STUCK_EXECUTIONS_MIN)
             .collect();
         (same.len() >= STUCK_RUNS_MIN).then(|| Self {
             target: &history.target_name,
             runs: same.len(),
-            edges: latest.coverage_edges.unwrap_or(0),
+            edges,
             executions: same.iter().fold(0, |sum, run| sum.saturating_add(run.executions)),
             corpus_files: latest.corpus_files,
         })
@@ -107,8 +108,7 @@ impl<'history> Stuck<'history> {
 }
 
 fn stuck_targets(histories: &[FuzzHistory]) -> Vec<Stuck<'_>> {
-    let mut stuck: Vec<_> =
-        histories.iter().filter(|history| history.enabled).filter_map(Stuck::of).collect();
+    let mut stuck: Vec<_> = histories.iter().filter_map(Stuck::of).collect();
     stuck.sort_by_key(|found| {
         (std::cmp::Reverse(found.runs), std::cmp::Reverse(found.executions), found.target)
     });
@@ -129,7 +129,7 @@ impl Sample {
         }
         Some(Self {
             run_id: run.run_id,
-            speed: f64::from(run.execs_per_sec.filter(|speed| *speed > 0)?),
+            speed: f64::from(run.execs_per_sec?),
             edges: f64::from(run.coverage_edges?),
         })
     }
@@ -167,7 +167,8 @@ fn pace_of_others(
         .filter_map(|samples| {
             let speed = samples.iter().find(|sample| sample.run_id == run)?.speed;
             let earlier = samples.iter().filter(|sample| sample.run_id <= last_earlier);
-            Some(speed / Usual::of(earlier)?.speed)
+            let usual = Usual::of(earlier)?.speed;
+            (usual > 0.0).then_some(speed / usual)
         })
         .collect();
     crate::performance::percentile(&paces, 0.5)
@@ -263,7 +264,6 @@ fn slower_targets(histories: &[FuzzHistory]) -> Vec<Slower<'_>> {
     let mut slower: Vec<_> = histories
         .iter()
         .enumerate()
-        .filter(|(_, history)| history.enabled)
         .filter_map(|(index, history)| {
             let others: Vec<&[Sample]> = samples
                 .iter()
@@ -319,15 +319,13 @@ impl TrendCard {
 
     fn can_judge(self, histories: &[FuzzHistory]) -> bool {
         match self {
-            Self::Stuck => histories.iter().filter(|history| history.enabled).any(|history| {
+            Self::Stuck => histories.iter().any(|history| {
                 let measured = history.runs.iter().filter(|run| run.coverage_edges.is_some());
                 measured.count() >= STUCK_RUNS_MIN
             }),
-            Self::Slower => {
-                histories.iter().zip(speed_samples(histories)).any(|(history, samples)| {
-                    history.enabled && samples.len() >= SLOW_RUNS_MIN + EARLIER_RUNS_MIN
-                })
-            },
+            Self::Slower => speed_samples(histories)
+                .iter()
+                .any(|samples| samples.len() >= SLOW_RUNS_MIN + EARLIER_RUNS_MIN),
         }
     }
 }
@@ -347,8 +345,8 @@ pub(super) fn judge(
     if confirmed.contains(&card.fingerprint) {
         return Some(database::queries::insights::RecheckVerdict::Confirmed);
     }
-    let any_enabled = inputs.fuzz_histories.iter().any(|history| history.enabled);
-    Some(if any_enabled && !kind.can_judge(&inputs.fuzz_histories) {
+    let histories = &inputs.fuzz_histories;
+    Some(if !histories.is_empty() && !kind.can_judge(histories) {
         database::queries::insights::RecheckVerdict::Unverified(
             "Too few finished fuzz runs to check this card against.".to_owned(),
         )
@@ -389,8 +387,8 @@ pub(crate) async fn measure(
     let ran: std::collections::BTreeSet<_> = histories
         .iter()
         .filter(|history| {
-            history.enabled
-                && history.runs[0].finished_at.is_some_and(|finished| finished >= window_start)
+            let latest = history.runs.first().and_then(|run| run.finished_at);
+            latest.is_some_and(|finished| finished >= window_start)
         })
         .map(|history| history.target_name.as_str())
         .collect();
@@ -535,7 +533,6 @@ pub(super) fn suggest(
     out: &mut Vec<crate::insights::suggest::SuggestedInsight>,
 ) {
     let histories = &inputs.fuzz_histories;
-    let enabled = histories.iter().filter(|history| history.enabled).count();
     for card in TrendCard::ALL {
         let text = match card {
             TrendCard::Stuck => stuck_text(&stuck_targets(histories)),
@@ -546,7 +543,8 @@ pub(super) fn suggest(
         };
         let kind = database::types::insights::InsightSignalKind::Fuzz;
         let metric = database::types::insights::InsightMetric::FailureRate;
-        let (baseline_value, baseline_sample_count) = share(metric, text.details.len(), enabled);
+        let (baseline_value, baseline_sample_count) =
+            share(metric, text.details.len(), histories.len());
         let confidence = crate::insights::suggest::make_confidence(text.confidence);
         out.push(crate::insights::suggest::SuggestedInsight {
             signal_kind: kind,
@@ -606,7 +604,7 @@ mod tests {
             })
             .collect();
         runs.reverse();
-        super::FuzzHistory { target_name: name.to_owned(), enabled: true, runs }
+        super::FuzzHistory { target_name: name.to_owned(), runs }
     }
 
     fn nights(parts: &[(usize, (u32, u32))]) -> Vec<(u32, u32)> {
@@ -692,9 +690,19 @@ mod tests {
         crashing.runs[0].crashed = true;
         assert_eq!(slower(&[crashing.clone(), steady.clone()]), [""; 0]);
         crashing.runs[0].crashed = false;
-        assert_eq!(slower(&[crashing.clone(), steady.clone()]), ["parser"]);
-        crashing.enabled = false;
-        assert_eq!(slower(&[crashing, steady]), [""; 0]);
+        assert_eq!(slower(&[crashing, steady]), ["parser"]);
+    }
+
+    #[test]
+    fn a_target_that_almost_stopped_is_listed_and_does_not_hide_the_others() {
+        let steady = history("rpc", &STEADY);
+        for speed in [1, 0] {
+            let fell = history("parser", &nights(&[(6, (1_000, 50)), (2, (speed, 50))]));
+            assert_eq!(slower(&[fell, steady.clone()]), ["parser"], "{speed} exec/s");
+        }
+        let halved = history("parser", &nights(&[(6, (1_000, 50)), (2, (500, 50))]));
+        let stopped = history("frame", &[(0, 50); 8]);
+        assert_eq!(slower(&[halved, steady, stopped]), ["parser"]);
     }
 
     #[test]
@@ -739,8 +747,7 @@ mod tests {
         histories[1].runs[0].coverage_edges = Some(61);
         histories[2].runs[0].coverage_edges = None;
         histories[3].runs[0].executions = 5;
-        histories[0].enabled = false;
-        assert_eq!(super::TrendCard::Stuck.targets(&histories), ["busy", "lazy"]);
+        assert_eq!(super::TrendCard::Stuck.targets(&histories), ["busy", "lazy", "short"]);
     }
 
     #[test]
@@ -801,14 +808,12 @@ mod tests {
             assert!(!judge(card.key(), vec![healthy.clone()]).iter().any(is_open));
             assert!(!judge(card.key(), Vec::new()).iter().any(is_open));
             healthy.runs.truncate(2);
-            for verdict in judge(card.key(), vec![healthy.clone()]) {
+            for verdict in judge(card.key(), vec![healthy]) {
                 assert!(matches!(
                     verdict,
                     database::queries::insights::RecheckVerdict::Unverified(_)
                 ));
             }
-            healthy.enabled = false;
-            assert!(!judge(card.key(), vec![healthy]).iter().any(is_open));
             let fell = nights(&[(6, (1_000, 50)), (3, (500, 50))]);
             for verdict in judge(card.key(), vec![history("parser", &fell)]) {
                 assert_eq!(verdict, database::queries::insights::RecheckVerdict::Confirmed);

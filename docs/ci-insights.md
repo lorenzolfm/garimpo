@@ -217,7 +217,6 @@ failed, crashed or timed out.
   fuzzed until its time limit recorded executions, so it does not count. Each project has one card.
   It names the targets and says how their runs ended. Its metric is the share of runs without work
   across the sampled runs of all enabled targets.
-
 - **Stuck targets** and **slower targets** have one card each per project. See
   [Stuck and slower targets](#stuck-and-slower-targets).
 
@@ -242,12 +241,14 @@ A target is **slower** when all of these hold for its latest two or more runs in
 - None reached more coverage edges than those earlier runs did at normal speed. Better seeds reach
   deeper code, which is slower, and that is what fuzzing is for.
 - Each kept at most 70% of the speed that the project's other targets kept in the same CI run. On a
-  busy machine every target slows down, and none is listed. A project with one target has nothing to
-  compare with, so this rule doesn't apply to it. In other projects, a run of one target alone
-  doesn't count.
+  busy machine every target slows down, and none is listed. A project with one enabled target has
+  nothing to compare with, so this rule doesn't apply to it. In other projects, a run of one enabled
+  target alone doesn't count.
 
-Crashed runs end early, so their speed doesn't count. A target that stays slow for more than about
-25 runs leaves the card, because the lower speed is then the usual one.
+Crashed runs end early, so their speed doesn't count. A target that stays slow leaves the card once
+the sweep reads too few runs from before the drop, because the lower speed is then the usual one.
+That takes about 25 runs, or fewer when the project has more than 16 targets, because they share the
+500 jobs.
 
 The metric of both cards is the share of enabled targets that are on the card. Follow-up measures it
 again with the same rules, over the targets that ran in its window.
