@@ -271,13 +271,16 @@ fn expand_command_spec(
 }
 
 pub(crate) fn run_context_env(context: &crate::config::RunContext) -> Vec<(&'static str, String)> {
-    let mut vars = Vec::with_capacity(3);
+    let mut vars = Vec::with_capacity(4);
     vars.push(("GARIMPO_EVENT", context.event.as_str().to_owned()));
     if !context.ref_name.is_empty() {
         vars.push(("GARIMPO_REF", context.ref_name.clone()));
     }
     if let Some(short_ref) = context.short_ref_name() {
         vars.push(("GARIMPO_REF_NAME", short_ref.to_owned()));
+    }
+    if let Some(schedule) = &context.schedule {
+        vars.push(("GARIMPO_SCHEDULE", schedule.clone()));
     }
     vars
 }
@@ -1158,6 +1161,7 @@ printf 'GARIMPO=%s\n' "${GARIMPO:-<unset>}"
 printf 'GARIMPO_EVENT=%s\n' "${GARIMPO_EVENT:-<unset>}"
 printf 'GARIMPO_REF=%s\n' "${GARIMPO_REF:-<unset>}"
 printf 'GARIMPO_REF_NAME=%s\n' "${GARIMPO_REF_NAME:-<unset>}"
+printf 'GARIMPO_SCHEDULE=%s\n' "${GARIMPO_SCHEDULE:-<unset>}"
 """
 
 [[steps]]
@@ -1174,18 +1178,26 @@ image = "alpine:3.21"
         let secrets = crate::secrets::SecretStore::new();
 
         let cases = [
-            (crate::config::RunContext::push("refs/heads/main"), "push", "refs/heads/main", "main"),
+            (
+                crate::config::RunContext::push("refs/heads/main"),
+                "push",
+                "refs/heads/main",
+                "main",
+                "<unset>",
+            ),
             (
                 crate::config::RunContext::push("refs/tags/v2.0.0"),
                 "tag",
                 "refs/tags/v2.0.0",
                 "v2.0.0",
+                "<unset>",
             ),
             (
                 crate::config::RunContext::pull_request("refs/pull/19/head"),
                 "pull_request",
                 "refs/pull/19/head",
                 "refs/pull/19/head",
+                "<unset>",
             ),
             (
                 crate::config::RunContext::workflow_dispatch(
@@ -1195,20 +1207,35 @@ image = "alpine:3.21"
                 "workflow_dispatch",
                 "refs/heads/release",
                 "release",
+                "<unset>",
             ),
             (
                 crate::config::RunContext {
                     event: crate::config::TriggerEvent::Schedule,
                     ref_name: String::new(),
                     inputs: std::collections::BTreeMap::new(),
+                    schedule: None,
                 },
                 "schedule",
                 "<unset>",
                 "<unset>",
+                "<unset>",
+            ),
+            (
+                crate::config::RunContext {
+                    event: crate::config::TriggerEvent::Schedule,
+                    ref_name: "refs/heads/main".to_owned(),
+                    inputs: std::collections::BTreeMap::new(),
+                    schedule: Some("weekly checks".to_owned()),
+                },
+                "schedule",
+                "refs/heads/main",
+                "main",
+                "weekly checks",
             ),
         ];
 
-        for (ctx, expected_event, expected_ref, expected_ref_name) in cases {
+        for (ctx, expected_event, expected_ref, expected_ref_name, expected_schedule) in cases {
             let sink = crate::logs::MemoryLogSink::new();
             let outcome = crate::step::execute_step(
                 temp.path(),
@@ -1231,6 +1258,10 @@ image = "alpine:3.21"
             assert!(output.contains(&format!("GARIMPO_REF={expected_ref}\n")), "output={output:?}");
             assert!(
                 output.contains(&format!("GARIMPO_REF_NAME={expected_ref_name}\n")),
+                "output={output:?}"
+            );
+            assert!(
+                output.contains(&format!("GARIMPO_SCHEDULE={expected_schedule}\n")),
                 "output={output:?}"
             );
         }

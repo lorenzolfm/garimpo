@@ -3102,7 +3102,11 @@ fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunC
             }
             std::collections::BTreeMap::new()
         };
-    Ok(crate::config::RunContext { ref_name: run.ref_name.clone(), event, inputs })
+    let schedule = run.ci_schedule.as_ref().and_then(|schedule| schedule.name.clone());
+    if schedule.is_some() && event != crate::config::TriggerEvent::Schedule {
+        return Err(format!("run with event {event} must not carry a schedule name"));
+    }
+    Ok(crate::config::RunContext { ref_name: run.ref_name.clone(), event, inputs, schedule })
 }
 
 fn build_step_context_env(
@@ -3233,6 +3237,7 @@ fn load_ci_config(
             .map_err(|error| crate::config::ConfigError::InvalidToml(error.to_string()))?;
         let Some(manifest) = manifest else {
             let config = crate::config::CiConfig::parse_toml(override_toml)?;
+            config.check_schedules(source)?;
             return Ok(crate::config::ConfigLoadOutcome::FromFile(config));
         };
         let repo = format!("https://github.com/{}/{}", project.github_owner, project.github_repo);
@@ -3242,7 +3247,11 @@ fn load_ci_config(
             ));
         }
     }
-    crate::config::CiConfig::load_from_repo(source, host_system)
+    let loaded = crate::config::CiConfig::load_from_repo(source, host_system)?;
+    if let crate::config::ConfigLoadOutcome::FromFile(config) = &loaded {
+        config.check_schedules(source)?;
+    }
+    Ok(loaded)
 }
 
 fn merge_labels(base: &[String], extra: &[crate::config::Label]) -> Result<Vec<String>, String> {
@@ -8798,6 +8807,7 @@ mod tests {
                 public_id: None,
             }),
             run: Some(crate::proto::Run {
+                ci_schedule: None,
                 failure_cause: 0,
                 pr_sender_is_bot: None,
                 pr_prior_human_push: None,
@@ -9817,6 +9827,7 @@ command = "touch {dir}/late-started"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 10,
             project_id: 1,
@@ -10067,6 +10078,7 @@ command = "touch {dir}/late-started"
             ref_name: "refs/pull/74/head".to_owned(),
             event: crate::config::TriggerEvent::PullRequest,
             inputs: std::collections::BTreeMap::new(),
+            schedule: None,
         };
         let planned = crate::job::plan_eval_jobs(
             &eval_job,
@@ -10300,6 +10312,7 @@ when.paths = ["docs/**"]
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 11,
             project_id: 1,
@@ -10522,6 +10535,7 @@ command = \"true\"
     fn rejects_unspecified_proto_enums_and_reserved_or_invalid_eval_job_names() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let bad_run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 1,
             project_id: 1,
@@ -10552,6 +10566,30 @@ command = \"true\"
 
         let mut non_manual_inputs = std::collections::HashMap::new();
         non_manual_inputs.insert("env".to_owned(), "staging".to_owned());
+        let nightly = crate::proto::Run {
+            trigger_event: crate::proto::RunTriggerEvent::Schedule.into(),
+            ref_name: "refs/heads/main".to_owned(),
+            ci_schedule: Some(crate::proto::RunCiSchedule {
+                name: Some("nightly".to_owned()),
+                cron_expression: "0 1 * * *".to_owned(),
+            }),
+            ..crate::proto::Run::default()
+        };
+        let nightly_context = crate::job::run_context_from_proto(&nightly).unwrap();
+        assert_eq!(nightly_context.schedule.as_deref(), Some("nightly"));
+        let nightly_env = crate::job::build_step_context_env(
+            &nightly_context,
+            &nightly,
+            &crate::proto::Job::default(),
+            &crate::proto::Project::default(),
+        );
+        assert!(nightly_env.contains(&("GARIMPO_SCHEDULE", "nightly".to_owned())));
+        let named_push = crate::proto::Run {
+            trigger_event: crate::proto::RunTriggerEvent::Push.into(),
+            ..nightly
+        };
+        assert!(crate::job::run_context_from_proto(&named_push).is_err());
+
         let push_with_inputs = crate::proto::Run {
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
             inputs: non_manual_inputs,
@@ -11139,6 +11177,7 @@ command = \"true\"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 1,
             project_id: 1,
@@ -12622,6 +12661,7 @@ command = "echo publish"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 10,
             project_id: 1,
@@ -12827,6 +12867,7 @@ when.event = ["comment"]
             hold_bot_pull_requests: false,
         };
         let mut run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 42,
             project_id: 1,
@@ -13193,6 +13234,7 @@ image = "alpine:3.21"
             cases
         {
             let run = crate::proto::Run {
+                ci_schedule: None,
                 failure_cause: 0,
                 id: 10,
                 project_id: 1,
@@ -13427,6 +13469,7 @@ image = "alpine:3.21"
                 hold_bot_pull_requests: false,
             };
             let run = crate::proto::Run {
+                ci_schedule: None,
                 failure_cause: 0,
                 id: run_id,
                 project_id: 1,

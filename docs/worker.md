@@ -370,6 +370,7 @@ The worker sets these variables in every step, including steps in a container sa
 | --- | --- |
 | `CI`, `GARIMPO` | `true` |
 | `GARIMPO_EVENT` | `push`, `tag`, `pull_request`, `workflow_dispatch` or `schedule` |
+| `GARIMPO_SCHEDULE` | Name of the `[[triggers.schedules]]` entry that started the run, if it has one |
 | `GARIMPO_REF` | Full ref, such as `refs/heads/main` or `refs/pull/74/head` |
 | `GARIMPO_REF_NAME` | The ref without `refs/heads/` or `refs/tags/`; other refs stay whole |
 | `GARIMPO_SHA` | Commit that the run tests |
@@ -385,7 +386,8 @@ The worker sets these variables in every step, including steps in a container sa
 
 A variable without a value is unset, not empty. `garimpo-worker run-local` sets only `CI`,
 `GARIMPO`, `GARIMPO_EVENT`, `GARIMPO_REF` and `GARIMPO_REF_NAME`, and its `GARIMPO_REF` is the
-branch name as you pass it or as Git reports it.
+branch name as you pass it or as Git reports it. With `--event schedule --schedule <name>` it also
+sets `GARIMPO_SCHEDULE` and runs the steps of that schedule.
 
 The `GARIMPO_*` names in this table are reserved. A `ci.toml` that uses one as a step `env` key or
 a secret name is invalid. Anyone who can open a pull request or push a branch can choose some of

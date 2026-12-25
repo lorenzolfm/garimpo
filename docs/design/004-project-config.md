@@ -125,6 +125,9 @@ When `on_push = true` and `branches` is empty, push triggers apply only to `proj
 
 No two entries may share the same `cron`, resolved `branch` and `time_zone`.
 
+A step in `ci.toml` can list names in `when.schedule` to run only on those schedules. The worker
+checks them against the `garimpo.toml` of the commit that it runs.
+
 ### `[[fuzz_targets]]` (zero or more; total targets across fuzz + mutation must be `1..=128`)
 
 | Field | Type | Constraints |
