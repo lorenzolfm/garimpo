@@ -253,6 +253,16 @@ describe("item page", () => {
     assert.match(body, /href="\/inbox\/insight\/12"[^>]*aria-label="Next item: After it"/);
   });
 
+  it("says when a finding stopped and how often it came back", async () => {
+    assert.doesNotMatch((await visit(path)).body, /came back|>stopped </);
+    assert.ok(item.member);
+    item.member.stoppedAt = at;
+    item.member.comebacks = 2;
+    const { body } = await visit(path);
+    assert.match(body, /stopped <time[^>]*>[^<]* ago</);
+    assert.match(body, /came back 2 times in the last 7 days/);
+  });
+
   it("shows one, two or three solutions, and the first is the recommended one", async () => {
     const headings = [
       ["Recommended solution"],

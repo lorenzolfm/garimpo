@@ -360,7 +360,7 @@ pub fn plan_with_history<'p>(
         let spent = if waiting {
             Ok(())
         } else {
-            budget.try_spend(&entry.repo, crate::budget::Urgency::Normal)
+            budget.try_spend(&entry.repo, crate::budget::Urgency::Stopped)
         };
         let decision = match spent {
             Ok(()) => QuietDecision::Quiet { entry, close: config.policy().close_on_quiet() },

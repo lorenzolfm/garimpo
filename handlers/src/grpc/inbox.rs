@@ -190,6 +190,8 @@ fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember 
         started_at: Some(crate::grpc::timestamp(item.started_at)),
         changed_at: Some(crate::grpc::timestamp(item.changed_at)),
         issue_url: item.issue_url.unwrap_or_default(),
+        stopped_at: item.stopped_at.map(crate::grpc::timestamp),
+        comebacks: item.comebacks,
     }
 }
 
@@ -253,5 +255,7 @@ pub(super) fn proto_inbox(
         is_cut: inbox.is_cut,
         sentinel_paused: inbox.paused,
         checks: inbox.checks.into_iter().map(proto_check).collect(),
+        stopped: view.stopped.into_iter().map(proto_row).collect(),
+        stopped_total: view.stopped_total,
     }
 }

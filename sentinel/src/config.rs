@@ -30,6 +30,9 @@ pub const RECURRENCE_HOURS_MIN: u32 = 1;
 pub const RECURRENCE_HOURS_MAX: u32 = 24 * 30;
 pub const QUIET_HOURS_MIN: u32 = 1;
 pub const QUIET_HOURS_MAX: u32 = 24 * 30;
+pub const WITHDRAW_HOURS_MIN: u32 = 1;
+pub const WITHDRAW_HOURS_MAX: u32 = 24;
+pub const DEFAULT_WITHDRAW_HOURS: u32 = 1;
 pub const WINDOW_MINUTES_MIN: u32 = 1;
 pub const WINDOW_MINUTES_MAX: u32 = 24 * 60;
 pub const BASELINE_OFFSET_HOURS_MIN: u32 = 1;
@@ -65,6 +68,8 @@ const _: () = assert!(DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY <= DEFAULT_SUGGESTION
 const _: () = assert!(DEFAULT_SUGGESTIONS_PER_HOUR <= SUGGESTIONS_PER_HOUR_MAX);
 const _: () = assert!(DEFAULT_SUGGESTIONS_PER_DAY <= SUGGESTIONS_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_MODEL_CALLS_PER_DAY <= MODEL_CALLS_PER_DAY_MAX);
+const _: () = assert!(DEFAULT_WITHDRAW_HOURS >= WITHDRAW_HOURS_MIN);
+const _: () = assert!(DEFAULT_WITHDRAW_HOURS <= WITHDRAW_HOURS_MAX);
 const _: () = assert!(DEFAULT_SAMPLE_LINES <= SAMPLE_LINES_MAX);
 const _: () = assert!(DEFAULT_LOG_TEMPLATES <= LOG_TEMPLATES_MAX);
 const _: () = assert!(DEFAULT_LEVELS.len() <= LEVELS_MAX);
@@ -494,6 +499,7 @@ pub struct Policy {
     pub(crate) limits: crate::budget::Limits,
     pub(crate) max_model_calls_per_day: u32,
     pub(crate) recurrence_after_hours: u32,
+    pub(crate) withdraw_after_hours: u32,
     pub(crate) quiet_after_hours: u32,
     pub(crate) close_on_quiet: bool,
     pub(crate) cluster_datasource_uid: Option<DatasourceUid>,
@@ -538,6 +544,11 @@ impl Policy {
     #[must_use]
     pub fn recurrence_after(&self) -> time::Duration {
         time::Duration::hours(i64::from(self.recurrence_after_hours))
+    }
+
+    #[must_use]
+    pub fn withdraw_after(&self) -> time::Duration {
+        time::Duration::hours(i64::from(self.withdraw_after_hours))
     }
 
     #[must_use]
@@ -1640,6 +1651,7 @@ struct RawPolicy {
     max_suggestions_per_repo_per_day: Option<u32>,
     max_model_calls_per_day: Option<u32>,
     recurrence_after_hours: Option<u32>,
+    withdraw_after_hours: Option<u32>,
     quiet_after_hours: Option<u32>,
     close_on_quiet: Option<bool>,
     cluster_datasource_uid: Option<String>,
@@ -2001,6 +2013,13 @@ impl Errors {
             RECURRENCE_HOURS_MIN,
             RECURRENCE_HOURS_MAX,
         );
+        let withdraw_after_hours = self.bounded(
+            "sentinel.withdraw_after_hours",
+            raw.withdraw_after_hours,
+            DEFAULT_WITHDRAW_HOURS,
+            WITHDRAW_HOURS_MIN,
+            WITHDRAW_HOURS_MAX,
+        );
         let quiet_after_hours = self.bounded(
             "sentinel.quiet_after_hours",
             raw.quiet_after_hours,
@@ -2022,6 +2041,7 @@ impl Errors {
             limits,
             max_model_calls_per_day,
             recurrence_after_hours,
+            withdraw_after_hours,
             quiet_after_hours,
             close_on_quiet,
             cluster_datasource_uid,

@@ -215,6 +215,8 @@ pub struct Item {
     pub started_at: time::OffsetDateTime,
     pub raised_at: time::OffsetDateTime,
     pub changed_at: time::OffsetDateTime,
+    pub stopped_at: Option<time::OffsetDateTime>,
+    pub comebacks: u32,
     pub issue_url: Option<String>,
     pub pull_request_url: Option<String>,
     pub signal: Option<Signal>,

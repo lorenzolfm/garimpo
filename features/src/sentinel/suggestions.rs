@@ -4,6 +4,13 @@ pub const SLOW_SWEEP_EVERY: time::Duration = time::Duration::minutes(57);
 
 const _: () = assert!(SLOW_SWEEP_EVERY.whole_minutes() < 60);
 const _: () = assert!(SNOOZE_MAX.is_positive());
+#[expect(clippy::as_conversions, reason = "u16 and u32 widen to a usize, as `From` isn't const")]
+const _: () = assert!(
+    database::queries::sentinel::SUGGESTIONS_COUNTED_MAX as usize
+        >= sentinel::budget::Urgency::ALL.len()
+            * 24
+            * sentinel::config::SUGGESTIONS_PER_HOUR_MAX as usize
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SentinelWrite {
@@ -185,13 +192,11 @@ pub(super) fn misfit(
     kind: database::types::sentinel::SentinelActionKind,
     finding: &database::queries::sentinel::SentinelFinding,
     now: time::OffsetDateTime,
-    stale_after: time::Duration,
+    quiet_after: time::Duration,
 ) -> Option<&'static str> {
     if finding.snoozed_until.is_some_and(|until| until > now) {
         return Some("the finding was snoozed");
     }
-    let absent = *finding.absent_sweeps > 0;
-    let quiet_long_enough = absent && now - finding.last_seen >= stale_after;
     let wanted = match kind {
         database::types::sentinel::SentinelActionKind::Open => {
             database::types::sentinel::SentinelFindingState::Held
@@ -203,7 +208,7 @@ pub(super) fn misfit(
             database::types::sentinel::SentinelFindingState::Open
         },
         database::types::sentinel::SentinelActionKind::Quiet => {
-            if !quiet_long_enough {
+            if *finding.absent_sweeps == 0 || now - finding.last_seen < quiet_after {
                 return Some("the finding was seen again");
             }
             database::types::sentinel::SentinelFindingState::Open
@@ -214,24 +219,36 @@ pub(super) fn misfit(
         return Some("the finding or its issue changed state");
     }
     let is_quiet = kind == database::types::sentinel::SentinelActionKind::Quiet;
-    (!is_quiet && quiet_long_enough).then_some("the finding stopped before anyone acted")
+    (!is_quiet && finding.stopped).then_some("the finding stopped before anyone acted")
 }
 
 pub(super) async fn withdraw_misfits(
     connection: &mut database::WriteConnection<'_>,
     now: time::OffsetDateTime,
-    stale_after: time::Duration,
+    quiet_after: time::Duration,
 ) -> Result<(), database::Error> {
     for waiting in database::queries::sentinel::list_waiting_kinds(connection).await? {
         let finding =
             database::queries::sentinel::get_finding_for_update(connection, &waiting.fingerprint)
                 .await?
                 .unwrap_or_else(|| unreachable!("an action references its finding"));
-        if let Some(reason) = misfit(waiting.kind, &finding, now, stale_after) {
+        if let Some(reason) = misfit(waiting.kind, &finding, now, quiet_after) {
             withdraw(connection, waiting.id, reason).await?;
         }
     }
     Ok(())
+}
+
+pub(super) fn urgency(
+    kind: database::types::sentinel::SentinelActionKind,
+    grade: Option<sentinel::grade::Grade>,
+) -> sentinel::budget::Urgency {
+    if kind == database::types::sentinel::SentinelActionKind::Quiet {
+        assert_eq!(grade, None, "a note that a finding stopped has no grade");
+        sentinel::budget::Urgency::Stopped
+    } else {
+        sentinel::budget::Urgency::of(grade)
+    }
 }
 
 pub(super) async fn suggested_since_yesterday(
@@ -246,9 +263,10 @@ pub(super) async fn suggested_since_yesterday(
         .into_iter()
         .filter_map(|row| {
             let repo = sentinel::config::Repo::parse(row.target_repo?.as_str()).ok()?;
-            let grade = row.grade.map(crate::inbox::item::from_db);
-            let urgency = sentinel::budget::Urgency::of(grade);
-            Some(sentinel::budget::Suggested { repo, at: row.created_at, urgency })
+            let urgency = urgency(row.kind, row.grade.map(crate::inbox::item::from_db));
+            let withdrawn =
+                row.status == database::types::sentinel::SentinelActionStatus::Withdrawn;
+            Some(sentinel::budget::Suggested { repo, at: row.created_at, urgency, withdrawn })
         })
         .collect();
     Ok((suggested, explained))
@@ -343,12 +361,11 @@ pub async fn load_status(
     let control = database::queries::sentinel::control(connection).await?;
     let waiting = database::queries::sentinel::list_waiting_kinds(connection).await?;
     let (suggested, _) = suggested_since_yesterday(connection, now).await?;
-    let hour_ago = now - time::Duration::HOUR;
     Ok(Status {
         control,
         waiting: u32::try_from(waiting.len()).unwrap_or(u32::MAX),
-        suggested_last_hour: Used::of(suggested.iter().filter(|made| made.at > hour_ago)),
-        suggested_last_day: Used::of(suggested.iter()),
+        suggested_last_hour: Used::of(suggested.iter().filter(|made| made.counts_for_hour(now))),
+        suggested_last_day: Used::of(suggested.iter().filter(|made| made.counts_for_day(now))),
     })
 }
 

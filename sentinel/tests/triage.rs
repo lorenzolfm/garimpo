@@ -176,7 +176,17 @@ fn each_decision_names_its_verb_and_only_open_comment_and_reopen_are_suggestions
 
 fn suggested(repo: &str, at: time::OffsetDateTime) -> sentinel::budget::Suggested {
     let repo = sentinel::config::Repo::parse(repo).unwrap_or_else(|error| unreachable!("{error}"));
-    sentinel::budget::Suggested { repo, at, urgency: sentinel::budget::Urgency::Normal }
+    let urgency = sentinel::budget::Urgency::Normal;
+    sentinel::budget::Suggested { repo, at, urgency, withdrawn: false }
+}
+
+fn withdrawn(repo: &str, at: time::OffsetDateTime) -> sentinel::budget::Suggested {
+    sentinel::budget::Suggested { withdrawn: true, ..suggested(repo, at) }
+}
+
+fn closing_note(repo: &str, at: time::OffsetDateTime) -> sentinel::budget::Suggested {
+    let urgency = sentinel::budget::Urgency::Stopped;
+    sentinel::budget::Suggested { urgency, ..suggested(repo, at) }
 }
 
 fn critical(repo: &str, at: time::OffsetDateTime) -> sentinel::budget::Suggested {
@@ -259,6 +269,81 @@ fn a_critical_suggestion_is_checked_only_against_critical_ones_with_the_same_lim
     assert_eq!(budget.try_spend(&ops, normal), full);
     assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
     assert_eq!(budget.try_spend(&ops, urgent), full);
+}
+
+#[test]
+fn a_withdrawn_suggestion_gives_its_place_in_the_day_back_and_keeps_the_one_in_the_hour() {
+    let limits = sentinel::budget::Limits {
+        per_hour: 2,
+        per_day: 2,
+        per_repo_per_hour: 1,
+        per_repo_per_day: 1,
+    };
+    let normal = sentinel::budget::Urgency::Normal;
+    let ops = sentinel::config::Repo::parse("acme/ops").unwrap();
+    let web = sentinel::config::Repo::parse("acme/web").unwrap();
+    let earlier = now() - time::Duration::hours(2);
+
+    let spent = [suggested("acme/ops", earlier), suggested("acme/web", earlier)];
+    let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
+    assert_eq!(budget.try_spend(&ops, normal), Err(sentinel::triage::Hold::DayBudget));
+
+    let spent = [withdrawn("acme/ops", earlier), suggested("acme/web", earlier)];
+    let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
+    assert_eq!((budget.hour_used(), budget.day_used()), (0, 1));
+    assert_eq!(
+        budget.try_spend(&web, normal),
+        Err(sentinel::triage::Hold::RepoDayBudget { repo: "acme/web".to_owned() })
+    );
+    assert_eq!(budget.try_spend(&ops, normal), Ok(()));
+
+    let comes_and_goes = [withdrawn("acme/ops", now())];
+    let mut budget = sentinel::budget::Budget::new(limits, &comes_and_goes, now());
+    assert_eq!((budget.hour_used(), budget.day_used()), (1, 0));
+    assert_eq!(
+        budget.try_spend(&ops, normal),
+        Err(sentinel::triage::Hold::RepoHourBudget { repo: "acme/ops".to_owned() })
+    );
+    assert_eq!(budget.try_spend(&web, normal), Ok(()));
+    let docs = sentinel::config::Repo::parse("acme/docs").unwrap();
+    assert_eq!(budget.try_spend(&docs, normal), Err(sentinel::triage::Hold::HourBudget));
+}
+
+#[test]
+fn a_note_that_a_finding_stopped_never_takes_a_place_from_one_that_is_happening() {
+    let limits = sentinel::budget::Limits {
+        per_hour: 2,
+        per_day: 2,
+        per_repo_per_hour: 2,
+        per_repo_per_day: 2,
+    };
+    let (normal, stopped) = (sentinel::budget::Urgency::Normal, sentinel::budget::Urgency::Stopped);
+    let ops = sentinel::config::Repo::parse("acme/ops").unwrap();
+    let notes = [closing_note("acme/ops", now()), closing_note("acme/ops", now())];
+    let mut budget = sentinel::budget::Budget::new(limits, &notes, now());
+    let full = Err(sentinel::triage::Hold::DayBudget);
+    assert_eq!(budget.try_spend(&ops, stopped), full);
+    assert_eq!(budget.try_spend(&ops, normal), Ok(()));
+    assert_eq!(budget.try_spend(&ops, normal), Ok(()));
+    assert_eq!(budget.try_spend(&ops, normal), full);
+
+    let spent = [suggested("acme/ops", now()), suggested("acme/ops", now())];
+    let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
+    assert_eq!(budget.try_spend(&ops, stopped), full);
+}
+
+#[test]
+fn a_held_finding_gets_the_place_of_a_suggestion_that_was_withdrawn() {
+    let config = config(1, 5).unwrap();
+    let held = [alert(&config, "disk-full").unwrap()];
+    let decide = |suggested: &[sentinel::budget::Suggested]| {
+        let history = sentinel::triage::History { suggested, ..Default::default() };
+        let plan = sentinel::triage::plan_with_history(&held, history, &[], &config, now());
+        plan.items()[0].decision.verb()
+    };
+    let earlier = now() - time::Duration::hours(2);
+    assert_eq!(decide(&[suggested("acme/ops", earlier)]), "hold");
+    assert_eq!(decide(&[withdrawn("acme/ops", earlier)]), "open");
 }
 
 #[test]

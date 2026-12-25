@@ -39,6 +39,7 @@ impl std::fmt::Display for Grade {
 }
 
 pub const SWEEPS_MISSED_MAX: u32 = 2;
+pub const SWEEPS_MISSED_TO_STOP: std::num::NonZeroU16 = std::num::NonZeroU16::new(2).unwrap();
 pub const RESTARTS_CRITICAL: f64 = 5.0;
 pub const CAME_BACK_AFTER: time::Duration = time::Duration::days(1);
 
