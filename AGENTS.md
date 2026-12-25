@@ -96,6 +96,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   compiled without the `testing` feature)
 - `vulnixWhitelist`: `nix build .#checks.<sys>.vulnixWhitelist` (`vulnix.toml` schema and
   6-month expiry)
+- `weeklyScript`: `nix build .#checks.<sys>.weeklyScript` (`scripts/weekly.sh` with fake `dev` and
+  `nix`: which runs it skips, its retries, and the seed and command it reports)
 - `runnerEntrypoint`: `nix build .#checks.<sys>.runnerEntrypoint` (`garimpo-job-run`
   entrypoint validation)
 - `test`: `dev test` (`cargo nextest` on ephemeral Postgres, then doctests)
@@ -146,18 +148,20 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 - The `lint-base` step runs only the protocol and migration comparisons, with
   `dev lint --compare-only "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's
   target or the previous tip on a push. Without a base, the step exits successfully.
-- Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
-- The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
-  copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
-  Manual sweeps start at the normal 256-case budget because tests check generated coverage.
-  Some tests double the base count, so twice that count must fit in a `u32`.
+- CI `vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan). It runs
+  [weekly](docs/gitops-runbook.md#the-weekly-checks)
+- CI `properties`: the `test` check on a random seed with 2048 base cases, also weekly. To replay a
+  failure in the dev shell, copy the logged
+  `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
+  The input `proptest_cases` of a manual run changes the count. It starts at the normal 256-case
+  budget because tests check generated coverage. Some tests double the base count, so twice that
+  count must fit in a `u32`.
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks, the
 `runnerEntrypoint` and `axe-core` packages, and the deny, npm-audit, lint-base and
 rust-builds-ignore-commit steps.
-On `main`, garimpo's `deploy` step and GitHub Actions both publish and deploy the images, until
-the repository variable `DEPLOY_FROM_GITHUB` is `off`. A newer push replaces a queued workflow run
-and allows an active run to finish.
+On `main`, garimpo's `deploy` step publishes and deploys the images. GitHub Actions does it only
+when somebody starts `ci.yml` by hand. No workflow may use a self-hosted runner.
 
 Additional `dev` commands (`dev help` lists all):
 
@@ -170,13 +174,13 @@ Additional `dev` commands (`dev help` lists all):
   clean `HEAD` to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
   `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
 
-On `main`, once `nix` passes, GitHub Actions publishes the four homelab images with
-`nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and `sha-<commit>`, plus `main`
-when the commit is still the branch tip. The `attest` job signs their provenance. The `deploy`
-job deploys `garimpo` and `garimpo-web` through an auto-merged homelab pull request, also
-pinning `garimpo-worker` and `garimpo-analyst` in the same pull request whenever their build inputs
-changed since the commit in `apps/garimpo/worker.yaml` or `analyst.yaml`. Without an `analyst.yaml`
-in homelab, it skips the analyst.
+In a manual run of `ci.yml` on `main`, once `nix` passes, GitHub Actions publishes the four
+homelab images with `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and
+`sha-<commit>`, plus `main` when the commit is still the branch tip. The `attest` job signs their
+provenance. The `deploy` job deploys `garimpo` and `garimpo-web` through an auto-merged homelab
+pull request, also pinning `garimpo-worker` and `garimpo-analyst` in the same pull request
+whenever their build inputs changed since the commit in `apps/garimpo/worker.yaml` or
+`analyst.yaml`. Without an `analyst.yaml` in homelab, it skips the analyst.
 
 ## Deploying from garimpo
 
@@ -188,10 +192,10 @@ homelab pins, uploads the server, the web app and the worker to the public cache
 decides, what it builds, what happens when garimpo restarts itself, and how to deploy when garimpo
 is broken.
 
-- Add each new check, extra output and ordinary step to both `needs` lists. Add a package to
-  `extra_outputs` if no gate builds it or its runtime closure needs a separate cache upload.
-  garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix` also
-  rejects unknown names and covers `publish-batch-images`, which never runs on a push.
+- Add each new check, extra output and step that runs on a push to both `needs` lists. Add a
+  package to `extra_outputs` if no gate builds it or its runtime closure needs a separate cache
+  upload. garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix`
+  also rejects unknown names and covers `publish-batch-images`, which never runs on a push.
   In the `server` check, `deploy` references all four service images and `serviceClosures`
   references the service binaries and web app. `formatter` references `dev`. The entrypoint check
   writes an empty file, so `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks
@@ -209,8 +213,12 @@ is broken.
   deploy compiles it again. The server reads its commit from `GARIMPO_COMMIT` when it starts. Add
   each new Rust build to `rustBuilds` in `flake.nix`, so that the `rust-builds-ignore-commit` step
   covers it.
-- No step can have `allow_failure`, and only these two steps can have `when`. garimpo counts an
-  allowed failure as passed, and skips a step when it skips one that the step needs.
+- No step can have `allow_failure`: garimpo counts an allowed failure as passed. Besides these two
+  steps, only a weekly step can have `when`, which must be exactly
+  `when.event = ["schedule", "workflow_dispatch"]`. garimpo skips a step when it skips one that the
+  step needs, so no other step can need a weekly one.
+- `when.event = ["schedule"]` matches every schedule, also the nightly one. A weekly step has to
+  check the day itself, as `scripts/weekly.sh` does.
 - `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need
   the one deploy worker, so on a push each deploy would wait for it.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
