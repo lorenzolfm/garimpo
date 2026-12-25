@@ -1981,6 +1981,7 @@ pub enum RevokeWorkerDetailedOutcome {
     Revoked {
         worker: Box<Worker>,
         requeued_jobs: Vec<(crate::types::RunId, crate::types::JobName)>,
+        retried_attempts: Vec<crate::queries::retries::RetriedAttempt>,
         terminated_jobs: Vec<crate::queries::ci_runs::TerminatedJobRef>,
         terminated_runs: Vec<crate::queries::ci_runs::TerminatedRunRef>,
     },
@@ -2069,6 +2070,7 @@ pub async fn revoke_worker_detailed(
     Ok(RevokeWorkerDetailedOutcome::Revoked {
         worker: Box::new(Worker::from_row(row)?),
         requeued_jobs: released.requeued,
+        retried_attempts: released.retried,
         terminated_jobs: released.terminated,
         terminated_runs: released.terminated_runs,
     })

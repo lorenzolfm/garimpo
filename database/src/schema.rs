@@ -386,6 +386,10 @@ pub mod sql_types {
     pub struct JobName;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_retry_kind"))]
+    pub struct JobRetryKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_state"))]
     pub struct JobState;
 
@@ -1783,6 +1787,24 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::JobRetryKind;
+    use super::sql_types::JobFailureCause;
+    use super::sql_types::NonEmptyText;
+
+    job_retries (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> NonNegativeSmallint,
+        kind -> JobRetryKind,
+        cause -> JobFailureCause,
+        line -> Nullable<NonEmptyText>,
+        worker_id -> Int8,
+        retried_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
 
     job_test_reports (job_id, attempt) {
         job_id -> Int8,
@@ -1874,6 +1896,9 @@ diesel::table! {
         failure_cause -> Nullable<JobFailureCause>,
         failure_line -> Nullable<NonEmptyText>,
         failure_patterns -> Nullable<PositiveSmallint>,
+        automatic_retries -> Nullable<PositiveSmallint>,
+        avoid_worker_id -> Nullable<Int8>,
+        avoid_worker_until -> Nullable<Timestamptz>,
         concurrency_group -> Nullable<Text>,
         concurrency_limit -> Nullable<PositiveSmallint>,
         cancel_in_progress -> Nullable<Bool>,
@@ -3067,6 +3092,8 @@ diesel::joinable!(job_failed_tests -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_log_reads -> jobs (job_id));
 diesel::joinable!(job_log_reads -> mcp_tokens (token_id));
+diesel::joinable!(job_retries -> jobs (job_id));
+diesel::joinable!(job_retries -> workers (worker_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> workers (worker_id));
