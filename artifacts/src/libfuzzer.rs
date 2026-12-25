@@ -231,14 +231,6 @@ impl CrashArtifactName {
     pub fn hash(&self) -> &str {
         &self.hash
     }
-
-    #[must_use]
-    pub fn format_file_name(&self) -> String {
-        let formatted =
-            format!("{}-{}-{}-{}", self.target, self.commit, self.kind.as_str(), self.hash);
-        assert!(formatted.len() <= crate::layout::SEGMENT_BYTES_MAX);
-        formatted
-    }
 }
 
 impl<'de> serde::Deserialize<'de> for CrashArtifactName {
@@ -323,11 +315,6 @@ enum StatKey {
     Corp,
     ExecsPerSec,
     Rss,
-}
-
-#[must_use]
-pub fn parse_stat_line(line: &str) -> Option<LibFuzzerStats> {
-    parse_stat_line_with_event(line).map(|(stats, _)| stats)
 }
 
 fn parse_stat_line_with_event(line: &str) -> Option<(LibFuzzerStats, bool)> {
