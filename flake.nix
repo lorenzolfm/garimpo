@@ -237,6 +237,7 @@
 
                 __darwinAllowLocalNetworking = true;
 
+                NEXTEST_PROFILE = "ci";
                 NEXTEST_SHOW_PROGRESS = "counter";
                 buildPhaseCargoCommand = ''
                   cargo nextest run --no-run --locked ${testRun}
@@ -274,8 +275,7 @@
                     trap 'test-postgres remove' EXIT
 
                     ${onTestPostgres ''
-                      cargo nextest run --profile ci --test-threads "$test_threads" \
-                        --locked ${testRun}
+                      cargo nextest run --test-threads "$test_threads" --locked ${testRun}
                     ''}
                   )
 
@@ -498,6 +498,11 @@
               '';
 
           workerDeploy = import ./nix/worker-deploy-check.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
+          weeklyScript = import ./nix/weekly-check.nix {
             inherit pkgs;
             root = ./.;
           };
@@ -1752,6 +1757,7 @@
               sentinelProbes
               testOnlyQueries
               vulnixWhitelist
+              weeklyScript
               ;
             runnerEntrypoint = runnerEntrypointBundle.check;
             test = tested;
