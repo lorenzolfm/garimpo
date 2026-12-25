@@ -50,6 +50,7 @@ command = [
 name = "properties"
 when.event = ["schedule", "workflow_dispatch"]
 arch = "x86_64-linux"
+labels = ["big"]
 timeout_secs = 7200
 needs = ["test"]
 command = [
