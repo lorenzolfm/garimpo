@@ -260,3 +260,35 @@ snapshots:
       style: secondary
       start: 0
       end: 74
+  "pub‎use crate::lock::Error;\nfn listens() -> Result<(), Error> { Ok(()) }\n":
+    labels:
+    - source: Error
+      style: primary
+      start: 57
+      end: 62
+    - source: pub
+      style: secondary
+      start: 0
+      end: 3
+    - source: pub‎use crate::lock::Error;
+      style: secondary
+      start: 0
+      end: 29
+    - source: crate::lock::Error
+      style: secondary
+      start: 10
+      end: 28
+    - source: Error
+      style: secondary
+      start: 23
+      end: 28
+    - source: pub‎use crate::lock::Error;
+      style: secondary
+      start: 0
+      end: 29
+    - source: |
+        pub‎use crate::lock::Error;
+        fn listens() -> Result<(), Error> { Ok(()) }
+      style: secondary
+      start: 0
+      end: 75

@@ -12,7 +12,7 @@ note: |
   Not checked: database/src/schema.rs, which `diesel print-schema` writes.
 utils:
   may-hold-re-export:
-    regex: pub(\s|//.*|/\*(?s:.*?)\*/)+use
+    regex: pub([^\w/]|//.*|/\*(?s:.*?)\*/)+use
 ignores:
   - database/src/schema.rs
 rule:

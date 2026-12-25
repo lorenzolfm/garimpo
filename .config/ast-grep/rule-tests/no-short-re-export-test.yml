@@ -52,3 +52,4 @@ invalid:
       /* two */
       use crate::lock::Error;
       fn listens() -> Result<(), Error> { Ok(()) }
+  - "pub\u200Euse crate::lock::Error;\nfn listens() -> Result<(), Error> { Ok(()) }\n"
