@@ -2940,6 +2940,27 @@ fn pushed_commit(
     Some((commit_sha.parse().ok()?, pusher))
 }
 
+async fn reset_pull_request_priority(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
+    project_id: database::types::ProjectId,
+    number: std::num::NonZeroU64,
+) -> Result<(), database::Error> {
+    let Some(pr_number) = i32::try_from(number.get())
+        .ok()
+        .and_then(|raw| database::types::PositiveInteger::try_from(raw).ok())
+    else {
+        tracing::warn!(
+            delivery_id = delivery_id.as_str(),
+            project_id = *project_id,
+            pr_number = number.get(),
+            "skipped pull request priority reset: invalid pull request number"
+        );
+        return Ok(());
+    };
+    database::queries::ci_runs::clear_pr_human_push(connection, project_id, pr_number).await
+}
+
 async fn evaluate_parsed_webhook_in_tx(
     connection: &mut database::WriteConnection<'_>,
     delivery_id_ref: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
@@ -2993,27 +3014,20 @@ async fn evaluate_parsed_webhook_in_tx(
                     );
                     let repo_matches = u64::try_from(*repo_id) == Ok(reset.repository_id.get())
                         && reset.repo_url.eq_ignore_ascii_case(&expected_repo_url);
-                    if !repo_matches {
-                        tracing::warn!(
-                            delivery_id = delivery_id_ref.as_str(),
-                            project_id = *project.id,
-                            webhook_url = reset.repo_url.as_str(),
-                            "skipped pull request priority reset: repository mismatch"
-                        );
-                    } else if let Ok(raw_number) = i32::try_from(reset.number.get())
-                        && let Ok(pr_number) =
-                            database::types::PositiveInteger::try_from(raw_number)
-                    {
-                        database::queries::ci_runs::clear_pr_human_push(
-                            connection, project.id, pr_number,
+                    if repo_matches {
+                        reset_pull_request_priority(
+                            connection,
+                            delivery_id_ref,
+                            project.id,
+                            reset.number,
                         )
                         .await?;
                     } else {
                         tracing::warn!(
                             delivery_id = delivery_id_ref.as_str(),
                             project_id = *project.id,
-                            pr_number = reset.number.get(),
-                            "skipped pull request priority reset: invalid pull request number"
+                            webhook_url = reset.repo_url.as_str(),
+                            "skipped pull request priority reset: repository mismatch"
                         );
                     }
                 }
@@ -3232,11 +3246,12 @@ async fn evaluate_parsed_webhook_in_tx(
             {
                 if original.is_none()
                     && pull_request.action() == project_config::PullRequestAction::Reopened
-                    && let Ok(raw_number) = i32::try_from(pull_request.number().get())
-                    && let Ok(pr_number) = database::types::PositiveInteger::try_from(raw_number)
                 {
-                    database::queries::ci_runs::clear_pr_human_push(
-                        connection, project.id, pr_number,
+                    reset_pull_request_priority(
+                        connection,
+                        delivery_id_ref,
+                        project.id,
+                        pull_request.number(),
                     )
                     .await?;
                 }

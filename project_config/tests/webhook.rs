@@ -1102,7 +1102,6 @@ fn formats_webhook_enums_and_errors_for_display() {
         project_config::IgnoreReason::UnsupportedRef,
         project_config::IgnoreReason::BranchDeleted,
         project_config::IgnoreReason::TagDeleted,
-        project_config::IgnoreReason::PullRequestDraft,
         project_config::IgnoreReason::PullRequestActionIgnored,
     ] {
         assert_ne!(reason.to_string(), "");
@@ -1876,7 +1875,7 @@ fn only_events_the_parser_acts_on_may_start_ci() {
 }
 
 #[test]
-fn parses_pull_request_priority_reset_only_for_closed_and_draft_reopened() {
+fn parses_pull_request_priority_reset_only_for_closed() {
     let payload = |action: &str, draft: bool, top: u64, nested: u64| {
         serde_json::json!({
             "action": action,
@@ -1905,17 +1904,11 @@ fn parses_pull_request_priority_reset_only_for_closed_and_draft_reopened() {
             "pull_request",
             &payload("closed", true, 37, 37),
         ),
-        Some(expected.clone()),
-    );
-    assert_eq!(
-        project_config::parse_pull_request_priority_reset(
-            "pull_request",
-            &payload("reopened", true, 37, 37),
-        ),
         Some(expected),
     );
     for (event, action, draft) in [
         ("pull_request", "reopened", false),
+        ("pull_request", "reopened", true),
         ("pull_request", "opened", false),
         ("pull_request", "synchronize", false),
         ("pull_request", "labeled", false),

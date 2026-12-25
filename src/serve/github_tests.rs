@@ -4638,6 +4638,39 @@ default_labels = ["homelab-2"]
     assert_eq!(bot_after_replayed_human.priority(), crate::proto::RunPriority::Low);
     assert_eq!(bot_after_replayed_human.pr_prior_human_push, None);
 
+    let draft_reopen_sha = "15".repeat(20);
+    let human_opened_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("opened", 15, person, "User", &draft_reopen_sha),
+        )
+        .await,
+    );
+    let human_opened = assert_run_queued(&mut control, human_opened_id).await;
+    assert_eq!(human_opened.priority(), crate::proto::RunPriority::Normal);
+
+    let mut draft_reopen: serde_json::Value =
+        serde_json::from_slice(&pr_event("reopened", 15, person, "User", &draft_reopen_sha))
+            .unwrap();
+    draft_reopen["pull_request"]["draft"] = serde_json::json!(true);
+    let draft_reopened =
+        deliver_webhook(&harness, "pull_request", serde_json::to_vec(&draft_reopen).unwrap()).await;
+    assert_ignored(&draft_reopened);
+    assert_eq!(draft_reopened["reason"], "draft pull request");
+
+    let bot_after_draft_reopen_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 15, bot, "Bot", &"51".repeat(20)),
+        )
+        .await,
+    );
+    let bot_after_draft_reopen = assert_run_queued(&mut control, bot_after_draft_reopen_id).await;
+    assert_eq!(bot_after_draft_reopen.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(bot_after_draft_reopen.pr_prior_human_push, None);
+
     mcp_closer.close();
 }
 

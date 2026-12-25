@@ -648,7 +648,6 @@ pub enum IgnoreReason {
     UnsupportedRef,
     BranchDeleted,
     TagDeleted,
-    PullRequestDraft,
     PullRequestActionIgnored,
     CheckActionIgnored,
 }
@@ -661,7 +660,6 @@ impl std::fmt::Display for IgnoreReason {
             Self::UnsupportedRef => formatter.write_str("unsupported git ref"),
             Self::BranchDeleted => formatter.write_str("branch deletion push"),
             Self::TagDeleted => formatter.write_str("tag deletion push"),
-            Self::PullRequestDraft => formatter.write_str("draft pull request"),
             Self::PullRequestActionIgnored => formatter.write_str("ignored pull request action"),
             Self::CheckActionIgnored => formatter.write_str("ignored check action"),
         }
@@ -1136,12 +1134,7 @@ pub fn parse_pull_request_priority_reset(
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: RawPullRequestPayload = serde_json::from_slice(payload).ok()?;
     let pull_request = raw.pull_request?;
-    let resets = match raw.action.as_str() {
-        "closed" => true,
-        "reopened" => pull_request.draft,
-        _ => false,
-    };
-    if !resets {
+    if raw.action != "closed" {
         return None;
     }
     let number = match (raw.number, pull_request.number) {
