@@ -484,7 +484,9 @@ impl CiScheduleSkipReason {
     }
 }
 
-impl_pg_enum!(CiScheduleSkipReason as "ci_schedule_skip_reason" over CiScheduleSkipReason);
+crate::types::diesel_macros::impl_sql_enum!(
+    CiScheduleSkipReason as "ci_schedule_skip_reason" over CiScheduleSkipReason
+);
 
 #[derive(
     Debug,
@@ -913,7 +915,9 @@ impl FailureCause {
     }
 }
 
-impl_pg_enum!(FailureCause as "job_failure_cause" over JobFailureCause);
+crate::types::diesel_macros::impl_sql_enum!(
+    FailureCause as "job_failure_cause" over JobFailureCause
+);
 
 #[derive(
     Debug,
@@ -947,7 +951,7 @@ impl RetryKind {
     }
 }
 
-impl_pg_enum!(RetryKind as "job_retry_kind" over JobRetryKind);
+crate::types::diesel_macros::impl_sql_enum!(RetryKind as "job_retry_kind" over JobRetryKind);
 
 #[derive(
     Debug,
