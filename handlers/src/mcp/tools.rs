@@ -281,7 +281,7 @@ fn filter_project_schema() -> serde_json::Value {
     })
 }
 
-fn cursor_schema(next_field: &str) -> serde_json::Value {
+fn cursor_schema(next_field: &'static str) -> serde_json::Value {
     serde_json::json!({
         "type": "integer",
         "minimum": 1,
@@ -289,12 +289,14 @@ fn cursor_schema(next_field: &str) -> serde_json::Value {
     })
 }
 
-fn page_limit_schema(description: &str) -> serde_json::Value {
+fn page_limit_schema(what: &'static str) -> serde_json::Value {
+    let default = features::mcp::PageLimit::DEFAULT.get();
+    let max = features::mcp::PAGE_LIMIT_MAX;
     serde_json::json!({
         "type": "integer",
         "minimum": 1,
-        "maximum": features::mcp::PAGE_LIMIT_MAX,
-        "description": description
+        "maximum": max,
+        "description": format!("Maximum {what} (default {default}, max {max}).")
     })
 }
 
@@ -534,7 +536,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "description": "Include disabled projects (default false)."
                 },
                 "after": cursor_schema("next_after"),
-                "limit": page_limit_schema("Maximum projects to return (default 25, max 50).")
+                "limit": page_limit_schema("projects to return")
             }
         }),
         ToolKind::ListRuns => serde_json::json!({
@@ -556,7 +558,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                                     it. A waiting run has started, but only has queued jobs."
                 },
                 "before_id": cursor_schema("next_before_id"),
-                "limit": page_limit_schema("Maximum runs to return (default 25, max 50).")
+                "limit": page_limit_schema("runs to return")
             }
         }),
         ToolKind::GetRun => serde_json::json!({
@@ -618,7 +620,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                                     (default false)."
                 },
                 "after_id": cursor_schema("next_after_id"),
-                "limit": page_limit_schema("Maximum workers to return (default 25, max 50).")
+                "limit": page_limit_schema("workers to return")
             }
         }),
         ToolKind::ListCrashes => serde_json::json!({
@@ -627,7 +629,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
             "properties": {
                 "project": filter_project_schema(),
                 "before_id": cursor_schema("next_before_id"),
-                "limit": page_limit_schema("Maximum crashes to return (default 25, max 50).")
+                "limit": page_limit_schema("crashes to return")
             }
         }),
         ToolKind::ListSchedules => serde_json::json!({
@@ -653,9 +655,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "type": "boolean",
                     "description": "Include cancelled agenda slots (default false)."
                 },
-                "limit": page_limit_schema(
-                    "Maximum schedules and slots per list (default 25, max 50)."
-                )
+                "limit": page_limit_schema("schedules and slots per list")
             }
         }),
         ToolKind::ListFuzzTargetsAndRuns => serde_json::json!({
@@ -668,7 +668,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "description": "Include disabled fuzz targets (default false)."
                 },
                 "before_job_id": cursor_schema("next_before_job_id"),
-                "limit": page_limit_schema("Maximum items per section (default 25, max 50).")
+                "limit": page_limit_schema("items per section")
             }
         }),
         ToolKind::ListMutationRuns => serde_json::json!({
@@ -677,7 +677,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
             "properties": {
                 "project": filter_project_schema(),
                 "before_job_id": cursor_schema("next_before_job_id"),
-                "limit": page_limit_schema("Maximum mutation runs to return (default 25, max 50)."),
+                "limit": page_limit_schema("mutation runs to return"),
                 "survivors_per_run": {
                     "type": "integer",
                     "minimum": 1,
@@ -697,7 +697,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "description": "Filter by insight lifecycle state."
                 },
                 "before_id": cursor_schema("next_before_id"),
-                "limit": page_limit_schema("Maximum insights to return (default 25, max 50).")
+                "limit": page_limit_schema("insights to return")
             }
         }),
         ToolKind::GetProjectObservability => serde_json::json!({
@@ -1862,7 +1862,7 @@ fn parse_branch_ref(raw: &str) -> Result<database::types::GitRefName, ToolCallEr
         .map_err(|error| ToolCallError::InvalidArguments(format!("branch: {error}")))
 }
 
-fn parse_args<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_args<T: serde::de::DeserializeOwned>(
     arguments: serde_json::Value,
 ) -> Result<T, ToolCallError> {
     serde_json::from_value(arguments)
@@ -1882,25 +1882,25 @@ fn parse_write_project(raw: &str) -> Result<features::mcp::ProjectFilter, Option
     })
 }
 
-fn parse_optional_positive_id<T: TryFrom<i64>>(
+fn parse_optional_positive_id<Id: TryFrom<i64, Error = database::types::NotPositive>>(
     raw: Option<i64>,
-    field: &str,
-) -> Result<Option<T>, ToolCallError> {
+    field: &'static str,
+) -> Result<Option<Id>, ToolCallError> {
     raw.map(|value| {
-        T::try_from(value)
+        Id::try_from(value)
             .map_err(|_| ToolCallError::InvalidArguments(format!("{field} must be positive")))
     })
     .transpose()
 }
 
-fn encode_output<T: serde::Serialize>(output: T) -> serde_json::Value {
+pub(crate) fn encode_output(output: impl serde::Serialize) -> serde_json::Value {
     serde_json::to_value(output)
         .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}"))
 }
 
-fn parse_uuid_or_id<Id: TryFrom<i64>, Out>(
+fn parse_uuid_or_id<Id: TryFrom<i64, Error = database::types::NotPositive>, Out>(
     raw: &str,
-    field: &str,
+    field: &'static str,
     from_uuid: fn(database::types::Uuidv7) -> Out,
     from_id: fn(Id) -> Out,
 ) -> Result<Out, ToolCallError> {
@@ -3375,7 +3375,7 @@ mod tests {
     }
 
     #[test]
-    fn refactored_tool_schemas_emit_exact_project_cursor_and_limit_properties() {
+    fn tool_schemas_describe_project_cursor_and_limit_properties() {
         let required_project = serde_json::json!({
             "type": "string",
             "description": "Project slug or public_id (UUIDv7)."
