@@ -144,6 +144,20 @@ let
     + " nothing else: on a push, each deploy would wait for it on the one deploy worker"
   );
 
+  admits = listed: needed: listed == [ ] || lib.subtractLists listed needed == [ ];
+  runsOffPushes =
+    condition:
+    admits (condition.event or [ ]) offPushes.event
+    && admits (condition.branch or [ ]) offPushes.branch;
+  skippedOffPushes = lib.attrNames (
+    lib.filterAttrs (_: condition: !(runsOffPushes condition)) (ci.nix.when or { })
+  );
+  noneSkippedOffPushes = lib.assertMsg (skippedOffPushes == [ ]) (
+    "ci.toml: garimpo skips publish-batch-images when it skips one of"
+    + " [${lib.concatStringsSep ", " skippedOffPushes}]:"
+    + " let nix.when run them on main for the events schedule and workflow_dispatch"
+  );
+
   registryOnly = lib.assertMsg (
     lib.sort lib.lessThan (publish.secrets or [ ]) == [
       "GHCR_TOKEN"
@@ -173,6 +187,7 @@ let
     && noCores
     && onlyOnMain
     && neverOnAPush
+    && noneSkippedOffPushes
     && registryOnly
     && scheduled
     && knownOutputs

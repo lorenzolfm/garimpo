@@ -70,6 +70,10 @@ fn booked_slot_strategy() -> impl proptest::strategy::Strategy<Value = scheduler
         })
 }
 
+fn candidate_for(slot: &scheduler::BookedSlot) -> scheduler::BookingCandidate {
+    scheduler::BookingCandidate::new(slot.capacity_unit_id.clone(), slot.window)
+}
+
 #[test]
 fn can_book_rejects_overlaps_admits_adjacent_and_is_order_independent() {
     let strategy = (
@@ -80,7 +84,7 @@ fn can_book_rejects_overlaps_admits_adjacent_and_is_order_independent() {
 
     runner()
         .run(&strategy, |(existing, candidate_slot, perm_keys)| {
-            let candidate = candidate_slot.booking_candidate();
+            let candidate = candidate_for(&candidate_slot);
             let result = scheduler::can_book(&existing, &candidate);
 
             let expected_conflict = existing.iter().any(|slot| {
@@ -121,7 +125,7 @@ fn can_book_rejects_overlaps_admits_adjacent_and_is_order_independent() {
             proptest::prop_assert_eq!(
                 scheduler::can_book(
                     std::slice::from_ref(&candidate_slot),
-                    &adjacent_slot.booking_candidate(),
+                    &candidate_for(&adjacent_slot),
                 ),
                 Ok(())
             );
@@ -228,7 +232,7 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
                     window: scheduler::TimeWindow::new(ts(start), ts(start + len)).unwrap(),
                     status: scheduler::SlotStatus::Scheduled,
                 };
-                if scheduler::can_book(&booked_slots, &candidate.booking_candidate()).is_ok() {
+                if scheduler::can_book(&booked_slots, &candidate_for(&candidate)).is_ok() {
                     booked_slots.push(candidate);
                 }
             }
@@ -417,7 +421,7 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                     window: scheduler::TimeWindow::new(ts(start), ts(start + len)).unwrap(),
                     status: scheduler::SlotStatus::Scheduled,
                 };
-                if scheduler::can_book(&booked_slots, &candidate.booking_candidate()).is_ok() {
+                if scheduler::can_book(&booked_slots, &candidate_for(&candidate)).is_ok() {
                     let policy = if allow_overrun {
                         scheduler::OverrunPolicy::AllowOverrun
                     } else {

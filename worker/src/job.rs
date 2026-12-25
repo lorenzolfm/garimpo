@@ -3298,6 +3298,7 @@ fn plan_eval_jobs(
     config: &crate::config::CiConfig,
     run_context: &crate::config::RunContext,
     changed_files: &crate::changed_files::ChangedFiles,
+    check_skips: &crate::check_conditions::Skips,
 ) -> Result<PlannedEvalJobs, String> {
     let mut external_names = std::collections::BTreeSet::new();
     let nix_aliases = crate::nix::job_aliases(discovered);
@@ -3305,6 +3306,7 @@ fn plan_eval_jobs(
     let mut seen_names = std::collections::BTreeSet::new();
     seen_names.insert(eval_job.name.clone());
 
+    let mut skipped_check_count = 0_usize;
     for nix_job in discovered {
         validate_planned_job_name(&nix_job.job_name, "flake check")?;
         if !seen_names.insert(nix_job.job_name.clone()) {
@@ -3320,6 +3322,17 @@ fn plan_eval_jobs(
         let report = nix_job
             .to_eval_report(".", &eval_job.required_labels)
             .map_err(|error| format!("failed to build spec for `{}`: {error}", nix_job.job_name))?;
+        let spec_json = match check_skips.get(&nix_job.job_name) {
+            Some(skip) => {
+                skipped_check_count += 1;
+                serde_json::json!({
+                    "flake_attr": nix_job.flake_attr,
+                    "skip_reason": skip.as_str(),
+                })
+                .to_string()
+            },
+            None => report.spec_json,
+        };
         planned.push(crate::proto::NewJobInput {
             name: report.name,
             kind: Some(crate::proto::JobKindInput {
@@ -3328,10 +3341,12 @@ fn plan_eval_jobs(
             depends_on: Vec::new(),
             required_arch: Some(proto_worker_arch_from_nix_system(nix_job.system)),
             required_labels: report.required_labels,
-            spec_json: report.spec_json,
+            spec_json,
             max_attempts: Some(1),
         });
     }
+
+    assert_eq!(skipped_check_count, check_skips.len(), "each skip names one discovered output");
 
     config
         .validate_dependencies_against(&external_names)
@@ -3340,6 +3355,12 @@ fn plan_eval_jobs(
         .topological_order()
         .map_err(|error| format!("invalid ci.toml step ordering: {error}"))?;
 
+    let step_names: std::collections::BTreeSet<&str> =
+        config.steps.iter().map(|step| step.name.as_str()).collect();
+    let is_skipped_check = |dep: &str| {
+        !step_names.contains(dep)
+            && nix_aliases.get(dep).is_some_and(|&name| check_skips.contains_key(name))
+    };
     let mut included_steps = std::collections::BTreeSet::new();
     let mut skipped_steps = std::collections::BTreeSet::new();
     let mut skipped_list = Vec::new();
@@ -3356,7 +3377,11 @@ fn plan_eval_jobs(
         }
         let path_skipped =
             step.when.paths.as_ref().is_some_and(|filter| !changed_files.select(filter));
-        if !path_skipped && step.needs.iter().any(|dep| skipped_steps.contains(dep.as_str())) {
+        let needs_skipped = step
+            .needs
+            .iter()
+            .any(|dep| skipped_steps.contains(dep.as_str()) || is_skipped_check(dep.as_str()));
+        if !path_skipped && needs_skipped {
             skipped_steps.insert(step_name.to_owned());
             skipped_list.push(step_name.to_owned());
             continue;
@@ -3472,7 +3497,7 @@ fn plan_eval_jobs(
 
     Ok(PlannedEvalJobs {
         jobs: planned,
-        nix_count: discovered.len(),
+        nix_count: discovered.len() - skipped_check_count,
         step_count,
         skipped_steps: skipped_list,
         path_skipped_steps,
@@ -3634,7 +3659,7 @@ async fn find_changed_files(
     stopper: &mut crate::process::Stopper,
 ) -> Result<crate::changed_files::ChangedFiles, Ending> {
     let Some(comparison) = crate::changed_files::Comparison::for_run(run) else {
-        logs.system("no earlier commit to compare with, so when.paths selects every step").await;
+        logs.system("no earlier commit to compare with, so when.paths selects every job").await;
         return Ok(crate::changed_files::ChangedFiles::Unknown);
     };
     let base_sha = comparison.base_sha();
@@ -3672,7 +3697,7 @@ async fn find_changed_files(
         },
     };
     logs.system(&format!(
-        "could not compare with {base_sha}, so when.paths selects every step: {reason}"
+        "could not compare with {base_sha}, so when.paths selects every job: {reason}"
     ))
     .await;
     Ok(crate::changed_files::ChangedFiles::Unknown)
@@ -3804,11 +3829,16 @@ async fn execute_nix_eval(
     {
         return (failed(None, format!("Invalid dispatch inputs: {error}.")), stats);
     }
-    let changed_files = if config
+    let has_flake = root_flake_is_file(&source).await;
+    let evaluates_flake = has_flake == Some(true) && config.nix.should_evaluate_system(host_system);
+    let default_branch = project.default_branch.as_str();
+    let steps_need_paths = config
         .steps
         .iter()
-        .any(|step| step.when.paths.is_some() && step.matches_context(&run_context))
-    {
+        .any(|step| step.when.paths.is_some() && step.matches_context(&run_context));
+    let checks_need_paths = evaluates_flake
+        && crate::check_conditions::need_changed_files(&config.nix, &run_context, default_branch);
+    let changed_files = if steps_need_paths || checks_need_paths {
         let found =
             find_changed_files(context, clone_token, run, project, &source, &env, logs, stopper)
                 .await;
@@ -3824,11 +3854,10 @@ async fn execute_nix_eval(
     let mut gc_roots = None;
     let mut discovered = Vec::new();
     let mut eval_errors = Vec::new();
-    let has_flake = root_flake_is_file(&source).await;
     if has_flake == Some(false) && run.root_flake_has_x86_64_linux_checks.is_none() {
         stats.flake = FlakeObservation::Known(false);
     }
-    if has_flake == Some(true) && config.nix.should_evaluate_system(host_system) {
+    if evaluates_flake {
         if !context.nix_roots.lock().await.can_reserve(root_priority) {
             logs.system(
                 "no Nix root slot free for this run's priority; returning evaluation to queue",
@@ -3957,10 +3986,19 @@ async fn execute_nix_eval(
             });
         }
         if eval_result.eval_errors.is_empty() {
+            let named = crate::check_conditions::check_names(
+                &config.nix,
+                &eval_result.discovered,
+                host_system,
+            );
+            if let Err(error) = named {
+                return (failed(None, format!("Invalid ci.toml: {error}.")), stats);
+            }
             let limited = config.nix.timeout_secs.keys().map(|output| ("timeout_secs", output));
             let exempt =
                 config.nix.deploy_gate_exempt.keys().map(|output| ("deploy_gate_exempt", output));
-            let unused = limited.chain(exempt).filter(|(_, output)| {
+            let conditional = config.nix.when.keys().map(|output| ("when", output));
+            let unused = limited.chain(exempt).chain(conditional).filter(|(_, output)| {
                 !eval_result
                     .discovered
                     .iter()
@@ -4003,12 +4041,21 @@ async fn execute_nix_eval(
         );
     }
 
-    let mut planned = match plan_eval_jobs(job, &discovered, &config, &run_context, &changed_files)
-    {
-        Ok(planned) => planned,
-        Err(reason) => return (failed(None, reason), stats),
-    };
-    match crate::deploy_gates::check(&config, &discovered, &run_context, &project.default_branch) {
+    let check_skips = crate::check_conditions::skips(
+        &config.nix,
+        &discovered,
+        host_system,
+        &run_context,
+        default_branch,
+        &changed_files,
+    );
+    let mut planned =
+        match plan_eval_jobs(job, &discovered, &config, &run_context, &changed_files, &check_skips)
+        {
+            Ok(planned) => planned,
+            Err(reason) => return (failed(None, reason), stats),
+        };
+    match crate::deploy_gates::check(&config, &discovered, &run_context, default_branch) {
         Ok(exemptions) => {
             for crate::deploy_gates::Exemption { deploy, job, reason } in exemptions {
                 logs.system(&format!("step `{deploy}` does not wait for `{job}`: {reason}")).await;
@@ -4057,6 +4104,9 @@ async fn execute_nix_eval(
             Ok(None) => {},
             Err(reason) => return (failed(None, reason), stats),
         }
+    }
+    for (check, skip) in &check_skips {
+        logs.system(&format!("skipping flake check `{check}` ({skip})")).await;
     }
     for skipped in &planned.skipped_steps {
         logs.system(&format!("skipping ci.toml step `{skipped}` (when condition did not match)"))
@@ -4108,7 +4158,8 @@ async fn execute_nix_eval(
                 context.request_heartbeat();
             }
         }
-        let queued_count = reported_count.saturating_sub(planned.path_skipped_steps.len());
+        let skipped_count = planned.path_skipped_steps.len() + check_skips.len();
+        let queued_count = reported_count.saturating_sub(skipped_count);
         let mutation_suffix = if mutation_diff_planned { " and 1 mutation-diff job" } else { "" };
         logs.system(&format!(
             "queued {queued_count} job(s): {} flake check(s), \
@@ -4132,14 +4183,18 @@ async fn execute_nix_eval(
     }
 
     let elapsed = elapsed_text(stats.eval_duration.unwrap_or(checkout_elapsed));
+    let skipped = match check_skips.len() {
+        0 => String::new(),
+        count => format!(" nix.when skips {count} flake check(s)."),
+    };
+    let summary = format!(
+        "Evaluated {} flake check(s) and {} ci.toml step(s) in {elapsed}.{skipped}",
+        discovered.len(),
+        planned.step_count
+    );
     (
         Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
-            crate::proto::JobSucceededInput {
-                summary_markdown: Some(format!(
-                    "Evaluated {} flake check(s) and {} ci.toml step(s) in {elapsed}.",
-                    planned.nix_count, planned.step_count
-                )),
-            },
+            crate::proto::JobSucceededInput { summary_markdown: Some(summary) },
         )),
         stats,
     )
@@ -9191,6 +9246,103 @@ when = { event = ["push"], branch = ["main"] }
         }
     }
 
+    #[tokio::test]
+    async fn an_evaluation_reports_the_checks_that_nix_when_skips() {
+        const CONDITIONS: &str = r#"
+[nix.when."checks.{system}.boot"]
+event = ["push"]
+branch = ["main"]
+[nix.when.worker]
+paths = ["worker/**"]
+"#;
+        let scratch = crate::nix::TempDirGuard::create("garimpo-nix-when").unwrap();
+        let root = scratch.path();
+        let author = root.join("author");
+        let repos = root.join("repos");
+        std::fs::create_dir_all(author.join("worker")).unwrap();
+        std::fs::create_dir_all(repos.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        let commit = |path: &str, text: &str| {
+            std::fs::write(author.join(path), text).unwrap();
+            git(&author, &["add", "--all"]);
+            git(&author, &["commit", "--quiet", "-m", path]);
+            git(&author, &["rev-parse", "HEAD"])
+        };
+        commit("flake.nix", "{ outputs = _: {}; }\n");
+        let base = commit("ci.toml", CONDITIONS);
+        let docs = commit("README.md", "docs\n");
+        let code = commit("worker/main.rs", "fn main() {}\n");
+        let misnamed = commit("ci.toml", &CONDITIONS.replace("}.boot", "}.bot"));
+        let origin = repos.join("lorenzolfm/flake-demo.git");
+        git(
+            root,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &origin.to_string_lossy()],
+        );
+        git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        let host = crate::HostInfo::detect().unwrap().nix_system();
+        let store = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let lines = ["boot", "lint", "worker"].map(|name| {
+            let line = serde_json::json!({
+                "attr": name,
+                "drvPath": format!("{store}-{name}.drv"),
+                "outputs": { "out": format!("{store}-{name}") },
+                "system": host.as_str(),
+            });
+            format!("echo '{line}'\n")
+        });
+        let fake_eval = root.join("fake-eval");
+        write_executable(&fake_eval, &format!("#!/bin/sh\n{}", lines.concat()));
+        let server = spawn_mock_artifact_server().await;
+        let mut context = test_context(
+            &root.join("state"),
+            format!("file://{}", repos.display()),
+            "nix".to_owned(),
+            fake_eval.display().to_string(),
+        );
+        context.client = server.client.clone();
+        crate::nix::roots::install_fake_store(root, &mut context.runtime_env).unwrap();
+
+        let pull = (crate::proto::RunTriggerEvent::PullRequest, "refs/pull/7/head");
+        let push = (crate::proto::RunTriggerEvent::Push, "refs/heads/main");
+        let missing = "1".repeat(40);
+        let by_event = "skipping flake check `boot` (the run's event does not match when.event)";
+        let by_paths = "skipping flake check `worker` (no changed file matches when.paths)";
+        for (job_id, (event, ref_name), base, head, expected) in [
+            (1, pull, &base, &docs, vec![by_event, by_paths]),
+            (2, pull, &base, &code, vec![by_event]),
+            (3, pull, &missing, &docs, vec![by_event]),
+            (4, push, &base, &docs, vec![]),
+        ] {
+            let mut assignment = test_assignment(job_id, 1, 100 + job_id, head, Some(true));
+            assignment.job.as_mut().unwrap().kind = i32::from(crate::proto::JobKind::NixEval);
+            let run = assignment.run.as_mut().unwrap();
+            run.base_sha = Some(base.clone());
+            run.trigger_event = i32::from(event);
+            ref_name.clone_into(&mut run.ref_name);
+            let (ending, _, log) = execute_assignment(&context, &assignment).await;
+            let (kind, _, text) = summary(&ending);
+            assert_eq!(kind, "succeeded", "{job_id}: {text}\n{log}");
+            let skipped: Vec<&str> =
+                log.lines().filter_map(|line| Some(&line[line.find("skipping ")?..])).collect();
+            assert_eq!(skipped, expected, "{job_id}: {log}");
+            let queued = 3 - expected.len();
+            assert!(log.contains(&format!("queued {queued} job(s): {queued} flake check(s)")));
+            let reported = std::mem::take(&mut *server.state.reported.lock().unwrap());
+            assert_eq!(reported.len(), 3, "{job_id}");
+            let reasons = reported.iter().filter(|job| job.spec_json.contains("skip_reason"));
+            assert_eq!(reasons.count(), expected.len(), "{job_id}");
+        }
+
+        let mut assignment = test_assignment(5, 1, 105, &misnamed, Some(true));
+        assignment.job.as_mut().unwrap().kind = i32::from(crate::proto::JobKind::NixEval);
+        let (ending, _, log) = execute_assignment(&context, &assignment).await;
+        let (kind, _, text) = summary(&ending);
+        assert_eq!(kind, "failed", "{log}");
+        assert!(text.contains("nix.when names \"checks.{system}.bot\""), "{text}");
+        assert!(server.state.reported.lock().unwrap().is_empty());
+    }
+
     async fn execute_assignment(
         context: &crate::agent::Context,
         assignment: &crate::proto::LeasedJobAssignment,
@@ -9974,6 +10126,7 @@ command = "touch {dir}/late-started"
             &config,
             &pr_ctx,
             &crate::changed_files::ChangedFiles::Unknown,
+            &crate::check_conditions::Skips::new(),
         )
         .unwrap();
         assert_eq!(planned.nix_count, 2);
@@ -10027,8 +10180,15 @@ when.paths = ["docs/**"]
         )
         .unwrap();
         let changed = crate::changed_files::ChangedFiles::Known(vec!["docs/a.md".to_owned()]);
-        let paths_planned =
-            crate::job::plan_eval_jobs(&eval_job, &[], &paths_cfg, &pr_ctx, &changed).unwrap();
+        let paths_planned = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &paths_cfg,
+            &pr_ctx,
+            &changed,
+            &crate::check_conditions::Skips::new(),
+        )
+        .unwrap();
         assert_eq!(paths_planned.path_skipped_steps, ["ios"]);
         assert_eq!(paths_planned.skipped_steps, ["tag-only", "after-ios", "tag-only-ios"]);
         assert_eq!(paths_planned.step_count, 1);
@@ -10045,6 +10205,49 @@ when.paths = ["docs/**"]
             ]
         );
         assert_eq!(paths_planned.jobs[1].depends_on, Vec::<String>::new());
+
+        let gated_cfg = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "after-clippy"
+command = "true"
+needs = ["clippy"]
+[[steps]]
+name = "after-that"
+command = "true"
+needs = ["after-clippy"]
+when.status = "always"
+[[steps]]
+name = "after-fmt"
+command = "true"
+needs = ["fmtRust"]
+"#,
+        )
+        .unwrap();
+        let check_skips = crate::check_conditions::Skips::from([(
+            "clippy".to_owned(),
+            crate::config::OutputSkip::Branch,
+        )]);
+        let gated = crate::job::plan_eval_jobs(
+            &eval_job,
+            &discovered,
+            &gated_cfg,
+            &pr_ctx,
+            &crate::changed_files::ChangedFiles::Unknown,
+            &check_skips,
+        )
+        .unwrap();
+        assert_eq!((gated.nix_count, gated.step_count), (1, 1));
+        assert_eq!(gated.skipped_steps, ["after-clippy", "after-that"]);
+        let names: Vec<&str> = gated.jobs.iter().map(|job| job.name.as_str()).collect();
+        assert_eq!(names, ["fmtRust", "clippy", "after-fmt"]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&gated.jobs[1].spec_json).unwrap(),
+            serde_json::json!({
+                "flake_attr": format!("checks.{host}.clippy"),
+                "skip_reason": "branch",
+            })
+        );
 
         let recovery_cfg = crate::config::CiConfig::parse_toml(concat!(
             "[nix]\n",
@@ -10076,6 +10279,7 @@ when.paths = ["docs/**"]
             &recovery_cfg,
             &pr_ctx,
             &crate::changed_files::ChangedFiles::Unknown,
+            &crate::check_conditions::Skips::new(),
         )
         .unwrap();
         assert_eq!(recovery_planned.skipped_steps, ["no-deps"]);
@@ -10561,7 +10765,8 @@ command = \"true\"
                 &reserved_nix,
                 &empty_cfg,
                 &ctx,
-                &crate::changed_files::ChangedFiles::Unknown
+                &crate::changed_files::ChangedFiles::Unknown,
+                &crate::check_conditions::Skips::new()
             )
             .is_err()
         );
@@ -10576,7 +10781,8 @@ command = \"true\"
                 &[],
                 &reserved_step_cfg,
                 &ctx,
-                &crate::changed_files::ChangedFiles::Unknown
+                &crate::changed_files::ChangedFiles::Unknown,
+                &crate::check_conditions::Skips::new()
             )
             .is_err()
         );
@@ -10591,7 +10797,8 @@ command = \"true\"
                 &[],
                 &leading_underscore_cfg,
                 &ctx,
-                &crate::changed_files::ChangedFiles::Unknown
+                &crate::changed_files::ChangedFiles::Unknown,
+                &crate::check_conditions::Skips::new()
             )
             .is_err()
         );
@@ -10606,7 +10813,8 @@ command = \"true\"
                 &[],
                 &bad_label_cfg,
                 &ctx,
-                &crate::changed_files::ChangedFiles::Unknown
+                &crate::changed_files::ChangedFiles::Unknown,
+                &crate::check_conditions::Skips::new()
             )
             .is_err()
         );
@@ -10623,7 +10831,8 @@ command = \"true\"
                 &[],
                 &group_cfg,
                 &ctx,
-                &crate::changed_files::ChangedFiles::Unknown
+                &crate::changed_files::ChangedFiles::Unknown,
+                &crate::check_conditions::Skips::new()
             )
             .is_ok()
         );
@@ -10633,6 +10842,7 @@ command = \"true\"
             &group_cfg,
             &ctx,
             &crate::changed_files::ChangedFiles::Unknown,
+            &crate::check_conditions::Skips::new(),
         ) else {
             panic!("expected matrix group collision");
         };
@@ -12432,6 +12642,7 @@ command = "echo publish"
             &config,
             &crate::config::RunContext::push("refs/heads/main"),
             &crate::changed_files::ChangedFiles::Unknown,
+            &crate::check_conditions::Skips::new(),
         )
         .unwrap();
         assert_eq!(planned.step_count, 6);
@@ -12484,6 +12695,7 @@ command = "echo publish"
             &wide_cfg,
             &crate::config::RunContext::push("refs/heads/main"),
             &crate::changed_files::ChangedFiles::Unknown,
+            &crate::check_conditions::Skips::new(),
         ) else {
             panic!("expected fan-in limit error");
         };
@@ -13678,6 +13890,7 @@ image = "alpine:3.21"
         by_id: std::sync::Mutex<std::collections::HashMap<String, MockArtifactEntry>>,
         list_calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
         get_calls: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+        reported: std::sync::Mutex<Vec<crate::proto::NewJobInput>>,
         uploads: std::sync::Mutex<MockUploads>,
         uploaded: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
         together: std::sync::OnceLock<tokio::sync::Barrier>,
@@ -13786,6 +13999,26 @@ image = "alpine:3.21"
 
     impl tonic::server::NamedService for MockArtifactService {
         const NAME: &'static str = "garimpo.v1.WorkerService";
+    }
+
+    struct ReportSvc(std::sync::Arc<MockArtifactServerState>);
+
+    impl tonic::server::UnaryService<crate::proto::ReportEvalJobsRequest> for ReportSvc {
+        type Response = crate::proto::ReportEvalJobsResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<crate::proto::ReportEvalJobsRequest>,
+        ) -> Self::Future {
+            let state = std::sync::Arc::clone(&self.0);
+            Box::pin(async move {
+                let reported = request.into_inner().jobs;
+                let jobs = vec![crate::proto::Job::default(); reported.len()];
+                *state.reported.lock().unwrap() = reported;
+                Ok(tonic::Response::new(crate::proto::ReportEvalJobsResponse { jobs }))
+            })
+        }
     }
 
     struct ListSvc(std::sync::Arc<MockArtifactServerState>);
@@ -13977,6 +14210,10 @@ image = "alpine:3.21"
         fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
             let state = std::sync::Arc::clone(&self.state);
             match req.uri().path() {
+                "/garimpo.v1.WorkerService/ReportEvalJobs" => Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(ReportSvc(state), req).await)
+                }),
                 "/garimpo.v1.WorkerService/ListUpstreamArtifacts" => Box::pin(async move {
                     let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                     Ok(grpc.unary(ListSvc(state), req).await)
@@ -14452,8 +14689,14 @@ image = "alpine:3.21"
         assert!(summary.contains("\nwaiting for a child\n"), "{summary}");
         let child = std::fs::read_to_string(scratch.join("fake-nix-child")).unwrap();
         let stat = std::path::Path::new("/proc").join(child.trim()).join("stat");
-        let state = std::fs::read_to_string(stat).unwrap_or_default();
-        assert!(state.is_empty() || state.contains(") Z "), "the build left a process: {state}");
+        let is_dead = |state: &str| state.is_empty() || state.contains(") Z ");
+        let mut state = std::fs::read_to_string(&stat).unwrap_or_default();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_dead(&state) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            state = std::fs::read_to_string(&stat).unwrap_or_default();
+        }
+        assert!(is_dead(&state), "the build left a process: {state}");
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 

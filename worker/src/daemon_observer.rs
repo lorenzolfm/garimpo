@@ -631,15 +631,6 @@ fn merge_observed_handler(existing: &mut ObservedHandler, incoming: ObservedHand
     assert!(existing.derivations.len() <= HANDLER_DRVS_MAX);
 }
 
-#[must_use]
-pub fn match_handler_for_build<'a>(
-    handlers: &'a std::collections::BTreeMap<std::num::NonZeroU64, ObservedHandler>,
-    primary_drv: &str,
-    observed_drvs: &std::collections::BTreeSet<String>,
-) -> Option<&'a ObservedHandler> {
-    match_handler_from_iter(handlers.values(), primary_drv, observed_drvs).ok()
-}
-
 fn match_handler_from_iter<'a>(
     handlers: impl IntoIterator<Item = &'a ObservedHandler>,
     primary_drv: &str,
@@ -2004,8 +1995,8 @@ mod tests {
 
         let obs_a = std::collections::BTreeSet::from([drv_a.to_owned()]);
         let obs_b = std::collections::BTreeSet::from([drv_b.to_owned()]);
-        let matched_a = super::match_handler_for_build(&by_id, drv_a, &obs_a).unwrap();
-        let matched_b = super::match_handler_for_build(&by_id, drv_b, &obs_b).unwrap();
+        let matched_a = super::match_handler_from_iter(by_id.values(), drv_a, &obs_a).unwrap();
+        let matched_b = super::match_handler_from_iter(by_id.values(), drv_b, &obs_b).unwrap();
         assert_eq!(matched_a.peak_memory_bytes, 256_000 * 1024);
         assert_eq!(matched_a.cpu_time_usec, 1_200_000);
         assert_eq!(matched_b.peak_memory_bytes, 102_400 * 1024);
