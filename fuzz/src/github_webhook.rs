@@ -277,9 +277,12 @@ pub fn run(data: &[u8]) {
             } else if input.match_repo {
                 match (&event, &decision) {
                     (
-                        project_config::WebhookEvent::Push(_),
+                        project_config::WebhookEvent::Push(push),
                         project_config::TriggerDecision::Trigger { .. },
-                    ) => assert!(input.flags.on_push),
+                    ) => {
+                        assert!(input.flags.on_push);
+                        assert!(!push.skips_ci());
+                    },
                     (
                         project_config::WebhookEvent::PullRequest(pull_request),
                         project_config::TriggerDecision::Trigger { .. },
