@@ -10,6 +10,8 @@ import {
   SlotStatus,
   type BatchKindChoice,
   type CiSchedule,
+  type CiScheduleOccurrence,
+  type CiScheduleRuns,
   type DaysOfWeek,
   type Schedule,
   type ScheduleLastRun,
@@ -39,7 +41,9 @@ import {
   parseJobShard,
   stripJobKindPrefix,
   type BatchKindName,
+  type CiScheduleOutcomeView,
   type CiScheduleReadiness as CiScheduleReadinessName,
+  type CiScheduleRunsView,
   type CiScheduleView,
   type DaysOfWeekValue,
   type ProjectConfigState,
@@ -168,9 +172,84 @@ function ciScheduleView(schedule: CiSchedule): CiScheduleView {
     timeZone: schedule.timeZone,
     nextRunAt: iso(schedule.nextRunAt),
     lastFiredAt: iso(schedule.lastFiredAt),
+    lastRunId: schedule.lastRun ? requirePositiveId(schedule.lastRun.runId, "Run") : null,
     readiness: ciScheduleReadinessName(schedule.readiness),
     createdAt: iso(schedule.createdAt),
     updatedAt: iso(schedule.updatedAt),
+  };
+}
+
+function ciScheduleOutcomeView(
+  outcome: CiScheduleOccurrence["outcome"],
+  scheduledAt: string,
+): CiScheduleOutcomeView {
+  switch (outcome.oneofKind) {
+    case "upcoming":
+      return { kind: "upcoming" };
+    case "started":
+      return {
+        kind: "started",
+        runId: requirePositiveId(outcome.started.runId, "Run"),
+        state: runStateName(outcome.started.state, `the CI schedule run at ${scheduledAt}`),
+      };
+    case "skipped": {
+      const reason = ciScheduleReadinessName(outcome.skipped);
+      if (reason === "ready") {
+        throw new InvalidResponseError(`Skipped CI schedule run at ${scheduledAt} has no reason`);
+      }
+      return { kind: "skipped", reason };
+    }
+    case "missed":
+      return { kind: "missed" };
+    default:
+      throw new InvalidResponseError(`CI schedule run at ${scheduledAt} has no outcome`);
+  }
+}
+
+function ciScheduleRunsView(schedule: CiScheduleRuns): CiScheduleRunsView {
+  const { ciSchedulePublicId, projectPublicId, projectSlug, occurrences } = schedule;
+  if (ciSchedulePublicId !== undefined && !isValidUuid(ciSchedulePublicId)) {
+    throw new InvalidResponseError("CiScheduleRuns response has invalid ci_schedule_public_id");
+  }
+  if (!isValidUuid(projectPublicId) || projectSlug.trim().length === 0) {
+    throw new InvalidResponseError("CiScheduleRuns response has invalid project");
+  }
+  const required = (field: string) => missingScheduleTimestamp(field);
+  let runs: CiScheduleRunsView["runs"];
+  switch (occurrences.oneofKind) {
+    case "each":
+      runs = {
+        kind: "each",
+        occurrences: occurrences.each.occurrences.map(({ scheduledAt, outcome }) => {
+          const at = requireIso(scheduledAt, "scheduled_at", required);
+          return { scheduledAt: at, outcome: ciScheduleOutcomeView(outcome, at) };
+        }),
+      };
+      break;
+    case "hourly":
+      runs = {
+        kind: "hourly",
+        hours: occurrences.hourly.hours.map((hour) => ({
+          startsAt: requireIso(hour.startsAt, "starts_at", required),
+          upcoming: hour.upcoming,
+          started: hour.started,
+          skipped: hour.skipped,
+          missed: hour.missed,
+        })),
+      };
+      break;
+    default:
+      throw new InvalidResponseError("CiScheduleRuns response has no occurrences");
+  }
+  return {
+    schedulePublicId: ciSchedulePublicId ?? null,
+    projectPublicId,
+    projectSlug,
+    name: schedule.name ?? null,
+    cronExpression: schedule.cronExpression,
+    branch: schedule.refName.replace(/^refs\/heads\//, ""),
+    timeZone: schedule.timeZone,
+    runs,
   };
 }
 
@@ -631,6 +710,18 @@ export async function listCiSchedules(projectPublicId?: string): Promise<CiSched
   return response.schedules.map(ciScheduleView);
 }
 
+export async function listCiScheduleRunsForWeek(
+  weekStartDateKey: string,
+): Promise<CiScheduleRunsView[]> {
+  const { weekRangeStart, weekRangeEnd } = weekRangeInAnyTimeZone(weekStartDateKey);
+  const client = schedules();
+  const response = await unary(client, client.listCiScheduleRuns, {
+    rangeStart: Timestamp.fromDate(weekRangeStart),
+    rangeEnd: Timestamp.fromDate(weekRangeEnd),
+  });
+  return response.schedules.map(ciScheduleRunsView);
+}
+
 export async function listProjectSchedulesByKind(
   projectPublicId: string,
   kind: BatchKindName,
@@ -651,6 +742,13 @@ export async function listProjectSchedulesByKind(
     );
   }
   return response.schedules.map(scheduleView).filter((schedule) => schedule.kind === kind);
+}
+
+function weekRangeInAnyTimeZone(weekStartDateKey: string) {
+  return {
+    weekRangeStart: new Date(`${addDaysToDateKey(weekStartDateKey, -1)}T00:00:00.000Z`),
+    weekRangeEnd: new Date(`${addDaysToDateKey(weekStartDateKey, 8)}T00:00:00.000Z`),
+  };
 }
 
 async function listSlotsRange(
@@ -695,8 +793,7 @@ export async function listSlotsForWeekAndHorizon(
   weekStartDateKey: string,
   now: Date,
 ): Promise<SlotView[]> {
-  const weekRangeStart = new Date(`${addDaysToDateKey(weekStartDateKey, -1)}T00:00:00.000Z`);
-  const weekRangeEnd = new Date(`${addDaysToDateKey(weekStartDateKey, 8)}T00:00:00.000Z`);
+  const { weekRangeStart, weekRangeEnd } = weekRangeInAnyTimeZone(weekStartDateKey);
   const horizonStart = new Date(now.getTime() - MS_PER_DAY);
   const horizonEnd = new Date(now.getTime() + (MATERIALIZE_HORIZON_DAYS + 2) * MS_PER_DAY);
 

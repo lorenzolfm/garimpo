@@ -8684,6 +8684,7 @@ mod tests {
                 public_id: None,
             }),
             run: Some(crate::proto::Run {
+                ci_schedule: None,
                 failure_cause: 0,
                 pr_sender_is_bot: None,
                 pr_prior_human_push: None,
@@ -9703,6 +9704,7 @@ command = "touch {dir}/late-started"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 10,
             project_id: 1,
@@ -10186,6 +10188,7 @@ when.paths = ["docs/**"]
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 11,
             project_id: 1,
@@ -10408,6 +10411,7 @@ command = \"true\"
     fn rejects_unspecified_proto_enums_and_reserved_or_invalid_eval_job_names() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let bad_run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 1,
             project_id: 1,
@@ -11025,6 +11029,7 @@ command = \"true\"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 1,
             project_id: 1,
@@ -12508,6 +12513,7 @@ command = "echo publish"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 10,
             project_id: 1,
@@ -12641,6 +12647,7 @@ command = "echo publish"
             hold_bot_pull_requests: false,
         };
         let mut run = crate::proto::Run {
+            ci_schedule: None,
             failure_cause: 0,
             id: 42,
             project_id: 1,
@@ -13007,6 +13014,7 @@ image = "alpine:3.21"
             cases
         {
             let run = crate::proto::Run {
+                ci_schedule: None,
                 failure_cause: 0,
                 id: 10,
                 project_id: 1,
@@ -13241,6 +13249,7 @@ image = "alpine:3.21"
                 hold_bot_pull_requests: false,
             };
             let run = crate::proto::Run {
+                ci_schedule: None,
                 failure_cause: 0,
                 id: run_id,
                 project_id: 1,

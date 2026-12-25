@@ -1123,7 +1123,10 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Schedule {
+            base_sha: None,
+            ci_schedule: None,
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("c".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -3769,7 +3772,10 @@ async fn webhook_run_lookup_matches_non_cancelled_github_runs_by_project_and_hea
             ..push.clone()
         },
         database::queries::ci_runs::CreateRunInput {
-            trigger: database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Schedule {
+                base_sha: None,
+                ci_schedule: None,
+            },
             ..push.clone()
         },
     ] {
@@ -13557,7 +13563,8 @@ async fn a_raised_project_raises_only_the_runs_that_a_person_started()
     .await?;
     assert_eq!(decided(&bot_after_person.run), by_project);
 
-    let schedule = database::queries::ci_runs::RunTrigger::Schedule { base_sha: None };
+    let schedule =
+        database::queries::ci_runs::RunTrigger::Schedule { base_sha: None, ci_schedule: None };
     let manual = database::queries::ci_runs::RunTrigger::Manual {
         base_sha: None,
         inputs: database::types::ci::RunInputs::empty(),

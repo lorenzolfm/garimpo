@@ -1723,7 +1723,10 @@ mod tests {
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&project, &manual));
 
         let schedule = test_run(
-            database::queries::ci_runs::RecordedRunTrigger::Schedule { base_sha: None },
+            database::queries::ci_runs::RecordedRunTrigger::Schedule {
+                base_sha: None,
+                ci_schedule: None,
+            },
             "refs/heads/main",
             "lorenzolfm",
         );

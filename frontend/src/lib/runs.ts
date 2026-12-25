@@ -26,6 +26,7 @@ export type RunView = {
   prSenderIsBot?: boolean;
   priority: RunPriority | null;
   priorityReason: RunPriorityReason | null;
+  ciSchedule?: { name: string | null; cronExpression: string } | null;
   refName: string;
   headSha: string;
   actor: string;

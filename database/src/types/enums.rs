@@ -488,6 +488,41 @@ impl_pg_enum!(RunTriggerEvent as "run_trigger_event" over RunTriggerEvent);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::CiScheduleSkipReason)]
+pub enum CiScheduleSkipReason {
+    ProjectDisabled,
+    AppNotInstalled,
+    MissingBranchHead,
+}
+
+impl CiScheduleSkipReason {
+    pub const ALL: &[Self] =
+        &[Self::ProjectDisabled, Self::AppNotInstalled, Self::MissingBranchHead];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectDisabled => "project_disabled",
+            Self::AppNotInstalled => "app_not_installed",
+            Self::MissingBranchHead => "missing_branch_head",
+        }
+    }
+}
+
+impl_pg_enum!(CiScheduleSkipReason as "ci_schedule_skip_reason" over CiScheduleSkipReason);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
 )]
@@ -1182,6 +1217,9 @@ mod tests {
         );
         for event in crate::types::enums::RunTriggerEvent::ALL {
             assert_eq!(event.as_str().parse(), Ok(*event));
+        }
+        for reason in crate::types::enums::CiScheduleSkipReason::ALL {
+            assert_eq!(reason.as_str().parse(), Ok(*reason));
         }
         for state in crate::types::enums::RunState::ALL {
             assert_eq!(state.as_str().parse(), Ok(*state));

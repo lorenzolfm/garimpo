@@ -425,6 +425,7 @@
       ...data.slots.map((slot) => slot.projectSlug),
       ...data.schedules.map((schedule) => schedule.projectSlug),
       ...ciSchedules.map((schedule) => schedule.projectSlug),
+      ...data.ciScheduleRuns.map((schedule) => schedule.projectSlug),
       ...(activeFilters.project ? [activeFilters.project] : []),
     ]),
   );
@@ -438,6 +439,10 @@
   const filteredSchedules = $derived(filterScheduleItems(data.schedules, activeFilters));
   const filteredCiSchedules = $derived(
     filterCiSchedulesByProject(ciSchedules, activeFilters.project),
+  );
+
+  const filteredCiScheduleRuns = $derived(
+    filterCiSchedulesByProject(data.ciScheduleRuns, activeFilters.project),
   );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
@@ -994,6 +999,13 @@
               {visual.label}
             </span>
           {/each}
+          {#if filteredCiScheduleRuns.length > 0}
+            <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
+              <span aria-hidden="true" class="w-3.5 border-t border-dashed border-category-dot"
+              ></span>
+              CI schedule, reserves no machine
+            </span>
+          {/if}
         </div>
       </div>
 
@@ -1108,8 +1120,16 @@
       </AlertBanner>
     {/if}
 
+    {#if data.ciScheduleRunsProblem}
+      <AlertBanner tone="error">
+        Could not load CI schedules for the calendar: {data.ciScheduleRunsProblem}
+      </AlertBanner>
+    {/if}
+
     <WeekCalendar
       slots={filteredSlots}
+      ciSchedules={filteredCiSchedules}
+      ciScheduleRuns={filteredCiScheduleRuns}
       weekStart={data.weekStart}
       {browserTimeZone}
       {now}
@@ -1387,7 +1407,14 @@
               <Timestamp iso={schedule.nextRunAt} />
             </td>
             <td class="px-3 py-3 font-mono text-xs tabular-nums text-fg-secondary">
-              {#if schedule.lastFiredAt}
+              {#if schedule.lastRunId}
+                <a
+                  href={`/runs/${schedule.lastRunId}`}
+                  class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                >
+                  <Timestamp iso={schedule.lastFiredAt} />
+                </a>
+              {:else if schedule.lastFiredAt}
                 <Timestamp iso={schedule.lastFiredAt} />
               {:else}
                 <span class="text-fg-muted">Never</span>

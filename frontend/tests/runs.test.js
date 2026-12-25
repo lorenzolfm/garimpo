@@ -1297,6 +1297,35 @@ describe("run detail page", () => {
     assert.doesNotMatch(body, /Cancel run/);
   });
 
+  it("names the CI schedule that started a run", () => {
+    /** @param {import("../src/lib/runs.ts").RunView["ciSchedule"]} ciSchedule */
+    const summary = (ciSchedule) => {
+      const { body } = render(runDetailPage, {
+        props: {
+          data: {
+            pageTitle: "Run #142",
+            run: { ...baseRun, trigger: "schedule", ciSchedule },
+            project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+            workerNames: {},
+            jobs: [],
+          },
+          form: null,
+        },
+      });
+      return body
+        .replaceAll(/<!--.*?-->/g, "")
+        .replaceAll(/<[^>]*>/g, "")
+        .replaceAll(/\s+/g, " ");
+    };
+    const cronExpression = "0 6 * * 1";
+    assert.match(
+      summary({ name: "weekly-checks", cronExpression }),
+      /schedule weekly-checks by lorenzolfm/i,
+    );
+    assert.match(summary({ name: null, cronExpression }), /schedule 0 6 \* \* 1 by lorenzolfm/i);
+    assert.match(summary(null), /schedule by lorenzolfm/i);
+  });
+
   it("renders only Rerun all jobs for succeeded runs", () => {
     const { body } = render(runDetailPage, {
       props: {
