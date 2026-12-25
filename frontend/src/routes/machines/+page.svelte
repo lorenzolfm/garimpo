@@ -609,7 +609,6 @@
               size="sm"
               disabled={pending?.action === "pair"}
               bind:value={pairTtl}
-              class="font-mono"
             >
               <option value="15m">15m</option>
               <option value="1h">1h</option>
@@ -630,7 +629,6 @@
               size="sm"
               disabled={pending?.action === "pair"}
               bind:value={pairCodeRule}
-              class="font-mono"
             >
               {@render codeRuleOptions()}
             </SelectInput>
@@ -827,7 +825,6 @@
                     name="onboardingPreset"
                     size="sm"
                     bind:value={onboardingPreset}
-                    class="font-mono"
                   >
                     <option value="dedicated">dedicated</option>
                     <option value="workstation">workstation</option>
@@ -1746,7 +1743,6 @@
                         size="sm"
                         disabled={busy}
                         bind:value={row.codeRule}
-                        class="font-mono"
                       >
                         {@render codeRuleOptions()}
                       </SelectInput>
