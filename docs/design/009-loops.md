@@ -454,7 +454,8 @@ page shows both values.
   metrics, logs and traces for a past moment: 5 minutes, 15 minutes, 1 hour or 3 hours before it
   noticed the deploy, the first one at which no pod had the fix. It never goes back further than the
   merge, because the fix can't run before that.
-- For an insight it measures the days before the merge, as many as the insight reflects on.
+- For an insight it measures the days before the merge, as many as the insight reflects on. With
+  fewer runs in those days than the insight needs for its own verdict, there is no such value.
 - A SQL query can't be asked about the past. garimpo runs it when it sees the merge and then each hour
   until the deploy. A value that is over 2 hours old at the deploy doesn't count. A change that takes
   effect with its merge has no such wait, so its SQL checks are never "Worse".

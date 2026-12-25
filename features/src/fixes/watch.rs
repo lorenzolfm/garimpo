@@ -24,11 +24,14 @@ const WAITING_READ_AGE_MAX: time::Duration = time::Duration::hours(2);
 pub const LOOK_TRANSACTIONS_MAX: u16 = 1 + LOOKED_AT_MAX * TRANSACTIONS_PER_WATCH;
 pub const LOOK_TIME_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 
-const LOOK_TIME_LEFT: std::time::Duration = LOOK_TIME_MAX
+const LOOK_SPARE: std::time::Duration = std::time::Duration::from_mins(1);
+const LAST_LOOK_STARTS_WITHIN: std::time::Duration = LOOK_TIME_MAX
     .checked_sub(crate::fixes::read::READ_ALL_TIME_MAX)
-    .expect("a look reads each check at most once");
+    .expect("a look reads each check at most once")
+    .checked_sub(LOOK_SPARE)
+    .expect("a look also asks which versions run");
 
-const _: () = assert!(STEPS_BACK_TIME_MAX.as_secs() < LOOK_TIME_LEFT.as_secs());
+const _: () = assert!(STEPS_BACK_TIME_MAX.as_secs() < LOOK_SPARE.as_secs());
 
 const NO_ISSUE: &str = "garimpo found no issue for this item, so it can't follow the fix.";
 const NO_GITHUB: &str = "garimpo has no GitHub App here, so it can't follow the fix.";
@@ -129,6 +132,10 @@ fn judge(
     elapsed: time::Duration,
     is_last: bool,
 ) -> Option<sentinel::check::Judged> {
+    let count = plan.checks.len();
+    assert_eq!(read.at_start.len(), count);
+    assert_eq!(read.before_deploy.len(), count);
+    assert_eq!(read.after.len(), count);
     let too_early = sentinel::check::Reading::Unreadable(
         "its window still reaches back before the deploy".to_owned(),
     );
@@ -175,11 +182,7 @@ impl Step<'_> {
             .await
     }
 
-    async fn read(
-        &self,
-        moment: crate::fixes::read::Moment,
-        is_wanted: crate::fixes::read::Wanted,
-    ) -> Result<Readings, database::Error> {
+    async fn read(&self, moment: crate::fixes::read::Moment) -> Result<Readings, database::Error> {
         let reader = crate::fixes::read::Reader {
             sources: self.sources,
             watch: &self.watch,
@@ -187,13 +190,14 @@ impl Step<'_> {
             project_id: self.target.as_ref().and_then(|target| target.project_id),
             moment,
         };
-        reader.read_each(is_wanted).await
+        reader.read_each().await
     }
 
     async fn save(
         &self,
         round: database::types::NonNegativeSmallint,
         stage: database::types::fixes::FixStage,
+        at: time::OffsetDateTime,
         readings: &Readings,
         say: Option<&'static str>,
     ) -> Result<(), database::Error> {
@@ -201,7 +205,7 @@ impl Step<'_> {
         let rows: Vec<_> = readings.iter().map(|reading| reading.as_ref().map(read_of)).collect();
         self.pool()
             .write(async move |connection| {
-                database::queries::fixes::save_readings(connection, id, round, stage, &rows)
+                database::queries::fixes::save_readings(connection, id, round, stage, at, &rows)
                     .await?;
                 if let Some(say) = &say {
                     let kind = database::types::fixes::FixEventKind::Checked;
@@ -213,9 +217,9 @@ impl Step<'_> {
     }
 
     async fn read_while_waiting(&self) -> Result<(), database::Error> {
-        let is_read_now = crate::fixes::read::WITHOUT_A_PAST;
+        let moment = crate::fixes::read::Moment::Waiting(self.now);
         if *self.watch.round >= database::queries::fixes::ROUNDS_MAX
-            || !self.plan.checks.iter().any(is_read_now)
+            || !self.plan.checks.iter().any(|check| moment.reads(check))
         {
             return Ok(());
         }
@@ -227,8 +231,8 @@ impl Step<'_> {
         if last.is_some_and(|last| self.now - last < WAITING_READ_EVERY) {
             return Ok(());
         }
-        let readings = self.read(crate::fixes::read::Moment::Now(self.now), is_read_now).await?;
-        self.save(round, stage, &readings, None).await
+        let readings = self.read(moment).await?;
+        self.save(round, stage, moment.at(), &readings, None).await
     }
 
     async fn moment_before(
@@ -264,21 +268,23 @@ impl Step<'_> {
         let unreadable = |why: &str| Some(sentinel::check::Reading::Unreadable(why.to_owned()));
         let count = self.plan.checks.len();
         let finding = tokio::time::timeout(STEPS_BACK_TIME_MAX, self.moment_before(deployed));
-        let readings = if let Some(at) = finding.await.ok().flatten() {
+        let (at, readings) = if let Some(at) = finding.await.ok().flatten() {
             let moment = crate::fixes::read::Moment::BeforeDeploy(at);
-            let read = self.read(moment, crate::fixes::read::WITH_A_PAST).await?;
+            let read = self.read(moment).await?;
             stored.retain(|read| deployed.at - read.read_at <= WAITING_READ_AGE_MAX);
             let waiting = database::types::fixes::FixStage::Waiting;
             let waited = stage_of(&stored, *self.watch.round, waiting, count);
-            read.into_iter()
+            let readings = read
+                .into_iter()
                 .zip(waited)
                 .map(|(read, waited)| read.or(waited).or_else(|| unreadable(NOT_READ_IN_TIME)))
-                .collect()
+                .collect();
+            (at, readings)
         } else {
-            vec![unreadable(UNKNOWN_DEPLOY); count]
+            (self.now, vec![unreadable(UNKNOWN_DEPLOY); count])
         };
         let stage = database::types::fixes::FixStage::BeforeDeploy;
-        self.save(self.watch.round, stage, &readings, None).await
+        self.save(self.watch.round, stage, at, &readings, None).await
     }
 
     async fn not_stuck(&self) -> Result<(), database::Error> {
@@ -655,10 +661,10 @@ impl Step<'_> {
         if let Some(stage) = stage {
             let deployed_at = deployed.at;
             let moment = crate::fixes::read::Moment::AfterDeploy { deployed_at, now: self.now };
-            let after = self.read(moment, crate::fixes::read::ALL).await?;
+            let after = self.read(moment).await?;
             let is_repeated = is_last && is_read(stage);
             let say = checked_when(stage).filter(|_| !is_repeated);
-            self.save(self.watch.round, stage, &after, say).await?;
+            self.save(self.watch.round, stage, moment.at(), &after, say).await?;
             let is_late = elapsed
                 >= time::Duration::hours(i64::from(self.plan.watch_hours)) + INSIGHT_EXTRA_MAX;
             if is_last && !is_late && self.is_measuring_still(&after) {
@@ -684,10 +690,10 @@ impl Step<'_> {
 
     async fn step(&mut self) -> Result<Next, database::Error> {
         if *self.watch.round == 0 && self.stored().await?.is_empty() {
-            let now = crate::fixes::read::Moment::Now(self.now);
-            let readings = self.read(now, crate::fixes::read::ALL).await?;
+            let moment = crate::fixes::read::Moment::Start(self.now);
+            let readings = self.read(moment).await?;
             let stage = database::types::fixes::FixStage::Before;
-            self.save(self.watch.round, stage, &readings, None).await?;
+            self.save(self.watch.round, stage, moment.at(), &readings, None).await?;
             return Ok(Next::Again);
         }
         match &self.watch.phase {
@@ -759,8 +765,7 @@ pub async fn look_at_due(
     stop: impl Fn() -> bool,
 ) -> Result<Looked, database::Error> {
     let limit = const { std::num::NonZeroU16::new(LOOKED_AT_MAX).unwrap() };
-    let deadline =
-        tokio::time::Instant::now() + LOOK_TIME_LEFT - std::time::Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + LAST_LOOK_STARTS_WITHIN;
     let due = sources
         .pool
         .read(async move |connection| {

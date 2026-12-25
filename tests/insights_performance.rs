@@ -728,10 +728,11 @@ impl features::fixes::Releases for MergedAt {
 
 #[tokio::test]
 async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
-    for (seconds_after, expected) in [
-        (200, sentinel::check::Verdict::NotFixed),
-        (400, sentinel::check::Verdict::Worse),
-        (50, sentinel::check::Verdict::Fixed),
+    for (has_enough_runs, seconds_after, expected) in [
+        (true, 200, sentinel::check::Verdict::NotFixed),
+        (true, 400, sentinel::check::Verdict::Worse),
+        (true, 50, sentinel::check::Verdict::Fixed),
+        (false, 400, sentinel::check::Verdict::NotFixed),
     ] {
         let test_db = database::testing::test_database().await;
         let t0 = time::OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
@@ -779,7 +780,7 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
             baseline_days: features::insights::BaselineDays::DEFAULT,
             threshold_ratio: database::types::insights::ThresholdRatio::DEFAULT,
             reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7).unwrap(),
-            reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(1).unwrap(),
+            reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(2).unwrap(),
         };
         let creating = features::insights::create_insight_for_project(&pool, &input);
         let created = database::within(database::Budget::of(1), creating).await.unwrap();
@@ -821,7 +822,9 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
             looked.judged
         };
         look().await;
-        seed(&seeds[1..3]).await;
+        if has_enough_runs {
+            seed(&seeds[1..3]).await;
+        }
         *clock.lock().unwrap() = day(6);
         look().await;
         seed(&seeds[3..]).await;
@@ -847,7 +850,9 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
         let verdict = features::fixes::verdict_from_db(judged.verdict);
         let reason: &str = &judged.reason;
         assert_eq!(verdict, expected, "{reason}");
-        let before = format!("200 just before the deploy, {seconds_after} now.");
+        let before =
+            if has_enough_runs { "200 just before the deploy" } else { "100 at the start" };
+        let before = format!("{before}, {seconds_after} now.");
         assert!(reason.contains(&before), "{reason}");
         close.close();
     }

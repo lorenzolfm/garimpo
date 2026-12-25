@@ -52,6 +52,7 @@ columns = ["state"]
         restarts: f64,
         not_ready: f64,
         queue: u32,
+        queue_takes: time::Duration,
         running: Vec<&'static str>,
         holds: Vec<&'static str>,
         is_open: bool,
@@ -148,11 +149,14 @@ columns = ["state"]
             _: &'a integrations::config::Postgres,
             ask: features::integrations::DatabaseAsk<'a>,
         ) -> features::integrations::Reading<'a, features::integrations::DatabaseAnswer> {
-            self.looks.lock().unwrap().push((ask.sql.to_owned(), *self.clock.lock().unwrap()));
+            let seen = self.now();
+            let asked_at = *self.clock.lock().unwrap();
+            self.looks.lock().unwrap().push((ask.sql.to_owned(), asked_at));
+            *self.clock.lock().unwrap() += seen.queue_takes;
             let rows = integrations::answer::Rows {
                 columns: vec!["count".to_owned()],
                 masked: Vec::new(),
-                rows: vec![vec![Some(self.now().queue.to_string())]],
+                rows: vec![vec![Some(seen.queue.to_string())]],
                 redacted: 0,
                 bytes: 2,
                 cut: false,
@@ -321,6 +325,7 @@ columns = ["state"]
                 restarts: 0.0,
                 not_ready: 0.0,
                 queue: 10,
+                queue_takes: time::Duration::ZERO,
                 running: vec![OLD],
                 holds: vec![FIX, LATER],
                 is_open: true,
@@ -409,6 +414,39 @@ columns = ["state"]
                      issue_created_at = $1, issue_updated_at = $1",
             )
             .await;
+        }
+
+        async fn file_with_a_queue(&self) {
+            let project = database::queries::ci_projects::UpsertProjectInput {
+                slug: "shop".try_into().unwrap(),
+                github_owner: "acme".try_into().unwrap(),
+                github_repo: "shop".try_into().unwrap(),
+                github_repo_id: 42.try_into().unwrap(),
+                installation_id: 7.try_into().unwrap(),
+                create_only: false,
+                default_branch: None,
+                visibility: database::types::ProjectVisibility::Private,
+                mode: None,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                default_labels: database::types::ci::Labels::empty(),
+                config_override_toml: None,
+                cache_name: None,
+                enabled: true,
+            };
+            let pool = self.pool();
+            let adding = features::ci_projects::upsert_project(&pool, &project);
+            let _: database::queries::ci_projects::UpsertProjectOutcome =
+                database::within(database::Budget::of(1), adding).await.unwrap();
+            let mut plan = self.prepare().await.plan.unwrap();
+            let proposal = sentinel::check::Proposal {
+                title: "Waiting orders".to_owned(),
+                source: sentinel::check::Source::Database,
+                query: QUEUE.to_owned(),
+                comparison: sentinel::config::Comparison::Above,
+                threshold: 5.0,
+            };
+            plan.checks.push(proposal.into_check(60));
+            self.file_plan(&plan).await;
         }
 
         async fn sql(&self, sql: &str) {
@@ -1103,6 +1141,7 @@ columns = ["state"]
             let row = row(&fix, "raised it");
             assert_eq!((row.check.before, row.verdict), (Some(3.0), None));
             assert_eq!(*before_deploy(row), sentinel::check::Reading::Found(4.0));
+            assert_eq!(row.before_deploy.as_ref().unwrap().at, noticed_at - MINUTE * 5);
         }
         let (verdict, reason) = bench.end_the_watch().await;
         assert_eq!(verdict, Verdict::NotFixed, "{reason}");
@@ -1259,36 +1298,7 @@ columns = ["state"]
             (HOUR * 2, 90, Verdict::NotFixed),
         ] {
             let bench = Bench::start().await;
-            let project = database::queries::ci_projects::UpsertProjectInput {
-                slug: "shop".try_into().unwrap(),
-                github_owner: "acme".try_into().unwrap(),
-                github_repo: "shop".try_into().unwrap(),
-                github_repo_id: 42.try_into().unwrap(),
-                installation_id: 7.try_into().unwrap(),
-                create_only: false,
-                default_branch: None,
-                visibility: database::types::ProjectVisibility::Private,
-                mode: None,
-                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
-                default_labels: database::types::ci::Labels::empty(),
-                config_override_toml: None,
-                cache_name: None,
-                enabled: true,
-            };
-            let pool = bench.pool();
-            let adding = features::ci_projects::upsert_project(&pool, &project);
-            let _: database::queries::ci_projects::UpsertProjectOutcome =
-                database::within(database::Budget::of(1), adding).await.unwrap();
-            let mut plan = bench.prepare().await.plan.unwrap();
-            let proposal = sentinel::check::Proposal {
-                title: "Waiting orders".to_owned(),
-                source: sentinel::check::Source::Database,
-                query: QUEUE.to_owned(),
-                comparison: sentinel::config::Comparison::Above,
-                threshold: 5.0,
-            };
-            plan.checks.push(proposal.into_check(60));
-            bench.file_plan(&plan).await;
+            bench.file_with_a_queue().await;
             let started_at = bench.now();
             bench.look().await;
             bench.merge().await;
@@ -1317,5 +1327,30 @@ columns = ["state"]
             assert!(reason.contains("Waiting orders"), "{reason}");
             bench.end();
         }
+    }
+
+    #[tokio::test]
+    async fn a_slow_database_is_not_skipped_when_garimpo_looks_only_each_hour() {
+        let bench = Bench::start().await;
+        bench.file_with_a_queue().await;
+        bench.look().await;
+        bench.merge().await;
+        bench.after(DAY * 3).await;
+        bench.world.looks_for(QUEUE);
+        bench.world.set(|seen| seen.queue_takes = time::Duration::seconds(10));
+        for queue in [20, 30, 40] {
+            bench.world.set(|seen| seen.queue = queue);
+            *bench.clock.lock().unwrap() = bench.fix().await.next_look_at.unwrap();
+            let looked_at = bench.now();
+            bench.look().await;
+            assert_eq!(bench.world.looks_for(QUEUE), [looked_at]);
+        }
+        *bench.clock.lock().unwrap() = bench.fix().await.next_look_at.unwrap() - MINUTE * 5;
+        bench.deploy(&[FIX]).await;
+        let fix = bench.fix().await;
+        let queue = row(&fix, "Waiting orders");
+        assert_eq!(*before_deploy(queue), sentinel::check::Reading::Found(40.0));
+        assert!(queue.before_deploy.as_ref().unwrap().at < fix.deployed_at.unwrap());
+        bench.end();
     }
 }

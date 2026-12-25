@@ -45,6 +45,7 @@ pub async fn prepare(
 }
 
 fn as_json(plan: &sentinel::check::Plan) -> serde_json::Value {
+    assert!(plan.has_a_problem_check(), "a plan says whether the problem is gone");
     serde_json::to_value(plan).unwrap_or_else(|error| unreachable!("a plan is plain data: {error}"))
 }
 

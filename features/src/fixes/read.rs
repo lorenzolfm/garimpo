@@ -10,26 +10,33 @@ const NOTHING_ARRIVES: &str = "its data no longer arrives, so silence proves not
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Moment {
-    Now(time::OffsetDateTime),
+    Start(time::OffsetDateTime),
+    Waiting(time::OffsetDateTime),
     BeforeDeploy(time::OffsetDateTime),
     AfterDeploy { deployed_at: time::OffsetDateTime, now: time::OffsetDateTime },
 }
 
 impl Moment {
-    const fn at(self) -> time::OffsetDateTime {
+    pub(crate) const fn at(self) -> time::OffsetDateTime {
         match self {
-            Self::Now(at) | Self::BeforeDeploy(at) | Self::AfterDeploy { now: at, .. } => at,
+            Self::Start(at)
+            | Self::Waiting(at)
+            | Self::BeforeDeploy(at)
+            | Self::AfterDeploy { now: at, .. } => at,
+        }
+    }
+
+    pub(crate) fn reads(self, check: &sentinel::check::Check) -> bool {
+        let database =
+            sentinel::check::Place::Project { source: sentinel::check::Source::Database };
+        let has_a_past = check.place != database;
+        match self {
+            Self::Start(_) | Self::AfterDeploy { .. } => true,
+            Self::Waiting(_) => !has_a_past,
+            Self::BeforeDeploy(_) => has_a_past,
         }
     }
 }
-
-pub(crate) type Wanted = fn(&sentinel::check::Check) -> bool;
-
-pub(crate) const ALL: Wanted = |_| true;
-pub(crate) const WITH_A_PAST: Wanted = |check| !WITHOUT_A_PAST(check);
-pub(crate) const WITHOUT_A_PAST: Wanted = |check| {
-    check.place == sentinel::check::Place::Project { source: sentinel::check::Source::Database }
-};
 
 pub(crate) struct Reader<'a> {
     pub(crate) sources: crate::fixes::Sources<'a>,
@@ -343,7 +350,7 @@ impl Reader<'_> {
             return Ok(unreadable("Sentinel doesn't watch this item"));
         };
         let deployed_at = match self.moment {
-            Moment::Now(_) => None,
+            Moment::Start(_) | Moment::Waiting(_) => None,
             Moment::BeforeDeploy(_) => {
                 return Ok(unreadable("Sentinel doesn't keep what it saw before"));
             },
@@ -389,7 +396,7 @@ impl Reader<'_> {
         };
         let until = self.moment.at();
         let since = match self.moment {
-            Moment::Now(_) | Moment::BeforeDeploy(_) => {
+            Moment::Start(_) | Moment::Waiting(_) | Moment::BeforeDeploy(_) => {
                 until - time::Duration::hours(i64::from(self.plan.watch_hours))
             },
             Moment::AfterDeploy { deployed_at, .. } => deployed_at,
@@ -412,10 +419,13 @@ impl Reader<'_> {
         let database::queries::inbox::Item::Insight(id) = self.watch.item else {
             return Ok(unreadable("this item has no insight"));
         };
-        let moment = self.moment;
-        if matches!(moment, Moment::Now(_)) {
-            return Ok(check.before.map_or(sentinel::check::Reading::Quiet, found));
-        }
+        let before_deploy = match self.moment {
+            Moment::Start(_) | Moment::Waiting(_) => {
+                return Ok(check.before.map_or(sentinel::check::Reading::Quiet, found));
+            },
+            Moment::BeforeDeploy(at) => Some(at),
+            Moment::AfterDeploy { .. } => None,
+        };
         self.sources
             .pool
             .read(async move |connection| {
@@ -424,10 +434,10 @@ impl Reader<'_> {
                 let Some(read) = read else {
                     return Ok(unreadable("the insight was removed"));
                 };
-                if let Moment::BeforeDeploy(at) = moment {
+                if let Some(at) = before_deploy {
                     let measured = crate::insights::measure_until(connection, &read.insight, at);
                     return Ok(measured.await?.map_or_else(
-                        || unreadable("nothing was measured in the days before the deploy"),
+                        || unreadable("too little was measured in the days before the deploy"),
                         |value| found(value.get()),
                     ));
                 }
@@ -461,11 +471,10 @@ impl Reader<'_> {
 
     pub(crate) async fn read_each(
         &self,
-        is_wanted: Wanted,
     ) -> Result<Vec<Option<sentinel::check::Reading>>, database::Error> {
         let mut readings = Vec::with_capacity(self.plan.checks.len());
         for check in &self.plan.checks {
-            if !is_wanted(check) {
+            if !self.moment.reads(check) {
                 readings.push(None);
                 continue;
             }

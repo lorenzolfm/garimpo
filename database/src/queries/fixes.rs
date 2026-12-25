@@ -347,11 +347,11 @@ pub async fn save_readings(
     watch_id: crate::types::FixWatchId,
     round: crate::types::NonNegativeSmallint,
     stage: crate::types::fixes::FixStage,
+    at: time::OffsetDateTime,
     reads: &[Option<Read>],
 ) -> Result<(), crate::Error> {
     assert!(reads.len() <= READINGS_PER_STAGE_MAX, "{} readings", reads.len());
     assert_eq!(stage == crate::types::fixes::FixStage::Before, *round == 0);
-    let now = connection.now();
     if matches!(
         stage,
         crate::types::fixes::FixStage::Waiting
@@ -392,7 +392,7 @@ pub async fn save_readings(
                 crate::schema::fix_readings::outcome.eq(outcome),
                 crate::schema::fix_readings::value.eq(value),
                 crate::schema::fix_readings::note.eq(note),
-                crate::schema::fix_readings::read_at.eq(now),
+                crate::schema::fix_readings::read_at.eq(at),
             )
         })
         .collect();
