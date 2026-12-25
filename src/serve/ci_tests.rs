@@ -1263,6 +1263,192 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
 }
 
 #[tokio::test]
+async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec![],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: Some("homelab-2".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 16,
+                memory_mib: 32_768,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: true,
+                docker: false,
+                fuzz: false,
+                batch_lane: None,
+            }),
+            labels: vec![],
+            max_concurrency: 4,
+            accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: 9001,
+            installation_id: 8001,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec![],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "nix-flake-check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: vec![],
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec![],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+
+    let leased = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.unwrap().id;
+    let lease_id = leased.lease_id;
+    let line = "npm error audit endpoint returned an error";
+    let completed = worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput {
+                        exit_code: Some(1),
+                        summary_markdown: Some(line.to_owned()),
+                    },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let network = i32::from(crate::proto::FailureCause::Network);
+    assert_eq!(completed.job.unwrap().failure_cause, network);
+
+    let got = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(got.run.unwrap().failure_cause, network);
+    assert_eq!(got.jobs[0].failure_cause, network);
+    assert_eq!(got.jobs[0].failure_line.as_deref(), Some(line));
+    let listed =
+        control.list_runs(crate::proto::ListRunsRequest::default()).await.unwrap().into_inner();
+    assert_eq!(
+        listed.runs.iter().map(|run| (run.id, run.failure_cause)).collect::<Vec<_>>(),
+        [(run_id, network)]
+    );
+
+    let request = |project_id, runs: crate::proto::FailureTrendRuns, window_days| {
+        crate::proto::GetFailureTrendRequest { project_id, runs: runs.into(), window_days }
+    };
+    let default_branch = crate::proto::FailureTrendRuns::DefaultBranch;
+    let mut trend = async |request| {
+        control.get_failure_trend(request).await.map(|response| response.into_inner().days)
+    };
+    let days = trend(request(Some(project.id), default_branch, Some(14))).await.unwrap();
+    assert_eq!(days.len(), 14);
+    let finished: Vec<_> = days.iter().filter(|day| day.finished_runs > 0).collect();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].finished_runs, 1);
+    assert_eq!(
+        finished[0].failed_runs,
+        [crate::proto::FailureCauseRuns { cause: network, runs: 1 }]
+    );
+    let pull_requests = crate::proto::FailureTrendRuns::PullRequests;
+    let days = trend(request(None, pull_requests, Some(7))).await.unwrap();
+    assert_eq!(days.len(), 7);
+    assert!(days.iter().all(|day| day.finished_runs == 0 && day.failed_runs.is_empty()));
+
+    let unspecified = crate::proto::FailureTrendRuns::Unspecified;
+    for (request, code) in [
+        (request(None, unspecified, None), tonic::Code::InvalidArgument),
+        (request(None, default_branch, Some(365)), tonic::Code::InvalidArgument),
+        (request(Some(0), default_branch, None), tonic::Code::InvalidArgument),
+        (request(Some(999_999), default_branch, None), tonic::Code::NotFound),
+    ] {
+        assert_eq!(trend(request).await.unwrap_err().code(), code);
+    }
+}
+
+#[tokio::test]
 async fn control_grpc_returns_project_performance_and_insights() {
     let served = crate::testing::Served::start().await.unwrap();
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())

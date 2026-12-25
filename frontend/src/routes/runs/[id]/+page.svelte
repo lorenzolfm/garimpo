@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { failureCauseDescription } from "$lib/failures";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { viewerZone } from "$lib/viewer-zone";
   import { enhance } from "$app/forms";
@@ -47,7 +48,13 @@
     TextInput,
   } from "$lib/components/ui";
   import { itemHref } from "$lib/inbox";
-  import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
+  import {
+    jobStateLabel,
+    runCancelReasonLabel,
+    failureCauseLabel,
+    runStateLabel,
+    runTriggerLabel,
+  } from "$lib/labels";
   import {
     branchFromRefName,
     buildRunsUrl,
@@ -1077,6 +1084,11 @@
           label={incomplete ? jobStateLabel("incomplete") : runStateLabel(run.state)}
           size="sm"
         />
+        {#if run.failureCause}
+          <span class="text-xs text-fg-secondary" title={failureCauseDescription(run.failureCause)}>
+            Cause: {failureCauseLabel(run.failureCause)}
+          </span>
+        {/if}
         {#if data.project?.mode === "shadow"}
           <StatusBadge tone="info" label="shadow" size="sm" live={false} />
         {/if}
@@ -1628,6 +1640,9 @@
         {#if job.exitCode !== null}
           <span>· exit {job.exitCode}</span>
         {/if}
+        {#if job.failureCause}
+          <span>· {failureCauseLabel(job.failureCause).toLowerCase()}</span>
+        {/if}
         {#if sidebarWorker !== null}
           <span class="truncate">· {sidebarWorker}</span>
         {/if}
@@ -1903,13 +1918,24 @@
               {/if}
             </div>
           </header>
-          {#if selectedJob.networkFailure}
-            <p
+          {#if selectedJob.failureCause}
+            <div
               class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
                      text-fg-secondary"
+              data-failure-cause={selectedJob.failureCause}
             >
-              This job failed only on a network fetch.
-            </p>
+              <p>
+                <span class="font-medium text-fg-primary">
+                  Cause: {failureCauseLabel(selectedJob.failureCause)}.
+                </span>
+                {selectedJob.networkFailure
+                  ? "This job failed only on a network fetch."
+                  : failureCauseDescription(selectedJob.failureCause)}
+              </p>
+              {#if selectedJob.failureLine}
+                <p class="mt-1 font-mono wrap-anywhere">{selectedJob.failureLine}</p>
+              {/if}
+            </div>
           {/if}
           {@const measuredSummary = formatJobMeasuredSummary(selectedJob.measuredSize)}
           {@const expectedSummary = formatJobExpectedSummary(selectedJob.expectedSize)}

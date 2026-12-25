@@ -436,7 +436,8 @@ A job that still fails ends as `worker_lost`. Its summary starts with `Network f
 Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`. As
 after other infrastructure failures, Garimpo leases it again while it has attempts left, deploys
 included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
-fails inside a Nix build, like a crate or a source tarball, isn't recognised.
+fails inside a Nix build, like a crate or a source tarball, isn't recognised and isn't tried again,
+but its [cause](ci-insights.md#why-jobs-failed) can still be `network`.
 
 ### Status of fuzz and mutation runs
 

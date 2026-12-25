@@ -1034,6 +1034,7 @@ pub(crate) struct McpRunOutput {
     pub(crate) priority_reason: String,
     pub(crate) state: String,
     pub(crate) cancel_reason: Option<String>,
+    pub(crate) failure_cause: Option<String>,
     pub(crate) created_at: String,
     pub(crate) started_at: Option<String>,
     pub(crate) finished_at: Option<String>,
@@ -1084,6 +1085,8 @@ pub(crate) struct McpJobOutput {
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) network_failure: bool,
+    pub(crate) failure_cause: Option<String>,
+    pub(crate) failure_line: Option<String>,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -1953,6 +1956,7 @@ fn map_run(
         priority_reason: run.priority_reason().as_str().to_owned(),
         state: run.state.as_str().to_owned(),
         cancel_reason: run.cancel_reason.map(|reason| reason.as_str().to_owned()),
+        failure_cause: run.failure_cause.map(|cause| cause.as_str().to_owned()),
         created_at: format_timestamp(run.created_at),
         started_at: run.started_at.map(format_timestamp),
         finished_at: run.finished_at.map(format_timestamp),
@@ -2202,6 +2206,11 @@ async fn execute_json(
                                     .map(database::types::WorkerName::into_string),
                                 exit_code: item.job.exit_code,
                                 network_failure: item.job.network_failure.is_some(),
+                                failure_cause: item
+                                    .job
+                                    .failure_cause
+                                    .map(|cause| cause.as_str().to_owned()),
+                                failure_line: item.job.failure_line.as_deref().map(str::to_owned),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {
