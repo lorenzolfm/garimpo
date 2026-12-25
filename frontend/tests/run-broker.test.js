@@ -74,6 +74,7 @@ function makeRun(id, state) {
     startedAt: undefined,
     finishedAt: undefined,
     cancelReason: undefined,
+    failureCause: 0,
   };
 }
 
@@ -92,6 +93,7 @@ function makeJob(id, state, name = `job-${id}`) {
     maxAttempts: 1,
     workerId: 1n,
     exitCode: undefined,
+    failureCause: 0,
     summaryMarkdown: undefined,
     leaseExpiresAt: undefined,
     startedAt: undefined,

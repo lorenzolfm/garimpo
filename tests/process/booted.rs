@@ -29,7 +29,10 @@ pub struct Ended {
 
 impl Booted {
     pub async fn start(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Self {
-        let mut command = command(name, database_url, environment);
+        Self::spawn(command(name, database_url, environment)).await
+    }
+
+    pub async fn spawn(mut command: tokio::process::Command) -> Self {
         let mut child = command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -147,6 +150,10 @@ impl Booted {
 
     pub async fn channel(&mut self) -> tonic::transport::Channel {
         crate::connect(&mut self.child, self.grpc_address).await
+    }
+
+    pub async fn admin_channel(&mut self) -> tonic::transport::Channel {
+        crate::connect(&mut self.child, self.admin_address).await
     }
 
     pub fn runs(&mut self) -> bool {

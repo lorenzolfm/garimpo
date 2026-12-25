@@ -220,13 +220,13 @@ fn dated_attempts(job: &database::queries::performance::PerformanceJob) -> Vec<D
     let mut previous = None;
     for earlier in &job.earlier_attempts {
         let summary = earlier.summary_markdown.as_deref();
-        let class = crate::performance::classify_job_outcome(earlier.state, summary);
+        let class = crate::performance::classify_job_outcome(earlier.state, None, summary);
         dated.push((earlier.attempt, class, earlier.finished_at, previous));
         previous = Some(earlier.finished_at);
     }
     if let Some(finished_at) = job.finished_at {
         let summary = job.summary_markdown.as_deref();
-        let class = crate::performance::classify_job_outcome(job.state, summary);
+        let class = crate::performance::classify_job_outcome(job.state, job.failure_cause, summary);
         dated.push((job.attempt, class, finished_at, previous));
     }
     dated.retain(|(attempt, ..)| **attempt > 0);

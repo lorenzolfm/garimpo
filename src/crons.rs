@@ -82,12 +82,15 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     std::time::Duration::from_mins(4),
     database::Budget::of(
         3 + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX
-            + features::analyses::reflect::TRANSACTIONS_MAX,
+            + features::analyses::reflect::TRANSACTIONS_MAX
+            + features::failures::SWEEP_TRANSACTIONS_MAX,
     ),
     |context, _stop| {
         Box::pin(async move {
+            let failures = read_failures(&context).await;
             let on_ci = reflect_on_ci(&context).await;
             let on_analyst = reflect_on_analyst(&context).await;
+            failures?;
             on_ci?;
             on_analyst?;
             Ok(crate::cron::JobEnd::Finished)
@@ -102,6 +105,14 @@ fn issue_fetcher(
         Some(client) => Some(client),
         None => None,
     }
+}
+
+async fn read_failures(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {
+    let swept = features::failures::sweep(&context.database.pool()).await?;
+    if swept.read > 0 {
+        tracing::info!(read = swept.read, unknown = swept.unknown, "read why finished jobs failed");
+    }
+    Ok(())
 }
 
 async fn reflect_on_ci(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {

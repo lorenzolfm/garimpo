@@ -1015,7 +1015,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         leased_jobs[0].lease_id,
         &database::queries::ci_runs::JobCompletion::Failed {
             exit_code: std::num::NonZeroI32::new(1),
-            summary_markdown: None,
+            summary_markdown: Some("error: test failed".try_into().unwrap()),
         },
         None,
         None,
@@ -1082,17 +1082,18 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
 
     let completed_counts: std::collections::BTreeMap<_, _> =
         u64_counter_points(&snapshot, features::metrics::JOBS_COMPLETED).into_iter().collect();
-    for (check_name, state) in [
-        (leased_jobs[0].job.name.as_str(), "failed"),
-        (leased_jobs[1].job.name.as_str(), "timed_out"),
-        (leased_jobs[2].job.name.as_str(), "worker_lost"),
-        ("fuzz-nightly", "preempted"),
+    for (check_name, state, cause) in [
+        (leased_jobs[0].job.name.as_str(), "failed", "code"),
+        (leased_jobs[1].job.name.as_str(), "timed_out", "timeout"),
+        (leased_jobs[2].job.name.as_str(), "worker_lost", "infrastructure"),
+        ("fuzz-nightly", "preempted", "infrastructure"),
     ] {
         assert_eq!(
             completed_counts.get(&bt(&[
                 (features::metrics::ATTR_PROJECT_SLUG, "elo"),
                 (features::metrics::ATTR_CHECK_NAME, check_name),
                 (features::metrics::ATTR_JOB_STATE, state),
+                (features::metrics::ATTR_FAILURE_CAUSE, cause),
                 (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
             ])),
             Some(&1),

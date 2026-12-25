@@ -37,6 +37,7 @@ function protoRun(id) {
     headSha: "a".repeat(40),
     actor: "lorenzolfm",
     state: 3,
+    failureCause: 0,
     version: 1n,
     inputs: {},
   };

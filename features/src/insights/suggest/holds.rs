@@ -285,6 +285,7 @@ mod tests {
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             worker_id: None,
             summary_markdown: None,
+            failure_cause: None,
             created_at: at(created),
             started_at: Some(at(started)),
             finished_at: Some(at(finished)),

@@ -242,6 +242,9 @@ impl Permission {
         database::queries::admin_user_permissions::PermissionMethod::ControlGetProjectPerformance,
     );
 
+    pub const CONTROL_GET_FAILURE_TREND: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlGetFailureTrend);
+
     pub const CONTROL_LIST_INSIGHTS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlListInsights);
 
@@ -331,7 +334,7 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 55] = [
+    pub const CONTROL_PLANE: [Self; 56] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_LIST_CACHE_MACHINES,
@@ -360,6 +363,7 @@ impl Permission {
         Self::CONTROL_GET_JOB_TEST_TIMINGS,
         Self::CONTROL_STREAM_JOB_LOGS,
         Self::CONTROL_GET_PROJECT_PERFORMANCE,
+        Self::CONTROL_GET_FAILURE_TREND,
         Self::CONTROL_LIST_INSIGHTS,
         Self::CONTROL_CREATE_INSIGHT,
         Self::CONTROL_SWEEP_INSIGHTS,

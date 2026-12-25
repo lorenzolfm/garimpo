@@ -397,19 +397,22 @@ pub fn run(data: &[u8]) {
 
         let failed_outcome = features::performance::classify_job_outcome(
             database::types::JobState::Failed,
+            None,
             Some(text),
         );
         assert!(matches!(
             failed_outcome,
             features::performance::JobOutcomeClass::CodeFailure
                 | features::performance::JobOutcomeClass::InfrastructureFailure(
-                    features::performance::InfraFailureReason::CacheError
-                        | features::performance::InfraFailureReason::HttpError,
+                    database::types::FailureCause::Deploy
+                        | database::types::FailureCause::Infrastructure
+                        | database::types::FailureCause::Network,
                 )
         ));
         assert_eq!(
             features::performance::classify_job_outcome(
                 database::types::JobState::Succeeded,
+                None,
                 Some(text),
             ),
             features::performance::JobOutcomeClass::Succeeded
@@ -417,6 +420,7 @@ pub fn run(data: &[u8]) {
         assert_eq!(
             features::performance::classify_job_outcome(
                 database::types::JobState::Cancelled,
+                None,
                 Some(text),
             ),
             features::performance::JobOutcomeClass::Cancelled

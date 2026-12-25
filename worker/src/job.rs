@@ -8646,6 +8646,8 @@ mod tests {
         crate::proto::LeasedJobAssignment {
             expected_size: None,
             job: Some(crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: job_id,
                 run_id,
                 name: "build".to_owned(),
@@ -8676,6 +8678,7 @@ mod tests {
                 public_id: None,
             }),
             run: Some(crate::proto::Run {
+                failure_cause: 0,
                 pr_sender_is_bot: None,
                 pr_prior_human_push: None,
                 activity: None,
@@ -9687,6 +9690,7 @@ command = "touch {dir}/late-started"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 10,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -9712,6 +9716,8 @@ command = "touch {dir}/late-started"
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 20,
             run_id: 10,
             name: "diff-check".to_owned(),
@@ -9841,6 +9847,8 @@ command = "touch {dir}/late-started"
     fn plans_eval_jobs_for_flake_checks_and_ci_toml_steps_with_when_filters() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -10160,6 +10168,7 @@ when.paths = ["docs/**"]
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 11,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -10185,6 +10194,8 @@ when.paths = ["docs/**"]
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 30,
             run_id: 11,
             name: "fmtRust".to_owned(),
@@ -10377,6 +10388,7 @@ command = \"true\"
     fn rejects_unspecified_proto_enums_and_reserved_or_invalid_eval_job_names() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let bad_run = crate::proto::Run {
+            failure_cause: 0,
             id: 1,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Unspecified),
@@ -10432,6 +10444,8 @@ command = \"true\"
         );
 
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -10989,6 +11003,7 @@ command = \"true\"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 1,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -11014,6 +11029,8 @@ command = \"true\"
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "build".to_owned(),
@@ -12289,6 +12306,8 @@ command = \"true\"
     #[test]
     fn plans_eval_jobs_for_matrix_steps_with_arch_routing_and_fan_in_limits() {
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -12464,6 +12483,7 @@ command = "echo publish"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 10,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -12490,6 +12510,8 @@ command = "echo publish"
         };
         let expanded_step = format!("matrix-echo/{host}/release");
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 21,
             run_id: 10,
             name: expanded_step.clone(),
@@ -12592,6 +12614,7 @@ command = "echo publish"
             hold_bot_pull_requests: false,
         };
         let mut run = crate::proto::Run {
+            failure_cause: 0,
             id: 42,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -12617,6 +12640,8 @@ command = "echo publish"
             inputs: std::collections::HashMap::new(),
         };
         let mut job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 99,
             run_id: 42,
             name: "lint".to_owned(),
@@ -12953,6 +12978,7 @@ image = "alpine:3.21"
             cases
         {
             let run = crate::proto::Run {
+                failure_cause: 0,
                 id: 10,
                 project_id: 1,
                 trigger_event: i32::from(trigger),
@@ -12978,6 +13004,8 @@ image = "alpine:3.21"
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: 20,
                 run_id: 10,
                 name: case_name.to_owned(),
@@ -13182,6 +13210,7 @@ image = "alpine:3.21"
                 hold_bot_pull_requests: false,
             };
             let run = crate::proto::Run {
+                failure_cause: 0,
                 id: run_id,
                 project_id: 1,
                 trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -13207,6 +13236,8 @@ image = "alpine:3.21"
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: job_id,
                 run_id,
                 name: "nix-eval".to_owned(),

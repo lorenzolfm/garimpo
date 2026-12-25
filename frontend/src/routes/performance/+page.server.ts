@@ -7,8 +7,9 @@ import {
   type PerformancePageState,
   type PerformanceProjectOption,
 } from "$lib/performance";
+import { parseFailureTrendFilter, type FailureTrendState } from "$lib/failures";
 import { requireAuthenticatedSession } from "$lib/server/auth";
-import { getProjectPerformance, grpcProblem, listProjects } from "$lib/server/ci";
+import { getFailureTrend, getProjectPerformance, grpcProblem, listProjects } from "$lib/server/ci";
 import { handleCreateInsightAction } from "$lib/server/insights";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -17,6 +18,26 @@ export type { CreateInsightFailure };
 function nonEmptyProblem(caught: unknown): string {
   const message = grpcProblem(caught).trim();
   return message.length > 0 ? message : "unexpected error";
+}
+
+async function loadFailureTrend(
+  sessionToken: string,
+  params: URLSearchParams,
+  projectId: bigint,
+  windowDays: number,
+): Promise<FailureTrendState> {
+  const filter = parseFailureTrendFilter(params);
+  try {
+    const scope = filter.allProjects ? undefined : projectId;
+    return {
+      ...filter,
+      kind: "ready",
+      days: await getFailureTrend(sessionToken, scope, filter.runs, windowDays),
+    };
+  } catch (caught) {
+    console.error("GetFailureTrend failed:", caught);
+    return { ...filter, kind: "error", problem: nonEmptyProblem(caught) };
+  }
 }
 
 export const load: PageServerLoad = async ({ locals, url, depends }) => {
@@ -65,8 +86,10 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
     requestedSlug !== null && matched === undefined ? requestedSlug : null;
   const chosen = matched ?? rawProjects.find((project) => project.slug === "garimpo") ?? firstRaw;
 
+  const loadingFailures = loadFailureTrend(session.token, url.searchParams, chosen.id, windowDays);
   try {
     const performance = await getProjectPerformance(session.token, chosen.id, windowDays);
+    const failures = await loadingFailures;
     const state: PerformancePageState = {
       kind: "ready",
       projects,
@@ -78,6 +101,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
     return {
       windowDays,
       state,
+      failures,
     };
   } catch (caught) {
     console.error("GetProjectPerformance failed:", caught);
@@ -92,6 +116,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
     return {
       windowDays,
       state,
+      failures: await loadingFailures,
     };
   }
 };

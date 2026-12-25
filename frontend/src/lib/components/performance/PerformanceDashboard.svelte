@@ -354,7 +354,7 @@
     />
     <TrendChart
       title="Failure rate: infrastructure vs code"
-      subtitle="Worker lost, timeouts, cache & HTTP errors separated from code failures"
+      subtitle="Jobs that failed for a worker, network, deploy or time limit, apart from code"
       dates={failDates}
       series={failSeries}
       unit="percent"

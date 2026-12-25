@@ -1286,6 +1286,57 @@ fn notification_feature_status(
     }
 }
 
+fn parse_window_days(
+    window_days: Option<u32>,
+) -> Result<features::performance::PerformanceWindowDays, tonic::Status> {
+    let Some(raw) = window_days else {
+        return Ok(features::performance::PerformanceWindowDays::DEFAULT);
+    };
+    let days = u16::try_from(raw).map_err(|_| {
+        tonic::Status::invalid_argument(format!(
+            "window_days must be in 1..={}",
+            features::performance::WINDOW_DAYS_MAX
+        ))
+    })?;
+    features::performance::PerformanceWindowDays::try_new(days)
+        .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
+}
+
+fn proto_failure_trend_day(day: &features::failures::TrendDay) -> crate::proto::FailureTrendDay {
+    let count = |runs: u64| {
+        u32::try_from(runs).unwrap_or_else(|_| unreachable!("a day's run count fits in u32"))
+    };
+    crate::proto::FailureTrendDay {
+        date: day.date.to_string(),
+        finished_runs: count(day.finished_runs),
+        failed_runs: day
+            .failed_runs
+            .iter()
+            .map(|(cause, runs)| crate::proto::FailureCauseRuns {
+                cause: proto_failure_cause(Some(*cause)).into(),
+                runs: count(*runs),
+            })
+            .collect(),
+    }
+}
+
+const fn proto_failure_cause(
+    cause: Option<database::types::FailureCause>,
+) -> crate::proto::FailureCause {
+    match cause {
+        None => crate::proto::FailureCause::Unspecified,
+        Some(database::types::FailureCause::Code) => crate::proto::FailureCause::Code,
+        Some(database::types::FailureCause::Deploy) => crate::proto::FailureCause::Deploy,
+        Some(database::types::FailureCause::Infrastructure) => {
+            crate::proto::FailureCause::Infrastructure
+        },
+        Some(database::types::FailureCause::Network) => crate::proto::FailureCause::Network,
+        Some(database::types::FailureCause::Timeout) => crate::proto::FailureCause::Timeout,
+        Some(database::types::FailureCause::Unknown) => crate::proto::FailureCause::Unknown,
+        Some(database::types::FailureCause::Dependency) => crate::proto::FailureCause::Dependency,
+    }
+}
+
 fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     let trigger_event = match run.trigger.event() {
         database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
@@ -1323,7 +1374,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             Some(crate::grpc::timestamp(started_at)),
             Some(crate::grpc::timestamp(finished_at)),
         ),
-        database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => (
+        database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at, .. } => (
             crate::proto::RunState::Failed,
             None,
             None,
@@ -1355,6 +1406,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         },
     };
     crate::proto::Run {
+        failure_cause: proto_failure_cause(run.lifecycle.failure_cause()).into(),
         id: *run.id,
         project_id: *run.project_id,
         trigger_event: trigger_event.into(),
@@ -1667,6 +1719,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         measured_size: None,
         expected_size: None,
         network_failure: job.failed_on_the_network(),
+        failure_cause: proto_failure_cause(job.failure_cause).into(),
+        failure_line: job.failure_line.as_deref().map(str::to_owned),
     }
 }
 
@@ -1775,7 +1829,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
     );
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const QUERY_MISSING_PATHS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPLOAD_NAR_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -3561,6 +3615,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_FAILURE_TREND_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget =
@@ -4973,19 +5028,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
-        let window_days = match request.window_days {
-            None => features::performance::PerformanceWindowDays::DEFAULT,
-            Some(raw) => {
-                let days = u16::try_from(raw).map_err(|_| {
-                    tonic::Status::invalid_argument(format!(
-                        "window_days must be in 1..={}",
-                        features::performance::WINDOW_DAYS_MAX
-                    ))
-                })?;
-                features::performance::PerformanceWindowDays::try_new(days)
-                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
-            },
-        };
+        let window_days = parse_window_days(request.window_days)?;
         match features::performance::get_project_performance(
             &self.state.database,
             project_id,
@@ -4998,6 +5041,46 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 Ok(tonic::Response::new(proto_project_performance(&performance)))
             },
             features::performance::GetProjectPerformanceOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn get_failure_trend(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetFailureTrendRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetFailureTrendResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = request
+            .project_id
+            .map(|raw| {
+                database::types::ProjectId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))
+            })
+            .transpose()?;
+        let which = match request.runs {
+            crate::proto::FailureTrendRuns::All => database::queries::failures::TrendRuns::All,
+            crate::proto::FailureTrendRuns::DefaultBranch => {
+                database::queries::failures::TrendRuns::DefaultBranch
+            },
+            crate::proto::FailureTrendRuns::PullRequests => {
+                database::queries::failures::TrendRuns::PullRequests
+            },
+            crate::proto::FailureTrendRuns::Unspecified => {
+                return Err(tonic::Status::invalid_argument("runs must not be unspecified"));
+            },
+        };
+        let window_days = parse_window_days(request.window_days)?;
+        match features::failures::trend(&self.state.database, project_id, which, window_days)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::failures::TrendOutcome::Found(days) => {
+                Ok(tonic::Response::new(crate::proto::GetFailureTrendResponse {
+                    days: days.iter().map(proto_failure_trend_day).collect(),
+                }))
+            },
+            features::failures::TrendOutcome::ProjectNotFound => {
                 Err(tonic::Status::not_found("project not found"))
             },
         }
@@ -6444,6 +6527,8 @@ mod tests {
         let depends_on =
             database::types::ci::JobDependencies::parse(vec!["build".to_owned()], &name).unwrap();
         let job = database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(11).unwrap(),
             public_id: "01900000-0000-7000-8000-000000000011"
                 .parse::<database::types::Uuidv7>()
@@ -6525,6 +6610,8 @@ mod tests {
         let job_name = database::types::JobName::try_from(name).unwrap();
         let deps: Vec<String> = depends_on.into_iter().map(str::to_owned).collect();
         database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(id).unwrap(),
             public_id: "01900000-0000-7000-8000-000000004822"
                 .parse::<database::types::Uuidv7>()
@@ -6554,6 +6641,7 @@ mod tests {
         let failed_run = sample_run_record(database::queries::ci_runs::RunLifecycle::Failed {
             started_at: now,
             finished_at,
+            cause: None,
         });
         let cancelled_run =
             sample_run_record(database::queries::ci_runs::RunLifecycle::Cancelled {

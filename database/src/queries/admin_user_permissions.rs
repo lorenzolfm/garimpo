@@ -66,6 +66,7 @@ pub enum PermissionMethod {
     ControlGetJobTestTimings,
     ControlStreamJobLogs,
     ControlGetProjectPerformance,
+    ControlGetFailureTrend,
     ControlListInsights,
     ControlCreateInsight,
     ControlSweepInsights,
@@ -96,7 +97,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 60] = [
+    pub const ALL: [Self; 61] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -130,6 +131,7 @@ impl PermissionMethod {
         Self::ControlGetJobTestTimings,
         Self::ControlStreamJobLogs,
         Self::ControlGetProjectPerformance,
+        Self::ControlGetFailureTrend,
         Self::ControlListInsights,
         Self::ControlCreateInsight,
         Self::ControlSweepInsights,
@@ -195,6 +197,7 @@ impl PermissionMethod {
             Self::ControlGetJobTestTimings => "ControlService/GetJobTestTimings",
             Self::ControlStreamJobLogs => "ControlService/StreamJobLogs",
             Self::ControlGetProjectPerformance => "ControlService/GetProjectPerformance",
+            Self::ControlGetFailureTrend => "ControlService/GetFailureTrend",
             Self::ControlListInsights => "ControlService/ListInsights",
             Self::ControlCreateInsight => "ControlService/CreateInsight",
             Self::ControlSweepInsights => "ControlService/SweepInsights",
@@ -263,6 +266,7 @@ impl PermissionMethod {
             Self::ControlGetProjectPerformance => {
                 "/garimpo.v1.ControlService/GetProjectPerformance"
             },
+            Self::ControlGetFailureTrend => "/garimpo.v1.ControlService/GetFailureTrend",
             Self::ControlListInsights => "/garimpo.v1.ControlService/ListInsights",
             Self::ControlCreateInsight => "/garimpo.v1.ControlService/CreateInsight",
             Self::ControlSweepInsights => "/garimpo.v1.ControlService/SweepInsights",
