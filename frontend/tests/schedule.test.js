@@ -2819,7 +2819,6 @@ describe("schedule end-to-end HTTP flow", () => {
     const nightly = { name, cronExpression, refName, timeZone, projectSlug, projectPublicId };
     mockCiSchedules = [
       ciSchedule({
-        lastFiredAt: protoTs(new Date("2026-12-15T01:00:00.000Z")),
         lastRun: {
           scheduledAt: protoTs(new Date("2026-12-15T01:00:00.000Z")),
           runId: 4711n,
@@ -2849,7 +2848,7 @@ describe("schedule end-to-end HTTP flow", () => {
                 oneofKind: "started",
                 started: { runId: 4711n, runPublicId: RUN_PUBLIC_ID, state: 3 },
               }),
-              occurrence("2026-12-16T01:00:00.000Z", { oneofKind: "skipped", skipped: 2 }),
+              occurrence("2026-12-16T01:00:00.000Z", { oneofKind: "skipped", skipped: 1 }),
               occurrence("2026-12-17T01:00:00.000Z", { oneofKind: "upcoming", upcoming: {} }),
             ],
           },
@@ -2921,7 +2920,10 @@ describe("schedule end-to-end HTTP flow", () => {
       }
       assert.equal(markup.match(/data-ci-marker=/g)?.length, 5);
       assert.match(markup, /CI schedule, reserves no machine/);
-      assert.match(markup, /href="\/runs\/4711"[^>]*>(?:\s|<!--.*?-->)*<time/);
+      assert.match(
+        markup,
+        /href="\/runs\/4711"[^>]*>(?:\s|<!--.*?-->)*<time datetime="2026-12-15T01:00:00.000Z"/,
+      );
 
       const filtered = await fetch(`${origin}/schedule?week=2026-12-14&project=garimpo`, {
         headers: { cookie: COOKIE },
@@ -2943,6 +2945,23 @@ describe("schedule end-to-end HTTP flow", () => {
     assert.match(html, /Could not load CI schedules for the calendar/);
     assert.match(html, /aria-label="Weekly schedule by day"/);
     assert.doesNotMatch(html, /data-ci-schedules="desktop"/);
+  });
+
+  it("says that a frequent CI schedule won't run while something blocks it", () => {
+    const counts = { upcoming: 276, started: 0, skipped: 12, missed: 0 };
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(counts, "ready"), {
+      label: "12 skipped · 276 upcoming",
+      tone: "warning",
+    });
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(counts, "missing_branch_head"), {
+      label: "12 skipped · 276 won't run: missing branch head",
+      tone: "error",
+    });
+    const past = { ...counts, upcoming: 0, missed: 3 };
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(past, "project_disabled"), {
+      label: "12 skipped · 3 missed",
+      tone: "missed",
+    });
   });
 
   it("puts a CI schedule run on the viewer's local day", () => {

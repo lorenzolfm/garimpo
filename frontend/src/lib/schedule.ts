@@ -178,6 +178,11 @@ export interface ScheduleView {
   lastRun: ScheduleLastRunView | null;
 }
 
+export interface CiScheduleLastRunView {
+  runId: string;
+  scheduledAt: string;
+}
+
 export interface CiScheduleView {
   publicId: string;
   projectPublicId: string;
@@ -189,7 +194,7 @@ export interface CiScheduleView {
   timeZone: string;
   nextRunAt: string | null;
   lastFiredAt: string | null;
-  lastRunId: string | null;
+  lastRun: CiScheduleLastRunView | null;
   readiness: CiScheduleReadiness;
   createdAt: string | null;
   updatedAt: string | null;
@@ -358,22 +363,36 @@ export function groupCiScheduleRunsByDay(
   return byDay;
 }
 
-export function ciFrequentRunsSummary(counts: CiScheduleRunCounts): string {
+export interface CiCalendarStatus {
+  label: string;
+  tone: StatusTone | "missed";
+}
+
+export function ciCalendarFrequentStatus(
+  counts: CiScheduleRunCounts,
+  readiness: CiScheduleReadiness,
+): CiCalendarStatus {
+  const isBlocked = readiness !== "ready" && counts.upcoming > 0;
+  const upcomingLabel = isBlocked
+    ? `won't run: ${ciScheduleReadinessLabel(readiness).toLowerCase()}`
+    : "upcoming";
   const parts: Array<[number, string]> = [
     [counts.started, "started"],
     [counts.skipped, "skipped"],
     [counts.missed, "missed"],
-    [counts.upcoming, "upcoming"],
+    [counts.upcoming, upcomingLabel],
   ];
-  return parts
+  const label = parts
     .filter(([count]) => count > 0)
-    .map(([count, label]) => `${count} ${label}`)
+    .map(([count, name]) => `${count} ${name}`)
     .join(" · ");
-}
-
-export interface CiCalendarStatus {
-  label: string;
-  tone: StatusTone | "missed";
+  if (counts.missed > 0) {
+    return { label, tone: "missed" };
+  }
+  if (isBlocked) {
+    return { label, tone: ciScheduleReadinessTone(readiness) };
+  }
+  return { label, tone: counts.skipped > 0 ? "warning" : "neutral" };
 }
 
 export function ciCalendarRunStatus(

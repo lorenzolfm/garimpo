@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
+    ciCalendarFrequentStatus,
     ciCalendarRunStatus,
-    ciFrequentRunsSummary,
     formatDateTimeInZone,
     formatMinuteOfDay,
     isValidIanaTimeZone,
@@ -27,14 +27,11 @@
     missed: "bg-status-missed-dot",
   };
 
-  const status = $derived.by((): CiCalendarStatus => {
-    if (entry.kind === "run") {
-      return ciCalendarRunStatus(entry.outcome, entry.readiness);
-    }
-    const { missed, skipped } = entry.counts;
-    const tone = missed > 0 ? "missed" : skipped > 0 ? "warning" : "neutral";
-    return { label: ciFrequentRunsSummary(entry.counts), tone };
-  });
+  const status = $derived(
+    entry.kind === "run"
+      ? ciCalendarRunStatus(entry.outcome, entry.readiness)
+      : ciCalendarFrequentStatus(entry.counts, entry.readiness),
+  );
   const href = $derived.by((): string | null => {
     if (entry.kind === "frequent") {
       return `/runs?project=${encodeURIComponent(entry.projectSlug)}&trigger=schedule`;

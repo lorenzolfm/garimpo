@@ -24,15 +24,15 @@ fn proto_ci_schedule_readiness(readiness: features::ci_schedules::CiScheduleRead
         features::ci_schedules::CiScheduleReadiness::Ready => {
             crate::proto::CiScheduleReadiness::Ready.into()
         },
-        features::ci_schedules::CiScheduleReadiness::ProjectDisabled => {
-            crate::proto::CiScheduleReadiness::ProjectDisabled.into()
-        },
-        features::ci_schedules::CiScheduleReadiness::AppNotInstalled => {
-            crate::proto::CiScheduleReadiness::AppNotInstalled.into()
-        },
-        features::ci_schedules::CiScheduleReadiness::MissingBranchHead => {
-            crate::proto::CiScheduleReadiness::MissingBranchHead.into()
-        },
+        features::ci_schedules::CiScheduleReadiness::Blocked(
+            database::types::CiScheduleSkipReason::ProjectDisabled,
+        ) => crate::proto::CiScheduleReadiness::ProjectDisabled.into(),
+        features::ci_schedules::CiScheduleReadiness::Blocked(
+            database::types::CiScheduleSkipReason::AppNotInstalled,
+        ) => crate::proto::CiScheduleReadiness::AppNotInstalled.into(),
+        features::ci_schedules::CiScheduleReadiness::Blocked(
+            database::types::CiScheduleSkipReason::MissingBranchHead,
+        ) => crate::proto::CiScheduleReadiness::MissingBranchHead.into(),
     }
 }
 
@@ -62,13 +62,13 @@ fn proto_ci_schedule(view: &features::ci_schedules::CiScheduleView) -> crate::pr
 fn proto_ci_schedule_skip_reason(reason: database::types::CiScheduleSkipReason) -> i32 {
     match reason {
         database::types::CiScheduleSkipReason::ProjectDisabled => {
-            crate::proto::CiScheduleReadiness::ProjectDisabled.into()
+            crate::proto::CiScheduleSkipReason::ProjectDisabled.into()
         },
         database::types::CiScheduleSkipReason::AppNotInstalled => {
-            crate::proto::CiScheduleReadiness::AppNotInstalled.into()
+            crate::proto::CiScheduleSkipReason::AppNotInstalled.into()
         },
         database::types::CiScheduleSkipReason::MissingBranchHead => {
-            crate::proto::CiScheduleReadiness::MissingBranchHead.into()
+            crate::proto::CiScheduleSkipReason::MissingBranchHead.into()
         },
     }
 }

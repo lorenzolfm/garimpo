@@ -1,9 +1,15 @@
 const NEXT_RUN_STEPS_MAX: u8 = 16;
-const WINDOW_STEPS_MAX: u8 = 64;
+const WINDOW_STEPS_MAX: u16 = 4 * database::queries::ci_schedules::FIRINGS_RANGE_DAYS_MAX;
 const FREQUENT_RUNS: usize = 6;
 const FREQUENT_WITHIN: time::Duration = time::Duration::hours(22);
 const MISSED_AFTER: time::Duration = time::Duration::minutes(2);
 pub const TICK_TRANSACTIONS_MAX: u16 = 1 + database::queries::ci_schedules::CI_SCHEDULES_SCAN_MAX;
+
+#[expect(clippy::as_conversions, reason = "a u8 to a u16, which widens, as `From` isn't const")]
+const _: () = assert!(
+    database::queries::ci_schedules::FIRINGS_PER_DAY_MAX
+        == 24 * 60 / project_config::CRON_MIN_INTERVAL_MINUTES as u16
+);
 
 type LocalTimes = std::collections::BTreeMap<
     (database::types::IanaTimeZone, time::OffsetDateTime),
@@ -13,9 +19,7 @@ type LocalTimes = std::collections::BTreeMap<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiScheduleReadiness {
     Ready,
-    ProjectDisabled,
-    AppNotInstalled,
-    MissingBranchHead,
+    Blocked(database::types::CiScheduleSkipReason),
 }
 
 impl CiScheduleReadiness {
@@ -23,11 +27,23 @@ impl CiScheduleReadiness {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
-            Self::ProjectDisabled => "project_disabled",
-            Self::AppNotInstalled => "app_not_installed",
-            Self::MissingBranchHead => "missing_branch_head",
+            Self::Blocked(reason) => reason.as_str(),
         }
     }
+}
+
+const fn project_skip_reason(
+    enabled: bool,
+    github_repo_id: Option<database::types::PositiveBigint>,
+    installation_id: Option<database::types::PositiveBigint>,
+) -> Option<database::types::CiScheduleSkipReason> {
+    if !enabled {
+        return Some(database::types::CiScheduleSkipReason::ProjectDisabled);
+    }
+    if github_repo_id.is_none() || installation_id.is_none() {
+        return Some(database::types::CiScheduleSkipReason::AppNotInstalled);
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,10 +499,10 @@ pub(crate) async fn list_views_at_in_tx(
 
     let mut views = Vec::with_capacity(rows.len());
     for database::queries::ci_schedules::CiScheduleWithProjectRow { schedule, project } in rows {
-        let readiness = if !project.enabled {
-            CiScheduleReadiness::ProjectDisabled
-        } else if project.github_repo_id.is_none() || project.installation_id.is_none() {
-            CiScheduleReadiness::AppNotInstalled
+        let readiness = if let Some(reason) =
+            project_skip_reason(project.enabled, project.github_repo_id, project.installation_id)
+        {
+            CiScheduleReadiness::Blocked(reason)
         } else {
             let key = (schedule.project_id, schedule.ref_name.clone());
             let has_head = if let Some(&known) = branch_heads.get(&key) {
@@ -505,7 +521,9 @@ pub(crate) async fn list_views_at_in_tx(
             if has_head {
                 CiScheduleReadiness::Ready
             } else {
-                CiScheduleReadiness::MissingBranchHead
+                CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::MissingBranchHead,
+                )
             }
         };
         let next_run_at = match project_config::CronExpression::parse(&schedule.cron_expression) {
@@ -661,19 +679,17 @@ async fn dispatch_due_schedule(
     pool.write(async move |connection| {
         let project =
             database::queries::ci_projects::get_project(connection, spec.project_id).await?;
-        let head = database::queries::ci_schedules::find_branch_head(
-            connection,
-            project.id,
-            &spec.ref_name,
-        )
-        .await?;
-        let installed = project.github_repo_id.is_some() && project.installation_id.is_some();
-        let ready = if !project.enabled {
-            Err(database::types::CiScheduleSkipReason::ProjectDisabled)
-        } else if !installed {
-            Err(database::types::CiScheduleSkipReason::AppNotInstalled)
-        } else {
-            head.ok_or(database::types::CiScheduleSkipReason::MissingBranchHead)
+        let blocked =
+            project_skip_reason(project.enabled, project.github_repo_id, project.installation_id);
+        let ready = match blocked {
+            Some(reason) => Err(reason),
+            None => database::queries::ci_schedules::find_branch_head(
+                connection,
+                project.id,
+                &spec.ref_name,
+            )
+            .await?
+            .ok_or(database::types::CiScheduleSkipReason::MissingBranchHead),
         };
         let head_sha = match ready {
             Ok(head_sha) => head_sha,
@@ -1295,19 +1311,25 @@ cron = "0 5 * * *"
             assert_eq!(views[2].project_slug.as_str(), "cron-list-disabled");
             assert_eq!(
                 views[2].readiness,
-                crate::ci_schedules::CiScheduleReadiness::ProjectDisabled
+                crate::ci_schedules::CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::ProjectDisabled
+                )
             );
 
             assert_eq!(views[3].project_slug.as_str(), "cron-list-headless");
             assert_eq!(
                 views[3].readiness,
-                crate::ci_schedules::CiScheduleReadiness::MissingBranchHead
+                crate::ci_schedules::CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::MissingBranchHead
+                )
             );
 
             assert_eq!(views[4].project_slug.as_str(), "cron-list-uninstalled");
             assert_eq!(
                 views[4].readiness,
-                crate::ci_schedules::CiScheduleReadiness::AppNotInstalled
+                crate::ci_schedules::CiScheduleReadiness::Blocked(
+                    database::types::CiScheduleSkipReason::AppNotInstalled
+                )
             );
 
             let active_public_id = active.public_id;
@@ -1552,6 +1574,21 @@ cron = "0 5 * * *"
                     (utc(2026, 12, 22, 1, 0), "started"),
                 ]
             );
+
+            sync(&[NIGHTLY, WEEKLY].concat()).await;
+            let views = pool
+                .read(async move |connection| {
+                    let at = utc(2026, 12, 25, 1, 1);
+                    crate::ci_schedules::list_views_at_in_tx(connection, None, at).await
+                })
+                .await
+                .unwrap();
+            let added_again = views
+                .iter()
+                .find(|view| view.schedule.name.as_deref() == Some("batch-images"))
+                .unwrap();
+            assert_eq!(added_again.schedule.last_fired_minute, None);
+            assert_eq!(added_again.last_run.as_ref(), Some(&last_run));
         }))
         .await;
     }

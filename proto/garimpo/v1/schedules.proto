@@ -45,6 +45,13 @@ enum CiScheduleReadiness {
   CI_SCHEDULE_READINESS_APP_NOT_INSTALLED = 4;
 }
 
+enum CiScheduleSkipReason {
+  CI_SCHEDULE_SKIP_REASON_UNSPECIFIED = 0;
+  CI_SCHEDULE_SKIP_REASON_PROJECT_DISABLED = 1;
+  CI_SCHEDULE_SKIP_REASON_APP_NOT_INSTALLED = 2;
+  CI_SCHEDULE_SKIP_REASON_MISSING_BRANCH_HEAD = 3;
+}
+
 message BatchKindChoice {
   oneof kind {
     google.protobuf.Empty fuzz = 1;
@@ -256,7 +263,7 @@ message CiScheduleOccurrence {
   oneof outcome {
     google.protobuf.Empty upcoming = 2;
     CiScheduleStarted started = 3;
-    CiScheduleReadiness skipped = 4;
+    CiScheduleSkipReason skipped = 4;
     google.protobuf.Empty missed = 5;
   }
 }

@@ -27,6 +27,12 @@ CREATE TABLE ci_schedule_firings (
   skip_reason ci_schedule_skip_reason,
   CONSTRAINT ci_schedule_firings_once
     UNIQUE (project_id, cron_expression, ref_name, time_zone, scheduled_at),
+  CONSTRAINT ci_schedule_firings_cron_bounded CHECK (
+    octet_length(cron_expression::text) <= 128
+  ),
+  CONSTRAINT ci_schedule_firings_ref_name_is_branch CHECK (
+    ref_name::text LIKE 'refs/heads/_%'
+  ),
   CONSTRAINT ci_schedule_firings_run_or_skip CHECK (num_nonnulls(run_id, skip_reason) = 1),
   CONSTRAINT ci_schedule_firings_scheduled_at_truncated CHECK (
     isfinite(scheduled_at) AND EXTRACT(SECOND FROM scheduled_at AT TIME ZONE 'UTC') = 0

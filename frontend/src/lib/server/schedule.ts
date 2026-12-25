@@ -7,6 +7,7 @@ import type { DomainJob, DomainRun } from "$lib/proto/garimpo/v1/runs";
 import {
   BatchKind,
   CiScheduleReadiness,
+  CiScheduleSkipReason,
   SlotStatus,
   type BatchKindChoice,
   type CiSchedule,
@@ -44,6 +45,7 @@ import {
   type CiScheduleOutcomeView,
   type CiScheduleReadiness as CiScheduleReadinessName,
   type CiScheduleRunsView,
+  type CiScheduleSkipReason as CiScheduleSkipReasonName,
   type CiScheduleView,
   type DaysOfWeekValue,
   type ProjectConfigState,
@@ -143,6 +145,21 @@ function ciScheduleReadinessName(readiness: CiScheduleReadiness): CiScheduleRead
   }
 }
 
+function ciScheduleSkipReasonName(reason: CiScheduleSkipReason): CiScheduleSkipReasonName {
+  switch (reason) {
+    case CiScheduleSkipReason.PROJECT_DISABLED:
+      return "project_disabled";
+    case CiScheduleSkipReason.APP_NOT_INSTALLED:
+      return "app_not_installed";
+    case CiScheduleSkipReason.MISSING_BRANCH_HEAD:
+      return "missing_branch_head";
+    default:
+      throw new InvalidResponseError(
+        `Unexpected CiScheduleSkipReason enum value: ${String(reason)}`,
+      );
+  }
+}
+
 function ciScheduleView(schedule: CiSchedule): CiScheduleView {
   if (!isValidUuid(schedule.publicId)) {
     throw new InvalidResponseError("CiSchedule response has invalid public_id");
@@ -172,7 +189,16 @@ function ciScheduleView(schedule: CiSchedule): CiScheduleView {
     timeZone: schedule.timeZone,
     nextRunAt: iso(schedule.nextRunAt),
     lastFiredAt: iso(schedule.lastFiredAt),
-    lastRunId: schedule.lastRun ? requirePositiveId(schedule.lastRun.runId, "Run") : null,
+    lastRun: schedule.lastRun
+      ? {
+          runId: requirePositiveId(schedule.lastRun.runId, "Run"),
+          scheduledAt: requireIso(
+            schedule.lastRun.scheduledAt,
+            "scheduled_at",
+            missingScheduleTimestamp,
+          ),
+        }
+      : null,
     readiness: ciScheduleReadinessName(schedule.readiness),
     createdAt: iso(schedule.createdAt),
     updatedAt: iso(schedule.updatedAt),
@@ -192,13 +218,8 @@ function ciScheduleOutcomeView(
         runId: requirePositiveId(outcome.started.runId, "Run"),
         state: runStateName(outcome.started.state, `the CI schedule run at ${scheduledAt}`),
       };
-    case "skipped": {
-      const reason = ciScheduleReadinessName(outcome.skipped);
-      if (reason === "ready") {
-        throw new InvalidResponseError(`Skipped CI schedule run at ${scheduledAt} has no reason`);
-      }
-      return { kind: "skipped", reason };
-    }
+    case "skipped":
+      return { kind: "skipped", reason: ciScheduleSkipReasonName(outcome.skipped) };
     case "missed":
       return { kind: "missed" };
     default:
@@ -214,14 +235,13 @@ function ciScheduleRunsView(schedule: CiScheduleRuns): CiScheduleRunsView {
   if (!isValidUuid(projectPublicId) || projectSlug.trim().length === 0) {
     throw new InvalidResponseError("CiScheduleRuns response has invalid project");
   }
-  const required = (field: string) => missingScheduleTimestamp(field);
   let runs: CiScheduleRunsView["runs"];
   switch (occurrences.oneofKind) {
     case "each":
       runs = {
         kind: "each",
         occurrences: occurrences.each.occurrences.map(({ scheduledAt, outcome }) => {
-          const at = requireIso(scheduledAt, "scheduled_at", required);
+          const at = requireIso(scheduledAt, "scheduled_at", missingScheduleTimestamp);
           return { scheduledAt: at, outcome: ciScheduleOutcomeView(outcome, at) };
         }),
       };
@@ -230,7 +250,7 @@ function ciScheduleRunsView(schedule: CiScheduleRuns): CiScheduleRunsView {
       runs = {
         kind: "hourly",
         hours: occurrences.hourly.hours.map((hour) => ({
-          startsAt: requireIso(hour.startsAt, "starts_at", required),
+          startsAt: requireIso(hour.startsAt, "starts_at", missingScheduleTimestamp),
           upcoming: hour.upcoming,
           started: hour.started,
           skipped: hour.skipped,
