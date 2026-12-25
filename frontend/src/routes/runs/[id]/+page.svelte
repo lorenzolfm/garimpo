@@ -451,7 +451,6 @@
         return;
       }
       discardPending();
-      liveAnnotations = null;
       logs = {};
       timings = {};
       pinnedPages = {};
@@ -483,6 +482,7 @@
         annotations: RunAnnotationView[];
       };
       liveAnnotations = payload.annotations;
+      liveVersion += 1;
     });
     source.addEventListener("log", (event) => {
       if (!active) {
@@ -576,6 +576,7 @@
       await invalidateAll();
       if (!destroyed && runId === startedRunId && liveVersion === versionBeforeRefresh) {
         live = null;
+        liveAnnotations = null;
       }
     } catch (caught) {
       console.error("Refreshing run failed:", caught);
@@ -614,6 +615,7 @@
           if (result.type !== "success") return;
           if (liveVersion === versionBeforeRerun) {
             live = null;
+            liveAnnotations = null;
           }
           paused = false;
           streamGeneration += 1;

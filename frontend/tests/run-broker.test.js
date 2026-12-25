@@ -161,9 +161,11 @@ class MockControlClient {
      *   req: import("../src/lib/proto/garimpo/v1/control").ListRunAnnotationsRequest,
      * ) => Promise<
      *   import("../src/lib/proto/garimpo/v1/control").ListRunAnnotationsResponse
-     * >) | undefined}
+     * >)}
      */
-    this.listRunAnnotations = undefined;
+    this.listRunAnnotations = async () => {
+      throw new Error("unexpected ListRunAnnotations");
+    };
     this.historicalChunksByJob = historicalChunksByJob;
     this.replayedChunkCount = 0;
   }
@@ -1157,6 +1159,101 @@ describe("RunBroker annotations RPC and broadcast pre-serialization", () => {
     const annEvents = sub.events.filter((event) => event.event === "annotations");
     assert.equal(annEvents.length, 2);
     assert.equal(annEvents[1].data.annotations[0].markdown, "v3");
+    await sub.close();
+  });
+
+  it("closes the stream when annotations fail so that a reconnect fetches them", async (t) => {
+    t.mock.method(console, "error", () => {});
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    /** @type {Array<{ resolve: (value: any) => void, reject: (reason: Error) => void }>} */
+    const calls = [];
+    client.listRunAnnotations = () =>
+      new Promise((resolve, reject) => {
+        calls.push({ resolve, reject });
+      });
+    const connect = () =>
+      new SseCollector(
+        registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+      );
+    const first = connect();
+    for (const version of [1n, 2n]) {
+      client.watchCalls[0].stream.pushData({
+        run: makeRun(1, protoTypes.RunState.RUNNING, version),
+        jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+      });
+    }
+    assert.equal(calls.length, 1);
+    calls[0].reject(new Error("connection lost"));
+    await first.pumpPromise;
+    assert.equal(first.events.at(-1)?.event, "problem");
+    assert.equal(registry.brokerCount, 0);
+    assert.equal(calls.length, 1);
+
+    const second = connect();
+    client.watchCalls[1].stream.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 2n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    assert.equal(calls.length, 2);
+    calls[1].resolve({
+      annotations: [makeAnnotation(1, 1, 10, "step", "v2")],
+      annotationsVersion: 2n,
+    });
+    await second.waitFor((events) => events.some((event) => event.event === "annotations"));
+    await second.close();
+  });
+
+  it("does not ask again for annotations older than the run announced", async (t) => {
+    t.mock.method(console, "error", () => {});
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    let listCalls = 0;
+    client.listRunAnnotations = async () => {
+      listCalls += 1;
+      return { annotations: [], annotationsVersion: 1n };
+    };
+    const sub = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    client.watchCalls[0].stream.pushData({
+      run: makeRun(1, protoTypes.RunState.RUNNING, 2n),
+      jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+    });
+    await sub.pumpPromise;
+    assert.equal(listCalls, 1);
+    assert.equal(sub.events.at(-1)?.event, "problem");
+    assert.equal(
+      sub.events.some((event) => event.event === "annotations"),
+      false,
+    );
+  });
+
+  it("sends an empty list when a new attempt clears the annotations", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const client = new MockControlClient();
+    const responses = [
+      { annotations: [makeAnnotation(1, 1, 10, "step", "old attempt")], annotationsVersion: 1n },
+      { annotations: [], annotationsVersion: 2n },
+    ];
+    client.listRunAnnotations = async () => {
+      const response = responses.shift();
+      assert.ok(response !== undefined, "one request for each version");
+      return response;
+    };
+    const sub = new SseCollector(
+      registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client),
+    );
+    for (const count of [1, 2]) {
+      client.watchCalls[0].stream.pushData({
+        run: makeRun(1, protoTypes.RunState.RUNNING, BigInt(count)),
+        jobs: [makeJob(10, protoTypes.JobState.QUEUED)],
+      });
+      await sub.waitFor(
+        (events) => events.filter((event) => event.event === "annotations").length === count,
+      );
+    }
+    assert.deepEqual(sub.events.at(-1)?.data, { annotations: [] });
     await sub.close();
   });
 

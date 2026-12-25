@@ -63,7 +63,7 @@ export interface RunStreamClient {
   watchRun(request: WatchRunRequest): ClientReadableStream<WatchRunResponse>;
   streamJobLogs(request: StreamJobLogsRequest): ClientReadableStream<StreamJobLogsResponse>;
   getJobTestTimings?: (request: GetJobTestTimingsRequest) => Promise<GetJobTestTimingsResponse>;
-  listRunAnnotations?: (request: ListRunAnnotationsRequest) => Promise<ListRunAnnotationsResponse>;
+  listRunAnnotations(request: ListRunAnnotationsRequest): Promise<ListRunAnnotationsResponse>;
 }
 
 const SSE_ENCODER = new TextEncoder();
@@ -229,7 +229,6 @@ interface TrackedJob {
 class SseSubscriber {
   readonly cursors: Map<string, bigint>;
   readonly resume: boolean;
-  private readonly encoder = new TextEncoder();
   private readonly catchUps = new Map<
     string,
     { call: ClientReadableStream<StreamJobLogsResponse>; pending: LogChunkView[] }
@@ -309,37 +308,27 @@ class SseSubscriber {
     }
   }
 
-  private enqueueBytes(bytes: Uint8Array): boolean {
+  sendFrame(frame: Uint8Array): void {
     if (this.controller === undefined) {
-      return false;
+      return;
     }
     if (this.controller.desiredSize !== null && this.controller.desiredSize <= 0) {
       this.close(true);
-      return false;
+      return;
     }
     try {
-      this.controller.enqueue(bytes);
-      return true;
+      this.controller.enqueue(frame);
     } catch {
       this.close(false);
-      return false;
     }
-  }
-
-  private enqueueFrame(frame: string): boolean {
-    return this.enqueueBytes(this.encoder.encode(frame));
   }
 
   sendComment(comment: string): void {
-    this.enqueueFrame(`: ${comment}\n\n`);
-  }
-
-  sendEncodedEvent(bytes: Uint8Array): void {
-    this.enqueueBytes(bytes);
+    this.sendFrame(SSE_ENCODER.encode(`: ${comment}\n\n`));
   }
 
   sendEvent(event: string, data: unknown, id?: string): void {
-    this.enqueueBytes(encodeSseEvent(event, data, id));
+    this.sendFrame(encodeSseEvent(event, data, id));
   }
 
   sendLogChunk(chunk: LogChunkView): void {
@@ -463,11 +452,9 @@ class RunBroker {
   private timingsQueue: Promise<void> = Promise.resolve();
   private timingsOpen = 0;
   private latestSnapshot: RunSnapshot | null = null;
-  private latestAnnotationsVersion = 0n;
-  private requestedAnnotationsVersion = 0n;
-  private latestAnnotations: RunAnnotationView[] | null = null;
+  private latestAnnotations: { version: bigint; views: RunAnnotationView[] } | null = null;
+  private announcedAnnotationsVersion = 0n;
   private annotationsInFlight = false;
-  private annotationsPending = false;
   private closed = false;
 
   constructor(
@@ -520,10 +507,9 @@ class RunBroker {
       }
       this.latestSnapshot = snapshot;
       this.broadcast("run", snapshot);
-      const annotationsVersion = response.run.annotationsVersion ?? 0n;
-      if (annotationsVersion > this.requestedAnnotationsVersion) {
-        this.requestedAnnotationsVersion = annotationsVersion;
-        this.syncAnnotations();
+      this.announcedAnnotationsVersion = response.run.annotationsVersion;
+      if (!this.annotationsInFlight && this.areAnnotationsBehind()) {
+        void this.fetchAnnotations();
       }
       for (const job of response.jobs) {
         if (this.closed) {
@@ -560,7 +546,7 @@ class RunBroker {
       subscriber.sendEvent("run", this.latestSnapshot);
     }
     if (this.latestAnnotations !== null) {
-      subscriber.sendEvent("annotations", { annotations: this.latestAnnotations });
+      subscriber.sendEvent("annotations", { annotations: this.latestAnnotations.views });
     }
     for (const [jobId, report] of this.latestTimings) {
       subscriber.replayTiming(jobId, report);
@@ -717,54 +703,40 @@ class RunBroker {
     });
   }
 
-  private syncAnnotations(): void {
-    const listAnnotations = this.client.listRunAnnotations;
-    if (listAnnotations === undefined || this.closed) {
-      return;
-    }
-    if (this.annotationsInFlight) {
-      this.annotationsPending = true;
-      return;
-    }
-    this.annotationsInFlight = true;
-    void this.fetchAnnotationsLoop(listAnnotations);
+  private areAnnotationsBehind(): boolean {
+    return (this.latestAnnotations?.version ?? 0n) < this.announcedAnnotationsVersion;
   }
 
-  private async fetchAnnotationsLoop(
-    listAnnotations: (request: ListRunAnnotationsRequest) => Promise<ListRunAnnotationsResponse>,
-  ): Promise<void> {
+  private async fetchAnnotations(): Promise<void> {
+    invariant(!this.annotationsInFlight, "a run can have only one annotations request");
+    this.annotationsInFlight = true;
     try {
-      while (!this.closed) {
-        this.annotationsPending = false;
-        const response = await listAnnotations({ runId: this.runId });
+      while (!this.closed && this.areAnnotationsBehind()) {
+        // The server bumps the version before the watch announces it, so each response catches up.
+        const announcedVersion = this.announcedAnnotationsVersion;
+        const response = await this.client.listRunAnnotations({ runId: this.runId });
         if (this.closed) {
           return;
         }
-        const version = response.annotationsVersion ?? 0n;
-        if (version >= this.latestAnnotationsVersion) {
-          const annotations = (response.annotations ?? []).map(runAnnotationView);
-          this.latestAnnotationsVersion = version;
-          if (version > this.requestedAnnotationsVersion) {
-            this.requestedAnnotationsVersion = version;
-          }
-          this.latestAnnotations = annotations;
-          this.broadcast("annotations", { annotations });
-        }
-        if (
-          !this.annotationsPending ||
-          this.latestAnnotationsVersion >= this.requestedAnnotationsVersion
-        ) {
-          break;
-        }
+        const { annotationsVersion: version } = response;
+        invariant(
+          version >= announcedVersion,
+          `ListRunAnnotations returned version ${version}, expected at least ${announcedVersion}`,
+        );
+        const views = response.annotations.map(runAnnotationView);
+        this.latestAnnotations = { version, views };
+        this.broadcast("annotations", { annotations: views });
       }
     } catch (caught) {
-      console.error(`Listing annotations for run ${this.runId} failed`, caught);
-    } finally {
-      this.annotationsPending = false;
-      this.annotationsInFlight = false;
       if (!this.closed) {
-        this.endIfDone();
+        this.broadcastProblem("Live annotations interrupted", caught);
+        this.disconnect();
       }
+    } finally {
+      this.annotationsInFlight = false;
+    }
+    if (!this.closed) {
+      this.endIfDone();
     }
   }
 
@@ -772,9 +744,9 @@ class RunBroker {
     if (this.subscribers.size === 0) {
       return;
     }
-    const encoded = encodeSseEvent(event, data);
+    const frame = encodeSseEvent(event, data);
     for (const subscriber of this.subscribers) {
-      subscriber.sendEncodedEvent(encoded);
+      subscriber.sendFrame(frame);
     }
   }
 
@@ -826,6 +798,7 @@ class RunBroker {
     this.requestedTimings.clear();
     this.latestTimings.clear();
     this.latestSnapshot = null;
+    this.latestAnnotations = null;
     this.onEvict();
   }
 }
