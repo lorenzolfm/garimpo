@@ -731,13 +731,6 @@ pub struct BookedSlot {
     pub status: SlotStatus,
 }
 
-impl BookedSlot {
-    #[must_use]
-    pub fn booking_candidate(&self) -> BookingCandidate {
-        BookingCandidate { capacity_unit_id: self.capacity_unit_id.clone(), window: self.window }
-    }
-}
-
 #[derive(
     Clone,
     Copy,
