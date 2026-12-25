@@ -320,6 +320,9 @@ worker. It shows as skipped on the run page and in its GitHub check, and `garimp
 pass. Steps that need it are left out of the run, as they are for a step that `when.event` or
 `when.branch` filters out.
 
+Flake checks take `event`, `branch` and `paths` too, under `[nix.when]`.
+[Conditions for flake checks](docs/worker.md#conditions-for-flake-checks) has the rules.
+
 Pushes and pull requests share one run and one set of GitHub checks per project and head commit.
 Use `garimpo / all` for the aggregate check. If a run fails, use the rerun button to retry it.
 If the only run was cancelled, the next eligible delivery starts a fresh run. Later deliveries

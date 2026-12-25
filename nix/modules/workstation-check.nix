@@ -203,6 +203,13 @@ let
     maxJobs = 3;
   };
 
+  stallsOfTheHostIgnored =
+    pkgs.lib.genAttrs [ "cpuStallPercent" "memoryStallPercent" "ioStallPercent" ]
+      (_: {
+        hold = 99;
+        shed = 100;
+      });
+
   shareMachine = {
     imports = [ machine ];
     services.garimpo-worker.ownerBudgets.present = pkgs.lib.mkForce awayBudget;
@@ -281,9 +288,11 @@ let
           maxJobs = 1;
         };
       };
-      pressure.memoryAvailableMiB = {
-        hold = 1000;
-        shed = 600;
+      pressure = stallsOfTheHostIgnored // {
+        memoryAvailableMiB = {
+          hold = 1000;
+          shed = 600;
+        };
       };
       resources.memoryHigh = null;
       availabilityGate = {

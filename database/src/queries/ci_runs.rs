@@ -720,6 +720,8 @@ impl WorkerLostReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
     Condition,
+    Event,
+    Branch,
     Paths,
     Replaced(crate::types::RunId),
 }
@@ -730,6 +732,8 @@ impl SkipReason {
         match self {
             Self::Replaced(id) => return format!("Replaced by run #{}.", *id),
             Self::Condition => "The step condition did not match.",
+            Self::Event => "The run's event does not match when.event.",
+            Self::Branch => "The run's branch does not match when.branch.",
             Self::Paths => "No changed file matches when.paths.",
         }
         .to_owned()
@@ -743,7 +747,7 @@ impl SkipReason {
         if let Some(id) = replacement {
             return Self::Replaced(id);
         }
-        if is_path_skip(kind, spec_json) { Self::Paths } else { Self::Condition }
+        planned_skip(kind, spec_json).unwrap_or(Self::Condition)
     }
 }
 
@@ -1978,6 +1982,8 @@ enum VisitState {
 
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
 const SKIP_REASON_KEY: &str = "skip_reason";
+const SKIP_REASON_EVENT: &str = "event";
+const SKIP_REASON_BRANCH: &str = "branch";
 const SKIP_REASON_PATHS: &str = "paths";
 
 fn validate_dag(
@@ -2112,7 +2118,7 @@ async fn insert_jobs(
         .iter()
         .map(|job| {
             let job_public_id = crate::types::Uuidv7::new(now);
-            let (state, condition_skipped, finished_at) = if job.is_path_skip() {
+            let (state, condition_skipped, finished_at) = if job.is_planned_skip() {
                 (crate::types::JobState::Cancelled, Some(crate::types::Tautology), Some(now.get()))
             } else {
                 (crate::types::JobState::Queued, None, None)
@@ -2806,7 +2812,7 @@ async fn insert_run(
     {
         return Ok(CreateRunOutcome::InvalidTriggerRef);
     }
-    if input.jobs.iter().any(NewJobSpec::is_path_skip) || !validate_dag(&[], &input.jobs) {
+    if input.jobs.iter().any(NewJobSpec::is_planned_skip) || !validate_dag(&[], &input.jobs) {
         return Ok(CreateRunOutcome::InvalidDag);
     }
     let project_state: Option<ProjectRunEligibilityRow> = crate::schema::projects::table
@@ -6359,10 +6365,16 @@ fn is_ci_toml_step(kind: crate::types::JobKind, spec_json: &serde_json::Value) -
         && spec_json.get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
 }
 
-fn is_path_skip(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> bool {
-    is_ci_toml_step(kind, spec_json)
-        && spec_json.get(SKIP_REASON_KEY).and_then(serde_json::Value::as_str)
-            == Some(SKIP_REASON_PATHS)
+fn planned_skip(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> Option<SkipReason> {
+    let is_check = kind == crate::types::JobKind::NixBuild;
+    match spec_json.get(SKIP_REASON_KEY)?.as_str()? {
+        SKIP_REASON_PATHS if is_check || is_ci_toml_step(kind, spec_json) => {
+            Some(SkipReason::Paths)
+        },
+        SKIP_REASON_EVENT if is_check => Some(SkipReason::Event),
+        SKIP_REASON_BRANCH if is_check => Some(SkipReason::Branch),
+        _ => None,
+    }
 }
 
 fn says_whether_the_check_passed(state: crate::types::JobState) -> bool {
@@ -8166,7 +8178,7 @@ impl<'a> RerunPlan<'a> {
         } else {
             StepPolicy::default()
         };
-        let decision = if is_path_skip(row.kind, row.spec_json.as_value()) {
+        let decision = if planned_skip(row.kind, row.spec_json.as_value()).is_some() {
             DependencyDecision::Skip
         } else {
             policy.when.decide(&row.depends_on, &self.states)
@@ -8413,7 +8425,7 @@ pub async fn rerun_run(
             return Ok(RerunRunOutcome::RunActive);
         }
         let decision = plan.visit(row)?;
-        if (mode == RerunRunMode::All && !is_path_skip(row.kind, row.spec_json.as_value()))
+        if (mode == RerunRunMode::All && planned_skip(row.kind, row.spec_json.as_value()).is_none())
             || decision == DependencyDecision::Wait
             || (row.state.ended_without_success() && decision == DependencyDecision::Run)
         {
@@ -8584,7 +8596,7 @@ pub async fn rerun_job_with_options(
         return Ok(RerunJobOutcome::NotFound);
     };
     if !target.state.ended_without_success()
-        || is_path_skip(target.kind, target.spec_json.as_value())
+        || planned_skip(target.kind, target.spec_json.as_value()).is_some()
     {
         return Ok(RerunJobOutcome::NotRerunnable);
     }
@@ -8701,21 +8713,28 @@ impl TryFrom<crate::types::ci::JobSpecJson> for StepPolicy {
 }
 
 impl NewJobSpec {
-    fn is_path_skip(&self) -> bool {
-        is_path_skip(self.kind, self.spec_json.as_value())
+    fn is_planned_skip(&self) -> bool {
+        planned_skip(self.kind, self.spec_json.as_value()).is_some()
+    }
+
+    fn valid_planned_skip(&self) -> bool {
+        let spec = self.spec_json.as_value();
+        let source = if self.kind == crate::types::JobKind::NixBuild {
+            spec.get("flake_attr").is_some_and(serde_json::Value::is_string)
+        } else {
+            spec.get("ci_toml_step").and_then(serde_json::Value::as_str) == Some(self.name.as_str())
+        };
+        self.is_planned_skip()
+            && self.depends_on.as_slice().is_empty()
+            && source
+            && spec.as_object().is_some_and(|fields| fields.len() == 2)
     }
 
     #[must_use]
     pub fn valid_step_policy(&self) -> bool {
         let spec = self.spec_json.as_value();
         if spec.get(SKIP_REASON_KEY).is_some() {
-            return self.is_path_skip()
-                && self.depends_on.as_slice().is_empty()
-                && *spec
-                    == serde_json::json!({
-                        "ci_toml_step": self.name.as_str(),
-                        SKIP_REASON_KEY: SKIP_REASON_PATHS,
-                    });
+            return self.valid_planned_skip();
         }
         if let Some(retries) = spec.get("retries") {
             let Some(count @ 1..=3) = retries.as_i64() else {

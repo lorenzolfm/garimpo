@@ -8968,9 +8968,45 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+fn skipped_check(
+    name: &str,
+    reason: &str,
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    let mut job = job_spec(name, database::types::JobKind::NixBuild, vec![], 1)?;
+    job.spec_json = database::types::ci::JobSpecJson::try_new(serde_json::json!({
+        "flake_attr": format!("checks.x86_64-linux.{name}"),
+        "skip_reason": reason,
+    }))?;
+    Ok(job)
+}
+
+#[test]
+fn a_check_can_be_skipped_only_for_a_known_reason() -> Result<(), Box<dyn std::error::Error>> {
+    for reason in ["event", "branch", "paths"] {
+        let mut job = skipped_check("boot", reason)?;
+        assert!(job.valid_step_policy(), "{reason}");
+        job.kind = database::types::JobKind::Mutation;
+        assert!(!job.valid_step_policy(), "{reason}");
+    }
+    assert!(!skipped_check("boot", "other")?.valid_step_policy());
+    for spec in [
+        serde_json::json!({"skip_reason": "event"}),
+        serde_json::json!({"skip_reason": "event", "flake_attr": 1}),
+        serde_json::json!({"skip_reason": "event", "flake_attr": "a", "drv_path": "b"}),
+    ] {
+        let mut job = skipped_check("boot", "event")?;
+        job.spec_json = database::types::ci::JobSpecJson::try_new(spec)?;
+        assert!(!job.valid_step_policy());
+    }
+    assert!(
+        !ci_step("ios", vec![], 1, serde_json::json!({"skip_reason": "event"}))?
+            .valid_step_policy()
+    );
+    Ok(())
+}
+
 #[tokio::test]
-async fn a_step_skipped_by_paths_never_queues_and_survives_reruns()
--> Result<(), Box<dyn std::error::Error>> {
+async fn planned_skips_never_queue_and_survive_reruns() -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
@@ -9005,7 +9041,11 @@ async fn a_step_skipped_by_paths_never_queues_and_survives_reruns()
         vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?],
     )
     .await?;
-    let batch = [ci_step("lint", vec![], 1, serde_json::json!({}))?, skip];
+    let batch = [
+        ci_step("lint", vec![], 1, serde_json::json!({}))?,
+        skip,
+        skipped_check("boot", "branch")?,
+    ];
     for round in 0..2 {
         let eval = lease_and_start_job(pool, worker.id, ttl).await?;
         assert_eq!(eval.job.name.as_str(), "nix-eval");
@@ -9040,6 +9080,13 @@ async fn a_step_skipped_by_paths_never_queues_and_survives_reruns()
                 ..
             }
         ));
+        assert!(matches!(
+            jobs[2].lifecycle,
+            database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Branch,
+                ..
+            }
+        ));
         let succeeded =
             database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
         drop(finish_step(pool, worker.id, &eval, succeeded.clone()).await?);
@@ -9064,13 +9111,14 @@ async fn a_step_skipped_by_paths_never_queues_and_survives_reruns()
             break;
         }
         assert_eq!(finished.lifecycle.state(), database::types::RunState::Failed);
-        let skipped_id = jobs[1].id;
-        let alone = pool
-            .write(async |connection| {
-                database::queries::ci_runs::rerun_job(connection, skipped_id).await
-            })
-            .await?;
-        assert_eq!(alone, database::queries::ci_runs::RerunJobOutcome::NotRerunnable);
+        for skipped in &jobs[1..] {
+            let alone = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::rerun_job(connection, skipped.id).await
+                })
+                .await?;
+            assert_eq!(alone, database::queries::ci_runs::RerunJobOutcome::NotRerunnable);
+        }
         let rerun = pool
             .write(async |connection| {
                 database::queries::ci_runs::rerun_run(
@@ -9090,6 +9138,7 @@ async fn a_step_skipped_by_paths_never_queues_and_survives_reruns()
             [
                 database::types::JobState::Queued,
                 database::types::JobState::Queued,
+                database::types::JobState::Cancelled,
                 database::types::JobState::Cancelled,
             ]
         );
@@ -9150,6 +9199,40 @@ async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn 
         .await
         .unwrap_err();
     assert_eq!(queued.as_db_error().unwrap().constraint(), Some("jobs_skip_reason"));
+    let queued = ("queued", "NULL");
+    let cancelled = ("cancelled", "TRUE");
+    for (kind, spec, (state, skipped), constraint) in [
+        ("nix_build", r#"{"flake_attr":"a","skip_reason":"event"}"#, queued, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":"a","skip_reason":"other"}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":"a","skip_reason":null}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":1,"skip_reason":"event"}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"skip_reason":"event"}"#, cancelled, "jobs_skip_reason"),
+        ("nix_build", r#"{"flake_attr":"a"}"#, cancelled, "jobs_condition_skipped"),
+        ("nix_eval", r#"{"flake_attr":"a","skip_reason":"event"}"#, queued, "jobs_skip_reason"),
+    ] {
+        let check = client
+            .execute(
+                &format!(
+                    "INSERT INTO jobs (
+                        public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+                        spec_json, state, condition_skipped, finished_at, attempt, max_attempts,
+                        lease_id, summary_json, created_at, updated_at
+                    ) SELECT '01950000-0000-7000-8000-000000000009', run_id, 'boot', '{kind}',
+                        depends_on, required_arch, required_labels, '{spec}', '{state}', {skipped},
+                        CASE WHEN {skipped} THEN created_at END, attempt, max_attempts, lease_id,
+                        summary_json, created_at, updated_at
+                      FROM jobs WHERE id = $1"
+                ),
+                &[&id],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            check.as_db_error().unwrap().constraint(),
+            Some(constraint),
+            "{kind} {spec} {state}"
+        );
+    }
     let policy: bool = client
         .query_one(
             r#"SELECT job_step_policy('nix_build',
