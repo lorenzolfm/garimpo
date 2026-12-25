@@ -366,6 +366,7 @@ pub struct RunRecord {
     pub lifecycle: RunLifecycle,
     pub activity: RunActivity,
     pub version: crate::types::PositiveBigint,
+    pub annotations_version: crate::types::NonNegativeBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
     pub created_at: time::OffsetDateTime,
@@ -391,6 +392,7 @@ struct RunRow {
     cancel_reason: Option<crate::types::RunCancelReason>,
     superseded_by_run_id: Option<crate::types::RunId>,
     version: crate::types::PositiveBigint,
+    annotations_version: crate::types::NonNegativeBigint,
     root_flake_has_x86_64_linux_checks: Option<bool>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
     created_at: time::OffsetDateTime,
@@ -439,6 +441,7 @@ impl RunRecord {
             cancel_reason,
             superseded_by_run_id,
             version,
+            annotations_version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
             created_at,
@@ -596,6 +599,7 @@ impl RunRecord {
                 released_at,
             ),
             version,
+            annotations_version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
             created_at,
@@ -1421,6 +1425,23 @@ pub struct RunWithJobs {
     pub earlier_attempts: crate::queries::retries::EarlierAttempts,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedRun {
+    pub run: RunRecord,
+    pub jobs: Vec<JobRecord>,
+    pub deploy_waits: DeployWaits,
+    pub wait_reasons: JobWaitReasons,
+    pub measured_sizes: crate::queries::job_resources::JobMeasuredSizes,
+    pub expected_sizes: crate::queries::job_resources::JobExpectedSizes,
+    pub earlier_attempts: crate::queries::retries::EarlierAttempts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAnnotationsSnapshot {
+    pub annotations: Vec<RunAnnotationRecord>,
+    pub annotations_version: crate::types::NonNegativeBigint,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobAttemptResourceReport {
     pub usage: crate::queries::job_resources::JobResourceUsage,
@@ -2053,6 +2074,40 @@ fn next_run_version(
         .unwrap_or_else(|_| unreachable!("positive + 1 is positive")))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "the update of the run's version must say if its annotations changed"]
+enum AnnotationsChange {
+    Unchanged,
+    Changed,
+}
+
+impl AnnotationsChange {
+    const fn or(self, other: Self) -> Self {
+        match self {
+            Self::Unchanged => other,
+            Self::Changed => Self::Changed,
+        }
+    }
+
+    fn next_version(
+        self,
+        current: crate::types::NonNegativeBigint,
+    ) -> Result<crate::types::NonNegativeBigint, crate::Error> {
+        match self {
+            Self::Unchanged => Ok(current),
+            Self::Changed => {
+                let next = (*current).checked_add(1).ok_or_else(|| {
+                    crate::Error::Query(diesel::result::Error::DeserializationError(
+                        "run annotations_version overflow".into(),
+                    ))
+                })?;
+                Ok(crate::types::NonNegativeBigint::try_from(next)
+                    .unwrap_or_else(|_| unreachable!("non-negative + 1 is non-negative")))
+            },
+        }
+    }
+}
+
 async fn notify_run_changed(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
@@ -2500,11 +2555,17 @@ fn decide_lease_release(
     LeaseRelease::Lose(LeaseLoss { lost_on_workers: Some(next_lost), summary_markdown })
 }
 
+struct RequeuedLeases {
+    jobs: Vec<JobRecord>,
+    retried: Vec<crate::queries::retries::RetriedAttempt>,
+    annotations: AnnotationsChange,
+}
+
 async fn requeue_run_job_leases(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
     mut requeues: std::collections::BTreeMap<crate::types::JobId, LeaseRequeue>,
-) -> Result<(Vec<JobRecord>, Vec<crate::queries::retries::RetriedAttempt>), crate::Error> {
+) -> Result<RequeuedLeases, crate::Error> {
     let now = connection.now();
     let job_ids: Vec<crate::types::JobId> = requeues.keys().copied().collect();
     let expected_count =
@@ -2549,7 +2610,7 @@ async fn requeue_run_job_leases(
     .returning(JobRow::as_select())
     .get_exact(connection, expected_count)
     .await?;
-    clear_job_annotations(connection, &job_ids).await?;
+    let annotations = clear_job_annotations(connection, &job_ids).await?;
     let jobs: Vec<JobRecord> =
         rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
     let mut records = Vec::with_capacity(jobs.len());
@@ -2585,7 +2646,7 @@ async fn requeue_run_job_leases(
     }
     assert!(requeues.is_empty());
     crate::queries::retries::record(connection, &records).await?;
-    Ok((jobs, retried))
+    Ok(RequeuedLeases { jobs, retried, annotations })
 }
 
 async fn lose_run_job_leases(
@@ -2647,6 +2708,7 @@ async fn lose_run_job_leases(
 struct ReleasedLeases {
     jobs: std::collections::BTreeMap<crate::types::JobId, JobRecord>,
     retried: Vec<crate::queries::retries::RetriedAttempt>,
+    annotations: AnnotationsChange,
 }
 
 async fn release_or_lose_run_job_leases(
@@ -2678,10 +2740,13 @@ async fn release_or_lose_run_job_leases(
     }
     let mut released = Vec::with_capacity(lease_count);
     let mut retried = Vec::new();
+    let mut annotations = AnnotationsChange::Unchanged;
     if !requeues.is_empty() {
-        let (jobs, attempts) = requeue_run_job_leases(connection, run_id, requeues).await?;
+        let RequeuedLeases { jobs, retried: attempts, annotations: cleared } =
+            requeue_run_job_leases(connection, run_id, requeues).await?;
         released.extend(jobs);
         retried.extend(attempts);
+        annotations = cleared;
     }
     if !losses.is_empty() {
         released.extend(lose_run_job_leases(connection, run_id, losses).await?);
@@ -2690,12 +2755,13 @@ async fn release_or_lose_run_job_leases(
         released.into_iter().map(|job| (job.id, job)).collect();
     assert_eq!(jobs.len(), lease_count);
     assert!(retried.len() <= lease_count);
-    Ok(ReleasedLeases { jobs, retried })
+    Ok(ReleasedLeases { jobs, retried, annotations })
 }
 
 async fn update_run_version_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
+    annotations: AnnotationsChange,
 ) -> Result<RunRow, crate::Error> {
     assert_ne!(
         run_row.state,
@@ -2705,17 +2771,23 @@ async fn update_run_version_locked(
     );
     let now = connection.now();
     let next_version = next_run_version(run_row.version)?;
+    let next_annotations_version = annotations.next_version(run_row.annotations_version)?;
     let updated: RunRow = diesel::update(
         crate::schema::runs::table
             .filter(crate::schema::runs::id.eq(run_row.id))
             .filter(crate::schema::runs::version.eq(run_row.version)),
     )
-    .set((crate::schema::runs::version.eq(next_version), crate::schema::runs::updated_at.eq(now)))
+    .set((
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::annotations_version.eq(next_annotations_version),
+        crate::schema::runs::updated_at.eq(now),
+    ))
     .returning(RunRow::as_select())
     .get_one(connection)
     .await?;
     assert_eq!(updated.id, run_row.id);
     assert_eq!(updated.version, next_version);
+    assert_eq!(updated.annotations_version, next_annotations_version);
     Ok(updated)
 }
 
@@ -2802,6 +2874,8 @@ async fn insert_run(
     };
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
+    let zero_annotations =
+        crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
     let inputs_json = input.trigger.inputs().filter(|inputs| !inputs.is_empty());
     if let Some(inputs) = inputs_json {
@@ -2823,6 +2897,7 @@ async fn insert_run(
             crate::schema::runs::state.eq(state),
             crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
             crate::schema::runs::version.eq(one),
+            crate::schema::runs::annotations_version.eq(zero_annotations),
             crate::schema::runs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
             crate::schema::runs::created_at.eq(now),
             crate::schema::runs::started_at.eq(None::<time::OffsetDateTime>),
@@ -3132,13 +3207,12 @@ const WATCH_RUNS_BATCH_MAX: usize = 64;
 )]
 const _: () = {
     assert!(WATCH_RUNS_BATCH_MAX * (RUN_JOBS_MAX as usize) <= (u16::MAX as usize));
-    assert!(WATCH_RUNS_BATCH_MAX * (RUN_ANNOTATIONS_PER_RUN_MAX as usize) <= (u16::MAX as usize));
 };
 
 pub async fn read_runs_for_watch(
     connection: &mut crate::ReadConnection<'_>,
     run_ids: &[crate::types::RunId],
-) -> Result<Vec<RunWithJobs>, crate::Error> {
+) -> Result<Vec<WatchedRun>, crate::Error> {
     if run_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -3156,10 +3230,6 @@ pub async fn read_runs_for_watch(
         .await?;
     let mut jobs_by_run: std::collections::BTreeMap<crate::types::RunId, Vec<JobRecord>> =
         std::collections::BTreeMap::new();
-    let mut annotations_by_run: std::collections::BTreeMap<
-        crate::types::RunId,
-        Vec<RunAnnotationRecord>,
-    > = std::collections::BTreeMap::new();
     let mut all_earlier_attempts = crate::queries::retries::EarlierAttempts::new();
     for chunk in run_rows.chunks(WATCH_RUNS_BATCH_MAX) {
         let batch_ids: Vec<crate::types::RunId> = chunk.iter().map(|row| row.id).collect();
@@ -3177,20 +3247,6 @@ pub async fn read_runs_for_watch(
         for job_row in job_rows {
             let job = JobRecord::from_row(job_row)?;
             jobs_by_run.entry(job.run_id).or_default().push(job);
-        }
-        let annotations_limit = batch_size
-            .checked_mul(RUN_ANNOTATIONS_PER_RUN_MAX)
-            .unwrap_or_else(|| unreachable!("bounded watch batch"));
-        let annotations: Vec<WatchedAnnotationRow> = crate::schema::run_annotations::table
-            .inner_join(crate::schema::jobs::table)
-            .filter(crate::schema::jobs::run_id.eq_any(&batch_ids))
-            .select(WatchedAnnotationRow::as_select())
-            .order(crate::schema::run_annotations::id.asc())
-            .load_at_most(connection, annotations_limit)
-            .await?;
-        for row in annotations {
-            let annotation = row.annotation.into_record(row.run_id);
-            annotations_by_run.entry(row.run_id).or_default().push(annotation);
         }
         all_earlier_attempts
             .extend(crate::queries::retries::of_runs(connection, &batch_ids).await?);
@@ -3262,15 +3318,13 @@ pub async fn read_runs_for_watch(
                 expected_sizes.insert((job.name.clone(), job.required_arch), *expected);
             }
         }
-        let annotations = annotations_by_run.remove(&run.id).unwrap_or_default();
-        results.push(RunWithJobs {
+        results.push(WatchedRun {
             run,
             jobs,
             deploy_waits,
             wait_reasons,
             measured_sizes,
             expected_sizes,
-            annotations,
             earlier_attempts,
         });
     }
@@ -4927,7 +4981,9 @@ async fn skip_replaced_step(
     ))
     .execute_exact(connection, 1)
     .await?;
-    let (run, cascaded) = reconcile_run_state_locked(connection, candidate.run, None).await?;
+    let (run, cascaded) =
+        reconcile_run_state_locked(connection, candidate.run, None, AnnotationsChange::Unchanged)
+            .await?;
     Ok(ReplacedStep { run, job_id: candidate.id, cascaded })
 }
 
@@ -5864,7 +5920,7 @@ async fn lease_job_inner(
     let updated_run_row = if run_started {
         start_pending_run(connection, &run_row).await?
     } else {
-        update_run_version_locked(connection, &run_row).await?
+        update_run_version_locked(connection, &run_row, AnnotationsChange::Unchanged).await?
     };
     let run = RunRecord::from_row(updated_run_row)?;
     notify_run_changed(connection, run.id).await?;
@@ -5957,7 +6013,7 @@ pub async fn renew_lease(
         .await?;
         let job = JobRecord::from_row(updated)?;
         let trigger_event = run_row.trigger_event;
-        bump_run_version_locked(connection, &run_row).await?;
+        bump_run_version_locked(connection, &run_row, AnnotationsChange::Unchanged).await?;
         return Ok(RenewLeaseOutcome::Renewed {
             job: Box::new(job),
             lease_expires_at: next_expiry,
@@ -6201,7 +6257,7 @@ pub async fn report_eval_jobs(
         return Ok(ReportEvalJobsOutcome::InvalidDag);
     }
     let inserted = insert_jobs(connection, eval_row.run_id, new_jobs).await?;
-    let run = bump_run_version_locked(connection, &run_row).await?;
+    let run = bump_run_version_locked(connection, &run_row, AnnotationsChange::Unchanged).await?;
     Ok(ReportEvalJobsOutcome::Inserted { jobs: inserted, run: Box::new(run) })
 }
 
@@ -6576,7 +6632,7 @@ async fn try_requeue_job(
     .returning(JobRow::as_select())
     .get_one(connection)
     .await?;
-    clear_job_annotations(connection, &[requeued.id]).await?;
+    let annotations = clear_job_annotations(connection, &[requeued.id]).await?;
     let job = JobRecord::from_row(requeued)?;
     assert_eq!(job.id, job_id);
     assert_eq!(job.run_id, run_row.id);
@@ -6637,7 +6693,7 @@ async fn try_requeue_job(
         worker_id,
         retried_at: now.get(),
     };
-    let run = bump_run_version_locked(connection, run_row).await?;
+    let run = bump_run_version_locked(connection, run_row, annotations).await?;
     Ok(RequeueDecision::Requeued(CompleteJobOutcome::Requeued {
         job: Box::new(job),
         run: Box::new(run),
@@ -6881,8 +6937,13 @@ pub async fn complete_job_with_summary(
     if target_state == crate::types::JobState::Succeeded {
         crate::queries::nix_cache::publish_uploads(connection, job_id, lease_id).await?;
     }
-    let (run, cascaded) =
-        reconcile_run_state_locked(connection, run_row, root_flake_has_x86_64_linux_checks).await?;
+    let (run, cascaded) = reconcile_run_state_locked(
+        connection,
+        run_row,
+        root_flake_has_x86_64_linux_checks,
+        AnnotationsChange::Unchanged,
+    )
+    .await?;
     Ok(CompleteJobOutcome::Completed { job: Box::new(job), run: Box::new(run), cascaded })
 }
 
@@ -7253,7 +7314,7 @@ pub async fn release_lease_with_gate(
             .returning(JobRow::as_select())
             .get_one(connection)
             .await?;
-        clear_job_annotations(connection, &[requeued.id]).await?;
+        let annotations = clear_job_annotations(connection, &[requeued.id]).await?;
         if let Some(gate) = gate_release {
             record_job_gate_release(connection, worker_id, job_id, gate, now.get()).await?;
         }
@@ -7269,7 +7330,7 @@ pub async fn release_lease_with_gate(
             *job.attempt,
             job.max_attempts.get(),
         );
-        let run = bump_run_version_locked(connection, &run_row).await?;
+        let run = bump_run_version_locked(connection, &run_row, annotations).await?;
         Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run) })
     } else {
         assert!(
@@ -7312,7 +7373,9 @@ pub async fn release_lease_with_gate(
         let job = JobRecord::from_row(lost)?;
         assert_eq!(job.id, job_id);
         assert_eq!(job.lifecycle.state(), crate::types::JobState::WorkerLost);
-        let (run, cascaded) = reconcile_run_state_locked(connection, run_row, None).await?;
+        let (run, cascaded) =
+            reconcile_run_state_locked(connection, run_row, None, AnnotationsChange::Unchanged)
+                .await?;
         Ok(ReleaseLeaseOutcome::WorkerLost { job: Box::new(job), run: Box::new(run), cascaded })
     }
 }
@@ -7373,8 +7436,8 @@ pub async fn release_unstarted_lease(
         .set((requeue_lease_reset(now), crate::schema::jobs::max_attempts.eq(next_max_attempts)))
         .execute_one(connection)
         .await?;
-        clear_job_annotations(connection, &[job_id]).await?;
-        bump_run_version_locked(connection, &run_row).await?;
+        let annotations = clear_job_annotations(connection, &[job_id]).await?;
+        bump_run_version_locked(connection, &run_row, annotations).await?;
         Ok(ReleaseUnstartedLeaseOutcome::Requeued)
     } else {
         let trigger_event = run_row.trigger_event;
@@ -7395,7 +7458,8 @@ pub async fn release_unstarted_lease(
         .execute_one(connection)
         .await?;
         let (reconciled_run, cascade_cancelled) =
-            reconcile_run_state_locked(connection, run_row, None).await?;
+            reconcile_run_state_locked(connection, run_row, None, AnnotationsChange::Unchanged)
+                .await?;
         let terminated_run = reconciled_run.lifecycle.is_terminal().then_some(TerminatedRunRef {
             run_id: reconciled_run.id,
             project_id: reconciled_run.project_id,
@@ -7500,11 +7564,12 @@ pub async fn expire_lease(
         unreachable!("each released lease returns its job");
     };
     if job.ended_by_lost_lease() {
-        let (run, _) = reconcile_run_state_locked(connection, run_row, None).await?;
+        let (run, _) =
+            reconcile_run_state_locked(connection, run_row, None, released.annotations).await?;
         Ok(ExpireLeaseOutcome::WorkerLost { job: Box::new(job), run: Box::new(run) })
     } else {
         assert_eq!(job.lifecycle.state(), crate::types::JobState::Queued);
-        bump_run_version_locked(connection, &run_row).await?;
+        bump_run_version_locked(connection, &run_row, released.annotations).await?;
         Ok(ExpireLeaseOutcome::Requeued(Box::new(job)))
     }
 }
@@ -7659,7 +7724,7 @@ pub async fn expire_stale_leases_detailed(
             });
             prepared.push((row.id, row.name, worker_id, row.github_check_run_id, expired_for));
         }
-        let ReleasedLeases { jobs: mut released, retried: attempts } =
+        let ReleasedLeases { jobs: mut released, retried: attempts, annotations } =
             release_or_lose_run_job_leases(connection, &run_row, active_leases).await?;
         retried.extend(attempts);
         let mut lost_terminated: Vec<TerminatedJobRef> = Vec::new();
@@ -7687,10 +7752,10 @@ pub async fn expire_stale_leases_detailed(
         }
         assert!(released.is_empty());
         if lost_terminated.is_empty() {
-            bump_run_version_locked(connection, &run_row).await?;
+            bump_run_version_locked(connection, &run_row, annotations).await?;
         } else {
             let (reconciled_run, cascaded) =
-                reconcile_run_state_locked(connection, run_row, None).await?;
+                reconcile_run_state_locked(connection, run_row, None, annotations).await?;
             terminated.extend(lost_terminated);
             terminated.extend(cascaded);
             if reconciled_run.lifecycle.is_terminal() {
@@ -7837,7 +7902,9 @@ pub async fn refuse_steps_without_secrets(
                 github_check_run_id: job.github_check_run_id,
             });
         }
-        let (run, cascaded) = reconcile_run_state_locked(connection, run_row, None).await?;
+        let (run, cascaded) =
+            reconcile_run_state_locked(connection, run_row, None, AnnotationsChange::Unchanged)
+                .await?;
         outcome.terminated.extend(cascaded);
         outcome.runs.push(run);
     }
@@ -7955,7 +8022,7 @@ pub(crate) async fn release_worker_leases(
             });
             job_meta.push((job.id, job.name, job.github_check_run_id));
         }
-        let ReleasedLeases { jobs: mut released, retried: attempts } =
+        let ReleasedLeases { jobs: mut released, retried: attempts, annotations } =
             release_or_lose_run_job_leases(connection, &run_row, active_leases).await?;
         retried.extend(attempts);
         let mut run_terminated_any = false;
@@ -7982,7 +8049,7 @@ pub(crate) async fn release_worker_leases(
         assert!(released.is_empty());
         if run_terminated_any {
             let (reconciled_run, cascade_cancelled) =
-                reconcile_run_state_locked(connection, run_row, None).await?;
+                reconcile_run_state_locked(connection, run_row, None, annotations).await?;
             terminated.extend(cascade_cancelled);
             if reconciled_run.lifecycle.is_terminal() {
                 terminated_runs.push(TerminatedRunRef {
@@ -7993,7 +8060,7 @@ pub(crate) async fn release_worker_leases(
                 });
             }
         } else {
-            bump_run_version_locked(connection, &run_row).await?;
+            bump_run_version_locked(connection, &run_row, annotations).await?;
         }
     }
     Ok(ReleasedWorkerLeases { requeued, retried, terminated, terminated_runs })
@@ -8098,6 +8165,11 @@ enum RerunRefusal {
     MaxAttemptsReached,
 }
 
+struct RequeuedJobs {
+    jobs: std::collections::BTreeMap<crate::types::JobId, JobRecord>,
+    annotations: AnnotationsChange,
+}
+
 struct RerunPlan<'a> {
     locked: &'a LockedRerun,
     targets: std::collections::BTreeSet<&'a str>,
@@ -8161,7 +8233,7 @@ impl<'a> RerunPlan<'a> {
     async fn requeue(
         self,
         connection: &mut crate::WriteConnection<'_>,
-    ) -> Result<std::collections::BTreeMap<crate::types::JobId, JobRecord>, crate::Error> {
+    ) -> Result<RequeuedJobs, crate::Error> {
         assert!(!self.targets.is_empty());
         let run_id = self.locked.run.id;
         let now = connection.now();
@@ -8204,9 +8276,10 @@ impl<'a> RerunPlan<'a> {
             .collect();
         crate::queries::retries::record(connection, &retries).await?;
         let mut jobs = std::collections::BTreeMap::new();
+        let mut annotations = AnnotationsChange::Unchanged;
         for ((state, next_max), batch) in self.batches {
             let count = u16::try_from(batch.len()).unwrap_or_else(|_| unreachable!("bounded run"));
-            clear_job_annotations(connection, &batch).await?;
+            annotations = annotations.or(clear_job_annotations(connection, &batch).await?);
             diesel::delete(
                 crate::schema::job_worker_gate_releases::table
                     .filter(crate::schema::job_worker_gate_releases::job_id.eq_any(&batch)),
@@ -8261,17 +8334,19 @@ impl<'a> RerunPlan<'a> {
             }
         }
         assert_eq!(jobs.len(), self.targets.len());
-        Ok(jobs)
+        Ok(RequeuedJobs { jobs, annotations })
     }
 }
 
 async fn reopen_terminal_run_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
+    annotations: AnnotationsChange,
 ) -> Result<RunRow, crate::Error> {
     assert!(run_row.state.is_terminal());
     let now = connection.now();
     let next_version = next_run_version(run_row.version)?;
+    let next_annotations_version = annotations.next_version(run_row.annotations_version)?;
     let reopened_state = if run_row.started_at.is_some() {
         crate::types::RunState::Waiting
     } else {
@@ -8288,6 +8363,7 @@ async fn reopen_terminal_run_locked(
         crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
         crate::schema::runs::finished_at.eq(None::<time::OffsetDateTime>),
         crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::annotations_version.eq(next_annotations_version),
         crate::schema::runs::updated_at.eq(now),
     ))
     .returning(RunRow::as_select())
@@ -8296,17 +8372,19 @@ async fn reopen_terminal_run_locked(
     assert_eq!(updated.state, reopened_state);
     assert!(updated.superseded_by_run_id.is_none());
     assert_eq!(updated.version, next_version);
+    assert_eq!(updated.annotations_version, next_annotations_version);
     Ok(updated)
 }
 
 async fn resume_run_locked(
     connection: &mut crate::WriteConnection<'_>,
     row: &RunRow,
+    annotations: AnnotationsChange,
 ) -> Result<RunRecord, crate::Error> {
     let updated = if row.state.is_terminal() {
-        reopen_terminal_run_locked(connection, row).await?
+        reopen_terminal_run_locked(connection, row, annotations).await?
     } else {
-        update_run_version_locked(connection, row).await?
+        update_run_version_locked(connection, row, annotations).await?
     };
     let run = RunRecord::from_row(updated)?;
     assert_eq!(run.id, row.id);
@@ -8344,9 +8422,9 @@ pub async fn rerun_eligible_jobs(
     if plan.targets.is_empty() {
         return Ok(None);
     }
-    let jobs = plan.requeue(connection).await?;
-    let run = resume_run_locked(connection, &locked.run).await?;
-    Ok(Some((run, jobs.into_values().collect())))
+    let requeued = plan.requeue(connection).await?;
+    let run = resume_run_locked(connection, &locked.run, requeued.annotations).await?;
+    Ok(Some((run, requeued.jobs.into_values().collect())))
 }
 
 pub async fn rerun_run(
@@ -8387,7 +8465,8 @@ pub async fn rerun_run(
         assert_eq!(mode, RerunRunMode::FailedOnly);
         return Ok(RerunRunOutcome::NoFailedJobs);
     }
-    let mut requeued = plan.requeue(connection).await?;
+    let RequeuedJobs { jobs: mut requeued, annotations: annotations_change } =
+        plan.requeue(connection).await?;
     let mut jobs = Vec::with_capacity(locked.rows.len());
     for row in locked.rows {
         jobs.push(match requeued.remove(&row.id) {
@@ -8396,7 +8475,7 @@ pub async fn rerun_run(
         });
     }
     assert!(requeued.is_empty());
-    let run = resume_run_locked(connection, &locked.run).await?;
+    let run = resume_run_locked(connection, &locked.run, annotations_change).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
     let (measured_sizes, expected_sizes) =
@@ -8579,22 +8658,23 @@ pub async fn rerun_job_with_options(
             },
         }
     }
-    let mut requeued = plan.requeue(connection).await?;
+    let RequeuedJobs { jobs: mut requeued, annotations } = plan.requeue(connection).await?;
     let job = requeued.remove(&job_id).unwrap_or_else(|| unreachable!("target was requeued"));
     let requeued_dependents: Vec<JobRecord> = requeued.into_values().collect();
     if scope == RerunJobScope::JobOnly {
         assert_eq!(requeued_dependents.len(), 0);
     }
 
-    let run = resume_run_locked(connection, &locked.run).await?;
+    let run = resume_run_locked(connection, &locked.run, annotations).await?;
     Ok(RerunJobOutcome::Requeued { job: Box::new(job), requeued_dependents, run: Box::new(run) })
 }
 
 async fn bump_run_version_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
+    annotations: AnnotationsChange,
 ) -> Result<RunRecord, crate::Error> {
-    let updated = update_run_version_locked(connection, run_row).await?;
+    let updated = update_run_version_locked(connection, run_row, annotations).await?;
     notify_run_changed(connection, run_row.id).await?;
     RunRecord::from_row(updated)
 }
@@ -8791,6 +8871,7 @@ async fn reconcile_run_state_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: RunRow,
     observed_flake_checks: Option<bool>,
+    annotations: AnnotationsChange,
 ) -> Result<(RunRecord, Vec<TerminatedJobRef>), crate::Error> {
     let now = connection.now();
     let run_id = run_row.id;
@@ -8802,8 +8883,14 @@ async fn reconcile_run_state_locked(
             "cannot reconcile succeeded run {}",
             *run_id,
         );
-        let run =
-            update_reconciled_run_locked(connection, &run_row, observed_flake_checks, None).await?;
+        let run = update_reconciled_run_locked(
+            connection,
+            &run_row,
+            observed_flake_checks,
+            None,
+            annotations,
+        )
+        .await?;
         return Ok((run, Vec::new()));
     }
     let mut jobs: Vec<JobReconcileRow> = crate::schema::jobs::table
@@ -8981,9 +9068,14 @@ async fn reconcile_run_state_locked(
         .await?;
     }
     let final_state = terminal_run_state(trigger_event, &jobs);
-    let run =
-        update_reconciled_run_locked(connection, &run_row, observed_flake_checks, final_state)
-            .await?;
+    let run = update_reconciled_run_locked(
+        connection,
+        &run_row,
+        observed_flake_checks,
+        final_state,
+        annotations,
+    )
+    .await?;
     Ok((run, cascade_cancelled))
 }
 
@@ -8992,6 +9084,7 @@ async fn update_reconciled_run_locked(
     run_row: &RunRow,
     observed_flake_checks: Option<bool>,
     final_state: Option<crate::types::RunState>,
+    annotations: AnnotationsChange,
 ) -> Result<RunRecord, crate::Error> {
     if let Some(final_state) = final_state {
         assert!(run_row.state.is_started(), "only a started run can finish");
@@ -8999,6 +9092,7 @@ async fn update_reconciled_run_locked(
     }
     let now = connection.now();
     let next_version = next_run_version(run_row.version)?;
+    let next_annotations_version = annotations.next_version(run_row.annotations_version)?;
     let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
     let updated: RunRow = diesel::update(
         crate::schema::runs::table
@@ -9014,6 +9108,7 @@ async fn update_reconciled_run_locked(
             )
         }),
         crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::annotations_version.eq(next_annotations_version),
         crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
         crate::schema::runs::updated_at.eq(now),
     ))
@@ -9022,6 +9117,7 @@ async fn update_reconciled_run_locked(
     .await?;
     assert_eq!(updated.id, run_row.id);
     assert_eq!(updated.version, next_version);
+    assert_eq!(updated.annotations_version, next_annotations_version);
     notify_run_changed(connection, run_row.id).await?;
     RunRecord::from_row(updated)
 }
@@ -9964,20 +10060,20 @@ pub async fn get_job_current_attempt(
 async fn clear_job_annotations(
     connection: &mut crate::WriteConnection<'_>,
     jobs: &[crate::types::JobId],
-) -> Result<(), crate::Error> {
+) -> Result<AnnotationsChange, crate::Error> {
     assert_ne!(jobs.len(), 0, "clear_job_annotations requires at least one job");
     assert!(jobs.len() <= usize::from(RUN_JOBS_MAX), "clear_job_annotations exceeded RUN_JOBS_MAX");
     let max_deleted = jobs
         .len()
         .checked_mul(usize::from(RUN_ANNOTATIONS_PER_JOB_MAX))
         .unwrap_or_else(|| unreachable!("RUN_JOBS_MAX * RUN_ANNOTATIONS_PER_JOB_MAX fits usize"));
-    diesel::delete(
+    let deleted = diesel::delete(
         crate::schema::run_annotations::table
             .filter(crate::schema::run_annotations::job_id.eq_any(jobs)),
     )
     .execute_at_most(connection, max_deleted)
     .await?;
-    Ok(())
+    Ok(if deleted == 0 { AnnotationsChange::Unchanged } else { AnnotationsChange::Changed })
 }
 
 const RUN_ANNOTATION_BYTES_MAX: usize = 2 * 1024 * 1024;
@@ -10016,14 +10112,6 @@ type AnnotationOctetLength = crate::queries::sql_functions::annotation_octet_len
     crate::schema::run_annotations::markdown,
 >;
 
-#[derive(diesel::Queryable, diesel::Selectable)]
-struct WatchedAnnotationRow {
-    #[diesel(select_expression = crate::schema::jobs::run_id)]
-    run_id: crate::types::RunId,
-    #[diesel(embed)]
-    annotation: RunAnnotationRow,
-}
-
 impl RunAnnotationRow {
     fn into_record(self, run_id: crate::types::RunId) -> RunAnnotationRecord {
         RunAnnotationRecord {
@@ -10051,6 +10139,22 @@ pub async fn list_run_annotations(
         .load_at_most(connection, RUN_ANNOTATIONS_PER_RUN_MAX)
         .await?;
     Ok(rows.into_iter().map(|row| row.into_record(run_id)).collect())
+}
+
+pub async fn get_run_annotations(
+    connection: &mut crate::ReadConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<Option<RunAnnotationsSnapshot>, crate::Error> {
+    let annotations_version: Option<crate::types::NonNegativeBigint> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(crate::schema::runs::annotations_version)
+        .load_at_most_one(connection)
+        .await?;
+    let Some(annotations_version) = annotations_version else {
+        return Ok(None);
+    };
+    let annotations = list_run_annotations(connection, run_id).await?;
+    Ok(Some(RunAnnotationsSnapshot { annotations, annotations_version }))
 }
 
 async fn list_run_annotations_write(
@@ -10180,7 +10284,8 @@ pub async fn upsert_run_annotations(
         stored.push(row.into_record(run_row.id));
     }
     assert_eq!(stored.len(), deduped.len());
-    let updated_run = bump_run_version_locked(connection, &run_row).await?;
+    let updated_run =
+        bump_run_version_locked(connection, &run_row, AnnotationsChange::Changed).await?;
     assert_eq!(updated_run.id, run_row.id);
     Ok(UpsertRunAnnotationsOutcome::Stored(stored))
 }

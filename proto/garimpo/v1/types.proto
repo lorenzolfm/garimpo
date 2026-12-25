@@ -442,6 +442,7 @@ message Run {
   FailureCause failure_cause = 24;
   RunPriorityReason priority_reason = 25;
   optional RunCiSchedule ci_schedule = 26;
+  int64 annotations_version = 27;
 }
 
 message RunCiSchedule {

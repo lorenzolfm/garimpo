@@ -258,13 +258,7 @@ pub async fn list_findings(
 ) -> Result<FindingsPage, crate::Error> {
     let capped = std::num::NonZeroU16::new(limit.get().min(LIST_LIMIT_MAX))
         .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
-    let suggested = crate::schema::sentinel_actions::table
-        .filter(
-            crate::schema::sentinel_actions::status
-                .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
-        )
-        .filter(crate::schema::sentinel_actions::completed_at.is_null())
-        .select(crate::schema::sentinel_actions::fingerprint);
+    let suggested = waiting_suggestions().select(crate::schema::sentinel_actions::fingerprint);
     let mut query = crate::schema::sentinel_findings::table.into_boxed();
     if let Some(state) = filter.state {
         query = query.filter(crate::schema::sentinel_findings::state.eq(state));
@@ -497,17 +491,23 @@ pub async fn suggestions_since(
         .await
 }
 
-pub async fn list_waiting_suggestions(
-    connection: &mut crate::ReadConnection<'_>,
-) -> Result<Vec<SentinelAction>, crate::Error> {
-    let limit = std::num::NonZeroU16::new(TRACKED_FINDINGS_MAX)
-        .unwrap_or_else(|| unreachable!("TRACKED_FINDINGS_MAX is positive"));
+fn waiting_suggestions<'query>()
+-> crate::schema::sentinel_actions::BoxedQuery<'query, diesel::pg::Pg> {
     crate::schema::sentinel_actions::table
         .filter(
             crate::schema::sentinel_actions::status
                 .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
         )
         .filter(crate::schema::sentinel_actions::completed_at.is_null())
+        .into_boxed()
+}
+
+pub async fn list_waiting_suggestions(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<SentinelAction>, crate::Error> {
+    let limit = std::num::NonZeroU16::new(TRACKED_FINDINGS_MAX)
+        .unwrap_or_else(|| unreachable!("TRACKED_FINDINGS_MAX is positive"));
+    waiting_suggestions()
         .order(crate::schema::sentinel_actions::id.asc())
         .select(SentinelAction::as_select())
         .load_up_to(connection, limit)
@@ -529,12 +529,7 @@ pub async fn list_waiting_kinds(
 ) -> Result<Vec<WaitingKind>, crate::Error> {
     let limit = std::num::NonZeroU16::new(TRACKED_FINDINGS_MAX)
         .unwrap_or_else(|| unreachable!("TRACKED_FINDINGS_MAX is positive"));
-    crate::schema::sentinel_actions::table
-        .filter(
-            crate::schema::sentinel_actions::status
-                .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
-        )
-        .filter(crate::schema::sentinel_actions::completed_at.is_null())
+    waiting_suggestions()
         .order(crate::schema::sentinel_actions::id.asc())
         .select(WaitingKind::as_select())
         .load_up_to(connection, limit)
@@ -548,13 +543,8 @@ pub async fn waiting_suggestions_for(
     let limit = std::num::NonZeroU16::new(LIST_LIMIT_MAX)
         .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
     assert!(fingerprints.len() <= usize::from(LIST_LIMIT_MAX));
-    crate::schema::sentinel_actions::table
+    waiting_suggestions()
         .filter(crate::schema::sentinel_actions::fingerprint.eq_any(fingerprints))
-        .filter(
-            crate::schema::sentinel_actions::status
-                .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
-        )
-        .filter(crate::schema::sentinel_actions::completed_at.is_null())
         .order(crate::schema::sentinel_actions::id.asc())
         .select(SentinelAction::as_select())
         .load_up_to(connection, limit)
@@ -577,27 +567,37 @@ pub async fn latest_action(
     Ok(rows.pop())
 }
 
+macro_rules! update_action_in_status {
+    ($connection:expr, $id:expr, $expected_status:expr, $changes:expr $(,)?) => {
+        diesel::update(
+            crate::schema::sentinel_actions::table.filter(
+                crate::schema::sentinel_actions::id
+                    .eq($id)
+                    .and(crate::schema::sentinel_actions::status.eq($expected_status)),
+            ),
+        )
+        .set($changes)
+        .returning(SentinelAction::as_returning())
+        .get_at_most_one($connection)
+        .await
+    };
+}
+
 pub async fn queue_suggestion(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::SentinelActionId,
     payload: &serde_json::Value,
 ) -> Result<Option<SentinelAction>, crate::Error> {
-    diesel::update(
-        crate::schema::sentinel_actions::table.filter(
-            crate::schema::sentinel_actions::id.eq(id).and(
-                crate::schema::sentinel_actions::status
-                    .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
-            ),
+    update_action_in_status!(
+        connection,
+        id,
+        crate::types::sentinel::SentinelActionStatus::Suggested,
+        (
+            crate::schema::sentinel_actions::status
+                .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
+            crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
         ),
     )
-    .set((
-        crate::schema::sentinel_actions::status
-            .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
-        crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
-    ))
-    .returning(SentinelAction::as_returning())
-    .get_at_most_one(connection)
-    .await
 }
 
 pub async fn refresh_suggestion(
@@ -606,23 +606,17 @@ pub async fn refresh_suggestion(
     payload: &serde_json::Value,
     issue: Option<&IssueRef>,
 ) -> Result<Option<SentinelAction>, crate::Error> {
-    diesel::update(
-        crate::schema::sentinel_actions::table.filter(
-            crate::schema::sentinel_actions::id.eq(id).and(
-                crate::schema::sentinel_actions::status
-                    .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
-            ),
+    update_action_in_status!(
+        connection,
+        id,
+        crate::types::sentinel::SentinelActionStatus::Suggested,
+        (
+            crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
+            crate::schema::sentinel_actions::issue_repo.eq(issue.map(|issue| &issue.repo)),
+            crate::schema::sentinel_actions::issue_number.eq(issue.map(|issue| issue.number)),
+            crate::schema::sentinel_actions::issue_url.eq(issue.map(|issue| &issue.url)),
         ),
     )
-    .set((
-        crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
-        crate::schema::sentinel_actions::issue_repo.eq(issue.map(|issue| &issue.repo)),
-        crate::schema::sentinel_actions::issue_number.eq(issue.map(|issue| issue.number)),
-        crate::schema::sentinel_actions::issue_url.eq(issue.map(|issue| &issue.url)),
-    ))
-    .returning(SentinelAction::as_returning())
-    .get_at_most_one(connection)
-    .await
 }
 
 pub async fn withdraw_suggestion(
@@ -635,23 +629,17 @@ pub async fn withdraw_suggestion(
         connection.now().get(),
     )
     .nullable();
-    diesel::update(
-        crate::schema::sentinel_actions::table.filter(
-            crate::schema::sentinel_actions::id.eq(id).and(
-                crate::schema::sentinel_actions::status
-                    .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
-            ),
+    update_action_in_status!(
+        connection,
+        id,
+        crate::types::sentinel::SentinelActionStatus::Suggested,
+        (
+            crate::schema::sentinel_actions::status
+                .eq(crate::types::sentinel::SentinelActionStatus::Withdrawn),
+            crate::schema::sentinel_actions::reason.eq(Some(reason)),
+            crate::schema::sentinel_actions::completed_at.eq(completed_at),
         ),
     )
-    .set((
-        crate::schema::sentinel_actions::status
-            .eq(crate::types::sentinel::SentinelActionStatus::Withdrawn),
-        crate::schema::sentinel_actions::reason.eq(Some(reason)),
-        crate::schema::sentinel_actions::completed_at.eq(completed_at),
-    ))
-    .returning(SentinelAction::as_returning())
-    .get_at_most_one(connection)
-    .await
 }
 
 #[derive(
@@ -986,9 +974,8 @@ async fn upsert_finding(
         crate::schema::sentinel_findings::last_seen,
         observed.seen_at,
     );
-    diesel::insert_into(crate::schema::sentinel_findings::table)
-        .values((
-            crate::schema::sentinel_findings::fingerprint.eq(&observed.fingerprint),
+    let written_either_way = || {
+        (
             crate::schema::sentinel_findings::probe.eq(&observed.probe),
             crate::schema::sentinel_findings::kind.eq(observed.kind),
             crate::schema::sentinel_findings::subject.eq(&observed.subject),
@@ -1004,34 +991,23 @@ async fn upsert_finding(
             crate::schema::sentinel_findings::mute_reason.eq(observed.mute_reason.as_ref()),
             crate::schema::sentinel_findings::runbook.eq(observed.runbook.as_ref()),
             crate::schema::sentinel_findings::evidence_json.eq(&observed.evidence_json),
-            crate::schema::sentinel_findings::first_seen.eq(observed.seen_at),
-            crate::schema::sentinel_findings::last_seen.eq(observed.seen_at),
             crate::schema::sentinel_findings::absent_sweeps.eq(absent),
             crate::schema::sentinel_findings::quiet_notified_at.eq(quiet_notified_at),
             crate::schema::sentinel_findings::updated_at.eq(updated_at),
+        )
+    };
+    diesel::insert_into(crate::schema::sentinel_findings::table)
+        .values((
+            crate::schema::sentinel_findings::fingerprint.eq(&observed.fingerprint),
+            crate::schema::sentinel_findings::first_seen.eq(observed.seen_at),
+            crate::schema::sentinel_findings::last_seen.eq(observed.seen_at),
+            written_either_way(),
         ))
         .on_conflict(crate::schema::sentinel_findings::fingerprint)
         .do_update()
         .set((
-            crate::schema::sentinel_findings::probe.eq(&observed.probe),
-            crate::schema::sentinel_findings::kind.eq(observed.kind),
-            crate::schema::sentinel_findings::subject.eq(&observed.subject),
-            crate::schema::sentinel_findings::severity.eq(observed.severity),
-            crate::schema::sentinel_findings::title.eq(&observed.title),
-            crate::schema::sentinel_findings::state.eq(observed.state),
-            crate::schema::sentinel_findings::issue_repo.eq(issue_repo),
-            crate::schema::sentinel_findings::issue_number.eq(issue_number),
-            crate::schema::sentinel_findings::issue_url.eq(issue_url),
-            crate::schema::sentinel_findings::issue_created_at.eq(issue_created_at),
-            crate::schema::sentinel_findings::issue_updated_at.eq(issue_updated_at),
-            crate::schema::sentinel_findings::hold_reason.eq(observed.hold_reason.as_ref()),
-            crate::schema::sentinel_findings::mute_reason.eq(observed.mute_reason.as_ref()),
-            crate::schema::sentinel_findings::runbook.eq(observed.runbook.as_ref()),
-            crate::schema::sentinel_findings::evidence_json.eq(&observed.evidence_json),
             crate::schema::sentinel_findings::last_seen.eq(monotonic_last_seen),
-            crate::schema::sentinel_findings::absent_sweeps.eq(absent),
-            crate::schema::sentinel_findings::quiet_notified_at.eq(quiet_notified_at),
-            crate::schema::sentinel_findings::updated_at.eq(updated_at),
+            written_either_way(),
         ))
         .returning(SentinelFinding::as_returning())
         .get_one(connection)
@@ -1220,27 +1196,21 @@ pub async fn mark_action_succeeded(
         completed_at,
     )
     .nullable();
-    diesel::update(
-        crate::schema::sentinel_actions::table.filter(
-            crate::schema::sentinel_actions::id.eq(id).and(
-                crate::schema::sentinel_actions::status
-                    .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
-            ),
+    update_action_in_status!(
+        connection,
+        id,
+        crate::types::sentinel::SentinelActionStatus::Enqueued,
+        (
+            crate::schema::sentinel_actions::status
+                .eq(crate::types::sentinel::SentinelActionStatus::Succeeded),
+            crate::schema::sentinel_actions::issue_repo.eq(Some(&issue.repo)),
+            crate::schema::sentinel_actions::issue_number.eq(Some(issue.number)),
+            crate::schema::sentinel_actions::issue_url.eq(Some(&issue.url)),
+            crate::schema::sentinel_actions::error_message
+                .eq(Option::<crate::types::NonEmptyText>::None),
+            crate::schema::sentinel_actions::completed_at.eq(monotonic_completed_at),
         ),
     )
-    .set((
-        crate::schema::sentinel_actions::status
-            .eq(crate::types::sentinel::SentinelActionStatus::Succeeded),
-        crate::schema::sentinel_actions::issue_repo.eq(Some(&issue.repo)),
-        crate::schema::sentinel_actions::issue_number.eq(Some(issue.number)),
-        crate::schema::sentinel_actions::issue_url.eq(Some(&issue.url)),
-        crate::schema::sentinel_actions::error_message
-            .eq(Option::<crate::types::NonEmptyText>::None),
-        crate::schema::sentinel_actions::completed_at.eq(monotonic_completed_at),
-    ))
-    .returning(SentinelAction::as_returning())
-    .get_at_most_one(connection)
-    .await
 }
 
 pub async fn record_action_error(
@@ -1252,41 +1222,90 @@ pub async fn record_action_error(
 ) -> Result<Option<SentinelAction>, crate::Error> {
     let message = crate::types::NonEmptyText::try_from(crate::queries::cut(error_text, 1024))
         .unwrap_or_else(|_| unreachable!("cut always produces non-empty text without NUL"));
-    let target = crate::schema::sentinel_actions::table.filter(
-        crate::schema::sentinel_actions::id.eq(id).and(
-            crate::schema::sentinel_actions::status
-                .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
-        ),
-    );
     if permanent {
         let monotonic_completed_at = crate::queries::sql_functions::greatest_timestamptz(
             crate::schema::sentinel_actions::created_at,
             now,
         )
         .nullable();
-        diesel::update(target)
-            .set((
+        update_action_in_status!(
+            connection,
+            id,
+            crate::types::sentinel::SentinelActionStatus::Enqueued,
+            (
                 crate::schema::sentinel_actions::status
                     .eq(crate::types::sentinel::SentinelActionStatus::Failed),
                 crate::schema::sentinel_actions::error_message.eq(Some(&message)),
                 crate::schema::sentinel_actions::completed_at.eq(monotonic_completed_at),
-            ))
-            .returning(SentinelAction::as_returning())
-            .get_at_most_one(connection)
-            .await
+            ),
+        )
     } else {
-        diesel::update(target)
-            .set((
+        update_action_in_status!(
+            connection,
+            id,
+            crate::types::sentinel::SentinelActionStatus::Enqueued,
+            (
                 crate::schema::sentinel_actions::status
                     .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
                 crate::schema::sentinel_actions::error_message.eq(Some(&message)),
                 crate::schema::sentinel_actions::completed_at
                     .eq(Option::<time::OffsetDateTime>::None),
-            ))
-            .returning(SentinelAction::as_returning())
-            .get_at_most_one(connection)
-            .await
+            ),
+        )
     }
+}
+
+fn state_unless_dismissed(
+    existing: &SentinelFinding,
+    next_state: crate::types::sentinel::SentinelFindingState,
+) -> crate::types::sentinel::SentinelFindingState {
+    match existing.state {
+        crate::types::sentinel::SentinelFindingState::Muted => {
+            crate::types::sentinel::SentinelFindingState::Muted
+        },
+        crate::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
+            crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
+        },
+        crate::types::sentinel::SentinelFindingState::Held
+        | crate::types::sentinel::SentinelFindingState::Open
+        | crate::types::sentinel::SentinelFindingState::Quiet
+        | crate::types::sentinel::SentinelFindingState::ClosedCompleted => next_state,
+    }
+}
+
+fn quiet_notified_at_for_open(
+    next_state: crate::types::sentinel::SentinelFindingState,
+    existing_quiet_notified_at: Option<time::OffsetDateTime>,
+) -> Option<time::OffsetDateTime> {
+    if next_state == crate::types::sentinel::SentinelFindingState::Open {
+        None
+    } else {
+        existing_quiet_notified_at
+    }
+}
+
+async fn update_github_finding_state(
+    connection: &mut crate::WriteConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+    next_state: crate::types::sentinel::SentinelFindingState,
+    quiet_notified_at: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+) -> Result<Option<SentinelFinding>, crate::Error> {
+    diesel::update(
+        crate::schema::sentinel_findings::table
+            .filter(crate::schema::sentinel_findings::fingerprint.eq(fingerprint)),
+    )
+    .set((
+        crate::schema::sentinel_findings::state.eq(next_state),
+        crate::schema::sentinel_findings::issue_updated_at.eq(Some(now)),
+        crate::schema::sentinel_findings::hold_reason
+            .eq(Option::<crate::types::NonEmptyText>::None),
+        crate::schema::sentinel_findings::quiet_notified_at.eq(quiet_notified_at),
+        crate::schema::sentinel_findings::updated_at.eq(now),
+    ))
+    .returning(SentinelFinding::as_returning())
+    .get_at_most_one(connection)
+    .await
 }
 
 pub async fn apply_github_open(
@@ -1301,26 +1320,9 @@ pub async fn apply_github_open(
     if existing.issue_repo.is_some() {
         return Ok(Some(existing));
     }
-    let next_state = match existing.state {
-        crate::types::sentinel::SentinelFindingState::Muted => {
-            crate::types::sentinel::SentinelFindingState::Muted
-        },
-        crate::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
-            crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
-        },
-        crate::types::sentinel::SentinelFindingState::Held
-        | crate::types::sentinel::SentinelFindingState::Open
-        | crate::types::sentinel::SentinelFindingState::Quiet
-        | crate::types::sentinel::SentinelFindingState::ClosedCompleted => {
-            crate::types::sentinel::SentinelFindingState::Open
-        },
-    };
-    let next_quiet_notified_at = if next_state == crate::types::sentinel::SentinelFindingState::Open
-    {
-        None
-    } else {
-        existing.quiet_notified_at
-    };
+    let next_state =
+        state_unless_dismissed(&existing, crate::types::sentinel::SentinelFindingState::Open);
+    let next_quiet_notified_at = quiet_notified_at_for_open(next_state, existing.quiet_notified_at);
     diesel::update(
         crate::schema::sentinel_findings::table
             .filter(crate::schema::sentinel_findings::fingerprint.eq(fingerprint)),
@@ -1374,41 +1376,11 @@ pub async fn apply_github_reopen(
     if existing.issue_repo.is_none() {
         return Ok(None);
     }
-    let next_state = match existing.state {
-        crate::types::sentinel::SentinelFindingState::Muted => {
-            crate::types::sentinel::SentinelFindingState::Muted
-        },
-        crate::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
-            crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
-        },
-        crate::types::sentinel::SentinelFindingState::Held
-        | crate::types::sentinel::SentinelFindingState::Open
-        | crate::types::sentinel::SentinelFindingState::Quiet
-        | crate::types::sentinel::SentinelFindingState::ClosedCompleted => {
-            crate::types::sentinel::SentinelFindingState::Open
-        },
-    };
-    let next_quiet_notified_at = if next_state == crate::types::sentinel::SentinelFindingState::Open
-    {
-        None
-    } else {
-        existing.quiet_notified_at
-    };
-    diesel::update(
-        crate::schema::sentinel_findings::table
-            .filter(crate::schema::sentinel_findings::fingerprint.eq(fingerprint)),
-    )
-    .set((
-        crate::schema::sentinel_findings::state.eq(next_state),
-        crate::schema::sentinel_findings::issue_updated_at.eq(Some(now)),
-        crate::schema::sentinel_findings::hold_reason
-            .eq(Option::<crate::types::NonEmptyText>::None),
-        crate::schema::sentinel_findings::quiet_notified_at.eq(next_quiet_notified_at),
-        crate::schema::sentinel_findings::updated_at.eq(now),
-    ))
-    .returning(SentinelFinding::as_returning())
-    .get_at_most_one(connection)
-    .await
+    let next_state =
+        state_unless_dismissed(&existing, crate::types::sentinel::SentinelFindingState::Open);
+    let next_quiet_notified_at = quiet_notified_at_for_open(next_state, existing.quiet_notified_at);
+    update_github_finding_state(connection, fingerprint, next_state, next_quiet_notified_at, now)
+        .await
 }
 
 pub async fn apply_github_quiet(
@@ -1427,39 +1399,13 @@ pub async fn apply_github_quiet(
         return apply_github_comment(connection, fingerprint, now).await;
     }
     let quiet_at = (*existing.absent_sweeps > 0).then_some(now);
-    let next_state = match existing.state {
-        crate::types::sentinel::SentinelFindingState::Muted => {
-            crate::types::sentinel::SentinelFindingState::Muted
-        },
-        crate::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
-            crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
-        },
-        crate::types::sentinel::SentinelFindingState::Held
-        | crate::types::sentinel::SentinelFindingState::Open
-        | crate::types::sentinel::SentinelFindingState::Quiet
-        | crate::types::sentinel::SentinelFindingState::ClosedCompleted => {
-            if closed {
-                crate::types::sentinel::SentinelFindingState::ClosedCompleted
-            } else {
-                crate::types::sentinel::SentinelFindingState::Quiet
-            }
-        },
+    let quieted_state = if closed {
+        crate::types::sentinel::SentinelFindingState::ClosedCompleted
+    } else {
+        crate::types::sentinel::SentinelFindingState::Quiet
     };
-    diesel::update(
-        crate::schema::sentinel_findings::table
-            .filter(crate::schema::sentinel_findings::fingerprint.eq(fingerprint)),
-    )
-    .set((
-        crate::schema::sentinel_findings::state.eq(next_state),
-        crate::schema::sentinel_findings::hold_reason
-            .eq(Option::<crate::types::NonEmptyText>::None),
-        crate::schema::sentinel_findings::quiet_notified_at.eq(quiet_at),
-        crate::schema::sentinel_findings::issue_updated_at.eq(Some(now)),
-        crate::schema::sentinel_findings::updated_at.eq(now),
-    ))
-    .returning(SentinelFinding::as_returning())
-    .get_at_most_one(connection)
-    .await
+    let next_state = state_unless_dismissed(&existing, quieted_state);
+    update_github_finding_state(connection, fingerprint, next_state, quiet_at, now).await
 }
 
 pub async fn mute_finding(
@@ -1845,6 +1791,618 @@ mod tests {
                 )
                 .await?;
                 assert!(second.is_none());
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn observed_finding(
+        fp: crate::types::sentinel::SentinelFingerprint,
+        state: crate::types::sentinel::SentinelFindingState,
+        seen_at: time::OffsetDateTime,
+    ) -> crate::queries::sentinel::UpsertObservedFinding {
+        crate::queries::sentinel::UpsertObservedFinding {
+            fingerprint: fp,
+            probe: probe("probe-a"),
+            kind: crate::types::sentinel::SentinelProbeKind::Alert,
+            subject: subject("garimpo"),
+            severity: crate::types::sentinel::SentinelSeverity::Warning,
+            title: title("alert firing"),
+            state,
+            issue: None,
+            hold_reason: None,
+            mute_reason: None,
+            runbook: None,
+            evidence_json: serde_json::json!({ "kind": "alert" }),
+            seen_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn github_writes_keep_dismissed_findings_and_move_the_others() {
+        let test_db = crate::testing::test_database().await;
+        let pool = crate::testing::pool(
+            test_db.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            crate::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let fp_held = fingerprint("1000000000000001");
+        let fp_muted = fingerprint("1000000000000002");
+        let fp_not_planned = fingerprint("1000000000000003");
+        let fp_missing = fingerprint("1000000000000004");
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+
+        Box::pin(crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| {
+                let mut held = observed_finding(
+                    fp_held.clone(),
+                    crate::types::sentinel::SentinelFindingState::Held,
+                    now,
+                );
+                held.hold_reason =
+                    Some(crate::types::NonEmptyText::try_from("budget".to_owned()).unwrap());
+                drop(crate::queries::sentinel::upsert_observed_finding(connection, &held).await?);
+
+                let mut muted = observed_finding(
+                    fp_muted.clone(),
+                    crate::types::sentinel::SentinelFindingState::Muted,
+                    now,
+                );
+                muted.mute_reason =
+                    Some(crate::types::NonEmptyText::try_from("known noise".to_owned()).unwrap());
+                drop(crate::queries::sentinel::upsert_observed_finding(connection, &muted).await?);
+
+                let mut not_planned = observed_finding(
+                    fp_not_planned.clone(),
+                    crate::types::sentinel::SentinelFindingState::ClosedNotPlanned,
+                    now,
+                );
+                not_planned.issue = Some(crate::queries::sentinel::IssueLink {
+                    reference: issue_ref(13),
+                    created_at: now,
+                    updated_at: now,
+                });
+                drop(
+                    crate::queries::sentinel::upsert_observed_finding(connection, &not_planned)
+                        .await?,
+                );
+
+                assert!(
+                    crate::queries::sentinel::apply_github_open(
+                        connection,
+                        &fp_missing,
+                        &issue_ref(1),
+                        now,
+                    )
+                    .await?
+                    .is_none()
+                );
+                assert!(
+                    crate::queries::sentinel::apply_github_quiet(
+                        connection,
+                        &fp_missing,
+                        false,
+                        now,
+                    )
+                    .await?
+                    .is_none()
+                );
+                assert!(
+                    crate::queries::sentinel::apply_github_quiet(connection, &fp_held, false, now)
+                        .await?
+                        .is_none()
+                );
+
+                let t_open = now + time::Duration::seconds(10);
+                let opened = crate::queries::sentinel::apply_github_open(
+                    connection,
+                    &fp_held,
+                    &issue_ref(11),
+                    t_open,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(opened.state, crate::types::sentinel::SentinelFindingState::Open);
+                assert_eq!(opened.issue_number, Some(issue_ref(11).number));
+                assert!(opened.hold_reason.is_none());
+                assert!(opened.quiet_notified_at.is_none());
+                assert_eq!(opened.updated_at, t_open);
+
+                let second_open = crate::queries::sentinel::apply_github_open(
+                    connection,
+                    &fp_held,
+                    &issue_ref(99),
+                    now + time::Duration::seconds(20),
+                )
+                .await?
+                .unwrap();
+                assert_eq!(second_open, opened);
+
+                let muted_opened = crate::queries::sentinel::apply_github_open(
+                    connection,
+                    &fp_muted,
+                    &issue_ref(12),
+                    t_open,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(muted_opened.state, crate::types::sentinel::SentinelFindingState::Muted);
+                assert_eq!(muted_opened.issue_number, Some(issue_ref(12).number));
+
+                let not_planned_opened = crate::queries::sentinel::apply_github_open(
+                    connection,
+                    &fp_not_planned,
+                    &issue_ref(98),
+                    t_open,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(
+                    not_planned_opened.state,
+                    crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
+                );
+                assert_eq!(not_planned_opened.issue_number, Some(issue_ref(13).number));
+
+                let t_comment = now + time::Duration::seconds(30);
+                let commented = crate::queries::sentinel::apply_github_quiet(
+                    connection, &fp_held, false, t_comment,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(commented.state, crate::types::sentinel::SentinelFindingState::Open);
+                assert!(commented.quiet_notified_at.is_none());
+                assert_eq!(commented.issue_updated_at, Some(t_comment));
+                assert_eq!(commented.updated_at, t_comment);
+
+                let bumped = crate::queries::sentinel::increment_absent_sweeps(
+                    connection,
+                    &[],
+                    &[],
+                    now + time::Duration::minutes(1),
+                    crate::queries::sentinel::StopsAt {
+                        sweeps_missed: std::num::NonZeroU16::MIN,
+                        last_seen: now - time::Duration::SECOND,
+                    },
+                )
+                .await?;
+                assert_eq!(bumped, 1);
+
+                let t_quiet = now + time::Duration::seconds(40);
+                let quieted = crate::queries::sentinel::apply_github_quiet(
+                    connection, &fp_held, false, t_quiet,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(quieted.state, crate::types::sentinel::SentinelFindingState::Quiet);
+                assert_eq!(quieted.quiet_notified_at, Some(t_quiet));
+                assert_eq!(quieted.issue_updated_at, Some(t_quiet));
+
+                let t_closed = now + time::Duration::seconds(50);
+                let closed = crate::queries::sentinel::apply_github_quiet(
+                    connection, &fp_held, true, t_closed,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(
+                    closed.state,
+                    crate::types::sentinel::SentinelFindingState::ClosedCompleted
+                );
+                assert_eq!(closed.quiet_notified_at, Some(t_closed));
+
+                let t_reopened = now + time::Duration::seconds(60);
+                let reopened =
+                    crate::queries::sentinel::apply_github_reopen(connection, &fp_held, t_reopened)
+                        .await?
+                        .unwrap();
+                assert_eq!(reopened.state, crate::types::sentinel::SentinelFindingState::Open);
+                assert!(reopened.quiet_notified_at.is_none());
+                assert_eq!(reopened.issue_updated_at, Some(t_reopened));
+                assert_eq!(reopened.updated_at, t_reopened);
+
+                let muted_closed = crate::queries::sentinel::apply_github_quiet(
+                    connection, &fp_muted, true, t_closed,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(muted_closed.state, crate::types::sentinel::SentinelFindingState::Muted);
+
+                let not_planned_closed = crate::queries::sentinel::apply_github_quiet(
+                    connection,
+                    &fp_not_planned,
+                    true,
+                    t_closed,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(
+                    not_planned_closed.state,
+                    crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
+                );
+                assert!(not_planned_closed.quiet_notified_at.is_none());
+
+                let not_planned_reopened = crate::queries::sentinel::apply_github_reopen(
+                    connection,
+                    &fp_not_planned,
+                    t_reopened,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(
+                    not_planned_reopened.state,
+                    crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
+                );
+                Ok(())
+            }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn upsert_finding_conflict_updates_shared_columns_and_keeps_last_seen_monotonic() {
+        let test_db = crate::testing::test_database().await;
+        let pool = crate::testing::pool(
+            test_db.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            crate::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let fp = fingerprint("2000000000000001");
+        let t1 = time::OffsetDateTime::from_unix_timestamp(1_800_000_100).unwrap();
+        let t0 = t1 - time::Duration::seconds(30);
+        let t2 = t1 + time::Duration::seconds(60);
+
+        Box::pin(crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| {
+                let mut initial = observed_finding(
+                    fp.clone(),
+                    crate::types::sentinel::SentinelFindingState::Held,
+                    t1,
+                );
+                initial.hold_reason =
+                    Some(crate::types::NonEmptyText::try_from("budget".to_owned()).unwrap());
+                let inserted =
+                    crate::queries::sentinel::upsert_observed_finding(connection, &initial).await?;
+                assert_eq!(inserted.first_seen, t1);
+                assert_eq!(inserted.last_seen, t1);
+                assert_eq!(inserted.hold_reason, initial.hold_reason);
+                assert_eq!(*inserted.absent_sweeps, 0);
+
+                let updated_input = crate::queries::sentinel::UpsertObservedFinding {
+                    fingerprint: fp.clone(),
+                    probe: probe("probe-b"),
+                    kind: crate::types::sentinel::SentinelProbeKind::Metric,
+                    subject: subject("worker"),
+                    severity: crate::types::sentinel::SentinelSeverity::Critical,
+                    title: title("queue backed up"),
+                    state: crate::types::sentinel::SentinelFindingState::Open,
+                    issue: Some(crate::queries::sentinel::IssueLink {
+                        reference: issue_ref(42),
+                        created_at: t0,
+                        updated_at: t1,
+                    }),
+                    hold_reason: None,
+                    mute_reason: None,
+                    runbook: Some(
+                        crate::types::NonEmptyText::try_from("https://runbook.example".to_owned())
+                            .unwrap(),
+                    ),
+                    evidence_json: serde_json::json!({ "depth": 99 }),
+                    seen_at: t0,
+                };
+                let updated =
+                    crate::queries::sentinel::upsert_observed_finding(connection, &updated_input)
+                        .await?;
+                assert_eq!(updated.first_seen, t1);
+                assert_eq!(updated.last_seen, t1);
+                assert_eq!(updated.probe, probe("probe-b"));
+                assert_eq!(updated.kind, crate::types::sentinel::SentinelProbeKind::Metric);
+                assert_eq!(updated.subject, subject("worker"));
+                assert_eq!(updated.severity, crate::types::sentinel::SentinelSeverity::Critical);
+                assert_eq!(updated.title, title("queue backed up"));
+                assert_eq!(updated.state, crate::types::sentinel::SentinelFindingState::Open);
+                assert_eq!(updated.issue_link(), updated_input.issue);
+                assert!(updated.hold_reason.is_none());
+                assert!(updated.mute_reason.is_none());
+                assert_eq!(updated.runbook, updated_input.runbook);
+                assert_eq!(updated.evidence_json, serde_json::json!({ "depth": 99 }));
+                assert_eq!(*updated.absent_sweeps, 0);
+
+                let mut newer = updated_input;
+                newer.seen_at = t2;
+                let resolved = crate::queries::sentinel::upsert_resolved_finding(
+                    connection,
+                    &newer,
+                    Some(&updated),
+                )
+                .await?;
+                assert_eq!(resolved.first_seen, t1);
+                assert_eq!(resolved.last_seen, t2);
+                assert_eq!(*resolved.absent_sweeps, 1);
+                assert!(resolved.quiet_notified_at.is_none());
+
+                let quieted =
+                    crate::queries::sentinel::apply_github_quiet(connection, &fp, false, t2)
+                        .await?
+                        .unwrap();
+                assert_eq!(quieted.quiet_notified_at, Some(t2));
+                let mut muted = newer;
+                muted.state = crate::types::sentinel::SentinelFindingState::Muted;
+                muted.mute_reason =
+                    Some(crate::types::NonEmptyText::try_from("known noise".to_owned()).unwrap());
+                let resolved_again = crate::queries::sentinel::upsert_resolved_finding(
+                    connection,
+                    &muted,
+                    Some(&quieted),
+                )
+                .await?;
+                assert_eq!(resolved_again.state, muted.state);
+                assert_eq!(resolved_again.mute_reason, muted.mute_reason);
+                assert_eq!(resolved_again.quiet_notified_at, Some(t2));
+                let observed_again =
+                    crate::queries::sentinel::upsert_observed_finding(connection, &muted).await?;
+                assert_eq!(*observed_again.absent_sweeps, 0);
+                assert!(observed_again.quiet_notified_at.is_none());
+                Ok(())
+            }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_suggestion_queries_suggestion_updates_and_action_errors() {
+        let test_db = crate::testing::test_database().await;
+        let pool = crate::testing::pool(
+            test_db.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            crate::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let fp_a = fingerprint("3000000000000001");
+        let fp_b = fingerprint("3000000000000002");
+        let fp_c = fingerprint("3000000000000003");
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+
+        let (open_suggestion_id, comment_suggestion_id, enqueued_action_id) = crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| {
+                for fp in [&fp_a, &fp_b, &fp_c] {
+                    let row = observed_finding(
+                        fp.clone(),
+                        crate::types::sentinel::SentinelFindingState::Held,
+                        now,
+                    );
+                    drop(
+                        crate::queries::sentinel::upsert_observed_finding(connection, &row).await?,
+                    );
+                }
+
+                let open_suggestion = crate::queries::sentinel::insert_action(
+                    connection,
+                    &crate::queries::sentinel::NewSentinelAction {
+                        fingerprint: fp_a.clone(),
+                        kind: crate::types::sentinel::SentinelActionKind::Open,
+                        status: crate::types::sentinel::SentinelActionStatus::Suggested,
+                        reason: None,
+                        issue: None,
+                        payload_json: Some(serde_json::json!({ "v": 1 })),
+                        grade: None,
+                        explained: false,
+                        created_at: now,
+                        completed_at: None,
+                    },
+                )
+                .await?;
+
+                let comment_suggestion = crate::queries::sentinel::insert_action(
+                    connection,
+                    &crate::queries::sentinel::NewSentinelAction {
+                        fingerprint: fp_b.clone(),
+                        kind: crate::types::sentinel::SentinelActionKind::Comment,
+                        status: crate::types::sentinel::SentinelActionStatus::Suggested,
+                        reason: None,
+                        issue: None,
+                        payload_json: Some(serde_json::json!({ "v": 1 })),
+                        grade: None,
+                        explained: false,
+                        created_at: now + time::Duration::seconds(1),
+                        completed_at: None,
+                    },
+                )
+                .await?;
+
+                drop(
+                    crate::queries::sentinel::insert_action(
+                        connection,
+                        &crate::queries::sentinel::NewSentinelAction {
+                            fingerprint: fp_c.clone(),
+                            kind: crate::types::sentinel::SentinelActionKind::Quiet,
+                            status: crate::types::sentinel::SentinelActionStatus::Withdrawn,
+                            reason: Some(
+                                crate::types::NonEmptyText::try_from("superseded".to_owned())
+                                    .unwrap(),
+                            ),
+                            issue: None,
+                            payload_json: Some(serde_json::json!({ "v": 1 })),
+                            grade: None,
+                            explained: false,
+                            created_at: now + time::Duration::seconds(2),
+                            completed_at: Some(now + time::Duration::seconds(3)),
+                        },
+                    )
+                    .await?,
+                );
+
+                let enqueued_action = crate::queries::sentinel::insert_action(
+                    connection,
+                    &crate::queries::sentinel::NewSentinelAction {
+                        fingerprint: fp_c.clone(),
+                        kind: crate::types::sentinel::SentinelActionKind::Open,
+                        status: crate::types::sentinel::SentinelActionStatus::Enqueued,
+                        reason: None,
+                        issue: None,
+                        payload_json: Some(serde_json::json!({ "op": "open" })),
+                        grade: None,
+                        explained: false,
+                        created_at: now + time::Duration::seconds(30),
+                        completed_at: None,
+                    },
+                )
+                .await?;
+
+                Ok((open_suggestion.id, comment_suggestion.id, enqueued_action.id))
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (waiting, kinds, subset, suggested_page) = crate::within(
+            crate::Budget::of(1),
+            pool.read(async |connection| {
+                let waiting =
+                    crate::queries::sentinel::list_waiting_suggestions(connection).await?;
+                let kinds = crate::queries::sentinel::list_waiting_kinds(connection).await?;
+                let subset = crate::queries::sentinel::waiting_suggestions_for(
+                    connection,
+                    &[fp_b.clone(), fp_c.clone()],
+                )
+                .await?;
+                let page = crate::queries::sentinel::list_findings(
+                    connection,
+                    &crate::queries::sentinel::ListFindingsFilter {
+                        suggested_only: true,
+                        ..crate::queries::sentinel::ListFindingsFilter::default()
+                    },
+                    std::num::NonZeroU16::new(10).unwrap(),
+                )
+                .await?;
+                Ok((waiting, kinds, subset, page))
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(waiting.len(), 2);
+        assert_eq!(waiting[0].id, open_suggestion_id);
+        assert_eq!(waiting[1].id, comment_suggestion_id);
+        assert_eq!(kinds.len(), 2);
+        assert_eq!(kinds[0].id, open_suggestion_id);
+        assert_eq!(kinds[0].kind, crate::types::sentinel::SentinelActionKind::Open);
+        assert_eq!(kinds[1].id, comment_suggestion_id);
+        assert_eq!(kinds[1].kind, crate::types::sentinel::SentinelActionKind::Comment);
+        assert_eq!(subset.len(), 1);
+        assert_eq!(subset[0].id, comment_suggestion_id);
+        assert_eq!(suggested_page.findings.len(), 2);
+        assert!(suggested_page.findings.iter().all(|row| row.fingerprint != fp_c));
+
+        crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| {
+                let refreshed = crate::queries::sentinel::refresh_suggestion(
+                    connection,
+                    open_suggestion_id,
+                    &serde_json::json!({ "v": 2 }),
+                    Some(&issue_ref(5)),
+                )
+                .await?
+                .unwrap();
+                assert_eq!(
+                    refreshed.status,
+                    crate::types::sentinel::SentinelActionStatus::Suggested
+                );
+                assert_eq!(refreshed.payload_json, Some(serde_json::json!({ "v": 2 })));
+                assert_eq!(refreshed.issue_number, Some(issue_ref(5).number));
+
+                let queued = crate::queries::sentinel::queue_suggestion(
+                    connection,
+                    open_suggestion_id,
+                    &serde_json::json!({ "v": 3 }),
+                )
+                .await?
+                .unwrap();
+                assert_eq!(queued.status, crate::types::sentinel::SentinelActionStatus::Enqueued);
+                assert_eq!(queued.payload_json, Some(serde_json::json!({ "v": 3 })));
+                assert!(
+                    crate::queries::sentinel::queue_suggestion(
+                        connection,
+                        open_suggestion_id,
+                        &serde_json::json!({ "v": 4 }),
+                    )
+                    .await?
+                    .is_none()
+                );
+
+                let withdraw_reason =
+                    crate::types::NonEmptyText::try_from("resolved".to_owned()).unwrap();
+                let withdrawn = crate::queries::sentinel::withdraw_suggestion(
+                    connection,
+                    comment_suggestion_id,
+                    &withdraw_reason,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(
+                    withdrawn.status,
+                    crate::types::sentinel::SentinelActionStatus::Withdrawn
+                );
+                assert_eq!(withdrawn.reason.as_ref(), Some(&withdraw_reason));
+                assert!(withdrawn.completed_at.unwrap() >= withdrawn.created_at);
+                assert!(
+                    crate::queries::sentinel::withdraw_suggestion(
+                        connection,
+                        comment_suggestion_id,
+                        &withdraw_reason,
+                    )
+                    .await?
+                    .is_none()
+                );
+
+                let retryable = crate::queries::sentinel::record_action_error(
+                    connection,
+                    enqueued_action_id,
+                    "temporary failure",
+                    false,
+                    now + time::Duration::seconds(35),
+                )
+                .await?
+                .unwrap();
+                assert_eq!(
+                    retryable.status,
+                    crate::types::sentinel::SentinelActionStatus::Enqueued
+                );
+                assert_eq!(retryable.error_message.as_deref(), Some("temporary failure"));
+                assert!(retryable.completed_at.is_none());
+
+                let permanent = crate::queries::sentinel::record_action_error(
+                    connection,
+                    enqueued_action_id,
+                    "permanent failure",
+                    true,
+                    now,
+                )
+                .await?
+                .unwrap();
+                assert_eq!(permanent.status, crate::types::sentinel::SentinelActionStatus::Failed);
+                assert_eq!(permanent.error_message.as_deref(), Some("permanent failure"));
+                assert_eq!(permanent.completed_at, Some(permanent.created_at));
+
+                assert!(
+                    crate::queries::sentinel::record_action_error(
+                        connection,
+                        enqueued_action_id,
+                        "after permanent",
+                        false,
+                        now + time::Duration::seconds(60),
+                    )
+                    .await?
+                    .is_none()
+                );
                 Ok(())
             }),
         )

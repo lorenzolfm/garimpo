@@ -10,6 +10,7 @@ function runStreamClient(): RunStreamClient {
     watchRun: (request) => client.watchRun(request),
     streamJobLogs: (request) => client.streamJobLogs(request),
     getJobTestTimings: (request) => unary(client, client.getJobTestTimings, request),
+    listRunAnnotations: (request) => unary(client, client.listRunAnnotations, request),
   };
 }
 
