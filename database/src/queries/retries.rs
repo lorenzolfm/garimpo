@@ -164,17 +164,19 @@ pub(super) const fn retries_on(cause: crate::types::FailureCause) -> bool {
     }
 }
 
-fn may_run_again(attempt: &FailedAttempt<'_>) -> bool {
-    if attempt.kind != crate::types::JobKind::Step
-        || attempt.state == crate::types::JobState::Leased
-    {
+pub(super) fn may_run_again(
+    kind: crate::types::JobKind,
+    spec_json: &serde_json::Value,
+    state: crate::types::JobState,
+) -> bool {
+    if kind != crate::types::JobKind::Step || state == crate::types::JobState::Leased {
         return true;
     }
-    match attempt.spec_json.get(SAFE_TO_RETRY_KEY).and_then(serde_json::Value::as_bool) {
+    match spec_json.get(SAFE_TO_RETRY_KEY).and_then(serde_json::Value::as_bool) {
         Some(safe) => safe,
         None => {
-            attempt.spec_json.get("retries").is_some()
-                || !crate::queries::ci_runs::is_ci_toml_deploy_step(attempt.kind, attempt.spec_json)
+            spec_json.get("retries").is_some()
+                || !crate::queries::ci_runs::is_ci_toml_deploy_step(kind, spec_json)
         },
     }
 }
@@ -191,7 +193,7 @@ pub(super) fn decide(attempt: &FailedAttempt<'_>, budget: &mut Budget) -> Decisi
     if used == PER_JOB_MAX {
         return Decision::No(None);
     }
-    if !may_run_again(attempt) {
+    if !may_run_again(attempt.kind, attempt.spec_json, attempt.state) {
         return Decision::No(Some(Refusal::SideEffects));
     }
     if let Err(refusal) = budget.take() {

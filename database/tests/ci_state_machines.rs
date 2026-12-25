@@ -8604,6 +8604,7 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
         let spec = serde_json::json!({"retries": 1, "safe_to_retry": safe});
         assert_eq!(ci_step("build", vec![], 2, spec)?.valid_step_policy(), valid);
         let spec = serde_json::json!({"safe_to_retry": safe});
+        assert_eq!(ci_step("build", vec![], 2, spec.clone())?.valid_step_policy(), valid);
         assert!(ci_step("build", vec![], 1, spec)?.valid_step_policy());
     }
     let mut job = ci_step("build", vec![], 1, serde_json::json!({"allow_failure":true}))?;
@@ -14187,6 +14188,23 @@ async fn attempt_job(
     Ok(finish_step(pool, worker_id, &lease, completion).await?)
 }
 
+async fn give_back(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    lease: &database::queries::ci_runs::LeasedJob,
+) -> Result<database::queries::ci_runs::ReleaseLeaseOutcome, database::Error> {
+    pool.write(async |connection| {
+        database::queries::ci_runs::release_lease(
+            connection,
+            worker_id,
+            lease.job.id,
+            lease.lease_id,
+        )
+        .await
+    })
+    .await
+}
+
 fn retried(
     outcome: database::queries::ci_runs::CompleteJobOutcome,
 ) -> Result<database::queries::retries::RetriedAttempt, Box<dyn std::error::Error>> {
@@ -14305,6 +14323,31 @@ async fn a_retry_stays_on_the_worker_that_failed_when_no_other_takes_it()
     setup.advance(std::time::Duration::from_secs(5 * 60 - 1));
     assert!(next_lease(pool, failing.id).await?.is_none());
     setup.advance(std::time::Duration::from_secs(1));
+    assert!(next_lease(pool, failing.id).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_that_gives_a_retry_back_doesnt_keep_it_longer_from_the_one_that_failed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (failing, _) = pair_named_worker(pool, "failing", vec!["nix".into()], 2).await?;
+    let (other, _) = pair_named_worker(pool, "other", vec!["nix".into()], 2).await?;
+    let step = ci_step("a", vec![], 1, serde_json::json!({}))?;
+    create_run_with_jobs(pool, project.id, 1, vec![step]).await?;
+    retried(attempt_job(pool, failing.id, infra_failed()?).await?)?;
+
+    setup.advance(std::time::Duration::from_mins(4));
+    let lease = next_lease(pool, other.id).await?.expect("the other worker takes the retry");
+    let given_back = give_back(pool, other.id, &lease).await?;
+    assert!(
+        matches!(given_back, database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }),
+        "{given_back:?}"
+    );
+    assert!(next_lease(pool, failing.id).await?.is_none());
+    setup.advance(std::time::Duration::from_mins(1));
     assert!(next_lease(pool, failing.id).await?.is_some());
     Ok(())
 }
@@ -14437,8 +14480,15 @@ async fn only_infrastructure_and_network_failures_are_retried()
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AttemptEnd {
+    InfraFailed,
+    LeaseLost,
+    GivenBack,
+}
+
 #[tokio::test]
-async fn a_step_that_may_have_side_effects_is_retried_only_if_it_had_not_started()
+async fn a_step_that_may_have_side_effects_runs_again_only_if_it_had_not_started()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
     let pool = &setup.database;
@@ -14463,9 +14513,9 @@ async fn a_step_that_may_have_side_effects_is_retried_only_if_it_had_not_started
     for (spec, safe) in cases {
         let worker = if spec.get("secrets").is_some() { &deployer } else { &builder };
         for started in [true, false] {
-            for lost in [true, false] {
+            for end in [AttemptEnd::InfraFailed, AttemptEnd::LeaseLost, AttemptEnd::GivenBack] {
                 seed += 1;
-                let case = format!("{spec} started={started} lost={lost}");
+                let case = format!("{spec} started={started} end={end:?}");
                 let attempts = 1 + i16::from(spec.get("retries").is_some());
                 let step = ci_step("deploy", vec![], attempts, spec.clone())?;
                 let run = create_run_with_jobs(pool, project.id, seed, vec![step]).await?;
@@ -14475,21 +14525,27 @@ async fn a_step_that_may_have_side_effects_is_retried_only_if_it_had_not_started
                     lease_ready_job(pool, worker.id, ttl).await?
                 };
                 assert_eq!(lease.run.id, run.run.id, "{case}");
-                if lost {
-                    setup.advance(std::time::Duration::from_secs(31));
-                    let batch = std::num::NonZeroU16::new(1).unwrap();
-                    let expired = pool
-                        .write(async |connection| {
-                            database::queries::ci_runs::expire_stale_leases_detailed(
-                                connection, batch,
-                            )
-                            .await
-                        })
-                        .await?;
-                    assert_eq!(expired.total(), 1, "{case}");
-                    assert_eq!(expired.retried.len(), usize::from(safe || !started), "{case}");
-                } else {
-                    let _ = finish_step(pool, worker.id, &lease, infra_failed()?).await?;
+                match end {
+                    AttemptEnd::InfraFailed => {
+                        let _ = finish_step(pool, worker.id, &lease, infra_failed()?).await?;
+                    },
+                    AttemptEnd::LeaseLost => {
+                        setup.advance(std::time::Duration::from_secs(31));
+                        let batch = std::num::NonZeroU16::new(1).unwrap();
+                        let expired = pool
+                            .write(async |connection| {
+                                database::queries::ci_runs::expire_stale_leases_detailed(
+                                    connection, batch,
+                                )
+                                .await
+                            })
+                            .await?;
+                        assert_eq!(expired.total(), 1, "{case}");
+                        assert_eq!(expired.retried.len(), usize::from(safe || !started), "{case}");
+                    },
+                    AttemptEnd::GivenBack => {
+                        let _ = give_back(pool, worker.id, &lease).await?;
+                    },
                 }
                 let job = read_run(pool, run.run.id).await?.jobs.remove(0);
                 if safe || !started {
@@ -14515,7 +14571,11 @@ async fn a_step_that_may_have_side_effects_is_retried_only_if_it_had_not_started
                     );
                     let summary = summary_of(&job)?;
                     assert!(summary.ends_with(&format!("\n\n{note}")), "{case}: {summary}");
-                    assert_eq!(job.ended_by_lost_lease(), lost, "{case}");
+                    assert_eq!(
+                        job.ended_by_lost_lease(),
+                        matches!(end, AttemptEnd::LeaseLost),
+                        "{case}"
+                    );
                 }
             }
         }

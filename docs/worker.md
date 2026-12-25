@@ -318,14 +318,18 @@ can fix:
 | `code`, `dependency`, `deploy`, `timeout`, `unknown` | None |
 
 The two retries are for the job, whatever the mix of causes and lost leases. They don't need any
-setting, and add to `retries` or `max_attempts` of a step only when those leave no attempt. A step
-with `retries` or `max_attempts` still uses its other attempts for any cause, with its own waits.
-Fuzz and mutation runs get no automatic retries.
+setting. After a lost lease, they add to `retries` or `max_attempts` of a step. After any other
+failure, they add to them only when those leave no attempt. A step with `retries` or `max_attempts`
+still uses its other attempts for any cause, with its own waits. Fuzz and mutation runs get no
+automatic retries.
 
 **Steps with side effects.** A step that had already started runs again only if that is safe. A step
 without `secrets` is safe unless it says `safe_to_retry = false`. A step with `secrets`, like a
 deploy, isn't safe unless it says `safe_to_retry = true` or sets `retries`. A step whose worker was
 lost before it started always runs again. The [README](../README.md) has the setting.
+
+A worker that shuts down, or stops a job to free its machine, gives the job back. The job then runs
+again without using a retry. A step that had started and isn't safe ends as `worker_lost` instead.
 
 **Budget.** A run gets at most 20 automatic retries, and a project at most 60 in one hour, so a
 broken worker or service doesn't fill the queue. After that, a job fails as usual.

@@ -19,9 +19,19 @@ CREATE INDEX job_retries_automatic_by_time ON job_retries (retried_at) WHERE kin
 ALTER TABLE jobs
   ADD COLUMN automatic_retries positive_smallint,
   ADD COLUMN avoid_worker_id BIGINT REFERENCES workers (id),
-  ADD CONSTRAINT jobs_automatic_retries CHECK (automatic_retries <= 2),
+  ADD COLUMN avoid_worker_until TIMESTAMPTZ,
+  ADD CONSTRAINT jobs_automatic_retries CHECK (
+    automatic_retries IS NULL OR (
+      automatic_retries <= 2 AND automatic_retries <= attempt
+      AND kind NOT IN ('fuzz', 'mutation')
+    )
+  ),
   ADD CONSTRAINT jobs_avoid_worker CHECK (
-    avoid_worker_id IS NULL OR automatic_retries IS NOT NULL
+    CASE
+      WHEN avoid_worker_id IS NULL THEN avoid_worker_until IS NULL
+      ELSE automatic_retries IS NOT NULL
+        AND avoid_worker_until IS NOT NULL AND isfinite(avoid_worker_until)
+    END
   ),
   DROP CONSTRAINT jobs_retry_at,
   ADD CONSTRAINT jobs_retry_at CHECK (

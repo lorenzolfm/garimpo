@@ -20,6 +20,7 @@ ALTER TABLE jobs
   ),
   DROP CONSTRAINT jobs_avoid_worker,
   DROP CONSTRAINT jobs_automatic_retries,
+  DROP COLUMN avoid_worker_until,
   DROP COLUMN avoid_worker_id,
   DROP COLUMN automatic_retries;
 

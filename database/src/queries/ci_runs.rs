@@ -2431,9 +2431,11 @@ fn decide_lease_release(
             });
         }
     }
-    let summary_markdown = lost_lease_summary(&next_lost);
-    let summary_markdown =
-        refusal.map_or(summary_markdown.clone(), |refusal| refusal.add_to(Some(&summary_markdown)));
+    let lost_summary = lost_lease_summary(&next_lost);
+    let summary_markdown = match refusal {
+        None => lost_summary,
+        Some(refusal) => refusal.add_to(Some(&lost_summary)),
+    };
     LeaseRelease::Lose(LeaseLoss { lost_on_workers: Some(next_lost), summary_markdown })
 }
 
@@ -2462,6 +2464,13 @@ async fn requeue_run_job_leases(
         JobCase::<diesel::dsl::SqlTypeOf<crate::schema::jobs::avoid_worker_id>, _>::from_entries(
             requeues.iter().map(|(id, requeue)| (*id, requeue.avoided_worker())),
         );
+    let avoid_until = now.get() + crate::queries::retries::AVOID_WORKER_FOR;
+    let avoid_worker_until = JobCase::<
+        diesel::dsl::SqlTypeOf<crate::schema::jobs::avoid_worker_until>,
+        _,
+    >::from_entries(
+        requeues.iter().map(|(id, requeue)| (*id, requeue.avoided_worker().map(|_| avoid_until))),
+    );
     let rows: Vec<JobRow> = diesel::update(
         crate::schema::jobs::table
             .filter(crate::schema::jobs::run_id.eq(run_id))
@@ -2474,6 +2483,7 @@ async fn requeue_run_job_leases(
         crate::schema::jobs::lost_on_workers.eq(lost_on_workers),
         crate::schema::jobs::automatic_retries.eq(automatic_retries),
         crate::schema::jobs::avoid_worker_id.eq(avoid_worker_id),
+        crate::schema::jobs::avoid_worker_until.eq(avoid_worker_until),
     ))
     .returning(JobRow::as_select())
     .get_exact(connection, expected_count)
@@ -4461,7 +4471,7 @@ async fn find_eligible_jobs(
                 .is_distinct_from(crate::schema::workers::id.nullable()),
         );
     let other_worker = available().filter(crate::schema::workers::id.ne(worker_id));
-    let avoided_until = connection.now().get() - crate::queries::retries::AVOID_WORKER_FOR;
+    let avoided_no_longer = || crate::schema::jobs::avoid_worker_until.le(connection.now().get());
     let rooted_runs_limit = |trigger_event, priority| {
         nix_rooted_runs_limit_sql(trigger_event, priority).into_sql::<diesel::sql_types::Integer>()
     };
@@ -4522,17 +4532,15 @@ async fn find_eligible_jobs(
                 .fallback
                 .is_some()
                 .into_sql::<diesel::sql_types::Bool>()
-                .or(crate::schema::jobs::lost_on_workers.is_null().and(
-                    crate::schema::jobs::avoid_worker_id
-                        .is_null()
-                        .or(crate::schema::jobs::updated_at.le(avoided_until)),
-                ))
+                .or(crate::schema::jobs::lost_on_workers
+                    .is_null()
+                    .and(crate::schema::jobs::avoid_worker_id.is_null().or(avoided_no_longer())))
                 .or(diesel::dsl::not(diesel::dsl::exists(matching_fallback))),
         )
         .filter(
             crate::schema::jobs::avoid_worker_id
                 .is_distinct_from(Some(worker_id))
-                .or(crate::schema::jobs::updated_at.le(avoided_until))
+                .or(avoided_no_longer())
                 .or(diesel::dsl::not(diesel::dsl::exists(other_worker))),
         );
     let rows = match queue {
@@ -6207,6 +6215,8 @@ pub enum CompleteJobOutcome {
 const DEFAULT_INFRA_FAILURE_SUMMARY: &str =
     "Infrastructure failure: worker could not complete job.";
 
+const GIVEN_BACK_SUMMARY: &str = "The worker stopped this step before it ended.";
+
 fn is_ci_toml_step(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> bool {
     kind == crate::types::JobKind::Step
         && spec_json.get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
@@ -6442,6 +6452,9 @@ async fn try_requeue_job(
         crate::schema::jobs::max_attempts.eq(requeue.max_attempts),
         crate::schema::jobs::automatic_retries.eq(requeue.automatic_retries),
         crate::schema::jobs::avoid_worker_id.eq(requeue.avoid_worker_id),
+        crate::schema::jobs::avoid_worker_until.eq(requeue
+            .avoid_worker_id
+            .map(|_| now.get() + crate::queries::retries::AVOID_WORKER_FOR)),
         crate::schema::jobs::retry_at.eq(requeue.delay.map(|delay| now.get() + delay)),
     ))
     .returning(JobRow::as_select())
@@ -7065,7 +7078,18 @@ pub async fn release_lease_with_gate(
         !is_shed || mode == ReleaseLeaseMode::ConsumeAttempt,
         "a shed job names no other reason for its release"
     );
-    let requeue_plan = if active.lifecycle.state() == crate::types::JobState::Stopping {
+    let state = active.lifecycle.state();
+    let stopping = state == crate::types::JobState::Stopping;
+    let refusal = (!stopping
+        && mode == ReleaseLeaseMode::ConsumeAttempt
+        && *active.attempt == active.max_attempts.get()
+        && !crate::queries::retries::may_run_again(
+            active.kind,
+            active.spec_json.as_value(),
+            state,
+        ))
+    .then_some(crate::queries::retries::Refusal::SideEffects);
+    let requeue_plan = if stopping || refusal.is_some() {
         None
     } else {
         match mode {
@@ -7133,11 +7157,18 @@ pub async fn release_lease_with_gate(
         Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run) })
     } else {
         assert!(
-            active.lifecycle.state() == crate::types::JobState::Stopping
+            stopping
+                || refusal.is_some()
                 || (mode == ReleaseLeaseMode::ConsumeAttempt
                     && *active.attempt == crate::types::ci::JOB_MAX_ATTEMPTS_MAX),
-            "release_lease may only mark worker_lost when stopping or consuming at the cap",
+            "release_lease may only mark worker_lost when stopping, unsafe to run again or \
+             consuming at the cap",
         );
+        let summary_markdown = refusal.map(|refusal| {
+            let given_back = crate::types::SummaryMarkdown::try_from(GIVEN_BACK_SUMMARY.to_owned())
+                .unwrap_or_else(|_| unreachable!("static given back summary is valid"));
+            refusal.add_to(Some(&given_back))
+        });
         let lost_target = crate::schema::jobs::table
             .filter(crate::schema::jobs::id.eq(job_id))
             .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
@@ -7152,6 +7183,9 @@ pub async fn release_lease_with_gate(
                 crate::schema::jobs::state.eq(crate::types::JobState::WorkerLost),
                 crate::schema::jobs::failure_cause
                     .eq(Some(crate::types::FailureCause::Infrastructure)),
+                summary_markdown
+                    .as_ref()
+                    .map(|summary| crate::schema::jobs::summary_markdown.eq(summary)),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::finished_at.eq(Some(now.get())),
                 crate::schema::jobs::updated_at.eq(now),
@@ -8074,6 +8108,7 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::max_attempts.eq(next_max),
                 crate::schema::jobs::automatic_retries.eq(None::<crate::types::PositiveSmallint>),
                 crate::schema::jobs::avoid_worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::avoid_worker_until.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::lost_on_workers.eq(None::<crate::types::ci::LostWorkers>),
                 crate::schema::jobs::lost_lease_terminal.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::network_failure.eq(None::<crate::types::Tautology>),
@@ -8533,7 +8568,7 @@ impl NewJobSpec {
             let Some(safe) = safe.as_bool() else {
                 return false;
             };
-            if !safe && spec.get("retries").is_some() {
+            if !safe && self.max_attempts.get() > 1 {
                 return false;
             }
         }

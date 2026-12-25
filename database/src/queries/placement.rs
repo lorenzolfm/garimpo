@@ -38,7 +38,7 @@ pub(super) struct PlacementJob {
     pub(super) attempt: crate::types::NonNegativeSmallint,
     pub(super) lost_on_workers: Option<crate::types::ci::LostWorkers>,
     pub(super) avoid_worker_id: Option<crate::types::WorkerId>,
-    pub(super) updated_at: time::OffsetDateTime,
+    pub(super) avoid_worker_until: Option<time::OffsetDateTime>,
     pub(super) offered_at: Option<time::OffsetDateTime>,
     pub(super) offered_to_worker_id: Option<crate::types::WorkerId>,
     #[diesel(
@@ -71,8 +71,7 @@ impl PlacementJob {
     }
 
     fn avoided_worker(&self, now: time::OffsetDateTime) -> Option<crate::types::WorkerId> {
-        self.avoid_worker_id
-            .filter(|_| now - self.updated_at < crate::queries::retries::AVOID_WORKER_FOR)
+        self.avoid_worker_id.filter(|_| self.avoid_worker_until.is_some_and(|until| now < until))
     }
 
     fn prefers_fallback(&self, now: time::OffsetDateTime) -> bool {

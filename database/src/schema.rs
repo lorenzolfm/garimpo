@@ -1898,6 +1898,7 @@ diesel::table! {
         failure_patterns -> Nullable<PositiveSmallint>,
         automatic_retries -> Nullable<PositiveSmallint>,
         avoid_worker_id -> Nullable<Int8>,
+        avoid_worker_until -> Nullable<Timestamptz>,
     }
 }
 
