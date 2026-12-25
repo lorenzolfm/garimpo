@@ -5,6 +5,7 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
   import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
+  import { kindHref } from "$lib/inbox";
   import { normalizeDefaultBranch } from "$lib/projects";
   import {
     isProjectTabActive,
@@ -132,6 +133,9 @@
           {#if data.project.mode === "shadow"}
             <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
           {/if}
+          {#if data.project.holdBotPullRequests}
+            <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
+          {/if}
         </div>
         <p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
           <a
@@ -179,13 +183,8 @@
         >
           Schedule
         </Button>
-        <Button
-          href={`/insights?project=${encodeURIComponent(slug)}`}
-          variant="secondary"
-          size="sm"
-          class="min-h-9"
-        >
-          Insights
+        <Button href={kindHref(null, slug)} variant="secondary" size="sm" class="min-h-9">
+          Inbox
         </Button>
       </div>
     </div>

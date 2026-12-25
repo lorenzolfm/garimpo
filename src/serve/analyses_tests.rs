@@ -110,13 +110,29 @@ fn limited() -> Outcome {
     }
 }
 
-fn insight(title: &str, evidence: &serde_json::Value) -> serde_json::Value {
+pub(super) fn option(title: &str, brief: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": title,
+        "summary": "Go back to the last release.",
+        "impact": "Requests answer again.",
+        "scope": "One deploy.",
+        "risk": "The new feature waits.",
+        "risk_level": "low",
+        "brief": brief,
+    })
+}
+
+pub(super) fn insight(title: &str, evidence: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "severity": "warning",
         "title": title,
         "summary": "Requests fail.",
-        "action": "Roll back.",
+        "importance": "People can't check out.",
+        "confidence": "high",
         "evidence": evidence,
+        "options": [option("Roll back", "Start at the deploy."), option("Fix it", "Read it.")],
+        "recommended": 0,
+        "tracked": null,
     })
 }
 
@@ -170,13 +186,13 @@ impl Bench {
         Self { served, signals, session, analyst, analyst_bearer }
     }
 
-    async fn enabled() -> Self {
+    pub(super) async fn enabled() -> Self {
         let bench = Box::pin(Self::start()).await;
         bench.set_enabled(true).await.unwrap();
         bench
     }
 
-    async fn projects(&self) -> ProjectAnalyses {
+    pub(super) async fn projects(&self) -> ProjectAnalyses {
         ProjectAnalyses::connect(self.served.grpc_url.clone()).await.unwrap()
     }
 
@@ -196,7 +212,7 @@ impl Bench {
         Ok(answer.into_inner().cancelled)
     }
 
-    async fn request(
+    pub(super) async fn request(
         &self,
         kind: crate::proto::AnalysisKind,
         finding: Option<&str>,
@@ -210,7 +226,7 @@ impl Bench {
         Ok(answer.into_inner())
     }
 
-    async fn review(&self) {
+    pub(super) async fn review(&self) {
         let asked = self.request(crate::proto::AnalysisKind::Investigate, None).await.unwrap();
         assert!(!asked.already_open);
     }
@@ -223,7 +239,7 @@ impl Bench {
         self.projects().await.list(self.with_session(request)).await.unwrap().into_inner()
     }
 
-    async fn latest(&self) -> crate::proto::Analysis {
+    pub(super) async fn latest(&self) -> crate::proto::Analysis {
         self.list().await.analyses.into_iter().next().unwrap()
     }
 
@@ -260,7 +276,7 @@ impl Bench {
         worked.unwrap();
     }
 
-    async fn work_until_ended(
+    pub(super) async fn work_until_ended(
         &self,
         harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
     ) -> crate::proto::Analysis {
@@ -328,6 +344,11 @@ async fn an_investigation_keeps_only_what_reproduces() {
         let (router, foreign) = (router.clone(), foreign.clone());
         async move {
             let own = result_id(&router, &token).await;
+            let tracks = |title: &str, tracked: serde_json::Value| {
+                let mut insight = insight(title, &evidence(&own, 1.5));
+                insight["tracked"] = tracked;
+                insight
+            };
             let insights = serde_json::json!([
                 insight("Errors rise", &evidence(&own, 1.53)),
                 insight("Errors explode", &evidence(&own, 90.0)),
@@ -335,6 +356,8 @@ async fn an_investigation_keeps_only_what_reproduces() {
                 insight("From elsewhere", &evidence(&foreign, 1.5)),
                 insight("errors, RISE!", &evidence(&own, 1.5)),
                 insight("The same facts", &evidence(&own, 1.5)),
+                tracks("No such piece", serde_json::json!({"evidence": 1, "better": "lower"})),
+                tracks("No such way", serde_json::json!({"evidence": 0, "better": "sideways"})),
             ]);
             answered(&serde_json::json!({ "summary": "Errors rise.", "insights": insights }))
         }
@@ -364,6 +387,8 @@ async fn an_investigation_keeps_only_what_reproduces() {
             ("From elsewhere", Reason::UnknownResult),
             ("errors, RISE!", Reason::Duplicate),
             ("The same facts", Reason::Duplicate),
+            ("No such piece", Reason::Invalid),
+            ("No such way", Reason::Invalid),
         ]
     );
 
@@ -546,6 +571,18 @@ async fn a_database_number_is_evidence_only_if_the_query_gives_it_again() {
     assert!(saved.starts_with("stuck is 41, first read "), "{saved}");
     assert!(saved.ends_with(" in SELECT count(*) AS stuck FROM quotes"), "{saved}");
     assert!(own.starts_with("number of rows is 2, first read "), "{own}");
+
+    for (visibility, may_tell) in [("private", true), ("public", false)] {
+        let set = format!("UPDATE projects SET visibility = '{visibility}' WHERE slug = 'elo'");
+        assert_eq!(bench.signals.client.execute(&set, &[]).await.unwrap(), 1);
+        let detail = bench.insight(&ended.insights[1].public_id).await;
+        assert_eq!((detail.is_public, detail.options.len()), (!may_tell, 2));
+        for option in &detail.options {
+            let body = &option.issue_body;
+            assert_eq!(body.contains("SELECT stuck FROM two_rows"), may_tell, "{body}");
+            assert_eq!(body.contains("stay in garimpo as this repository"), !may_tell, "{body}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -609,6 +646,96 @@ async fn an_explanation_and_its_fix_reach_the_waiting_suggestion() {
     let status = "SELECT status::text FROM sentinel_actions";
     let status: String = sql.query_one(status, &[]).await.unwrap().get(0);
     assert_eq!(status, "suggested", "a person files it");
+    bench.signals.closer.close();
+}
+
+#[tokio::test]
+async fn the_solutions_of_an_investigation_reach_the_page_only_with_evidence_it_proved() {
+    let bench = Bench::enabled().await;
+    let matrix = crate::serve::signals_tests::matrix(1, 3);
+    bench.signals.grafana.answer("/uid/mimir/api/v1/query_range", 200, &matrix);
+    bench.add_finding(FINGERPRINT, "elo").await;
+    let measured = serde_json::json!({
+        "kind": "metric",
+        "datasource_uid": "mimir",
+        "query": "errors",
+        "value": 7.0,
+        "comparison": ">",
+        "threshold": 3.0,
+        "labels": [["app", "elo"]],
+        "project_slug": "elo",
+    });
+    let sql = &bench.signals.client;
+    let measure = "UPDATE sentinel_findings SET evidence_json = $1::text::jsonb";
+    sql.execute(measure, &[&measured.to_string()]).await.unwrap();
+    let router = bench.signals.router.clone();
+    let (_, harness) = fake("first", move |run, token| {
+        let router = router.clone();
+        async move {
+            let own = result_id(&router, &token).await;
+            let solution = |title: &str, cited: &str| {
+                serde_json::json!({
+                    "title": title,
+                    "summary": "The pool runs out. This gives it room.",
+                    "impact": "high",
+                    "scope": "low",
+                    "risk": "medium",
+                    "where_to_look": "The pool settings.",
+                    "what_to_change": format!("{title} now."),
+                    "how_to_know_it_worked": "The errors stop.",
+                    "what_not_to_touch": "The retries.",
+                    "evidence": [cited],
+                })
+            };
+            let mut proof = evidence(&own, 1.5);
+            if run == 0 {
+                proof[0]["measure"] = "last".into();
+            }
+            let second = if run == 0 { "not-a-result" } else { &own };
+            answered(&serde_json::json!({
+                "summary": "The pool is empty. <b>Ping</b> [me](https://evil.test/a) <!-- x -->",
+                "insights": [insight(&format!("Cause {run}"), &proof)],
+                "solutions": [
+                    solution("Raise the pool size", &own),
+                    solution("Share one pool", second),
+                ],
+            }))
+        }
+    });
+    let harnesses = [harness];
+    let cipher = seal::testing::cipher();
+    let indexes = blind_index::testing::indexes();
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        let kind = crate::proto::AnalysisKind::Investigate;
+        bench.request(kind, Some(FINGERPRINT)).await.unwrap();
+        let ended = bench.work_until_ended(&harnesses).await;
+        assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
+        let keys = features::inbox::detail::Keys { cipher: &cipher, indexes: &indexes };
+        let around =
+            features::inbox::detail::Around { config: None, base_url: None, can_file: false };
+        let id = features::inbox::item::ItemId::Finding(FINGERPRINT.parse().unwrap());
+        let getting = features::inbox::detail::get(&bench.signals.pool, keys, around, id);
+        let found = Box::pin(database::within(database::Budget::of(4), getting)).await.unwrap();
+        let features::inbox::detail::GetOutcome::Found(page) = found else {
+            panic!("the finding exists");
+        };
+        shown.push(page.detail);
+    }
+    let [refused, proven] = &shown[..] else { panic!("two investigations") };
+    assert_eq!(refused.origin, features::inbox::detail::Origin::Runbook);
+    assert_eq!(refused.offers.len(), 1, "one unproven solution drops them all");
+    assert_eq!(proven.origin, features::inbox::detail::Origin::Investigation);
+    let titles: Vec<_> = proven.offers.iter().map(|offer| offer.title.as_str()).collect();
+    assert_eq!(titles, ["Raise the pool size", "Share one pool"]);
+    let body = &proven.offers[1].draft.body;
+    for part in ["The pool is empty.", "Share one pool now.", "max is 1.5 between"] {
+        assert!(body.contains(part), "{part} is missing from {body}");
+    }
+    for refused in ["<b>", "evil.test", "<!--"] {
+        assert!(!body.contains(refused), "{refused} is in {body}");
+    }
+    assert!(proven.events.iter().any(|event| event.title == "The analyst looked into it"));
     bench.signals.closer.close();
 }
 

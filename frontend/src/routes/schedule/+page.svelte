@@ -1010,7 +1010,7 @@
                   const value = event.currentTarget.value;
                   applyFilterNavigation({ machine: value || null });
                 }}
-                class="min-h-9 w-auto bg-surface-elevated font-mono"
+                class="min-h-9 w-auto bg-surface-elevated"
               >
                 <option value="">All machines</option>
                 {#each machineChoices as choice (choice.name)}
@@ -1039,7 +1039,7 @@
                 const value = event.currentTarget.value;
                 applyFilterNavigation({ project: value || null });
               }}
-              class="min-h-9 w-auto bg-surface-elevated font-mono"
+              class="min-h-9 w-auto bg-surface-elevated"
             >
               <option value="">All projects</option>
               {#each projectChoices as slug (slug)}

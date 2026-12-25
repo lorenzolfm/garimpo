@@ -662,6 +662,7 @@ describe("runs route accessibility", () => {
               headSha: "0123456789abcdef0123456789abcdef01234567",
               trigger: "manual",
               priority: "normal",
+              priorityReason: "default",
               actor: "lorenzolfm",
               createdAt: "2026-12-13T15:00:00.000Z",
               startedAt: "2026-12-13T15:00:05.000Z",
@@ -683,8 +684,10 @@ describe("runs route accessibility", () => {
       "commit",
       "trigger",
       "created",
+      "held",
       "waited",
       "ran",
+      { label: "actions", align: "right" },
     ]);
   });
 });

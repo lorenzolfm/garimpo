@@ -436,7 +436,33 @@ A job that still fails ends as `worker_lost`. Its summary starts with `Network f
 Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`. As
 after other infrastructure failures, Garimpo leases it again while it has attempts left, deploys
 included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
-fails inside a Nix build, like a crate or a source tarball, isn't recognised.
+fails inside a Nix build, like a crate or a source tarball, isn't recognised and isn't tried again,
+but its [cause](ci-insights.md#why-jobs-failed) can still be `network`.
+
+### Status of fuzz and mutation runs
+
+While a fuzz or mutation run is active, the worker keeps asking Kubernetes or Podman for its state.
+A timeout, a refused or dropped connection, HTTP 429 or HTTP 5xx doesn't end the job, because the
+run itself may be fine.
+
+- The worker asks again after 1, 2, 4, 8 and 16 seconds, then after 30 seconds each time, until 5
+  minutes after the first failure. The run's deadline, a cancellation and a lost lease still apply.
+- The job's log says when the status can't be read and when it can be read again. Output from the
+  run in between arrives after that.
+- If the status still can't be read after 5 minutes, the job ends as `worker_lost` with the last
+  error.
+- If the run was still waiting to start, its time to start begins again once the status can be read,
+  because the worker can't tell what happened in between.
+- Any other error, like a missing job, a refused permission or an invalid answer, ends the job at
+  once.
+
+Two other requests are repeated with the same waits and the same 5 minutes:
+
+- **Creating the Kubernetes Job.** Its name comes from the garimpo job and its lease, so a repeat
+  can't start a second run. If an earlier request did create it, the worker goes on with that run.
+  A Podman container isn't created again, because Podman may have made it without starting it.
+- **Stopping a run at its time limit.** The results that a mutation run has so far are kept once the
+  stop is answered. After a cancellation, a shutdown, a pause or a lost lease, the worker asks once.
 
 ### Measure how often deploys need the network
 
@@ -635,6 +661,70 @@ and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adj
 active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
 deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
 
+### Size a budget for a shared node
+
+A budget counts only the expected size of the builds. What they read and write also takes page cache,
+which no request reserves. If builds evict the page cache of other pods, those pods read from the
+disk again and the node can stall. So set two things.
+
+**1. The limit.** Tell the worker the largest budget that its node can spare:
+
+```sh
+garimpo-worker run … \
+  --budget-limit-cores-millicores 8705 \
+  --budget-limit-memory-mib 9391
+```
+
+Garimpo then refuses a larger budget, in the CLI and over gRPC. If a new limit is below the budget in
+use, the worker goes back to fixed slots and keeps the budget as saved. `/machines`,
+`garimpo admin worker list` and MCP `list_workers` show the limit. Without these flags, garimpo only
+refuses a budget with more memory than the machine has.
+
+`kubectl describe node <node>` shows `Allocatable`, and each pod's requests under
+`Non-terminated Pods`. For CPU and memory:
+
+> limit = allocatable − requests of the pods that run no builds − requests of pods that come and go
+
+- Leave out the pods that do run the builds: the worker and the Nix daemon it uses.
+- Count the pods that come and go at their largest: CronJobs, CI runners and batch jobs.
+- Do it again when you add a pod to the node or raise a request.
+
+**2. The budget.** It must fit the limit, and three more lines:
+
+- **Measured use:** machine memory − p95 of what everything except builds uses − 4096 MiB. Requests
+  can be lower than real use, and then the limit alone is too large.
+- **The daemon:** the memory limit of the Nix daemon − the budget's memory floor. All builds run
+  inside it, also those of other workers.
+- **Unknown builds:** budget ÷ `--max-concurrency` is what a build without measurements counts as.
+  It should be close to your largest build.
+
+Take the smallest. Watch the node for a day before you raise it.
+
+### The node's memory and pressure
+
+While a worker leases by budget, it reads the node's `/proc/meminfo` and `/proc/pressure` every 5
+seconds. A pod sees the values of the whole node there, so this needs no permission and no observer.
+The CPU signal counts the builds too; on a workstation it leaves them out.
+
+| Signal | No new job from | Gives a job back from | Clear |
+| --- | --- | --- | --- |
+| `memory-available-mib` | 4096, or the floor + 2048 | 2048, or the floor | above 5/4 of the first limit |
+| `memory-stall-percent` | 5 | 10 | below 4 |
+| `io-stall-percent` | 20 | 40 | below 16 |
+| `cpu-stall-percent` (Linux) | 50 | 80 | below 40 |
+| `load-percent` (macOS) | 150 | 250 | below 120 |
+
+- For memory, the larger value counts, so new jobs always stop before the budget's memory floor.
+- The hold covers every lane, not only builds. `/machines` shows it as the worker's gate, with its
+  reason. Jobs start again after 1 minute in which every signal is clear.
+- After two checks in a row at the second limit, the worker gives one job back, the cheapest to redo.
+  It looks again after 20 seconds
+  ([order and retries](design/008-placement.md#2-steps-under-pressure)).
+- `--pressure <signal>=<hold>:<shed>` changes a limit and can be repeated.
+- If the worker can't read one of the signals when it starts, it logs that and stays on fixed slots.
+  If one goes missing later, it takes no new job until the signal is back.
+- With fixed slots, none of this applies.
+
 ### Budgets of a workstation
 
 On a machine that its owner also works on, `--present-budget-cores-millicores` and
@@ -643,9 +733,9 @@ On a machine that its owner also works on, `--present-budget-cores-millicores` a
 edit them. More flags:
 
 - `--present-budget-max-jobs <n>`: defaults to `--budget-max-jobs`.
-- `--pressure <signal>=<hold>:<shed>`: repeatable. The signals are `memory-available-mib`,
-  `disk-used-percent`, `cpu-stall-percent`, `memory-stall-percent`, `io-stall-percent` and
-  `load-percent`.
+- `--pressure <signal>=<hold>:<shed>`: as [above](#the-nodes-memory-and-pressure), plus
+  `disk-used-percent`. A workstation's limits always apply, also with fixed slots, and its memory
+  limits don't follow the floor.
 - `--owner-active-cmd <path>`: exit `0` when the owner is there, `1` when away.
 - `--pause-file <path>`: while it exists, the worker stops every job and takes none. A Unix time in
   it ends the pause.
@@ -666,7 +756,8 @@ heartbeat confirms that all Nix builds in the run have finished. Upgrade the ser
 first so it can send release instructions and handle attempt-preserving lease
 releases. An older server ignores the request and the worker keeps those roots until
 it exits. Each worker bounds retained and reserved sessions at 64, sharing them across
-priorities (`low` while under 16, `normal` while under 48, `high` while under 64). At
+priorities (`low` while under 16, `normal` while under 48, `high` while under 64). A pull
+request that its project raised to `high` has the limit of `normal`. At
 64 sessions, the worker stops advertising evaluation capacity until a session is
 released; it can still build jobs. If an evaluation finds no free root for its run's
 priority, it releases its lease back to the queue without consuming an attempt. Each

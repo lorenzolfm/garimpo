@@ -10,6 +10,7 @@ max_suggestions_per_repo_per_hour = 3
 max_suggestions_per_repo_per_day = 10
 max_model_calls_per_day = 20
 recurrence_after_hours = 24
+withdraw_after_hours = 1
 
 [[route]]
 subjects = ["garimpo", "garimpo-*"]
@@ -29,19 +30,19 @@ name = "garimpo-stuck-containers"
 datasource_uid = "mimir"
 promql = '''
 max by (namespace, container, reason) (
-  min_over_time(kube_pod_container_status_waiting_reason{
+  count_over_time(kube_pod_container_status_waiting_reason{
     namespace="default",
     container=~"garimpo|garimpo-.*",
     reason=~"CrashLoopBackOff|ImagePullBackOff|ErrImagePull|Create.*Error|ContainerCreating"
-  }[30m])
+  }[30m:1m])
 )
 '''
-op = ">"
-threshold = 0
+op = ">="
+threshold = 20
 identity_labels = ["namespace", "container", "reason"]
 subject_label = "container"
 severity = "warning"
-title = "stuck in {reason} for at least 30 minutes"
+title = "stuck in {reason} for {value} of the last 30 minutes"
 runbook = """
 kubectl -n <namespace> get pods -l app=<container>
 kubectl -n <namespace> describe pod <pod>   # Events: image pull, mounts, secrets, quotas

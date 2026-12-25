@@ -6,14 +6,18 @@
   interface Props {
     label: string;
     points: ChartPointView[];
+    line?: { label: string; value: number } | null;
   }
 
-  let { label, points }: Props = $props();
+  let { label, points, line = null }: Props = $props();
 
   const WIDTH = 600;
   const HEIGHT = 96;
 
-  const chart = $derived(chartOf(points, WIDTH, HEIGHT));
+  const lineText = $derived(
+    line === null ? "" : `, with a line at ${formatPoint(line.value)} (${line.label})`,
+  );
+  const chart = $derived(chartOf(points, WIDTH, HEIGHT, line?.value ?? null));
   let active = $state<number | null>(null);
   const shown = $derived(active === null ? null : (chart?.placed[active] ?? null));
 
@@ -36,6 +40,13 @@
       <span class="text-sm font-semibold text-fg-primary">{formatPoint(marked.value)}</span>
       <Timestamp iso={marked.at} />
       {#if shown === null}<span>(latest)</span>{/if}
+      {#if line}
+        <span class="inline-flex items-center gap-1.5">
+          <span aria-hidden="true" class="w-4 border-t-2 border-dashed border-status-warning-dot"
+          ></span>
+          {line.label}
+        </span>
+      {/if}
     </figcaption>
     <div class="grid grid-cols-[auto_1fr] gap-x-2 font-mono text-[11px] text-fg-secondary">
       <div class="flex flex-col justify-between text-right leading-none" aria-hidden="true">
@@ -46,7 +57,8 @@
         class="relative h-24"
         role="img"
         aria-label={`Chart of ${label}: from ${formatPoint(chart.placed[0].value)} to ` +
-          `${formatPoint(last.value)}, ${points.length} points. The table below has each value.`}
+          `${formatPoint(last.value)}, ${points.length} points${lineText}. ` +
+          "The table below has each value."}
         onpointermove={follow}
         onpointerdown={follow}
         onpointerleave={() => (active = null)}
@@ -68,6 +80,18 @@
               vector-effect="non-scaling-stroke"
             />
           {/each}
+          {#if chart.lineY !== null}
+            <line
+              x1="0"
+              x2={WIDTH}
+              y1={chart.lineY}
+              y2={chart.lineY}
+              class="stroke-status-warning-dot"
+              stroke-width="2"
+              stroke-dasharray="6 4"
+              vector-effect="non-scaling-stroke"
+            />
+          {/if}
           {#if shown}
             <line
               x1={shown.x}

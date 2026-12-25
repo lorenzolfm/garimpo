@@ -52,6 +52,11 @@ export type WorkerBudgetBadge = {
   label: string;
 };
 
+export type WorkerBudgetLimitView = {
+  coresMillicores: number;
+  memoryMib: number;
+};
+
 export type WorkerBatchLaneView = {
   maxCpuMillicores: number;
   maxMemoryMib: number;
@@ -78,6 +83,7 @@ export type WorkerView = {
   budgetReservation?: WorkerBudgetReservationView | null;
   supportsBudgetLeasing?: boolean;
   ownerBudget?: OwnerBudgetName | null;
+  budgetLimit?: WorkerBudgetLimitView | null;
   codeRule?: CodeRuleView;
   os: string;
   arch: string;
@@ -577,7 +583,7 @@ export function formatWorkerBudget(
     return `Fixed slots (saved budget: ${summary})`;
   }
   if (worker.supportsBudgetLeasing === false) {
-    return `Budget leasing waiting on worker upgrade (${summary})`;
+    return `Fixed slots, because this worker can't lease by budget (${summary})`;
   }
   switch (worker.ownerBudget) {
     case "away":
@@ -632,6 +638,20 @@ export function formatWorkerBudgetBadges(
     });
   }
   return badges;
+}
+
+export function formatWorkerBudgetLimit(
+  limit: WorkerBudgetLimitView | null | undefined,
+): string | null {
+  if (limit === null || limit === undefined) {
+    return null;
+  }
+  const cores = formatCoresPlain(limit.coresMillicores);
+  const memory = formatMibOrNull(limit.memoryMib);
+  if (cores === null || memory === null) {
+    return null;
+  }
+  return `Largest budget its node can spare: ${cores}, ${memory} memory`;
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {

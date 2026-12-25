@@ -3,8 +3,10 @@ use std::os::unix::process::ExitStatusExt as _;
 use tracing::Instrument as _;
 
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
+const STEP_ARTIFACT_TRANSFER_CONCURRENCY: usize = 4;
 const DEPLOY_NIX_CONFIG: &str = "substituters = https://cache.nixos.org/";
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const STEP_ARTIFACT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 const STEP_ARTIFACTS_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const JUNIT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const ANNOTATIONS_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -75,6 +77,14 @@ const fn fetch_total_backoff_secs(max_attempts: u32, initial_secs: u64, max_secs
 }
 
 const _: () = assert!(REPORT_ATTEMPTS > 0);
+const _: () = assert!(STEP_ARTIFACT_TRANSFER_CONCURRENCY > 0);
+#[expect(clippy::as_conversions, reason = "lossless const widening from usize to u64")]
+const _: () = assert!(
+    STEP_ARTIFACT_ATTEMPT_TIMEOUT.as_secs()
+        >= ARTIFACT_UPLOAD_TIMEOUT.as_secs() * STEP_ARTIFACT_TRANSFER_CONCURRENCY as u64
+);
+const _: () =
+    assert!(STEP_ARTIFACT_ATTEMPT_TIMEOUT.as_secs() < STEP_ARTIFACTS_UPLOAD_TIMEOUT.as_secs());
 const _: () = assert!(REPORT_BACKOFF.as_secs() <= REPORT_BACKOFF_MAX.as_secs());
 const _: () = assert!(REPORT_WINDOW.as_secs() < crate::options::LEASE_TTL_DEFAULT.as_secs());
 const _: () = assert!(report_backoff_total().as_secs() >= REPORT_WINDOW.as_secs());
@@ -1912,6 +1922,7 @@ async fn upload_job_artifact(
     client: &crate::agent::Client,
     metadata: crate::proto::UploadJobArtifactMetadata,
     payload: Option<&[u8]>,
+    attempt_timeout: std::time::Duration,
 ) -> Result<String, tonic::Status> {
     assert!(metadata.job_id > 0, "upload_job_artifact requires positive job_id");
     assert!(metadata.lease_id > 0, "upload_job_artifact requires positive lease_id");
@@ -1938,7 +1949,7 @@ async fn upload_job_artifact(
             }
         }
         let mut request = tonic::Request::new(tokio_stream::iter(messages));
-        request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
+        request.set_timeout(attempt_timeout);
         match client.clone().upload_job_artifact(request).await {
             Ok(response) => return Ok(response.into_inner().artifact_public_id),
             Err(status) => {
@@ -2043,7 +2054,7 @@ async fn upload_fuzz_artifacts(
             metadata_json: crash_meta_json,
             has_payload: true,
         };
-        upload_job_artifact(client, metadata, Some(&crash.payload))
+        upload_job_artifact(client, metadata, Some(&crash.payload), ARTIFACT_UPLOAD_TIMEOUT)
             .await
             .map_err(|status| format!("crash artifact {}: {status}", crash.relative_path))?;
     }
@@ -2079,7 +2090,7 @@ async fn upload_fuzz_artifacts(
         metadata_json: corpus_meta_json,
         has_payload: false,
     };
-    upload_job_artifact(client, corpus_metadata, None)
+    upload_job_artifact(client, corpus_metadata, None, ARTIFACT_UPLOAD_TIMEOUT)
         .await
         .map_err(|status| format!("corpus summary {corpus_summary_path}: {status}"))?;
     Ok(())
@@ -2310,7 +2321,10 @@ async fn finish_skipped_mutation_diff(
         metadata_json: metadata.clone(),
         has_payload: true,
     };
-    if let Err(error) = upload_job_artifact(&context.client, upload, Some(&serialized)).await {
+    if let Err(error) =
+        upload_job_artifact(&context.client, upload, Some(&serialized), ARTIFACT_UPLOAD_TIMEOUT)
+            .await
+    {
         return (
             infra_failed(format!("Mutation artifact report.json: {error}")),
             ExecutionStats {
@@ -2491,7 +2505,10 @@ async fn finish_mutation(
             metadata_json: metadata.clone(),
             has_payload: true,
         };
-        if let Err(error) = upload_job_artifact(&context.client, upload, Some(payload)).await {
+        if let Err(error) =
+            upload_job_artifact(&context.client, upload, Some(payload), ARTIFACT_UPLOAD_TIMEOUT)
+                .await
+        {
             return (
                 infra_failed(format!("Mutation artifact {name}: {error}")),
                 ExecutionStats::default(),
@@ -3717,7 +3734,7 @@ async fn execute_nix_eval(
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
     }
-    let root_priority = match crate::nix::roots::RootPriority::try_from_proto(run.priority) {
+    let root_priority = match crate::nix::roots::RootPriority::for_run(run) {
         Ok(priority) => priority,
         Err(raw) => {
             return (
@@ -4823,10 +4840,81 @@ async fn stream_upstream_step_artifact(
     if payload.len() != expected_len {
         return Err(tonic::Status::data_loss("the artifact was truncated"));
     }
-    if sha2::Sha256::digest(&payload).as_slice() != listed.sha256.as_slice() {
+    let (payload, digest) = tokio::task::spawn_blocking(move || {
+        let digest = sha2::Sha256::digest(&payload);
+        (payload, digest)
+    })
+    .await
+    .map_err(|error| tonic::Status::internal(format!("hashing artifact failed: {error}")))?;
+    if digest.as_slice() != listed.sha256.as_slice() {
         return Err(tonic::Status::data_loss("the artifact failed its SHA-256 check"));
     }
     Ok(payload)
+}
+
+#[derive(Clone)]
+struct ListedStepArtifact {
+    artifact: crate::proto::UpstreamJobArtifact,
+    metadata: crate::step_artifacts::StepArtifactMetadata,
+}
+
+struct PlannedStepArtifactDownload<'a> {
+    rule: &'a crate::config::ArtifactDownloadSpec,
+    listed: ListedStepArtifact,
+}
+
+async fn list_step_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    from: &crate::config::StepName,
+) -> Result<Vec<ListedStepArtifact>, String> {
+    list_upstream_step_artifacts(client, job_id, lease_id, from)
+        .await
+        .map_err(|status| format!("Could not list artifacts from step `{from}`: {status}."))?
+        .into_iter()
+        .map(|artifact| {
+            match crate::step_artifacts::StepArtifactMetadata::parse(&artifact.metadata_json) {
+                Ok(metadata) => Ok(ListedStepArtifact { artifact, metadata }),
+                Err(error) => Err(format!("Artifact `{}`: {error}.", artifact.relative_path)),
+            }
+        })
+        .collect()
+}
+
+async fn plan_step_artifact_downloads<'a>(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    rules: &'a [crate::config::ArtifactDownloadSpec],
+) -> Result<Vec<PlannedStepArtifactDownload<'a>>, String> {
+    let mut listed_by_step = std::collections::HashMap::new();
+    let mut planned = Vec::new();
+    for rule in rules {
+        let from = &rule.from;
+        let listed = match listed_by_step.entry(from) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(list_step_artifacts(client, job_id, lease_id, from).await?)
+            },
+        };
+        let planned_before = planned.len();
+        for listed in listed.iter() {
+            let artifact_name = listed.metadata.artifact_name.as_deref();
+            if rule.name.as_ref().is_none_or(|name| artifact_name == Some(name.as_str())) {
+                planned.push(PlannedStepArtifactDownload { rule, listed: listed.clone() });
+            }
+        }
+        if planned.len() == planned_before {
+            return Err(match rule.name.as_ref() {
+                Some(name) => {
+                    format!("Required upstream artifact `{name}` from step `{from}` was not found.")
+                },
+                None => format!("Required upstream artifacts from step `{from}` were not found."),
+            });
+        }
+    }
+    Ok(planned)
 }
 
 async fn download_step_artifacts(
@@ -4834,62 +4922,58 @@ async fn download_step_artifacts(
     job_id: i64,
     lease_id: i64,
     workspace: &std::path::Path,
-    downloads: &[crate::config::ArtifactDownloadSpec],
+    rules: &[crate::config::ArtifactDownloadSpec],
     logs: &crate::upload::Sender,
 ) -> Result<(), String> {
-    for download in downloads {
-        let from = &download.from;
-        let listed = list_upstream_step_artifacts(client, job_id, lease_id, from)
+    let mut remaining =
+        plan_step_artifact_downloads(client, job_id, lease_id, rules).await?.into_iter();
+    let mut in_flight =
+        std::collections::VecDeque::with_capacity(STEP_ARTIFACT_TRANSFER_CONCURRENCY);
+    loop {
+        while in_flight.len() < STEP_ARTIFACT_TRANSFER_CONCURRENCY
+            && let Some(planned) = remaining.next()
+        {
+            let client = client.clone();
+            let artifact = planned.listed.artifact.clone();
+            let download = tokio::spawn(
+                async move {
+                    download_upstream_step_artifact(&client, job_id, lease_id, &artifact).await
+                }
+                .in_current_span(),
+            );
+            in_flight.push_back((planned, tokio_util::task::AbortOnDropHandle::new(download)));
+        }
+        let Some((PlannedStepArtifactDownload { rule, listed }, download)) = in_flight.pop_front()
+        else {
+            return Ok(());
+        };
+        let from = &rule.from;
+        let path = &listed.artifact.relative_path;
+        let payload = download
             .await
-            .map_err(|status| format!("Could not list artifacts from step `{from}`: {status}."))?;
-        let mut matching = Vec::with_capacity(listed.len());
-        for artifact in listed {
-            let metadata =
-                crate::step_artifacts::StepArtifactMetadata::parse(&artifact.metadata_json)
-                    .map_err(|error| format!("Artifact `{}`: {error}.", artifact.relative_path))?;
-            if download
-                .name
-                .as_ref()
-                .is_none_or(|expected| metadata.artifact_name.as_deref() == Some(expected.as_str()))
-            {
-                matching.push((artifact, metadata));
-            }
-        }
-        if matching.is_empty() {
-            return Err(match download.name.as_ref() {
-                Some(name) => {
-                    format!("Required upstream artifact `{name}` from step `{from}` was not found.")
-                },
-                None => format!("Required upstream artifacts from step `{from}` were not found."),
-            });
-        }
-        for (artifact, metadata) in matching {
-            let path = &artifact.relative_path;
-            let payload = download_upstream_step_artifact(client, job_id, lease_id, &artifact)
-                .await
-                .map_err(|status| format!("Could not download artifact `{path}`: {status}."))?;
-            let size_bytes = payload.len();
-            let root = workspace.to_path_buf();
-            let target = download.path.clone();
-            let extracted = tokio::task::spawn_blocking(move || {
-                crate::step_artifacts::extract_downloaded_artifact(
-                    &root,
-                    target.as_ref().map(crate::config::ArtifactTargetPath::as_str),
-                    &metadata.content,
-                    &payload,
-                )
-            })
-            .await
-            .map_err(|error| format!("Extracting artifact `{path}` failed: {error}."))?
-            .map_err(|error| format!("Could not extract artifact `{path}`: {error}."))?;
-            logs.system(&format!(
-                "downloaded artifact `{path}` from step `{from}` ({size_bytes} bytes, \
-                 {extracted} file(s))"
-            ))
-            .await;
-        }
+            .map_err(|error| format!("Downloading artifact `{path}` failed: {error}."))?
+            .map_err(|status| format!("Could not download artifact `{path}`: {status}."))?;
+        let size_bytes = payload.len();
+        let root = workspace.to_path_buf();
+        let target = rule.path.clone();
+        let content = listed.metadata.content;
+        let extracted = tokio::task::spawn_blocking(move || {
+            crate::step_artifacts::extract_downloaded_artifact(
+                &root,
+                target.as_ref().map(crate::config::ArtifactTargetPath::as_str),
+                &content,
+                &payload,
+            )
+        })
+        .await
+        .map_err(|error| format!("Extracting artifact `{path}` failed: {error}."))?
+        .map_err(|error| format!("Could not extract artifact `{path}`: {error}."))?;
+        logs.system(&format!(
+            "downloaded artifact `{path}` from step `{from}` ({size_bytes} bytes, \
+             {extracted} file(s))"
+        ))
+        .await;
     }
-    Ok(())
 }
 
 async fn upload_step_artifacts(
@@ -4911,39 +4995,64 @@ async fn upload_step_artifacts(
     if planned.is_empty() {
         logs.system(&format!("no files matched artifact rules for step `{step_name}`")).await;
     }
-    for artifact in planned {
-        let relative_path = artifact.relative_path(job.attempt);
-        let root = workspace.to_path_buf();
-        let step = step_name.to_owned();
-        let prepared = tokio::task::spawn_blocking(move || {
-            crate::step_artifacts::prepare_step_artifact(&root, &step, artifact)
-        })
-        .await
-        .map_err(|error| format!("Preparing artifact `{relative_path}` failed: {error}."))?
-        .map_err(|error| format!("Could not prepare artifact `{relative_path}`: {error}."))?;
-        let size_bytes = u64::try_from(prepared.payload.len())
-            .unwrap_or_else(|_| unreachable!("bounded payload fits in u64"));
-        let metadata = crate::proto::UploadJobArtifactMetadata {
-            job_id: job.id,
-            lease_id,
-            kind: Some(crate::proto::ArtifactKindInput {
-                kind: Some(crate::proto::artifact_kind_input::Kind::StepArtifact(())),
-            }),
-            relative_path: relative_path.clone(),
-            size_bytes,
-            sha256: prepared.sha256.to_vec(),
-            metadata_json: serde_json::json!(prepared.metadata).to_string(),
-            has_payload: true,
+    let mut remaining = planned.into_iter();
+    let mut in_flight = tokio::task::JoinSet::new();
+    loop {
+        while in_flight.len() < STEP_ARTIFACT_TRANSFER_CONCURRENCY
+            && let Some(artifact) = remaining.next()
+        {
+            let relative_path = artifact.relative_path(job.attempt);
+            let root = workspace.to_path_buf();
+            let step = step_name.to_owned();
+            let prepared = tokio::task::spawn_blocking(move || {
+                crate::step_artifacts::prepare_step_artifact(&root, &step, artifact)
+            })
+            .await
+            .map_err(|error| format!("Preparing artifact `{relative_path}` failed: {error}."))?
+            .map_err(|error| format!("Could not prepare artifact `{relative_path}`: {error}."))?;
+            let size_bytes = u64::try_from(prepared.payload.len())
+                .unwrap_or_else(|_| unreachable!("bounded payload fits in u64"));
+            let metadata = crate::proto::UploadJobArtifactMetadata {
+                job_id: job.id,
+                lease_id,
+                kind: Some(crate::proto::ArtifactKindInput {
+                    kind: Some(crate::proto::artifact_kind_input::Kind::StepArtifact(())),
+                }),
+                relative_path: relative_path.clone(),
+                size_bytes,
+                sha256: prepared.sha256.to_vec(),
+                metadata_json: serde_json::json!(prepared.metadata).to_string(),
+                has_payload: true,
+            };
+            let client = client.clone();
+            in_flight.spawn(
+                async move {
+                    let payload = Some(prepared.payload.as_slice());
+                    match upload_job_artifact(
+                        &client,
+                        metadata,
+                        payload,
+                        STEP_ARTIFACT_ATTEMPT_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok(_) => Ok((relative_path, size_bytes)),
+                        Err(status) => {
+                            Err(format!("Could not upload artifact `{relative_path}`: {status}."))
+                        },
+                    }
+                }
+                .in_current_span(),
+            );
+        }
+        let Some(uploaded) = in_flight.join_next().await else {
+            return Ok(());
         };
-        drop(
-            upload_job_artifact(client, metadata, Some(&prepared.payload)).await.map_err(
-                |status| format!("Could not upload artifact `{relative_path}`: {status}."),
-            )?,
-        );
+        let (relative_path, size_bytes) =
+            uploaded.map_err(|error| format!("Uploading a step artifact failed: {error}."))??;
         logs.system(&format!("uploaded step artifact `{relative_path}` ({size_bytes} bytes)"))
             .await;
     }
-    Ok(())
 }
 
 fn step_artifact_rules_for(
@@ -5771,7 +5880,8 @@ async fn upload_step_junit_reports(
             has_payload: true,
         };
         if let Err(error) =
-            upload_job_artifact(&context.client, upload, Some(bytes.as_slice())).await
+            upload_job_artifact(&context.client, upload, Some(&bytes), ARTIFACT_UPLOAD_TIMEOUT)
+                .await
         {
             logs.system(&format!("junit: failed to upload `{}`: {error}", file.relative_path))
                 .await;
@@ -8377,7 +8487,7 @@ mod tests {
             crate::agent::bearer(&token),
         );
         let options = crate::options::RunOptions {
-            workstation: None,
+            role: crate::options::Role::Server(crate::node::Config::default()),
             pause_file: None,
             server: "http://127.0.0.1:1".to_owned(),
             name: "test-worker".to_owned(),
@@ -8407,7 +8517,7 @@ mod tests {
         let headroom =
             crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
         std::sync::Arc::new(crate::agent::Context {
-            workstation: None,
+            machine_watch: crate::agent::MachineWatch::Nothing,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options,
@@ -8461,11 +8571,11 @@ mod tests {
             crate::agent::bearer(&token),
         );
         crate::agent::Context {
-            workstation: None,
+            machine_watch: crate::agent::MachineWatch::Nothing,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options: crate::options::RunOptions {
-                workstation: None,
+                role: crate::options::Role::Server(crate::node::Config::default()),
                 pause_file: None,
                 server: "http://127.0.0.1:1".to_owned(),
                 name: "test-worker".to_owned(),
@@ -8536,6 +8646,8 @@ mod tests {
         crate::proto::LeasedJobAssignment {
             expected_size: None,
             job: Some(crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: job_id,
                 run_id,
                 name: "build".to_owned(),
@@ -8566,10 +8678,12 @@ mod tests {
                 public_id: None,
             }),
             run: Some(crate::proto::Run {
+                failure_cause: 0,
                 pr_sender_is_bot: None,
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
                 id: run_id,
                 project_id: 1,
                 trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -8614,6 +8728,7 @@ mod tests {
                 default_branch: "main".to_owned(),
                 config_sync_error: None,
                 config_sync_error_at: None,
+                hold_bot_pull_requests: false,
             }),
             clone_token: None,
             cache_push_name: None,
@@ -8889,7 +9004,7 @@ mod tests {
             secrets = ["TOKEN"]
         "#;
         let (mut context, sha) = context_for_steps(&root, ci_toml);
-        std::sync::Arc::get_mut(&mut context).unwrap().options.labels = vec!["deploy".to_owned()];
+        std::sync::Arc::get_mut(&mut context).unwrap().options.role = crate::options::Role::Deploy;
         let mut assignment =
             step_assignment(1, &sha, "deploy", &["TOKEN"], &[("TOKEN", "fake-token")]);
         assignment.project.as_mut().unwrap().cache_name = Some("main".to_owned());
@@ -9573,8 +9688,10 @@ command = "touch {dir}/late-started"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 10,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -9595,11 +9712,14 @@ command = "touch {dir}/late-started"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 20,
             run_id: 10,
             name: "diff-check".to_owned(),
@@ -9729,6 +9849,8 @@ command = "touch {dir}/late-started"
     fn plans_eval_jobs_for_flake_checks_and_ci_toml_steps_with_when_filters() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -10045,8 +10167,10 @@ when.paths = ["docs/**"]
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 11,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -10067,11 +10191,14 @@ when.paths = ["docs/**"]
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 30,
             run_id: 11,
             name: "fmtRust".to_owned(),
@@ -10264,6 +10391,7 @@ command = \"true\"
     fn rejects_unspecified_proto_enums_and_reserved_or_invalid_eval_job_names() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let bad_run = crate::proto::Run {
+            failure_cause: 0,
             id: 1,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Unspecified),
@@ -10284,6 +10412,7 @@ command = \"true\"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
@@ -10319,6 +10448,8 @@ command = \"true\"
         );
 
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -10873,8 +11004,10 @@ command = \"true\"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 1,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -10895,11 +11028,14 @@ command = \"true\"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "build".to_owned(),
@@ -12175,6 +12311,8 @@ command = \"true\"
     #[test]
     fn plans_eval_jobs_for_matrix_steps_with_arch_routing_and_fan_in_limits() {
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -12347,8 +12485,10 @@ command = "echo publish"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 10,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -12369,12 +12509,15 @@ command = "echo publish"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let expanded_step = format!("matrix-echo/{host}/release");
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 21,
             run_id: 10,
             name: expanded_step.clone(),
@@ -12474,8 +12617,10 @@ command = "echo publish"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let mut run = crate::proto::Run {
+            failure_cause: 0,
             id: 42,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -12496,11 +12641,14 @@ command = "echo publish"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: Some("run-public-42".to_owned()),
             inputs: std::collections::HashMap::new(),
         };
         let mut job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 99,
             run_id: 42,
             name: "lint".to_owned(),
@@ -12777,6 +12925,7 @@ image = "alpine:3.21"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
 
         let cases = [
@@ -12836,6 +12985,7 @@ image = "alpine:3.21"
             cases
         {
             let run = crate::proto::Run {
+                failure_cause: 0,
                 id: 10,
                 project_id: 1,
                 trigger_event: i32::from(trigger),
@@ -12856,11 +13006,14 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: 20,
                 run_id: 10,
                 name: case_name.to_owned(),
@@ -13062,8 +13215,10 @@ image = "alpine:3.21"
                 default_branch: "main".to_owned(),
                 config_sync_error: None,
                 config_sync_error_at: None,
+                hold_bot_pull_requests: false,
             };
             let run = crate::proto::Run {
+                failure_cause: 0,
                 id: run_id,
                 project_id: 1,
                 trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -13084,11 +13239,14 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::Low),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::BotSender),
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: job_id,
                 run_id,
                 name: "nix-eval".to_owned(),
@@ -13407,6 +13565,753 @@ image = "alpine:3.21"
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
+    #[derive(Clone)]
+    enum MockDownload {
+        Serve { delay: std::time::Duration },
+        Corrupt { attempts: u32 },
+        Fail(tonic::Status),
+        Hang,
+    }
+
+    impl MockDownload {
+        const PROMPT: Self = Self::Serve { delay: std::time::Duration::ZERO };
+    }
+
+    #[derive(Clone, Default)]
+    enum MockUploads {
+        #[default]
+        Accept,
+        Hang,
+        HangExceptFailing {
+            relative_path: String,
+        },
+    }
+
+    #[derive(Clone)]
+    struct MockArtifactEntry {
+        listed: crate::proto::UpstreamJobArtifact,
+        payload: Vec<u8>,
+        download: MockDownload,
+    }
+
+    #[derive(Default)]
+    struct MockArtifactServerState {
+        by_step: std::sync::Mutex<
+            std::collections::HashMap<String, Vec<crate::proto::UpstreamJobArtifact>>,
+        >,
+        by_id: std::sync::Mutex<std::collections::HashMap<String, MockArtifactEntry>>,
+        list_calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        get_calls: std::sync::Mutex<std::collections::HashMap<String, u32>>,
+        uploads: std::sync::Mutex<MockUploads>,
+        uploaded: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        together: std::sync::OnceLock<tokio::sync::Barrier>,
+        active_gets: std::sync::atomic::AtomicUsize,
+        active_uploads: std::sync::atomic::AtomicUsize,
+        max_active_gets: std::sync::atomic::AtomicUsize,
+        max_active_uploads: std::sync::atomic::AtomicUsize,
+        get_started: tokio::sync::Notify,
+        upload_started: tokio::sync::Notify,
+    }
+
+    impl MockArtifactServerState {
+        fn add_file_artifact(
+            &self,
+            step: &str,
+            artifact_name: Option<&str>,
+            file_path: &str,
+            executable: bool,
+            payload: &[u8],
+            download: MockDownload,
+        ) -> crate::proto::UpstreamJobArtifact {
+            use sha2::Digest as _;
+
+            let planned = crate::step_artifacts::PlannedStepArtifact::File {
+                name: artifact_name.map(test_artifact_name),
+                path: file_path.to_owned(),
+            };
+            let metadata = crate::step_artifacts::StepArtifactMetadata {
+                step: step.to_owned(),
+                artifact_name: artifact_name.map(str::to_owned),
+                content: crate::step_artifacts::StepArtifactContent::File {
+                    path: file_path.to_owned(),
+                    executable,
+                },
+            };
+            let listed = crate::proto::UpstreamJobArtifact {
+                public_id: uuid::Uuid::new_v4().to_string(),
+                job_name: step.to_owned(),
+                relative_path: planned.relative_path(1),
+                size_bytes: u64::try_from(payload.len()).unwrap(),
+                sha256: sha2::Sha256::digest(payload).to_vec(),
+                metadata_json: serde_json::to_string(&metadata).unwrap(),
+            };
+            self.by_step.lock().unwrap().entry(step.to_owned()).or_default().push(listed.clone());
+            self.by_id.lock().unwrap().insert(
+                listed.public_id.clone(),
+                MockArtifactEntry { listed: listed.clone(), payload: payload.to_vec(), download },
+            );
+            listed
+        }
+
+        fn answer_together(&self, transfers: usize) {
+            self.together.set(tokio::sync::Barrier::new(transfers)).unwrap();
+        }
+
+        async fn wait_for_the_others(&self) {
+            if let Some(together) = self.together.get() {
+                together.wait().await;
+            }
+        }
+
+        fn list_count(&self, step: &str) -> usize {
+            self.list_calls.lock().unwrap().get(step).copied().unwrap_or(0)
+        }
+
+        fn get_count(&self, public_id: &str) -> u32 {
+            self.get_calls.lock().unwrap().get(public_id).copied().unwrap_or(0)
+        }
+    }
+
+    async fn wait_until_idle(active: &std::sync::atomic::AtomicUsize) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while active.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    struct ActiveCounterGuard<'a> {
+        counter: &'a std::sync::atomic::AtomicUsize,
+    }
+
+    impl<'a> ActiveCounterGuard<'a> {
+        fn enter(
+            counter: &'a std::sync::atomic::AtomicUsize,
+            max_counter: &std::sync::atomic::AtomicUsize,
+        ) -> Self {
+            let current = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            max_counter.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+            Self { counter }
+        }
+    }
+
+    impl Drop for ActiveCounterGuard<'_> {
+        fn drop(&mut self) {
+            self.counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockArtifactService {
+        state: std::sync::Arc<MockArtifactServerState>,
+    }
+
+    impl tonic::server::NamedService for MockArtifactService {
+        const NAME: &'static str = "garimpo.v1.WorkerService";
+    }
+
+    struct ListSvc(std::sync::Arc<MockArtifactServerState>);
+
+    impl tonic::server::UnaryService<crate::proto::ListUpstreamArtifactsRequest> for ListSvc {
+        type Response = crate::proto::ListUpstreamArtifactsResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<crate::proto::ListUpstreamArtifactsRequest>,
+        ) -> Self::Future {
+            let state = std::sync::Arc::clone(&self.0);
+            Box::pin(async move {
+                let step = request.into_inner().upstream_job_name;
+                *state.list_calls.lock().unwrap().entry(step.clone()).or_insert(0) += 1;
+                let artifacts =
+                    state.by_step.lock().unwrap().get(&step).cloned().unwrap_or_default();
+                Ok(tonic::Response::new(crate::proto::ListUpstreamArtifactsResponse { artifacts }))
+            })
+        }
+    }
+
+    type MockGetStream = std::pin::Pin<
+        Box<
+            dyn tokio_stream::Stream<
+                    Item = Result<crate::proto::GetUpstreamArtifactResponse, tonic::Status>,
+                > + Send
+                + 'static,
+        >,
+    >;
+
+    struct GetUpstreamSvc(std::sync::Arc<MockArtifactServerState>);
+
+    impl tonic::server::ServerStreamingService<crate::proto::GetUpstreamArtifactRequest>
+        for GetUpstreamSvc
+    {
+        type Response = crate::proto::GetUpstreamArtifactResponse;
+        type ResponseStream = MockGetStream;
+        type Future =
+            tonic::codegen::BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<crate::proto::GetUpstreamArtifactRequest>,
+        ) -> Self::Future {
+            let state = std::sync::Arc::clone(&self.0);
+            Box::pin(async move {
+                let artifact_uuid = request.into_inner().artifact_uuid;
+                let attempt = {
+                    let mut calls = state.get_calls.lock().unwrap();
+                    let entry = calls.entry(artifact_uuid.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let entry = state.by_id.lock().unwrap().get(&artifact_uuid).cloned();
+                let Some(entry) = entry else {
+                    return Err(tonic::Status::not_found("artifact not found"));
+                };
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                let state_task = std::sync::Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _guard = ActiveCounterGuard::enter(
+                        &state_task.active_gets,
+                        &state_task.max_active_gets,
+                    );
+                    state_task.get_started.notify_waiters();
+                    state_task.wait_for_the_others().await;
+                    let mut payload = entry.payload;
+                    match entry.download {
+                        MockDownload::Serve { delay } => tokio::time::sleep(delay).await,
+                        MockDownload::Corrupt { attempts } => {
+                            if attempt <= attempts {
+                                payload[0] ^= 0xff;
+                            }
+                        },
+                        MockDownload::Fail(status) => {
+                            drop(tx.send(Err(status)).await);
+                            return;
+                        },
+                        MockDownload::Hang => {
+                            tx.closed().await;
+                            return;
+                        },
+                    }
+                    if tx
+                        .send(Ok(crate::proto::GetUpstreamArtifactResponse {
+                            payload: Some(
+                                crate::proto::get_upstream_artifact_response::Payload::Artifact(
+                                    entry.listed,
+                                ),
+                            ),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    for chunk in payload.chunks(crate::job::ARTIFACT_UPLOAD_CHUNK_BYTES) {
+                        if tx
+                            .send(Ok(crate::proto::GetUpstreamArtifactResponse {
+                                payload: Some(
+                                    crate::proto::get_upstream_artifact_response::Payload::Chunk(
+                                        chunk.to_vec(),
+                                    ),
+                                ),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+                let stream: MockGetStream =
+                    Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
+                Ok(tonic::Response::new(stream))
+            })
+        }
+    }
+
+    struct UploadArtifactSvc(std::sync::Arc<MockArtifactServerState>);
+
+    impl tonic::server::ClientStreamingService<crate::proto::UploadJobArtifactRequest>
+        for UploadArtifactSvc
+    {
+        type Response = crate::proto::UploadJobArtifactResponse;
+        type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<tonic::Streaming<crate::proto::UploadJobArtifactRequest>>,
+        ) -> Self::Future {
+            let state = std::sync::Arc::clone(&self.0);
+            Box::pin(async move {
+                let _guard =
+                    ActiveCounterGuard::enter(&state.active_uploads, &state.max_active_uploads);
+                state.upload_started.notify_waiters();
+                let mut stream = request.into_inner();
+                let mut path = String::new();
+                let mut bytes = Vec::new();
+                while let Some(message) = stream.message().await? {
+                    match message.payload {
+                        Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
+                            meta,
+                        )) => {
+                            path = meta.relative_path;
+                        },
+                        Some(crate::proto::upload_job_artifact_request::Payload::Chunk(chunk)) => {
+                            bytes.extend_from_slice(&chunk);
+                        },
+                        None => {},
+                    }
+                }
+                state.wait_for_the_others().await;
+                let uploads = state.uploads.lock().unwrap().clone();
+                match uploads {
+                    MockUploads::Accept => {},
+                    MockUploads::HangExceptFailing { relative_path } if relative_path == path => {
+                        return Err(tonic::Status::invalid_argument("rejected test artifact"));
+                    },
+                    MockUploads::Hang | MockUploads::HangExceptFailing { .. } => {
+                        std::future::pending::<()>().await;
+                    },
+                }
+                state.uploaded.lock().unwrap().insert(path, bytes);
+                Ok(tonic::Response::new(crate::proto::UploadJobArtifactResponse {
+                    artifact_public_id: uuid::Uuid::new_v4().to_string(),
+                    outcome: Some(crate::proto::upload_job_artifact_response::Outcome::Created(())),
+                }))
+            })
+        }
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
+        for MockArtifactService
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let state = std::sync::Arc::clone(&self.state);
+            match req.uri().path() {
+                "/garimpo.v1.WorkerService/ListUpstreamArtifacts" => Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(ListSvc(state), req).await)
+                }),
+                "/garimpo.v1.WorkerService/GetUpstreamArtifact" => Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.server_streaming(GetUpstreamSvc(state), req).await)
+                }),
+                "/garimpo.v1.WorkerService/UploadJobArtifact" => Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.client_streaming(UploadArtifactSvc(state), req).await)
+                }),
+                _ => Box::pin(async move {
+                    Ok(tonic::Status::unimplemented("unimplemented mock RPC").into_http())
+                }),
+            }
+        }
+    }
+
+    struct MockArtifactHarness {
+        client: crate::agent::Client,
+        state: std::sync::Arc<MockArtifactServerState>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockArtifactHarness {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn spawn_mock_artifact_server() -> MockArtifactHarness {
+        use tokio_stream::StreamExt as _;
+
+        let state = std::sync::Arc::new(MockArtifactServerState::default());
+        let service = MockArtifactService { state: std::sync::Arc::clone(&state) };
+        let (client_end, server_end) = tokio::io::duplex(1024 * 1024);
+        let incoming =
+            tokio_stream::once(Ok::<_, std::io::Error>(server_end)).chain(tokio_stream::pending());
+        let server = tokio::spawn(async move {
+            drop(
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(incoming)
+                    .await,
+            );
+        });
+        let mut client_end = Some(client_end);
+        let channel = tonic::transport::Endpoint::from_static("http://mock")
+            .connect_with_connector(tower::service_fn(move |_| {
+                let connection = client_end.take().map(hyper_util::rt::TokioIo::new);
+                std::future::ready(connection.ok_or("the mock server takes one connection"))
+            }))
+            .await
+            .unwrap();
+        let token = crate::agent::Token::parse("test-worker-token").unwrap();
+        let client = crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
+            channel,
+            crate::agent::bearer(&token),
+        );
+        MockArtifactHarness { client, state, server }
+    }
+
+    fn test_step_name(name: &str) -> crate::config::StepName {
+        crate::config::StepName::parse(name).unwrap()
+    }
+
+    fn test_artifact_name(name: &str) -> crate::config::ArtifactName {
+        crate::config::ArtifactName::parse("test", name).unwrap()
+    }
+
+    fn test_artifact_target(path: &str) -> crate::config::ArtifactTargetPath {
+        crate::config::ArtifactTargetPath::parse("test", path).unwrap()
+    }
+
+    fn test_artifact_pattern(pattern: &str) -> crate::config::ArtifactPathPattern {
+        crate::config::ArtifactPathPattern::parse("build", pattern).unwrap()
+    }
+
+    fn test_job_for_artifacts(id: i64, attempt: u32) -> crate::proto::Job {
+        let mut assignment = test_assignment(id, 1, 77, &"a".repeat(40), None);
+        let mut job = assignment.job.take().unwrap();
+        job.attempt = attempt;
+        job
+    }
+
+    #[tokio::test]
+    async fn download_step_artifacts_deduplicates_upstream_step_listings() {
+        let harness = spawn_mock_artifact_server().await;
+        for (step, name, path, payload) in [
+            ("build", "bin", "app", "binary-bytes"),
+            ("build", "docs", "readme.txt", "docs-bytes"),
+            ("lint", "report", "lint.txt", "lint-ok"),
+        ] {
+            harness.state.add_file_artifact(
+                step,
+                Some(name),
+                path,
+                false,
+                payload.as_bytes(),
+                MockDownload::PROMPT,
+            );
+        }
+
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-dl-dedup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (logs, _rx) = crate::upload::channel();
+        let downloads = vec![
+            crate::config::ArtifactDownloadSpec {
+                from: test_step_name("build"),
+                name: Some(test_artifact_name("bin")),
+                path: Some(test_artifact_target("out/bin")),
+            },
+            crate::config::ArtifactDownloadSpec {
+                from: test_step_name("build"),
+                name: Some(test_artifact_name("docs")),
+                path: Some(test_artifact_target("out/docs")),
+            },
+            crate::config::ArtifactDownloadSpec {
+                from: test_step_name("lint"),
+                name: None,
+                path: Some(test_artifact_target("out/lint")),
+            },
+        ];
+
+        crate::job::download_step_artifacts(&harness.client, 10, 20, &scratch, &downloads, &logs)
+            .await
+            .unwrap();
+
+        assert_eq!(harness.state.list_count("build"), 1);
+        assert_eq!(harness.state.list_count("lint"), 1);
+        assert_eq!(std::fs::read(scratch.join("out/bin/app")).unwrap(), b"binary-bytes");
+        assert_eq!(std::fs::read(scratch.join("out/docs/readme.txt")).unwrap(), b"docs-bytes");
+        assert_eq!(std::fs::read(scratch.join("out/lint/lint.txt")).unwrap(), b"lint-ok");
+
+        let missing = vec![
+            crate::config::ArtifactDownloadSpec {
+                from: test_step_name("build"),
+                name: Some(test_artifact_name("bin")),
+                path: None,
+            },
+            crate::config::ArtifactDownloadSpec {
+                from: test_step_name("build"),
+                name: Some(test_artifact_name("missing")),
+                path: None,
+            },
+        ];
+        let error =
+            crate::job::download_step_artifacts(&harness.client, 10, 20, &scratch, &missing, &logs)
+                .await
+                .unwrap_err();
+        assert_eq!(error, "Required upstream artifact `missing` from step `build` was not found.");
+        assert_eq!(harness.state.list_count("build"), 2);
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_step_artifacts_preserves_last_rule_wins_order_and_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let harness = spawn_mock_artifact_server().await;
+        for (name, executable, payload, delay_ms) in [
+            ("first", false, "first-version", 80),
+            ("second", true, "second-version-exec", 20),
+            ("third", false, "third-version-final", 0),
+        ] {
+            let delay = std::time::Duration::from_millis(delay_ms);
+            harness.state.add_file_artifact(
+                "build",
+                Some(name),
+                "tool.sh",
+                executable,
+                payload.as_bytes(),
+                MockDownload::Serve { delay },
+            );
+        }
+        let into_merged = |name| crate::config::ArtifactDownloadSpec {
+            from: test_step_name("build"),
+            name: Some(test_artifact_name(name)),
+            path: Some(test_artifact_target("merged")),
+        };
+        let (logs, _rx) = crate::upload::channel();
+
+        for (names, payload, mode) in [
+            (vec!["first", "second", "third"], "third-version-final", 0o644),
+            (vec!["first", "second"], "second-version-exec", 0o755),
+        ] {
+            let workspace =
+                std::env::temp_dir().join(format!("garimpo-dl-order-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&workspace).unwrap();
+            let downloads: Vec<_> = names.into_iter().map(into_merged).collect();
+
+            crate::job::download_step_artifacts(
+                &harness.client,
+                11,
+                21,
+                &workspace,
+                &downloads,
+                &logs,
+            )
+            .await
+            .unwrap();
+
+            let merged = workspace.join("merged/tool.sh");
+            assert_eq!(std::fs::read(&merged).unwrap(), payload.as_bytes());
+            assert_eq!(std::fs::metadata(&merged).unwrap().permissions().mode() & 0o777, mode);
+            std::fs::remove_dir_all(&workspace).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn download_upstream_step_artifact_retries_corrupted_sha256_and_fails_on_exhaustion() {
+        let harness = spawn_mock_artifact_server().await;
+        let payload = vec![0x5a_u8; 256 * 1024];
+        let recoverable = harness.state.add_file_artifact(
+            "build",
+            Some("flaky"),
+            "blob.bin",
+            false,
+            &payload,
+            MockDownload::Corrupt { attempts: 1 },
+        );
+
+        let got =
+            crate::job::download_upstream_step_artifact(&harness.client, 12, 22, &recoverable)
+                .await
+                .unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(harness.state.get_count(&recoverable.public_id), 2);
+
+        let always_corrupt = harness.state.add_file_artifact(
+            "build",
+            Some("broken"),
+            "blob.bin",
+            false,
+            &payload,
+            MockDownload::Corrupt { attempts: u32::MAX },
+        );
+
+        let status =
+            crate::job::download_upstream_step_artifact(&harness.client, 12, 22, &always_corrupt)
+                .await
+                .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DataLoss);
+        assert!(status.message().contains("SHA-256"), "{}", status.message());
+        assert!(harness.state.get_count(&always_corrupt.public_id) > 1);
+    }
+
+    #[test]
+    fn a_downloaded_artifact_is_hashed_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let harness = spawn_mock_artifact_server().await;
+            let artifact = harness.state.add_file_artifact(
+                "build",
+                None,
+                "blob.bin",
+                false,
+                b"blob",
+                MockDownload::PROMPT,
+            );
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let only_blocking_thread = tokio::task::spawn_blocking(move || released.recv());
+            let mut download = std::pin::pin!(crate::job::download_upstream_step_artifact(
+                &harness.client,
+                12,
+                22,
+                &artifact,
+            ));
+
+            let while_occupied =
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut download).await;
+            assert!(while_occupied.is_err(), "hashed on the runtime's own thread");
+
+            release.send(()).unwrap();
+            only_blocking_thread.await.unwrap().unwrap();
+            assert_eq!(download.await.unwrap(), b"blob");
+            assert_eq!(harness.state.get_count(&artifact.public_id), 1);
+        });
+    }
+
+    #[tokio::test]
+    async fn step_artifacts_transfer_at_most_four_at_a_time() {
+        let transfers_max = crate::job::STEP_ARTIFACT_TRANSFER_CONCURRENCY;
+        let harness = spawn_mock_artifact_server().await;
+        harness.state.answer_together(transfers_max);
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-transfers-{}", uuid::Uuid::new_v4()));
+        let (produced, fetched) = (scratch.join("produced"), scratch.join("fetched"));
+        std::fs::create_dir_all(&produced).unwrap();
+        std::fs::create_dir_all(&fetched).unwrap();
+        let mut payloads = std::collections::BTreeMap::new();
+        for index in 0..transfers_max * 2 {
+            let file = format!("file-{index}.bin");
+            let payload = vec![u8::try_from(index).unwrap(); 100_000 + index];
+            std::fs::write(produced.join(&file), &payload).unwrap();
+            harness.state.add_file_artifact(
+                "build",
+                None,
+                &file,
+                false,
+                &payload,
+                MockDownload::PROMPT,
+            );
+            payloads.insert(format!("step-artifacts/attempt-1/files/{file}"), payload);
+        }
+        let (logs, _rx) = crate::upload::channel();
+
+        let transfers = async {
+            let rules = vec![crate::config::ArtifactUploadSpec {
+                name: None,
+                paths: vec![test_artifact_pattern("file-*.bin")],
+                when: crate::config::StepWhenStatus::OnSuccess,
+            }];
+            let job = test_job_for_artifacts(16, 1);
+            let client = &harness.client;
+            crate::job::upload_step_artifacts(client, &job, 26, &produced, "build", rules, &logs)
+                .await
+                .unwrap();
+            let downloads = [crate::config::ArtifactDownloadSpec {
+                from: test_step_name("build"),
+                name: None,
+                path: None,
+            }];
+            crate::job::download_step_artifacts(client, 17, 27, &fetched, &downloads, &logs)
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), transfers)
+            .await
+            .expect("a full set of transfers runs together");
+
+        let peak = |active: &std::sync::atomic::AtomicUsize| {
+            active.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(peak(&harness.state.max_active_uploads), transfers_max);
+        assert_eq!(peak(&harness.state.max_active_gets), transfers_max);
+        assert_eq!(*harness.state.uploaded.lock().unwrap(), payloads);
+        for (relative_path, payload) in &payloads {
+            let file = relative_path.rsplit_once('/').unwrap().1;
+            assert_eq!(std::fs::read(fetched.join(file)).unwrap(), *payload);
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_step_artifacts_aborts_in_flight_tasks_on_error_and_cancellation() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-dl-abort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (logs, _rx) = crate::upload::channel();
+        let downloads = vec![crate::config::ArtifactDownloadSpec {
+            from: test_step_name("build"),
+            name: None,
+            path: None,
+        }];
+        let add = |harness: &MockArtifactHarness, path: &str, download: MockDownload| {
+            harness.state.add_file_artifact("build", None, path, false, b"x", download);
+        };
+
+        let harness = spawn_mock_artifact_server().await;
+        harness.state.answer_together(crate::job::STEP_ARTIFACT_TRANSFER_CONCURRENCY);
+        add(&harness, "a.txt", MockDownload::Fail(tonic::Status::not_found("gone")));
+        for path in ["b.txt", "c.txt", "d.txt"] {
+            add(&harness, path, MockDownload::Hang);
+        }
+        let error = crate::job::download_step_artifacts(
+            &harness.client,
+            13,
+            23,
+            &scratch,
+            &downloads,
+            &logs,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Could not download artifact"), "{error}");
+        wait_until_idle(&harness.state.active_gets).await;
+
+        let cancel_harness = spawn_mock_artifact_server().await;
+        for path in ["w.txt", "x.txt", "y.txt", "z.txt"] {
+            add(&cancel_harness, path, MockDownload::Hang);
+        }
+        let all_started = async {
+            while cancel_harness.state.active_gets.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                cancel_harness.state.get_started.notified().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = all_started => {},
+            ended = crate::job::download_step_artifacts(
+                &cancel_harness.client,
+                14,
+                24,
+                &scratch,
+                &downloads,
+                &logs,
+            ) => panic!("hung downloads ended: {ended:?}"),
+        }
+        wait_until_idle(&cancel_harness.state.active_gets).await;
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
     async fn run_limited_build(
         timeout_secs: Option<crate::config::JobTimeout>,
         build: &str,
@@ -13473,6 +14378,79 @@ image = "alpine:3.21"
         let stat = std::path::Path::new("/proc").join(child.trim()).join("stat");
         let state = std::fs::read_to_string(stat).unwrap_or_default();
         assert!(state.is_empty() || state.contains(") Z "), "the build left a process: {state}");
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_step_artifacts_aborts_in_flight_tasks_on_error_and_cancellation() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-ul-abort-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        for index in 0..4_usize {
+            std::fs::write(scratch.join(format!("file-{index}.bin")), vec![0x11_u8; 4096]).unwrap();
+        }
+        let rules = vec![crate::config::ArtifactUploadSpec {
+            name: None,
+            paths: vec![test_artifact_pattern("file-*.bin")],
+            when: crate::config::StepWhenStatus::OnSuccess,
+        }];
+        let job = test_job_for_artifacts(15, 1);
+        let (logs, _rx) = crate::upload::channel();
+
+        let harness = spawn_mock_artifact_server().await;
+        harness.state.answer_together(crate::job::STEP_ARTIFACT_TRANSFER_CONCURRENCY);
+        *harness.state.uploads.lock().unwrap() = MockUploads::HangExceptFailing {
+            relative_path: "step-artifacts/attempt-1/files/file-0.bin".to_owned(),
+        };
+
+        let error = crate::job::upload_step_artifacts(
+            &harness.client,
+            &job,
+            25,
+            &scratch,
+            "build",
+            rules.clone(),
+            &logs,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Could not upload artifact"), "{error}");
+        wait_until_idle(&harness.state.active_uploads).await;
+
+        let cancel_harness = spawn_mock_artifact_server().await;
+        *cancel_harness.state.uploads.lock().unwrap() = MockUploads::Hang;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let state_ref = std::sync::Arc::clone(&cancel_harness.state);
+        tokio::spawn(async move {
+            while state_ref.active_uploads.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                state_ref.upload_started.notified().await;
+            }
+            cancel_trigger.cancel();
+        });
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_mins(5),
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                crate::process::StopCause::Cancelled
+            }),
+        );
+        let success =
+            crate::job::exited(std::os::unix::process::ExitStatusExt::from_raw(0), "true", "1s");
+        let upload = crate::job::upload_step_artifacts(
+            &cancel_harness.client,
+            &job,
+            26,
+            &scratch,
+            "build",
+            rules,
+            &logs,
+        );
+        let ending = crate::job::finish_step_artifacts(upload, success, &logs, &mut stopper).await;
+        assert_eq!(ending, crate::job::Ending::Abandon(crate::process::StopCause::Cancelled));
+        wait_until_idle(&cancel_harness.state.active_uploads).await;
+
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 

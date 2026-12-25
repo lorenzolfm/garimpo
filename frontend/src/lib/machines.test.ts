@@ -8,6 +8,7 @@ import {
   buildWorkerNixosSnippet,
   buildWorkerSetupSnippets,
   formatWorkerBudget,
+  formatWorkerBudgetLimit,
   formatWorkerGateLabel,
   formatWorkerHeadroom,
   hasDeployLabel,
@@ -211,6 +212,11 @@ describe("plain-language headroom, budget, and gate formatters", () => {
       }),
       "Fixed slots (saved budget: up to 6.0 cores, 24.0 GiB memory, max 4 jobs, 4.0 GiB floor)",
     );
+    assert.equal(
+      formatWorkerBudgetLimit({ coresMillicores: 11_000, memoryMib: 9_216 }),
+      "Largest budget its node can spare: 11.0 cores, 9.0 GiB memory",
+    );
+    assert.equal(formatWorkerBudgetLimit(null), null);
     assert.equal(
       formatWorkerGateLabel({ kind: "idle", reason: "hid_idle=14s < 300s", since: null }),
       "Paused by owner activity",

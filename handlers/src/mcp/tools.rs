@@ -13,6 +13,7 @@ pub(crate) enum ToolKind {
     ListFuzzTargetsAndRuns,
     ListMutationRuns,
     ListInsights,
+    Inbox(crate::mcp::inbox::InboxTool),
     GetProjectObservability,
     Signal(crate::mcp::signals::SignalTool),
     Integration(crate::mcp::integrations::IntegrationTool),
@@ -32,7 +33,11 @@ impl ToolKind {
                 Some(database::types::loops::LoopRead::Signals)
             },
             Self::ListInsights => Some(database::types::loops::LoopRead::Insights),
-            Self::ListProjects | Self::ListWorkers | Self::Integration(_) | Self::Write(_) => None,
+            Self::ListProjects
+            | Self::ListWorkers
+            | Self::Inbox(_)
+            | Self::Integration(_)
+            | Self::Write(_) => None,
         }
     }
 
@@ -57,6 +62,7 @@ impl ToolKind {
             Self::Write(_) if !scope.writes() => Some("active write scope required"),
             Self::Signal(_) | Self::Integration(_) if !analyst => Some("analyst scope required"),
             Self::ListWorkers if analyst => Some("an analyst token reads only its own project"),
+            Self::Inbox(_) if analyst => Some("an analyst token may not read the inbox"),
             _ => None,
         }
     }
@@ -83,6 +89,10 @@ pub(crate) struct ToolSpec {
 
 const fn write_tool(tool: features::mcp::WriteTool, summary: &'static str) -> ToolSpec {
     ToolSpec { kind: ToolKind::Write(tool), name: tool.name(), summary }
+}
+
+const fn inbox_tool(tool: crate::mcp::inbox::InboxTool, name: &'static str) -> ToolSpec {
+    ToolSpec { kind: ToolKind::Inbox(tool), name, summary: crate::mcp::inbox::summary(tool) }
 }
 
 const fn signal_tool(tool: crate::mcp::signals::SignalTool, name: &'static str) -> ToolSpec {
@@ -164,6 +174,8 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                   current metric values, and linked GitHub issues, optionally filtered by \
                   project (slug or public_id) and state. Bounded to 50 insights per page.",
     },
+    inbox_tool(crate::mcp::inbox::InboxTool::List, "list_inbox"),
+    inbox_tool(crate::mcp::inbox::InboxTool::Get, "get_inbox_item"),
     ToolSpec {
         kind: ToolKind::GetProjectObservability,
         name: "get_project_observability",
@@ -230,8 +242,16 @@ pub(crate) fn find_tool(name: &str) -> Option<ToolSpec> {
     TOOLS.iter().copied().find(|spec| spec.name == name)
 }
 
-pub(crate) fn tool_description(spec: ToolSpec) -> String {
-    format!("{} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
+const INBOX_POINTER: &str = " For what needs a person now, with grades and solutions, use \
+                             list_inbox: it holds the insights too.";
+
+fn tool_description(spec: ToolSpec, caller: Caller) -> String {
+    let inbox = ToolKind::Inbox(crate::mcp::inbox::InboxTool::List);
+    let pointer = match spec.kind {
+        ToolKind::ListInsights if inbox.refusal(caller).is_none() => INBOX_POINTER,
+        _ => "",
+    };
+    format!("{}{pointer} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
 }
 
 fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
@@ -247,6 +267,7 @@ fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
 
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
+        ToolKind::Inbox(tool) => crate::mcp::inbox::tool_input_schema(tool),
         ToolKind::Signal(tool) => crate::mcp::signals::tool_input_schema(tool),
         ToolKind::Integration(tool) => crate::mcp::integrations::tool_input_schema(tool),
         ToolKind::Write(tool) => match tool {
@@ -771,7 +792,7 @@ pub(crate) fn tools_list_json(caller: Caller) -> serde_json::Value {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
                 "name": spec.name,
-                "description": tool_description(spec),
+                "description": tool_description(spec, caller),
                 "inputSchema": tool_input_schema(spec.kind),
                 "annotations": {
                     "readOnlyHint": !write,
@@ -1013,6 +1034,7 @@ pub(crate) struct McpRunOutput {
     pub(crate) priority_reason: String,
     pub(crate) state: String,
     pub(crate) cancel_reason: Option<String>,
+    pub(crate) failure_cause: Option<String>,
     pub(crate) created_at: String,
     pub(crate) started_at: Option<String>,
     pub(crate) finished_at: Option<String>,
@@ -1063,6 +1085,8 @@ pub(crate) struct McpJobOutput {
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) network_failure: bool,
+    pub(crate) failure_cause: Option<String>,
+    pub(crate) failure_line: Option<String>,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -1176,6 +1200,12 @@ pub(crate) struct McpWorkerBudgetOutput {
     pub(crate) memory_floor_mib: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerBudgetLimitOutput {
+    pub(crate) cores_millicores: u32,
+    pub(crate) memory_mib: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
@@ -1192,6 +1222,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) budget: Option<McpWorkerBudgetOutput>,
     pub(crate) supports_budget_leasing: bool,
     pub(crate) owner_budget: Option<String>,
+    pub(crate) budget_limit: Option<McpWorkerBudgetLimitOutput>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -1787,7 +1818,9 @@ fn format_sha256_hex(digest: &database::types::Sha256Digest) -> String {
     hex
 }
 
-fn parse_page_limit(raw: Option<u32>) -> Result<features::mcp::PageLimit, ToolCallError> {
+pub(crate) fn parse_page_limit(
+    raw: Option<u32>,
+) -> Result<features::mcp::PageLimit, ToolCallError> {
     let max = features::mcp::PAGE_LIMIT_MAX;
     let Some(n) = raw else {
         return Ok(features::mcp::PageLimit::DEFAULT);
@@ -1798,7 +1831,9 @@ fn parse_page_limit(raw: Option<u32>) -> Result<features::mcp::PageLimit, ToolCa
         .ok_or_else(|| ToolCallError::InvalidArguments(format!("limit must be in 1..={max}")))
 }
 
-fn parse_project_filter(raw: &str) -> Result<features::mcp::ProjectFilter, ToolCallError> {
+pub(crate) fn parse_project_filter(
+    raw: &str,
+) -> Result<features::mcp::ProjectFilter, ToolCallError> {
     if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
         return Ok(features::mcp::ProjectFilter::PublicId(public_id));
     }
@@ -1928,6 +1963,7 @@ fn map_run(
         priority_reason: run.priority_reason().as_str().to_owned(),
         state: run.state.as_str().to_owned(),
         cancel_reason: run.cancel_reason.map(|reason| reason.as_str().to_owned()),
+        failure_cause: run.failure_cause.map(|cause| cause.as_str().to_owned()),
         created_at: format_timestamp(run.created_at),
         started_at: run.started_at.map(format_timestamp),
         finished_at: run.finished_at.map(format_timestamp),
@@ -1981,12 +2017,17 @@ pub(crate) async fn execute(
     kind: ToolKind,
     raw_arguments: serde_json::Value,
 ) -> Result<crate::mcp::integrations::Output, ToolCallError> {
+    if let ToolKind::Integration(_) | ToolKind::Inbox(_) = kind
+        && kind.refusal(Caller::of(token)).is_some()
+    {
+        return Err(ToolCallError::Forbidden);
+    }
     if let ToolKind::Integration(tool) = kind {
-        if kind.refusal(Caller::of(token)).is_some() {
-            return Err(ToolCallError::Forbidden);
-        }
         let arguments = object_arguments(raw_arguments)?;
         return crate::mcp::integrations::execute(state, token, tool, arguments).await;
+    }
+    if let ToolKind::Inbox(tool) = kind {
+        return crate::mcp::inbox::execute(state, tool, object_arguments(raw_arguments)?).await;
     }
     execute_json(state, token, kind, raw_arguments).await.map(Into::into)
 }
@@ -2015,7 +2056,9 @@ async fn execute_json(
     let arguments = object_arguments(raw_arguments)?;
     match kind {
         ToolKind::Write(_) => unreachable!("write tools dispatched before reads"),
-        ToolKind::Integration(_) => unreachable!("integrations dispatched before reads"),
+        ToolKind::Integration(_) | ToolKind::Inbox(_) => {
+            unreachable!("integrations and the inbox are dispatched before reads")
+        },
         ToolKind::Signal(tool) => crate::mcp::signals::execute(state, token, tool, arguments).await,
         ToolKind::ListProjects => {
             let args: ListProjectsArgs = serde_json::from_value(arguments).map_err(|error| {
@@ -2170,6 +2213,11 @@ async fn execute_json(
                                     .map(database::types::WorkerName::into_string),
                                 exit_code: item.job.exit_code,
                                 network_failure: item.job.network_failure.is_some(),
+                                failure_cause: item
+                                    .job
+                                    .failure_cause
+                                    .map(|cause| cause.as_str().to_owned()),
+                                failure_line: item.job.failure_line.as_deref().map(str::to_owned),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {
@@ -2270,6 +2318,14 @@ async fn execute_json(
                     Err(ToolCallError::NotFound("job not found".to_owned()))
                 },
                 features::mcp::JobLogOutcome::Found { job_id, job_public_id, page } => {
+                    let recorded = features::mcp::record_job_log_read(pool, token, job_id, &page);
+                    let recorded = recorded.await.map_err(ToolCallError::Database)?;
+                    if recorded == features::mcp::LogReadOutcome::TooMany {
+                        return Err(ToolCallError::InvalidArguments(format!(
+                            "an analysis reads at most {} pages of job logs",
+                            database::queries::job_log_reads::PER_TOKEN_MAX
+                        )));
+                    }
                     let output = map_job_log_output(*job_id, job_public_id.to_string(), page);
                     Ok(serde_json::to_value(output).unwrap_or_else(|error| {
                         unreachable!("typed MCP output serializes: {error}")
@@ -2369,6 +2425,13 @@ async fn execute_json(
                                 memory_floor_mib: budget.memory_floor_mib_u32(),
                             }
                         });
+                    let budget_limit =
+                        item.worker.budget_limit().map_err(ToolCallError::Database)?.map(|limit| {
+                            McpWorkerBudgetLimitOutput {
+                                cores_millicores: limit.cores_millicores_u32(),
+                                memory_mib: limit.memory_mib_u32(),
+                            }
+                        });
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2383,6 +2446,7 @@ async fn execute_json(
                             .worker
                             .owner_budget
                             .map(|applies| applies.as_str().to_owned()),
+                        budget_limit,
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker

@@ -86,6 +86,10 @@ impl Window {
         self.end
     }
 
+    fn last_moment(self) -> Self {
+        Self { start: self.end - time::Duration::SECOND, end: self.end }
+    }
+
     fn seconds(&self) -> u32 {
         u32::try_from((self.end - self.start).whole_seconds())
             .unwrap_or_else(|_| unreachable!("a window is 60..=604800 seconds"))
@@ -258,6 +262,25 @@ pub enum Refusal {
     TooLarge,
 }
 
+impl Refusal {
+    #[must_use]
+    pub const fn may_pass(&self) -> bool {
+        match self {
+            Self::NoMapping
+            | Self::MappingDisabled
+            | Self::DataSourceDisabled
+            | Self::TokenUnreadable
+            | Self::DataSource(_) => true,
+            Self::NoMappedService
+            | Self::Feed(_)
+            | Self::FeedOfAnotherType(_)
+            | Self::Query(_)
+            | Self::Rejected(_)
+            | Self::TooLarge => false,
+        }
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -424,76 +447,49 @@ pub struct QueryRequest {
     pub limit: std::num::NonZeroU16,
 }
 
-struct Grounds {
+pub(crate) enum ScopedQuery {
+    Metrics(sentinel::scope::ScopedPromql),
+    Logs(sentinel::scope::ScopedLogql),
+    Traces(sentinel::scope::ScopedTraceql),
+}
+
+impl ScopedQuery {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Metrics(scoped) => scoped.as_str(),
+            Self::Logs(scoped) => scoped.as_str(),
+            Self::Traces(scoped) => scoped.as_str(),
+        }
+    }
+}
+
+pub(crate) struct ProjectScope {
     project_slug: database::types::ProjectSlug,
     mapping: database::queries::observability::ProjectObservabilityRow,
     services: Vec<database::types::observability::ObservabilityServiceName>,
-    feed: database::queries::data_sources::FeedRef,
-    base_url: database::types::data_sources::DataSourceBaseUrl,
-    token: crate::data_sources::Token,
 }
 
-impl Grounds {
-    async fn of(
-        garimpo: Garimpo<'_>,
+impl ProjectScope {
+    pub(crate) async fn of(
+        connection: &mut database::ReadConnection<'_>,
         project_id: database::types::ProjectId,
-        kind: SignalKind,
-        choice: crate::observability::FeedChoice,
     ) -> Result<Result<Self, Refusal>, database::Error> {
-        let found = garimpo
-            .pool
-            .read(async move |connection| {
-                let project =
-                    database::queries::mcp_read::get_project_ref_by_id(connection, project_id)
-                        .await?;
-                let mapping = database::queries::observability::get_project_observability(
-                    connection, project_id,
-                )
+        let project =
+            database::queries::mcp_read::get_project_ref_by_id(connection, project_id).await?;
+        let mapping =
+            database::queries::observability::get_project_observability(connection, project_id)
                 .await?;
-                let Some(mapping) = mapping else {
-                    return Ok(Err(Refusal::NoMapping));
-                };
-                if !mapping.enabled {
-                    return Ok(Err(Refusal::MappingDisabled));
-                }
-                if mapping.service_names.is_empty() {
-                    return Ok(Err(Refusal::NoMappedService));
-                }
-                let feed = match feed_for(connection, kind.feed_type(), choice).await? {
-                    Ok(feed) => feed,
-                    Err(refusal) => return Ok(Err(refusal)),
-                };
-                let sealed = database::queries::data_sources::get_sealed_connection(
-                    connection,
-                    feed.source.public_id,
-                )
-                .await?;
-                let Some(sealed) = sealed else {
-                    unreachable!("a feed's data source exists in the same snapshot");
-                };
-                Ok(Ok((project.slug, mapping, feed, sealed)))
-            })
-            .await?;
-        let (project_slug, mapping, feed, sealed) = match found {
-            Ok(found) => found,
-            Err(refusal) => return Ok(Err(refusal)),
+        let Some(mapping) = mapping else {
+            return Ok(Err(Refusal::NoMapping));
         };
-        let token = match crate::data_sources::open_token(garimpo.cipher, &sealed) {
-            Ok(token) => token,
-            Err(error) => {
-                tracing::error!(%error, "a data source's token doesn't open");
-                return Ok(Err(Refusal::TokenUnreadable));
-            },
-        };
+        if !mapping.enabled {
+            return Ok(Err(Refusal::MappingDisabled));
+        }
         let services = mapping.service_names_list();
-        assert_ne!(services, []);
-        let base_url = sealed.base_url;
-        Ok(Ok(Self { project_slug, mapping, services, feed, base_url, token }))
-    }
-
-    fn place(&self, window: Window) -> Place<'_> {
-        let target = crate::data_sources::Target { base_url: &self.base_url, token: &self.token };
-        Place { target, uid: &self.feed.feed.uid, window }
+        if services.is_empty() {
+            return Ok(Err(Refusal::NoMappedService));
+        }
+        Ok(Ok(Self { project_slug: project.slug, mapping, services }))
     }
 
     fn service_names(&self) -> Vec<&str> {
@@ -520,6 +516,82 @@ impl Grounds {
             Some(service) => sentinel::scope::TraceScope::new(&[service.as_str()]),
             None => sentinel::scope::TraceScope::new(&self.service_names()),
         }
+    }
+
+    pub(crate) fn probe(
+        &self,
+        kind: SignalKind,
+        query: &str,
+    ) -> Result<ScopedQuery, sentinel::scope::Refused> {
+        match kind {
+            SignalKind::Metrics => {
+                self.metrics()?.scope(query, BACKTEST_SECONDS).map(ScopedQuery::Metrics)
+            },
+            SignalKind::Logs => {
+                let scope = self.logs()?;
+                scope.scope(scope.pipeline_of(query)).map(ScopedQuery::Logs)
+            },
+            SignalKind::Traces => {
+                let scope = self.traces()?;
+                scope.scope(scope.filter_of(query)).map(ScopedQuery::Traces)
+            },
+        }
+    }
+}
+
+struct Grounds {
+    scope: ProjectScope,
+    feed: database::queries::data_sources::FeedRef,
+    base_url: database::types::data_sources::DataSourceBaseUrl,
+    token: crate::data_sources::Token,
+}
+
+impl Grounds {
+    async fn of(
+        garimpo: Garimpo<'_>,
+        project_id: database::types::ProjectId,
+        kind: SignalKind,
+        choice: crate::observability::FeedChoice,
+    ) -> Result<Result<Self, Refusal>, database::Error> {
+        let found = garimpo
+            .pool
+            .read(async move |connection| {
+                let scope = match ProjectScope::of(connection, project_id).await? {
+                    Ok(scope) => scope,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let feed = match feed_for(connection, kind.feed_type(), choice).await? {
+                    Ok(feed) => feed,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let sealed = database::queries::data_sources::get_sealed_connection(
+                    connection,
+                    feed.source.public_id,
+                )
+                .await?;
+                let Some(sealed) = sealed else {
+                    unreachable!("a feed's data source exists in the same snapshot");
+                };
+                Ok(Ok((scope, feed, sealed)))
+            })
+            .await?;
+        let (scope, feed, sealed) = match found {
+            Ok(found) => found,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let token = match crate::data_sources::open_token(garimpo.cipher, &sealed) {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::error!(%error, "a data source's token doesn't open");
+                return Ok(Err(Refusal::TokenUnreadable));
+            },
+        };
+        Ok(Ok(Self { scope, feed, base_url: sealed.base_url, token }))
+    }
+
+    fn place(&self, window: Window) -> Place<'_> {
+        let target = crate::data_sources::Target { base_url: &self.base_url, token: &self.token };
+        Place { target, uid: &self.feed.feed.uid, window }
     }
 
     fn feed_used(&self) -> FeedUsed {
@@ -768,7 +840,7 @@ pub async fn query_metrics(
     assert!(request.limit.get() <= SERIES_MAX);
     let kind = SignalKind::Metrics;
     let grounds = or_refuse!(Grounds::of(garimpo, asker.project_id, kind, request.feed).await?);
-    let scope = or_refuse!(grounds.metrics());
+    let scope = or_refuse!(grounds.scope.metrics());
     let scoped = or_refuse!(scope.scope(&request.query, request.window.seconds()));
     let place = grounds.place(request.window);
     let limit = one_more(request.limit);
@@ -790,7 +862,7 @@ pub async fn query_logs(
     assert!(request.limit.get() <= LINES_MAX);
     let grounds =
         or_refuse!(Grounds::of(garimpo, asker.project_id, SignalKind::Logs, request.feed).await?);
-    let scoped = or_refuse!(grounds.logs().and_then(|scope| scope.scope(&request.query)));
+    let scoped = or_refuse!(grounds.scope.logs().and_then(|scope| scope.scope(&request.query)));
     let place = grounds.place(request.window);
     let limit = one_more(request.limit);
     let found = or_refuse!(garimpo.reader.log_lines(place, &scoped, limit).await);
@@ -807,7 +879,7 @@ pub async fn query_traces(
     assert!(request.limit.get() <= TRACES_MAX);
     let kind = SignalKind::Traces;
     let grounds = or_refuse!(Grounds::of(garimpo, asker.project_id, kind, request.feed).await?);
-    let scope = or_refuse!(grounds.traces());
+    let scope = or_refuse!(grounds.scope.traces());
     let scoped = or_refuse!(scope.scope(&request.query));
     let place = grounds.place(request.window);
     let limit = one_more(request.limit);
@@ -837,7 +909,7 @@ async fn list_metrics(
     request: &ListRequest,
 ) -> Result<(Signals, usize), Refusal> {
     let place = grounds.place(request.window);
-    let scope = grounds.metrics()?;
+    let scope = grounds.scope.metrics()?;
     let names = garimpo.reader.metric_names(place, &scope.everything()?).await?;
     let Slice { items: names, total } = Slice::of(names.into_iter().collect(), request);
     let mut cleaner = Cleaner::new();
@@ -885,7 +957,7 @@ async fn list_logs(
     grounds: &Grounds,
     request: &ListRequest,
 ) -> Result<(Signals, usize), Refusal> {
-    let scoped = grounds.logs()?.everything()?;
+    let scoped = grounds.scope.logs()?.everything()?;
     let found = garimpo.reader.log_streams(grounds.place(request.window), &scoped).await?;
     let Slice { items, total } = Slice::of(found.into_iter().collect(), request);
     let mut cleaner = Cleaner::new();
@@ -905,7 +977,7 @@ async fn list_traces(
     grounds: &Grounds,
     request: &ListRequest,
 ) -> Result<(Signals, usize), Refusal> {
-    let scope = grounds.traces()?;
+    let scope = grounds.scope.traces()?;
     let scoped = scope.scope("")?;
     let traces = u32::from(TRACES_SAMPLED_MAX);
     let spans = u32::from(SPANS_PER_TRACE_MAX);
@@ -989,20 +1061,71 @@ fn cited_series<'a>(
     matching.next().is_none().then_some(only)
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Measurement {
     pub value: Option<f64>,
     pub points: Vec<(i64, f64)>,
+    pub is_capped: bool,
+    pub feed_id: database::types::DataSourceFeedId,
+    pub scoped_query: String,
 }
 
-fn thinned(series: &sentinel::sources::Series) -> Vec<(i64, f64)> {
+fn thinned(points: impl IntoIterator<Item = (i64, f64)>) -> Vec<(i64, f64)> {
     let points: Vec<(i64, f64)> =
-        series.points.iter().copied().filter(|(_, value)| value.is_finite()).collect();
+        points.into_iter().filter(|(_, value)| value.is_finite()).collect();
     let every = points.len().div_ceil(CHART_POINTS_MAX).max(1);
     let skipped = points.len().saturating_sub(1) % every;
     let thinned: Vec<(i64, f64)> = points.into_iter().skip(skipped).step_by(every).collect();
     assert!(thinned.len() <= CHART_POINTS_MAX);
     thinned
+}
+
+fn on_grid(
+    found: &[sentinel::sources::Series],
+    window: Window,
+    step: std::num::NonZeroU32,
+) -> Vec<(i64, f64)> {
+    let (start, step) = (window.start.unix_timestamp(), i64::from(step.get()));
+    let mut grid: std::collections::BTreeMap<i64, f64> =
+        (0..=i64::from(window.seconds()) / step).map(|index| (start + index * step, 0.0)).collect();
+    for (at, value) in found.iter().flat_map(|series| &series.points) {
+        let nearest = start + (at - start + step / 2).div_euclid(step) * step;
+        if let Some(count) = grid.get_mut(&nearest).filter(|_| value.is_finite()) {
+            *count = count.max(*value);
+        }
+    }
+    grid.into_iter().collect()
+}
+
+fn chart_step(window: Window) -> std::num::NonZeroU32 {
+    let points = u32::try_from(CHART_POINTS_MAX)
+        .unwrap_or_else(|_| unreachable!("a chart has {CHART_POINTS_MAX} points"));
+    std::num::NonZeroU32::new(window.seconds().div_ceil(points))
+        .unwrap_or(std::num::NonZeroU32::MIN)
+}
+
+async fn charted_lines(
+    garimpo: Garimpo<'_>,
+    grounds: &Grounds,
+    scoped: &sentinel::scope::ScopedLogql,
+    window: Window,
+) -> Vec<(i64, f64)> {
+    let step = chart_step(window);
+    let start = window.start + time::Duration::seconds(i64::from(step.get()));
+    if start >= window.end {
+        return Vec::new();
+    }
+    let charted = Window { start, end: window.end };
+    let counted = std::time::Duration::from_secs(step.get().into());
+    let counting = garimpo.reader.log_counts(grounds.place(charted), scoped, counted, step).await;
+    match counting {
+        Ok(found) => thinned(on_grid(&found, charted, step)),
+        Err(unread) => {
+            let refusal = Refusal::from(unread);
+            tracing::info!(%refusal, "the lines of a cited query have no chart");
+            Vec::new()
+        },
+    }
 }
 
 fn count_of(items: usize) -> f64 {
@@ -1036,9 +1159,7 @@ pub async fn measure_again(
     citation: Citation<'_>,
 ) -> Result<Outcome<Measurement>, database::Error> {
     let Citation { result, measure, series } = citation;
-    if !measure.measures(result.kind) {
-        return Ok(Outcome::Read(Measurement::default()));
-    }
+    assert!(measure.measures(result.kind));
     let window = Window {
         start: result.window_start.to_offset(time::UtcOffset::UTC),
         end: result.window_end.to_offset(time::UtcOffset::UTC),
@@ -1048,46 +1169,181 @@ pub async fn measure_again(
     let kind = SignalKind::of(result.kind);
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, kind, feed).await?);
     let place = grounds.place(window);
-    let mut points = Vec::new();
-    let value = match kind {
+    let feed_id = grounds.feed.feed.id;
+    let measurement = match kind {
         SignalKind::Metrics => {
             let step = result
                 .step_seconds
                 .and_then(|step| u32::try_from(*step).ok())
                 .and_then(std::num::NonZeroU32::new)
                 .unwrap_or_else(|| unreachable!("signal_queries_step_valid gives metrics a step"));
-            let scope = or_refuse!(grounds.metrics());
+            let scope = or_refuse!(grounds.scope.metrics());
             let scoped = or_refuse!(scope.scope(&result.query, window.seconds()));
             let limit = u32::from(SERIES_MAX) + 1;
             let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);
             let cited = cited_series(&found, series);
-            points = cited.map_or_default(thinned);
-            cited.and_then(|series| measured(series, measure))
+            Measurement {
+                value: cited.and_then(|series| measured(series, measure)),
+                points: cited.map_or_default(|series| thinned(series.points.iter().copied())),
+                is_capped: false,
+                feed_id,
+                scoped_query: scoped.as_str().to_owned(),
+            }
         },
         SignalKind::Logs => {
-            let scoped = or_refuse!(grounds.logs().and_then(|scope| scope.scope(&result.query)));
+            let scoped =
+                or_refuse!(grounds.scope.logs().and_then(|scope| scope.scope(&result.query)));
             let limit = u32::from(LINES_MAX);
             let found = or_refuse!(garimpo.reader.log_lines(place, &scoped, limit).await);
-            Some(count_of(found.len().min(usize::from(LINES_MAX))))
+            let lines = found.len().min(usize::from(LINES_MAX));
+            Measurement {
+                value: Some(count_of(lines)),
+                points: charted_lines(garimpo, &grounds, &scoped, window).await,
+                is_capped: lines == usize::from(LINES_MAX),
+                feed_id,
+                scoped_query: scoped.as_str().to_owned(),
+            }
         },
         SignalKind::Traces => {
-            let scope = or_refuse!(grounds.traces());
+            let scope = or_refuse!(grounds.scope.traces());
             let scoped = or_refuse!(scope.scope(&result.query));
             let traces = u32::from(TRACES_MAX);
             let spans = u32::from(SPANS_PER_TRACE_MAX);
             let found = or_refuse!(garimpo.reader.spans(place, &scoped, traces, spans).await);
+            let is_capped = found.traces >= usize::from(TRACES_MAX);
             let page = spans_page(found, &scope, usize::from(TRACES_MAX));
-            if measure == database::types::analyses::EvidenceMeasure::Spans {
+            let value = if measure == database::types::analyses::EvidenceMeasure::Spans {
                 Some(count_of(page.items.len()))
             } else {
                 let longest = page.items.iter().map(|span| span.duration_ns).max();
                 longest.map(|nanoseconds| {
                     std::time::Duration::from_nanos(nanoseconds).as_secs_f64() * 1_000.0
                 })
+            };
+            Measurement {
+                value,
+                points: Vec::new(),
+                is_capped,
+                feed_id,
+                scoped_query: scoped.as_str().to_owned(),
             }
         },
     };
-    Ok(Outcome::Read(Measurement { value, points }))
+    Ok(Outcome::Read(measurement))
+}
+
+pub async fn read_logs_again(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    feed: database::types::Uuidv7,
+    results: &[database::queries::signal_queries::Recorded],
+    read: &mut (dyn FnMut(&str) + Send),
+) -> Result<Outcome<()>, database::Error> {
+    let choice = crate::observability::FeedChoice::PublicId(feed);
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Logs, choice).await?);
+    let scope = or_refuse!(grounds.scope.logs());
+    for result in results {
+        assert_eq!((result.feed, SignalKind::of(result.kind)), (feed, SignalKind::Logs));
+        let window = Window {
+            start: result.window_start.to_offset(time::UtcOffset::UTC),
+            end: result.window_end.to_offset(time::UtcOffset::UTC),
+        };
+        let scoped = or_refuse!(scope.scope(&result.query));
+        let limit = u32::from(LINES_MAX);
+        let found =
+            or_refuse!(garimpo.reader.log_lines(grounds.place(window), &scoped, limit).await);
+        for found in logs_page(found, usize::from(LINES_MAX)).items {
+            read(&found.line);
+        }
+    }
+    Ok(Outcome::Read(()))
+}
+
+const ONE_POINT: std::num::NonZeroU32 = std::num::NonZeroU32::new(60).unwrap();
+
+fn latest_values(found: &[sentinel::sources::Series]) -> Vec<f64> {
+    let latest = |series: &sentinel::sources::Series| {
+        series.points.iter().rev().map(|(_, value)| *value).find(|value| value.is_finite())
+    };
+    found.iter().filter_map(latest).collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Checked {
+    Values(Vec<f64>),
+    Quiet,
+    Silent,
+}
+
+pub async fn check_metrics(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    query: &str,
+    window: Window,
+) -> Result<Outcome<Checked>, database::Error> {
+    let feed = crate::observability::FeedChoice::Default;
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Metrics, feed).await?);
+    let scope = or_refuse!(grounds.scope.metrics());
+    let scoped = or_refuse!(scope.scope(query, window.seconds()));
+    let place = grounds.place(window.last_moment());
+    let limit = u32::from(SERIES_MAX) + 1;
+    let found = or_refuse!(garimpo.reader.metrics(place, &scoped, ONE_POINT, limit).await);
+    let values = latest_values(&found);
+    if !values.is_empty() {
+        return Ok(Outcome::Read(Checked::Values(values)));
+    }
+    let Some(control) = or_refuse!(sentinel::scope::promql_reports(query)) else {
+        return Ok(Outcome::Read(Checked::Silent));
+    };
+    let control = or_refuse!(scope.scope(&control, window.seconds()));
+    let reported = or_refuse!(garimpo.reader.metrics(place, &control, ONE_POINT, 1).await);
+    let has_data = !latest_values(&reported).is_empty();
+    Ok(Outcome::Read(if has_data { Checked::Quiet } else { Checked::Silent }))
+}
+
+pub async fn check_logs(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    pipeline: &str,
+    window: Window,
+) -> Result<Outcome<Checked>, database::Error> {
+    let feed = crate::observability::FeedChoice::Default;
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Logs, feed).await?);
+    let scope = or_refuse!(grounds.scope.logs());
+    let scoped = or_refuse!(scope.scope(pipeline));
+    let place = grounds.place(window.last_moment());
+    let counted = std::time::Duration::from_secs((window.seconds() - 1).into());
+    let found = or_refuse!(garimpo.reader.log_counts(place, &scoped, counted, ONE_POINT).await);
+    let count: f64 = latest_values(&found).into_iter().sum();
+    if count > 0.0 {
+        return Ok(Outcome::Read(Checked::Values(vec![count])));
+    }
+    let everything = or_refuse!(scope.everything());
+    let any = or_refuse!(garimpo.reader.log_lines(grounds.place(window), &everything, 1).await);
+    Ok(Outcome::Read(if any.is_empty() { Checked::Silent } else { Checked::Quiet }))
+}
+
+pub async fn is_zero_measured(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    feed: database::types::Uuidv7,
+    kind: SignalKind,
+    window: Window,
+) -> Result<Outcome<bool>, database::Error> {
+    let choice = crate::observability::FeedChoice::PublicId(feed);
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, kind, choice).await?);
+    let place = grounds.place(window);
+    Ok(Outcome::Read(match kind {
+        SignalKind::Metrics => true,
+        SignalKind::Logs => {
+            let everything = or_refuse!(grounds.scope.logs().and_then(|scope| scope.everything()));
+            !or_refuse!(garimpo.reader.log_lines(place, &everything, 1).await).is_empty()
+        },
+        SignalKind::Traces => {
+            let everything = or_refuse!(grounds.scope.traces().and_then(|scope| scope.scope("")));
+            or_refuse!(garimpo.reader.spans(place, &everything, 1, 1).await).traces > 0
+        },
+    }))
 }
 
 impl SignalKind {
@@ -1122,18 +1378,31 @@ impl Trial {
         comparison.breaches(value, threshold)
     }
 
+    const fn worse(&self, one: f64, other: f64) -> f64 {
+        let low_is_bad = match self.threshold {
+            None => false,
+            Some(threshold) => matches!(
+                threshold.comparator(),
+                database::types::observability::ProbeThresholdComparator::Lt
+                    | database::types::observability::ProbeThresholdComparator::Lte
+            ),
+        };
+        if low_is_bad { one.min(other) } else { one.max(other) }
+    }
+
     fn window_seconds(&self) -> u32 {
         u32::try_from(self.window_seconds.get())
             .unwrap_or_else(|_| unreachable!("a probe's window is 60..=86400 seconds"))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tried {
     pub feed_id: database::types::DataSourceFeedId,
     pub scoped_query: String,
     pub points_evaluated: u32,
     pub points_fired: u32,
+    pub points: Vec<(i64, f64)>,
 }
 
 impl Tried {
@@ -1148,22 +1417,19 @@ impl Tried {
     }
 }
 
-fn points_of(
-    found: &[sentinel::sources::Series],
-    trial: &Trial,
-) -> std::collections::BTreeMap<i64, bool> {
+fn worst_points(found: &[sentinel::sources::Series], trial: &Trial) -> Vec<(i64, f64)> {
     let mut points = std::collections::BTreeMap::new();
     for (at, value) in found.iter().flat_map(|series| &series.points) {
-        let fired = points.entry(*at).or_insert(false);
-        *fired = *fired || trial.fires(*value);
+        let worst = points.entry(*at).or_insert(*value);
+        *worst = trial.worse(*worst, *value);
     }
-    points
+    points.into_iter().collect()
 }
 
-fn tally(outcomes: impl IntoIterator<Item = bool>) -> (u32, u32) {
-    outcomes
-        .into_iter()
-        .fold((0, 0), |(evaluated, fired), outcome| (evaluated + 1, fired + u32::from(outcome)))
+fn tally(points: &[(i64, f64)], trial: &Trial) -> (u32, u32) {
+    points.iter().fold((0, 0), |(evaluated, fired), (_, value)| {
+        (evaluated + 1, fired + u32::from(trial.fires(*value)))
+    })
 }
 
 pub async fn backtest(
@@ -1176,38 +1442,27 @@ pub async fn backtest(
         .unwrap_or_else(|error| unreachable!("the last seven days: {error}"));
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, trial.kind, trial.feed).await?);
     let place = grounds.place(window);
-    let (scoped_query, (points_evaluated, points_fired)) = match trial.kind {
-        SignalKind::Metrics => {
-            let scope = or_refuse!(grounds.metrics());
-            let scoped = or_refuse!(scope.scope(&trial.query, window.seconds()));
-            let reading =
-                garimpo.reader.metrics(place, &scoped, BACKTEST_STEP, BACKTEST_SERIES_MAX);
-            let found = or_refuse!(reading.await);
-            (scoped.as_str().to_owned(), tally(points_of(&found, trial).into_values()))
+    let scoped = or_refuse!(grounds.scope.probe(trial.kind, &trial.query));
+    let points = match &scoped {
+        ScopedQuery::Metrics(scoped) => {
+            let reading = garimpo.reader.metrics(place, scoped, BACKTEST_STEP, BACKTEST_SERIES_MAX);
+            worst_points(&or_refuse!(reading.await), trial)
         },
-        SignalKind::Logs => {
-            let scope = or_refuse!(grounds.logs());
-            let scoped = or_refuse!(scope.scope(&trial.query));
-            let everything = or_refuse!(scope.everything());
+        ScopedQuery::Logs(scoped) => {
+            let everything = or_refuse!(grounds.scope.logs().and_then(|scope| scope.everything()));
             let any = or_refuse!(garimpo.reader.log_lines(place, &everything, 1).await);
-            let points = if any.is_empty() {
-                (0, 0)
+            if any.is_empty() {
+                Vec::new()
             } else {
                 let counted = std::time::Duration::from_secs(trial.window_seconds().into());
-                let reading = garimpo.reader.log_counts(place, &scoped, counted, BACKTEST_STEP);
-                let fired = points_of(&or_refuse!(reading.await), trial);
-                let evaluated = BACKTEST_SECONDS / BACKTEST_STEP + 1;
-                let (_, fired) = tally(fired.into_values());
-                (evaluated, fired.min(evaluated))
-            };
-            (scoped.as_str().to_owned(), points)
+                let reading = garimpo.reader.log_counts(place, scoped, counted, BACKTEST_STEP);
+                on_grid(&or_refuse!(reading.await), window, BACKTEST_STEP)
+            }
         },
-        SignalKind::Traces => {
-            let scope = or_refuse!(grounds.traces());
-            let scoped = or_refuse!(scope.scope(&trial.query));
-            let everything = or_refuse!(scope.scope(""));
+        ScopedQuery::Traces(scoped) => {
+            let everything = or_refuse!(grounds.scope.traces().and_then(|scope| scope.scope("")));
             let any = or_refuse!(garimpo.reader.spans(place, &everything, 1, 1).await);
-            let mut outcomes = Vec::new();
+            let mut points = Vec::new();
             if any.traces > 0 {
                 let seconds = time::Duration::seconds(trial.window_seconds().into());
                 let apart =
@@ -1216,15 +1471,22 @@ pub async fn backtest(
                 for _ in 0..BACKTEST_TRACE_SAMPLES {
                     let place = grounds.place(Window { start: end - seconds, end });
                     let limit = u32::from(TRACES_SAMPLED_MAX);
-                    let found = or_refuse!(garimpo.reader.spans(place, &scoped, limit, 1).await);
-                    outcomes.push(trial.fires(count_of(found.traces)));
+                    let found = or_refuse!(garimpo.reader.spans(place, scoped, limit, 1).await);
+                    points.push((end.unix_timestamp(), count_of(found.traces)));
                     end -= apart;
                 }
             }
-            (scoped.as_str().to_owned(), tally(outcomes))
+            points.reverse();
+            points
         },
     };
+    let (points_evaluated, points_fired) = tally(&points, trial);
     assert!(points_fired <= points_evaluated);
-    let feed_id = grounds.feed.feed.id;
-    Ok(Outcome::Read(Tried { feed_id, scoped_query, points_evaluated, points_fired }))
+    Ok(Outcome::Read(Tried {
+        feed_id: grounds.feed.feed.id,
+        scoped_query: scoped.as_str().to_owned(),
+        points_evaluated,
+        points_fired,
+        points: points.into_iter().filter(|(_, value)| value.is_finite()).collect(),
+    }))
 }

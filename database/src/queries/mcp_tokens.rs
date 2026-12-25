@@ -12,7 +12,7 @@ pub const LIST_LIMIT_MAX: u16 = 200;
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::mcp_tokens, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::mcp_tokens)]
 pub struct McpTokenRow {
     pub id: crate::types::McpTokenId,
     pub public_id: crate::types::Uuidv7,
@@ -25,7 +25,7 @@ pub struct McpTokenRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::mcp_tokens, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::mcp_tokens)]
 struct ActiveToken {
     id: crate::types::McpTokenId,
     public_id: crate::types::Uuidv7,
@@ -64,7 +64,6 @@ impl AuthenticatedMcpToken {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 struct TokenWithProject {
     #[diesel(embed)]
     row: McpTokenRow,

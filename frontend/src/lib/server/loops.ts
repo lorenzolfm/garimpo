@@ -21,7 +21,6 @@ import {
   type ContextItemView,
   type ContextKindName,
   type InboxItemView,
-  type InboxTrayName,
   type LoopCadenceName,
   type LoopReadName,
   type LoopRunView,
@@ -31,7 +30,6 @@ import {
   type LoopTemplateView,
   type LoopView,
   type SuggestionDetailView,
-  type SuggestionLevelName,
   type SuggestionOutcomeName,
   type SuggestionStateName,
   type SuggestionView,
@@ -41,13 +39,11 @@ import {
   ContextKind,
   DesignCheck,
   DesignGoal,
-  InboxTray,
   LoopCadence,
   LoopRead,
   LoopSpentBudget,
   LoopTemplateArea,
   LoopTemplatePages,
-  SuggestionLevel,
   SuggestionOutcome,
   SuggestionState,
   type Design,
@@ -62,7 +58,18 @@ import {
   type Suggestion,
 } from "$lib/proto/garimpo/v1/loops";
 import { RunState } from "$lib/proto/garimpo/v1/types";
-import { FAILURES, REJECTIONS, STATES, TRIGGERS, iso, named } from "$lib/server/analyses";
+import {
+  FAILURES,
+  LEVELS,
+  REJECTIONS,
+  STATES,
+  TRIGGERS,
+  iso,
+  named,
+  optionViews,
+  pointViews,
+  webUrl,
+} from "$lib/server/analyses";
 import { readFormString } from "$lib/server/auth";
 import {
   InvalidResponseError,
@@ -72,8 +79,6 @@ import {
   loops,
   unary,
 } from "$lib/server/grpc";
-
-const START_TIMEOUT_MS = 20_000;
 
 const CADENCES: Partial<Record<LoopCadence, LoopCadenceName>> = {
   [LoopCadence.MANUAL]: "manual",
@@ -139,12 +144,6 @@ const SUGGESTION_STATES: Partial<Record<SuggestionState, SuggestionStateName>> =
   [SuggestionState.DISMISSED]: "dismissed",
 };
 
-const LEVELS: Partial<Record<SuggestionLevel, SuggestionLevelName>> = {
-  [SuggestionLevel.LOW]: "low",
-  [SuggestionLevel.MEDIUM]: "medium",
-  [SuggestionLevel.HIGH]: "high",
-};
-
 const OUTCOMES: Partial<Record<SuggestionOutcome, SuggestionOutcomeName>> = {
   [SuggestionOutcome.WORKED]: "worked",
   [SuggestionOutcome.DID_NOT_WORK]: "did_not_work",
@@ -159,12 +158,6 @@ const RUN_STATES: Partial<Record<RunState, string>> = {
   [RunState.CANCELLED]: "cancelled",
   [RunState.HELD]: "held",
   [RunState.WAITING]: "waiting",
-};
-
-const TRAYS: Record<InboxTrayName, InboxTray> = {
-  "needs-you": InboxTray.NEEDS_YOU,
-  "in-flight": InboxTray.IN_FLIGHT,
-  done: InboxTray.DONE,
 };
 
 function valueOf<Value extends number, Name extends string>(
@@ -267,16 +260,6 @@ export function loopView(raw: Loop): LoopView {
   };
 }
 
-function webUrl(raw: string | undefined): string | null {
-  if (raw === undefined) {
-    return null;
-  }
-  if (!/^https?:\/\//.test(raw)) {
-    throw new InvalidResponseError("An address in the response isn't http(s)");
-  }
-  return raw;
-}
-
 function knownUrl(raw: string): string {
   return present(webUrl(raw) ?? undefined, "address of a page");
 }
@@ -309,25 +292,6 @@ function itemView(raw: InboxItem): InboxItemView {
     loopPublicId: raw.loopPublicId,
     loopName: raw.loopName,
     projectSlug: raw.projectSlug,
-  };
-}
-
-export async function listInbox(token: string, tray: InboxTrayName) {
-  const client = loops();
-  const response = await unary(
-    client,
-    client.listInbox,
-    { tray: TRAYS[tray] },
-    { metadata: authMetadata(token) },
-  );
-  return {
-    items: response.items.map(itemView),
-    hasMore: response.hasMore,
-    counts: {
-      "needs-you": response.needsYou,
-      "in-flight": response.inFlight,
-      done: response.done,
-    } satisfies Record<InboxTrayName, number>,
   };
 }
 
@@ -457,16 +421,7 @@ export async function getSuggestion(
   }
   return {
     item: itemView(present(response.item, "suggestion")),
-    options: response.options.map((option) => ({
-      title: option.title,
-      summary: option.summary,
-      impact: option.impact,
-      scope: option.scope,
-      risk: option.risk,
-      riskLevel: named(LEVELS, option.riskLevel, "SuggestionLevel"),
-      issueTitle: option.issueTitle,
-      issueBody: option.issueBody,
-    })),
+    options: optionViews(response.options),
     recommended: response.recommendedOption,
     chosen: response.chosenOption ?? null,
     signals: response.signals.map((signal) => ({
@@ -478,10 +433,7 @@ export async function getSuggestion(
       observedValue: signal.observedValue,
       windowStart: iso(signal.windowStart),
       windowEnd: iso(signal.windowEnd),
-      points: signal.points.map((point) => ({
-        at: new Date(Number(point.unixSeconds) * 1_000).toISOString(),
-        value: point.value,
-      })),
+      points: pointViews(signal.points),
     })),
     pages: response.pages.map((page) => ({
       url: knownUrl(page.url),
@@ -595,33 +547,6 @@ export async function removeContextItem(token: string, itemPublicId: string) {
     client,
     client.removeContextItem,
     { itemPublicId },
-    { metadata: authMetadata(token) },
-  );
-}
-
-export async function startSuggestion(
-  token: string,
-  start: {
-    suggestionPublicId: string;
-    option: number;
-    issueTitle: string;
-    issueBody: string;
-    designVersionPublicId?: string;
-  },
-) {
-  const client = loops();
-  await unary(client, client.startSuggestion, start, {
-    metadata: authMetadata(token),
-    timeoutMs: START_TIMEOUT_MS,
-  });
-}
-
-export async function dismissSuggestion(token: string, suggestionPublicId: string, reason: string) {
-  const client = loops();
-  await unary(
-    client,
-    client.dismissSuggestion,
-    { suggestionPublicId, reason },
     { metadata: authMetadata(token) },
   );
 }

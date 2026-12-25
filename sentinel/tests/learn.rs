@@ -75,6 +75,7 @@ fn past(number: u32) -> sentinel::learn::Past {
         present: true,
         seen_before_fix: 0,
         seen_after_fix: 0,
+        checked: None,
     }
 }
 
@@ -98,6 +99,17 @@ fn changes(lessons: &sentinel::learn::Lessons) -> Vec<sentinel::learn::Change> {
 const REFUSED: sentinel::learn::Place = sentinel::learn::Place::Refused;
 const FILED: sentinel::learn::Place = sentinel::learn::Place::Filed;
 const WAITING: sentinel::learn::Place = sentinel::learn::Place::Waiting;
+
+#[test]
+fn a_finding_that_stopped_soon_after_its_suggestion_was_not_ignored_yet() {
+    let left = |ago| {
+        let raised_at = now() - ago;
+        let record = record(1, sentinel::learn::Place::Left, None);
+        sentinel::learn::Record { raised_at, ..record }.standing(now())
+    };
+    assert_eq!(left(DAY - time::Duration::SECOND), sentinel::learn::Standing::Undecided);
+    assert_eq!(left(DAY), sentinel::learn::Standing::Ignored);
+}
 
 #[test]
 fn a_finding_closed_as_not_planned_twice_is_offered_a_mute() {
@@ -421,6 +433,46 @@ fn the_scorecard_counts_only_decided_findings_in_its_precision() {
 }
 
 #[test]
+fn what_people_say_counts_for_its_probe_and_backs_a_suggested_change() {
+    let said = |name: &str, view, ago| sentinel::learn::Opinion {
+        probe: key(name),
+        kind: sentinel::finding::ProbeKind::Metric,
+        view,
+        at: now() - ago,
+    };
+    let opinions = vec![
+        said("restarts", sentinel::learn::View::Expected, DAY * 2),
+        said("restarts", sentinel::learn::View::Wrong, DAY * 2),
+        said("restarts", sentinel::learn::View::Wrong, DAY),
+        said("errors", sentinel::learn::View::Useful, DAY),
+    ];
+    let card = sentinel::learn::Scorecard::measure(&[record(1, FILED, None)], &[], now())
+        .with_opinions(&opinions);
+    let of = |name| card.probes.iter().find(|score| score.probe == key(name)).unwrap().opinions;
+    let none = sentinel::learn::Opinions::default();
+    assert_eq!(
+        card.opinions,
+        sentinel::learn::Opinions { useful: 1, expected: 1, wrong: 2, ..none }
+    );
+    assert_eq!(of("restarts"), sentinel::learn::Opinions { expected: 1, wrong: 2, ..none });
+    assert_eq!(of("errors"), sentinel::learn::Opinions { useful: 1, ..none });
+
+    let refused = |number| record(number, REFUSED, Some(3.0 + f64::from(number)));
+    let mut lessons = lessons((1..=8).map(refused).collect());
+    lessons.opinions = opinions;
+    let evidence = |lessons: &sentinel::learn::Lessons| {
+        let proposals = sentinel::learn::propose(lessons, now());
+        proposals.into_iter().flat_map(|proposal| proposal.evidence).collect::<Vec<_>>().join("\n")
+    };
+    let backed = evidence(&lessons);
+    assert!(backed.contains("People called them: 1 expected, 2 wrong."), "{backed}");
+    lessons.changed_at.insert(key("restarts"), now() - DAY * 9);
+    assert!(evidence(&lessons).contains("2 wrong"));
+    lessons.changed_at.insert(key("restarts"), now() - DAY * 3 / 2);
+    assert!(!evidence(&lessons).contains("People called"), "that was before the last change");
+}
+
+#[test]
 fn a_fix_is_judged_by_the_signal_before_and_after_it() {
     let fix = |days, before, after| {
         sentinel::learn::Past {
@@ -521,7 +573,7 @@ fn the_digest_keeps_probe_names_out_of_a_public_repository() {
         let (public, _) = digest(audience);
         assert!(!public.contains("restarts"), "{public}");
         assert!(public.contains("1. Change the threshold of a noisy probe"), "{public}");
-        assert!(public.contains("https://garimpo.example/sentinel/learning"));
+        assert!(public.contains("https://garimpo.example/inbox/checks#learning"));
     }
     let nothing = sentinel::learn::Scorecard::measure(&[], &[], now());
     assert_eq!(sentinel::learn::digest(&nothing, &[], 0, now()), None);
@@ -608,4 +660,27 @@ fn a_stored_limit_reads_back_as_the_same_number() {
     let stored = serde_json::to_value(&change).expect("JSON").to_string();
     let read: sentinel::learn::Change = serde_json::from_str(&stored).expect("a change");
     assert_eq!(read, change);
+}
+
+#[test]
+fn a_scorecard_counts_the_grades_that_people_changed() {
+    let regrade = |name: &str, is_up| sentinel::learn::Regrade {
+        probe: key(name),
+        kind: sentinel::finding::ProbeKind::Metric,
+        is_up,
+    };
+    let records = [record(1, sentinel::learn::Place::Waiting, None)];
+    let card = sentinel::learn::Scorecard::measure(&records, &[], now()).with_regrades(&[
+        regrade("restarts", true),
+        regrade("quiet", false),
+        regrade("restarts", true),
+    ]);
+    assert_eq!(card.regrades, sentinel::learn::Regrades { up: 2, down: 1 });
+    let by_probe: Vec<_> = card
+        .probes
+        .iter()
+        .map(|score| (score.probe.to_string(), score.regrades.up, score.regrades.down))
+        .collect();
+    assert_eq!(by_probe, [("restarts".to_owned(), 2, 0), ("quiet".to_owned(), 0, 1)]);
+    assert_eq!(card.probes[1].tallies, sentinel::learn::Tallies::default());
 }

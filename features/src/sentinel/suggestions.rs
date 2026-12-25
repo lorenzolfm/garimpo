@@ -4,6 +4,13 @@ pub const SLOW_SWEEP_EVERY: time::Duration = time::Duration::minutes(57);
 
 const _: () = assert!(SLOW_SWEEP_EVERY.whole_minutes() < 60);
 const _: () = assert!(SNOOZE_MAX.is_positive());
+#[expect(clippy::as_conversions, reason = "u16 and u32 widen to a usize, as `From` isn't const")]
+const _: () = assert!(
+    database::queries::sentinel::SUGGESTIONS_COUNTED_MAX as usize
+        >= sentinel::budget::Urgency::ALL.len()
+            * 24
+            * sentinel::config::SUGGESTIONS_PER_HOUR_MAX as usize
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SentinelWrite {
@@ -30,7 +37,7 @@ impl SentinelWrite {
         }
     }
 
-    pub(super) fn repo(&self) -> sentinel::config::Repo {
+    pub(crate) fn repo(&self) -> sentinel::config::Repo {
         sentinel::config::Repo::parse(self.target().0)
             .unwrap_or_else(|error| unreachable!("a planned write names a repository: {error}"))
     }
@@ -42,8 +49,7 @@ impl SentinelWrite {
 
     #[must_use]
     pub fn digest(&self) -> TextDigest {
-        let hash = <sha2::Sha256 as sha2::Digest>::digest(self.to_json().to_string());
-        TextDigest(crate::fuzz::format_sha256_hex(&hash))
+        TextDigest::of(&self.to_json())
     }
 
     pub(super) fn replaces(&self, stored: &Self) -> bool {
@@ -62,8 +68,49 @@ impl SentinelWrite {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Explained {
+    audience: sentinel::render::Audience,
+    explanation: sentinel::explain::Explanation,
+}
+
+impl Explained {
+    pub(super) const fn new(
+        audience: sentinel::render::Audience,
+        explanation: sentinel::explain::Explanation,
+    ) -> Self {
+        assert!(audience.explained(), "the model never sees a finding of someone else");
+        Self { audience, explanation }
+    }
+
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self)
+            .unwrap_or_else(|error| unreachable!("Explained always serializes: {error}"))
+    }
+
+    pub(crate) fn for_audience(
+        stored: &serde_json::Value,
+        audience: sentinel::render::Audience,
+    ) -> Option<sentinel::explain::Explanation> {
+        match <Self as serde::Deserialize>::deserialize(stored) {
+            Ok(explained) => (explained.audience == audience).then_some(explained.explanation),
+            Err(error) => {
+                tracing::error!(%error, "a stored explanation of a finding is invalid");
+                None
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextDigest(String);
+
+impl TextDigest {
+    pub(super) fn of(json: &serde_json::Value) -> Self {
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(json.to_string());
+        Self(crate::fuzz::format_sha256_hex(&hash))
+    }
+}
 
 impl From<String> for TextDigest {
     fn from(shown: String) -> Self {
@@ -81,12 +128,13 @@ impl std::fmt::Display for TextDigest {
 pub enum FilingRequest {
     WhateverWaits,
     Shown(Option<TextDigest>),
+    Written(Box<crate::sentinel::filing::Written>),
 }
 
 impl FilingRequest {
     pub(super) fn accepts(&self, waiting: Option<&Suggestion>) -> bool {
         match self {
-            Self::WhateverWaits => true,
+            Self::WhateverWaits | Self::Written(_) => true,
             Self::Shown(shown) => *shown == waiting.map(|found| found.write.digest()),
         }
     }
@@ -114,7 +162,7 @@ impl Suggestion {
     }
 }
 
-pub(super) async fn waiting_for(
+pub(crate) async fn waiting_for(
     connection: &mut database::ReadConnection<'_>,
     fingerprint: &database::types::sentinel::SentinelFingerprint,
 ) -> Result<Option<database::queries::sentinel::SentinelAction>, database::Error> {
@@ -144,13 +192,11 @@ pub(super) fn misfit(
     kind: database::types::sentinel::SentinelActionKind,
     finding: &database::queries::sentinel::SentinelFinding,
     now: time::OffsetDateTime,
-    stale_after: time::Duration,
+    quiet_after: time::Duration,
 ) -> Option<&'static str> {
     if finding.snoozed_until.is_some_and(|until| until > now) {
         return Some("the finding was snoozed");
     }
-    let absent = *finding.absent_sweeps > 0;
-    let quiet_long_enough = absent && now - finding.last_seen >= stale_after;
     let wanted = match kind {
         database::types::sentinel::SentinelActionKind::Open => {
             database::types::sentinel::SentinelFindingState::Held
@@ -162,7 +208,7 @@ pub(super) fn misfit(
             database::types::sentinel::SentinelFindingState::Open
         },
         database::types::sentinel::SentinelActionKind::Quiet => {
-            if !quiet_long_enough {
+            if *finding.absent_sweeps == 0 || now - finding.last_seen < quiet_after {
                 return Some("the finding was seen again");
             }
             database::types::sentinel::SentinelFindingState::Open
@@ -173,24 +219,36 @@ pub(super) fn misfit(
         return Some("the finding or its issue changed state");
     }
     let is_quiet = kind == database::types::sentinel::SentinelActionKind::Quiet;
-    (!is_quiet && quiet_long_enough).then_some("the finding stopped before anyone acted")
+    (!is_quiet && finding.stopped).then_some("the finding stopped before anyone acted")
 }
 
 pub(super) async fn withdraw_misfits(
     connection: &mut database::WriteConnection<'_>,
     now: time::OffsetDateTime,
-    stale_after: time::Duration,
+    quiet_after: time::Duration,
 ) -> Result<(), database::Error> {
     for waiting in database::queries::sentinel::list_waiting_kinds(connection).await? {
         let finding =
             database::queries::sentinel::get_finding_for_update(connection, &waiting.fingerprint)
                 .await?
                 .unwrap_or_else(|| unreachable!("an action references its finding"));
-        if let Some(reason) = misfit(waiting.kind, &finding, now, stale_after) {
+        if let Some(reason) = misfit(waiting.kind, &finding, now, quiet_after) {
             withdraw(connection, waiting.id, reason).await?;
         }
     }
     Ok(())
+}
+
+pub(super) fn urgency(
+    kind: database::types::sentinel::SentinelActionKind,
+    grade: Option<sentinel::grade::Grade>,
+) -> sentinel::budget::Urgency {
+    if kind == database::types::sentinel::SentinelActionKind::Quiet {
+        assert_eq!(grade, None, "a note that a finding stopped has no grade");
+        sentinel::budget::Urgency::Stopped
+    } else {
+        sentinel::budget::Urgency::of(grade)
+    }
 }
 
 pub(super) async fn suggested_since_yesterday(
@@ -205,7 +263,10 @@ pub(super) async fn suggested_since_yesterday(
         .into_iter()
         .filter_map(|row| {
             let repo = sentinel::config::Repo::parse(row.target_repo?.as_str()).ok()?;
-            Some(sentinel::budget::Suggested { repo, at: row.created_at })
+            let urgency = urgency(row.kind, row.grade.map(crate::inbox::item::from_db));
+            let withdrawn =
+                row.status == database::types::sentinel::SentinelActionStatus::Withdrawn;
+            Some(sentinel::budget::Suggested { repo, at: row.created_at, urgency, withdrawn })
         })
         .collect();
     Ok((suggested, explained))
@@ -270,8 +331,27 @@ pub fn render_context<'c>(
 pub struct Status {
     pub control: database::queries::sentinel::SentinelControl,
     pub waiting: u32,
-    pub suggested_last_hour: u32,
-    pub suggested_last_day: u32,
+    pub suggested_last_hour: Used,
+    pub suggested_last_day: Used,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Used {
+    pub all: u32,
+    pub critical: u32,
+}
+
+impl Used {
+    fn of<'s>(made: impl Iterator<Item = &'s sentinel::budget::Suggested>) -> Self {
+        let mut used = Self::default();
+        for suggested in made {
+            used.all = used.all.saturating_add(1);
+            if suggested.urgency == sentinel::budget::Urgency::Critical {
+                used.critical = used.critical.saturating_add(1);
+            }
+        }
+        used
+    }
 }
 
 pub async fn load_status(
@@ -281,18 +361,26 @@ pub async fn load_status(
     let control = database::queries::sentinel::control(connection).await?;
     let waiting = database::queries::sentinel::list_waiting_kinds(connection).await?;
     let (suggested, _) = suggested_since_yesterday(connection, now).await?;
-    let hour_ago = now - time::Duration::HOUR;
-    let last_hour = suggested.iter().filter(|made| made.at > hour_ago).count();
     Ok(Status {
         control,
         waiting: u32::try_from(waiting.len()).unwrap_or(u32::MAX),
-        suggested_last_hour: u32::try_from(last_hour).unwrap_or(u32::MAX),
-        suggested_last_day: u32::try_from(suggested.len()).unwrap_or(u32::MAX),
+        suggested_last_hour: Used::of(suggested.iter().filter(|made| made.counts_for_hour(now))),
+        suggested_last_day: Used::of(suggested.iter().filter(|made| made.counts_for_day(now))),
     })
 }
 
 pub async fn status(pool: &database::Pool) -> Result<Status, database::Error> {
     pool.read(async move |connection| load_status(connection).await).await
+}
+
+pub async fn status_and_last_sweep(
+    pool: &database::Pool,
+) -> Result<(Status, Option<crate::checks::LastSweep>), database::Error> {
+    pool.read(async move |connection| {
+        let status = load_status(connection).await?;
+        Ok((status, crate::checks::last_sweep(connection).await?))
+    })
+    .await
 }
 
 pub async fn pause(
@@ -337,7 +425,7 @@ pub enum SnoozeOutcome {
     NotFound,
 }
 
-pub(super) async fn snooze(
+pub(crate) async fn snooze(
     connection: &mut database::WriteConnection<'_>,
     fingerprint: &database::types::sentinel::SentinelFingerprint,
     until: time::OffsetDateTime,

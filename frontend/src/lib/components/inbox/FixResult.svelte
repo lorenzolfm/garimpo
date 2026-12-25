@@ -1,0 +1,227 @@
+<script lang="ts">
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import Timestamp from "$lib/components/Timestamp.svelte";
+  import {
+    AlertBanner,
+    Button,
+    HiddenInput,
+    SelectInput,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
+  import {
+    VERDICTS,
+    beforeText,
+    limitText,
+    outcomeText,
+    roleText,
+    stageText,
+    verdictOf,
+    type FixView,
+  } from "$lib/fix-check";
+
+  interface Props {
+    fix: FixView;
+    canCheck: boolean;
+    onanswer: SubmitFunction;
+  }
+
+  let { fix, canCheck, onanswer }: Props = $props();
+
+  const uid = $props.id();
+  let isPending = $state(false);
+
+  const decision = $derived(fix.decision);
+  const verdict = $derived(decision ? verdictOf(decision.verdict) : null);
+  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const cell = "px-3 py-2 align-top text-sm";
+
+  const submitting: SubmitFunction = () => {
+    isPending = true;
+    return async ({ update }) => {
+      try {
+        await update({ reset: false });
+      } finally {
+        isPending = false;
+      }
+    };
+  };
+</script>
+
+<SurfaceCard as="section" ariaLabelledby={`${uid}-title`} class="space-y-5">
+  <div class="flex flex-wrap items-center gap-3">
+    <h2 id={`${uid}-title`} class="text-lg font-semibold tracking-tight">Did the fix work?</h2>
+    {#if verdict}
+      <StatusBadge tone={verdict.tone} label={verdict.label} live={false} />
+    {/if}
+  </div>
+
+  <div class="max-w-3xl space-y-2 text-sm">
+    {#if decision}
+      <p class="wrap-anywhere">{decision.reason}</p>
+      {#if decision.isOverruled}
+        <p class="text-fg-secondary">
+          A person decided this. garimpo's own verdict was
+          {verdictOf(decision.verdictOfGarimpo).label}.
+        </p>
+      {/if}
+    {:else}
+      <p>{stageText(fix)}</p>
+      {#if fix.stuckReason}<p class="wrap-anywhere">{fix.stuckReason}</p>{/if}
+      {#if fix.isAsked}<p>Someone pressed Check now. It takes a minute or two.</p>{/if}
+    {/if}
+    <ul class="flex flex-wrap gap-x-4 gap-y-1 text-fg-secondary">
+      {#if fix.solution}<li class="wrap-anywhere">Solution: {fix.solution}</li>{/if}
+      {#if fix.pullRequest}
+        <li>
+          <a class={link} href={fix.pullRequest.url} rel="noopener noreferrer"
+            >Pull request #{fix.pullRequest.number}</a
+          >
+        </li>
+      {/if}
+      {#if fix.mergedAt}<li>Merged <Timestamp iso={fix.mergedAt} /></li>{/if}
+      {#if fix.deployedAt}
+        <li>
+          Deployed <Timestamp iso={fix.deployedAt} />{fix.version
+            ? `, version ${fix.version.slice(0, 10)}`
+            : ""}
+        </li>
+      {/if}
+      {#if fix.stage === "watching" && fix.nextLookAt}
+        <li>Next check <Timestamp iso={fix.nextLookAt} /></li>
+      {/if}
+    </ul>
+  </div>
+
+  {#if fix.rollBack}<AlertBanner>{fix.rollBack}</AlertBanner>{/if}
+
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Values before and after">
+    <table class="w-full min-w-[36rem] text-left">
+      <thead class="text-xs text-fg-secondary">
+        <tr>
+          <th scope="col" class="px-3 py-2">Check</th>
+          <th scope="col" class="px-3 py-2">Before</th>
+          <th scope="col" class="px-3 py-2">After the deploy</th>
+          <th scope="col" class="px-3 py-2">Verdict</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-border-subtle">
+        {#each fix.rows as row}
+          {@const rowVerdict = row.verdict === null ? null : verdictOf(row.verdict)}
+          <tr>
+            <th scope="row" class={[cell, "font-medium wrap-anywhere"]}>
+              {row.check.title}
+              <span class="block text-xs font-normal text-fg-secondary">
+                {roleText(row.check)}
+                {limitText(row.check)}
+              </span>
+            </th>
+            <td class={[cell, "wrap-anywhere"]}>{beforeText(row)}</td>
+            <td class={[cell, "wrap-anywhere"]}>
+              {#each row.readings as reading}
+                <span class="block">
+                  {outcomeText(reading.outcome)}
+                  <span class="text-xs text-fg-secondary">{reading.label.toLowerCase()}</span>
+                </span>
+              {:else}
+                Not read yet
+              {/each}
+            </td>
+            <td class={cell}>
+              {#if rowVerdict}
+                <StatusBadge
+                  tone={rowVerdict.tone}
+                  label={rowVerdict.label}
+                  size="sm"
+                  live={false}
+                />
+              {:else}
+                <span class="text-fg-secondary">Not yet</span>
+              {/if}
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="flex flex-wrap items-center gap-2">
+    {#if canCheck}
+      <form method="POST" action="?/checkNow" use:enhance={submitting}>
+        <Button type="submit" size="sm" class="min-h-11 sm:min-h-9" disabled={isPending}>
+          Check now
+        </Button>
+      </form>
+    {/if}
+    {#if decision}
+      <form
+        method="POST"
+        action="?/overrule"
+        use:enhance={submitting}
+        class="flex items-center gap-2"
+      >
+        <label for={`${uid}-verdict`} class="sr-only">Your verdict</label>
+        <SelectInput
+          id={`${uid}-verdict`}
+          name="verdict"
+          size="sm"
+          class="min-h-11 !w-auto sm:min-h-9"
+          defaultValue={decision.verdict}
+        >
+          {#each VERDICTS as { id, label } (id)}
+            <option value={id} selected={id === decision.verdict}>{label}</option>
+          {/each}
+        </SelectInput>
+        <Button
+          type="submit"
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          disabled={isPending}
+        >
+          Set the verdict
+        </Button>
+      </form>
+    {/if}
+    {#if fix.canReopen}
+      <form method="POST" action="?/answerFix" use:enhance={onanswer}>
+        <HiddenInput name="answer" value="reopen" />
+        <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-9">
+          Reopen the issue
+        </Button>
+      </form>
+    {/if}
+  </div>
+
+  {#if fix.comment}
+    <form method="POST" action="?/answerFix" use:enhance={onanswer} class="space-y-2">
+      <HiddenInput name="answer" value="comment" />
+      <details class="text-sm">
+        <summary class="cursor-pointer py-1">Tell the issue on GitHub</summary>
+        <pre
+          class="my-2 rounded-control bg-canvas p-4 font-mono text-xs whitespace-pre-wrap
+                 wrap-anywhere">{fix.comment}</pre>
+        <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-9">
+          Add this comment
+        </Button>
+      </details>
+    </form>
+  {/if}
+
+  {#if fix.tried.length > 0}
+    <div class="space-y-2">
+      <h3 class="font-medium">Already tried</h3>
+      <ul class="space-y-2 text-sm">
+        {#each fix.tried as tried}
+          {@const found = verdictOf(tried.verdict)}
+          <li class="wrap-anywhere">
+            <StatusBadge tone={found.tone} label={found.label} size="sm" live={false} />
+            <span class="font-medium">{tried.solution ?? "A fix"}</span>
+            <span class="text-fg-secondary">{tried.reason}</span>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+</SurfaceCard>

@@ -3,6 +3,9 @@
     reason = "integration tests construct Database with a test clock"
 )]
 
+use opentelemetry::trace::TracerProvider as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const GIB: u32 = 1_024;
@@ -155,7 +158,7 @@ impl Fleet {
         let database::queries::ci_workers::PairWorkerOutcome::Paired(worker) = paired else {
             return Err(format!("expected paired worker, got {paired:?}").into());
         };
-        assert_eq!(worker.code_rule, *code_rule);
+        assert_eq!(*worker.code_rule, *code_rule);
         Ok(worker.id)
     }
 
@@ -218,7 +221,7 @@ impl Fleet {
     }
 
     async fn heartbeat(&self, worker: database::types::WorkerId, free: Option<Free>) -> TestResult {
-        let report = database::queries::ci_workers::WorkerBudgetReport::Supported;
+        let report = database::queries::ci_workers::WorkerBudgetReport::Supported { limit: None };
         self.heartbeat_with(worker, free, report).await
     }
 
@@ -273,6 +276,7 @@ impl Fleet {
                     None,
                     headroom.as_ref(),
                     report,
+                    None,
                 )
                 .await
             })
@@ -531,6 +535,18 @@ impl Fleet {
             })
             .await?;
         self.cancel(run).await
+    }
+
+    async fn first_job_id(
+        &self,
+        run: database::types::RunId,
+    ) -> Result<database::types::JobId, Box<dyn std::error::Error>> {
+        let found = self
+            .pool
+            .read(async |connection| database::queries::ci_runs::get_run(connection, run).await)
+            .await?
+            .ok_or("run not found")?;
+        Ok(found.jobs[0].id)
     }
 }
 
@@ -1124,4 +1140,270 @@ async fn an_operator_cannot_change_a_budget_that_the_owner_sets() -> TestResult 
 
     fleet.heartbeat(desktop, Some(free(48, 24))).await?;
     fleet.set_budget(desktop, 1, 1).await
+}
+
+struct StatementRecorder {
+    spans: opentelemetry_sdk::trace::InMemorySpanExporter,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl StatementRecorder {
+    fn start() -> Self {
+        let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(spans.clone())
+            .build();
+        let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("placement-test"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        Self { spans, _guard: tracing::subscriber::set_default(subscriber) }
+    }
+
+    fn reset(&self) {
+        self.spans.reset();
+    }
+
+    fn statement_count(&self) -> Result<usize, Box<dyn std::error::Error>> {
+        let spans = self.spans.get_finished_spans()?;
+        Ok(spans.iter().map(|span| span.events.len()).sum())
+    }
+}
+
+#[tokio::test]
+async fn expected_size_batch_matches_edge_cases_in_one_query() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("homelab-2").await?;
+    let mut seed: u32 = 100;
+
+    let record = |job_id: database::types::JobId,
+                  name: &str,
+                  outcome: database::queries::job_resources::RecordableAttemptOutcome,
+                  mem: Option<u32>,
+                  cores: Option<u32>,
+                  recorded_at: time::OffsetDateTime| {
+        let pool = fleet.pool.clone();
+        let project_id = fleet.project;
+        let name = name.to_owned();
+        async move {
+            let job_name = database::types::JobName::try_from(name.as_str())?;
+            let attempt = database::types::PositiveSmallint::try_from(1)?;
+            let usage = database::queries::job_resources::JobResourceUsage::try_from_raw(
+                mem, None, cores, None,
+            )?;
+            pool.write(async |connection| {
+                database::queries::job_resources::record_job_attempt_resources(
+                    connection,
+                    &database::queries::job_resources::RecordJobAttemptResourcesInput {
+                        job_id,
+                        attempt,
+                        project_id,
+                        job_name: &job_name,
+                        required_arch: database::types::WorkerArch::X86_64,
+                        job_kind: database::types::JobKind::NixBuild,
+                        worker_id: worker,
+                        outcome,
+                        is_default_branch: true,
+                        from_cache: false,
+                        usage,
+                        recorded_at,
+                    },
+                )
+                .await
+            })
+            .await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }
+    };
+
+    let now = *fleet.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let succeeded = database::queries::job_resources::RecordableAttemptOutcome::Succeeded;
+    let failed = database::queries::job_resources::RecordableAttemptOutcome::Failed;
+
+    for (idx, mem) in [2_048_u32, 4_096].into_iter().enumerate() {
+        seed += 1;
+        let run = fleet.run(seed, vec![build("partial")?]).await?;
+        let job_id = fleet.first_job_id(run).await?;
+        let ts = now - time::Duration::minutes(10 - i64::try_from(idx)?);
+        record(job_id, "partial", succeeded, Some(mem), None, ts).await?;
+    }
+
+    for (name, samples) in [("one-sample", 1_u32), ("ten-samples", 10)] {
+        for idx in 0..samples {
+            seed += 1;
+            let run = fleet.run(seed, vec![build(name)?]).await?;
+            let job_id = fleet.first_job_id(run).await?;
+            let (mem, cores) = ((samples - idx) * 100, (samples - idx) * 10);
+            let ts = now - time::Duration::minutes(40 - i64::from(idx));
+            record(job_id, name, succeeded, Some(mem), Some(cores), ts).await?;
+        }
+    }
+
+    for idx in 0..3_i64 {
+        seed += 1;
+        let run = fleet.run(seed, vec![build("outgrowth")?]).await?;
+        let job_id = fleet.first_job_id(run).await?;
+        let ts = now - time::Duration::minutes(20 - idx);
+        record(job_id, "outgrowth", succeeded, Some(2_048), Some(1_000), ts).await?;
+    }
+    seed += 1;
+    let run = fleet.run(seed, vec![build("outgrowth")?]).await?;
+    let job_id = fleet.first_job_id(run).await?;
+    record(job_id, "outgrowth", failed, Some(7_000), Some(3_500), now - time::Duration::minutes(1))
+        .await?;
+
+    seed += 1;
+    let run = fleet.run(seed, vec![build("failed-only")?]).await?;
+    let job_id = fleet.first_job_id(run).await?;
+    record(job_id, "failed-only", failed, Some(6_000), None, now - time::Duration::minutes(2))
+        .await?;
+
+    for idx in 0..25_u32 {
+        seed += 1;
+        let run = fleet.run(seed, vec![build("windowed")?]).await?;
+        let job_id = fleet.first_job_id(run).await?;
+        let mem = if idx < 5 { 99_999 } else { (25 - idx) * 100 };
+        let cores = if idx < 5 { 99_999 } else { (25 - idx) * 50 };
+        let ts = now - time::Duration::minutes(60 - i64::from(idx));
+        record(job_id, "windowed", succeeded, Some(mem), Some(cores), ts).await?;
+    }
+
+    seed += 1;
+    let run = fleet.run(seed, vec![build("expired")?]).await?;
+    let job_id = fleet.first_job_id(run).await?;
+    record(job_id, "expired", succeeded, Some(8_192), Some(4_000), now - time::Duration::days(31))
+        .await?;
+
+    let mut keys: Vec<(database::types::JobName, database::types::WorkerArch)> = vec![
+        (database::types::JobName::try_from("empty")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("partial")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("one-sample")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("ten-samples")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("outgrowth")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("failed-only")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("windowed")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("expired")?, database::types::WorkerArch::X86_64),
+    ];
+    for idx in 0..10 {
+        keys.push((
+            database::types::JobName::try_from(format!("extra-{idx}").as_str())?,
+            database::types::WorkerArch::X86_64,
+        ));
+    }
+    let multi_keys: Vec<_> =
+        keys.iter().map(|(name, arch)| (fleet.project, name.clone(), *arch)).collect();
+
+    let recorder = StatementRecorder::start();
+    let single = fleet
+        .pool
+        .read(async |connection| {
+            database::queries::job_resources::load_expected_sizes(connection, fleet.project, &keys)
+                .await
+        })
+        .await?;
+    assert_eq!(recorder.statement_count()?, 1, "load_expected_sizes must execute 1 SQL query");
+
+    recorder.reset();
+    let multi = fleet
+        .pool
+        .read(async |connection| {
+            database::queries::job_resources::load_expected_sizes_multi_project(
+                connection,
+                &multi_keys,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(
+        recorder.statement_count()?,
+        1,
+        "load_expected_sizes_multi_project must execute 1 SQL query",
+    );
+
+    let key = |name: &str| {
+        (database::types::JobName::try_from(name).unwrap(), database::types::WorkerArch::X86_64)
+    };
+    assert_eq!(
+        single[&key("empty")],
+        database::queries::job_resources::JobExpectedSize::default_slot()
+    );
+    assert_eq!(
+        single[&key("expired")],
+        database::queries::job_resources::JobExpectedSize::default_slot()
+    );
+
+    let partial = single[&key("partial")];
+    assert_eq!(partial.memory_mib(), 4_096);
+    assert_eq!(partial.memory_sample_count(), 2);
+    assert_eq!(partial.cores, database::queries::job_resources::ExpectedDimension::Default);
+
+    let one_sample = single[&key("one-sample")];
+    assert_eq!((one_sample.memory_mib(), one_sample.memory_sample_count()), (100, 1));
+    assert_eq!((one_sample.cores_millicores(), one_sample.cores_sample_count()), (10, 1));
+
+    let ten_samples = single[&key("ten-samples")];
+    assert_eq!((ten_samples.memory_mib(), ten_samples.memory_sample_count()), (900, 10));
+    assert_eq!((ten_samples.cores_millicores(), ten_samples.cores_sample_count()), (90, 10));
+
+    let outgrowth = single[&key("outgrowth")];
+    assert_eq!(outgrowth.memory_mib(), 7_000);
+    assert_eq!(outgrowth.memory_sample_count(), 3);
+    assert_eq!(outgrowth.cores_millicores(), 3_500);
+    assert_eq!(outgrowth.cores_sample_count(), 3);
+
+    let failed_only = single[&key("failed-only")];
+    assert_eq!(failed_only.memory_mib(), 6_000);
+    assert_eq!(failed_only.memory_sample_count(), 0);
+    assert_eq!(
+        failed_only.memory_source(),
+        database::queries::job_resources::ExpectedSizeSource::Measured,
+    );
+    assert_eq!(failed_only.cores, database::queries::job_resources::ExpectedDimension::Default);
+
+    let windowed = single[&key("windowed")];
+    assert_eq!(windowed.memory_mib(), 1_800);
+    assert_eq!(windowed.memory_sample_count(), 20);
+    assert_eq!(windowed.cores_millicores(), 900);
+    assert_eq!(windowed.cores_sample_count(), 20);
+
+    for (k, expected) in &single {
+        assert_eq!(multi[&(fleet.project, k.0.clone(), k.1)], *expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_candidate_placement_round_and_multi_offer_use_constant_queries() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let small = fleet.pair_any("small").await?;
+    let big = fleet.pair_any("big").await?;
+    fleet.heartbeat(small, Some(free(8, 4))).await?;
+    fleet.heartbeat(big, Some(free(64, 32))).await?;
+
+    let specs: Vec<_> =
+        (0..16).map(|idx| build(&format!("job-{idx:02}"))).collect::<Result<Vec<_>, _>>()?;
+    let run = fleet.run(200, specs).await?;
+
+    let recorder = StatementRecorder::start();
+    let leased = fleet.ask(small).await?;
+    let queries_for_16_candidates_and_4_offers = recorder.statement_count()?;
+    assert_eq!(leased.as_ref().map(|(name, _)| name.as_str()), Some("job-04"));
+    assert!(
+        queries_for_16_candidates_and_4_offers <= 16,
+        "expected constant query count for 16-candidate multi-offer round, got \
+         {queries_for_16_candidates_and_4_offers}",
+    );
+
+    let (client, connection) =
+        tokio_postgres::connect(fleet.test_database.url(), tokio_postgres::NoTls).await?;
+    drop(tokio::spawn(connection));
+    let offered: i64 = client
+        .query_one(
+            "SELECT count(*) FROM jobs
+             WHERE run_id = $1 AND state = 'queued' AND offered_to_worker_id = $2
+               AND offered_at IS NOT NULL",
+            &[&*run, &*big],
+        )
+        .await?
+        .get(0);
+    assert_eq!(offered, 4, "four higher-ranked jobs must be offered to big in one batch");
+    Ok(())
 }

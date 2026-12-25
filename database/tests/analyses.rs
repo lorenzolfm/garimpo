@@ -15,6 +15,16 @@ mod tests {
       VALUES ('desk', decode(repeat('ab', 32), 'hex'), now() + INTERVAL '15 minutes', now(),
           now(), now());";
 
+    const GRAFANA: &str = "
+      INSERT INTO data_sources (public_id, name, kind, base_url, token, token_access, enabled,
+          last_checked_at, last_check_outcome, created_at, updated_at)
+      VALUES (uuidv7(), 'grafana', 'grafana', 'https://grafana.example.com',
+          decode('0001' || repeat('00', 40), 'hex'), 'viewer', true, now(), 'healthy', now(),
+          now());
+      INSERT INTO data_source_feeds (public_id, data_source_id, uid, name, feed_type, created_at,
+          updated_at)
+      SELECT uuidv7(), id, 'mimir', 'Mimir', 'prometheus', now(), now() FROM data_sources;";
+
     async fn setup() -> (database::testing::TestDatabase, tokio_postgres::Client) {
         let test_database = database::testing::test_database().await;
         let (client, connection) =
@@ -44,6 +54,18 @@ mod tests {
 
     fn set(columns: &str) -> String {
         format!("UPDATE analyses SET {columns}")
+    }
+
+    fn propose(name: &str, kind: &str, fired: u32) -> String {
+        format!(
+            "INSERT INTO probe_proposals (public_id, analysis_id, project_id, name, kind,
+                 feed_id, feed_type, query, threshold_value, threshold_comparator,
+                 window_seconds, severity, rationale, points_evaluated, points_fired,
+                 created_at)
+             SELECT uuidv7(), a.id, a.project_id, '{name}', '{kind}', f.id, f.feed_type, 'up',
+                 1, 'gt', 600, 'warning', 'Users notice.', 10, {fired}, now()
+               FROM analyses a, data_source_feeds f"
+        )
     }
 
     const LEASE: &str = "state = 'leased', attempts = attempts + 1,
@@ -142,32 +164,8 @@ mod tests {
     #[tokio::test]
     async fn a_proposal_that_fires_most_of_the_time_is_not_stored() {
         let (_test_database, client) = setup().await;
-        client
-            .batch_execute(
-                "INSERT INTO data_sources (public_id, name, kind, base_url, token, token_access,
-                     enabled, last_checked_at, last_check_outcome, created_at, updated_at)
-                 VALUES (uuidv7(), 'grafana', 'grafana', 'https://grafana.example.com',
-                     decode('0001' || repeat('00', 40), 'hex'), 'viewer', true, now(), 'healthy',
-                     now(), now());
-                 INSERT INTO data_source_feeds (public_id, data_source_id, uid, name, feed_type,
-                     created_at, updated_at)
-                 SELECT uuidv7(), id, 'mimir', 'Mimir', 'prometheus', now(), now()
-                   FROM data_sources",
-            )
-            .await
-            .unwrap();
+        client.batch_execute(GRAFANA).await.unwrap();
         client.batch_execute(&ask("elo", "observe", "manual")).await.unwrap();
-        let propose = |name: &str, kind: &str, fired: u32| {
-            format!(
-                "INSERT INTO probe_proposals (public_id, analysis_id, project_id, name, kind,
-                     feed_id, feed_type, query, threshold_value, threshold_comparator,
-                     window_seconds, severity, rationale, points_evaluated, points_fired,
-                     created_at)
-                 SELECT uuidv7(), a.id, a.project_id, '{name}', '{kind}', f.id, f.feed_type, 'up',
-                     1, 'gt', 600, 'warning', 'Users notice.', 10, {fired}, now()
-                   FROM analyses a, data_source_feeds f"
-            )
-        };
         for (sql, expected) in [
             (propose("a", "metrics", 6), Some("probe_proposals_mostly_quiet")),
             (propose("a", "traces", 5), Some("probe_proposals_kind_feed_type_valid")),
@@ -176,6 +174,112 @@ mod tests {
         ] {
             assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_proposal_is_answered_once_and_frees_its_name() {
+        let (_test_database, client) = setup().await;
+        client.batch_execute(GRAFANA).await.unwrap();
+        client.batch_execute(&ask("elo", "observe", "manual")).await.unwrap();
+        let probe = "INSERT INTO project_probes (public_id, project_id, name, kind, feed_id,
+                 feed_type, query, threshold_value, threshold_comparator, window_seconds,
+                 severity, enabled, created_at, updated_at)
+             SELECT uuidv7(), a.project_id, 'a', 'metrics', f.id, f.feed_type, 'up', 1, 'gt', 600,
+                 'warning', true, now(), now()
+               FROM analyses a, data_source_feeds f";
+        client.batch_execute(probe).await.unwrap();
+        let set = |columns: &str| format!("UPDATE probe_proposals SET {columns} WHERE name = 'a'");
+        let accept = "decided_at = now(), probe_id = (SELECT id FROM project_probes)";
+        let (once, moves) = ("probe_proposals_decided_once", "probe_proposals_transitions");
+        let in_order = "probe_proposals_decided_at_valid";
+        for (sql, expected) in [
+            (propose("a", "metrics", 0), None),
+            (set("reject_reason = 'No.'"), Some(once)),
+            (set(&format!("reject_reason = 'No.', {accept}")), Some(once)),
+            (set("query = 'down'"), Some(moves)),
+            (set("decided_at = now()"), Some(moves)),
+            (set(&accept.replace("now()", "created_at - INTERVAL '1 second'")), Some(in_order)),
+            (set(accept), None),
+            (set("decided_at = NULL, probe_id = NULL"), Some(moves)),
+            (set("reject_reason = 'No.', probe_id = NULL"), Some(moves)),
+            ("DELETE FROM project_probes".to_owned(), None),
+            (set(accept), Some(moves)),
+            (propose("a", "metrics", 0), None),
+            (propose("a", "metrics", 0), Some("probe_proposals_project_name_unique")),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_insight_moves_only_through_its_states() {
+        let (_test_database, client) = setup().await;
+        client.batch_execute(&ask("elo", "investigate", "manual")).await.unwrap();
+        let found = |title: &str| {
+            format!(
+                "BEGIN;
+                 INSERT INTO analyst_insights (public_id, analysis_id, project_id, severity, title,
+                     summary, action, fingerprint_sha256, created_at, importance, confidence,
+                     recommended_position, tracked_position, tracked_better)
+                 SELECT uuidv7(), id, project_id, 'warning', '{title}', 'It is slow.', 'Look.',
+                     decode(repeat('ab', 32), 'hex'), now(), 'People wait.', 'high', 0, 0, 'lower'
+                   FROM analyses;
+                 INSERT INTO analyst_insight_options (insight_id, position, title, summary, impact,
+                     scope, risk, risk_level, brief)
+                 SELECT max(id), 0, 'Fix', 'Fix it.', 'Fast.', 'One file.', 'Little.', 'low', 'Go.'
+                   FROM analyst_insights;
+                 INSERT INTO analyst_insight_evidence (insight_id, position, result_id, kind, query,
+                     window_start, window_end, measure, cited_value, observed_value)
+                 SELECT max(id), 0, uuidv7(), 'logs', '|= \"slow\"', now() - INTERVAL '1 hour',
+                     now(), 'lines', 4, 4
+                   FROM analyst_insights;
+                 COMMIT"
+            )
+        };
+        let set =
+            |columns: &str| format!("UPDATE analyst_insights SET {columns} WHERE title = 'a'");
+        let issue = "issue_number = 7, filed_at = now(),
+            issue_url = 'https://github.com/acme/elo/issues/7'";
+        let measured = "outcome = 'improved', measured_at = now(), outcome_value = 1,
+            outcome_window_start = now() - INTERVAL '1 hour', outcome_window_end = now(),
+            outcome_points_json = '[]'";
+        let forgotten = "outcome = NULL, measured_at = NULL, outcome_value = NULL,
+            outcome_window_start = NULL, outcome_window_end = NULL, outcome_points_json = NULL";
+        let of_b =
+            |columns: &str| format!("UPDATE analyst_insights SET {columns} WHERE title = 'b'");
+        let (machine, moves) = ("analyst_insights_state_machine", "analyst_insights_transitions");
+        let (whole, unique) =
+            ("analyst_insights_outcome_measured", "analyst_insights_fingerprint_unique");
+        for (sql, expected) in [
+            (found("a"), None),
+            (set("summary = 'It is fine.'"), Some(moves)),
+            (set("dismissed_at = now()"), Some(machine)),
+            (set("dismiss_note = 'No.'"), Some(machine)),
+            (set("issue_number = 7"), Some(machine)),
+            (set("chosen_position = 0"), Some(machine)),
+            (set("issue_closed_at = now()"), Some(machine)),
+            (set(&format!("handoff_until = now(), {issue}")), Some(machine)),
+            (set(&format!("chosen_position = 1, {issue}")), Some("analyst_insights_chosen_fkey")),
+            (set("handoff_until = now()"), None),
+            (set(&format!("handoff_until = NULL, chosen_position = 0, {issue}")), None),
+            (set("dismissed_at = now(), dismissal = 'known'"), Some(machine)),
+            (set("issue_number = 8"), Some(moves)),
+            (set("measure_after = now()"), Some(machine)),
+            (set(measured), Some(machine)),
+            (set("issue_closed_at = now(), measure_after = now()"), None),
+            (set("issue_closed_at = NULL, measure_after = NULL"), Some(moves)),
+            (set("outcome = 'worse'"), Some(whole)),
+            (set(&measured.replace("outcome_value = 1", "outcome_value = NULL")), Some(whole)),
+            (set(measured), None),
+            (set(forgotten), Some(moves)),
+            (found("b"), None),
+            (of_b("dismissed_at = now(), dismissal = 'wrong'"), None),
+            (of_b("dismissal = 'known'"), Some(moves)),
+            (found("c"), None),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+        assert_eq!(refusal(&client, &found("d")).await.as_deref(), Some(unique));
     }
 
     #[tokio::test]

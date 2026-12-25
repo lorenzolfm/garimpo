@@ -4,10 +4,22 @@ package garimpo.v1;
 import "garimpo/v1/analyses.proto";
 import "garimpo/v1/observability.proto";
 import "garimpo/v1/types.proto";
+import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service LoopsService {
   rpc ListInbox(ListInboxRequest) returns (ListInboxResponse);
+  rpc CountActNow(CountActNowRequest) returns (CountActNowResponse);
+  rpc SetInboxGrade(SetInboxGradeRequest) returns (SetInboxGradeResponse);
+  rpc GetInboxItem(GetInboxItemRequest) returns (GetInboxItemResponse);
+  rpc StartInboxItem(StartInboxItemRequest) returns (StartInboxItemResponse);
+  rpc ArchiveInboxItem(ArchiveInboxItemRequest) returns (ArchiveInboxItemResponse);
+  rpc SetInboxHeart(SetInboxHeartRequest) returns (SetInboxHeartResponse);
+  rpc SnoozeInboxItem(SnoozeInboxItemRequest) returns (SnoozeInboxItemResponse);
+  rpc UnmuteInboxItem(UnmuteInboxItemRequest) returns (UnmuteInboxItemResponse);
+  rpc CheckFixNow(CheckFixNowRequest) returns (CheckFixNowResponse);
+  rpc OverruleFix(OverruleFixRequest) returns (OverruleFixResponse);
+  rpc AnswerFixIssue(AnswerFixIssueRequest) returns (AnswerFixIssueResponse);
   rpc GetProjectLoops(GetProjectLoopsRequest) returns (GetProjectLoopsResponse);
   rpc GetLoop(GetLoopRequest) returns (GetLoopResponse);
   rpc GetSuggestion(GetSuggestionRequest) returns (GetSuggestionResponse);
@@ -77,13 +89,6 @@ enum SuggestionState {
   SUGGESTION_STATE_DISMISSED = 8;
 }
 
-enum SuggestionLevel {
-  SUGGESTION_LEVEL_UNSPECIFIED = 0;
-  SUGGESTION_LEVEL_LOW = 1;
-  SUGGESTION_LEVEL_MEDIUM = 2;
-  SUGGESTION_LEVEL_HIGH = 3;
-}
-
 enum SuggestionOutcome {
   SUGGESTION_OUTCOME_UNSPECIFIED = 0;
   SUGGESTION_OUTCOME_WORKED = 1;
@@ -96,6 +101,77 @@ enum InboxTray {
   INBOX_TRAY_NEEDS_YOU = 1;
   INBOX_TRAY_IN_FLIGHT = 2;
   INBOX_TRAY_DONE = 3;
+  INBOX_TRAY_SNOOZED = 4;
+}
+
+enum InboxKind {
+  INBOX_KIND_UNSPECIFIED = 0;
+  INBOX_KIND_FINDING = 1;
+  INBOX_KIND_INSIGHT = 2;
+  INBOX_KIND_SUGGESTION = 3;
+}
+
+enum InboxGrade {
+  INBOX_GRADE_UNSPECIFIED = 0;
+  INBOX_GRADE_LOW = 1;
+  INBOX_GRADE_MEDIUM = 2;
+  INBOX_GRADE_HIGH = 3;
+  INBOX_GRADE_CRITICAL = 4;
+}
+
+enum InboxState {
+  INBOX_STATE_UNSPECIFIED = 0;
+  INBOX_STATE_READY_FOR_REVIEW = 1;
+  INBOX_STATE_SUGGESTED = 2;
+  INBOX_STATE_HELD = 3;
+  INBOX_STATE_REFLECT = 4;
+  INBOX_STATE_FILING = 5;
+  INBOX_STATE_FILED = 6;
+  INBOX_STATE_IN_PROGRESS = 7;
+  INBOX_STATE_MEASURING = 8;
+  INBOX_STATE_SNOOZED = 9;
+  INBOX_STATE_MUTED = 10;
+  INBOX_STATE_CLOSED = 11;
+  INBOX_STATE_STOPPED = 12;
+  INBOX_STATE_RESOLVED = 13;
+  INBOX_STATE_DISMISSED = 14;
+  INBOX_STATE_VERIFYING = 15;
+  INBOX_STATE_FIXED = 16;
+  INBOX_STATE_NOT_FIXED = 17;
+  INBOX_STATE_GOT_WORSE = 18;
+  INBOX_STATE_CANT_TELL = 19;
+  INBOX_STATE_CHECK_NOW = 20;
+}
+
+enum InboxOrigin {
+  INBOX_ORIGIN_UNSPECIFIED = 0;
+  INBOX_ORIGIN_INVESTIGATION = 1;
+  INBOX_ORIGIN_MODEL = 2;
+  INBOX_ORIGIN_RUNBOOK = 3;
+  INBOX_ORIGIN_RULES = 4;
+  INBOX_ORIGIN_LOOP = 5;
+}
+
+enum InboxVerb {
+  INBOX_VERB_UNSPECIFIED = 0;
+  INBOX_VERB_OPEN = 1;
+  INBOX_VERB_COMMENT = 2;
+  INBOX_VERB_REOPEN = 3;
+  INBOX_VERB_NOTE = 4;
+  INBOX_VERB_NOTE_AND_CLOSE = 5;
+}
+
+enum InboxArchiveReason {
+  INBOX_ARCHIVE_REASON_UNSPECIFIED = 0;
+  INBOX_ARCHIVE_REASON_NOT_WORTH_IT = 1;
+  INBOX_ARCHIVE_REASON_EXPECTED = 2;
+  INBOX_ARCHIVE_REASON_WRONG = 3;
+}
+
+enum InboxGrouping {
+  INBOX_GROUPING_UNSPECIFIED = 0;
+  INBOX_GROUPING_GOAL = 1;
+  INBOX_GROUPING_PROJECT = 2;
 }
 
 enum LoopSpentBudget {
@@ -205,17 +281,6 @@ message InboxItem {
   string project_slug = 4;
 }
 
-message SuggestionOption {
-  string title = 1;
-  string summary = 2;
-  string impact = 3;
-  string scope = 4;
-  string risk = 5;
-  SuggestionLevel risk_level = 6;
-  string issue_title = 7;
-  string issue_body = 8;
-}
-
 message SuggestionSignal {
   string note = 1;
   ProjectProbeKind kind = 2;
@@ -227,11 +292,6 @@ message SuggestionSignal {
   double cited_value = 8;
   double observed_value = 9;
   repeated ChartPoint points = 10;
-}
-
-message ChartPoint {
-  int64 unix_seconds = 1;
-  double value = 2;
 }
 
 message PageItem {
@@ -352,16 +412,442 @@ message Design {
   uint32 versions_per_option_max = 10;
 }
 
+message InboxRef {
+  InboxKind kind = 1;
+  string id = 2;
+}
+
+message InboxMember {
+  InboxRef item = 1;
+  string title = 2;
+  string subject = 3;
+  string probe = 4;
+  string project_slug = 5;
+  string loop_name = 6;
+  InboxState state = 7;
+  string note = 8;
+  InboxGrade grade = 9;
+  string reason = 10;
+  InboxGrade ruled_grade = 11;
+  InboxGrade chosen_grade = 12;
+  google.protobuf.Timestamp started_at = 13;
+  google.protobuf.Timestamp changed_at = 14;
+  string issue_url = 15;
+  google.protobuf.Timestamp stopped_at = 16;
+  uint32 comebacks = 17;
+}
+
+message InboxRow {
+  string title = 1;
+  bool shares_cause = 2;
+  InboxGrade grade = 3;
+  string reason = 4;
+  google.protobuf.Timestamp started_at = 5;
+  repeated InboxMember members = 6;
+  uint32 problems = 7;
+}
+
+message InboxGroup {
+  string key = 1;
+  string name = 2;
+  uint32 suggested = 3;
+  uint32 in_progress = 4;
+  uint32 ready_for_review = 5;
+  repeated uint32 new_by_day = 6;
+  uint32 rows_total = 7;
+  repeated InboxRow rows = 8;
+}
+
 message ListInboxRequest {
   InboxTray tray = 1;
+  string search = 2;
+  string project_slug = 3;
+  InboxKind kind = 4;
+  InboxGrade grade = 5;
+  InboxState state = 6;
+  InboxGrouping grouping = 7;
+  string group = 8;
+  uint32 skip = 9;
+}
+
+enum InboxCheckSource {
+  INBOX_CHECK_SOURCE_UNSPECIFIED = 0;
+  INBOX_CHECK_SOURCE_SENTINEL = 1;
+  INBOX_CHECK_SOURCE_INSIGHTS = 2;
+}
+
+message InboxCheckFailure {
+  google.protobuf.Timestamp since = 1;
+  string error = 2;
+}
+
+message InboxCheck {
+  InboxCheckSource source = 1;
+  optional google.protobuf.Timestamp checked_at = 2;
+  optional InboxCheckFailure failure = 3;
 }
 
 message ListInboxResponse {
-  repeated InboxItem items = 1;
-  bool has_more = 2;
+  reserved 1, 2;
+  reserved "items", "has_more";
   uint32 needs_you = 3;
   uint32 in_flight = 4;
   uint32 done = 5;
+  uint32 snoozed = 6;
+  repeated InboxRow act_now = 7;
+  uint32 act_now_total = 8;
+  repeated InboxGroup groups = 9;
+  repeated string project_slugs = 10;
+  repeated InboxKind missing = 11;
+  bool is_cut = 12;
+  bool sentinel_paused = 13;
+  repeated InboxCheck checks = 14;
+  repeated InboxRow stopped = 15;
+  uint32 stopped_total = 16;
+}
+
+message CountActNowRequest {}
+
+message CountActNowResponse {
+  uint32 problems = 1;
+  bool is_partial = 2;
+}
+
+message SetInboxGradeRequest {
+  InboxRef item = 1;
+  InboxGrade grade = 2;
+}
+
+message SetInboxGradeResponse {
+  InboxGrade grade = 1;
+  string reason = 2;
+}
+
+message InboxClaim {
+  string text = 1;
+  repeated string source_ids = 2;
+}
+
+message InboxSource {
+  string id = 1;
+  string label = 2;
+  string text = 3;
+  optional string url = 4;
+  google.protobuf.Timestamp at = 5;
+}
+
+message InboxRating {
+  SuggestionLevel level = 1;
+  string note = 2;
+}
+
+message InboxSolution {
+  uint32 option = 1;
+  string title = 2;
+  string summary = 3;
+  InboxRating impact = 4;
+  InboxRating scope = 5;
+  InboxRating risk = 6;
+  InboxText text = 7;
+  repeated FixProposal checks = 8;
+}
+
+message InboxText {
+  string title = 1;
+  string body = 2;
+}
+
+message InboxReady {
+  InboxVerb verb = 1;
+  string repository = 2;
+  optional uint64 issue_number = 3;
+  repeated string labels = 4;
+  string ending = 5;
+  optional string digest = 6;
+  optional string fixed_text = 7;
+  string warning = 8;
+}
+
+message InboxChart {
+  string label = 1;
+  repeated ChartPoint points = 2;
+  optional InboxChartLine line = 3;
+}
+
+message InboxChartLine {
+  string label = 1;
+  double value = 2;
+}
+
+message InboxEvent {
+  google.protobuf.Timestamp at = 1;
+  string title = 2;
+  string text = 3;
+  repeated string points = 4;
+  optional string url = 5;
+  bool is_by_person = 6;
+  string email = 7;
+}
+
+message InboxNeighbour {
+  InboxRef item = 1;
+  string title = 2;
+}
+
+message GetInboxItemRequest {
+  InboxRef item = 1;
+}
+
+message InboxSameProblem {
+  InboxRef item = 1;
+  string title = 2;
+  bool is_under_way = 3;
+}
+
+message GetInboxItemResponse {
+  InboxMember member = 1;
+  string goal = 2;
+  repeated InboxClaim claims = 3;
+  repeated InboxSource sources = 4;
+  repeated InboxSolution solutions = 5;
+  uint32 recommended_option = 6;
+  optional uint32 chosen_option = 7;
+  InboxOrigin origin = 8;
+  oneof start {
+    InboxReady ready = 9;
+    google.protobuf.Empty queued = 10;
+    string blocked_reason = 11;
+  }
+  optional InboxChart chart = 12;
+  string activity = 13;
+  repeated InboxEvent events = 14;
+  bool is_hearted = 15;
+  optional InboxNeighbour previous = 16;
+  optional InboxNeighbour next = 17;
+  optional FixPlan plan = 18;
+  optional InboxFix fix = 19;
+  bool can_unmute = 20;
+  repeated InboxSameProblem same_problem = 21;
+  optional string covering_fingerprint = 22;
+}
+
+message StartInboxItemRequest {
+  InboxRef item = 1;
+  uint32 option = 2;
+  optional InboxText text = 3;
+  optional string digest = 4;
+  optional string design_version_public_id = 5;
+  string solution_title = 6;
+  optional FixPlanEdit plan = 7;
+}
+
+message InboxFiledIssue {
+  uint32 number = 1;
+  string url = 2;
+}
+
+message StartInboxItemResponse {
+  oneof outcome {
+    InboxFiledIssue filed = 1;
+    int64 queued_action_id = 2;
+  }
+}
+
+message ArchiveInboxItemRequest {
+  InboxRef item = 1;
+  InboxArchiveReason reason = 2;
+  string note = 3;
+}
+
+message ArchiveInboxItemResponse {}
+
+message SetInboxHeartRequest {
+  InboxRef item = 1;
+  bool is_hearted = 2;
+}
+
+message SetInboxHeartResponse {}
+
+message SnoozeInboxItemRequest {
+  InboxRef item = 1;
+  uint32 hours = 2;
+}
+
+message SnoozeInboxItemResponse {}
+
+message UnmuteInboxItemRequest {
+  InboxRef item = 1;
+}
+
+message UnmuteInboxItemResponse {}
+
+enum FixVerdict {
+  FIX_VERDICT_UNSPECIFIED = 0;
+  FIX_VERDICT_FIXED = 1;
+  FIX_VERDICT_NOT_FIXED = 2;
+  FIX_VERDICT_WORSE = 3;
+  FIX_VERDICT_CANT_TELL = 4;
+}
+
+enum FixStage {
+  FIX_STAGE_UNSPECIFIED = 0;
+  FIX_STAGE_STARTED = 1;
+  FIX_STAGE_MERGED = 2;
+  FIX_STAGE_STUCK = 3;
+  FIX_STAGE_WATCHING = 4;
+  FIX_STAGE_JUDGED = 5;
+}
+
+enum FixComparison {
+  FIX_COMPARISON_UNSPECIFIED = 0;
+  FIX_COMPARISON_ABOVE = 1;
+  FIX_COMPARISON_AT_LEAST = 2;
+  FIX_COMPARISON_BELOW = 3;
+  FIX_COMPARISON_AT_MOST = 4;
+}
+
+enum FixSource {
+  FIX_SOURCE_UNSPECIFIED = 0;
+  FIX_SOURCE_METRICS = 1;
+  FIX_SOURCE_LOGS = 2;
+  FIX_SOURCE_DATABASE = 3;
+}
+
+enum FixRole {
+  FIX_ROLE_UNSPECIFIED = 0;
+  FIX_ROLE_PROBLEM = 1;
+  FIX_ROLE_GUARD = 2;
+  FIX_ROLE_TRAFFIC = 3;
+}
+
+enum FixAnswer {
+  FIX_ANSWER_UNSPECIFIED = 0;
+  FIX_ANSWER_COMMENT = 1;
+  FIX_ANSWER_REOPEN = 2;
+}
+
+message FixProposal {
+  string title = 1;
+  FixSource source = 2;
+  string query = 3;
+  FixComparison comparison = 4;
+  double threshold = 5;
+}
+
+message FixCheck {
+  string title = 1;
+  FixRole role = 2;
+  string source = 3;
+  string query = 4;
+  FixComparison comparison = 5;
+  double threshold = 6;
+  uint32 window_minutes = 7;
+  optional double before = 8;
+}
+
+message FixPlan {
+  string digest = 1;
+  repeated FixCheck checks = 2;
+  uint32 watch_hours = 3;
+  uint32 watch_hours_min = 4;
+  uint32 watch_hours_max = 5;
+  uint32 checks_max = 6;
+  string starts = 7;
+  repeated string notes = 8;
+}
+
+message FixKeptCheck {
+  uint32 position = 1;
+  FixComparison comparison = 2;
+  double threshold = 3;
+}
+
+message FixCheckEdit {
+  oneof check {
+    FixKeptCheck kept = 1;
+    FixProposal added = 2;
+  }
+}
+
+message FixPlanEdit {
+  string digest = 1;
+  repeated FixCheckEdit checks = 2;
+  uint32 watch_hours = 3;
+}
+
+message FixReading {
+  string label = 1;
+  google.protobuf.Timestamp at = 2;
+  oneof outcome {
+    double value = 3;
+    google.protobuf.Empty quiet = 4;
+    string unreadable = 5;
+  }
+}
+
+message FixRow {
+  FixCheck check = 1;
+  optional FixReading before = 2;
+  repeated FixReading readings = 3;
+  FixVerdict verdict = 4;
+}
+
+message FixTried {
+  string solution = 1;
+  FixVerdict verdict = 2;
+  string reason = 3;
+  google.protobuf.Timestamp at = 4;
+}
+
+message FixDecision {
+  FixVerdict verdict = 1;
+  FixVerdict verdict_of_garimpo = 2;
+  string reason = 3;
+  google.protobuf.Timestamp at = 4;
+  bool is_overruled = 5;
+}
+
+message InboxFix {
+  FixStage stage = 1;
+  FixPlan plan = 2;
+  string solution = 3;
+  google.protobuf.Timestamp started_at = 4;
+  optional string pull_request_url = 5;
+  optional uint32 pull_request_number = 6;
+  optional google.protobuf.Timestamp merged_at = 7;
+  optional google.protobuf.Timestamp deployed_at = 8;
+  optional string version = 9;
+  optional google.protobuf.Timestamp next_look_at = 10;
+  bool is_asked = 11;
+  string stuck_reason = 12;
+  optional FixDecision decision = 13;
+  repeated FixRow rows = 14;
+  string roll_back = 15;
+  string comment = 16;
+  bool can_reopen = 17;
+  repeated FixTried tried = 18;
+}
+
+message CheckFixNowRequest {
+  InboxRef item = 1;
+}
+
+message CheckFixNowResponse {}
+
+message OverruleFixRequest {
+  InboxRef item = 1;
+  FixVerdict verdict = 2;
+}
+
+message OverruleFixResponse {}
+
+message AnswerFixIssueRequest {
+  InboxRef item = 1;
+  FixAnswer answer = 2;
+}
+
+message AnswerFixIssueResponse {
+  InboxFiledIssue issue = 1;
 }
 
 message GetProjectLoopsRequest {

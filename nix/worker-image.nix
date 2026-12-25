@@ -7,6 +7,7 @@
   revision,
   homepage,
   meta,
+  workerBuild,
 }:
 let
   inherit (pkgs) lib;
@@ -48,6 +49,7 @@ let
     // {
       pname = "garimpo-worker";
       cargoArtifacts = staticWorkerDeps;
+      GARIMPO_WORKER_BUILD = workerBuild;
       inherit meta;
     }
   );
@@ -398,7 +400,7 @@ let
         done < <(jq -r '.[0].Layers[]' "$extract_dir/manifest.json")
 
         version_out="$(env -i "$rootfs/usr/bin/garimpo-worker" --version)"
-        grep -q '^garimpo-worker ' <<<"$version_out"
+        grep -q '^garimpo-worker .* (build ${workerBuild})$' <<<"$version_out"
 
         probe_bin="$TMPDIR/probe-bin"
         probe_state="$TMPDIR/probe-state"

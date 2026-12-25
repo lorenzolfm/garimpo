@@ -18,6 +18,10 @@ pub const URL_MAX_LEN: usize = 512;
 pub const RUNBOOK_MAX_CHARS: usize = 1_024;
 pub const REASON_MAX_CHARS: usize = 256;
 pub const MATCHER_VALUE_MAX_LEN: usize = 256;
+pub const EXCLUDED_VALUES_MAX: usize = 64;
+pub const EXCLUDED_LINES_MAX: usize = 32;
+pub const EXCLUDED_LINE_MIN_LEN: usize = 3;
+pub const EXCLUDED_LINE_MAX_LEN: usize = 256;
 pub const SUGGESTIONS_PER_HOUR_MAX: u32 = 50;
 pub const SUGGESTIONS_PER_DAY_MAX: u32 = 200;
 pub const SLOW_WINDOW_MINUTES_MIN: u32 = 60;
@@ -26,6 +30,9 @@ pub const RECURRENCE_HOURS_MIN: u32 = 1;
 pub const RECURRENCE_HOURS_MAX: u32 = 24 * 30;
 pub const QUIET_HOURS_MIN: u32 = 1;
 pub const QUIET_HOURS_MAX: u32 = 24 * 30;
+pub const WITHDRAW_HOURS_MIN: u32 = 1;
+pub const WITHDRAW_HOURS_MAX: u32 = 24;
+pub const DEFAULT_WITHDRAW_HOURS: u32 = 1;
 pub const WINDOW_MINUTES_MIN: u32 = 1;
 pub const WINDOW_MINUTES_MAX: u32 = 24 * 60;
 pub const BASELINE_OFFSET_HOURS_MIN: u32 = 1;
@@ -61,6 +68,8 @@ const _: () = assert!(DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY <= DEFAULT_SUGGESTION
 const _: () = assert!(DEFAULT_SUGGESTIONS_PER_HOUR <= SUGGESTIONS_PER_HOUR_MAX);
 const _: () = assert!(DEFAULT_SUGGESTIONS_PER_DAY <= SUGGESTIONS_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_MODEL_CALLS_PER_DAY <= MODEL_CALLS_PER_DAY_MAX);
+const _: () = assert!(DEFAULT_WITHDRAW_HOURS >= WITHDRAW_HOURS_MIN);
+const _: () = assert!(DEFAULT_WITHDRAW_HOURS <= WITHDRAW_HOURS_MAX);
 const _: () = assert!(DEFAULT_SAMPLE_LINES <= SAMPLE_LINES_MAX);
 const _: () = assert!(DEFAULT_LOG_TEMPLATES <= LOG_TEMPLATES_MAX);
 const _: () = assert!(DEFAULT_LEVELS.len() <= LEVELS_MAX);
@@ -339,6 +348,20 @@ impl Config {
     }
 
     #[must_use]
+    pub fn cluster_datasource(&self) -> Option<&DatasourceUid> {
+        if let Some(uid) = &self.policy.cluster_datasource_uid {
+            return Some(uid);
+        }
+        let mut uids = self
+            .metric_probes
+            .iter()
+            .filter(|probe| probe.language() == QueryLanguage::Promql)
+            .map(MetricProbe::datasource_uid);
+        let first = uids.next()?;
+        uids.all(|uid| uid == first).then_some(first)
+    }
+
+    #[must_use]
     pub fn metric_probes(&self) -> &[MetricProbe] {
         &self.metric_probes
     }
@@ -476,8 +499,10 @@ pub struct Policy {
     pub(crate) limits: crate::budget::Limits,
     pub(crate) max_model_calls_per_day: u32,
     pub(crate) recurrence_after_hours: u32,
+    pub(crate) withdraw_after_hours: u32,
     pub(crate) quiet_after_hours: u32,
     pub(crate) close_on_quiet: bool,
+    pub(crate) cluster_datasource_uid: Option<DatasourceUid>,
 }
 
 impl Policy {
@@ -519,6 +544,11 @@ impl Policy {
     #[must_use]
     pub fn recurrence_after(&self) -> time::Duration {
         time::Duration::hours(i64::from(self.recurrence_after_hours))
+    }
+
+    #[must_use]
+    pub fn withdraw_after(&self) -> time::Duration {
+        time::Duration::hours(i64::from(self.withdraw_after_hours))
     }
 
     #[must_use]
@@ -629,11 +659,39 @@ impl Comparison {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryLanguage {
+    #[default]
+    Promql,
+    Logql,
+}
+
+impl QueryLanguage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Promql => "promql",
+            Self::Logql => "logql",
+        }
+    }
+
+    #[must_use]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde calls a skip_serializing_if predicate with a reference"
+    )]
+    pub(crate) const fn is_promql(&self) -> bool {
+        matches!(self, Self::Promql)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct MetricProbe {
     pub(crate) name: ProbeName,
     pub(crate) datasource_uid: DatasourceUid,
-    pub(crate) promql: Query,
+    pub(crate) language: QueryLanguage,
+    pub(crate) query: Query,
     pub(crate) comparison: Comparison,
     pub(crate) threshold: f64,
     pub(crate) identity_labels: Vec<LabelName>,
@@ -655,8 +713,13 @@ impl MetricProbe {
     }
 
     #[must_use]
-    pub const fn promql(&self) -> &Query {
-        &self.promql
+    pub const fn language(&self) -> QueryLanguage {
+        self.language
+    }
+
+    #[must_use]
+    pub const fn query(&self) -> &Query {
+        &self.query
     }
 
     #[must_use]
@@ -700,6 +763,7 @@ pub struct LogProbe {
     pub(crate) name: ProbeName,
     pub(crate) datasource_uid: DatasourceUid,
     pub(crate) selector: StreamSelector,
+    pub(crate) exclude: Vec<ExcludedLine>,
     pub(crate) levels: Vec<LogLevel>,
     pub(crate) subject_label: LabelName,
     pub(crate) window_minutes: u32,
@@ -735,6 +799,7 @@ impl LogProbe {
             name,
             datasource_uid,
             selector,
+            exclude: Vec::new(),
             levels,
             subject_label,
             window_minutes: clamped_window,
@@ -761,6 +826,11 @@ impl LogProbe {
     #[must_use]
     pub const fn selector(&self) -> &StreamSelector {
         &self.selector
+    }
+
+    #[must_use]
+    pub fn exclude(&self) -> &[ExcludedLine] {
+        &self.exclude
     }
 
     #[must_use]
@@ -823,6 +893,7 @@ impl LogProbe {
 pub struct AlertProbe {
     pub(crate) name: ProbeName,
     pub(crate) matchers: Vec<(LabelName, String)>,
+    pub(crate) exclude: Vec<(LabelName, Vec<String>)>,
     pub(crate) min_active_minutes: u32,
     pub(crate) identity_labels: Vec<LabelName>,
     pub(crate) subject_labels: Vec<LabelName>,
@@ -838,6 +909,21 @@ impl AlertProbe {
     #[must_use]
     pub fn matchers(&self) -> &[(LabelName, String)] {
         &self.matchers
+    }
+
+    #[must_use]
+    pub fn exclude(&self) -> &[(LabelName, Vec<String>)] {
+        &self.exclude
+    }
+
+    #[must_use]
+    pub fn watches(&self, labels: &std::collections::BTreeMap<String, String>) -> bool {
+        let matched =
+            self.matchers.iter().all(|(name, value)| labels.get(name.as_str()) == Some(value));
+        let excluded = self.exclude.iter().any(|(name, values)| {
+            labels.get(name.as_str()).is_some_and(|value| values.contains(value))
+        });
+        matched && !excluded
     }
 
     #[must_use]
@@ -1159,6 +1245,30 @@ impl LogLevel {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ExcludedLine(String);
+
+impl ExcludedLine {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        if value.len() < EXCLUDED_LINE_MIN_LEN || value.len() > EXCLUDED_LINE_MAX_LEN {
+            return Err("an excluded log text is 3..=256 bytes");
+        }
+        if value.trim() != value {
+            return Err("an excluded log text has no leading or trailing space");
+        }
+        if value.chars().any(char::is_control) {
+            return Err("an excluded log text holds no control characters");
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct Repo {
     owner: String,
@@ -1448,7 +1558,10 @@ impl TitleTemplate {
                 break;
             };
             match &after[1..close] {
-                "value" => filled.push_str(&format_value(value)),
+                "value" => {
+                    let counts = after[close + 1..].starts_with(" time");
+                    filled.push_str(&rounded(value, counts));
+                },
                 "subject" => filled.push_str(subject.as_str()),
                 name => filled.push_str(labels.get(name).map_or("", String::as_str)),
             }
@@ -1474,6 +1587,25 @@ pub fn format_value(value: f64) -> String {
         return value.to_string();
     }
     let shown = format!("{value:.3}");
+    let trimmed = shown.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
+}
+
+#[must_use]
+pub fn rounded(value: f64, counts: bool) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let size = value.abs();
+    let shown = if size >= 100.0 || (counts && size >= 1.0) {
+        return format!("{value:.0}");
+    } else if size >= 1.0 {
+        format!("{value:.1}")
+    } else if size >= 0.1 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.3}")
+    };
     let trimmed = shown.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
 }
@@ -1519,8 +1651,10 @@ struct RawPolicy {
     max_suggestions_per_repo_per_day: Option<u32>,
     max_model_calls_per_day: Option<u32>,
     recurrence_after_hours: Option<u32>,
+    withdraw_after_hours: Option<u32>,
     quiet_after_hours: Option<u32>,
     close_on_quiet: Option<bool>,
+    cluster_datasource_uid: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1539,7 +1673,8 @@ struct RawRoute {
 struct RawMetricProbe {
     name: String,
     datasource_uid: String,
-    promql: String,
+    promql: Option<String>,
+    logql: Option<String>,
     op: Comparison,
     threshold: f64,
     #[serde(default)]
@@ -1556,6 +1691,8 @@ struct RawLogProbe {
     name: String,
     datasource_uid: String,
     selector: String,
+    #[serde(default)]
+    exclude: Vec<String>,
     levels: Option<Vec<String>>,
     subject_label: Option<String>,
     window_minutes: Option<u32>,
@@ -1574,6 +1711,8 @@ struct RawAlertProbe {
     name: String,
     #[serde(default)]
     matchers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    exclude: std::collections::BTreeMap<String, Vec<String>>,
     min_active_minutes: Option<u32>,
     identity_labels: Option<Vec<String>>,
     subject_labels: Option<Vec<String>>,
@@ -1874,6 +2013,13 @@ impl Errors {
             RECURRENCE_HOURS_MIN,
             RECURRENCE_HOURS_MAX,
         );
+        let withdraw_after_hours = self.bounded(
+            "sentinel.withdraw_after_hours",
+            raw.withdraw_after_hours,
+            DEFAULT_WITHDRAW_HOURS,
+            WITHDRAW_HOURS_MIN,
+            WITHDRAW_HOURS_MAX,
+        );
         let quiet_after_hours = self.bounded(
             "sentinel.quiet_after_hours",
             raw.quiet_after_hours,
@@ -1882,6 +2028,9 @@ impl Errors {
             QUIET_HOURS_MAX,
         );
         let close_on_quiet = raw.close_on_quiet.unwrap_or(false);
+        let cluster_datasource_uid = raw.cluster_datasource_uid.as_deref().and_then(|uid| {
+            self.check(|| "sentinel.cluster_datasource_uid".to_owned(), DatasourceUid::parse(uid))
+        });
         Some(Policy {
             default_repo: default_repo?,
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
@@ -1892,8 +2041,10 @@ impl Errors {
             limits,
             max_model_calls_per_day,
             recurrence_after_hours,
+            withdraw_after_hours,
             quiet_after_hours,
             close_on_quiet,
+            cluster_datasource_uid,
         })
     }
 
@@ -1935,6 +2086,90 @@ impl Errors {
         })
     }
 
+    fn metric_query(
+        &mut self,
+        path: &str,
+        promql: Option<&str>,
+        logql: Option<&str>,
+    ) -> Option<(QueryLanguage, Query)> {
+        let (language, text) = match (promql, logql) {
+            (Some(text), None) => (QueryLanguage::Promql, text),
+            (None, Some(text)) => (QueryLanguage::Logql, text),
+            (None, None) | (Some(_), Some(_)) => {
+                self.list.push(ValidationError::Invalid {
+                    path: format!("{path}.promql"),
+                    reason: "a metric probe has either promql or logql",
+                });
+                return None;
+            },
+        };
+        let query = self.check(|| format!("{path}.{}", language.as_str()), Query::parse(text))?;
+        Some((language, query))
+    }
+
+    fn excluded_labels(
+        &mut self,
+        path: &str,
+        raw: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Vec<(LabelName, Vec<String>)> {
+        self.count(path, raw.len(), MATCHERS_MAX);
+        let mut excluded = Vec::with_capacity(raw.len().min(MATCHERS_MAX));
+        for (key, values) in raw.iter().take(MATCHERS_MAX) {
+            let path = format!("{path}.{key}");
+            self.count(&path, values.len(), EXCLUDED_VALUES_MAX);
+            let label = self.check(|| path.clone(), LabelName::parse(key));
+            let mut kept: Vec<String> = Vec::with_capacity(values.len().min(EXCLUDED_VALUES_MAX));
+            for (index, value) in values.iter().take(EXCLUDED_VALUES_MAX).enumerate() {
+                if value.trim().is_empty()
+                    || value.len() > MATCHER_VALUE_MAX_LEN
+                    || value.chars().any(char::is_control)
+                {
+                    self.list.push(ValidationError::Invalid {
+                        path: format!("{path}[{index}]"),
+                        reason: "an excluded value is 1..=256 bytes with no control characters",
+                    });
+                } else if kept.contains(value) {
+                    self.list.push(ValidationError::Duplicate {
+                        path: format!("{path}[{index}]"),
+                        value: value.clone(),
+                    });
+                } else {
+                    kept.push(value.clone());
+                }
+            }
+            if values.is_empty() {
+                self.list.push(ValidationError::Invalid {
+                    path: path.clone(),
+                    reason: "an excluded label lists at least one value",
+                });
+            }
+            if let Some(label) = label {
+                excluded.push((label, kept));
+            }
+        }
+        excluded
+    }
+
+    fn excluded_lines(&mut self, path: &str, raw: &[String]) -> Vec<ExcludedLine> {
+        self.count(path, raw.len(), EXCLUDED_LINES_MAX);
+        let mut excluded: Vec<ExcludedLine> = Vec::with_capacity(raw.len().min(EXCLUDED_LINES_MAX));
+        for (index, value) in raw.iter().take(EXCLUDED_LINES_MAX).enumerate() {
+            let Some(line) = self.check(|| format!("{path}[{index}]"), ExcludedLine::parse(value))
+            else {
+                continue;
+            };
+            if excluded.contains(&line) {
+                self.list.push(ValidationError::Duplicate {
+                    path: format!("{path}[{index}]"),
+                    value: value.clone(),
+                });
+                continue;
+            }
+            excluded.push(line);
+        }
+        excluded
+    }
+
     fn metric_probe(
         &mut self,
         index: usize,
@@ -1948,7 +2183,7 @@ impl Errors {
         }
         let datasource_uid = self
             .check(|| format!("{path}.datasource_uid"), DatasourceUid::parse(&raw.datasource_uid));
-        let promql = self.check(|| format!("{path}.promql"), Query::parse(&raw.promql));
+        let query = self.metric_query(&path, raw.promql.as_deref(), raw.logql.as_deref());
         if !raw.threshold.is_finite() {
             self.list.push(ValidationError::Invalid {
                 path: format!("{path}.threshold"),
@@ -1965,10 +2200,12 @@ impl Errors {
         let severity = self.severity(&format!("{path}.severity"), raw.severity.as_deref());
         let title = self.check(|| format!("{path}.title"), TitleTemplate::parse(&raw.title));
         let runbook = self.text(&format!("{path}.runbook"), raw.runbook, RUNBOOK_MAX_CHARS);
+        let (language, query) = query?;
         Some(MetricProbe {
             name: name?,
             datasource_uid: datasource_uid?,
-            promql: promql?,
+            language,
+            query,
             comparison: raw.op,
             threshold: if raw.threshold.is_finite() { raw.threshold } else { return None },
             identity_labels,
@@ -1994,6 +2231,7 @@ impl Errors {
             .check(|| format!("{path}.datasource_uid"), DatasourceUid::parse(&raw.datasource_uid));
         let selector =
             self.check(|| format!("{path}.selector"), StreamSelector::parse(&raw.selector));
+        let exclude = self.excluded_lines(&format!("{path}.exclude"), &raw.exclude);
         let raw_levels = raw
             .levels
             .unwrap_or_else(|| DEFAULT_LEVELS.iter().map(|level| (*level).to_owned()).collect());
@@ -2072,6 +2310,7 @@ impl Errors {
             name: name?,
             datasource_uid: datasource_uid?,
             selector: selector?,
+            exclude,
             levels,
             subject_label: subject_label?,
             window_minutes,
@@ -2111,6 +2350,7 @@ impl Errors {
                 matchers.push((label, value.clone()));
             }
         }
+        let exclude = self.excluded_labels(&format!("{path}.exclude"), &raw.exclude);
         let min_active_minutes = self.bounded(
             &format!("{path}.min_active_minutes"),
             raw.min_active_minutes,
@@ -2139,6 +2379,7 @@ impl Errors {
         Some(AlertProbe {
             name: name?,
             matchers,
+            exclude,
             min_active_minutes,
             identity_labels,
             subject_labels,

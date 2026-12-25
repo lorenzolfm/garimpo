@@ -1,6 +1,7 @@
 mod cargo;
 mod derivations;
 mod fleet;
+pub(crate) mod fuzz_trends;
 pub(crate) mod fuzzing;
 mod holds;
 mod recheck;
@@ -10,6 +11,8 @@ pub use derivations::BuildLog;
 pub use derivations::BuildScan;
 pub use derivations::Derivation;
 pub use derivations::DerivationBuild;
+pub use fuzz_trends::FuzzHistory;
+pub use fuzz_trends::FuzzRun;
 pub use fuzzing::NoWorkRuns;
 pub use holds::CompletedRun;
 pub use holds::FinishedJob;
@@ -17,7 +20,7 @@ pub use holds::FinishedJob;
 pub const SUGGEST_WINDOW_DAYS_DEFAULT: u16 = 30;
 pub const SWEEP_PROJECT_TRANSACTIONS_MAX: u16 = 2;
 pub const SWEEP_ALL_TRANSACTIONS_MAX: u16 =
-    3 + SWEEP_PROJECT_TRANSACTIONS_MAX * database::types::insights::INSIGHT_PROJECTS_MAX;
+    4 + SWEEP_PROJECT_TRANSACTIONS_MAX * database::types::insights::INSIGHT_PROJECTS_MAX;
 const RECENT_DAYS_MAX: u16 = 7;
 const CARGO_SCAN_CHECKS_MAX: usize = 16;
 const CARGO_LOG_SCAN_BYTES_MAX: usize = 512 * 1024;
@@ -33,16 +36,11 @@ const QUEUE_WAIT_P95_MIN_SECONDS: f64 = 60.0;
 const CACHE_RUNS_PER_CHECK: u32 = 8;
 const FUZZ_CRASH_RATE_MIN_RUNS: u32 = 3;
 const FUZZ_CRASH_RATE_THRESHOLD: f64 = 0.20;
-const FUZZ_EXEC_REGRESSION_DROP_RATIO: f64 = 0.30;
-const FUZZ_EXEC_REGRESSION_MIN_PREV: u64 = 100;
-const FUZZ_STAGNANT_MIN_RUNS: u32 = 3;
-const FUZZ_STAGNANT_MIN_EXECS: u64 = 10_000;
 const MUTATION_CLUSTER_MIN_SURVIVORS: u32 = 2;
 const MUTATION_CLUSTER_TOP_MAX: usize = 5;
 const MUTATION_REFLECT_WINDOW_DAYS: i16 = 1;
 const MUTATION_REFLECT_MIN_RUNS: i32 = 1;
 const SUGGESTIONS_PER_PROJECT_MAX: usize = 64;
-const SENTINEL_LABELS_SCAN_MAX: usize = 64;
 const _: () = assert!(SUGGEST_WINDOW_DAYS_DEFAULT >= 1);
 const _: () = assert!(RECENT_DAYS_MAX >= 1);
 const _: () = assert!(RECENT_DAYS_MAX < SUGGEST_WINDOW_DAYS_DEFAULT);
@@ -54,7 +52,6 @@ const _: () = assert!(CACHE_RUNS_PER_CHECK == 8);
 const _: () = assert!(database::queries::insights::CARGO_LOG_SCAN_JOBS_MAX >= 128);
 const _: () = assert!(MUTATION_CLUSTER_TOP_MAX > 0);
 const _: () = assert!(SUGGESTIONS_PER_PROJECT_MAX > 0);
-const _: () = assert!(SENTINEL_LABELS_SCAN_MAX > 0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzCrashSignal {
@@ -74,12 +71,6 @@ pub struct FuzzTargetRunStats {
     pub crashed_runs: u32,
     pub no_work_runs: u32,
     pub latest_no_work: fuzzing::NoWorkRuns,
-    pub latest_execs_per_sec: Option<u64>,
-    pub previous_execs_per_sec: Option<u64>,
-    pub stagnant_runs: u32,
-    pub latest_executions: Option<u64>,
-    pub latest_coverage_edges: Option<u64>,
-    pub latest_corpus_files: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,18 +106,6 @@ pub struct CargoJobScan {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct SentinelFindingSignal {
-    pub fingerprint: String,
-    pub probe: String,
-    pub kind: database::types::sentinel::SentinelProbeKind,
-    pub subject: String,
-    pub severity: database::types::sentinel::SentinelSeverity,
-    pub title: String,
-    pub evidence_json: serde_json::Value,
-    pub sighting_count: u32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct TraceAnomalySignal {
     pub fingerprint: String,
     pub service: String,
@@ -154,11 +133,11 @@ pub struct SuggestionInputs {
     pub flaky_checks: Vec<crate::performance::FlakyCheckSummary>,
     pub fuzz_crashes: Vec<FuzzCrashSignal>,
     pub fuzz_targets: Vec<FuzzTargetRunStats>,
+    pub fuzz_histories: Vec<fuzz_trends::FuzzHistory>,
     pub mutation_clusters: Vec<MutationClusterSignal>,
     pub completed_runs: Vec<holds::CompletedRun>,
     pub build_scans: Vec<derivations::BuildScan>,
     pub cargo_scans: Vec<CargoJobScan>,
-    pub sentinel_findings: Vec<SentinelFindingSignal>,
     pub trace_anomalies: Vec<TraceAnomalySignal>,
     pub outcome_history: std::collections::BTreeMap<
         database::types::insights::InsightSignalKind,
@@ -476,62 +455,9 @@ fn format_duration_brief(seconds: f64) -> String {
     if seconds >= 60.0 { format!("{:.1}m", seconds / 60.0) } else { format!("{seconds:.0}s") }
 }
 
-fn severity_label(severity: database::types::sentinel::SentinelSeverity) -> &'static str {
-    match severity {
-        database::types::sentinel::SentinelSeverity::Info => "info",
-        database::types::sentinel::SentinelSeverity::Warning => "warning",
-        database::types::sentinel::SentinelSeverity::Critical => "critical",
-    }
-}
-
-fn probe_kind_label(kind: database::types::sentinel::SentinelProbeKind) -> &'static str {
-    match kind {
-        database::types::sentinel::SentinelProbeKind::Metric => "metric",
-        database::types::sentinel::SentinelProbeKind::Logs => "logs",
-        database::types::sentinel::SentinelProbeKind::Alert => "alert",
-        database::types::sentinel::SentinelProbeKind::Failures => "failures",
-        database::types::sentinel::SentinelProbeKind::Mutants => "mutants",
-        database::types::sentinel::SentinelProbeKind::Crash => "crash",
-        database::types::sentinel::SentinelProbeKind::Traces => "traces",
-        database::types::sentinel::SentinelProbeKind::Flaky => "flaky",
-        database::types::sentinel::SentinelProbeKind::Digest => "digest",
-    }
-}
-
-fn is_trace_finding(finding: &SentinelFindingSignal) -> bool {
-    if finding.kind == database::types::sentinel::SentinelProbeKind::Traces {
-        return true;
-    }
-    let probe_lower = finding.probe.to_ascii_lowercase();
-    if probe_lower.contains("tempo")
-        || probe_lower.contains("trace")
-        || probe_lower.contains("span")
-    {
-        return true;
-    }
-    if finding.evidence_json["kind"].as_str() == Some("traces") {
-        return true;
-    }
-    if let Some(uid) = finding.evidence_json["datasource_uid"].as_str()
-        && uid.to_ascii_lowercase().contains("tempo")
-    {
-        return true;
-    }
-    if let Some(query) = finding.evidence_json["query"].as_str() {
-        let lower = query.to_ascii_lowercase();
-        if lower.contains("traces_spanmetrics")
-            || lower.contains("span_duration")
-            || lower.contains("tempo")
-        {
-            return true;
-        }
-    }
-    finding.evidence_json.get("span_name").is_some()
-        || finding.evidence_json.get("trace_id").is_some()
-}
-
 fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
     fuzzing::suggest_no_work(inputs, out);
+    fuzz_trends::suggest(inputs, out);
     let kind = database::types::insights::InsightSignalKind::Fuzz;
     for crash in &inputs.fuzz_crashes {
         let fp = sanitize_fingerprint("fuzz:crash", &crash.signature);
@@ -721,188 +647,6 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                     baseline_sample_count: make_sample_count(target_stats.total_runs),
                 });
             }
-        }
-
-        if let (Some(latest), Some(previous)) =
-            (target_stats.latest_execs_per_sec, target_stats.previous_execs_per_sec)
-            && previous >= FUZZ_EXEC_REGRESSION_MIN_PREV
-            && latest < previous
-        {
-            let drop_bps =
-                u128::from(previous - latest).saturating_mul(10_000) / u128::from(previous);
-            let drop_ratio = f64::from(u32::try_from(drop_bps).unwrap_or(10_000)) / 10_000.0;
-            if drop_ratio >= FUZZ_EXEC_REGRESSION_DROP_RATIO {
-                let fp = sanitize_fingerprint("fuzz:exec-rate", &target_stats.target_name);
-                let metric = database::types::insights::InsightMetric::JobDurationP95;
-                let scope = check_or_project_scope(&format!("fuzz:{}", target_stats.target_name));
-                let target = database::types::insights::InsightTarget::try_new(metric, scope)
-                    .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
-                let baseline_value =
-                    database::types::insights::MetricValue::try_new(metric, drop_ratio * 100.0)
-                        .unwrap_or_else(|_| unreachable!("non-negative finite value is valid"));
-                let confidence = make_confidence(0.72);
-                let rank_score =
-                    make_rank(62.0 + drop_ratio * 25.0, confidence, kind, &inputs.outcome_history);
-                let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
-                let link = format!("/projects/{}/fuzzing", inputs.project_slug);
-                let evidence = make_evidence(
-                    &format!(
-                        "Fuzz target {} exec rate dropped {:.0}% ({} -> {} exec/s).",
-                        target_stats.target_name,
-                        drop_ratio * 100.0,
-                        previous,
-                        latest
-                    ),
-                    Some("fuzz_execs_per_sec"),
-                    Some(&query),
-                    Some(&link),
-                    Some("View fuzzing telemetry"),
-                    target_stats.total_runs.max(2),
-                    vec![
-                        format!("previous exec/s: {previous}"),
-                        format!("latest exec/s: {latest}"),
-                    ],
-                );
-                let options = make_options(vec![
-                    make_option(
-                        "Profile hot allocations or quadratic loops introduced in harness",
-                        "Restores fuzz throughput directly; needs flamegraph or perf comparison.",
-                        database::types::insights::OptionEffort::Medium,
-                        true,
-                    ),
-                    make_option(
-                        "Bound max_len and skip oversized inputs in fuzz harness",
-                        "Immediately recovers exec/s, but narrows maximum input size explored.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                    make_option(
-                        "Minimize bloated corpus entries slowing per-iteration replay",
-                        "Reduces corpus overhead without code edits; \
-                         may need periodic re-minimization.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                ]);
-                out.push(SuggestedInsight {
-                    signal_kind: kind,
-                    fingerprint: fp,
-                    target,
-                    title: make_title(&format!(
-                        "Recover {:.0}% exec-rate drop on fuzz target {}",
-                        drop_ratio * 100.0,
-                        target_stats.target_name
-                    )),
-                    summary: make_summary(&format!(
-                        "Throughput on {} regressed from {} to {} exec/s.",
-                        target_stats.target_name, previous, latest
-                    )),
-                    action: make_action(&format!(
-                        "Profile and restore fuzz throughput on {} (down {:.0}% from {} exec/s).",
-                        target_stats.target_name,
-                        drop_ratio * 100.0,
-                        previous
-                    )),
-                    evidence,
-                    options,
-                    expected_impact: make_impact(&format!(
-                        "Restore ~{} exec/s throughput on {}",
-                        previous, target_stats.target_name
-                    )),
-                    confidence,
-                    rank_score,
-                    baseline_value,
-                    baseline_days: inputs.window_days,
-                    baseline_since: None,
-                    baseline_sample_count: make_sample_count(target_stats.total_runs.max(2)),
-                });
-            }
-        }
-
-        if target_stats.stagnant_runs >= FUZZ_STAGNANT_MIN_RUNS
-            && target_stats.latest_executions.unwrap_or(0) >= FUZZ_STAGNANT_MIN_EXECS
-        {
-            let fp = sanitize_fingerprint("fuzz:stagnant-corpus", &target_stats.target_name);
-            let metric = database::types::insights::InsightMetric::FailureRate;
-            let scope = check_or_project_scope(&format!("fuzz:{}", target_stats.target_name));
-            let target = database::types::insights::InsightTarget::try_new(metric, scope)
-                .unwrap_or_else(|_| unreachable!("FailureRate accepts check/project"));
-            let baseline_value = database::types::insights::MetricValue::try_new(metric, 0.0)
-                .unwrap_or_else(|_| unreachable!("0.0 is valid"));
-            let confidence = make_confidence(0.68);
-            let rank_score = make_rank(52.0, confidence, kind, &inputs.outcome_history);
-            let edges = target_stats.latest_coverage_edges.unwrap_or(0);
-            let files = target_stats.latest_corpus_files.unwrap_or(0);
-            let execs = target_stats.latest_executions.unwrap_or(0);
-            let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
-            let link = format!("/projects/{}/fuzzing", inputs.project_slug);
-            let evidence = make_evidence(
-                &format!(
-                    "Fuzz target {} had no coverage edge growth across {} consecutive runs \
-                     ({} edges, {} corpus files, {} execs).",
-                    target_stats.target_name, target_stats.stagnant_runs, edges, files, execs
-                ),
-                Some("fuzz_coverage_edges"),
-                Some(&query),
-                Some(&link),
-                Some("Inspect fuzz corpus"),
-                target_stats.stagnant_runs,
-                vec![
-                    format!("stagnant runs: {}", target_stats.stagnant_runs),
-                    format!("coverage edges: {edges}"),
-                    format!("corpus files: {files}"),
-                ],
-            );
-            let options = make_options(vec![
-                make_option(
-                    "Add realistic seed inputs and a libFuzzer dictionary",
-                    "Unblocks magic-byte/header parsing quickly with low code risk.",
-                    database::types::insights::OptionEffort::Low,
-                    true,
-                ),
-                make_option(
-                    "Switch target to structure-aware Arbitrary input generation",
-                    "Reaches deep semantic branches much faster; requires updating harness types.",
-                    database::types::insights::OptionEffort::Medium,
-                    false,
-                ),
-                make_option(
-                    "Reduce fuzzing slot frequency for saturated target",
-                    "Frees worker budget for active targets, but lowers chance of rare deep bugs.",
-                    database::types::insights::OptionEffort::Low,
-                    false,
-                ),
-            ]);
-            out.push(SuggestedInsight {
-                signal_kind: kind,
-                fingerprint: fp,
-                target,
-                title: make_title(&format!(
-                    "Unblock stagnant fuzz corpus on {}",
-                    target_stats.target_name
-                )),
-                summary: make_summary(&format!(
-                    "Coverage edges stalled at {} over {} runs of {}.",
-                    edges, target_stats.stagnant_runs, target_stats.target_name
-                )),
-                action: make_action(&format!(
-                    "Enrich seeds or use structure-aware fuzzing for {} \
-                     to break past {} coverage edges.",
-                    target_stats.target_name, edges
-                )),
-                evidence,
-                options,
-                expected_impact: make_impact(&format!(
-                    "Resume coverage edge growth on {}",
-                    target_stats.target_name
-                )),
-                confidence,
-                rank_score,
-                baseline_value,
-                baseline_days: inputs.window_days,
-                baseline_since: None,
-                baseline_sample_count: make_sample_count(target_stats.stagnant_runs),
-            });
         }
     }
 }
@@ -1124,6 +868,9 @@ fn duration_trend(daily: &[crate::performance::DailyDurationPoint]) -> String {
 }
 
 fn over_budget_seconds(series: &crate::performance::CheckDurationSeries) -> Option<f64> {
+    if series.kind.is_batch() {
+        return None;
+    }
     series.uncached_p50_seconds.filter(|p50| p50.is_finite() && *p50 > CHECK_BUDGET_SECONDS)
 }
 
@@ -1456,311 +1203,6 @@ fn suggest_metrics_and_ci(
     cargo::suggest_cache_misses(inputs, findings, &current, out);
 }
 
-fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
-    for finding in &inputs.sentinel_findings {
-        if is_trace_finding(finding) {
-            let kind = database::types::insights::InsightSignalKind::Traces;
-            let fp = sanitize_fingerprint("traces:sentinel", &finding.fingerprint);
-            let metric = database::types::insights::InsightMetric::RunDurationP95;
-            let target = database::types::insights::InsightTarget::try_new(
-                metric,
-                database::types::insights::InsightScope::Project,
-            )
-            .unwrap_or_else(|_| unreachable!("RunDurationP95 accepts Project scope"));
-            let observed_ms = finding.evidence_json["p95_ms"]
-                .as_f64()
-                .or_else(|| finding.evidence_json["value"].as_f64())
-                .unwrap_or(0.0)
-                .max(0.0);
-            let baseline_value =
-                database::types::insights::MetricValue::try_new(metric, observed_ms / 1000.0)
-                    .unwrap_or_else(|_| unreachable!("non-negative finite value is valid"));
-            let severity_boost = match finding.severity {
-                database::types::sentinel::SentinelSeverity::Critical => 90.0,
-                database::types::sentinel::SentinelSeverity::Warning => 70.0,
-                database::types::sentinel::SentinelSeverity::Info => 45.0,
-            };
-            let confidence = make_confidence(0.75);
-            let rank_score = make_rank(severity_boost, confidence, kind, &inputs.outcome_history);
-            let query = finding.evidence_json["query"].as_str();
-            let span_name =
-                finding.evidence_json["span_name"].as_str().unwrap_or(finding.subject.as_str());
-            let link = format!("/sentinel/{}", finding.fingerprint);
-            let evidence = make_evidence(
-                &format!("Trace anomaly on {} ({}): {}.", span_name, finding.probe, finding.title),
-                Some("trace_span_anomaly"),
-                query,
-                Some(&link),
-                Some("Inspect trace finding"),
-                finding.sighting_count.max(1),
-                vec![
-                    format!("probe: {}", finding.probe),
-                    format!("severity: {}", severity_label(finding.severity)),
-                ],
-            );
-            let options = make_options(vec![
-                make_option(
-                    &format!("Optimize or cache slow/failing span on {span_name}"),
-                    "Directly reduces tail latency and span error rate; requires trace profiling.",
-                    database::types::insights::OptionEffort::Medium,
-                    true,
-                ),
-                make_option(
-                    "Add bounded timeout and circuit breaker at span boundary",
-                    "Contains cascading latency spikes quickly; may surface controlled fallbacks.",
-                    database::types::insights::OptionEffort::Low,
-                    false,
-                ),
-                make_option(
-                    "Parallelize independent downstream calls inside the request trace",
-                    "Cuts end-to-end duration when spans are serial; adds concurrency complexity.",
-                    database::types::insights::OptionEffort::High,
-                    false,
-                ),
-            ]);
-            out.push(SuggestedInsight {
-                signal_kind: kind,
-                fingerprint: fp,
-                target,
-                title: make_title(&format!("Resolve trace anomaly: {}", finding.title)),
-                summary: make_summary(&format!(
-                    "Tempo/Sentinel reported a {} trace anomaly on {}.",
-                    severity_label(finding.severity),
-                    span_name
-                )),
-                action: make_action(&format!(
-                    "Investigate slow or failing spans on {} ({}).",
-                    span_name, finding.title
-                )),
-                evidence,
-                options,
-                expected_impact: make_impact(&format!(
-                    "Eliminate tail latency / span errors on {span_name}"
-                )),
-                confidence,
-                rank_score,
-                baseline_value,
-                baseline_days: inputs.window_days,
-                baseline_since: None,
-                baseline_sample_count: make_sample_count(finding.sighting_count.max(1)),
-            });
-            continue;
-        }
-
-        match finding.kind {
-            database::types::sentinel::SentinelProbeKind::Logs => {
-                let kind = database::types::insights::InsightSignalKind::Logs;
-                let fp = sanitize_fingerprint("logs:sentinel", &finding.fingerprint);
-                let metric = database::types::insights::InsightMetric::FailureRate;
-                let target = database::types::insights::InsightTarget::try_new(
-                    metric,
-                    database::types::insights::InsightScope::Project,
-                )
-                .unwrap_or_else(|_| unreachable!("FailureRate accepts Project scope"));
-                let current = finding.evidence_json["current"].as_f64().unwrap_or(1.0).max(0.0);
-                let baseline = finding.evidence_json["baseline"].as_f64().unwrap_or(0.0).max(0.0);
-                let sampled = finding.evidence_json["sampled"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(finding.sighting_count.max(1));
-                let ratio = if baseline > 0.0 {
-                    (current / (current + baseline)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let baseline_value = database::types::insights::MetricValue::try_new(metric, ratio)
-                    .unwrap_or_else(|_| unreachable!("clamped ratio is valid"));
-                let severity_boost = match finding.severity {
-                    database::types::sentinel::SentinelSeverity::Critical => 88.0,
-                    database::types::sentinel::SentinelSeverity::Warning => 68.0,
-                    database::types::sentinel::SentinelSeverity::Info => 46.0,
-                };
-                let confidence = make_confidence(0.76);
-                let rank_score =
-                    make_rank(severity_boost, confidence, kind, &inputs.outcome_history);
-                let query = finding.evidence_json["lines_query"]
-                    .as_str()
-                    .or_else(|| finding.evidence_json["volume_query"].as_str());
-                let mut details = vec![
-                    format!("subject: {}", finding.subject),
-                    format!("current volume: {current:.0} vs baseline {baseline:.0}"),
-                ];
-                if let Some(templates) = finding.evidence_json["templates"].as_array() {
-                    for tpl in templates.iter().take(3) {
-                        if let Some(text) = tpl["template"].as_str() {
-                            let count = tpl["count"].as_u64().unwrap_or(0);
-                            details.push(sanitize_single_line(&format!("({count}x) {text}"), 220));
-                        }
-                    }
-                }
-                let link = format!("/sentinel/{}", finding.fingerprint);
-                let evidence = make_evidence(
-                    &format!(
-                        "Log error burst on {}: {} (current {:.0} vs baseline {:.0}).",
-                        finding.subject, finding.title, current, baseline
-                    ),
-                    Some("loki_error_log_burst"),
-                    query,
-                    Some(&link),
-                    Some("Inspect Loki finding"),
-                    sampled.max(1),
-                    details,
-                );
-                let options = make_options(vec![
-                    make_option(
-                        &format!("Fix root cause of repeated error pattern in {}", finding.subject),
-                        "Eliminates the underlying error burst and log noise; requires code fix.",
-                        database::types::insights::OptionEffort::Medium,
-                        true,
-                    ),
-                    make_option(
-                        "Add bounded backoff or graceful handling for transient errors",
-                        "Prevents log storms during dependency hiccups; \
-                         does not fix upstream faults.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                    make_option(
-                        "Deduplicate or downgrade non-actionable diagnostic log lines",
-                        "Cuts Loki ingestion and alert noise quickly; \
-                         risk of hiding real failures if overused.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                ]);
-                out.push(SuggestedInsight {
-                    signal_kind: kind,
-                    fingerprint: fp,
-                    target,
-                    title: make_title(&format!("Address log burst: {}", finding.title)),
-                    summary: make_summary(&format!(
-                        "Loki detected a {} error log pattern on {}.",
-                        severity_label(finding.severity),
-                        finding.subject
-                    )),
-                    action: make_action(&format!(
-                        "Eliminate repeated error log burst on {} ({}).",
-                        finding.subject, finding.title
-                    )),
-                    evidence,
-                    options,
-                    expected_impact: make_impact(&format!(
-                        "Return {} error logs to baseline ({:.0})",
-                        finding.subject, baseline
-                    )),
-                    confidence,
-                    rank_score,
-                    baseline_value,
-                    baseline_days: inputs.window_days,
-                    baseline_since: None,
-                    baseline_sample_count: make_sample_count(sampled.max(1)),
-                });
-            },
-            database::types::sentinel::SentinelProbeKind::Metric
-            | database::types::sentinel::SentinelProbeKind::Alert => {
-                let kind = database::types::insights::InsightSignalKind::Metrics;
-                let fp = sanitize_fingerprint("metrics:sentinel", &finding.fingerprint);
-                let metric = database::types::insights::InsightMetric::FailureRate;
-                let target = database::types::insights::InsightTarget::try_new(
-                    metric,
-                    database::types::insights::InsightScope::Project,
-                )
-                .unwrap_or_else(|_| unreachable!("FailureRate accepts Project scope"));
-                let value = finding.evidence_json["value"].as_f64().unwrap_or(0.0).max(0.0);
-                let threshold = finding.evidence_json["threshold"].as_f64().unwrap_or(0.0).max(0.0);
-                let normalized = if value <= 1.0 { value } else { 1.0 };
-                let baseline_value =
-                    database::types::insights::MetricValue::try_new(metric, normalized)
-                        .unwrap_or_else(|_| unreachable!("clamped ratio is valid"));
-                let severity_boost = match finding.severity {
-                    database::types::sentinel::SentinelSeverity::Critical => 92.0,
-                    database::types::sentinel::SentinelSeverity::Warning => 72.0,
-                    database::types::sentinel::SentinelSeverity::Info => 48.0,
-                };
-                let confidence = make_confidence(0.80);
-                let rank_score =
-                    make_rank(severity_boost, confidence, kind, &inputs.outcome_history);
-                let query = finding.evidence_json["query"].as_str();
-                let link = format!("/sentinel/{}", finding.fingerprint);
-                let evidence = make_evidence(
-                    &format!(
-                        "Sentinel {} finding on {}: {} (value {:.3}, threshold {:.3}).",
-                        probe_kind_label(finding.kind),
-                        finding.subject,
-                        finding.title,
-                        value,
-                        threshold
-                    ),
-                    Some(finding.probe.as_str()),
-                    query,
-                    Some(&link),
-                    Some("Inspect Sentinel finding"),
-                    finding.sighting_count.max(1),
-                    vec![
-                        format!("probe: {}", finding.probe),
-                        format!("severity: {}", severity_label(finding.severity)),
-                    ],
-                );
-                let options = make_options(vec![
-                    make_option(
-                        &format!("Investigate regression on {} and fix hot path", finding.subject),
-                        "Restores service SLO directly; \
-                         requires checking recent deploys and metrics.",
-                        database::types::insights::OptionEffort::Medium,
-                        true,
-                    ),
-                    make_option(
-                        "Add targeted capacity or rate limiting on affected endpoint",
-                        "Mitigates user impact quickly; may defer underlying efficiency fix.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                    make_option(
-                        "Refine alert threshold and add multi-window burn-rate guard",
-                        "Eliminates noisy flapping alerts if threshold is over-sensitive; \
-                         does not fix real regressions.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                ]);
-                out.push(SuggestedInsight {
-                    signal_kind: kind,
-                    fingerprint: fp,
-                    target,
-                    title: make_title(&format!("Resolve metric regression: {}", finding.title)),
-                    summary: make_summary(&format!(
-                        "Mimir/Sentinel triggered a {} finding on {}.",
-                        severity_label(finding.severity),
-                        finding.subject
-                    )),
-                    action: make_action(&format!(
-                        "Remediate {} regression on {} ({}).",
-                        finding.probe, finding.subject, finding.title
-                    )),
-                    evidence,
-                    options,
-                    expected_impact: make_impact(&format!(
-                        "Bring {} back within threshold ({:.3})",
-                        finding.subject, threshold
-                    )),
-                    confidence,
-                    rank_score,
-                    baseline_value,
-                    baseline_days: inputs.window_days,
-                    baseline_since: None,
-                    baseline_sample_count: make_sample_count(finding.sighting_count.max(1)),
-                });
-            },
-            database::types::sentinel::SentinelProbeKind::Crash
-            | database::types::sentinel::SentinelProbeKind::Mutants
-            | database::types::sentinel::SentinelProbeKind::Failures
-            | database::types::sentinel::SentinelProbeKind::Traces
-            | database::types::sentinel::SentinelProbeKind::Flaky
-            | database::types::sentinel::SentinelProbeKind::Digest => {},
-        }
-    }
-}
-
 fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
     let kind = database::types::insights::InsightSignalKind::Traces;
     for anomaly in &inputs.trace_anomalies {
@@ -1882,7 +1324,6 @@ fn ranked_suggestions(
     suggest_fuzzing(inputs, &mut raw);
     suggest_mutation(inputs, &mut raw);
     suggest_metrics_and_ci(inputs, findings, &mut raw);
-    suggest_sentinel_signals(inputs, &mut raw);
     suggest_trace_anomalies(inputs, &mut raw);
 
     raw.sort_by(|left, right| {
@@ -2188,134 +1629,6 @@ fn scan_cargo_log(chunks: &[database::queries::insights::JobLogChunkForScan]) ->
     scan
 }
 
-fn subject_matches_identifier(subject: &str, identifier: &str) -> bool {
-    if subject.eq_ignore_ascii_case(identifier) {
-        return true;
-    }
-    subject
-        .split(['/', ':', '.', ' ', '\t', ',', ';'])
-        .any(|segment| segment.eq_ignore_ascii_case(identifier))
-}
-
-fn finding_label_value<'a>(
-    finding: &'a database::queries::sentinel::SentinelFinding,
-    key: &str,
-) -> Option<&'a str> {
-    let labels = finding.evidence_json["labels"].as_array()?;
-    for pair in labels.iter().take(SENTINEL_LABELS_SCAN_MAX) {
-        if let Some(arr) = pair.as_array()
-            && arr.len() == 2
-            && let (Some(name), Some(val)) = (arr[0].as_str(), arr[1].as_str())
-            && name.eq_ignore_ascii_case(key)
-        {
-            return Some(val);
-        }
-    }
-    None
-}
-
-fn finding_matches_project(
-    finding: &database::queries::sentinel::SentinelFinding,
-    project: &database::queries::ci_projects::Project,
-    observability: Option<&database::queries::observability::ProjectObservabilityRow>,
-) -> bool {
-    if let Some(tagged_slug) = finding.evidence_json["project_slug"].as_str() {
-        return tagged_slug.eq_ignore_ascii_case(project.slug.as_str());
-    }
-    if let (Some(owner), Some(name)) = (
-        finding.evidence_json["project_repo"]["owner"].as_str(),
-        finding.evidence_json["project_repo"]["name"].as_str(),
-    ) {
-        return owner.eq_ignore_ascii_case(project.github_owner.as_str())
-            && name.eq_ignore_ascii_case(project.github_repo.as_str());
-    }
-    let repo_full = format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str());
-    if let Some(issue_repo) = finding.issue_repo.as_ref() {
-        return issue_repo.as_str().eq_ignore_ascii_case(&repo_full);
-    }
-    let slug = project.slug.as_str();
-    let repo = project.github_repo.as_str();
-    let subject = finding.subject.as_str();
-    if let Some(obs) = observability.filter(|row| row.enabled) {
-        if let Some(found_ns) = finding_label_value(finding, "namespace")
-            && !found_ns.eq_ignore_ascii_case(obs.namespace.as_str())
-        {
-            return false;
-        }
-        let configured_services = obs.service_names_list();
-        if configured_services.iter().any(|svc| subject_matches_identifier(subject, svc.as_str())) {
-            return true;
-        }
-        if let Some(tempo_svc) = obs.tempo_service.as_ref()
-            && subject_matches_identifier(subject, tempo_svc.as_str())
-        {
-            return true;
-        }
-        if let Some(labels) = finding.evidence_json["labels"].as_array() {
-            for pair in labels.iter().take(SENTINEL_LABELS_SCAN_MAX) {
-                if let Some(arr) = pair.as_array()
-                    && arr.len() == 2
-                    && let Some(val) = arr[1].as_str()
-                    && (configured_services
-                        .iter()
-                        .any(|svc| val.eq_ignore_ascii_case(svc.as_str()))
-                        || obs
-                            .tempo_service
-                            .as_ref()
-                            .is_some_and(|svc| val.eq_ignore_ascii_case(svc.as_str())))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    if subject_matches_identifier(subject, slug) || subject_matches_identifier(subject, repo) {
-        return true;
-    }
-    if let Some(labels) = finding.evidence_json["labels"].as_array() {
-        for pair in labels.iter().take(SENTINEL_LABELS_SCAN_MAX) {
-            if let Some(arr) = pair.as_array()
-                && arr.len() == 2
-                && let Some(val) = arr[1].as_str()
-                && (val.eq_ignore_ascii_case(slug) || val.eq_ignore_ascii_case(repo))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-struct SharedSweepContext {
-    sentinel_findings: Vec<database::queries::sentinel::SentinelFinding>,
-}
-
-async fn load_shared_sweep_context(
-    connection: &mut database::ReadConnection<'_>,
-) -> Result<SharedSweepContext, database::Error> {
-    let mut sentinel_findings = Vec::new();
-    let finding_limit = std::num::NonZeroU16::new(database::queries::sentinel::LIST_LIMIT_DEFAULT)
-        .unwrap_or_else(|| unreachable!("LIST_LIMIT_DEFAULT is positive"));
-    for state in [
-        database::types::sentinel::SentinelFindingState::Open,
-        database::types::sentinel::SentinelFindingState::Held,
-    ] {
-        let page = database::queries::sentinel::list_findings(
-            connection,
-            &database::queries::sentinel::ListFindingsFilter {
-                state: Some(state),
-                min_severity: None,
-                suggested_only: false,
-                after: None,
-            },
-            finding_limit,
-        )
-        .await?;
-        sentinel_findings.extend(page.findings);
-    }
-    Ok(SharedSweepContext { sentinel_findings })
-}
-
 fn longest_checks(
     seconds_by_check: std::collections::BTreeMap<&str, f64>,
 ) -> impl Iterator<Item = &str> {
@@ -2355,7 +1668,6 @@ struct ProjectSweepData {
     priority_config: crate::mutants::PriorityConfig,
     mutation_jobs: Vec<database::queries::runs::JobRow>,
     mutation_payloads: crate::mutants::MutationReportPayloads,
-    project_observability: Option<database::queries::observability::ProjectObservabilityRow>,
     outcome_history: std::collections::BTreeMap<
         database::types::insights::InsightSignalKind,
         database::queries::insights::SignalOutcomeCounts,
@@ -2469,8 +1781,6 @@ async fn fetch_project_sweep_data(
     let mutation_payloads =
         crate::mutants::load_mutation_report_payloads(connection, &mutation_jobs).await?;
 
-    let project_observability =
-        database::queries::observability::get_project_observability(connection, project.id).await?;
     let outcome_history =
         database::queries::insights::list_signal_outcome_counts(connection, project.id).await?;
 
@@ -2494,14 +1804,12 @@ async fn fetch_project_sweep_data(
         priority_config,
         mutation_jobs,
         mutation_payloads,
-        project_observability,
         outcome_history,
     })
 }
 
 fn build_project_inputs(
     project: &database::queries::ci_projects::Project,
-    shared: &SharedSweepContext,
     data: ProjectSweepData,
     fleet: Option<&mut fleet::FleetQueue>,
 ) -> SuggestionInputs {
@@ -2628,24 +1936,6 @@ fn build_project_inputs(
             matching.iter().filter_map(|job| results_by_job.get(&job.id).copied()).collect();
         assert_eq!(results.len(), matching.len());
         let total_runs = u32::try_from(matching.len()).unwrap_or(u32::MAX);
-        let latest = matching[0];
-        let latest_execs_per_sec = latest.summary_json["execs_per_sec"].as_u64();
-        let previous_execs_per_sec =
-            matching.get(1).and_then(|job| job.summary_json["execs_per_sec"].as_u64());
-        let latest_executions = latest.summary_json["executions"].as_u64();
-        let latest_coverage_edges = latest.summary_json["coverage_edges"].as_u64();
-        let latest_corpus_files = latest.summary_json["corpus_files"].as_u64();
-        let stagnant_runs = if let Some(edges) = latest_coverage_edges {
-            u32::try_from(
-                matching
-                    .iter()
-                    .take_while(|job| job.summary_json["coverage_edges"].as_u64() == Some(edges))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX)
-        } else {
-            0
-        };
         fuzz_targets.push(FuzzTargetRunStats {
             target_name: target.name.clone().into_string(),
             enabled: target.enabled,
@@ -2653,12 +1943,6 @@ fn build_project_inputs(
             crashed_runs: fuzzing::crashed_runs(&results),
             no_work_runs: fuzzing::no_work_runs(&results),
             latest_no_work: fuzzing::latest_no_work(&results),
-            latest_execs_per_sec,
-            previous_execs_per_sec,
-            stagnant_runs,
-            latest_executions,
-            latest_coverage_edges,
-            latest_corpus_files,
         });
     }
 
@@ -2703,23 +1987,6 @@ fn build_project_inputs(
         })
         .collect();
 
-    let mut sentinel_findings = Vec::new();
-    for finding in &shared.sentinel_findings {
-        if !finding_matches_project(finding, project, data.project_observability.as_ref()) {
-            continue;
-        }
-        sentinel_findings.push(SentinelFindingSignal {
-            fingerprint: finding.fingerprint.as_str().to_owned(),
-            probe: finding.probe.as_str().to_owned(),
-            kind: finding.kind,
-            subject: finding.subject.as_str().to_owned(),
-            severity: finding.severity,
-            title: finding.title.as_str().to_owned(),
-            evidence_json: finding.evidence_json.clone(),
-            sighting_count: 1,
-        });
-    }
-
     SuggestionInputs {
         project_slug: project.slug.as_str().to_owned(),
         window_days: data.window_days,
@@ -2734,11 +2001,11 @@ fn build_project_inputs(
         flaky_checks: recent.flaky_checks,
         fuzz_crashes,
         fuzz_targets,
+        fuzz_histories: fuzz_trends::histories(&data.targets, &data.fuzz_jobs),
         mutation_clusters,
         completed_runs: data.completed_runs,
         build_scans,
         cargo_scans,
-        sentinel_findings,
         trace_anomalies: Vec::new(),
         outcome_history: data.outcome_history,
     }
@@ -2831,21 +2098,18 @@ async fn persist_project_sweep(
         save_suggestions(connection, project_id, suggestions, inputs.window_end, &mut summary)
             .await?;
         let scope = database::queries::insights::RecheckScope::Project(project_id);
-        let judge = |card: &database::queries::insights::OpenSuggestion| {
-            recheck::judge_check(inputs, findings, confirmed, card)
-        };
         database::queries::insights::recheck_open_suggestions(
             connection,
             scope,
             inputs.window_end,
-            &judge,
+            &|card| recheck::judge_open(inputs, findings, confirmed, card),
         )
         .await?;
         database::queries::insights::recheck_filed_suggestions(
             connection,
             scope,
             inputs.window_end,
-            &judge,
+            &|card| recheck::judge_check(inputs, findings, confirmed, card),
         )
         .await?;
         summary.projects_scanned = 1;
@@ -2866,16 +2130,15 @@ pub async fn sweep_project_suggestions(
         else {
             return Ok(None);
         };
-        let shared = load_shared_sweep_context(connection).await?;
         let end = connection.now().get();
         let data = fetch_project_sweep_data(connection, &project, window_days, recent, end).await?;
-        Ok(Some((project, shared, data)))
+        Ok(Some((project, data)))
     }))
     .await?;
-    let Some((project, shared, data)) = fetched else {
+    let Some((project, data)) = fetched else {
         return Ok(SweepProjectOutcome::ProjectNotFound);
     };
-    let inputs = build_project_inputs(&project, &shared, data, None);
+    let inputs = build_project_inputs(&project, data, None);
     let findings = derivations::BuildFindings::of(&inputs);
     let (suggestions, confirmed) = ranked_suggestions(&inputs, &findings);
     let summary =
@@ -2888,10 +2151,24 @@ pub async fn sweep_all_projects(
     pool: &database::Pool,
     window_days: crate::insights::BaselineDays,
 ) -> Result<SweepSummary, database::Error> {
-    let (enabled, shared, end) = Box::pin(pool.read(async move |connection| {
+    let swept = Box::pin(sweep_each_project(pool, window_days)).await;
+    match &swept {
+        Ok(_) => crate::checks::worked(pool, crate::checks::Success::Insights).await,
+        Err(error) => {
+            let source = database::types::inbox::CheckSource::Insights;
+            crate::checks::failed(pool, source, &error.to_string()).await;
+        },
+    }
+    swept
+}
+
+async fn sweep_each_project(
+    pool: &database::Pool,
+    window_days: crate::insights::BaselineDays,
+) -> Result<SweepSummary, database::Error> {
+    let (enabled, end) = Box::pin(pool.read(async move |connection| {
         let enabled = database::queries::ci_projects::list_insight_projects(connection).await?;
-        let shared = load_shared_sweep_context(connection).await?;
-        Ok((enabled, shared, connection.now().get()))
+        Ok((enabled, connection.now().get()))
     }))
     .await?;
     let recent = recent_days(window_days);
@@ -2904,7 +2181,7 @@ pub async fn sweep_all_projects(
             fetch_project_sweep_data(connection, &read_project, window_days, recent, end).await
         }))
         .await?;
-        let inputs = build_project_inputs(&project, &shared, data, Some(&mut fleet));
+        let inputs = build_project_inputs(&project, data, Some(&mut fleet));
         let findings = derivations::BuildFindings::of(&inputs);
         let (suggestions, confirmed) = ranked_suggestions(&inputs, &findings);
         let project_summary = Box::pin(persist_project_sweep(
@@ -2985,6 +2262,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_job_that_runs_for_its_whole_slot_is_not_over_the_check_budget() {
+        let runs = (1..=8).map(|id| completed_run(id, &[("fuzz:forwarded", 0, 430, false)]));
+        let mut inputs = inputs_for(runs.collect(), Vec::new());
+        let over_budget = |inputs: &super::SuggestionInputs| {
+            super::over_budget_seconds(&inputs.check_duration_series[0])
+        };
+        assert_eq!(over_budget(&inputs), Some(430.0));
+        for kind in [database::types::JobKind::Fuzz, database::types::JobKind::Mutation] {
+            inputs.check_duration_series[0].kind = kind;
+            assert_eq!(over_budget(&inputs), None);
+            let mut suggested = Vec::new();
+            let findings = super::derivations::BuildFindings::default();
+            super::suggest_metrics_and_ci(&inputs, &findings, &mut suggested);
+            assert_eq!(suggested, []);
+        }
+    }
+
     pub(super) fn inputs_for(
         completed_runs: Vec<super::holds::CompletedRun>,
         build_scans: Vec<super::derivations::BuildScan>,
@@ -3017,6 +2312,7 @@ mod tests {
                 .into_iter()
                 .map(|(check_name, (all, uncached))| crate::performance::CheckDurationSeries {
                     check_name,
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: count(&all),
                     p50_seconds: crate::performance::percentile(&all, 0.5),
                     p95_seconds: crate::performance::percentile(&all, 0.95),
@@ -3032,11 +2328,11 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs,
             build_scans,
             cargo_scans: Vec::new(),
-            sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
         }
@@ -3078,7 +2374,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesizes_ranked_deduplicated_suggestions_across_all_five_signals() {
+    fn synthesizes_ranked_deduplicated_suggestions_across_its_signals() {
         let inputs = super::SuggestionInputs {
             project_slug: "garimpo".to_owned(),
             window_days: crate::insights::BaselineDays::DEFAULT,
@@ -3091,6 +2387,7 @@ mod tests {
             successful_runs: std::collections::BTreeMap::new(),
             check_duration_series: vec![crate::performance::CheckDurationSeries {
                 check_name: "nix-flake-check".to_owned(),
+                kind: database::types::JobKind::NixBuild,
                 sample_count: 12,
                 p50_seconds: Some(420.0),
                 p95_seconds: Some(910.0),
@@ -3125,13 +2422,8 @@ mod tests {
                 crashed_runs: 2,
                 no_work_runs: 0,
                 latest_no_work: super::fuzzing::NoWorkRuns::default(),
-                latest_execs_per_sec: Some(400),
-                previous_execs_per_sec: Some(1000),
-                stagnant_runs: 4,
-                latest_executions: Some(25_000),
-                latest_coverage_edges: Some(312),
-                latest_corpus_files: Some(48),
             }],
+            fuzz_histories: Vec::new(),
             mutation_clusters: vec![super::MutationClusterSignal {
                 package: "database".to_owned(),
                 file: "database/src/queries/insights.rs".to_owned(),
@@ -3154,58 +2446,16 @@ mod tests {
                 .collect(),
             build_scans: Vec::new(),
             cargo_scans: Vec::new(),
-            sentinel_findings: vec![
-                super::SentinelFindingSignal {
-                    fingerprint: "a1b2c3d4e5f60708".to_owned(),
-                    probe: "loki-errors".to_owned(),
-                    kind: database::types::sentinel::SentinelProbeKind::Logs,
-                    subject: "garimpo".to_owned(),
-                    severity: database::types::sentinel::SentinelSeverity::Warning,
-                    title: "DB pool timeout burst".to_owned(),
-                    evidence_json: serde_json::json!({
-                        "kind": "logs",
-                        "lines_query": "{service=\"garimpo\"} |= \"ERROR\"",
-                        "current": 120.0,
-                        "baseline": 4.0,
-                        "sampled": 50,
-                        "templates": [{"template": "pool timed out", "count": 42}]
-                    }),
-                    sighting_count: 3,
-                },
-                super::SentinelFindingSignal {
-                    fingerprint: "1122334455667788".to_owned(),
-                    probe: "mimir-5xx".to_owned(),
-                    kind: database::types::sentinel::SentinelProbeKind::Metric,
-                    subject: "garimpo".to_owned(),
-                    severity: database::types::sentinel::SentinelSeverity::Critical,
-                    title: "Elevated 5xx error ratio".to_owned(),
-                    evidence_json: serde_json::json!({
-                        "kind": "metric",
-                        "datasource_uid": "mimir",
-                        "query": "sum(rate(http_5xx[5m]))",
-                        "value": 0.08,
-                        "threshold": 0.01
-                    }),
-                    sighting_count: 2,
-                },
-                super::SentinelFindingSignal {
-                    fingerprint: "99aabbccddeeff00".to_owned(),
-                    probe: "tempo-slow-spans".to_owned(),
-                    kind: database::types::sentinel::SentinelProbeKind::Metric,
-                    subject: "garimpo".to_owned(),
-                    severity: database::types::sentinel::SentinelSeverity::Warning,
-                    title: "Slow gRPC GetRun span".to_owned(),
-                    evidence_json: serde_json::json!({
-                        "kind": "traces",
-                        "datasource_uid": "tempo",
-                        "span_name": "ControlService/GetRun",
-                        "p95_ms": 1450.0,
-                        "query": "traces_spanmetrics_latency_bucket"
-                    }),
-                    sighting_count: 5,
-                },
-            ],
-            trace_anomalies: Vec::new(),
+            trace_anomalies: vec![super::TraceAnomalySignal {
+                fingerprint: "traces:anomaly:get-run".to_owned(),
+                service: "garimpo".to_owned(),
+                span_name: "ControlService/GetRun".to_owned(),
+                p95_ms: 1450.0,
+                error_rate: 0.02,
+                sample_count: 5,
+                query: None,
+                link: None,
+            }],
             outcome_history: std::collections::BTreeMap::new(),
         };
 
@@ -3215,7 +2465,6 @@ mod tests {
         assert!(kinds.contains(&database::types::insights::InsightSignalKind::Fuzz));
         assert!(kinds.contains(&database::types::insights::InsightSignalKind::Mutation));
         assert!(kinds.contains(&database::types::insights::InsightSignalKind::Metrics));
-        assert!(kinds.contains(&database::types::insights::InsightSignalKind::Logs));
         assert!(kinds.contains(&database::types::insights::InsightSignalKind::Traces));
         assert!(suggestions.iter().any(|suggestion| {
             suggestion.fingerprint.as_str() == "metrics:slowest-check:nix-flake-check"
@@ -3265,6 +2514,7 @@ mod tests {
             check_duration_series: (0..=super::SUGGESTIONS_PER_PROJECT_MAX)
                 .map(|i| crate::performance::CheckDurationSeries {
                     check_name: format!("check-{i}"),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: 5,
                     p50_seconds: Some(420.0),
                     p95_seconds: Some(420.0),
@@ -3280,6 +2530,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: (0_i64..)
                 .take(super::SUGGESTIONS_PER_PROJECT_MAX + 1)
@@ -3287,7 +2538,6 @@ mod tests {
                 .collect(),
             build_scans: Vec::new(),
             cargo_scans: Vec::new(),
-            sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
         };
@@ -3379,7 +2629,6 @@ mod tests {
     #[test]
     fn synthesizes_valid_evidence_for_extreme_and_non_finite_inputs() {
         let long_cmd = format!("cargo clippy --features {}\r--all-targets", "a".repeat(2048));
-        let long_subject = "é".repeat(120);
         let inputs = super::SuggestionInputs {
             project_slug: "garimpo".to_owned(),
             window_days: crate::insights::BaselineDays::DEFAULT,
@@ -3393,6 +2642,7 @@ mod tests {
             check_duration_series: vec![
                 crate::performance::CheckDurationSeries {
                     check_name: "clippy".to_owned(),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: 12,
                     p50_seconds: Some(250.0),
                     p95_seconds: Some(850.0),
@@ -3406,6 +2656,7 @@ mod tests {
                 },
                 crate::performance::CheckDurationSeries {
                     check_name: "slow".to_owned(),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: 10,
                     p50_seconds: Some(f64::NAN),
                     p95_seconds: Some(f64::INFINITY),
@@ -3435,6 +2686,7 @@ mod tests {
                 error_summary: Some("boom\x00line".to_owned()),
             }],
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: (1..=6)
                 .map(|id| completed_run(id, &[("clippy", 0, 900, false)]))
@@ -3453,16 +2705,6 @@ mod tests {
                     }],
                 })
                 .collect(),
-            sentinel_findings: vec![super::SentinelFindingSignal {
-                fingerprint: "abcd1234abcd1234".to_owned(),
-                probe: "loki-errors".to_owned(),
-                kind: database::types::sentinel::SentinelProbeKind::Logs,
-                subject: long_subject,
-                severity: database::types::sentinel::SentinelSeverity::Warning,
-                title: "Long multibyte subject".to_owned(),
-                evidence_json: serde_json::json!({ "current": 10.0, "baseline": 1.0 }),
-                sighting_count: 1,
-            }],
             trace_anomalies: vec![super::TraceAnomalySignal {
                 fingerprint: "trace-bad".to_owned(),
                 service: "svc".to_owned(),
@@ -3477,7 +2719,7 @@ mod tests {
         };
 
         let suggestions = super::synthesize_suggestions(&inputs);
-        assert!(suggestions.len() >= 3);
+        assert_eq!(suggestions.len(), 2, "the crash and the cache miss: {suggestions:?}");
         let cache = suggestions
             .iter()
             .find(|item| item.fingerprint.as_str() == "metrics:cargo-cache-miss:clippy")
@@ -3490,14 +2732,6 @@ mod tests {
             let json = item.evidence.to_json();
             assert!(database::types::insights::InsightEvidence::from_json(&json).is_ok());
         }
-    }
-
-    #[test]
-    fn subject_matching_avoids_cross_project_substring_leakage() {
-        assert!(super::subject_matches_identifier("garimpo", "garimpo"));
-        assert!(super::subject_matches_identifier("prod/garimpo:api", "garimpo"));
-        assert!(!super::subject_matches_identifier("service", "ci"));
-        assert!(!super::subject_matches_identifier("api-gateway", "api"));
     }
 
     #[test]
@@ -3552,6 +2786,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: vec![
                 super::MutationClusterSignal {
                     package: "misc".to_owned(),
@@ -3591,7 +2826,6 @@ mod tests {
             completed_runs: Vec::new(),
             build_scans: Vec::new(),
             cargo_scans: Vec::new(),
-            sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
         };
@@ -3614,102 +2848,42 @@ mod tests {
     }
 
     #[test]
-    fn project_observability_and_tagged_sentinel_findings_isolate_projects() {
-        let now = time::OffsetDateTime::UNIX_EPOCH;
-        let project_a = database::queries::ci_projects::Project {
-            id: database::types::ProjectId::try_from(1).unwrap(),
-            slug: "alpha".parse().unwrap(),
-            github_owner: "acme".parse().unwrap(),
-            github_repo: "alpha".parse().unwrap(),
-            github_repo_id: None,
-            installation_id: None,
-            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
-            visibility: database::types::ProjectVisibility::Public,
-            mode: database::types::ProjectMode::Gate,
-            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
-            default_labels: database::types::ci::Labels::empty(),
-            config_override_toml: None,
-            cache_name: None,
-            cache_push_branches: database::types::ci::CachePushBranches::default(),
-            enabled: true,
-            managed_in_git: false,
-            hold_bot_pull_requests: false,
-            created_at: now,
-            updated_at: now,
+    fn the_old_copy_of_a_finding_expires_and_its_started_twin_is_kept() {
+        let inputs = inputs_for(Vec::new(), Vec::new());
+        let findings = super::derivations::BuildFindings::of(&inputs);
+        let confirmed = std::collections::BTreeSet::new();
+        for source in ["logs", "metrics", "traces"] {
+            let card = database::queries::insights::OpenSuggestion {
+                id: database::types::InsightId::try_from(1).unwrap(),
+                fingerprint: database::types::insights::InsightFingerprint::parse(format!(
+                    "{source}:sentinel:0123456789abcdef"
+                ))
+                .unwrap(),
+                scope_value: None,
+            };
+            assert_eq!(
+                super::recheck::judge_open(&inputs, &findings, &confirmed, &card),
+                database::queries::insights::RecheckVerdict::Expire(
+                    "The inbox shows its Sentinel finding instead of this copy.".into()
+                )
+            );
+            assert_eq!(
+                super::recheck::judge_check(&inputs, &findings, &confirmed, &card),
+                database::queries::insights::RecheckVerdict::Keep
+            );
+        }
+        let other = database::queries::insights::OpenSuggestion {
+            id: database::types::InsightId::try_from(1).unwrap(),
+            fingerprint: database::types::insights::InsightFingerprint::parse(
+                "traces:anomaly:0123456789abcdef".to_owned(),
+            )
+            .unwrap(),
+            scope_value: None,
         };
-        let project_b = database::queries::ci_projects::Project {
-            id: database::types::ProjectId::try_from(2).unwrap(),
-            slug: "beta".parse().unwrap(),
-            github_owner: "acme".parse().unwrap(),
-            github_repo: "beta".parse().unwrap(),
-            ..project_a.clone()
-        };
-        let obs_a = database::queries::observability::ProjectObservabilityRow {
-            project_id: project_a.id,
-            namespace: "prod-a".parse().unwrap(),
-            service_names: vec![Some("shared-api".to_owned())],
-            loki_selector: None,
-            tempo_service: Some("alpha-trace".parse().unwrap()),
-            enabled: true,
-            created_at: now,
-            updated_at: now,
-        };
-        let obs_b = database::queries::observability::ProjectObservabilityRow {
-            project_id: project_b.id,
-            namespace: "prod-b".parse().unwrap(),
-            service_names: vec![Some("shared-api".to_owned())],
-            loki_selector: None,
-            tempo_service: Some("beta-trace".parse().unwrap()),
-            enabled: true,
-            created_at: now,
-            updated_at: now,
-        };
-
-        let tagged_finding = database::queries::sentinel::SentinelFinding {
-            fingerprint: "0123456789abcdef".parse().unwrap(),
-            probe: "trace-errors".parse().unwrap(),
-            kind: database::types::sentinel::SentinelProbeKind::Traces,
-            subject: "shared-api".parse().unwrap(),
-            severity: database::types::sentinel::SentinelSeverity::Critical,
-            title: "3 error traces".parse().unwrap(),
-            state: database::types::sentinel::SentinelFindingState::Open,
-            issue_repo: None,
-            issue_number: None,
-            issue_url: None,
-            issue_created_at: None,
-            issue_updated_at: None,
-            hold_reason: None,
-            mute_reason: None,
-            runbook: None,
-            evidence_json: serde_json::json!({
-                "kind": "traces",
-                "datasource_uid": "tempo",
-                "query": "{ status = error }",
-                "project_slug": "alpha",
-                "project_repo": { "owner": "acme", "name": "alpha" },
-                "value": 3.0,
-                "p95_ms": 420.0
-            }),
-            first_seen: now,
-            last_seen: now,
-            absent_sweeps: database::types::NonNegativeInteger::try_from(0).unwrap(),
-            snoozed_until: None,
-            quiet_notified_at: None,
-            updated_at: now,
-        };
-        assert!(super::finding_matches_project(&tagged_finding, &project_a, Some(&obs_a)));
-        assert!(!super::finding_matches_project(&tagged_finding, &project_b, Some(&obs_b)));
-
-        let scoped_by_ns = database::queries::sentinel::SentinelFinding {
-            kind: database::types::sentinel::SentinelProbeKind::Metric,
-            evidence_json: serde_json::json!({
-                "kind": "metric",
-                "labels": [["namespace", "prod-b"], ["service_name", "shared-api"]]
-            }),
-            ..tagged_finding
-        };
-        assert!(!super::finding_matches_project(&scoped_by_ns, &project_a, Some(&obs_a)));
-        assert!(super::finding_matches_project(&scoped_by_ns, &project_b, Some(&obs_b)));
+        assert_eq!(
+            super::recheck::judge_open(&inputs, &findings, &confirmed, &other),
+            database::queries::insights::RecheckVerdict::Keep
+        );
     }
 
     #[test]
@@ -3758,11 +2932,11 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: Vec::new(),
             build_scans: Vec::new(),
             cargo_scans: Vec::new(),
-            sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
         };

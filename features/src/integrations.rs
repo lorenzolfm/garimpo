@@ -321,6 +321,19 @@ pub struct Answered<T> {
     pub answer: T,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asker {
+    pub who: database::queries::integration_reads::Asker,
+    pub project_id: database::types::ProjectId,
+}
+
+impl From<crate::signals::Asker> for Asker {
+    fn from(asker: crate::signals::Asker) -> Self {
+        let crate::signals::Asker { token_id, project_id } = asker;
+        Self { who: database::queries::integration_reads::Asker::Token(token_id), project_id }
+    }
+}
+
 struct Size {
     items: usize,
     bytes: usize,
@@ -371,7 +384,7 @@ impl<'a> Integrations<'a> {
 
     async fn admitted(
         self,
-        asker: crate::signals::Asker,
+        asker: crate::integrations::Asker,
         request: Request<'_>,
     ) -> Result<Result<database::queries::integration_reads::Admitted, Refusal>, database::Error>
     {
@@ -386,7 +399,7 @@ impl<'a> Integrations<'a> {
                 .unwrap_or_else(|_| unreachable!("a probe's name is the same in both crates"))
         });
         let read = database::queries::integration_reads::NewRead {
-            token_id: asker.token_id,
+            asker: asker.who,
             project_id: asker.project_id,
             kind,
             saved_query,
@@ -414,7 +427,7 @@ impl<'a> Integrations<'a> {
 
     async fn logged<T: Send>(
         self,
-        asker: crate::signals::Asker,
+        asker: crate::integrations::Asker,
         request: Request<'_>,
         reading: Reading<'_, T>,
         size: impl Fn(&T) -> Size,
@@ -443,7 +456,7 @@ impl<'a> Integrations<'a> {
         tracing::info!(
             result_id = %*admitted.public_id,
             project_id = *asker.project_id,
-            token_id = *asker.token_id,
+            asker = ?asker.who,
             kind,
             outcome = outcome.label(),
             items,
@@ -474,7 +487,7 @@ impl<'a> Integrations<'a> {
 
     async fn sql(
         self,
-        asker: crate::signals::Asker,
+        asker: crate::integrations::Asker,
         postgres: &integrations::config::Postgres,
         saved_query: Option<&sentinel::config::ProbeName>,
         ask: DatabaseAsk<'_>,
@@ -571,7 +584,7 @@ pub async fn query_database(
             .ok_or(Refusal::NotConfigured("database"))
     );
     let ask = DatabaseAsk { sql, shown: &[] };
-    integrations.sql(asker, postgres, None, ask, true).await
+    integrations.sql(asker.into(), postgres, None, ask, true).await
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -653,7 +666,8 @@ pub async fn run_saved_query(
             let postgres =
                 config.postgres().unwrap_or_else(|| unreachable!("parse gives SQL a database"));
             let ask = DatabaseAsk { sql, shown };
-            let answered = integrations.sql(asker, postgres, Some(query.name()), ask, true).await?;
+            let answered =
+                integrations.sql(asker.into(), postgres, Some(query.name()), ask, true).await?;
             let answered = match answered {
                 Outcome::Read(answered) => answered,
                 Outcome::Refused(refusal) => return Ok(Outcome::Refused(refusal)),
@@ -732,7 +746,7 @@ pub async fn read_github(
     };
     let reading = integrations.reader.github(&repository, ask);
     integrations
-        .logged(asker, request, reading, |answer| {
+        .logged(asker.into(), request, reading, |answer| {
             let (items, bytes) = answer.size();
             Size { items, bytes, cost: None }
         })
@@ -767,7 +781,7 @@ pub async fn read_page(
     };
     let reading = integrations.reader.page(site, path);
     integrations
-        .logged(asker, request, reading, |answer| Size {
+        .logged(asker.into(), request, reading, |answer| Size {
             items: 1,
             bytes: answer.body_bytes,
             cost: None,
@@ -792,12 +806,67 @@ pub async fn audit_page(
     };
     let reading = integrations.reader.audit(site, audit, path, device);
     integrations
-        .logged(asker, request, reading, |report| Size {
+        .logged(asker.into(), request, reading, |report| Size {
             items: report.failed_total,
             bytes: report.screenshot.as_ref().map_or(0, String::len),
             cost: None,
         })
         .await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckSql<'a> {
+    Saved(&'a str),
+    Written(&'a str),
+}
+
+fn number_or_rows(rows: &integrations::answer::Rows) -> Option<f64> {
+    let [row] = rows.rows.as_slice() else { return Some(count(rows.rows.len())) };
+    let [cell] = row.as_slice() else { return Some(count(rows.rows.len())) };
+    cell.as_ref()?.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn count(rows: usize) -> f64 {
+    f64::from(u32::try_from(rows).unwrap_or(u32::MAX))
+}
+
+pub async fn check_database(
+    integrations: Integrations<'_>,
+    asker: crate::integrations::Asker,
+    check: CheckSql<'_>,
+) -> Result<Outcome<f64>, database::Error> {
+    let (_, config) = integrations.project(asker.project_id).await?;
+    let config = or_refuse!(config.ok_or(Refusal::NotConfigured("database")));
+    let postgres = or_refuse!(config.postgres().ok_or(Refusal::NotConfigured("database")));
+    match check {
+        CheckSql::Written(sql) => {
+            let ask = DatabaseAsk { sql, shown: &[] };
+            let answered = match integrations.sql(asker, postgres, None, ask, true).await? {
+                Outcome::Read(answered) => answered,
+                Outcome::Refused(refusal) => return Ok(Outcome::Refused(refusal)),
+            };
+            let no_number = || Refusal::Invalid("the query gave no number".to_owned());
+            let number = number_or_rows(&answered.answer.rows).ok_or_else(no_number);
+            Ok(Outcome::Read(or_refuse!(number)))
+        },
+        CheckSql::Saved(name) => {
+            let saved = or_refuse!(
+                config.query(name).ok_or_else(|| { Refusal::NoSavedQuery(name.to_owned()) })
+            );
+            let integrations::config::Ask::Sql { sql, value, shown } = saved.ask() else {
+                return Ok(Outcome::Refused(Refusal::NoSavedQuery(name.to_owned())));
+            };
+            let ask = DatabaseAsk { sql, shown };
+            let answered =
+                match integrations.sql(asker, postgres, Some(saved.name()), ask, true).await? {
+                    Outcome::Read(answered) => answered,
+                    Outcome::Refused(refusal) => return Ok(Outcome::Refused(refusal)),
+                };
+            let rows = &answered.answer.rows;
+            let breaching = integrations::answer::breaching_rows(rows, value, saved.threshold());
+            Ok(Outcome::Read(count(or_refuse!(breaching.map_err(Refusal::Value)).len())))
+        },
+    }
 }
 
 fn closest(rows: &integrations::answer::Rows, column: &str, cited: f64) -> Option<f64> {
@@ -833,7 +902,7 @@ pub async fn measure_again(
         _ => (None, [].as_slice()),
     };
     let ask = DatabaseAsk { sql, shown };
-    let answered = match integrations.sql(asker, postgres, name, ask, false).await? {
+    let answered = match integrations.sql(asker.into(), postgres, name, ask, false).await? {
         Outcome::Read(answered) => answered,
         Outcome::Refused(refusal) => return Ok(Outcome::Refused(refusal)),
     };

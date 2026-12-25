@@ -452,7 +452,7 @@ fn format_paging_hint(
     parts.join(" ")
 }
 
-async fn resolve_project_filter(
+pub(crate) async fn resolve_project_filter(
     connection: &mut database::ReadConnection<'_>,
     filter: &ProjectFilter,
 ) -> Result<Option<database::queries::projects::ProjectRow>, database::Error> {
@@ -770,6 +770,50 @@ pub async fn job_log(
         Ok(JobLogOutcome::Found { job_id: identity.id, job_public_id: identity.public_id, page })
     })
     .await
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogReadOutcome {
+    Allowed,
+    TooMany,
+}
+
+pub async fn record_job_log_read(
+    pool: &database::Pool,
+    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
+    job_id: database::types::JobId,
+    page: &JobLogPage,
+) -> Result<LogReadOutcome, database::Error> {
+    let may_write_insights = token.reach() != database::types::mcp::McpTokenReach::EveryProject
+        && token.loop_reads.is_none();
+    if !may_write_insights || page.start_byte >= page.end_byte {
+        return Ok(LogReadOutcome::Allowed);
+    }
+    let bytes = |at: u64| {
+        i64::try_from(at)
+            .ok()
+            .and_then(|at| database::types::NonNegativeBigint::try_from(at).ok())
+            .unwrap_or_else(|| unreachable!("a job log is far smaller than 2^63 bytes"))
+    };
+    let read = database::queries::job_log_reads::JobLogRead {
+        job_id,
+        start_byte: bytes(page.start_byte),
+        end_byte: bytes(page.end_byte),
+    };
+    let token_id = token.id;
+    let recorded = pool
+        .write(async move |connection| {
+            database::queries::job_log_reads::record(connection, token_id, &read).await
+        })
+        .await?;
+    Ok(match recorded {
+        database::queries::job_log_reads::RecordOutcome::Recorded
+        | database::queries::job_log_reads::RecordOutcome::NotOfAnAnalysis => {
+            LogReadOutcome::Allowed
+        },
+        database::queries::job_log_reads::RecordOutcome::TooMany => LogReadOutcome::TooMany,
+    })
 }
 
 pub async fn list_workers(

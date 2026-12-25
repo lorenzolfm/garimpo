@@ -285,21 +285,26 @@ describe("projects page", () => {
 });
 
 describe("shadow mode on runs and projectSummaries", () => {
-  it("maps project summaries preserving slug and mode", () => {
+  it("maps project summaries preserving slug, mode, and holdBotPullRequests", () => {
     const summaries = mapProjectSummaries([
-      { id: 1n, slug: "garimpo", mode: ProjectMode.GATE },
-      { id: 2n, slug: "nix-infra", mode: ProjectMode.SHADOW },
-      { id: 3n, slug: "legacy", mode: ProjectMode.UNSPECIFIED },
+      { id: 1n, slug: "garimpo", mode: ProjectMode.GATE, holdBotPullRequests: true },
+      { id: 2n, slug: "nix-infra", mode: ProjectMode.SHADOW, holdBotPullRequests: false },
+      { id: 3n, slug: "legacy", mode: ProjectMode.UNSPECIFIED, holdBotPullRequests: false },
     ]);
     assert.deepEqual(summaries, {
-      1: { slug: "garimpo", mode: "gate" },
-      2: { slug: "nix-infra", mode: "shadow" },
-      3: { slug: "legacy", mode: "gate" },
+      1: { slug: "garimpo", mode: "gate", holdBotPullRequests: true },
+      2: { slug: "nix-infra", mode: "shadow", holdBotPullRequests: false },
+      3: { slug: "legacy", mode: "gate", holdBotPullRequests: false },
     });
   });
 
   it("rejects duplicate project IDs and oversized summary lists", () => {
-    const project = { id: 1n, slug: "api", mode: ProjectMode.SHADOW };
+    const project = {
+      id: 1n,
+      slug: "api",
+      mode: ProjectMode.SHADOW,
+      holdBotPullRequests: false,
+    };
     assert.throws(() => mapProjectSummaries([project, project]), /repeated project/);
     assert.throws(() => mapProjectSummaries(Array(201).fill(project)), /requested limit/);
   });
@@ -327,6 +332,7 @@ describe("shadow mode on runs and projectSummaries", () => {
               projectId: "1",
               trigger: "push",
               priority: "high",
+              priorityReason: "push",
               refName: "refs/heads/main",
               headSha: "1111111111111111111111111111111111111111",
               actor: "lorenzolfm",
@@ -341,6 +347,7 @@ describe("shadow mode on runs and projectSummaries", () => {
               projectId: "2",
               trigger: "pull_request",
               priority: "normal",
+              priorityReason: "human_sender",
               refName: "refs/heads/trunk",
               headSha: "2222222222222222222222222222222222222222",
               actor: "lorenzolfm",
@@ -2941,6 +2948,7 @@ describe("machines page", () => {
                 memoryFloorMib: 2048,
               },
               supportsBudgetLeasing: true,
+              budgetLimit: { coresMillicores: 13000, memoryMib: 13312 },
               os: "linux",
               arch: "x86_64",
               cpuCores: 8,
@@ -2962,6 +2970,7 @@ describe("machines page", () => {
       body,
       /Budget leasing active: up to 12\.0 cores, 12\.0 GiB memory, max 8 jobs, 2\.0 GiB floor/,
     );
+    assert.match(body, /Largest budget its node can spare: 13\.0 cores, 13\.0 GiB memory/);
     assert.doesNotMatch(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Fallback: fixed slots \(missing headroom\)/);
   });
@@ -3096,6 +3105,10 @@ describe("machines page", () => {
     assert.equal(
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
       `Budget leasing active: ${summary}`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, supportsBudgetLeasing: false }),
+      `Fixed slots, because this worker can't lease by budget (${summary})`,
     );
   });
 

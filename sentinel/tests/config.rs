@@ -47,17 +47,15 @@ fn the_garimpo_example_scopes_probes_to_garimpo_and_templates_only() {
     let find = |name: &str| {
         config.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap()
     };
-    assert!(find("garimpo-outbox-failed").promql().as_str().contains("dead|expired|unhandled"));
-    let stuck_queued = find("garimpo-jobs-stuck-queued").promql().as_str();
+    assert!(find("garimpo-outbox-failed").query().as_str().contains("dead|expired|unhandled"));
+    let stuck_queued = find("garimpo-jobs-stuck-queued").query().as_str();
     assert!(stuck_queued.contains("job_state=\"queued\""));
     assert!(stuck_queued.contains("[15m:1m]"));
     assert!(stuck_queued.contains("offset 15m"));
-    let no_workers = find("garimpo-no-online-workers").promql().as_str();
+    let no_workers = find("garimpo-no-online-workers").query().as_str();
     assert!(no_workers.contains("worker_status=\"online\""));
     assert!(no_workers.contains("[15m:1m]"));
-    assert!(
-        find("garimpo-job-failures").promql().as_str().contains("garimpo_jobs_completed_total")
-    );
+    assert!(find("garimpo-job-failures").query().as_str().contains("garimpo_jobs_completed_total"));
     for name in [
         "garimpo-outbox-failed",
         "garimpo-jobs-stuck-queued",
@@ -81,8 +79,8 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
     assert_eq!(config.policy().limits().per_hour, 5);
     assert_eq!(config.policy().limits().per_day, 20);
     assert_eq!(config.policy().max_model_calls_per_day(), 20);
-    assert_eq!(config.routes().len(), 6);
-    assert_eq!(config.metric_probes().len(), 7);
+    assert_eq!(config.routes().len(), 7);
+    assert_eq!(config.metric_probes().len(), 30);
     assert_eq!(config.log_probes().len(), 1);
     assert_eq!(config.alert_probes().len(), 1);
     assert_eq!(config.mutes().len(), 2);
@@ -96,6 +94,7 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
             "lorenzolfm/hohoyou",
             "lorenzolfm/homelab",
             "lorenzolfm/lune",
+            "lorenzolfm/palheiro",
             "lorenzolfm/serialmint",
         ]
     );
@@ -135,6 +134,8 @@ fn defaults_fill_in_what_a_minimal_file_leaves_out() {
         }
     );
     assert_eq!(policy.recurrence_after(), time::Duration::hours(24));
+    assert_eq!(policy.withdraw_after(), time::Duration::hours(1));
+    assert_eq!(policy.quiet_after(), time::Duration::hours(24));
     assert_eq!(policy.default_evidence(), sentinel::config::EvidencePolicy::Templates);
     assert!(policy.grafana_url().is_none());
     let probe = &config.alert_probes()[0];
@@ -162,6 +163,7 @@ fn routes_match_in_order_with_wildcards_and_fall_back_to_the_default_repo() {
     assert_eq!(repo("lune-site"), "lorenzolfm/lune");
     assert_eq!(repo("hohoyou-backend"), "lorenzolfm/hohoyou");
     assert_eq!(repo("despesas-backend"), "lorenzolfm/despesas");
+    assert_eq!(repo("palheiro"), "lorenzolfm/palheiro");
     assert_eq!(repo("eloquent"), "lorenzolfm/homelab");
     assert_eq!(repo("atlas"), "lorenzolfm/homelab");
     let subject = sentinel::finding::Subject::from_label(Some("elo-testnet4"));
@@ -464,6 +466,20 @@ fn recurrence_accepts_one_hour_and_refuses_zero() {
 }
 
 #[test]
+fn a_suggestion_is_withdrawn_one_to_twenty_four_hours_after_its_finding_stops() {
+    for hours in [1, 24] {
+        let input = with_policy(&format!("withdraw_after_hours = {hours}"));
+        let config = sentinel::config::parse(&input).unwrap();
+        assert_eq!(config.policy().withdraw_after(), time::Duration::hours(hours));
+        assert_eq!(config.policy().quiet_after(), time::Duration::hours(24));
+    }
+    for hours in ["0", "25"] {
+        let input = with_policy(&format!("withdraw_after_hours = {hours}"));
+        assert!(out_of_bounds(&input, "sentinel.withdraw_after_hours", hours, "1", "24"));
+    }
+}
+
+#[test]
 fn every_severity_name_maps_to_its_level_and_others_are_refused() {
     for (name, severity) in [
         ("info", sentinel::finding::Severity::Info),
@@ -487,7 +503,7 @@ fn a_file_of_exactly_the_byte_cap_is_parsed() {
 #[test]
 fn the_homelab_example_exposes_every_parsed_field() {
     let config = sentinel::config::parse(HOMELAB).unwrap();
-    assert_eq!(config.probe_count(), 9);
+    assert_eq!(config.probe_count(), 32);
     let route = &config.routes()[0];
     let subjects: Vec<&str> =
         route.subjects().iter().map(sentinel::config::SubjectPattern::as_str).collect();
@@ -500,8 +516,9 @@ fn the_homelab_example_exposes_every_parsed_field() {
     let metric = &config.metric_probes()[1];
     assert_eq!(metric.name().as_str(), "container-restarts");
     assert_eq!(metric.datasource_uid().as_str(), "mimir");
-    assert!(metric.promql().as_str().starts_with("sum by (namespace, workload, container) ("));
-    assert!(metric.promql().as_str().contains("kube_pod_container_status_restarts_total[1h]"));
+    assert!(metric.query().as_str().starts_with("sum by (namespace, workload, container) ("));
+    assert!(metric.query().as_str().contains("kube_pod_container_status_restarts_total[1h]"));
+    assert_eq!(metric.language(), sentinel::config::QueryLanguage::Promql);
     assert_eq!(metric.comparison(), sentinel::config::Comparison::AtLeast);
     assert!((metric.threshold() - 3.0).abs() < f64::EPSILON);
     let identity: Vec<&str> =
@@ -517,12 +534,18 @@ fn the_homelab_example_exposes_every_parsed_field() {
         )
     );
     let log = &config.log_probes()[0];
+    let excluded: Vec<&str> =
+        log.exclude().iter().map(sentinel::config::ExcludedLine::as_str).collect();
+    assert_eq!(excluded, ["opentelemetry_sdk"]);
     assert_eq!(
         log.runbook().map(|runbook| runbook.starts_with("Open the error lines")),
         Some(true)
     );
     let alert = &config.alert_probes()[0];
-    assert_eq!(alert.min_active_minutes(), 30);
+    assert_eq!(alert.min_active_minutes(), 15);
+    assert_eq!(alert.exclude().len(), 1);
+    assert_eq!(alert.exclude()[0].0.as_str(), "alertname");
+    assert!(alert.exclude()[0].1.contains(&"Public site is unreachable".to_owned()));
     let subject_labels: Vec<&str> =
         alert.subject_labels().iter().map(sentinel::config::LabelName::as_str).collect();
     assert_eq!(subject_labels, ["service_name", "app", "container", "component", "alertname"]);
@@ -694,9 +717,66 @@ fn queries_are_trimmed_and_at_most_four_kibibytes() {
     let input = |promql: &str| with_metric_probe(&metric_probe_fields("mimir", promql, "down"));
     let at_max = "q".repeat(4096);
     let config = sentinel::config::parse(&input(&format!("  {at_max}  "))).unwrap();
-    assert_eq!(config.metric_probes()[0].promql().as_str(), at_max);
+    assert_eq!(config.metric_probes()[0].query().as_str(), at_max);
     assert!(rejects_only(&input(&"q".repeat(4097)), "metric_probe[0].promql"));
     assert!(rejects_only(&input(&"q".repeat(5000)), "metric_probe[0].promql"));
+}
+
+#[test]
+fn a_metric_probe_has_exactly_one_query_in_promql_or_logql() {
+    let promql = with_metric_probe(&metric_probe_fields("loki", "up", "down"));
+    let logql = promql.replacen("promql = ", "logql = ", 1);
+    let config = sentinel::config::parse(&logql).unwrap();
+    assert_eq!(config.metric_probes()[0].language(), sentinel::config::QueryLanguage::Logql);
+    assert_eq!(config.metric_probes()[0].query().as_str(), "up");
+    assert!(rejects_only(&format!("{promql}\nlogql = \"up\"\n"), "metric_probe[0].promql"));
+    let neither = promql.replacen("promql = \"up\"\n", "", 1);
+    assert_ne!(neither, promql);
+    assert!(rejects_only(&neither, "metric_probe[0].promql"));
+    let blank = with_metric_probe(&metric_probe_fields("loki", " ", "down"));
+    assert!(rejects_only(&blank.replacen("promql = ", "logql = ", 1), "metric_probe[0].logql"));
+}
+
+#[test]
+fn excluded_log_texts_are_unique_and_three_to_two_hundred_fifty_six_bytes() {
+    let probe = |exclude: &[String]| {
+        with_log_probe(&format!("selector = '{{app=\"x\"}}'\nexclude = {exclude:?}"))
+    };
+    let texts =
+        |count: usize| -> Vec<String> { (0..count).map(|index| format!("text {index}")).collect() };
+    let limit = sentinel::config::EXCLUDED_LINES_MAX;
+    let config = sentinel::config::parse(&probe(&texts(limit))).unwrap();
+    assert_eq!(config.log_probes()[0].exclude().len(), limit);
+    assert!(rejects_only(&probe(&texts(limit + 1)), "log_probe[0].exclude"));
+    for text in ["abc".to_owned(), "a".repeat(sentinel::config::EXCLUDED_LINE_MAX_LEN)] {
+        assert!(sentinel::config::parse(&probe(&[text])).is_ok());
+    }
+    for text in ["ab", " abc", "abc ", "a\nb", &"a".repeat(257)] {
+        assert!(rejects_only(&probe(&[text.to_owned()]), "log_probe[0].exclude[0]"), "{text:?}");
+    }
+    let twice = ["abc".to_owned(), "abc".to_owned()];
+    assert!(rejects_only(&probe(&twice), "log_probe[0].exclude[1]"));
+}
+
+#[test]
+fn excluded_alert_labels_list_one_to_sixty_four_distinct_values() {
+    let probe = |values: &[String]| with_alert_probe(&format!("exclude.alertname = {values:?}"));
+    let names = |count: usize| -> Vec<String> {
+        (0..count).map(|index| format!("alert {index}")).collect()
+    };
+    let limit = sentinel::config::EXCLUDED_VALUES_MAX;
+    let config = sentinel::config::parse(&probe(&names(limit))).unwrap();
+    assert_eq!(config.alert_probes()[0].exclude()[0].1.len(), limit);
+    let path = "alert_probe[0].exclude.alertname";
+    assert!(rejects_only(&probe(&names(limit + 1)), path));
+    assert!(rejects_only(&probe(&[]), path));
+    for value in [" ", "a\nb", &"a".repeat(257)] {
+        assert!(rejects_only(&probe(&[value.to_owned()]), &format!("{path}[0]")), "{value:?}");
+    }
+    let twice = ["disk".to_owned(), "disk".to_owned()];
+    assert!(rejects_only(&probe(&twice), &format!("{path}[1]")));
+    let unknown = with_alert_probe("exclude.\"not a label\" = [\"x\"]");
+    assert!(rejects_only(&unknown, "alert_probe[0].exclude.not a label"));
 }
 
 #[test]

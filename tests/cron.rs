@@ -104,7 +104,13 @@ impl Scheduler {
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(
                 schedule,
-                garimpo::cron::Context { database, github: None, sentinel: None },
+                garimpo::cron::Context {
+                    database,
+                    github: None,
+                    sentinel: None,
+                    signals: None,
+                    integrations: None,
+                },
                 draining,
                 stop,
             )

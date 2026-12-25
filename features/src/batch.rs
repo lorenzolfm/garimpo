@@ -226,6 +226,7 @@ pub async fn tick_batch_scheduler(
                             crate::metrics::TerminalJobLookup {
                                 check_name: job.name.clone(),
                                 state: database::types::TerminalJobState::Preempted,
+                                failure_cause: Some(database::types::FailureCause::Infrastructure),
                                 worker: Some(database::queries::ci_runs::TerminatedJobWorker {
                                     worker_id: job.worker_id,
                                     started_at: Some(job.started_at),

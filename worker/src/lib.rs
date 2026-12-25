@@ -38,7 +38,9 @@ mod job;
 pub mod machines;
 pub mod network_fetch;
 pub mod nix_daemon;
+pub mod node;
 pub mod options;
+pub mod pressure;
 mod process;
 pub mod publish;
 pub mod resources;
@@ -47,6 +49,26 @@ pub mod upload;
 pub mod workstation;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD: Option<&str> = option_env!("GARIMPO_WORKER_BUILD");
+
+const _: () = assert!(build_is_well_formed(BUILD));
+
+const fn build_is_well_formed(build: Option<&str>) -> bool {
+    let Some(build) = build else {
+        return true;
+    };
+    let mut bytes = build.as_bytes();
+    if bytes.len() < 8 || bytes.len() > 64 {
+        return false;
+    }
+    while let [first, rest @ ..] = bytes {
+        if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+            return false;
+        }
+        bytes = rest;
+    }
+    true
+}
 
 #[must_use]
 pub fn proto_duration(duration: std::time::Duration) -> prost_types::Duration {
@@ -123,6 +145,29 @@ options (run):
   --nix-daemon-observer <path>
                               Unix socket of observe-nix-daemon for cross-pod headroom and sizing
   --owner-active-cmd <path>   executable owner-activity probe (0 = active, 1 = away)
+  --budget-cores-millicores <m>
+                              cores for builds leased by size instead of by slot (when pairing)
+  --budget-memory-mib <mib>   memory for builds leased by size (when pairing)
+  --budget-max-jobs <n>       builds at once within the budget, 1..=32 (default: 8)
+  --budget-memory-floor-mib <mib>
+                              available memory below which no build starts (default: 2048)
+  --budget-limit-cores-millicores <m>
+                              the largest budget an operator can set: what the node can
+                              allocate minus the requests of the pods that run no builds
+  --budget-limit-memory-mib <mib>
+                              the same limit for memory
+  --pressure <signal>=<hold>:<shed>
+                              take no new job from <hold>, give jobs back from <shed>
+                              (repeatable): memory-available-mib, memory-stall-percent,
+                              io-stall-percent, cpu-stall-percent, load-percent (macOS),
+                              and disk-used-percent with --present-budget-*
+  --present-budget-cores-millicores <m>
+                              the budget while the owner uses this workstation (0 = no jobs)
+  --present-budget-memory-mib <mib>
+                              memory of that budget
+  --present-budget-max-jobs <n>
+                              builds at once within that budget
+  --pause-file <path>         stop every job while this file exists
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)
@@ -1253,7 +1298,8 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             crate::publish::run(args, words, out).map_err(RunError::Publish)?;
         },
         Command::Version => {
-            writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;
+            let build = BUILD.map_or_else(String::new, |build| format!(" (build {build})"));
+            writeln!(out, "garimpo-worker {VERSION}{build}").map_err(RunError::Write)?;
         },
         Command::Help => {
             writeln!(out, "{USAGE}").map_err(RunError::Write)?;
@@ -1733,7 +1779,9 @@ mod tests {
     fn writes_expected_command_output() {
         let mut buf = Vec::new();
         assert!(crate::run(&crate::Command::Version, &mut buf).is_ok());
-        assert_eq!(String::from_utf8_lossy(&buf), format!("garimpo-worker {}\n", crate::VERSION));
+        let shown = String::from_utf8_lossy(&buf);
+        assert!(shown.starts_with(&format!("garimpo-worker {}", crate::VERSION)), "{shown}");
+        assert_eq!(shown.contains("(build "), crate::BUILD.is_some(), "{shown}");
 
         buf.clear();
         assert!(crate::run(&crate::Command::Info, &mut buf).is_ok());
@@ -1743,6 +1791,17 @@ mod tests {
         assert!(info.contains(&format!("arch: {}\n", host.arch())));
         assert!(info.contains(&format!("nix_system: {}\n", host.nix_system())));
         assert!(info.contains(&format!("cpu_cores: {}\n", host.cpu_cores())));
+    }
+
+    #[test]
+    fn a_build_id_is_eight_to_sixty_four_lowercase_letters_and_digits() {
+        for build in ["siqjsnab", &"0".repeat(64)] {
+            assert!(crate::build_is_well_formed(Some(build)), "{build}");
+        }
+        for build in ["", "siqjsna", &"0".repeat(65), "SIQJSNAB", "siqjsnab-dirty"] {
+            assert!(!crate::build_is_well_formed(Some(build)), "{build}");
+        }
+        assert!(crate::build_is_well_formed(None));
     }
 
     #[test]

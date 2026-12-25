@@ -28,8 +28,8 @@
   }: Props = $props();
 
   const sizeClasses = {
-    md: "px-3 py-2 text-sm",
-    sm: "px-2.5 py-1.5 text-xs",
+    md: "select-chevron-3 py-2 text-sm",
+    sm: "select-chevron-2.5 py-1.5 text-xs",
   } as const;
 
   const labelClasses = {
@@ -44,8 +44,9 @@
     bind:this={element}
     bind:value
     class={[
-      "w-full rounded-control border border-border-default bg-canvas text-fg-primary",
-      "transition-colors focus:border-accent disabled:cursor-not-allowed disabled:opacity-60",
+      "w-full rounded-control border border-border-default bg-canvas font-sans",
+      "text-ellipsis text-fg-primary transition-colors focus:border-accent",
+      "disabled:cursor-not-allowed disabled:opacity-60",
       sizeClasses[size],
       className,
     ]}

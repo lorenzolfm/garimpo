@@ -52,6 +52,33 @@ pub(super) fn selector(text: &str) -> Result<Vec<crate::scope::Matcher>, crate::
     Ok(found)
 }
 
+pub(super) fn lookback(query: &str) -> std::time::Duration {
+    let ranges = query.split('[').skip(1).filter_map(|rest| {
+        let range = rest.split(']').next()?.trim();
+        crate::scope::promql::duration_ms(range)
+    });
+    ranges.max().map_or_default(std::time::Duration::from_millis)
+}
+
+pub(super) fn reports(query: &str) -> Result<Option<String>, crate::scope::Refused> {
+    let Some(at) = query.find('{') else {
+        return Err(crate::scope::Refused::new("the query selects no stream"));
+    };
+    let mut cursor = crate::scope::lex::Cursor::new(&query[at..])?;
+    let found = matchers(&mut cursor, &QUOTES)?;
+    let kept = crate::scope::without_conditions(&found);
+    let narrows = |matcher: &&crate::scope::Matcher| {
+        matches!(matcher.op, crate::scope::MatchOp::Equal | crate::scope::MatchOp::Regex)
+            && !matcher.value.is_empty()
+    };
+    if !kept.iter().any(narrows) {
+        return Ok(None);
+    }
+    let window = lookback(query).as_secs().max(60);
+    let selector = crate::scope::join(kept, ", ");
+    Ok(Some(format!("sum(count_over_time({{{selector}}} [{window}s]))")))
+}
+
 struct Pipeline<'a> {
     cursor: crate::scope::lex::Cursor<'a>,
     printed: Vec<String>,

@@ -154,15 +154,15 @@ fn designed(htmls: &[&str]) -> crate::serve::analyses_tests::Outcome {
     }))
 }
 
-struct Bench {
-    loops: crate::serve::loops_tests::Bench,
+pub(super) struct Bench {
+    pub(super) loops: crate::serve::loops_tests::Bench,
     loop_id: String,
 }
 
 const TWO: [&str; 2] = ["<h1>R$ 90</h1>", "<main><h1>Pan, R$ 90</h1></main>"];
 
 impl Bench {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let loops = Box::pin(crate::serve::loops_tests::Bench::start()).await;
         let settings = crate::proto::LoopSettings {
             reads: Vec::new(),
@@ -192,17 +192,17 @@ impl Bench {
         (watched, self.loops.get(&self.loop_id).await)
     }
 
-    async fn suggestion(&self) -> String {
+    pub(super) async fn suggestion(&self) -> String {
         let (_, found) = self.design(&FakeBrowser::new(), || designed(&TWO)).await;
         assert_eq!(found.runs[0].state(), crate::proto::AnalysisState::Completed, "{found:?}");
         found.suggestions[0].public_id.clone()
     }
 
-    async fn canvas(&self, id: &str) -> crate::proto::Design {
+    pub(super) async fn canvas(&self, id: &str) -> crate::proto::Design {
         self.loops.detail(id).await.design.unwrap()
     }
 
-    async fn comment(
+    pub(super) async fn comment(
         &self,
         id: &str,
         version: Option<&str>,
@@ -224,7 +224,7 @@ impl Bench {
         self.loops.loops.clone().comment_on_design(request).await.map(|_| ())
     }
 
-    async fn ask_revision(
+    pub(super) async fn ask_revision(
         &self,
         id: &str,
         version: &str,
@@ -238,7 +238,7 @@ impl Bench {
         Ok(revised.into_inner())
     }
 
-    async fn revise(
+    pub(super) async fn revise(
         &self,
         id: &str,
         browser: &FakeBrowser,
@@ -254,7 +254,7 @@ impl Bench {
         watched
     }
 
-    async fn pick(
+    pub(super) async fn pick(
         &self,
         opener: &crate::serve::loops_tests::FakeOpener,
         id: &str,
@@ -266,8 +266,15 @@ impl Bench {
         let body = picked.map_or("Text.", |picked| picked.issue_body.as_str());
         let draft = features::loops::brief::Draft::parse("Price first", body).unwrap();
         let (id, version) = (id.parse().unwrap(), version.map(|id| id.parse().unwrap()));
-        let starting =
-            features::loops::start(self.loops.pool(), Some(opener), id, option, version, &draft);
+        let starting = features::loops::start(
+            self.loops.pool(),
+            Some(opener),
+            id,
+            option,
+            version,
+            &draft,
+            None,
+        );
         database::within(database::Budget::of(2), starting).await.unwrap()
     }
 }

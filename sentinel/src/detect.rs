@@ -102,7 +102,8 @@ pub fn metric(
             runbook: probe.runbook.clone(),
             evidence: crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
                 datasource_uid: probe.datasource_uid.as_str().to_owned(),
-                query: probe.promql.as_str().to_owned(),
+                language: probe.language,
+                query: probe.query.as_str().to_owned(),
                 value: sample.value,
                 comparison: probe.comparison,
                 threshold: probe.threshold,
@@ -120,9 +121,18 @@ pub fn metric(
     findings
 }
 
-fn level_filter(probe: &crate::config::LogProbe) -> String {
+fn line_filter(probe: &crate::config::LogProbe) -> String {
+    let mut filter = String::new();
+    for line in &probe.exclude {
+        filter.push_str("!= \"");
+        filter.push_str(&crate::config::escape_logql(line.as_str()));
+        filter.push_str("\" ");
+    }
     let levels: Vec<&str> = probe.levels.iter().map(crate::config::LogLevel::as_str).collect();
-    format!("| detected_level=~\"{}\"", levels.join("|"))
+    filter.push_str("| detected_level=~\"");
+    filter.push_str(&levels.join("|"));
+    filter.push('"');
+    filter
 }
 
 #[must_use]
@@ -133,7 +143,7 @@ pub fn log_volume_query(probe: &crate::config::LogProbe, baseline: bool) -> Stri
         "sum by ({}) (count_over_time({} {} [{}m]{offset}))",
         probe.subject_label.as_str(),
         probe.selector.as_str(),
-        level_filter(probe),
+        line_filter(probe),
         probe.window_minutes,
     )
 }
@@ -143,7 +153,7 @@ pub fn log_lines_query(probe: &crate::config::LogProbe, label_value: &str) -> St
     format!(
         "{} {}",
         probe.selector.with_label(&probe.subject_label, label_value),
-        level_filter(probe)
+        line_filter(probe)
     )
 }
 
@@ -309,9 +319,9 @@ pub(crate) fn alert_finding(
     include: impl FnOnce(crate::fingerprint::Fingerprint) -> bool,
 ) -> Option<crate::finding::Finding> {
     let min_active = time::Duration::minutes(i64::from(probe.min_active_minutes));
-    let matches =
-        probe.matchers.iter().all(|(name, value)| alert.labels.get(name.as_str()) == Some(value));
-    if !matches || ends_at.unwrap_or(now).min(now) - alert.starts_at < min_active {
+    if !probe.watches(&alert.labels)
+        || ends_at.unwrap_or(now).min(now) - alert.starts_at < min_active
+    {
         return None;
     }
     let subject_value = probe
@@ -427,6 +437,7 @@ pub fn flaky(
         failures: flake.failures,
         attempts: flake.attempts,
         commits: flake.commits,
+        streak: Some(flake.streak),
         runs: flake.runs,
     };
     project_signal(&crate::config::ProbeName::flaky_tests(), project, repo, signal)
@@ -565,7 +576,7 @@ pub fn project_metric(
             spec.probe_name,
             spec.comparison.as_str(),
             crate::config::format_value(spec.threshold),
-            crate::config::format_value(sample.value),
+            crate::config::rounded(sample.value, false),
         );
         findings.push(crate::finding::Finding::from_parts(
             fingerprint,
@@ -577,6 +588,7 @@ pub fn project_metric(
             None,
             crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
                 datasource_uid: spec.datasource_uid.as_str().to_owned(),
+                language: crate::config::QueryLanguage::Promql,
                 query: spec.query.clone(),
                 value: sample.value,
                 comparison: spec.comparison,
@@ -642,7 +654,7 @@ pub fn project_log_metric(
         let title = format!(
             "{} matched {} log events in {}m",
             spec.probe_name,
-            crate::config::format_value(sample.value),
+            crate::config::rounded(sample.value, true),
             window_minutes,
         );
         findings.push(crate::finding::Finding::from_parts(
@@ -779,14 +791,14 @@ pub fn project_mimir_traces(
                 spec.probe_name,
                 spec.comparison.as_str(),
                 crate::config::format_value(spec.threshold),
-                crate::config::format_value(sample.value),
+                crate::config::rounded(sample.value, false),
             ),
             None => format!(
                 "trace metric {} breached {} {} (observed {})",
                 spec.probe_name,
                 spec.comparison.as_str(),
                 crate::config::format_value(spec.threshold),
-                crate::config::format_value(sample.value),
+                crate::config::rounded(sample.value, false),
             ),
         };
         findings.push(crate::finding::Finding::from_parts(

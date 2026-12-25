@@ -41,7 +41,7 @@ const ACTIVE_PROBES_SCAN_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ACTIVE_PROBE
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::project_observability, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_observability)]
 pub struct ProjectObservabilityRow {
     pub project_id: crate::types::ProjectId,
     pub namespace: crate::types::observability::KubernetesNamespace,
@@ -82,7 +82,7 @@ impl ProjectObservabilityRow {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::project_probes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_probes)]
 pub struct ProjectProbeRow {
     pub id: crate::types::ProjectProbeId,
     pub public_id: crate::types::Uuidv7,
@@ -147,7 +147,7 @@ pub struct ActiveProjectProbeRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ProjectRepoRef {
     slug: crate::types::ProjectSlug,
     github_owner: crate::types::GithubLogin,
@@ -157,7 +157,6 @@ struct ProjectRepoRef {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 struct JoinedActiveProbe {
     #[diesel(embed)]
     probe: ProjectProbeRow,
@@ -172,7 +171,6 @@ struct JoinedActiveProbe {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct ProjectProbeWithFeed {
     #[diesel(embed)]
     pub probe: ProjectProbeRow,

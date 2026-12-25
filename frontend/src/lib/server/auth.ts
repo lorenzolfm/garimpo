@@ -589,6 +589,21 @@ export async function signIn(
   return response;
 }
 
+export async function openNoLoginSession(): Promise<string> {
+  const client = admin();
+  const response = await unary(
+    client,
+    client.openNoLoginSession,
+    {},
+    { timeoutMs: ADMIN_TIMEOUT_MS },
+  );
+  invariant(
+    SESSION_TOKEN_PATTERN.test(response.sessionToken),
+    "OpenNoLoginSession must return a base64url session_token",
+  );
+  return response.sessionToken;
+}
+
 export async function signOut(token: string): Promise<void> {
   const client = admin();
   await unary(

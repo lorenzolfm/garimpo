@@ -94,6 +94,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
 | `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
+| `[defaults]` | `pull_request_priority` | No | `"normal"` | Default for `pull_request_priority` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -107,6 +108,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
+| `[[projects]]` | `pull_request_priority` | No | `[defaults]` | `"high"` or `"normal"`. Priority of the pull request runs that people start. See [below](#raise-the-priority-of-pull-requests). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -152,6 +154,36 @@ garimpo ignores any other comment, and edits. A newer push from a bot supersedes
 each pull request has at most one. Turning the setting on also holds the pending bot runs of the
 project. Runs that have started continue. Turning it off doesn't start held runs: start them as
 above, or push again.
+
+### Raise the Priority of Pull Requests
+
+With `pull_request_priority = "high"`, the pull request runs that people start in the project get
+`high` priority, the same as pushes. Use it for a project with short checks that unblock other work.
+
+```toml
+[[projects]]
+repo = "lorenzolfm/homelab"
+pull_request_priority = "high"
+```
+
+- It raises each pull request run that would get `normal` priority: a person's push, a bot's push to
+  a pull request that a person has pushed to, and a held run that a person started.
+- Pull requests that only bots have pushed to, scheduled runs, manual runs and pushes keep their
+  priority. A shadow project's runs do too, even when the key is in `[defaults]`.
+- It applies to runs created, or started from held, after the server reads the new file. Other runs
+  keep the priority they have, also when they run again.
+- The run page says `high priority (project setting)`. In the API and in the MCP tools,
+  `priority_reason` is `project_setting`.
+- Jobs of other projects that have waited for more than an hour still get their turn. See
+  [Lease Order](design/002-slots-and-runs.md#lease-order).
+
+The first server version that accepts this key is the merge of
+[#722](https://github.com/lorenzolfm/garimpo/pull/722). An older server refuses to start on
+a key that it doesn't know. Deploy that version first, and add the key to homelab after.
+
+An older server can't read a run that was raised either. Before you roll back to one, remove the key
+and revert the migration `2026-12-25-060000-0000_pull_request_priority`, which sets those runs to
+`normal`.
 
 ---
 
@@ -327,7 +359,12 @@ project probes, but holds each finding, because it has no GitHub to file on. The
 server's Deployment in `lorenzolfm/homelab`. No CronJob is needed. Start with
 `examples/sentinel-garimpo.toml` for `garimpo`-only probes or `examples/sentinel-homelab.toml`
 to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
-`lune`, `hohoyou`, `despesas`, and fallback `homelab`).
+`lune`, `hohoyou`, `despesas`, `palheiro`, and fallback `homelab`).
+[The design note](design/007-sentinel.md#the-homelab-probes) says what each probe means and what to
+do.
+
+A server refuses to start on a key that it doesn't know. When a new version of the example uses a
+new key, such as `logql` or `exclude`, deploy the server first and copy the file to homelab after.
 
 ### Required Environment and Credentials (SealedSecret)
 
@@ -369,9 +406,11 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
 
 - **Stop it:** `garimpo admin sentinel pause --reason <text>` stops sweeps, suggestions, filing and
   queued writes. `garimpo admin sentinel resume` starts them again. The inbox shows the pause.
-- **See what waits:** the inbox at `/sentinel`, or `garimpo admin sentinel status` and `list`.
+- **See what waits:** the inbox at `/inbox`, or `garimpo admin sentinel status` and `list`. The last
+  sweep, its plan and the budgets are at `/inbox/checks`.
 - **Limit it:** the `max_suggestions_*` budgets in `sentinel.toml` cap suggestions per hour and per
-  day, over all repositories and for each one.
+  day, over all repositories and for each one. Critical findings are counted apart, so less urgent
+  ones can't use up their share.
 - **Watch it:** import [the dashboard](dashboards/sentinel.json). The
   [metrics](observability.md#domain-ci-queue-worker-and-github-metrics) start with
   `garimpo_sentinel_`.
@@ -405,13 +444,17 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
    move, together. The worker and the analyst move only when their inputs changed since the commit
    homelab pins for them. Homelab's `image_deploy.py` mirrors the worker pin from
-   `apps/garimpo/worker.yaml` to the observer in `apps/github-runner/app.yaml` in the same commit.
-   The observer must match the worker's commit and digest whenever present.
+   `apps/garimpo/worker.yaml` to the observer in `apps/garimpo/nix-daemon.yaml` in the same commit
+   (`apps/github-runner/app.yaml` until lorenzolfm/homelab#2158). The observer must match the
+   worker's commit and digest whenever present.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
-4. Reads homelab again, opens the pull request and waits for its merge.
-5. Reads homelab once more. If an older deploy landed on top, it deploys once more.
+4. Uploads the packages `garimpo`, `web` and `garimpo-worker` to the
+   [public cache](#the-public-cache). If that fails, it says so in its log and deploys anyway.
+5. Reads homelab again and has `image_deploy.py` push the pins to homelab's `main`. If `main` refuses
+   the push, that script merges a pull request instead.
+6. Reads homelab once more. If an older deploy landed on top, it deploys once more.
 
 | homelab pins | The step |
 | --- | --- |
@@ -421,10 +464,12 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 | Anything else: an unrelated commit, pins that disagree, a missing pin or one without a digest | Fails and changes nothing |
 
 If the pins disagree, make them agree in homelab, then rerun the step. It also fails before the pull
-request if a secret is missing or an upload fails.
+request if a secret is missing or an image upload fails.
 
-The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only) and `HOMELAB_REPO_TOKEN`
-(Contents and Pull requests on homelab), on the project's Secrets tab, for `refs/heads/main`.
+The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only), `HOMELAB_REPO_TOKEN`
+(Contents and Pull requests on homelab), `HOMELAB_DEPLOY_KEY` (homelab's write deploy key, which only
+`image_deploy.py` gets) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo` only), on the
+project's Secrets tab, for `refs/heads/main`.
 
 ### The deploy restarts garimpo
 
@@ -458,7 +503,7 @@ build parallelism. So a deploy takes as long as what the push changed takes to b
 | The push changes | The deploy builds |
 | --- | --- |
 | Only `frontend/` | The web app, then the four image archives. It compiles no Rust |
-| Rust sources, migrations, `proto/` or `.env` | The server, the analyst and the static worker, then the image archives. Also the web app if `proto/` changed |
+| Rust sources, migrations, `proto/` or `.env` | The server, the analyst, the static worker and the public cache's worker, then the image archives. Also the web app if `proto/` changed |
 | `Cargo.toml` or `Cargo.lock` | The dependencies too, before the three binaries |
 | Only docs, `ci.toml` or workflows | The four image archives |
 
@@ -467,6 +512,19 @@ its environment. The binaries don't: the server reads its commit from `GARIMPO_C
 starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit
 or with `frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
 start. A build of no commit, like a local one, sets `none`, as `.env` does.
+
+### The public cache
+
+[garimpo.cachix.org](https://garimpo.cachix.org) lets people install garimpo on `x86_64-linux`
+without compiling it, as [the quick start](quickstart.md) says. garimpo's own CI doesn't use it.
+
+- Cachix signs what it gets. Whoever has `CACHIX_AUTH_TOKEN` can put programs on every machine that
+  trusts the cache, so only the deploy worker gets it. If it leaks, revoke it in Cachix first.
+- Only this step uploads. A commit that it skips because a newer one is ready is never in the cache,
+  and neither is a deploy from GitHub Actions.
+- The free plan has 5 GB, about a week of pushes at 40 MB each. When it is full, Cachix deletes what
+  nobody used for the longest time. The last three versions of each package are pinned and stay.
+- The deploy worker compiles `garimpo-worker` twice: static for the image, and dynamic for the cache.
 
 ### The fuzz and mutants images
 

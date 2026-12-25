@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { failureCauseDescription } from "$lib/failures";
+  import { enhance } from "$app/forms";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate, goto, invalidate } from "$app/navigation";
@@ -16,7 +18,7 @@
     TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import { runStateLabel, runTriggerLabel } from "$lib/labels";
+  import { failureCauseLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     RUN_TRIGGERS,
     buildRunsUrl,
@@ -37,13 +39,14 @@
     type RunStateFilter,
     type RunsFilters,
   } from "$lib/runs";
-  import type { PageData } from "./$types";
+  import { SvelteSet } from "svelte/reactivity";
+  import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
   const SHADOW_MODE_HINT =
     "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
     "projects.";
-  const HELD_RUN_HINT = "A bot pushed this commit, so the run waits for a person to ask for it.";
+  const BOT_PRS_HELD_HINT = "Bot pull requests are held until an operator releases them manually.";
 
   const runColumns: DataTableColumns = [
     { label: "run" },
@@ -54,8 +57,10 @@
     { label: "commit" },
     { label: "trigger" },
     { label: "created" },
+    { label: "held" },
     { label: "waited" },
     { label: "ran" },
+    { label: "actions", align: "right" },
   ];
 
   const STATE_PRESETS: readonly { label: string; value: RunStateFilter | null }[] = [
@@ -69,7 +74,7 @@
     { label: "Cancelled", value: "cancelled" },
   ];
 
-  let { data }: { data: PageData } = $props();
+  let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let now = $state(new Date());
   let paused = $state(false);
@@ -78,7 +83,11 @@
   let loadOlderError = $state<string | null>(null);
   let filterError = $state<string | null>(null);
   let applyingFilters = $state(false);
+  const releasingRunIds = new SvelteSet<string>();
+  let dismissedForm = $state.raw<ActionData>(null);
   let sentinel: HTMLElement | undefined = $state();
+
+  const activeForm = $derived(form === dismissedForm ? null : form);
 
   const projectFilter = $derived(data.filters.projectId ?? data.unknownProjectSlug ?? null);
   const stateFilter = $derived(data.filters.state ?? null);
@@ -259,6 +268,20 @@
   });
 </script>
 
+{#snippet dismissButton(label: string)}
+  <Button
+    type="button"
+    variant="secondary"
+    size="sm"
+    aria-label={label}
+    onclick={() => {
+      dismissedForm = form;
+    }}
+  >
+    Dismiss
+  </Button>
+{/snippet}
+
 <div class="space-y-6">
   <PageHeader title="Runs">
     {#if data.unknownProjectSlug}
@@ -326,7 +349,7 @@
         label="Project"
         aria-label="Filter by project"
         size="sm"
-        class="min-h-9 font-mono"
+        class="min-h-9"
         bind:value={projectInput}
         disabled={applyingFilters}
         onchange={(event) => void applyFilters({ projectId: event.currentTarget.value || null })}
@@ -346,7 +369,7 @@
         label="Trigger"
         aria-label="Filter by trigger"
         size="sm"
-        class="min-h-9 font-mono"
+        class="min-h-9"
         bind:value={triggerInput}
         disabled={applyingFilters}
         onchange={(event) =>
@@ -449,6 +472,36 @@
     <AlertBanner tone="error">{filterError}</AlertBanner>
   {/if}
 
+  {#if activeForm?.release}
+    {@const release = activeForm.release}
+    {@const startedRunId = release.kind === "released" ? release.runId : release.startedRunId}
+    <AlertBanner tone="ok">
+      {#if release.kind === "released"}
+        Released held run
+        <span class="font-mono tabular-nums">#{release.runId}</span>.
+      {:else}
+        A new run started for the same commit, because this run was no longer held:
+        <span class="font-mono tabular-nums">#{release.runId}</span>.
+      {/if}
+      <a
+        href={`/runs/${encodeURIComponent(startedRunId)}`}
+        class="ml-1.5 font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
+      >
+        View run #{startedRunId}
+      </a>
+      {#snippet action()}
+        {@render dismissButton("Dismiss release confirmation")}
+      {/snippet}
+    </AlertBanner>
+  {:else if activeForm?.problem}
+    <AlertBanner tone="error">
+      {activeForm.problem}
+      {#snippet action()}
+        {@render dismissButton("Dismiss release error")}
+      {/snippet}
+    </AlertBanner>
+  {/if}
+
   {#if data.unknownProjectSlug}
     <AlertBanner tone="warning">
       Project '{data.unknownProjectSlug}' not found.
@@ -502,6 +555,14 @@
               size="sm"
               live={false}
             />
+            {#if run.failureCause}
+              <span
+                class="mt-1 block text-xs text-fg-secondary"
+                title={failureCauseDescription(run.failureCause)}
+              >
+                {failureCauseLabel(run.failureCause)}
+              </span>
+            {/if}
           </td>
           <td class="px-4 py-3">
             {#if run.priority !== null}
@@ -529,6 +590,15 @@
                          px-1.5 py-0.5 font-mono text-[10px] uppercase text-status-info-text"
                 >
                   shadow
+                </span>
+              {/if}
+              {#if run.state === "held" && project?.holdBotPullRequests}
+                <span
+                  title={BOT_PRS_HELD_HINT}
+                  class="rounded-control border border-border-default bg-surface-elevated
+                         px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary"
+                >
+                  Bot PRs held
                 </span>
               {/if}
             </span>
@@ -591,28 +661,49 @@
           <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
             <Timestamp iso={run.createdAt} />
           </td>
+          <td
+            class={[
+              "px-4 py-3 font-mono text-xs tabular-nums",
+              run.state === "held" ? "text-status-warning-text" : "text-fg-secondary",
+            ]}
+          >
+            {formatRunSeconds(times?.held)}
+          </td>
           <td class="px-4 py-3 font-mono text-xs tabular-nums text-fg-secondary">
-            {#if run.state === "held"}
-              <div class="whitespace-nowrap">held {formatRunSeconds(times?.held)}</div>
-              <a
-                href={`/runs/${run.id}`}
-                title={HELD_RUN_HINT}
-                class="mt-0.5 inline-block whitespace-nowrap font-sans text-xs text-accent
-                       underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
-              >
-                Needs release →
-              </a>
-            {:else if times !== null && times.held > 0}
-              <div class="whitespace-nowrap">{formatRunSeconds(times.waiting)}</div>
-              <div class="whitespace-nowrap text-[11px] text-fg-muted">
-                held {formatRunSeconds(times.held)}
-              </div>
-            {:else}
-              {formatRunSeconds(times?.waiting)}
-            {/if}
+            {run.state === "held" ? "—" : formatRunSeconds(times?.waiting)}
           </td>
           <td class="px-4 py-3 font-mono text-xs tabular-nums text-fg-secondary">
             {run.state === "held" ? "—" : formatRunSeconds(times?.running)}
+          </td>
+          <td class="px-4 py-3 text-right whitespace-nowrap">
+            {#if run.state === "held"}
+              <form
+                method="POST"
+                action="?/release"
+                class="inline-flex"
+                use:enhance={() => {
+                  releasingRunIds.add(run.id);
+                  dismissedForm = form;
+                  return async ({ update }) => {
+                    try {
+                      await update();
+                    } finally {
+                      releasingRunIds.delete(run.id);
+                    }
+                  };
+                }}
+              >
+                <HiddenInput name="runId" value={run.id} />
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={releasingRunIds.has(run.id)}
+                >
+                  {releasingRunIds.has(run.id) ? "Starting…" : "Run now"}
+                </Button>
+              </form>
+            {/if}
           </td>
         </tr>
       {/each}

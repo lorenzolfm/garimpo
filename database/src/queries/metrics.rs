@@ -112,13 +112,13 @@ impl OverdueJobLeases {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ProjectSlugRow {
     slug: crate::types::ProjectSlug,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct JobStateCountRow {
     #[diesel(select_expression = crate::schema::projects::slug)]
     #[diesel(select_expression_type = crate::schema::projects::slug)]
@@ -131,7 +131,7 @@ struct JobStateCountRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerStatusCountRow {
     status: crate::types::WorkerStatus,
     #[diesel(select_expression = diesel::dsl::count_star())]
@@ -142,7 +142,7 @@ struct WorkerStatusCountRow {
 type MinLeaseExpiresAt = diesel::helper_types::min<crate::schema::jobs::lease_expires_at>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct OverdueJobLeasesRow {
     #[diesel(select_expression = diesel::dsl::count_star())]
     #[diesel(select_expression_type = diesel::dsl::count_star)]
@@ -153,14 +153,14 @@ struct OverdueJobLeasesRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerIdNameRow {
     id: crate::types::WorkerId,
     name: crate::types::WorkerName,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerBlockedCiSlotsRow {
     name: crate::types::WorkerName,
     status: crate::types::WorkerStatus,
@@ -169,7 +169,7 @@ struct WorkerBlockedCiSlotsRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerHeadroomMetricRow {
     id: crate::types::WorkerId,
     name: crate::types::WorkerName,
@@ -183,7 +183,7 @@ struct WorkerHeadroomMetricRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct RunProjectSlugRow {
     id: crate::types::RunId,
     #[diesel(embed)]
@@ -241,7 +241,7 @@ pub async fn count_jobs_by_state(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct RunStateCount {
     #[diesel(select_expression = crate::schema::projects::slug)]
     #[diesel(select_expression_type = crate::schema::projects::slug)]

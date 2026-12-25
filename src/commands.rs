@@ -1833,6 +1833,23 @@ where
     result
 }
 
+const LOCK_TIMEOUT_ATTEMPTS_MAX: u16 = 5;
+
+async fn retry_lock_timeouts<T>(
+    transaction: impl AsyncFn() -> Result<T, database::Error>,
+) -> Result<T, database::Error> {
+    database::within(database::Budget::of(LOCK_TIMEOUT_ATTEMPTS_MAX), async {
+        for _ in 1..LOCK_TIMEOUT_ATTEMPTS_MAX {
+            match transaction().await {
+                Err(error) if error.is_lock_timeout() => {},
+                ended => return ended,
+            }
+        }
+        transaction().await
+    })
+    .await
+}
+
 async fn ensure_no_pending_migrations(sessions: &database_runtime::Sessions) -> Result<(), String> {
     let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
     if !pending.is_empty() {
@@ -2022,9 +2039,12 @@ async fn worker_list(
         let owner = worker
             .owner_budget
             .map_or_else(String::new, |applies| format!("\t{} budget", applies.as_str()));
+        let limit = worker.budget_limit.map_or_else(String::new, |limit| {
+            format!("\tbudget limit {}", budget_limit_text(limit))
+        });
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}",
+            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}{limit}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),
@@ -2036,6 +2056,10 @@ async fn worker_list(
         .map_err(|error| format!("admin worker list: {error}"))?;
     }
     out.flush().map_err(|error| format!("admin worker list: {error}"))
+}
+
+fn budget_limit_text(limit: database::queries::ci_workers::WorkerBudgetLimit) -> String {
+    format!("{}m/{}MiB", limit.cores_millicores_u32(), limit.memory_mib_u32())
 }
 
 pub(crate) async fn admin_worker_revoke(
@@ -2057,10 +2081,9 @@ async fn worker_revoke(
 ) -> Result<(), String> {
     ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::ci_workers::revoke_worker_by_name(&pool, machine),
-    )
+    let outcome = retry_lock_timeouts(async || {
+        features::ci_workers::revoke_worker_by_name(&pool, machine).await
+    })
     .await
     .map_err(|error| format!("admin worker revoke: {error}"))?;
     match outcome {
@@ -2097,10 +2120,9 @@ async fn worker_update(
 ) -> Result<(), String> {
     ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::ci_workers::update_worker_by_name(&pool, &args.machine, &args.patch),
-    )
+    let outcome = retry_lock_timeouts(async || {
+        features::ci_workers::update_worker_by_name(&pool, &args.machine, &args.patch).await
+    })
     .await
     .map_err(|error| format!("admin worker update: {error}"))?;
     match outcome {
@@ -2131,7 +2153,7 @@ async fn worker_update(
             writeln!(
                 out,
                 "updated worker {} (id {}, status={}, paused={}, fallback={}, max_concurrency={}, \
-                 scheduling={}, labels={}, accepts={})",
+                 scheduling={}, budget_limit={}, labels={}, accepts={})",
                 worker.name.as_str(),
                 *worker.id,
                 worker.lifecycle.status().as_str(),
@@ -2139,6 +2161,7 @@ async fn worker_update(
                 worker.fallback,
                 worker.max_concurrency.get(),
                 scheduling,
+                worker.budget_limit.map_or_else(|| "undeclared".to_owned(), budget_limit_text),
                 labels.join(","),
                 worker.code_rule,
             )
@@ -2436,8 +2459,10 @@ async fn run_admin_sentinel(
                 std::sync::Arc::new(config),
                 fingerprint,
                 features::sentinel::suggestions::FilingRequest::WhateverWaits,
+                None,
             );
-            let outcome = database::within(budget, filing).await.map_err(|error| failed(&error))?;
+            let outcome =
+                Box::pin(database::within(budget, filing)).await.map_err(|error| failed(&error))?;
             sentinel_filed_text(&outcome).map_err(|reason| failed(&reason))?
         },
     };
@@ -2457,13 +2482,16 @@ fn sentinel_status_text(status: &features::sentinel::suggestions::Status) -> Str
     };
     format!(
         "{}last sweep: {}\nlast sweep of the slow signals: {}\nwaiting suggestions: {}\n\
-         suggested in the last hour: {}\nsuggested in the last day: {}\n",
+         suggested in the last hour: {}\nsuggested in the last day: {}\n\
+         critical in the last hour: {}\ncritical in the last day: {}\n",
         sentinel_pause_text(&status.control),
         at(status.control.swept_at),
         at(status.control.slow_swept_at),
         status.waiting,
-        status.suggested_last_hour,
-        status.suggested_last_day,
+        status.suggested_last_hour.all,
+        status.suggested_last_day.all,
+        status.suggested_last_hour.critical,
+        status.suggested_last_day.critical,
     )
 }
 
@@ -2498,6 +2526,9 @@ fn sentinel_filed_text(
         },
         features::sentinel::FileIssueOutcome::SuggestionChanged(_) => {
             Err("the suggestion no longer fits the finding, so it was withdrawn")
+        },
+        features::sentinel::FileIssueOutcome::StartedElsewhere(_) => {
+            Err(features::inbox::problem::STARTED)
         },
         features::sentinel::FileIssueOutcome::CorruptEvidence(_) => {
             Err("the finding's stored evidence is invalid")
@@ -3181,6 +3212,85 @@ mod tests {
         client.execute(restore, &[&previous]).await.unwrap();
         client.execute(restore, &[&newest]).await.unwrap();
         crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_update_and_revoke_wait_out_four_lock_timeouts_and_no_more() {
+        let (_test_database, database, sessions, client) = setup().await;
+        client
+            .batch_execute(
+                "INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at,
+                     expires_at, consumed_at)
+                 VALUES ('any_run', decode(repeat('aa', 32), 'hex'), '{}', now(),
+                     now() + interval '1 hour', now());
+                 INSERT INTO workers (code_rule, name, paired_from_token_id, token_sha256, status,
+                     os, arch, cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs,
+                     cap_podman, cap_docker, labels, max_concurrency, paused, accepting_work,
+                     created_at, last_heartbeat_at)
+                 SELECT 'any_run', 'builder-1', id, decode(repeat('bb', 32), 'hex'), 'online',
+                     'linux', 'x86_64', 4, 8192, 16384, true, true, false, false, '{}', 1, false,
+                     true, now(), now()
+                   FROM pairing_tokens;
+                 CREATE SEQUENCE attempts;
+                 CREATE FUNCTION time_out() RETURNS trigger LANGUAGE plpgsql AS $body$
+                 BEGIN
+                   IF nextval('attempts') <= TG_ARGV[0]::bigint THEN
+                     RAISE EXCEPTION 'canceling statement due to lock timeout'
+                       USING ERRCODE = '55P03';
+                   END IF;
+                   RETURN NEW;
+                 END $body$;",
+            )
+            .await
+            .unwrap();
+        let time_out_first = async |timeouts: u16| {
+            let trigger = format!(
+                "ALTER SEQUENCE attempts RESTART;
+                 CREATE OR REPLACE TRIGGER time_out BEFORE UPDATE ON workers FOR EACH ROW
+                   EXECUTE FUNCTION time_out({timeouts});"
+            );
+            client.batch_execute(&trigger).await.unwrap();
+        };
+        let attempts = async || -> i64 {
+            client.query_one("SELECT last_value FROM attempts", &[]).await.unwrap().get(0)
+        };
+        let machine: database::types::WorkerName = "builder-1".parse().unwrap();
+        let args = crate::commands::WorkerUpdateArgs {
+            machine: machine.clone(),
+            patch: database::queries::ci_workers::WorkerUpdate {
+                paused: Some(true),
+                ..database::queries::ci_workers::WorkerUpdate::default()
+            },
+        };
+        let update = async || {
+            let mut out = Writes(Vec::new());
+            crate::commands::worker_update(&database, &sessions, &args, &mut out)
+                .await
+                .map(|()| String::from_utf8(out.0.concat()).unwrap())
+        };
+        let revoke = async || {
+            let mut out = Writes(Vec::new());
+            crate::commands::worker_revoke(&database, &sessions, &machine, &mut out)
+                .await
+                .map(|()| String::from_utf8(out.0.concat()).unwrap())
+        };
+
+        time_out_first(5).await;
+        let refused = update().await.unwrap_err();
+        assert_eq!(refused, "admin worker update: canceling statement due to lock timeout");
+        assert_eq!(attempts().await, 5);
+        time_out_first(5).await;
+        let refused = revoke().await.unwrap_err();
+        assert_eq!(refused, "admin worker revoke: canceling statement due to lock timeout");
+        assert_eq!(attempts().await, 5);
+
+        time_out_first(4).await;
+        let updated = update().await.unwrap();
+        assert!(updated.starts_with("updated worker builder-1 "), "{updated}");
+        assert!(updated.contains("paused=true"), "{updated}");
+        time_out_first(4).await;
+        let revoked = revoke().await.unwrap();
+        assert!(revoked.starts_with("revoked worker builder-1 "), "{revoked}");
     }
 
     #[tokio::test]
@@ -4361,7 +4471,7 @@ mod tests {
         assert!(
             updated_text.contains(
                 "status=draining, paused=true, fallback=true, max_concurrency=4, \
-                 scheduling=fixed_slots, labels=workstation,nix"
+                 scheduling=fixed_slots, budget_limit=undeclared, labels=workstation,nix"
             ),
             "{updated_text}"
         );

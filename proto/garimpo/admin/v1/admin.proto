@@ -19,6 +19,7 @@ service AdminService {
   rpc RemovePasskey(RemovePasskeyRequest) returns (RemovePasskeyResponse);
   rpc BeginPasskeySignIn(BeginPasskeySignInRequest) returns (BeginPasskeySignInResponse);
   rpc FinishPasskeySignIn(FinishPasskeySignInRequest) returns (FinishPasskeySignInResponse);
+  rpc OpenNoLoginSession(OpenNoLoginSessionRequest) returns (OpenNoLoginSessionResponse);
   rpc BeginPasskeyStepUp(BeginPasskeyStepUpRequest) returns (BeginPasskeyStepUpResponse);
   rpc VerifyStepUp(VerifyStepUpRequest) returns (VerifyStepUpResponse);
   rpc GrantPermission(GrantPermissionRequest) returns (GrantPermissionResponse);
@@ -41,6 +42,12 @@ message SignInRequest {
 message SignInResponse {
   string session_token = 1;
   bool password_must_change = 2;
+}
+
+message OpenNoLoginSessionRequest {}
+
+message OpenNoLoginSessionResponse {
+  string session_token = 1;
 }
 
 message SignOutRequest {}

@@ -31,7 +31,7 @@
     starterCiTemplate,
     type StarterCiTemplateId,
   } from "$lib/projects";
-  import { shortSha, stateTone } from "$lib/runs";
+  import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -303,6 +303,10 @@
     </AlertBanner>
   {/if}
 
+  {#if !data.problem && data.heldRunsProblem}
+    <AlertBanner tone="warning">Could not count held runs: {data.heldRunsProblem}</AlertBanner>
+  {/if}
+
   {#if invisibleDeclared.length > 0}
     <AlertBanner
       tone="error"
@@ -422,6 +426,24 @@
                     <span title={SHADOW_MODE_HINT} class="inline-flex">
                       <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
                     </span>
+                  {/if}
+                  {#if project.holdBotPullRequests}
+                    <span
+                      title="Bot pull requests are held until an operator releases them manually."
+                      class="inline-flex"
+                    >
+                      <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
+                    </span>
+                  {/if}
+                  {#if project.heldRuns && project.heldRuns.count > 0}
+                    {@const heldCount = heldRunCountLabel(project.heldRuns)}
+                    {@const heldLabel = `${heldCount} held ${heldCount === "1" ? "run" : "runs"}`}
+                    <a
+                      href={`/runs?project=${encodeURIComponent(project.slug)}&state=held`}
+                      class="inline-flex rounded-full transition-opacity hover:opacity-85"
+                    >
+                      <StatusBadge tone="warning" label={heldLabel} size="sm" live={false} />
+                    </a>
                   {/if}
                 </div>
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">

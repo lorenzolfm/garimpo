@@ -276,7 +276,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let listed_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 13);
 
     let cipher = seal::testing::cipher();
     let features::projects::UpsertProjectOutcome::Upserted(project_enabled) = database::within(
@@ -806,6 +806,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         "list_fuzz_targets_and_runs",
         "list_mutation_runs",
         "list_insights",
+        "list_inbox",
     ] {
         let over_limit = call_tool(&router, &token, tool, serde_json::json!({ "limit": 51 })).await;
         assert_eq!(
@@ -1124,7 +1125,7 @@ async fn schedule_create_slot_booking_conflict_cancellation_and_audit_attributio
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let writer_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 23);
 
     let project = upsert_test_project(&pool, "garimpo", 301, true).await;
     let disabled = upsert_test_project(&pool, "archived", 302, false).await;

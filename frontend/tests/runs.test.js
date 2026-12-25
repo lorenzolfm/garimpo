@@ -246,7 +246,7 @@ describe("runs helpers", () => {
 
   it("formats compact priority badges and ranks", () => {
     const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
-      runsLib.runPriorityBadge({ priority, trigger: "manual" });
+      runsLib.runPriorityBadge({ priority, priorityReason: null });
     assert.deepEqual(badge("high"), { tone: "warning", label: "High", title: "high priority" });
     assert.deepEqual(badge("normal"), {
       tone: "neutral",
@@ -418,6 +418,7 @@ describe("runs list page", () => {
       actor: "lorenzolfm",
       state: "failed",
       priority: "normal",
+      priorityReason: "default",
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: "2026-12-13T10:00:02.000Z",
@@ -432,6 +433,7 @@ describe("runs list page", () => {
       actor: "lorenzolfm",
       state: "succeeded",
       priority: "normal",
+      priorityReason: "default",
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:00:01.000Z",
@@ -484,6 +486,178 @@ describe("runs list page", () => {
     assert.match(body, /Load older runs/);
     assert.match(body, /#142/);
     assert.doesNotMatch(body, /#141/);
+  });
+
+  it("renders held duration, Bot PRs held pill, inline Run now button, and release banner", () => {
+    const heldRun = {
+      id: "4821",
+      projectId: "1",
+      trigger: "pull_request",
+      priority: "low",
+      priorityReason: "bot_sender",
+      prSenderIsBot: true,
+      refName: "refs/heads/renovate/rust-1.88",
+      headSha: "a4f91c2000000000000000000000000000000000",
+      actor: "renovate[bot]",
+      state: "held",
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 2530,
+        waitingSeconds: 0,
+        runningSeconds: 0,
+        stateSince: null,
+        releasedAt: null,
+      },
+    };
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [heldRun, sampleRuns[1]],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate", holdBotPullRequests: true },
+            2: { slug: "elo", mode: "gate", holdBotPullRequests: false },
+          },
+          projects: [
+            { id: "2", slug: "elo" },
+            { id: "1", slug: "garimpo" },
+          ],
+          filters: {
+            projectId: null,
+            state: "held",
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "done" },
+          problem: null,
+        },
+        form: { release: { kind: "started_another", runId: "4820", startedRunId: "4822" } },
+      },
+    });
+    assert.match(body, />held</);
+    assert.match(body, />actions</);
+    assert.match(body, /42m 10s/);
+    assert.match(body, /Bot PRs held/);
+    assert.match(body, /action="\?\/release"/);
+    assert.match(body, /name="runId" value="4821"/);
+    assert.match(body, /Run now/);
+    assert.match(body, /was no longer held:[\s\S]*?#4820[\s\S]*?View run #4822/);
+    assert.match(body, /href="\/runs\/4822"/);
+    assert.equal((body.match(/Run now/g) ?? []).length, 1);
+  });
+
+  it("releases a held run inline on /runs and returns 409 on conflict", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { RunState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const run = {
+      id: 4820n,
+      projectId: 7n,
+      refName: "refs/pull/12/head",
+      headSha: "b".repeat(40),
+      state: RunState.HELD,
+    };
+    let startedRunId = run.id;
+    const respond =
+      (/** @type {() => unknown} */ make) =>
+      (/** @type {unknown[]} */ ...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, make());
+      };
+    t.mock.method(
+      control(),
+      "getRun",
+      respond(() => ({ run })),
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      respond(() => ({ projects: [{ id: 7n, slug: "garimpo", defaultLabels: [] }] })),
+    );
+    const triggerRpc = t.mock.method(
+      control(),
+      "triggerRun",
+      respond(() => ({ run: { id: startedRunId } })),
+    );
+    const submit = (/** @type {string} */ body) =>
+      actions.release({
+        request: new Request("http://localhost/runs?/release", {
+          method: "POST",
+          body: new URLSearchParams(body),
+        }),
+      });
+
+    assert.equal((await submit("runId=bad")).status, 400);
+    assert.equal(triggerRpc.mock.callCount(), 0);
+
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "released", runId: "4820" },
+    });
+    startedRunId = 4822n;
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "started_another", runId: "4820", startedRunId: "4822" },
+    });
+    assert.equal(triggerRpc.mock.callCount(), 2);
+
+    run.state = RunState.RUNNING;
+    const conflict = await submit("runId=4820");
+    assert.equal(conflict.status, 409);
+    assert.equal(triggerRpc.mock.callCount(), 2);
+  });
+
+  it("counts held runs past the recent runs and keeps those when the count fails", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Run, RunPriority, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const makeRun = (/** @type {number} */ id, /** @type {number} */ state) =>
+      Run.create({
+        id: BigInt(id),
+        projectId: 7n,
+        version: 1n,
+        priority: RunPriority.LOW,
+        triggerEvent: RunTriggerEvent.PULL_REQUEST,
+        refName: "refs/pull/12/head",
+        headSha: "b".repeat(40),
+        actor: "renovate[bot]",
+        state,
+      });
+    let heldFails = false;
+    t.mock.method(control(), "listRuns", (/** @type {any[]} */ ...args) => {
+      const reply = args.at(-1);
+      if (args[0].state !== RunState.HELD) {
+        reply(null, { runs: [makeRun(100, RunState.SUCCEEDED)] });
+      } else if (heldFails) {
+        reply(new Error("held listing failed"));
+      } else {
+        const runs = Array.from({ length: 20 }, (_, index) => makeRun(50 - index, RunState.HELD));
+        reply(null, { runs });
+      }
+    });
+    const visit = () =>
+      load({
+        parent: async () => ({ project: { id: "7", publicId: "", slug: "garimpo" } }),
+        url: new URL("http://localhost/projects/garimpo"),
+      });
+
+    const counted = await visit();
+    assert.deepEqual(counted.heldRuns, { count: 20, hasMore: false });
+    assert.equal(counted.heldRunsProblem, null);
+
+    heldFails = true;
+    const failed = await visit();
+    assert.equal(failed.heldRuns, null);
+    assert.ok(failed.heldRunsProblem);
+    assert.equal(failed.runsProblem, null);
+    assert.equal(failed.recentRuns.length, 1);
   });
 
   it("renders a clear empty state when active metadata filters match zero runs", () => {
@@ -596,7 +770,7 @@ describe("runs list page", () => {
     );
   });
 
-  it("renders held duration, release link, and em-dash ran time for held runs", () => {
+  it("renders held duration, em-dash waited/ran times, and inline release action", () => {
     const heldRun = {
       id: "1842",
       projectId: "1",
@@ -606,6 +780,7 @@ describe("runs list page", () => {
       actor: "dependabot[bot]",
       state: "held",
       priority: "low",
+      priorityReason: "bot_sender",
       prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
@@ -628,6 +803,7 @@ describe("runs list page", () => {
       actor: "dependabot[bot]",
       state: "succeeded",
       priority: "normal",
+      priorityReason: "started_by_person",
       prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
@@ -647,7 +823,7 @@ describe("runs list page", () => {
         data: {
           pageTitle: "Runs",
           runs: [heldRun, releasedRun],
-          projectSummaries: { 1: { slug: "acme/api", mode: "gate" } },
+          projectSummaries: { 1: { slug: "acme/api", mode: "gate", holdBotPullRequests: true } },
           projects: [{ id: "1", slug: "acme/api" }],
           filters: {
             projectId: null,
@@ -671,26 +847,22 @@ describe("runs list page", () => {
     assert.ok(releasedRow, "expected previously held row #1841");
 
     const heldCells = heldRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
-    assert.equal(heldCells.length, 10);
-    assert.match(heldCells[8], /held 14m/);
-    assert.match(
-      heldCells[8],
-      new RegExp(
-        '<a[^>]*href="/runs/1842"[^>]*' +
-          'title="A bot pushed this commit, so the run waits for a person to ask for it\\."[^>]*>' +
-          "[\\s\\S]*?Needs release →[\\s\\S]*?</a>",
-      ),
-    );
-    assert.doesNotMatch(heldCells[8], /\b0s\b/);
+    assert.equal(heldCells.length, 12);
+    assert.match(heldCells[8], /14m/);
     assert.match(heldCells[9], /—/);
     assert.doesNotMatch(heldCells[9], /\b0s\b/);
+    assert.match(heldCells[10], /—/);
+    assert.doesNotMatch(heldCells[10], /\b0s\b/);
+    assert.match(heldCells[11], /action="\?\/release"/);
+    assert.match(heldCells[11], /name="runId" value="1842"/);
+    assert.match(heldCells[11], /Run now/);
 
     const releasedCells = releasedRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
-    assert.equal(releasedCells.length, 10);
-    assert.match(releasedCells[8], /12s/);
-    assert.match(releasedCells[8], /held 5m/);
-    assert.doesNotMatch(releasedCells[8], /Needs release/);
-    assert.match(releasedCells[9], /2m 51s/);
+    assert.equal(releasedCells.length, 12);
+    assert.match(releasedCells[8], /5m/);
+    assert.match(releasedCells[9], /12s/);
+    assert.match(releasedCells[10], /2m 51s/);
+    assert.doesNotMatch(releasedCells[11], /Run now/);
   });
 
   it("renders priority column badges, tooltips, bot indicator, and null fallback", () => {
@@ -704,6 +876,16 @@ describe("runs list page", () => {
               id: "418",
               trigger: "push",
               priority: "high",
+              priorityReason: "push",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "417",
+              trigger: "pull_request",
+              priority: "high",
+              priorityReason: "project_setting",
+              prSenderIsBot: false,
               state: "pending",
             },
             {
@@ -711,6 +893,7 @@ describe("runs list page", () => {
               id: "416",
               trigger: "pull_request",
               priority: "normal",
+              priorityReason: "human_sender",
               prSenderIsBot: false,
               state: "pending",
             },
@@ -719,6 +902,7 @@ describe("runs list page", () => {
               id: "415",
               trigger: "pull_request",
               priority: "low",
+              priorityReason: "bot_sender",
               prSenderIsBot: true,
               actor: "dependabot[bot]",
               state: "pending",
@@ -754,6 +938,7 @@ describe("runs list page", () => {
 
     assert.match(body, /<th[^>]*>[\s\S]*?priority[\s\S]*?<\/th>/);
     assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
+    assert.match(body, /title="high priority \(project setting\)"[^>]*>[\s\S]*?High/);
     assert.match(body, /title="normal priority \(human sender\)"[^>]*>[\s\S]*?Normal/);
     assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
     assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
@@ -766,6 +951,7 @@ describe("run detail page", () => {
     projectId: "1",
     trigger: "push",
     priority: "high",
+    priorityReason: /** @type {const} */ ("push"),
     refName: "refs/heads/main",
     headSha: "a1b2c3d4e5f60000000000000000000000000000",
     actor: "lorenzolfm",
@@ -820,32 +1006,24 @@ describe("run detail page", () => {
     assert.doesNotMatch(page("pending"), /action="\?\/release"/);
   });
 
-  it("explains pull request priority using sender type and earlier human pushes", () => {
+  it("says what decided the priority, and nothing when the server gave no reason", () => {
     const label = (
-      /** @type {boolean | undefined} */ prSenderIsBot,
-      /** @type {boolean | undefined} */ prPriorHumanPush = undefined,
-    ) =>
-      runsLib.runPriorityLabel({
-        ...baseRun,
-        trigger: "pull_request",
-        priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
-        prSenderIsBot,
-        prPriorHumanPush,
-      });
-    assert.equal(label(false), "normal priority (human sender)");
-    assert.equal(label(true, true), "normal priority (earlier push by a person)");
-    assert.equal(label(undefined, true), "normal priority (earlier push by a person)");
-    assert.equal(label(true), "low priority (bot sender)");
-    assert.equal(label(undefined), "low priority (sender type unavailable)");
+      /** @type {import("../src/lib/runs").RunPriority} */ priority,
+      /** @type {import("../src/lib/runs").RunPriorityReason | null} */ priorityReason,
+    ) => runsLib.runPriorityLabel({ ...baseRun, priority, priorityReason });
+    assert.equal(label("high", "push"), "high priority (push)");
+    assert.equal(label("high", "project_setting"), "high priority (project setting)");
+    assert.equal(label("normal", "human_sender"), "normal priority (human sender)");
     assert.equal(
-      runsLib.runPriorityLabel({
-        ...baseRun,
-        trigger: "pull_request",
-        priority: "normal",
-        prSenderIsBot: true,
-      }),
-      "normal priority (started by a person)",
+      label("normal", "earlier_human_push"),
+      "normal priority (earlier push by a person)",
     );
+    assert.equal(label("normal", "started_by_person"), "normal priority (started by a person)");
+    assert.equal(label("low", "bot_sender"), "low priority (bot sender)");
+    assert.equal(label("low", "sender_type_unavailable"), "low priority (sender type unavailable)");
+    assert.equal(label("low", "bot_actor"), "low priority");
+    assert.equal(label("normal", "default"), "normal priority");
+    assert.equal(label("normal", null), "normal priority");
 
     const { body } = render(runDetailPage, {
       props: {
@@ -856,9 +1034,9 @@ describe("run detail page", () => {
             id: "143",
             trigger: "pull_request",
             actor: "example-bot[bot]",
-            priority: "normal",
+            priority: "high",
+            priorityReason: "project_setting",
             prSenderIsBot: true,
-            prPriorHumanPush: true,
           },
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
           workerNames: {},
@@ -868,7 +1046,7 @@ describe("run detail page", () => {
         },
       },
     });
-    assert.match(body, /normal priority \(earlier push by a person\)/);
+    assert.match(body, /high priority \(project setting\)/);
   });
 
   it("renders worker names, rerun action, escaped markdown summary, and log toolbar", () => {
@@ -1051,6 +1229,7 @@ describe("run detail page", () => {
       headSha: "a".repeat(40),
       actor: "lorenzolfm",
       state: RunState.RUNNING,
+      failureCause: 0,
     };
     const protoJob = {
       id: 10n,
@@ -1058,6 +1237,7 @@ describe("run detail page", () => {
       name: "build-worker",
       kind: JobKind.STEP,
       state: JobState.QUEUED,
+      failureCause: 0,
       attempt: 1,
       maxAttempts: 2,
       dependsOn: [],
@@ -1221,6 +1401,7 @@ describe("run detail page", () => {
       headSha: "a".repeat(40),
       actor: "lorenzolfm",
       state: RunState.CANCELLED,
+      failureCause: 0,
       cancelReason: RunCancelReason.SUPERSEDED,
       version: 1n,
       priority: RunPriority.NORMAL,

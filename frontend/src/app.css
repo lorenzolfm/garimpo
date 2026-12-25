@@ -1,58 +1,58 @@
 @import "tailwindcss";
 
 @theme {
-  --color-canvas: #090a0d;
-  --color-surface: #111318;
-  --color-surface-header: #0d0f14;
-  --color-surface-elevated: #151820;
-  --color-surface-subtle: rgb(255 255 255 / 0.03);
-  --color-surface-overlay: rgb(9 10 13 / 0.78);
+  --color-canvas: light-dark(#f6f7f9, #090a0d);
+  --color-surface: light-dark(#ffffff, #111318);
+  --color-surface-header: light-dark(#ffffff, #0d0f14);
+  --color-surface-elevated: light-dark(#eceef2, #151820);
+  --color-surface-subtle: light-dark(rgb(9 10 13 / 0.03), rgb(255 255 255 / 0.03));
+  --color-surface-overlay: light-dark(rgb(9 10 13 / 0.45), rgb(9 10 13 / 0.78));
 
-  --color-border-subtle: rgb(255 255 255 / 0.07);
-  --color-border-default: rgb(255 255 255 / 0.1);
-  --color-border-strong: rgb(255 255 255 / 0.16);
+  --color-border-subtle: light-dark(rgb(9 10 13 / 0.1), rgb(255 255 255 / 0.07));
+  --color-border-default: light-dark(rgb(9 10 13 / 0.16), rgb(255 255 255 / 0.1));
+  --color-border-strong: light-dark(rgb(9 10 13 / 0.3), rgb(255 255 255 / 0.16));
 
-  --color-fg-primary: #f4f5f7;
-  --color-fg-secondary: var(--color-zinc-400);
-  --color-fg-muted: #8b909d;
+  --color-fg-primary: light-dark(#16181d, #f4f5f7);
+  --color-fg-secondary: light-dark(#4a4d57, #a1a1aa);
+  --color-fg-muted: light-dark(#5a5f6b, #8b909d);
 
-  --color-accent: var(--color-amber-400);
-  --color-accent-hover: var(--color-amber-300);
+  --color-accent: light-dark(var(--color-amber-800), var(--color-amber-400));
+  --color-accent-hover: light-dark(var(--color-amber-900), var(--color-amber-300));
 
-  --color-status-ok-bg: rgb(6 78 59 / 0.35);
-  --color-status-ok-border: rgb(16 185 129 / 0.25);
-  --color-status-ok-dot: var(--color-emerald-400);
-  --color-status-ok-text: var(--color-emerald-200);
+  --color-status-ok-bg: light-dark(var(--color-emerald-50), rgb(6 78 59 / 0.35));
+  --color-status-ok-border: light-dark(var(--color-emerald-300), rgb(16 185 129 / 0.25));
+  --color-status-ok-dot: light-dark(var(--color-emerald-700), var(--color-emerald-400));
+  --color-status-ok-text: light-dark(var(--color-emerald-800), var(--color-emerald-200));
 
-  --color-status-error-bg: rgb(76 5 25 / 0.35);
-  --color-status-error-border: rgb(244 63 94 / 0.25);
-  --color-status-error-dot: var(--color-rose-400);
-  --color-status-error-text: var(--color-rose-200);
+  --color-status-error-bg: light-dark(var(--color-rose-50), rgb(76 5 25 / 0.35));
+  --color-status-error-border: light-dark(var(--color-rose-300), rgb(244 63 94 / 0.25));
+  --color-status-error-dot: light-dark(var(--color-rose-700), var(--color-rose-400));
+  --color-status-error-text: light-dark(var(--color-rose-800), var(--color-rose-200));
 
-  --color-status-warning-bg: rgb(120 53 15 / 0.35);
-  --color-status-warning-border: rgb(245 158 11 / 0.25);
-  --color-status-warning-dot: var(--color-amber-400);
-  --color-status-warning-text: var(--color-amber-200);
+  --color-status-warning-bg: light-dark(var(--color-amber-50), rgb(120 53 15 / 0.35));
+  --color-status-warning-border: light-dark(var(--color-amber-300), rgb(245 158 11 / 0.25));
+  --color-status-warning-dot: light-dark(var(--color-amber-700), var(--color-amber-400));
+  --color-status-warning-text: light-dark(var(--color-amber-800), var(--color-amber-200));
 
-  --color-status-missed-bg: rgb(154 52 18 / 0.35);
-  --color-status-missed-border: rgb(251 146 60 / 0.35);
-  --color-status-missed-dot: var(--color-orange-400);
-  --color-status-missed-text: var(--color-orange-200);
+  --color-status-missed-bg: light-dark(var(--color-orange-50), rgb(154 52 18 / 0.35));
+  --color-status-missed-border: light-dark(var(--color-orange-300), rgb(251 146 60 / 0.35));
+  --color-status-missed-dot: light-dark(var(--color-orange-700), var(--color-orange-400));
+  --color-status-missed-text: light-dark(var(--color-orange-800), var(--color-orange-200));
 
-  --color-status-info-bg: rgb(12 74 110 / 0.35);
-  --color-status-info-border: rgb(14 165 233 / 0.25);
-  --color-status-info-dot: var(--color-sky-400);
-  --color-status-info-text: var(--color-sky-200);
+  --color-status-info-bg: light-dark(var(--color-sky-50), rgb(12 74 110 / 0.35));
+  --color-status-info-border: light-dark(var(--color-sky-300), rgb(14 165 233 / 0.25));
+  --color-status-info-dot: light-dark(var(--color-sky-700), var(--color-sky-400));
+  --color-status-info-text: light-dark(var(--color-sky-800), var(--color-sky-200));
 
-  --color-status-neutral-bg: rgb(255 255 255 / 0.04);
-  --color-status-neutral-border: rgb(255 255 255 / 0.1);
-  --color-status-neutral-dot: var(--color-zinc-400);
-  --color-status-neutral-text: var(--color-zinc-300);
+  --color-status-neutral-bg: light-dark(rgb(9 10 13 / 0.04), rgb(255 255 255 / 0.04));
+  --color-status-neutral-border: light-dark(rgb(9 10 13 / 0.16), rgb(255 255 255 / 0.1));
+  --color-status-neutral-dot: light-dark(var(--color-zinc-600), var(--color-zinc-400));
+  --color-status-neutral-text: light-dark(var(--color-zinc-700), var(--color-zinc-300));
 
-  --color-category-bg: rgb(139 92 246 / 0.15);
-  --color-category-border: rgb(167 139 250 / 0.4);
-  --color-category-dot: var(--color-violet-400);
-  --color-category-text: var(--color-violet-200);
+  --color-category-bg: light-dark(var(--color-violet-50), rgb(139 92 246 / 0.15));
+  --color-category-border: light-dark(var(--color-violet-300), rgb(167 139 250 / 0.4));
+  --color-category-dot: light-dark(var(--color-violet-700), var(--color-violet-400));
+  --color-category-text: light-dark(var(--color-violet-800), var(--color-violet-200));
 
   --radius-control: 0.375rem;
   --radius-card: 1rem;
@@ -60,7 +60,7 @@
 
 @layer base {
   :root {
-    color-scheme: dark;
+    color-scheme: light dark;
   }
 
   :focus-visible {
@@ -90,11 +90,21 @@
 
 @utility surface-card {
   background:
-    linear-gradient(180deg, rgb(255 255 255 / 0.03) 0%, rgb(255 255 255 / 0.01) 100%),
+    linear-gradient(
+      180deg,
+      light-dark(transparent, rgb(255 255 255 / 0.03)) 0%,
+      light-dark(transparent, rgb(255 255 255 / 0.01)) 100%
+    ),
     var(--color-surface);
   box-shadow:
-    inset 0 1px 0 0 rgb(255 255 255 / 0.06),
-    0 12px 32px -12px rgb(0 0 0 / 0.65);
+    inset 0 1px 0 0 light-dark(transparent, rgb(255 255 255 / 0.06)),
+    0 12px 32px -12px light-dark(rgb(9 10 13 / 0.18), rgb(0 0 0 / 0.65));
+}
+
+/* For content whose own colors only suit a dark background, such as ANSI logs. */
+@utility always-dark {
+  color-scheme: dark;
+  color: var(--color-fg-primary);
 }
 
 .dag-critical-edge {
@@ -103,6 +113,33 @@
 
 .dag-failure-edge {
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--color-status-error-dot) 40%, transparent));
+}
+
+/*
+ * A chevron in place of the browser's arrow on a native <select>. The browser ignores the padding
+ * when it places its own. The value is the space before the text and after the chevron, whose two
+ * halves overlap by a pixel at the tip. Forced colors remove the gradients, so the browser's arrow
+ * comes back there.
+ */
+@utility select-chevron-* {
+  --chevron-inset: --spacing(--value(number));
+  --chevron-half: 5px;
+  --chevron-stroke:
+    transparent calc(50% - 0.9px), currentColor calc(50% - 0.5px) calc(50% + 0.5px),
+    transparent calc(50% + 0.9px);
+  appearance: none;
+  padding-inline: var(--chevron-inset) calc(2 * (var(--chevron-inset) + var(--chevron-half)));
+  background-image:
+    linear-gradient(45deg, var(--chevron-stroke)), linear-gradient(-45deg, var(--chevron-stroke));
+  background-position:
+    right calc(var(--chevron-inset) + var(--chevron-half) - 1px) center,
+    right var(--chevron-inset) center;
+  background-size: var(--chevron-half) var(--chevron-half);
+  background-repeat: no-repeat;
+
+  @media (forced-colors: active) {
+    appearance: auto;
+  }
 }
 
 @utility no-scrollbar {

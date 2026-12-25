@@ -48,7 +48,8 @@ impl Audience {
         }
     }
 
-    fn clean(self, text: &str) -> String {
+    #[must_use]
+    pub fn clean(self, text: &str) -> String {
         let without_secrets = crate::redact::redact_lines(text);
         match self {
             Self::Private => without_secrets,
@@ -143,7 +144,7 @@ pub fn regression_comment_with_explanation(
     finish(body, "")
 }
 
-fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> String {
+pub(crate) fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> String {
     let at = when(context.now);
     if context.audience == Audience::PublicUnclaimed {
         return format!(
@@ -188,10 +189,11 @@ fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> Str
             crate::finding::TestSignal::Failures { runs, .. } => {
                 format!("At {at}, the last {} runs of {subject} had all failed.", runs.len())
             },
-            crate::finding::TestSignal::Flaky { failures, attempts, .. } => format!(
+            crate::finding::TestSignal::Flaky { failures, attempts, streak, .. } => format!(
                 "At {at}, a test or check of {subject} had failed {failures} of {attempts} times \
-                 in {} days without a reason in the code.",
+                 in {} days without a reason in the code.{}",
                 crate::flaky::WINDOW.whole_days(),
+                since_last_failure(*streak),
             ),
         },
         crate::finding::Evidence::Digest(digest) => {
@@ -199,6 +201,18 @@ fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> Str
         },
     };
     format!("{text}\n")
+}
+
+pub(crate) fn since_last_failure(streak: Option<crate::flaky::Streak>) -> String {
+    let Some(crate::flaky::Streak { last_failed_at, passes }) = streak else {
+        return String::new();
+    };
+    let since = match passes {
+        0 => "hasn't passed since".to_owned(),
+        1 => "has passed once since".to_owned(),
+        _ => format!("has passed {passes} times since"),
+    };
+    format!(" It last failed at {}, and {since}.", when(last_failed_at))
 }
 
 fn details(
@@ -223,7 +237,7 @@ fn details(
     out
 }
 
-const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
+pub(crate) const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
     match &finding.evidence {
         crate::finding::Evidence::Metric(_) => {
             "Something changed at about the time the value crossed the threshold: a deploy, a \
@@ -273,7 +287,7 @@ const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
     }
 }
 
-const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
+pub(crate) const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
     match &finding.evidence {
         crate::finding::Evidence::Metric(_) => {
             "Find when the value crossed the threshold and undo or fix what changed then. If the \
@@ -310,7 +324,8 @@ const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
     }
 }
 
-fn public_title(finding: &crate::finding::Finding, audience: Audience) -> String {
+#[must_use]
+pub fn public_title(finding: &crate::finding::Finding, audience: Audience) -> String {
     match audience {
         Audience::Private | Audience::Public => {
             crate::finding::one_line(&audience.clean(&title(finding)), TITLE_MAX_CHARS)
@@ -540,6 +555,23 @@ fn table_code(text: &str) -> String {
     format!("{fence}{pad}{escaped}{pad}{fence}")
 }
 
+#[must_use]
+pub fn ending(
+    finding: &crate::finding::Finding,
+    garimpo_url: Option<&crate::config::GarimpoUrl>,
+    has_marker: bool,
+) -> String {
+    let link = link_to(finding, garimpo_url)
+        .map_or_else(String::new, |link| format!("[{}]({}).", link.label, link.url));
+    let marker = if has_marker {
+        format!("\n{}\n", crate::ledger::marker(finding.fingerprint, &finding.probe))
+    } else {
+        String::new()
+    };
+    let link = if link.is_empty() { link } else { format!("\n{link}\n") };
+    format!("{link}{}{marker}", footer(finding))
+}
+
 fn footer(finding: &crate::finding::Finding) -> String {
     format!("{FOOTER} Fingerprint {}.</sub>\n", code(&finding.fingerprint.to_string()))
 }
@@ -611,7 +643,7 @@ fn metric_evidence(metric: &crate::finding::MetricEvidence) -> String {
         metric.comparison.as_str(),
         code(&crate::config::format_value(metric.threshold)),
     );
-    out.push_str(&fenced(&metric.query, "promql"));
+    out.push_str(&fenced(&metric.query, metric.language.as_str()));
     out.push_str(&label_list(&metric.labels));
     out
 }
@@ -738,18 +770,24 @@ fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
         },
         Audience::PublicUnclaimed => Vec::new(),
     };
-    if let Some(garimpo) = context.garimpo_url {
-        items.push(Link {
-            label: "Open the finding in garimpo".to_owned(),
-            url: format!("{}/sentinel/{}", garimpo.as_str(), finding.fingerprint),
-        });
-    }
+    items.extend(link_to(finding, context.garimpo_url));
     if items.is_empty() {
         return String::new();
     }
     let lines: Vec<String> =
         items.into_iter().map(|link| format!("- [{}]({})", link.label, link.url)).collect();
     format!("\n#### Look closer\n\n{}\n", lines.join("\n"))
+}
+
+pub(crate) fn link_to(
+    finding: &crate::finding::Finding,
+    garimpo_url: Option<&crate::config::GarimpoUrl>,
+) -> Option<Link> {
+    let garimpo = garimpo_url?;
+    Some(Link {
+        label: "Open the finding in garimpo".to_owned(),
+        url: format!("{}/inbox/finding/{}", garimpo.as_str(), finding.fingerprint),
+    })
 }
 
 pub(crate) fn is_safe_url(url: &str) -> bool {
@@ -775,15 +813,43 @@ pub fn explore_url(
     from: time::OffsetDateTime,
     to: time::OffsetDateTime,
 ) -> String {
+    let query = serde_json::json!({
+        "refId": "A",
+        "expr": expr,
+        "datasource": { "uid": datasource_uid },
+    });
+    explore(grafana, datasource_uid, &query, from, to)
+}
+
+#[must_use]
+pub fn explore_traces_url(
+    grafana: &crate::config::GrafanaUrl,
+    datasource_uid: &str,
+    traceql: &str,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> String {
+    let query = serde_json::json!({
+        "refId": "A",
+        "queryType": "traceql",
+        "query": traceql,
+        "datasource": { "type": "tempo", "uid": datasource_uid },
+    });
+    explore(grafana, datasource_uid, &query, from, to)
+}
+
+fn explore(
+    grafana: &crate::config::GrafanaUrl,
+    datasource_uid: &str,
+    query: &serde_json::Value,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> String {
     let millis = |at: time::OffsetDateTime| (at.unix_timestamp_nanos() / 1_000_000).to_string();
     let panes = serde_json::json!({
         "sentinel": {
             "datasource": datasource_uid,
-            "queries": [{
-                "refId": "A",
-                "expr": expr,
-                "datasource": { "uid": datasource_uid },
-            }],
+            "queries": [query],
             "range": { "from": millis(from), "to": millis(to) },
         }
     });
@@ -945,7 +1011,7 @@ pub fn percent(ratio: f64) -> String {
     format!("{:.0}%", ratio * 100.0)
 }
 
-fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -> String {
+pub(crate) fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -> String {
     let card = &digest.scorecard;
     let total = &card.total;
     let precision = total.precision().map_or_else(
@@ -1016,7 +1082,7 @@ fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -> String {
     if let Some(garimpo) = context.garimpo_url {
         out.push_str("\nAccept or reject the changes in [garimpo](");
         out.push_str(garimpo.as_str());
-        out.push_str("/sentinel/learning).\n");
+        out.push_str("/inbox/checks#learning).\n");
     }
     out
 }

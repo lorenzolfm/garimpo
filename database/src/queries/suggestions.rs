@@ -28,7 +28,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestions)]
 pub struct Suggestion {
     pub id: crate::types::SuggestionId,
     pub public_id: crate::types::Uuidv7,
@@ -57,7 +57,6 @@ pub struct Suggestion {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct Listed {
     #[diesel(embed)]
     pub suggestion: Suggestion,
@@ -78,7 +77,7 @@ pub struct Listed {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestion_options, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestion_options)]
 pub struct SuggestedOption {
     pub title: crate::types::insights::InsightTitle,
     pub summary: crate::types::analyses::AnalystProse,
@@ -87,12 +86,14 @@ pub struct SuggestedOption {
     pub risk: crate::types::analyses::AnalystProse,
     pub risk_level: crate::types::loops::SuggestionLevel,
     pub brief: crate::types::loops::LoopText,
+    pub impact_level: Option<crate::types::loops::SuggestionLevel>,
+    pub scope_level: Option<crate::types::loops::SuggestionLevel>,
 }
 
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestion_signals, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestion_signals)]
 pub struct SignalEvidence {
     pub note: crate::types::analyses::AnalystProse,
     pub result_id: crate::types::Uuidv7,
@@ -105,12 +106,12 @@ pub struct SignalEvidence {
     pub cited_value: f64,
     pub observed_value: f64,
     pub points_json: serde_json::Value,
+    pub goal: Option<crate::types::fixes::MetricGoal>,
 }
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct RunEvidence {
     #[diesel(select_expression = crate::schema::suggestion_runs::note)]
     pub note: crate::types::analyses::AnalystProse,
@@ -137,7 +138,7 @@ pub struct RunEvidence {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestion_events, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestion_events)]
 pub struct Event {
     pub state: crate::types::loops::SuggestionState,
     pub at: time::OffsetDateTime,
@@ -247,6 +248,8 @@ pub async fn insert(
                 crate::schema::suggestion_options::risk.eq(&option.risk),
                 crate::schema::suggestion_options::risk_level.eq(option.risk_level),
                 crate::schema::suggestion_options::brief.eq(&option.brief),
+                crate::schema::suggestion_options::impact_level.eq(option.impact_level),
+                crate::schema::suggestion_options::scope_level.eq(option.scope_level),
             )
         })
         .collect();
@@ -274,6 +277,7 @@ pub async fn insert(
                     crate::schema::suggestion_signals::cited_value.eq(cited.cited_value),
                     crate::schema::suggestion_signals::observed_value.eq(cited.observed_value),
                     crate::schema::suggestion_signals::points_json.eq(&cited.points_json),
+                    crate::schema::suggestion_signals::goal.eq(cited.goal),
                 )
             })
             .collect();
@@ -353,7 +357,7 @@ pub async fn list_in(
     states: &[crate::types::loops::SuggestionState],
     limit: std::num::NonZeroU16,
 ) -> Result<crate::Page<Listed>, crate::Error> {
-    assert!(limit.get() <= LISTED_MAX);
+    assert!(limit <= crate::queries::inbox::ACTIVE_MAX);
     crate::schema::suggestions::table
         .inner_join(
             crate::schema::loops::table
@@ -398,23 +402,6 @@ pub async fn list_tracked(
     query.load_page(connection, const { nonzero(TRACKED_AT_ONCE_MAX) }).await
 }
 
-pub async fn count_by_state(
-    connection: &mut crate::ReadConnection<'_>,
-) -> Result<Vec<(crate::types::loops::SuggestionState, u32)>, crate::Error> {
-    let mut counts = Vec::with_capacity(crate::types::loops::SuggestionState::ALL.len());
-    for state in crate::types::loops::SuggestionState::ALL {
-        let count: i64 = crate::schema::suggestions::table
-            .filter(crate::schema::suggestions::state.eq(*state))
-            .count()
-            .load_one(connection)
-            .await?;
-        let count =
-            u32::try_from(count).unwrap_or_else(|_| unreachable!("a count of {count} suggestions"));
-        counts.push((*state, count));
-    }
-    Ok(counts)
-}
-
 pub async fn get_by_id(
     connection: &mut crate::ReadConnection<'_>,
     id: crate::types::SuggestionId,
@@ -441,6 +428,25 @@ async fn listed(
                 .on(crate::schema::projects::id.eq(crate::schema::suggestions::project_id)),
         )
         .filter(crate::schema::suggestions::public_id.eq(public_id))
+        .select(Listed::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn listed_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::SuggestionId,
+) -> Result<Option<Listed>, crate::Error> {
+    crate::schema::suggestions::table
+        .inner_join(
+            crate::schema::loops::table
+                .on(crate::schema::loops::id.eq(crate::schema::suggestions::loop_id)),
+        )
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::projects::id.eq(crate::schema::suggestions::project_id)),
+        )
+        .filter(crate::schema::suggestions::id.eq(id))
         .select(Listed::as_select())
         .load_at_most_one(connection)
         .await
@@ -765,7 +771,7 @@ pub async fn track(
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct RunRef {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,

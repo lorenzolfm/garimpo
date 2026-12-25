@@ -16,12 +16,13 @@ pub const RUNS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwr
 pub const FAILED_TESTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const DAILY_SIGHTINGS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20_000).unwrap();
 pub const FLAKY_REPOS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_024).unwrap();
+pub const FLAKES_LEFT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const PRUNED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwrap();
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct Step {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub kind: crate::types::sentinel::SentinelActionKind,
@@ -60,7 +61,7 @@ pub async fn steps_since_or_waiting(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_outcomes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_outcomes)]
 pub struct Outcome {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub outcome: crate::types::sentinel::SentinelOutcome,
@@ -85,7 +86,7 @@ pub async fn outcomes_since(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_daily_sightings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_daily_sightings)]
 pub struct DailySightings {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub day: time::Date,
@@ -141,7 +142,7 @@ pub async fn prune_daily_sightings(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_changes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_changes)]
 pub struct Change {
     pub id: crate::types::SentinelChangeId,
     pub key: crate::types::NonEmptyText,
@@ -269,6 +270,36 @@ pub async fn end_snooze(
     .await
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::sentinel_findings)]
+pub struct FlakeLeft {
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub evidence_json: serde_json::Value,
+    pub last_seen: time::OffsetDateTime,
+}
+
+pub async fn flakes_left_since(
+    connection: &mut crate::ReadConnection<'_>,
+    since: time::OffsetDateTime,
+) -> Result<Vec<FlakeLeft>, crate::Error> {
+    let flaky = crate::types::sentinel::SentinelProbeKind::Flaky;
+    let zero = crate::types::NonNegativeInteger::try_from(0)
+        .unwrap_or_else(|_| unreachable!("0 is non-negative"));
+    crate::schema::sentinel_findings::table
+        .filter(crate::schema::sentinel_findings::kind.eq(flaky))
+        .filter(crate::schema::sentinel_findings::absent_sweeps.gt(zero))
+        .filter(crate::schema::sentinel_findings::last_seen.ge(since))
+        .order((
+            crate::schema::sentinel_findings::last_seen.desc(),
+            crate::schema::sentinel_findings::fingerprint.asc(),
+        ))
+        .select(FlakeLeft::as_select())
+        .load_up_to(connection, FLAKES_LEFT_MAX)
+        .await
+}
+
 pub async fn flaky_issue_repos(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<crate::types::sentinel::SentinelRepo>, crate::Error> {
@@ -284,7 +315,7 @@ pub async fn flaky_issue_repos(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::sentinel_control, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_control)]
 struct ScorecardRow {
     scorecard_json: Option<serde_json::Value>,
 }
@@ -312,7 +343,7 @@ pub async fn set_scorecard(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct RunBranch {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,
@@ -336,7 +367,7 @@ pub async fn run_branches(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_failed_tests, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_failed_tests)]
 pub struct FailedTests {
     pub job_id: crate::types::JobId,
     pub attempt: crate::types::NonNegativeSmallint,

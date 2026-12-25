@@ -170,6 +170,15 @@ fn pad_to_fill_a_comment(config: &sentinel::config::Config) -> Result<usize, Str
 }
 
 #[test]
+fn a_query_in_logql_is_shown_as_logql() {
+    let config = sentinel::config::parse(&DISK.replace("promql = ", "logql = ")).unwrap();
+    let finding = metric_finding(&config, 0, &[("host", "db-1"), ("mount", "/var")]).unwrap();
+    let draft = sentinel::render::issue(&finding, config.route_for(finding.subject()), bare());
+    let query = "```logql\nmax by (host, mount) (disk_used_ratio)\n```";
+    assert!(draft.body.contains(query), "{}", draft.body);
+}
+
+#[test]
 fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_marker() {
     let config = sentinel::config::parse(DISK).unwrap();
     let finding = metric_finding(&config, 0, &[("host", "db-1"), ("mount", "/var")]).unwrap();

@@ -1,4 +1,5 @@
 mod learning;
+mod stopped;
 
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -10,11 +11,13 @@ const GRAFANA_DATASOURCES: &str = r#"[
     {"uid":"db","name":"Postgres","type":"grafana-postgresql-datasource"}
 ]"#;
 
+const NO_LOG_LINES: &str = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
+
 #[derive(Debug, Clone)]
-struct RecordedRequest {
-    method: String,
-    target: String,
-    body: String,
+pub(super) struct RecordedRequest {
+    pub(super) method: String,
+    pub(super) target: String,
+    pub(super) body: String,
 }
 
 #[derive(Debug, Clone)]
@@ -31,15 +34,17 @@ struct MockGithubIssue {
 struct MockState {
     alerts_json: String,
     mimir_json: String,
+    loki_json: String,
     tempo_json: String,
     issues: Vec<MockGithubIssue>,
     next_issue_number: u64,
     github_requests: Vec<RecordedRequest>,
     reject_open_status: Option<u16>,
     ops_is_public: bool,
+    github_refuses: bool,
 }
 
-struct MockServers {
+pub(super) struct MockServers {
     grafana_url: String,
     github_url: String,
     state: std::sync::Arc<std::sync::Mutex<MockState>>,
@@ -60,12 +65,14 @@ impl MockServers {
             alerts_json: initial_alerts,
             mimir_json: r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
                 .to_owned(),
+            loki_json: NO_LOG_LINES.to_owned(),
             tempo_json: r#"{"traces":[]}"#.to_owned(),
             issues: Vec::new(),
             next_issue_number: 1,
             github_requests: Vec::new(),
             reject_open_status: None,
             ops_is_public: false,
+            github_refuses: false,
         }));
 
         let grafana_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -86,6 +93,14 @@ impl MockServers {
                         (200_u16, state.lock().unwrap().alerts_json.clone())
                     } else if req.target.contains("/api/datasources/proxy/uid/mimir/api/v1/query") {
                         (200_u16, state.lock().unwrap().mimir_json.clone())
+                    } else if req.target.contains("/uid/loki/loki/api/v1/query?") {
+                        if req.target.contains("offset") {
+                            (200_u16, NO_LOG_LINES.to_owned())
+                        } else {
+                            (200_u16, state.lock().unwrap().loki_json.clone())
+                        }
+                    } else if req.target.contains("/uid/loki/loki/api/v1/query_range?") {
+                        (200_u16, NO_LOG_LINES.replace("vector", "streams"))
                     } else if req.target.contains("/api/datasources/proxy/uid/tempo/api/search") {
                         (200_u16, state.lock().unwrap().tempo_json.clone())
                     } else if req.target == "/api/health" {
@@ -127,12 +142,16 @@ impl MockServers {
         }
     }
 
-    fn set_alerts(&self, alerts_json: String) {
+    pub(super) fn set_alerts(&self, alerts_json: String) {
         self.state.lock().unwrap().alerts_json = alerts_json;
     }
 
     fn set_mimir(&self, mimir_json: String) {
         self.state.lock().unwrap().mimir_json = mimir_json;
+    }
+
+    fn set_loki(&self, loki_json: String) {
+        self.state.lock().unwrap().loki_json = loki_json;
     }
 
     fn set_tempo(&self, tempo_json: String) {
@@ -146,16 +165,20 @@ impl MockServers {
         issue.state_reason = state_reason.map(str::to_owned);
     }
 
-    fn github_requests(&self) -> Vec<RecordedRequest> {
+    pub(super) fn github_requests(&self) -> Vec<RecordedRequest> {
         self.state.lock().unwrap().github_requests.clone()
     }
 
-    fn github_writes(&self) -> Vec<(String, String)> {
+    pub(super) fn github_writes(&self) -> Vec<(String, String)> {
         self.github_requests()
             .into_iter()
             .filter(|request| request.method != "GET")
             .map(|request| (request.method, request.target))
             .collect()
+    }
+
+    pub(super) fn set_github_refuses(&self, refuses: bool) {
+        self.state.lock().unwrap().github_refuses = refuses;
     }
 
     fn set_reject_open_status(&self, status: Option<u16>) {
@@ -166,6 +189,9 @@ impl MockServers {
 fn handle_github(state: &std::sync::Mutex<MockState>, req: &RecordedRequest) -> (u16, String) {
     let mut guard = state.lock().unwrap();
     guard.github_requests.push(req.clone());
+    if guard.github_refuses {
+        return (403, r#"{"message":"no"}"#.to_owned());
+    }
     if req.method == "GET" && req.target == "/user" {
         return (200, r#"{"login":"sentinel-bot"}"#.to_owned());
     }
@@ -282,26 +308,29 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, body: &str)
     stream.shutdown().await.unwrap();
 }
 
-struct SentinelHarness {
+pub(super) struct SentinelHarness {
     router: axum::Router,
-    client: crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
+    pub(super) client:
+        crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
     observability_client: crate::proto::observability_service_client::ObservabilityServiceClient<
         tonic::transport::Channel,
     >,
     data_sources_client: crate::proto::data_sources_service_client::DataSourcesServiceClient<
         tonic::transport::Channel,
     >,
-    mocks: MockServers,
+    pub(super) loops_client:
+        crate::proto::loops_service_client::LoopsServiceClient<tonic::transport::Channel>,
+    pub(super) mocks: MockServers,
     runtime: std::sync::Arc<garimpo::sentinel::service::SentinelRuntime>,
     test_db: database::testing::TestDatabase,
-    pool: database::Pool,
+    pub(super) pool: database::Pool,
     tasks: stop::Tasks,
     drain: Option<stop::Drain>,
     closers: Vec<database_runtime::Closer>,
 }
 
 impl SentinelHarness {
-    async fn start(config_toml: &str, initial_alerts: String) -> Self {
+    pub(super) async fn start(config_toml: &str, initial_alerts: String) -> Self {
         let mocks = MockServers::start(initial_alerts).await;
         let test_db = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
@@ -418,7 +447,10 @@ impl SentinelHarness {
                 channel.clone(),
             );
         let data_sources_client =
-            crate::proto::data_sources_service_client::DataSourcesServiceClient::new(channel);
+            crate::proto::data_sources_service_client::DataSourcesServiceClient::new(
+                channel.clone(),
+            );
+        let loops_client = crate::proto::loops_service_client::LoopsServiceClient::new(channel);
         let pool = public_db.pool();
 
         Self {
@@ -426,6 +458,7 @@ impl SentinelHarness {
             client,
             observability_client,
             data_sources_client,
+            loops_client,
             mocks,
             runtime,
             test_db,
@@ -478,7 +511,7 @@ impl SentinelHarness {
             .unwrap()
     }
 
-    async fn suggestion(
+    pub(super) async fn suggestion(
         &mut self,
         fingerprint: &str,
         kind: crate::proto::SentinelActionKind,
@@ -505,7 +538,7 @@ impl SentinelHarness {
         queued.id
     }
 
-    async fn file(
+    pub(super) async fn file(
         &mut self,
         fingerprint: &str,
         suggestion_digest: Option<String>,
@@ -517,7 +550,7 @@ impl SentinelHarness {
             .map(tonic::Response::into_inner)
     }
 
-    async fn detail(&mut self, fingerprint: &str) -> crate::proto::GetFindingResponse {
+    pub(super) async fn detail(&mut self, fingerprint: &str) -> crate::proto::GetFindingResponse {
         self.client
             .get_finding(crate::proto::GetFindingRequest { fingerprint: fingerprint.to_owned() })
             .await
@@ -525,11 +558,11 @@ impl SentinelHarness {
             .into_inner()
     }
 
-    async fn sweep(&mut self) -> crate::proto::SweepNowResponse {
+    pub(super) async fn sweep(&mut self) -> crate::proto::SweepNowResponse {
         self.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner()
     }
 
-    async fn status(&mut self) -> crate::proto::GetSentinelStatusResponse {
+    pub(super) async fn status(&mut self) -> crate::proto::GetSentinelStatusResponse {
         self.client
             .get_sentinel_status(crate::proto::GetSentinelStatusRequest {})
             .await
@@ -542,17 +575,17 @@ impl SentinelHarness {
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
         let trigger = features::sentinel::Trigger::Schedule;
         let sweep = self.runtime.run_sweep(&self.pool, trigger);
-        Box::pin(database::within(database::Budget::of(6), sweep)).await
+        Box::pin(database::within(database::Budget::of(7), sweep)).await
     }
 
-    async fn sql(&self) -> tokio_postgres::Client {
+    pub(super) async fn sql(&self) -> tokio_postgres::Client {
         let (client, connection) =
             tokio_postgres::connect(self.test_db.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
         client
     }
 
-    async fn wait_for_state(
+    pub(super) async fn wait_for_state(
         &mut self,
         fingerprint: &str,
         expected: crate::proto::SentinelFindingState,
@@ -580,7 +613,7 @@ impl SentinelHarness {
         }
     }
 
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         drop(self.drain.take());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         self.tasks.stop().wait(deadline).await.unwrap();
@@ -591,7 +624,7 @@ impl SentinelHarness {
     }
 }
 
-fn alerts_json(items: &[(&str, &str, &str)]) -> String {
+pub(super) fn alerts_json(items: &[(&str, &str, &str)]) -> String {
     let array: Vec<serde_json::Value> = items
         .iter()
         .map(|(alertname, service, severity)| {
@@ -768,7 +801,7 @@ min_active_minutes = 0
     assert_eq!(held_list.findings.len(), 1);
     assert_eq!(held_list.findings[0].fingerprint, held_fp);
     assert!(
-        held_list.findings[0].hold_reason.as_deref().unwrap().contains("max_suggestions_per_hour")
+        held_list.findings[0].hold_reason.as_deref().unwrap().contains("this hour's suggestions")
     );
 
     let critical_list = harness
@@ -1247,7 +1280,7 @@ min_active_minutes = 0
         if response
             .findings
             .iter()
-            .any(|row| row.hold_reason.as_deref() == Some("max_suggestions_per_day reached"))
+            .any(|row| row.hold_reason.as_deref() == Some("today's suggestions are used up"))
         {
             break;
         }
@@ -1441,7 +1474,7 @@ min_active_minutes = 0
     wait_for_webhook_sql(
         &db,
         "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'Second'
-         AND hold_reason = 'max_suggestions_per_day reached')",
+         AND hold_reason = 'today''s suggestions are used up')",
     )
     .await;
     assert!(
@@ -1761,14 +1794,14 @@ min_active_minutes = 0
     harness.stop().await;
 }
 
-fn with_admin_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
+pub(super) fn with_admin_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     let header = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
     request.metadata_mut().insert("authorization", header);
     request
 }
 
-async fn mint_full_admin_token(pool: &database::Pool) -> String {
+pub(super) async fn mint_full_admin_token(pool: &database::Pool) -> String {
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
     let cipher = seal::testing::cipher();
     let indexes = blind_index::testing::indexes();

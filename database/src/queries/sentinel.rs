@@ -13,7 +13,7 @@ pub const LIST_LIMIT_DEFAULT: u16 = 100;
 pub const LIST_LIMIT_MAX: u16 = 256;
 pub const SIGHTINGS_PER_FINDING_MAX: u16 = 50;
 pub const ACTIONS_PER_FINDING_MAX: u16 = 100;
-pub const SUGGESTIONS_COUNTED_MAX: u16 = 1_024;
+pub const SUGGESTIONS_COUNTED_MAX: u16 = 3_600;
 pub const FINDING_STATES: u16 = 6;
 pub const PROJECTS_MAX: u16 = 1_024;
 
@@ -37,7 +37,7 @@ diesel::infix_operator!(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct SentinelFinding {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub probe: crate::types::sentinel::SentinelProbeName,
@@ -61,9 +61,18 @@ pub struct SentinelFinding {
     pub quiet_notified_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
     pub snoozed_until: Option<time::OffsetDateTime>,
+    pub active_since: time::OffsetDateTime,
+    pub stopped: bool,
+    came_back_at: Vec<Option<time::OffsetDateTime>>,
 }
 
 impl SentinelFinding {
+    #[must_use]
+    pub fn times_it_came_back_since(&self, since: time::OffsetDateTime) -> u32 {
+        let times = self.came_back_at.iter().flatten().filter(|at| **at > since).count();
+        u32::try_from(times).unwrap_or(u32::MAX)
+    }
+
     #[must_use]
     pub fn issue_ref(&self) -> Option<IssueRef> {
         Some(IssueRef {
@@ -86,7 +95,7 @@ impl SentinelFinding {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct TrackedFindingRow {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub probe: crate::types::sentinel::SentinelProbeName,
@@ -104,7 +113,7 @@ pub struct TrackedFindingRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_sightings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_sightings)]
 pub struct SentinelSighting {
     pub id: crate::types::SentinelSightingId,
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
@@ -117,7 +126,7 @@ pub struct SentinelSighting {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct SentinelAction {
     pub id: crate::types::SentinelActionId,
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
@@ -185,6 +194,7 @@ pub struct NewSentinelAction {
     pub reason: Option<crate::types::NonEmptyText>,
     pub issue: Option<IssueRef>,
     pub payload_json: Option<serde_json::Value>,
+    pub grade: Option<crate::types::inbox::InboxGrade>,
     pub explained: bool,
     pub created_at: time::OffsetDateTime,
     pub completed_at: Option<time::OffsetDateTime>,
@@ -211,7 +221,7 @@ pub struct FindingsPage {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 struct FingerprintRow {
     fingerprint: crate::types::sentinel::SentinelFingerprint,
 }
@@ -332,7 +342,7 @@ pub async fn get_finding_for_update(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::sentinel_sightings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_sightings)]
 pub struct LatestSighting {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub id: crate::types::SentinelSightingId,
@@ -385,6 +395,57 @@ pub async fn list_sightings_for_finding(
         .await
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::sentinel_explanations)]
+pub struct StoredExplanation {
+    pub explanation_json: serde_json::Value,
+    pub explained_at: time::OffsetDateTime,
+}
+
+pub async fn explanation_of(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+) -> Result<Option<StoredExplanation>, crate::Error> {
+    crate::schema::sentinel_explanations::table
+        .filter(crate::schema::sentinel_explanations::fingerprint.eq(fingerprint))
+        .select(StoredExplanation::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn replace_explanation(
+    connection: &mut crate::WriteConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+    explanation: Option<&serde_json::Value>,
+) -> Result<(), crate::Error> {
+    let Some(explanation) = explanation else {
+        diesel::delete(
+            crate::schema::sentinel_explanations::table
+                .filter(crate::schema::sentinel_explanations::fingerprint.eq(fingerprint)),
+        )
+        .execute_at_most_one(connection)
+        .await?;
+        return Ok(());
+    };
+    let now = connection.now().get();
+    diesel::insert_into(crate::schema::sentinel_explanations::table)
+        .values((
+            crate::schema::sentinel_explanations::fingerprint.eq(fingerprint),
+            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
+            crate::schema::sentinel_explanations::explained_at.eq(now),
+        ))
+        .on_conflict(crate::schema::sentinel_explanations::fingerprint)
+        .do_update()
+        .set((
+            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
+            crate::schema::sentinel_explanations::explained_at.eq(now),
+        ))
+        .execute_one(connection)
+        .await
+}
+
 pub async fn list_actions_for_finding(
     connection: &mut crate::ReadConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -405,9 +466,12 @@ pub async fn list_actions_for_finding(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct SuggestionMade {
+    pub kind: crate::types::sentinel::SentinelActionKind,
+    pub status: crate::types::sentinel::SentinelActionStatus,
     pub target_repo: Option<crate::types::sentinel::SentinelRepo>,
+    pub grade: Option<crate::types::inbox::InboxGrade>,
     pub created_at: time::OffsetDateTime,
     pub explained_at: Option<time::OffsetDateTime>,
 }
@@ -453,7 +517,7 @@ pub async fn list_waiting_suggestions(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct WaitingKind {
     pub id: crate::types::SentinelActionId,
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
@@ -516,6 +580,7 @@ pub async fn latest_action(
 pub async fn queue_suggestion(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::SentinelActionId,
+    payload: &serde_json::Value,
 ) -> Result<Option<SentinelAction>, crate::Error> {
     diesel::update(
         crate::schema::sentinel_actions::table.filter(
@@ -525,10 +590,11 @@ pub async fn queue_suggestion(
             ),
         ),
     )
-    .set(
+    .set((
         crate::schema::sentinel_actions::status
             .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
-    )
+        crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
+    ))
     .returning(SentinelAction::as_returning())
     .get_at_most_one(connection)
     .await
@@ -591,7 +657,7 @@ pub async fn withdraw_suggestion(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct RepoVisibilityRow {
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
@@ -611,7 +677,7 @@ pub async fn project_visibilities(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_control, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_control)]
 pub struct SentinelControl {
     paused_at: Option<time::OffsetDateTime>,
     pause_reason: Option<crate::types::NonEmptyText>,
@@ -701,7 +767,7 @@ pub async fn record_sweep(
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct FindingStateCount {
     pub state: crate::types::sentinel::SentinelFindingState,
     #[diesel(select_expression = diesel::dsl::count_star())]
@@ -972,25 +1038,33 @@ async fn upsert_finding(
         .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopsAt {
+    pub sweeps_missed: std::num::NonZeroU16,
+    pub last_seen: time::OffsetDateTime,
+}
+
 pub async fn increment_absent_sweeps(
     connection: &mut crate::WriteConnection<'_>,
     seen_fingerprints: &[crate::types::sentinel::SentinelFingerprint],
     failed_probes: &[crate::types::sentinel::SentinelProbeName],
     started_at: time::OffsetDateTime,
+    stops_at: StopsAt,
 ) -> Result<usize, crate::Error> {
     let limit = std::num::NonZeroU16::new(TRACKED_FINDINGS_MAX)
         .unwrap_or_else(|| unreachable!("TRACKED_FINDINGS_MAX is positive"));
-    let active_states = [
-        crate::types::sentinel::SentinelFindingState::Held,
-        crate::types::sentinel::SentinelFindingState::Open,
-        crate::types::sentinel::SentinelFindingState::Quiet,
-    ];
+    let counted: Vec<_> = crate::types::sentinel::SentinelFindingState::ALL
+        .iter()
+        .copied()
+        .filter(|state| state.counts_missed_sweeps())
+        .collect();
     let max_sweeps = crate::types::NonNegativeInteger::try_from(i32::MAX)
         .unwrap_or_else(|_| unreachable!("i32::MAX is non-negative"));
     let rows: Vec<FingerprintRow> = crate::schema::sentinel_findings::table
         .filter(
             crate::schema::sentinel_findings::state
-                .eq_any(active_states)
+                .eq_any(counted)
+                .and(crate::schema::sentinel_findings::stopped.eq(false))
                 .and(crate::schema::sentinel_findings::last_seen.le(started_at))
                 .and(crate::schema::sentinel_findings::absent_sweeps.lt(max_sweeps))
                 .and(crate::schema::sentinel_findings::fingerprint.ne_all(seen_fingerprints))
@@ -1012,12 +1086,19 @@ pub async fn increment_absent_sweeps(
         crate::schema::sentinel_findings::absent_sweeps,
         one.into_sql::<crate::schema::sql_types::NonNegativeInteger>(),
     );
+    let missed_before =
+        crate::types::NonNegativeInteger::try_from(i32::from(stops_at.sweeps_missed.get()) - 1)
+            .unwrap_or_else(|_| unreachable!("one less than a positive number is non-negative"));
+    let stops = crate::schema::sentinel_findings::absent_sweeps
+        .ge(missed_before)
+        .and(crate::schema::sentinel_findings::last_seen.le(stops_at.last_seen));
     let updated = diesel::update(
         crate::schema::sentinel_findings::table
             .filter(crate::schema::sentinel_findings::fingerprint.eq_any(&fingerprints)),
     )
     .set((
         crate::schema::sentinel_findings::absent_sweeps.eq(incremented),
+        crate::schema::sentinel_findings::stopped.eq(stops),
         crate::schema::sentinel_findings::updated_at.eq(connection.now().get()),
     ))
     .execute_at_most(connection, usize::from(TRACKED_FINDINGS_MAX))
@@ -1089,6 +1170,7 @@ pub async fn insert_action(
             crate::schema::sentinel_actions::issue_number.eq(issue_number),
             crate::schema::sentinel_actions::issue_url.eq(issue_url),
             crate::schema::sentinel_actions::payload_json.eq(action.payload_json.as_ref()),
+            crate::schema::sentinel_actions::grade.eq(action.grade),
             crate::schema::sentinel_actions::explained_at
                 .eq(action.explained.then_some(action.created_at)),
             crate::schema::sentinel_actions::error_message.eq(no_error),
@@ -1403,6 +1485,36 @@ pub async fn mute_finding(
     .await
 }
 
+pub async fn unmute_finding(
+    connection: &mut crate::WriteConnection<'_>,
+    muted: &SentinelFinding,
+    until_decided: &crate::types::NonEmptyText,
+) -> Result<Option<SentinelFinding>, crate::Error> {
+    let muted_state = crate::types::sentinel::SentinelFindingState::Muted;
+    let (state, hold_reason) = match (&muted.issue_repo, muted.quiet_notified_at) {
+        (Some(_), Some(_)) => (crate::types::sentinel::SentinelFindingState::Quiet, None),
+        (Some(_), None) => (crate::types::sentinel::SentinelFindingState::Open, None),
+        (None, _) => (crate::types::sentinel::SentinelFindingState::Held, Some(until_decided)),
+    };
+    let notified_at = muted.quiet_notified_at.filter(|_| muted.issue_repo.is_some());
+    diesel::update(
+        crate::schema::sentinel_findings::table
+            .find(&muted.fingerprint)
+            .filter(crate::schema::sentinel_findings::state.eq(muted_state)),
+    )
+    .set((
+        crate::schema::sentinel_findings::state.eq(state),
+        crate::schema::sentinel_findings::mute_reason
+            .eq(Option::<crate::types::NonEmptyText>::None),
+        crate::schema::sentinel_findings::hold_reason.eq(hold_reason),
+        crate::schema::sentinel_findings::quiet_notified_at.eq(notified_at),
+        crate::schema::sentinel_findings::updated_at.eq(connection.now().get()),
+    ))
+    .returning(SentinelFinding::as_returning())
+    .get_at_most_one(connection)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     fn fingerprint(hex: &str) -> crate::types::sentinel::SentinelFingerprint {
@@ -1522,6 +1634,10 @@ mod tests {
                     std::slice::from_ref(&fp_a),
                     std::slice::from_ref(&probe_b),
                     now + time::Duration::minutes(15),
+                    crate::queries::sentinel::StopsAt {
+                        sweeps_missed: std::num::NonZeroU16::MIN,
+                        last_seen: now - time::Duration::SECOND,
+                    },
                 )
                 .await?;
                 assert_eq!(incremented, 1);
@@ -1553,8 +1669,82 @@ mod tests {
         );
         assert_eq!(*finding_a.absent_sweeps, 0);
         assert_eq!(*finding_b.absent_sweeps, 1);
+        assert!(!finding_b.stopped);
         assert_eq!(*finding_c.absent_sweeps, 0);
         assert_eq!(*finding_muted.absent_sweeps, 0);
+    }
+
+    #[tokio::test]
+    async fn a_finding_stops_after_enough_missed_sweeps_and_enough_time_and_can_come_back() {
+        let test_db = crate::testing::test_database().await;
+        let pool = crate::testing::pool(
+            test_db.url(),
+            std::num::NonZeroU16::new(1).unwrap(),
+            crate::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let start = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let after = |minutes| start + time::Duration::minutes(minutes);
+        let fp = fingerprint("0123456789abcdef");
+        let written = pool.write(async |connection| {
+            let seen = |at| crate::queries::sentinel::UpsertObservedFinding {
+                fingerprint: fp.clone(),
+                probe: probe("probe-a"),
+                kind: crate::types::sentinel::SentinelProbeKind::Metric,
+                subject: subject("garimpo"),
+                severity: crate::types::sentinel::SentinelSeverity::Warning,
+                title: title("a queue is long"),
+                state: crate::types::sentinel::SentinelFindingState::Held,
+                issue: None,
+                hold_reason: None,
+                mute_reason: None,
+                runbook: None,
+                evidence_json: serde_json::json!({ "kind": "metric" }),
+                seen_at: at,
+            };
+            crate::queries::sentinel::upsert_observed_finding(connection, &seen(start)).await?;
+            let sweeps_missed = std::num::NonZeroU16::new(2).unwrap();
+            for (minutes, counted, missed, stopped) in [
+                (10, 1, 1, false),
+                (20, 1, 2, false),
+                (59, 1, 3, false),
+                (60, 1, 4, true),
+                (70, 0, 4, true),
+            ] {
+                let swept_at = after(minutes);
+                let stops_at = crate::queries::sentinel::StopsAt {
+                    sweeps_missed,
+                    last_seen: swept_at - time::Duration::HOUR,
+                };
+                let updated = crate::queries::sentinel::increment_absent_sweeps(
+                    connection,
+                    &[],
+                    &[],
+                    swept_at,
+                    stops_at,
+                )
+                .await?;
+                assert_eq!(updated, counted, "{minutes}");
+                let row = crate::queries::sentinel::get_finding(connection, &fp).await?.unwrap();
+                assert_eq!((*row.absent_sweeps, row.stopped), (missed, stopped), "{minutes}");
+            }
+            let row = crate::queries::sentinel::get_finding(connection, &fp).await?;
+            let resolved = crate::queries::sentinel::upsert_resolved_finding(
+                connection,
+                &seen(after(75)),
+                row.as_ref(),
+            )
+            .await?;
+            assert_eq!((*resolved.absent_sweeps, resolved.stopped), (4, true));
+            assert_eq!(resolved.last_seen, after(75));
+            assert_eq!(resolved.times_it_came_back_since(start), 0, "a late end is no comeback");
+            crate::queries::sentinel::upsert_observed_finding(connection, &seen(after(80))).await
+        });
+        let back = crate::within(crate::Budget::of(1), written).await.unwrap();
+        assert_eq!((*back.absent_sweeps, back.stopped), (0, false));
+        assert_eq!(back.active_since, after(80));
+        assert_eq!(back.times_it_came_back_since(after(79)), 1);
+        assert_eq!(back.times_it_came_back_since(after(80)), 0);
     }
 
     #[tokio::test]
@@ -1628,6 +1818,7 @@ mod tests {
                         reason: None,
                         issue: None,
                         payload_json: Some(serde_json::json!({ "op": "open" })),
+                        grade: None,
                         explained: false,
                         created_at: now + time::Duration::seconds(30),
                         completed_at: None,

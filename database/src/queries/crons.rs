@@ -112,7 +112,7 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::CronKey, diesel::pg:
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::crons, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::crons)]
 struct Row {
     key: StoredKey,
     enabled: bool,

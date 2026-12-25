@@ -83,6 +83,7 @@ pub enum PairOutcome {
     NameTaken,
     TooManyLabels,
     DeployBudgetUnsupported,
+    BudgetRefused(String),
 }
 
 #[expect(
@@ -173,6 +174,9 @@ pub async fn pair_worker_with_budget(
         database::queries::ci_workers::PairWorkerOutcome::DeployBudgetUnsupported => {
             PairOutcome::DeployBudgetUnsupported
         },
+        database::queries::ci_workers::PairWorkerOutcome::BudgetRefused(refusal) => {
+            PairOutcome::BudgetRefused(refusal)
+        },
     })
 }
 
@@ -230,13 +234,14 @@ pub async fn heartbeat(
         gate,
         headroom,
         database::queries::ci_workers::WorkerBudgetReport::Unsupported,
+        None,
     )
     .await
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "heartbeat carries worker state, roots, gate, live headroom, and budget capability"
+    reason = "heartbeat carries worker state, roots, gate, headroom, budget capability, and build"
 )]
 pub async fn heartbeat_with_budget(
     pool: &database::Pool,
@@ -249,6 +254,7 @@ pub async fn heartbeat_with_budget(
     gate: Option<database::queries::ci_workers::WorkerGateReport>,
     headroom: Option<database::queries::ci_workers::WorkerHeadroom>,
     budget_report: database::queries::ci_workers::WorkerBudgetReport,
+    build: Option<database::types::WorkerBuild>,
 ) -> Result<
     (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
     database::Error,
@@ -264,6 +270,7 @@ pub async fn heartbeat_with_budget(
             gate.as_ref(),
             headroom.as_ref(),
             budget_report,
+            build.as_ref(),
         )
         .await?;
         if rooted_runs.is_empty()

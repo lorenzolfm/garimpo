@@ -824,7 +824,7 @@ impl Hold {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct ClaimedRow {
     id: MessageId,
     address: AddressText,
@@ -842,7 +842,7 @@ pub struct Claim {
     pub now: time::OffsetDateTime,
     pub messages: Vec<Claimed>,
     pub expired: Vec<Expired>,
-    pub buried: usize,
+    pub buried: Vec<Address>,
     pub released: usize,
     pub purged: usize,
     pub next_due: Option<time::OffsetDateTime>,
@@ -851,7 +851,7 @@ pub struct Claim {
 impl Claim {
     #[must_use]
     pub fn swept_a_full_batch(&self) -> bool {
-        self.buried == usize::from(BURIED_MAX.get())
+        self.buried.len() == usize::from(BURIED_MAX.get())
             || self.released == usize::from(RELEASED_MAX.get())
             || self.expired.len() == usize::from(EXPIRED_MAX.get())
             || self.purged == usize::from(PURGED_MAX.get())
@@ -1027,8 +1027,8 @@ pub async fn claim(
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(last_error),
             ));
-            let expired_rows: Vec<ExpiredRow> = end
-                .returning(ExpiredRow::as_returning())
+            let expired_rows: Vec<EndedRow> = end
+                .returning(EndedRow::as_returning())
                 .get_at_most(connection, EXPIRED_MAX.get())
                 .await?;
             assert_eq!(
@@ -1038,14 +1038,14 @@ pub async fn claim(
                 expired_rows.len(),
                 ids.len()
             );
-            let expired = expired_rows.into_iter().map(|ExpiredRow { id, address }| Expired {
+            let expired = expired_rows.into_iter().map(|EndedRow { id, address }| Expired {
                 id,
                 address: named(id, &address, addresses),
             });
             expired.collect()
         }
     };
-    let buried = {
+    let buried: Vec<_> = {
         let ids: Vec<MessageId> = crate::schema::outbox::table
             .select(crate::schema::outbox::id)
             .filter(live())
@@ -1062,7 +1062,7 @@ pub async fn claim(
             .load_up_to(connection, BURIED_MAX)
             .await?;
         if ids.is_empty() {
-            0
+            Vec::new()
         } else {
             let error = OutboxError::cut(
                 "the claim of its last try lapsed, as its worker died or ran past it",
@@ -1075,9 +1075,21 @@ pub async fn claim(
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(Some(error)),
             ));
-            let updated = bury.execute_at_most(connection, usize::from(BURIED_MAX.get())).await?;
-            assert_eq!(updated, ids.len(), "buried {updated} of {} locked", ids.len());
-            updated
+            let buried_rows: Vec<EndedRow> = bury
+                .returning(EndedRow::as_returning())
+                .get_at_most(connection, BURIED_MAX.get())
+                .await?;
+            assert_eq!(
+                buried_rows.len(),
+                ids.len(),
+                "buried {} of {} locked",
+                buried_rows.len(),
+                ids.len()
+            );
+            let buried = buried_rows
+                .into_iter()
+                .map(|EndedRow { id, address }| named(id, &address, addresses));
+            buried.collect()
         }
     };
     let released = {
@@ -1375,7 +1387,7 @@ pub async fn claim(
     };
     assert!(messages.len() <= requested, "{} claimed of {requested} requested", messages.len());
     assert!(expired.len() <= usize::from(EXPIRED_MAX.get()), "{} expired", expired.len());
-    assert!(buried <= usize::from(BURIED_MAX.get()), "{buried} buried");
+    assert!(buried.len() <= usize::from(BURIED_MAX.get()), "{} buried", buried.len());
     assert!(released <= usize::from(RELEASED_MAX.get()), "{released} released");
     assert!(purged <= usize::from(PURGED_MAX.get()), "{purged} purged");
     if let Some(at) = next_due {
@@ -1428,14 +1440,14 @@ fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct HeldAddress {
     address: AddressText,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
-struct ExpiredRow {
+#[diesel(table_name = crate::schema::outbox)]
+struct EndedRow {
     id: MessageId,
     address: AddressText,
 }
@@ -1724,7 +1736,7 @@ pub struct DeadPage {
 
 #[cfg(feature = "testing")]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct DeadRow {
     id: MessageId,
     address: AddressText,
@@ -1819,7 +1831,7 @@ pub struct Counts {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct AddressCountRow {
     address: AddressText,
     #[diesel(select_expression = diesel::dsl::count_star())]
@@ -1832,19 +1844,18 @@ pub async fn count_by_state(
     addresses: &[Address],
 ) -> Result<Counts, crate::Error> {
     assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
-    let live_rows = || crate::schema::outbox::table.filter(live());
     let most_first = || (diesel::dsl::count_star().desc(), crate::schema::outbox::address);
-    let waiting = live_rows()
-        .filter(crate::schema::outbox::address.eq_any(addresses))
-        .group_by(crate::schema::outbox::address);
-    let waiting = waiting.select(AddressCountRow::as_select()).order(most_first());
-    let waiting = waiting.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
-    assert!(waiting.more_after().is_none(), "{} addresses waiting", waiting.rows().len());
-    let unhandled = live_rows()
-        .filter(crate::schema::outbox::address.ne_all(addresses))
-        .group_by(crate::schema::outbox::address);
-    let unhandled = unhandled.select(AddressCountRow::as_select()).order(most_first());
-    let unhandled = unhandled.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
+    let live_max = u16::try_from(addresses.len())
+        .ok()
+        .and_then(|handled| COUNTED_ADDRESSES_MAX.checked_add(handled))
+        .unwrap_or_else(|| unreachable!("{} addresses", addresses.len()));
+    let live_rows = crate::schema::outbox::table
+        .filter(live())
+        .group_by(crate::schema::outbox::address)
+        .select(AddressCountRow::as_select())
+        .order(crate::schema::outbox::address.eq_any(addresses).desc())
+        .then_order_by(most_first());
+    let live_rows = live_rows.load_page(connection, live_max).await?;
     let dead_rows =
         crate::schema::outbox::table.filter(dead()).group_by(crate::schema::outbox::address);
     let dead_rows = dead_rows.select(AddressCountRow::as_select()).order(most_first());
@@ -1855,8 +1866,9 @@ pub async fn count_by_state(
     let expired = expired.select(AddressCountRow::as_select()).order(most_first());
     let expired = expired.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
 
-    let more = [&unhandled, &dead_rows, &expired].iter().any(|page| page.more_after().is_some());
-    let counted = |page: crate::Page<AddressCountRow>| {
+    let page_cut =
+        [&live_rows, &dead_rows, &expired].iter().any(|page| page.more_after().is_some());
+    let counted = |page: crate::Page<AddressCountRow>| -> Vec<AddressCount> {
         page.into_rows()
             .into_iter()
             .map(|row| {
@@ -1867,13 +1879,18 @@ pub async fn count_by_state(
             })
             .collect()
     };
-    Ok(Counts {
-        waiting: counted(waiting),
-        unhandled: counted(unhandled),
-        dead: counted(dead_rows),
-        expired: counted(expired),
-        more,
-    })
+    let is_handled =
+        |row: &AddressCount| addresses.iter().any(|address| address.get() == row.address);
+    let live_rows = counted(live_rows);
+    assert!(
+        live_rows.is_sorted_by_key(|row| !is_handled(row)),
+        "an unhandled address before a handled one, which the limit could cut"
+    );
+    let (waiting, mut unhandled): (Vec<_>, Vec<_>) = live_rows.into_iter().partition(is_handled);
+    let unhandled_max = usize::from(COUNTED_ADDRESSES_MAX.get());
+    let more = page_cut || unhandled.len() > unhandled_max;
+    unhandled.truncate(unhandled_max);
+    Ok(Counts { waiting, unhandled, dead: counted(dead_rows), expired: counted(expired), more })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { failureCauseDescription } from "$lib/failures";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { viewerZone } from "$lib/viewer-zone";
   import { enhance } from "$app/forms";
@@ -46,7 +47,14 @@
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
-  import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
+  import { itemHref } from "$lib/inbox";
+  import {
+    jobStateLabel,
+    runCancelReasonLabel,
+    failureCauseLabel,
+    runStateLabel,
+    runTriggerLabel,
+  } from "$lib/labels";
   import {
     branchFromRefName,
     buildRunsUrl,
@@ -207,20 +215,6 @@
   const dispatchBranch = $derived(branchFromRefName(run.refName));
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
-  const createdInsightHref = $derived.by(() => {
-    if (!data.project) {
-      return null;
-    }
-    const encoded = encodeURIComponent(data.project.slug);
-    return createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
-      ? `/insights?project=${encoded}`
-      : `/insights?project=${encoded}&signal=mutation`;
-  });
-  const createdInsightLinkLabel = $derived(
-    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
-      ? "Open project insights →"
-      : "Open mutation insights →",
-  );
 
   function openInsightDrawer(cluster: MutantClusterView, target: string): void {
     if (!data.project) {
@@ -1090,6 +1084,11 @@
           label={incomplete ? jobStateLabel("incomplete") : runStateLabel(run.state)}
           size="sm"
         />
+        {#if run.failureCause}
+          <span class="text-xs text-fg-secondary" title={failureCauseDescription(run.failureCause)}>
+            Cause: {failureCauseLabel(run.failureCause)}
+          </span>
+        {/if}
         {#if data.project?.mode === "shadow"}
           <StatusBadge tone="info" label="shadow" size="sm" live={false} />
         {/if}
@@ -1265,19 +1264,17 @@
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
-  {#snippet createdInsightAction()}
-    {#if createdInsightHref}
-      <Button href={createdInsightHref} variant="secondary" size="sm">
-        {createdInsightLinkLabel}
-      </Button>
-    {/if}
-  {/snippet}
   {#if createdInsight}
-    <AlertBanner
-      tone="ok"
-      title="Insight added"
-      action={createdInsightHref ? createdInsightAction : undefined}
-    >
+    <AlertBanner tone="ok" title="Insight added">
+      {#snippet action()}
+        <Button
+          href={itemHref({ kind: "insight", id: createdInsight.id })}
+          variant="secondary"
+          size="sm"
+        >
+          Open the insight →
+        </Button>
+      {/snippet}
       <p class="text-xs text-fg-secondary">
         Created <span class="font-mono text-fg-primary">{createdInsight.title}</span
         >{#if data.project}
@@ -1643,6 +1640,9 @@
         {#if job.exitCode !== null}
           <span>· exit {job.exitCode}</span>
         {/if}
+        {#if job.failureCause}
+          <span>· {failureCauseLabel(job.failureCause).toLowerCase()}</span>
+        {/if}
         {#if sidebarWorker !== null}
           <span class="truncate">· {sidebarWorker}</span>
         {/if}
@@ -1918,13 +1918,24 @@
               {/if}
             </div>
           </header>
-          {#if selectedJob.networkFailure}
-            <p
+          {#if selectedJob.failureCause}
+            <div
               class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
                      text-fg-secondary"
+              data-failure-cause={selectedJob.failureCause}
             >
-              This job failed only on a network fetch.
-            </p>
+              <p>
+                <span class="font-medium text-fg-primary">
+                  Cause: {failureCauseLabel(selectedJob.failureCause)}.
+                </span>
+                {selectedJob.networkFailure
+                  ? "This job failed only on a network fetch."
+                  : failureCauseDescription(selectedJob.failureCause)}
+              </p>
+              {#if selectedJob.failureLine}
+                <p class="mt-1 font-mono wrap-anywhere">{selectedJob.failureLine}</p>
+              {/if}
+            </div>
           {/if}
           {@const measuredSummary = formatJobMeasuredSummary(selectedJob.measuredSize)}
           {@const expectedSummary = formatJobExpectedSummary(selectedJob.expectedSize)}
