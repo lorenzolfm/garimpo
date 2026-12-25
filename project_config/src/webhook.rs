@@ -433,11 +433,17 @@ pub struct PushEvent {
     short_name: String,
     commit_sha: String,
     before_sha: Option<String>,
+    skips_ci: bool,
     sender_login: Option<String>,
     sender_is_bot: Option<bool>,
 }
 
 impl PushEvent {
+    #[must_use]
+    pub const fn skips_ci(&self) -> bool {
+        self.skips_ci
+    }
+
     #[must_use]
     pub const fn sender_is_bot(&self) -> Option<bool> {
         self.sender_is_bot
@@ -648,7 +654,6 @@ pub enum IgnoreReason {
     UnsupportedRef,
     BranchDeleted,
     TagDeleted,
-    SkipCiDirective,
     PullRequestActionIgnored,
     CheckActionIgnored,
 }
@@ -661,7 +666,6 @@ impl std::fmt::Display for IgnoreReason {
             Self::UnsupportedRef => formatter.write_str("unsupported git ref"),
             Self::BranchDeleted => formatter.write_str("branch deletion push"),
             Self::TagDeleted => formatter.write_str("tag deletion push"),
-            Self::SkipCiDirective => formatter.write_str("commit message skip-ci directive"),
             Self::PullRequestActionIgnored => formatter.write_str("ignored pull request action"),
             Self::CheckActionIgnored => formatter.write_str("ignored check action"),
         }
@@ -838,6 +842,7 @@ pub enum SkipReason {
     TagTriggersDisabled,
     PullRequestTriggersDisabled,
     PullRequestDraft,
+    SkipCiDirective,
     BranchNotAllowed,
     TagNotAllowed,
     CheckRerun,
@@ -853,6 +858,7 @@ impl std::fmt::Display for SkipReason {
                 formatter.write_str("pull request triggers disabled")
             },
             Self::PullRequestDraft => formatter.write_str("draft pull request"),
+            Self::SkipCiDirective => formatter.write_str("commit message skip-ci directive"),
             Self::BranchNotAllowed => formatter.write_str("branch not in trigger allowlist"),
             Self::TagNotAllowed => formatter.write_str("tag not in trigger allowlist"),
             Self::CheckRerun => formatter.write_str("check rerun does not trigger a new run"),
@@ -875,6 +881,9 @@ pub fn evaluate_trigger(
         return TriggerDecision::Skip(SkipReason::RepositoryMismatch);
     }
     match event {
+        WebhookEvent::Push(push) if push.skips_ci() => {
+            TriggerDecision::Skip(SkipReason::SkipCiDirective)
+        },
         WebhookEvent::Push(push) => match push.ref_kind() {
             PushRefKind::Branch => {
                 if !config.triggers().on_push() {
@@ -1056,13 +1065,11 @@ fn has_skip_ci_directive(message: &str) -> bool {
     if MARKERS.iter().any(|marker| lower.contains(marker)) {
         return true;
     }
-    message.lines().any(|line| {
-        let Some((key, value)) = line.trim().split_once(':') else {
-            return false;
-        };
-        key.trim_end().eq_ignore_ascii_case("skip-checks")
-            && value.trim_start().eq_ignore_ascii_case("true")
-    })
+    let last_line = lower.trim_end().lines().next_back();
+    let Some((key, value)) = last_line.and_then(|line| line.split_once(':')) else {
+        return false;
+    };
+    key.trim() == "skip-checks" && value.trim() == "true"
 }
 
 fn parse_before_sha(before: Option<String>) -> Result<Option<String>, WebhookParseError> {
@@ -1109,14 +1116,10 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
         return Err(WebhookParseError::InvalidCommitSha { value: commit_sha });
     }
     let before_sha = parse_before_sha(raw.before)?;
-    if raw
+    let skips_ci = raw
         .head_commit
-        .as_ref()
-        .and_then(|commit| commit.message.as_deref())
-        .is_some_and(has_skip_ci_directive)
-    {
-        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::SkipCiDirective));
-    }
+        .and_then(|commit| commit.message)
+        .is_some_and(|message| has_skip_ci_directive(&message));
     assert!(repo_url.starts_with(HTTPS_SCHEME));
     assert_ne!(short_name, "");
     assert!(short_name.len() <= crate::validate::BRANCH_MAX_LEN);
@@ -1133,6 +1136,7 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
         short_name: short_name.to_owned(),
         commit_sha,
         before_sha,
+        skips_ci,
         sender_login,
         sender_is_bot: sender_is_bot(raw.sender.as_ref()),
     })))

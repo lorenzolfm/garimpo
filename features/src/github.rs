@@ -3317,6 +3317,31 @@ async fn evaluate_parsed_webhook_in_tx(
         });
     }
 
+    if let project_config::WebhookEvent::Push(push) = event
+        && push.skips_ci()
+    {
+        if sync_config {
+            enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
+        }
+        let reason = project_config::SkipReason::SkipCiDirective.to_string();
+        tracing::info!(
+            delivery_id = delivery_id_ref.as_str(),
+            project = project.slug.as_str(),
+            ref_name = push.ref_name(),
+            %reason,
+            "ignored GitHub push"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Ignored {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+
     let input = match event {
         project_config::WebhookEvent::CheckRerun(check_rerun) => {
             let outcome = handle_check_rerun_in_tx(
@@ -5004,6 +5029,103 @@ memory_mib = 512
         assert!(!sync_pending().await);
         deduplicated("default-branch", "refs/heads/main").await;
         assert!(sync_pending().await);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_push_starts_no_run_but_still_syncs_and_is_remembered() {
+        const SECRET: &str = "webhook-secret";
+        const REASON: &str = "commit message skip-ci directive";
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 100, None).await;
+        clear_outbox(test_db.url()).await;
+        let secret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+        let deliver = async |delivery: &str, git_ref: &str, sender: &str, repo_id: i64| {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ref": git_ref,
+                "after": "a".repeat(40),
+                "sender": { "login": sender, "type": "User" },
+                "repository": {
+                    "id": repo_id,
+                    "html_url": "https://github.com/lorenzolfm/garimpo",
+                },
+                "head_commit": { "message": "docs: update readme [skip ci]" },
+            }))
+            .unwrap();
+            let signature = sign_test_webhook(SECRET, &payload);
+            crate::github::ingest_github_webhook(
+                &pool,
+                &secret,
+                &trusted,
+                Some(delivery),
+                Some("push"),
+                Some(&signature),
+                &payload,
+            )
+            .await
+            .unwrap()
+        };
+        let sync_pending = async || {
+            pool.read(async |connection| {
+                database::queries::outbox::has_waiting_with_field(
+                    connection,
+                    <crate::github::SyncProjectConfig as crate::outbox::Message>::ADDRESS,
+                    "project_id",
+                    &project.id.to_string(),
+                )
+                .await
+            })
+            .await
+            .unwrap()
+        };
+        let trusted_push = async || {
+            pool.read(async |connection| {
+                database::queries::mcp_actions::has_trusted_push(
+                    connection,
+                    project.github_repo_id.unwrap(),
+                    "a".repeat(40).parse().unwrap(),
+                    Some(&"refs/heads/main".parse().unwrap()),
+                    &[&"lorenzolfm".parse().unwrap()],
+                )
+                .await
+            })
+            .await
+            .unwrap()
+        };
+        let ignored = |delivery: &str| crate::github::IngestWebhookOutcome::Ignored {
+            delivery_id: delivery.to_owned(),
+            reason: REASON.to_owned(),
+        };
+
+        for (delivery, sender, repo_id) in
+            [("skip-outsider", "outsider", 100), ("skip-unregistered", "lorenzolfm", 101)]
+        {
+            let outcome = deliver(delivery, "refs/heads/main", sender, repo_id).await;
+            assert!(
+                matches!(outcome, crate::github::IngestWebhookOutcome::Rejected { .. }),
+                "{delivery}: {outcome:?}",
+            );
+        }
+        assert!(!sync_pending().await);
+        assert!(!trusted_push().await);
+
+        assert_eq!(
+            deliver("skip-tag", "refs/tags/v1", "lorenzolfm", 100).await,
+            ignored("skip-tag"),
+        );
+        assert!(!sync_pending().await);
+        assert!(!trusted_push().await);
+
+        assert_eq!(
+            deliver("skip-default", "refs/heads/main", "lorenzolfm", 100).await,
+            ignored("skip-default"),
+        );
+        assert!(sync_pending().await);
+        assert!(trusted_push().await);
     }
 
     fn sign_test_webhook(secret: &str, payload: &[u8]) -> String {

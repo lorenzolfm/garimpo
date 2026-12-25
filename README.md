@@ -42,6 +42,12 @@ Garimpo runs CI for trusted pushes to the project's default branch and for non-d
 they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
 target branch, push a new commit to get a check against the current target.
 
+A push starts no run when the message of its head commit contains `[skip ci]`, `[ci skip]`,
+`[no ci]`, `[skip actions]` or `[actions skip]`, in upper or lower case, or when its last line is
+`skip-checks: true`. A skipped push to the default branch still syncs the manifest. PRs ignore these
+markers and still get a check. A squash merge can copy the messages of its commits, so a marker in
+one of them also skips the run, and any deploy, of the merge.
+
 Trusted tag pushes also start CI by default. To limit tags, enable additional branches, or opt into
 CI runs on draft PRs, add a `[triggers]` table to the project's `garimpo.toml` on the default
 branch.
