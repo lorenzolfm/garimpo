@@ -1527,20 +1527,25 @@ describe("run detail page", () => {
     };
 
     assert.equal(
-      runsLib.waitingBannerTitle([retryJob, lostLeaseJob], now),
+      runsLib.waitBannerTitle([retryJob, lostLeaseJob], now),
       "2 queued jobs waiting on recovery",
     );
     assert.equal(
-      runsLib.waitingBannerTitle([retryJob, gatedJob], now),
+      runsLib.waitBannerTitle([retryJob, gatedJob], now),
       "2 queued jobs waiting on recovery or workers",
     );
     assert.equal(
-      runsLib.waitingBannerTitle([gatedJob], now),
-      "Job nix-build is waiting for a worker",
+      runsLib.waitBannerTitle([gatedJob], now),
+      "Job nix-build is waiting for a gated worker",
+    );
+    assert.equal(runsLib.waitBannerTitle([retryJob], now), "Job cargo-test is waiting on recovery");
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...retryJob, lostOnWorkers: [] }], now),
+      "Job cargo-test is waiting on retry backoff",
     );
     assert.equal(
       runsLib.jobPlaceholderText(retryJob, now),
-      "Waiting for retry backoff — eligible for lease in 00:42 (attempt 2 of 3). " +
+      "Waiting for retry backoff — eligible for lease in 00:42 (attempt 3 of 3). " +
         "Previous lease lost on homelab-02; preferring online fallback workers.",
     );
     assert.equal(
@@ -1548,6 +1553,68 @@ describe("run detail page", () => {
       "Waiting for worker after lost lease on homelab-02 (requeued 1 of 2); " +
         "preferring online fallback workers.",
     );
+  });
+
+  it("shows the most specific wait reason and never a stale countdown", () => {
+    const now = new Date("2026-12-21T03:00:00.000Z");
+    const job = {
+      id: "1",
+      name: "cargo-test",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 3,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    const lost = { ...job, lostOnWorkers: ["homelab-02"] };
+    const serverLost = "lost lease on homelab-02 — requeued 1/2, preferring fallback worker";
+    const refused = "homelab-02 does not accept this commit: a bot pushed it";
+    const backoff = {
+      ...job,
+      retryAt: "2026-12-21T03:00:42.000Z",
+      waitReason: "retry backoff — next attempt in 42s",
+    };
+    const later = new Date("2026-12-21T03:00:42.000Z");
+
+    assert.deepEqual(runsLib.jobWait(backoff, now), { kind: "backoff", countdown: "00:42" });
+    assert.equal(runsLib.jobWait(backoff, later), null);
+    assert.deepEqual(runsLib.queuedWaitJobs([backoff], later), []);
+    assert.equal(runsLib.jobPlaceholderText(backoff, later), "Waiting for a worker…");
+    assert.deepEqual(runsLib.jobWait({ ...lost, waitReason: serverLost }, now), {
+      kind: "lost_lease",
+    });
+    assert.deepEqual(runsLib.jobWait({ ...lost, waitReason: refused }, now), {
+      kind: "worker",
+      reason: refused,
+    });
+    assert.equal(runsLib.jobWait({ ...lost, waitsForDeployWorker: true }, now), null);
+    assert.equal(runsLib.jobWait({ ...lost, state: "running" }, now), null);
+    assert.equal(runsLib.jobWait(job, now), null);
+
+    const refusedJob = { ...lost, name: "lint", waitReason: refused };
+    assert.equal(runsLib.hasCodeRuleWaitReason([refusedJob]), true);
+    assert.deepEqual(runsLib.groupWaitReasons([backoff, lost, refusedJob], now), [
+      {
+        reason: "retry backoff — next attempt in 00:42 (attempt 2/3)",
+        names: ["cargo-test"],
+      },
+      { reason: serverLost, names: ["cargo-test"] },
+      { reason: refused, names: ["lint"] },
+    ]);
+
+    const names = ["homelab-01", "homelab-02", "homelab-03"];
+    const ended = { ...job, state: "worker_lost", lostOnWorkers: names, lostLeaseTerminal: true };
+    assert.equal(runsLib.lostLeaseRequeues(ended), runsLib.LOST_LEASE_REQUEUES_MAX);
+    assert.equal(runsLib.lostLeaseRequeues({ ...ended, lostOnWorkers: [] }), 0);
+    assert.equal(runsLib.lostLeaseRequeues(lost), 1);
   });
 
   it("maps retryAt, lostOnWorkers, and lostLeaseTerminal in server jobView", async () => {
@@ -1643,8 +1710,52 @@ describe("run detail page", () => {
     assert.match(body, /retry backoff/);
     assert.match(body, /Next retry:/);
     assert.match(body, /Prior lost leases:/);
-    assert.match(body, /homelab-02\s+\(1\/2\)/);
+    assert.match(body, /homelab-02\s+\(requeued 1\/2\)/);
+    assert.match(body, /<ul aria-live="off"/);
+    assert.doesNotMatch(body, /schedule 1m/);
     assert.match(body, /fallback workers preferred/);
     assert.match(body, /Waiting for retry backoff — eligible for lease in 00:4/);
+  });
+
+  it("counts requeues, not losses, for a job that a lost lease ended", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #1483",
+          run: { ...baseRun, id: "1483", state: "failed" },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 2: "homelab-02" },
+          initialJobId: "103",
+          jobs: [
+            {
+              id: "103",
+              name: "cargo-test",
+              kind: "step",
+              state: "worker_lost",
+              attempt: 3,
+              maxAttempts: 5,
+              workerId: "2",
+              retryAt: null,
+              lostOnWorkers: ["homelab-01", "desktop", "homelab-02"],
+              lostLeaseTerminal: true,
+              exitCode: null,
+              summary: "Lost its worker lease 3 times.",
+              leaseExpiresAt: null,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              updatedAt: "2026-12-21T03:10:00.000Z",
+              startedAt: "2026-12-21T03:05:00.000Z",
+              finishedAt: "2026-12-21T03:10:00.000Z",
+              dependsOn: [],
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /homelab-01, desktop, homelab-02\s+\(requeued 2\/2\)/);
+    assert.doesNotMatch(body, /3\/2/);
+    assert.match(body, /ended by a lost lease/);
+    assert.doesNotMatch(body, /limit reached/);
+    assert.doesNotMatch(body, /fallback workers preferred/);
   });
 });

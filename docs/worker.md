@@ -355,7 +355,8 @@ other worker can. To send these retries to a reliable machine, mark that worker 
 garimpo admin worker update --machine homelab-2 --fallback
 ```
 
-Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
+Clear the flag with `--no-fallback`, or change it on the Machines page: Edit, then **Fallback
+worker**. A CI job requeued after a lost lease goes only to a
 fallback worker that matches its architecture, labels, capabilities, and code rule while such a
 worker is online, not paused, and accepting work. After another infrastructure failure, that holds
 for the same 5 minutes. If no matching fallback worker is online and accepting work, any matching
