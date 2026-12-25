@@ -1644,6 +1644,15 @@
               mutantsImageBundle.check
             ];
           };
+
+          serverBuilds = {
+            inherit (moduleChecks) quickstart quickstartFlags;
+            inherit serviceClosures;
+          }
+          // pkgs.lib.optionalAttrs deploys { inherit (deployBundle) deploy; };
+
+          server = pkgs.linkFarm "garimpo-server" serverBuilds // serverBuilds;
+
           lintChecks = import ./nix/lint-checks.nix {
             inherit pkgs;
             root = ./.;
@@ -1752,9 +1761,10 @@
           }
           // clippyChecks
           // lintChecks
-          // moduleChecks
+          // builtins.removeAttrs moduleChecks (builtins.attrNames serverBuilds)
           // sharedCiChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit server;
             workerImage = workerImageBundle.check;
             analystImage = analystImageBundle.check;
           }
@@ -1768,6 +1778,7 @@
               checks
               packages
               services
+              serverBuilds
               deployImages
               batchImages
               dev
@@ -1795,7 +1806,10 @@
             assert mutantsRunDefaultProfile;
             assert mutantsPassNoNextestConfig;
             assert !deploys || deployGates.configuration;
-            checks;
+            checks
+            // pkgs.lib.optionalAttrs deploys {
+              server = pkgs.lib.extendDerivation deployGates.valid { } checks.server;
+            };
 
           eloMutantsImage = import ./nix/elo-mutants-image.nix {
             inherit pkgs craneLib;
