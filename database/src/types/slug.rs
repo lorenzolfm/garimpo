@@ -54,6 +54,7 @@ macro_rules! slug_domain {
         allow_underscore: $allow_underscore:literal
     ) => {
         crate::types::diesel_macros::text_newtype!($name as crate::schema::sql_types::$sql);
+        crate::types::diesel_macros::impl_text_deref!($name);
         crate::types::diesel_macros::impl_text_try_from_str!($name, error: SlugError);
 
         impl $name {

@@ -29,7 +29,27 @@ macro_rules! text_newtype {
 }
 
 macro_rules! impl_text_sql {
-    (@to_sql $name:ident as $sql:ty) => {
+    (@parse parse, $text:expr) => {
+        Self::parse($text)
+    };
+    (@parse try_from, $text:expr) => {
+        Self::try_from($text)
+    };
+    ($name:ident as $sql:ty, parse: $parse:ident) => {
+        $crate::types::diesel_macros::impl_text_sql!(
+            @impl $name as $sql,
+            parse: $parse,
+            refused: Into::into
+        );
+    };
+    ($name:ident as $sql:ty, parse: $parse:ident, domain: $domain:literal) => {
+        $crate::types::diesel_macros::impl_text_sql!(
+            @impl $name as $sql,
+            parse: $parse,
+            refused: |error| format!(concat!("a ", $domain, " that {}"), error).into()
+        );
+    };
+    (@impl $name:ident as $sql:ty, parse: $parse:ident, refused: $refused:expr) => {
         impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
             fn to_sql<'bytes>(
                 &'bytes self,
@@ -41,15 +61,6 @@ macro_rules! impl_text_sql {
                 )
             }
         }
-    };
-    (@parse parse, $text:expr) => {
-        Self::parse($text)
-    };
-    (@parse try_from, $text:expr) => {
-        Self::try_from($text)
-    };
-    ($name:ident as $sql:ty, parse: $parse:ident) => {
-        $crate::types::diesel_macros::impl_text_sql!(@to_sql $name as $sql);
 
         impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
             fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
@@ -58,28 +69,14 @@ macro_rules! impl_text_sql {
                     diesel::pg::Pg,
                 >::from_sql(bytes)?;
                 $crate::types::diesel_macros::impl_text_sql!(@parse $parse, text)
-                    .map_err(Into::into)
-            }
-        }
-    };
-    ($name:ident as $sql:ty, parse: $parse:ident, domain: $domain:literal) => {
-        $crate::types::diesel_macros::impl_text_sql!(@to_sql $name as $sql);
-
-        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text: String = diesel::deserialize::FromSql::<
-                    diesel::sql_types::Text,
-                    diesel::pg::Pg,
-                >::from_sql(bytes)?;
-                $crate::types::diesel_macros::impl_text_sql!(@parse $parse, text)
-                    .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
+                    .map_err($refused)
             }
         }
     };
 }
 
-macro_rules! impl_text_try_from_str {
-    ($name:ident, error: $err:ty) => {
+macro_rules! impl_text_deref {
+    ($name:ident) => {
         impl std::ops::Deref for $name {
             type Target = str;
 
@@ -87,7 +84,11 @@ macro_rules! impl_text_try_from_str {
                 &self.0
             }
         }
+    };
+}
 
+macro_rules! impl_text_try_from_str {
+    ($name:ident, error: $err:ty) => {
         impl TryFrom<&str> for $name {
             type Error = $err;
 
@@ -152,13 +153,7 @@ macro_rules! parsed_text_domain {
             }
         }
 
-        impl std::ops::Deref for $name {
-            type Target = str;
-
-            fn deref(&self) -> &Self::Target {
-                &self.0
-            }
-        }
+        $crate::types::diesel_macros::impl_text_deref!($name);
 
         impl TryFrom<String> for $name {
             type Error = $err;
@@ -179,6 +174,7 @@ macro_rules! parsed_text_domain {
 macro_rules! validated_text_domain {
     ($name:ident as $domain:literal over $sql:ident, check: $check:path) => {
         $crate::types::diesel_macros::text_newtype!($name as $crate::schema::sql_types::$sql);
+        $crate::types::diesel_macros::impl_text_deref!($name);
         $crate::types::diesel_macros::impl_text_try_from_str!(
             $name,
             error: $crate::types::DomainTextError
@@ -360,6 +356,7 @@ macro_rules! sql_enum {
 }
 
 pub(crate) use impl_sql_enum;
+pub(crate) use impl_text_deref;
 pub(crate) use impl_text_sql;
 pub(crate) use impl_text_try_from_str;
 pub(crate) use parsed_text_domain;
@@ -369,123 +366,97 @@ pub(crate) use validated_text_domain;
 
 #[cfg(test)]
 mod tests {
-    fn decode<Sql, T>(raw: &[u8]) -> diesel::deserialize::Result<T>
+    fn decode<Sql, T>(raw: &[u8]) -> Result<T, String>
     where
         T: diesel::deserialize::FromSql<Sql, diesel::pg::Pg>,
     {
         let lookup = || std::num::NonZeroU32::MIN;
-        let pg_value = diesel::pg::PgValue::new(raw, &lookup);
-        T::from_sql(pg_value)
+        T::from_sql(diesel::pg::PgValue::new(raw, &lookup)).map_err(|error| error.to_string())
+    }
+
+    fn refused<Sql, T>(raw: &[u8]) -> String
+    where
+        T: diesel::deserialize::FromSql<Sql, diesel::pg::Pg> + std::fmt::Debug,
+    {
+        decode::<Sql, T>(raw).unwrap_err()
     }
 
     #[test]
-    fn text_domain_from_sql_preserves_round_trip_and_error_formats() {
-        let ns: crate::types::observability::KubernetesNamespace =
-            decode::<crate::schema::sql_types::KubernetesNamespace, _>(b"prod-1").unwrap();
-        assert_eq!(ns.as_str(), "prod-1");
-        let err = decode::<
-            crate::schema::sql_types::KubernetesNamespace,
-            crate::types::observability::KubernetesNamespace,
-        >(b"BAD")
-        .unwrap_err()
-        .to_string();
-        assert_eq!(err, "namespace must start and end with a lowercase ASCII letter or digit");
+    fn stored_text_decodes_or_is_refused_with_the_error_of_its_type() {
+        type Namespace = crate::types::observability::KubernetesNamespace;
+        type NamespaceSql = crate::schema::sql_types::KubernetesNamespace;
+        type Fingerprint = crate::types::sentinel::SentinelFingerprint;
+        type FingerprintSql = crate::schema::sql_types::SentinelFingerprint;
+        type Login = crate::types::GithubLogin;
+        type LoginSql = crate::schema::sql_types::GithubLogin;
+        type Secret = crate::types::ci::SecretName;
+        type SecretSql = crate::schema::sql_types::SecretName;
+        type Slug = crate::types::ProjectSlug;
+        type SlugSql = crate::schema::sql_types::CiSlug;
+        type Signature = crate::types::nix_cache::NixSignature;
+        type SignatureSql = diesel::sql_types::Text;
 
-        let fp: crate::types::sentinel::SentinelFingerprint =
-            decode::<crate::schema::sql_types::SentinelFingerprint, _>(b"0123456789abcdef")
-                .unwrap();
-        assert_eq!(fp.as_str(), "0123456789abcdef");
-        let err = decode::<
-            crate::schema::sql_types::SentinelFingerprint,
-            crate::types::sentinel::SentinelFingerprint,
-        >(b"bad")
-        .unwrap_err()
-        .to_string();
-        assert_eq!(err, "fingerprint must be 16 lowercase hex characters");
+        assert_eq!(decode::<NamespaceSql, Namespace>(b"prod-1").unwrap().as_str(), "prod-1");
+        assert_eq!(
+            refused::<NamespaceSql, Namespace>(b"BAD"),
+            "namespace must start and end with a lowercase ASCII letter or digit"
+        );
 
-        let login: crate::types::GithubLogin =
-            decode::<crate::schema::sql_types::GithubLogin, _>(b"octocat").unwrap();
-        assert_eq!(login.as_str(), "octocat");
-        let err =
-            decode::<crate::schema::sql_types::GithubLogin, crate::types::GithubLogin>(b"-bad")
-                .unwrap_err()
-                .to_string();
-        assert_eq!(err, "github_login: must start and end with an ASCII alphanumeric");
+        let fingerprint = decode::<FingerprintSql, Fingerprint>(b"0123456789abcdef").unwrap();
+        assert_eq!(fingerprint.as_str(), "0123456789abcdef");
+        assert_eq!(
+            refused::<FingerprintSql, Fingerprint>(b"bad"),
+            "fingerprint must be 16 lowercase hex characters"
+        );
 
-        let secret: crate::types::ci::SecretName =
-            decode::<crate::schema::sql_types::SecretName, _>(b"API_KEY").unwrap();
-        assert_eq!(secret.as_str(), "API_KEY");
-        let err =
-            decode::<crate::schema::sql_types::SecretName, crate::types::ci::SecretName>(b"bad")
-                .unwrap_err()
-                .to_string();
-        assert_eq!(err, "a secret_name that must match ^[A-Z][A-Z0-9_]{0,63}$");
+        assert_eq!(decode::<LoginSql, Login>(b"octocat").unwrap().as_str(), "octocat");
+        assert_eq!(
+            refused::<LoginSql, Login>(b"-bad"),
+            "github_login: must start and end with an ASCII alphanumeric"
+        );
 
-        let slug: crate::types::ProjectSlug =
-            decode::<crate::schema::sql_types::CiSlug, _>(b"garimpo-1").unwrap();
-        assert_eq!(slug.as_str(), "garimpo-1");
-        let err = decode::<crate::schema::sql_types::CiSlug, crate::types::ProjectSlug>(b"")
-            .unwrap_err()
-            .to_string();
-        assert_eq!(err, "a project_slug that is empty");
+        assert_eq!(decode::<SecretSql, Secret>(b"API_KEY").unwrap().as_str(), "API_KEY");
+        assert_eq!(
+            refused::<SecretSql, Secret>(b"bad"),
+            "a secret_name that must match ^[A-Z][A-Z0-9_]{0,63}$"
+        );
 
-        let err = decode::<diesel::sql_types::Text, crate::types::nix_cache::NixSignature>(b"bad")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("signature"), "{err}");
+        assert_eq!(decode::<SlugSql, Slug>(b"garimpo-1").unwrap().as_str(), "garimpo-1");
+        assert_eq!(refused::<SlugSql, Slug>(b""), "a project_slug that is empty");
+
+        assert_eq!(
+            decode::<SignatureSql, Signature>(b"key-1:c2ln").unwrap().as_str(),
+            "key-1:c2ln"
+        );
+        assert_eq!(
+            refused::<SignatureSql, Signature>(b"bad"),
+            "signature must be printable non-whitespace <key-name>:<signature>, at most 512 bytes"
+        );
     }
 
     #[test]
-    fn sql_enum_from_sql_preserves_utf8_modes_and_error_formats() {
-        let priority: crate::types::ci::RunPriority =
-            decode::<crate::schema::sql_types::RunPriority, _>(b"high").unwrap();
-        assert_eq!(priority, crate::types::ci::RunPriority::High);
-        let err =
-            decode::<crate::schema::sql_types::RunPriority, crate::types::ci::RunPriority>(b"\xff")
-                .unwrap_err()
-                .to_string();
-        assert_eq!(err, "a run_priority of \"\u{fffd}\"");
+    fn a_stored_label_decodes_or_is_refused_with_the_error_of_its_type() {
+        type Priority = crate::types::ci::RunPriority;
+        type PrioritySql = crate::schema::sql_types::RunPriority;
+        type Analysis = crate::types::analyses::AnalysisKind;
+        type AnalysisSql = crate::schema::sql_types::AnalysisKind;
+        type Metric = crate::types::insights::InsightMetric;
+        type MetricSql = crate::schema::sql_types::InsightMetric;
+        type Status = crate::types::WorkerStatus;
+        type StatusSql = crate::schema::sql_types::WorkerStatus;
 
-        let kind: crate::types::analyses::AnalysisKind =
-            decode::<crate::schema::sql_types::AnalysisKind, _>(b"observe").unwrap();
-        assert_eq!(kind, crate::types::analyses::AnalysisKind::Observe);
-        let err = decode::<
-            crate::schema::sql_types::AnalysisKind,
-            crate::types::analyses::AnalysisKind,
-        >(b"other")
-        .unwrap_err()
-        .to_string();
-        assert_eq!(err, "an analysis_kind of \"other\"");
+        assert_eq!(decode::<PrioritySql, Priority>(b"high"), Ok(Priority::High));
+        assert_eq!(refused::<PrioritySql, Priority>(b"\xff"), "a run_priority of \"\u{fffd}\"");
 
-        let metric: crate::types::insights::InsightMetric =
-            decode::<crate::schema::sql_types::InsightMetric, _>(b"failure_rate").unwrap();
-        assert_eq!(metric, crate::types::insights::InsightMetric::FailureRate);
-        let err = decode::<
-            crate::schema::sql_types::InsightMetric,
-            crate::types::insights::InsightMetric,
-        >(b"nope")
-        .unwrap_err()
-        .to_string();
-        assert_eq!(err, "unknown insight_metric value");
-        assert!(
-            decode::<
-                crate::schema::sql_types::InsightMetric,
-                crate::types::insights::InsightMetric,
-            >(b"\xff")
-            .is_err()
-        );
+        assert_eq!(decode::<AnalysisSql, Analysis>(b"observe"), Ok(Analysis::Observe));
+        assert_eq!(refused::<AnalysisSql, Analysis>(b"other"), "an analysis_kind of \"other\"");
 
-        let status: crate::types::WorkerStatus =
-            decode::<crate::schema::sql_types::WorkerStatus, _>(b"online").unwrap();
-        assert_eq!(status, crate::types::WorkerStatus::Online);
-        let err =
-            decode::<crate::schema::sql_types::WorkerStatus, crate::types::WorkerStatus>(b"nope")
-                .unwrap_err()
-                .to_string();
-        assert_eq!(err, "unknown worker_status value \"nope\"");
-        assert!(
-            decode::<crate::schema::sql_types::WorkerStatus, crate::types::WorkerStatus>(b"\xff")
-                .is_err()
-        );
+        assert_eq!(decode::<MetricSql, Metric>(b"failure_rate"), Ok(Metric::FailureRate));
+        assert_eq!(refused::<MetricSql, Metric>(b"nope"), "unknown insight_metric value");
+        assert!(refused::<MetricSql, Metric>(b"\xff").contains("invalid utf-8"));
+
+        assert_eq!(decode::<StatusSql, Status>(b"online"), Ok(Status::Online));
+        assert_eq!(refused::<StatusSql, Status>(b"nope"), "unknown worker_status value \"nope\"");
+        assert!(refused::<StatusSql, Status>(b"\xff").contains("invalid utf-8"));
     }
 }
