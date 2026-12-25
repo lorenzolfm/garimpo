@@ -189,18 +189,18 @@ List unacknowledged fuzz crash artifacts newest-first.
 
 ### `list_schedules`
 
-List recurring fuzz/mutation schedules and upcoming agenda slots per project and capacity unit.
+List recurring fuzz/mutation schedules and upcoming agenda slots per project and capacity unit, and the CI schedules (`[[triggers.schedules]]` in `garimpo.toml`) with their next and last run.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
-| `capacity_unit` | string | no | — | Filter by capacity unit identifier (e.g. `desktop-0`). |
-| `include_disabled` | boolean | no | `false` | Include disabled recurring schedules. |
+| `capacity_unit` | string | no | — | Filter by capacity unit identifier (e.g. `desktop-0`). With it, `ci_schedules` is empty, because CI schedules reserve no machine. |
+| `include_disabled` | boolean | no | `false` | Include disabled recurring schedules. `ci_schedules` always includes those of disabled projects, with `readiness` `project_disabled`. |
 | `horizon_days` | integer (`1..=90`) | no | `7` | Days ahead from now for `upcoming_slots`. |
 | `include_cancelled` | boolean | no | `false` | Include cancelled slots in `upcoming_slots`. |
-| `limit` | integer (`1..=50`) | no | `25` | Maximum schedules and maximum upcoming slots returned. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum schedules, maximum upcoming slots and maximum CI schedules returned. |
 
-**Returns:** `{ schedules: [{ public_id, project_public_id, project_slug, kind, capacity_unit, days_of_week, days, start_minute_of_day, start_time, time_zone, duration_seconds, enabled, last_run: { run_id, run_public_id, state, started_at, finished_at, failure_reason } | null, created_at, updated_at }], upcoming_slots: [{ public_id, schedule_public_id, schedule_date, project_public_id, project_slug, kind, capacity_unit, starts_at, ends_at, status, run_id, run_public_id, created_at, updated_at }], window_start, window_end, schedules_truncated, slots_truncated }`.
+**Returns:** `{ schedules: [{ public_id, project_public_id, project_slug, kind, capacity_unit, days_of_week, days, start_minute_of_day, start_time, time_zone, duration_seconds, enabled, last_run: { run_id, run_public_id, state, started_at, finished_at, failure_reason } | null, created_at, updated_at }], upcoming_slots: [{ public_id, schedule_public_id, schedule_date, project_public_id, project_slug, kind, capacity_unit, starts_at, ends_at, status, run_id, run_public_id, created_at, updated_at }], ci_schedules: [{ public_id, project_public_id, project_slug, name, cron, time_zone, ref_name, readiness, next_run_at, last_run: { run_id, run_public_id, state, scheduled_at } | null }], window_start, window_end, schedules_truncated, slots_truncated, ci_schedules_truncated }`. `readiness` is `ready`, `project_disabled`, `app_not_installed` or `missing_branch_head`; only a `ready` schedule starts a run.
 
 ### `list_fuzz_targets_and_runs`
 

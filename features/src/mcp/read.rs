@@ -82,10 +82,12 @@ pub enum ListSchedulesOutcome {
     Listed {
         schedules: Vec<ScheduleSummary>,
         upcoming_slots: Vec<AgendaSlotSummary>,
+        ci_schedules: Vec<crate::ci_schedules::CiScheduleView>,
         window_start: time::OffsetDateTime,
         window_end: time::OffsetDateTime,
         schedules_truncated: bool,
         slots_truncated: bool,
+        ci_schedules_truncated: bool,
     },
     ProjectNotFound,
 }
@@ -348,13 +350,24 @@ pub async fn list_schedules(
             })
             .collect();
 
+        let mut ci_schedules = if capacity_unit.is_some() {
+            Vec::new()
+        } else {
+            crate::ci_schedules::list_views_at_in_tx(connection, project_id, window_start).await?
+        };
+        let ci_schedules_max = usize::from(limit.get().get());
+        let ci_schedules_truncated = ci_schedules.len() > ci_schedules_max;
+        ci_schedules.truncate(ci_schedules_max);
+
         Ok(ListSchedulesOutcome::Listed {
             schedules,
             upcoming_slots,
+            ci_schedules,
             window_start,
             window_end,
             schedules_truncated,
             slots_truncated,
+            ci_schedules_truncated,
         })
     })
     .await

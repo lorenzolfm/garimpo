@@ -66,6 +66,12 @@ impl LeaseTtl {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCiSchedule {
+    pub name: Option<crate::types::NonEmptyText>,
+    pub cron_expression: crate::types::NonEmptyText,
+}
+
 macro_rules! run_trigger_enum {
     (
         pub enum $name:ident {
@@ -88,6 +94,7 @@ macro_rules! run_trigger_enum {
             },
             Schedule {
                 base_sha: Option<crate::types::Commit>,
+                ci_schedule: Option<RunCiSchedule>,
             },
             Idle {
                 base_sha: Option<crate::types::Commit>,
@@ -111,7 +118,7 @@ macro_rules! run_trigger_enum {
                 match self {
                     Self::Push { base_sha }
                     | Self::Manual { base_sha, .. }
-                    | Self::Schedule { base_sha }
+                    | Self::Schedule { base_sha, .. }
                     | Self::Idle { base_sha } => base_sha.as_ref(),
                     Self::PullRequest { base_sha, .. } => Some(base_sha),
                 }
@@ -135,6 +142,17 @@ macro_rules! run_trigger_enum {
                     Self::Push { .. }
                     | Self::PullRequest { .. }
                     | Self::Schedule { .. }
+                    | Self::Idle { .. } => None,
+                }
+            }
+
+            #[must_use]
+            pub const fn ci_schedule(&self) -> Option<&RunCiSchedule> {
+                match self {
+                    Self::Schedule { ci_schedule, .. } => ci_schedule.as_ref(),
+                    Self::Push { .. }
+                    | Self::PullRequest { .. }
+                    | Self::Manual { .. }
                     | Self::Idle { .. } => None,
                 }
             }
@@ -380,6 +398,8 @@ struct RunRow {
     finished_at: Option<time::OffsetDateTime>,
     updated_at: time::OffsetDateTime,
     inputs_json: Option<crate::types::ci::RunInputs>,
+    ci_schedule_name: Option<crate::types::NonEmptyText>,
+    ci_schedule_cron: Option<crate::types::NonEmptyText>,
     held_micros: crate::types::NonNegativeBigint,
     waiting_micros: crate::types::NonNegativeBigint,
     running_micros: crate::types::NonNegativeBigint,
@@ -426,6 +446,8 @@ impl RunRecord {
             finished_at,
             updated_at,
             inputs_json,
+            ci_schedule_name,
+            ci_schedule_cron,
             held_micros,
             waiting_micros,
             running_micros,
@@ -437,6 +459,13 @@ impl RunRecord {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
         };
         let pr_prior_human_push = pr_prior_human_push.is_some();
+        let ci_schedule = match (trigger_event, ci_schedule_name, ci_schedule_cron) {
+            (_, None, None) => None,
+            (crate::types::RunTriggerEvent::Schedule, name, Some(cron_expression)) => {
+                Some(RunCiSchedule { name, cron_expression })
+            },
+            _ => return Err(corrupt(format!("run {} has an inconsistent CI schedule", *id))),
+        };
         let trigger = match (
             trigger_event,
             pr_number,
@@ -508,7 +537,7 @@ impl RunRecord {
                 RecordedRunTrigger::Manual { base_sha, inputs }
             },
             (crate::types::RunTriggerEvent::Schedule, None, base_sha, None, None, false) => {
-                RecordedRunTrigger::Schedule { base_sha }
+                RecordedRunTrigger::Schedule { base_sha, ci_schedule }
             },
             (crate::types::RunTriggerEvent::Idle, None, base_sha, None, None, false) => {
                 RecordedRunTrigger::Idle { base_sha }
@@ -2778,6 +2807,7 @@ async fn insert_run(
     if let Some(inputs) = inputs_json {
         assert_ne!(inputs.as_map().len(), 0);
     }
+    let ci_schedule = input.trigger.ci_schedule();
     let run_row: RunRow = diesel::insert_into(crate::schema::runs::table)
         .values((
             crate::schema::runs::public_id.eq(run_public_id),
@@ -2799,6 +2829,10 @@ async fn insert_run(
             crate::schema::runs::finished_at.eq(None::<time::OffsetDateTime>),
             crate::schema::runs::updated_at.eq(now),
             crate::schema::runs::inputs_json.eq(inputs_json),
+            crate::schema::runs::ci_schedule_name
+                .eq(ci_schedule.and_then(|schedule| schedule.name.as_ref())),
+            crate::schema::runs::ci_schedule_cron
+                .eq(ci_schedule.map(|schedule| &schedule.cron_expression)),
         ))
         .returning(RunRow::as_select())
         .get_one(connection)
@@ -10399,9 +10433,18 @@ mod run_trigger_tests {
         assert_eq!(manual.pr_number(), None);
         assert_eq!(manual.inputs(), Some(&inputs));
         assert_eq!(manual.pr_sender_is_bot(), None);
+        assert_eq!(manual.ci_schedule(), None);
 
-        let schedule = crate::queries::ci_runs::RunTrigger::Schedule { base_sha: Some(sha) };
+        let ci_schedule = crate::queries::ci_runs::RunCiSchedule {
+            name: Some(crate::types::NonEmptyText::try_from("nightly".to_owned()).unwrap()),
+            cron_expression: crate::types::NonEmptyText::try_from("0 1 * * *".to_owned()).unwrap(),
+        };
+        let schedule = crate::queries::ci_runs::RunTrigger::Schedule {
+            base_sha: Some(sha),
+            ci_schedule: Some(ci_schedule.clone()),
+        };
         assert_eq!(schedule.event(), crate::types::RunTriggerEvent::Schedule);
+        assert_eq!(schedule.ci_schedule(), Some(&ci_schedule));
         assert_eq!(schedule.base_sha(), Some(&sha));
         assert_eq!(schedule.pr_number(), None);
         assert_eq!(schedule.inputs(), None);
@@ -10465,8 +10508,11 @@ mod run_trigger_tests {
         assert_eq!(rec_manual.pr_sender_is_bot(), None);
         assert!(!rec_manual.pr_prior_human_push());
 
-        let rec_schedule =
-            crate::queries::ci_runs::RecordedRunTrigger::Schedule { base_sha: Some(sha) };
+        let rec_schedule = crate::queries::ci_runs::RecordedRunTrigger::Schedule {
+            base_sha: Some(sha),
+            ci_schedule: None,
+        };
+        assert_eq!(rec_schedule.ci_schedule(), None);
         assert_eq!(rec_schedule.event(), crate::types::RunTriggerEvent::Schedule);
         assert_eq!(rec_schedule.base_sha(), Some(&sha));
         assert_eq!(rec_schedule.pr_number(), None);

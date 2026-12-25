@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CiScheduleEntry from "$lib/components/schedule/CiScheduleEntry.svelte";
   import { Button } from "$lib/components/ui";
   import {
     CALENDAR_HOURS,
@@ -11,17 +12,22 @@
     formatSlotTimeRange,
     getTimeZoneDateParts,
     gridCellStartMinute,
+    groupCiScheduleRunsByDay,
     isDifferentTimeZone,
     localDateKey,
     nextGridCell,
     segmentSlotsForWeek,
     weekDateKeys,
+    type CiScheduleRunsView,
+    type CiScheduleView,
     type SlotCalendarSegment,
     type SlotView,
   } from "$lib/schedule";
 
   interface Props {
     slots: readonly SlotView[];
+    ciSchedules: readonly CiScheduleView[];
+    ciScheduleRuns: readonly CiScheduleRunsView[];
     weekStart: string;
     browserTimeZone: string;
     now: Date;
@@ -38,6 +44,8 @@
 
   let {
     slots,
+    ciSchedules,
+    ciScheduleRuns,
     weekStart,
     browserTimeZone,
     now,
@@ -51,6 +59,13 @@
   const todayDateKey = $derived(localDateKey(now, browserTimeZone));
   const nowMinuteOfDay = $derived(getTimeZoneDateParts(now, browserTimeZone).minuteOfDay);
   const segmentsByDay = $derived(segmentSlotsForWeek(slots, weekStart, browserTimeZone));
+  const ciReadiness = $derived(
+    new Map(ciSchedules.map((schedule) => [schedule.publicId, schedule.readiness])),
+  );
+  const ciEntriesByDay = $derived(
+    groupCiScheduleRunsByDay(ciScheduleRuns, ciReadiness, weekStart, browserTimeZone),
+  );
+  const hasCiEntries = $derived(days.some((dateKey) => ciEntriesByDay[dateKey].length > 0));
 
   let focusedDayIndex = $state(0);
   let focusedHourIndex = $state(0);
@@ -138,6 +153,34 @@
       {/each}
     </div>
 
+    {#if hasCiEntries}
+      <div
+        class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))] border-b border-border-default"
+        data-ci-schedules="desktop"
+      >
+        <div
+          class="bg-surface-subtle px-2 py-1.5 text-right font-mono text-[11px] text-fg-muted"
+          title="CI schedules reserve no machine"
+        >
+          CI
+          <span class="sr-only">schedules</span>
+        </div>
+        {#each days as dateKey (dateKey)}
+          {@const isToday = dateKey === todayDateKey}
+          <div class={["min-w-0 border-l border-border-subtle p-1", isToday && "bg-accent/[0.03]"]}>
+            {#if ciEntriesByDay[dateKey].length > 0}
+              {@const dayLabel = formatDayHeader(dateKey).fullLabel}
+              <ul class="space-y-1" aria-label={`CI schedules on ${dayLabel}`}>
+                {#each ciEntriesByDay[dateKey] as entry (entry.key)}
+                  <li><CiScheduleEntry {entry} {dayLabel} {browserTimeZone} compact /></li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+
     <div bind:this={gridContainer} class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))]">
       <div class="relative bg-surface-subtle" style={`height: ${DAY_HEIGHT_PX}px;`}>
         {#each HOUR_MARKS as hour (hour)}
@@ -193,6 +236,18 @@
               <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-accent"></span>
             </div>
           {/if}
+
+          {#each ciEntriesByDay[dateKey] as entry (entry.key)}
+            {#if entry.kind === "run"}
+              <div
+                aria-hidden="true"
+                data-ci-marker={entry.scheduledAt}
+                class="pointer-events-none absolute inset-x-0 z-[12] border-t border-dashed
+                       border-category-dot"
+                style={`top: ${((entry.minuteOfDay / 60) * HOUR_HEIGHT_PX).toFixed(1)}px;`}
+              ></div>
+            {/if}
+          {/each}
 
           {#each daySegments as segment (`${segment.slot.publicId}:${segment.dateKey}`)}
             {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
@@ -409,6 +464,15 @@
                   {/if}
                 </a>
               </li>
+            {/each}
+          </ul>
+        {/if}
+
+        {#if ciEntriesByDay[dateKey].length > 0}
+          <h4 class="mt-3 font-mono text-[11px] text-fg-muted">CI schedules</h4>
+          <ul class="mt-1.5 space-y-2">
+            {#each ciEntriesByDay[dateKey] as entry (entry.key)}
+              <li><CiScheduleEntry {entry} dayLabel={header.fullLabel} {browserTimeZone} /></li>
             {/each}
           </ul>
         {/if}

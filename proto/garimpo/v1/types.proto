@@ -441,6 +441,12 @@ message Run {
   RunActivity activity = 23;
   FailureCause failure_cause = 24;
   RunPriorityReason priority_reason = 25;
+  optional RunCiSchedule ci_schedule = 26;
+}
+
+message RunCiSchedule {
+  optional string name = 1;
+  string cron_expression = 2;
 }
 
 message Job {
