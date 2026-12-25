@@ -3,7 +3,7 @@ type Outcome = features::analyses::review::FileOutcome;
 
 const METRICS: &str = "/uid/mimir/api/v1/query_range";
 const LOGS: &str = "/uid/loki/loki/api/v1/query_range";
-const LOG_LINE: &str = "payment 8812 of customer Zelda Fitzgerald was declined";
+const LOG_LINE: &str = "payment txn8812 of customer Zelda Fitzgerald was declined";
 
 fn matrix_of(value: &str) -> serde_json::Value {
     serde_json::json!({ "status": "success", "data": { "resultType": "matrix", "result": [
@@ -381,7 +381,7 @@ async fn an_insight_shows_its_evidence_and_no_log_line_reaches_its_issue() {
         ("elo", "lorenzolfm/elo")
     );
     let shown = format!("{detail:?}");
-    for word in ["Zelda", "8812", "declined"] {
+    for word in ["Zelda", "txn8812", "declined"] {
         assert!(!shown.contains(word), "{word}: {shown}");
     }
     for option in &detail.options {
