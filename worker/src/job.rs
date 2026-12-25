@@ -8487,8 +8487,7 @@ mod tests {
             crate::agent::bearer(&token),
         );
         let options = crate::options::RunOptions {
-            workstation: None,
-            node: None,
+            role: crate::options::Role::Server(crate::node::Config::default()),
             pause_file: None,
             server: "http://127.0.0.1:1".to_owned(),
             name: "test-worker".to_owned(),
@@ -8518,8 +8517,7 @@ mod tests {
         let headroom =
             crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
         std::sync::Arc::new(crate::agent::Context {
-            workstation: None,
-            node_watch: None,
+            machine_watch: crate::agent::MachineWatch::Nothing,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options,
@@ -8573,13 +8571,11 @@ mod tests {
             crate::agent::bearer(&token),
         );
         crate::agent::Context {
-            workstation: None,
-            node_watch: None,
+            machine_watch: crate::agent::MachineWatch::Nothing,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options: crate::options::RunOptions {
-                workstation: None,
-                node: None,
+                role: crate::options::Role::Server(crate::node::Config::default()),
                 pause_file: None,
                 server: "http://127.0.0.1:1".to_owned(),
                 name: "test-worker".to_owned(),
@@ -9008,7 +9004,7 @@ mod tests {
             secrets = ["TOKEN"]
         "#;
         let (mut context, sha) = context_for_steps(&root, ci_toml);
-        std::sync::Arc::get_mut(&mut context).unwrap().options.labels = vec!["deploy".to_owned()];
+        std::sync::Arc::get_mut(&mut context).unwrap().options.role = crate::options::Role::Deploy;
         let mut assignment =
             step_assignment(1, &sha, "deploy", &["TOKEN"], &[("TOKEN", "fake-token")]);
         assignment.project.as_mut().unwrap().cache_name = Some("main".to_owned());

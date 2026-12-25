@@ -128,12 +128,12 @@ impl Limits {
     }
 
     #[must_use]
-    pub const fn clear(self, signal: Signal) -> u32 {
+    pub fn clear(self, signal: Signal) -> u32 {
         match signal {
             Signal::MemoryAvailable => self.hold.saturating_add(self.hold / 4),
-            Signal::DiskUsed => self.hold.saturating_sub(2),
+            Signal::DiskUsed => self.hold.saturating_sub(2).max(1),
             Signal::CpuStall | Signal::MemoryStall | Signal::IoStall | Signal::Load => {
-                self.hold - self.hold.div_ceil(5)
+                (self.hold - self.hold.div_ceil(5)).max(1)
             },
         }
     }
@@ -258,6 +258,7 @@ impl Watch {
         if self.shed_checks < SHED_AFTER_CHECKS || !settled || is_stopping_one {
             return None;
         }
+        assert!(self.held.is_some(), "a worker that gives a job back takes no new one");
         self.shed_checks = 0;
         self.last_shed = Some(now);
         let reason = signal.describe(value, limits.shed());
@@ -291,6 +292,20 @@ mod tests {
             assert!(crate::pressure::Limits::try_new(signal, hold, hold).is_none());
             let clear = limits.clear(signal);
             assert!(if signal.is_worse_when_low() { clear > hold } else { clear < hold });
+        }
+    }
+
+    #[test]
+    fn the_strictest_limit_of_a_percentage_can_still_clear() {
+        for signal in crate::pressure::Signal::ALL {
+            if signal.is_worse_when_low() {
+                continue;
+            }
+            for hold in 1..crate::pressure::PERCENT_MAX {
+                let limits = crate::pressure::Limits::try_new(signal, hold, hold + 1).unwrap();
+                assert_eq!(limits.level(signal, 0), crate::pressure::Level::Clear, "{signal:?}");
+                assert_eq!(limits.level(signal, hold), crate::pressure::Level::Hold, "{signal:?}");
+            }
         }
     }
 }

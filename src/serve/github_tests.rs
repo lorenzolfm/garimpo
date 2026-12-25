@@ -5453,8 +5453,7 @@ async fn spawn_test_worker(
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
-        node: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
@@ -6211,8 +6210,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
     assert!(!any_failure_during_stop, "worker stop must never report a failed GitHub check");
 
     let worker2_options = garimpo_worker::options::RunOptions {
-        workstation: None,
-        node: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: harness.grpc_url.clone(),
         name: "homelab-restart".to_owned(),

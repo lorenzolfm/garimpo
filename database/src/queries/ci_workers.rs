@@ -102,14 +102,20 @@ impl WorkerBudgetLimit {
         cores_millicores: Option<crate::types::PositiveInteger>,
         memory_mib: Option<crate::types::PositiveInteger>,
     ) -> Result<Option<Self>, crate::Error> {
+        let corrupt = |detail: &str| {
+            crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has an invalid budget limit: {detail}", *worker_id).into(),
+            ))
+        };
+        let raw = |value: crate::types::PositiveInteger| {
+            u32::try_from(*value).unwrap_or_else(|_| unreachable!("PositiveInteger is positive"))
+        };
         match (cores_millicores, memory_mib) {
             (None, None) => Ok(None),
-            (Some(cores_millicores), Some(memory_mib)) => {
-                Ok(Some(Self { cores_millicores, memory_mib }))
-            },
-            _ => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
-                format!("worker {} has half a budget limit", *worker_id).into(),
-            ))),
+            (Some(cores), Some(memory)) => Self::try_from_raw(raw(cores), raw(memory))
+                .map(Some)
+                .map_err(|error| corrupt(&error.to_string())),
+            _ => Err(corrupt("cores and memory must both be present or both be NULL")),
         }
     }
 
@@ -637,6 +643,17 @@ pub struct WorkerHardware {
     pub disk_free_mib: crate::types::NonNegativeBigint,
 }
 
+impl WorkerHardware {
+    fn budget_refusal(self, budget: WorkerBudget) -> Option<String> {
+        (*budget.memory_mib > *self.memory_mib).then(|| {
+            format!(
+                "a budget of {} MiB is larger than the {} MiB of memory in this worker's machine",
+                *budget.memory_mib, *self.memory_mib,
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerLifecycle {
     Online { paused: bool, accepting_work: bool },
@@ -1061,21 +1078,19 @@ impl Worker {
     }
 
     fn budget_refusal(&self, budget: WorkerBudget) -> Option<String> {
-        let (cores, memory) = (budget.cores_millicores_u32(), budget.memory_mib_u32());
-        match self.budget_limit {
-            Some(limit) if !limit.holds(budget) => Some(format!(
-                "a budget of {cores}m and {memory} MiB is larger than the {}m and {} MiB that this \
-                 worker's node can spare",
-                limit.cores_millicores_u32(),
-                limit.memory_mib_u32(),
-            )),
-            None if *budget.memory_mib > *self.hardware.memory_mib => Some(format!(
-                "a budget of {memory} MiB is larger than the {} MiB of memory in this worker's \
-                 machine",
-                *self.hardware.memory_mib,
-            )),
-            Some(_) | None => None,
-        }
+        let Some(limit) = self.budget_limit else {
+            return self.hardware.budget_refusal(budget);
+        };
+        (!limit.holds(budget)).then(|| {
+            format!(
+                "a budget of {}m and {} MiB is larger than the {}m and {} MiB that this worker's \
+                 node can spare",
+                *budget.cores_millicores,
+                *budget.memory_mib,
+                *limit.cores_millicores,
+                *limit.memory_mib,
+            )
+        })
     }
 
     #[must_use]
@@ -1165,6 +1180,7 @@ pub enum PairWorkerOutcome {
     NameTaken,
     TooManyLabels,
     DeployBudgetUnsupported,
+    BudgetRefused(String),
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -1222,6 +1238,10 @@ pub async fn pair_worker(
     };
     if merged_labels.reserve_for_deploys() && input.budget.is_some() {
         return Ok(PairWorkerOutcome::DeployBudgetUnsupported);
+    }
+    let refusal = input.budget.and_then(|budget| input.hardware.budget_refusal(budget));
+    if let Some(refusal) = refusal {
+        return Ok(PairWorkerOutcome::BudgetRefused(refusal));
     }
 
     let active_named: Option<crate::types::WorkerId> = crate::schema::workers::table
@@ -1513,6 +1533,7 @@ pub async fn heartbeat_with_gate_and_budget(
     let next_budget_enabled =
         (was_enabled && !is_over_limit) || (owner.is_some() && stored_budget.is_none());
     assert!(!next_budget_enabled || next_budget.is_some());
+    assert!(!next_budget_enabled || !is_over_limit);
     assert!(current.budget_reserved_job_id.is_none() || was_enabled);
     let next_reserved_job = current.budget_reserved_job_id.filter(|_| next_budget_enabled);
     let next_reserved_skips = current.budget_reserved_skips.filter(|_| next_budget_enabled);

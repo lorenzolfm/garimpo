@@ -37,6 +37,7 @@ fn memory_limits(
     let most = crate::options::BUDGET_MEMORY_MIB_MAX;
     let shed = configured.shed().max(memory_floor_mib).min(most - 1);
     let hold = configured.hold().max(memory_floor_mib.saturating_add(LEASE_MARGIN_MIB)).min(most);
+    assert!(hold > memory_floor_mib || memory_floor_mib >= most, "leases stop above the floor");
     crate::pressure::Limits::try_new(crate::pressure::Signal::MemoryAvailable, hold, shed)
         .unwrap_or_else(|| unreachable!("the floor keeps the hold limit above the shed limit"))
 }
@@ -48,16 +49,13 @@ struct Leasing {
 
 pub struct NodeWatch {
     signals: &'static [crate::pressure::Signal],
-    thresholds: crate::pressure::Thresholds,
+    config: Config,
     leasing: std::sync::Mutex<Option<Leasing>>,
 }
 
 impl NodeWatch {
-    const fn new(
-        signals: &'static [crate::pressure::Signal],
-        thresholds: crate::pressure::Thresholds,
-    ) -> Self {
-        Self { signals, thresholds, leasing: std::sync::Mutex::new(None) }
+    const fn new(signals: &'static [crate::pressure::Signal], config: Config) -> Self {
+        Self { signals, config, leasing: std::sync::Mutex::new(None) }
     }
 
     pub async fn start(
@@ -73,7 +71,12 @@ impl NodeWatch {
             tracing::warn!(reason = %veto.reason, "this worker can lease only by fixed slots");
             return None;
         }
-        Some(Self::new(signals, config.thresholds.clone()))
+        Some(Self::new(signals, config.clone()))
+    }
+
+    #[must_use]
+    pub const fn budget_limit(&self) -> Option<BudgetLimit> {
+        self.config.budget_limit
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Leasing>> {
@@ -100,14 +103,14 @@ impl NodeWatch {
             return false;
         }
         let signal = crate::pressure::Signal::MemoryAvailable;
-        let limits = memory_limits(self.thresholds.get(signal), memory_floor_mib);
+        let limits = memory_limits(self.config.thresholds.get(signal), memory_floor_mib);
         tracing::info!(
             hold_below_mib = limits.hold(),
             shed_below_mib = limits.shed(),
             "leasing by budget, and watching the node's memory and pressure"
         );
         let mut pressure = leasing.take().map_or_else(
-            || crate::pressure::Watch::new(self.thresholds.clone()),
+            || crate::pressure::Watch::new(self.config.thresholds.clone()),
             |current| current.pressure,
         );
         pressure.set_limits(signal, limits);
@@ -186,10 +189,10 @@ mod tests {
         fn new(free_mib: u32) -> Self {
             let dir = std::env::temp_dir().join(format!("garimpo-node-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(dir.join("proc/pressure")).unwrap();
-            let thresholds = crate::pressure::Thresholds::default();
+            let config = crate::node::Config::default();
             Self {
                 dir,
-                watch: crate::node::NodeWatch::new(&crate::pressure::Signal::LINUX, thresholds),
+                watch: crate::node::NodeWatch::new(&crate::pressure::Signal::LINUX, config),
                 gate: crate::gate::GateController::new(None),
                 jobs: crate::workstation::RunningJobs::default(),
                 running: Vec::new(),
@@ -230,8 +233,7 @@ mod tests {
         fn check(&mut self) -> bool {
             self.now += crate::pressure::CHECK_EVERY;
             self.running.retain(|job| !job.cancel_token().is_shed());
-            let cgroups = self.dir.join("cgroup");
-            let readings = crate::headroom::linux_pressure(&self.dir.join("proc"), &cgroups, None);
+            let readings = crate::headroom::linux_pressure(&self.dir.join("proc"));
             self.watch.apply(self.now, &readings, &self.gate, &self.jobs)
         }
 

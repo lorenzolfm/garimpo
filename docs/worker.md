@@ -704,6 +704,7 @@ Take the smallest. Watch the node for a day before you raise it.
 
 While a worker leases by budget, it reads the node's `/proc/meminfo` and `/proc/pressure` every 5
 seconds. A pod sees the values of the whole node there, so this needs no permission and no observer.
+The CPU signal counts the builds too; on a workstation it leaves them out.
 
 | Signal | No new job from | Gives a job back from | Clear |
 | --- | --- | --- | --- |

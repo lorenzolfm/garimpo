@@ -826,6 +826,8 @@ no new job, then gives back one job at a time.
 
 - **Where the numbers come from:** `/proc/meminfo` and `/proc/pressure`. Neither is namespaced, so the
   worker's pod sees the whole node. The Nix daemon observer only knows its own pod.
+- **The CPU of the whole node:** `some avg10` of `/proc/pressure/cpu`, CI included. A workstation
+  leaves CI out, because there only the owner's programs matter.
 - **Not the disk's size:** a server's disk can be 80% full every day. `diskUsedPercent` would then hold
   the worker forever. The gate and the garbage collection still look at it.
 - **The floor moves the limits:** a hold starts at least 2048 MiB above `budget_memory_floor_mib`, so

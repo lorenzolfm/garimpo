@@ -104,16 +104,20 @@ impl HeadroomSampler {
         if cfg!(target_os = "macos") {
             macos_pressure(self.host_cores).await
         } else {
-            linux_pressure(
-                std::path::Path::new("/proc"),
-                std::path::Path::new("/sys/fs/cgroup"),
-                self.nix_daemon_cgroup.as_deref(),
-            )
+            linux_pressure(std::path::Path::new("/proc"))
         }
     }
 
     pub async fn pressure(&self, state_dir: &std::path::Path) -> crate::pressure::Readings {
         let mut readings = self.node_pressure().await;
+        let owner_cpu_stall = linux_owner_cpu_stall(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+            self.nix_daemon_cgroup.as_deref(),
+        );
+        if let Some(percent) = owner_cpu_stall {
+            readings.insert(crate::pressure::Signal::CpuStall, percent);
+        }
         let disk_used = [std::path::Path::new("/nix/store"), state_dir]
             .into_iter()
             .filter_map(|path| crate::nix_gc::DiskUsage::for_path(path).ok())
@@ -413,11 +417,28 @@ fn whole_percent(value: f64, max: u32) -> u32 {
     percent
 }
 
-pub(crate) fn linux_pressure(
+pub(crate) fn linux_pressure(proc_root: &std::path::Path) -> crate::pressure::Readings {
+    let every_task_stall =
+        |name: &str| read_psi_avg10(&proc_root.join("pressure").join(name), StallOf::EveryTask);
+    let memory_available_mib = read_mem_available_bytes(proc_root)
+        .map(|bytes| u32::try_from(bytes / MIB).unwrap_or(MEMORY_MIB_MAX).min(MEMORY_MIB_MAX));
+    let percents = [
+        (crate::pressure::Signal::CpuStall, read_cpu_psi_some_avg10(proc_root)),
+        (crate::pressure::Signal::MemoryStall, every_task_stall("memory")),
+        (crate::pressure::Signal::IoStall, every_task_stall("io")),
+    ];
+    percents
+        .into_iter()
+        .filter_map(|(signal, value)| Some((signal, whole_percent(value?, 100))))
+        .chain(memory_available_mib.map(|mib| (crate::pressure::Signal::MemoryAvailable, mib)))
+        .collect()
+}
+
+fn linux_owner_cpu_stall(
     proc_root: &std::path::Path,
     cgroup_root: &std::path::Path,
     nix_daemon_cgroup: Option<&std::path::Path>,
-) -> crate::pressure::Readings {
+) -> Option<u32> {
     let own_cgroup =
         read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
     let holds_ci = |slice: &std::path::Path| {
@@ -426,30 +447,13 @@ pub(crate) fn linux_pressure(
             .flatten()
             .any(|cgroup| cgroup.starts_with(slice))
     };
-    let owner_slices: Vec<std::path::PathBuf> = ["user.slice", "system.slice"]
+    ["user.slice", "system.slice"]
         .into_iter()
         .map(|name| cgroup_root.join(name))
         .filter(|slice| !holds_ci(slice))
-        .collect();
-    let owner_cpu_stall = owner_slices
-        .iter()
         .filter_map(|slice| read_psi_avg10(&slice.join("cpu.pressure"), StallOf::SomeTask))
-        .max_by(f64::total_cmp);
-    let cpu_stall = owner_cpu_stall.or_else(|| read_cpu_psi_some_avg10(proc_root));
-    let host_stall =
-        |name: &str| read_psi_avg10(&proc_root.join("pressure").join(name), StallOf::EveryTask);
-    let memory_available_mib = read_mem_available_bytes(proc_root)
-        .map(|bytes| u32::try_from(bytes / MIB).unwrap_or(MEMORY_MIB_MAX).min(MEMORY_MIB_MAX));
-    let percents = [
-        (crate::pressure::Signal::CpuStall, cpu_stall),
-        (crate::pressure::Signal::MemoryStall, host_stall("memory")),
-        (crate::pressure::Signal::IoStall, host_stall("io")),
-    ];
-    percents
-        .into_iter()
-        .filter_map(|(signal, value)| Some((signal, whole_percent(value?, 100))))
-        .chain(memory_available_mib.map(|mib| (crate::pressure::Signal::MemoryAvailable, mib)))
-        .collect()
+        .max_by(f64::total_cmp)
+        .map(|percent| whole_percent(percent, 100))
 }
 
 fn compute_linux_host_cores_free(
@@ -1194,7 +1198,7 @@ Pages speculative:                         2768.
     }
 
     #[test]
-    fn linux_pressure_leaves_the_slices_that_hold_ci_out_of_the_cpu_stall() {
+    fn the_owners_cpu_stall_leaves_out_the_slices_that_hold_ci_and_the_nodes_does_not() {
         let dir = std::env::temp_dir().join(format!("garimpo-pressure-{}", std::process::id()));
         let (proc_root, cgroup_root) = (dir.join("proc"), dir.join("cgroup"));
         std::fs::create_dir_all(proc_root.join("pressure")).unwrap();
@@ -1214,16 +1218,18 @@ Pages speculative:                         2768.
             std::fs::create_dir_all(cgroup_root.join(slice).join("w.service")).unwrap();
             std::fs::write(cgroup_root.join(slice).join("cpu.pressure"), stall(some, 0)).unwrap();
         }
-        let read = |daemon: Option<&std::path::Path>| {
-            crate::headroom::linux_pressure(&proc_root, &cgroup_root, daemon)
+        let node = crate::headroom::linux_pressure(&proc_root);
+        assert_eq!(node[&crate::pressure::Signal::CpuStall], 95, "a node counts CI too");
+        assert_eq!(node[&crate::pressure::Signal::MemoryStall], 7);
+        assert_eq!(node[&crate::pressure::Signal::IoStall], 25);
+        assert_eq!(node[&crate::pressure::Signal::MemoryAvailable], 4_096);
+        let owner = |cgroup_root: &std::path::Path, daemon: Option<&std::path::Path>| {
+            crate::headroom::linux_owner_cpu_stall(&proc_root, cgroup_root, daemon)
         };
-        let own_daemon = read(None);
-        assert_eq!(own_daemon[&crate::pressure::Signal::CpuStall], 70);
-        assert_eq!(own_daemon[&crate::pressure::Signal::MemoryStall], 7);
-        assert_eq!(own_daemon[&crate::pressure::Signal::IoStall], 25);
-        assert_eq!(own_daemon[&crate::pressure::Signal::MemoryAvailable], 4_096);
+        assert_eq!(owner(&cgroup_root, None), Some(70));
         let host_daemon = cgroup_root.join("system.slice/nix-daemon.service");
-        assert_eq!(read(Some(&host_daemon))[&crate::pressure::Signal::CpuStall], 12);
+        assert_eq!(owner(&cgroup_root, Some(&host_daemon)), Some(12));
+        assert_eq!(owner(&dir.join("a-pod-has-no-slices"), None), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

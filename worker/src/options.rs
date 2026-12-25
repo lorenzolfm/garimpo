@@ -104,9 +104,15 @@ pub struct RunOptions {
     pub nix_daemon_observer: Option<std::path::PathBuf>,
     pub owner_active_cmd: Option<std::path::PathBuf>,
     pub budget: Option<BudgetConfig>,
-    pub workstation: Option<crate::workstation::Config>,
-    pub node: Option<crate::node::Config>,
+    pub role: Role,
     pub pause_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    Deploy,
+    Workstation(crate::workstation::Config),
+    Server(crate::node::Config),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,8 +222,8 @@ fn seconds(
 
 impl RunOptions {
     #[must_use]
-    pub fn is_deploy_worker(&self) -> bool {
-        self.labels.iter().any(|label| label == DEPLOY_LABEL)
+    pub const fn is_deploy_worker(&self) -> bool {
+        matches!(self.role, Role::Deploy)
     }
 
     pub fn parse(arguments: Vec<String>) -> Result<Self, OptionError> {
@@ -537,16 +543,16 @@ impl RunOptions {
             (BUDGET_LIMIT_CORES, given.budget_limit_cores_millicores.is_some()),
             (BUDGET_LIMIT_MEMORY, given.budget_limit_memory_mib.is_some()),
         ];
-        let node = if is_deploy {
+        let role = if is_deploy {
             let reason = "deploy workers cannot use budget leasing";
             refuse_given(&limits_given, reason)?;
             refuse_given(&[("--pressure", !given.pressure.is_empty())], reason)?;
-            None
-        } else if workstation.is_some() {
+            Role::Deploy
+        } else if let Some(workstation) = workstation {
             refuse_given(&limits_given, "the owner of a workstation sets its budgets")?;
-            None
+            Role::Workstation(workstation)
         } else {
-            Some(parse_node_config(
+            Role::Server(parse_node_config(
                 budget,
                 given.budget_limit_cores_millicores.as_deref(),
                 given.budget_limit_memory_mib.as_deref(),
@@ -578,8 +584,7 @@ impl RunOptions {
             nix_daemon_observer,
             owner_active_cmd,
             budget,
-            workstation,
-            node,
+            role,
             pause_file,
         })
     }
@@ -1421,16 +1426,30 @@ mod tests {
         }
     }
 
+    fn server(options: crate::options::RunOptions) -> crate::node::Config {
+        match options.role {
+            crate::options::Role::Server(config) => config,
+            other => panic!("expected a server, got {other:?}"),
+        }
+    }
+
+    fn workstation(options: crate::options::RunOptions) -> crate::workstation::Config {
+        match options.role {
+            crate::options::Role::Workstation(config) => config,
+            other => panic!("expected a workstation, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_present_budget_makes_the_worker_a_workstation() {
         let run = |extra: &[&str]| {
             let away = ["--budget-cores-millicores", "24000", "--budget-memory-mib", "40960"];
             parse(&[&REQUIRED[..], &away, extra].concat())
         };
-        assert_eq!(run(&[]).unwrap().workstation, None);
+        assert_eq!(server(run(&[]).unwrap()), crate::node::Config::default());
 
         let zero = ["--present-budget-cores-millicores", "0", "--present-budget-memory-mib", "0"];
-        let config = run(&zero).unwrap().workstation.unwrap();
+        let config = workstation(run(&zero).unwrap());
         assert_eq!(config.present, crate::workstation::PresentBudget::NoJobs);
         assert_eq!(config.away.cores_millicores.get(), 24_000);
         assert_eq!(config.thresholds, crate::pressure::Thresholds::default());
@@ -1438,7 +1457,7 @@ mod tests {
         let share =
             ["--present-budget-cores-millicores", "4000", "--present-budget-memory-mib", "8192"];
         let pressure = ["--pressure", "cpu-stall-percent=30:60"];
-        let config = run(&[&share[..], &pressure].concat()).unwrap().workstation.unwrap();
+        let config = workstation(run(&[&share[..], &pressure].concat()).unwrap());
         let crate::workstation::PresentBudget::Share(present) = config.present else {
             panic!("expected a share, got {:?}", config.present);
         };
@@ -1471,10 +1490,10 @@ mod tests {
     #[test]
     fn a_server_worker_watches_its_node_and_declares_the_largest_budget_it_can_have() {
         let run = |extra: &[&str]| parse(&[&REQUIRED[..], extra].concat());
-        assert_eq!(run(&[]).unwrap().node, Some(crate::node::Config::default()));
+        assert_eq!(server(run(&[]).unwrap()), crate::node::Config::default());
 
         let pressure = ["--pressure", "io-stall-percent=10:30"];
-        let node = run(&[&LIMIT[..], &pressure].concat()).unwrap().node.unwrap();
+        let node = server(run(&[&LIMIT[..], &pressure].concat()).unwrap());
         let limit = node.budget_limit.unwrap();
         assert_eq!((limit.cores_millicores.get(), limit.memory_mib.get()), (11_000, 9_391));
         let io = node.thresholds.get(crate::pressure::Signal::IoStall);
@@ -1498,6 +1517,6 @@ mod tests {
         ] {
             assert!(run(refused).is_err(), "{refused:?}");
         }
-        assert_eq!(run(&["--label", "deploy"]).unwrap().node, None);
+        assert!(run(&["--label", "deploy"]).unwrap().is_deploy_worker());
     }
 }

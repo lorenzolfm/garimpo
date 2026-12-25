@@ -347,20 +347,50 @@ pub struct Context {
     pub local_work: crate::local_work::LocalWork,
     pub gate: std::sync::Arc<crate::gate::GateController>,
     pub headroom: crate::headroom::HeadroomSampler,
-    pub workstation: Option<crate::workstation::Workstation>,
-    pub node_watch: Option<crate::node::NodeWatch>,
+    pub machine_watch: MachineWatch,
     pub running_jobs: crate::workstation::RunningJobs,
     pub nix_gc: crate::nix_gc::NixGc,
     pub has_nix: bool,
 }
 
-impl Context {
-    pub fn request_heartbeat(&self) {
-        self.heartbeat_wake.notify_one();
+pub enum MachineWatch {
+    Nothing,
+    Workstation(crate::workstation::Workstation),
+    Node(crate::node::NodeWatch),
+}
+
+impl MachineWatch {
+    async fn start(
+        role: &crate::options::Role,
+        headroom: &crate::headroom::HeadroomSampler,
+    ) -> Self {
+        match role {
+            crate::options::Role::Deploy => Self::Nothing,
+            crate::options::Role::Workstation(config) => {
+                Self::Workstation(crate::workstation::Workstation::new(config.clone()))
+            },
+            crate::options::Role::Server(config) => {
+                let node_watch = crate::node::NodeWatch::start(config, headroom).await;
+                node_watch.map_or(Self::Nothing, Self::Node)
+            },
+        }
     }
 
     const fn supports_budget_leasing(&self) -> bool {
-        self.workstation.is_some() || self.node_watch.is_some()
+        match self {
+            Self::Nothing => false,
+            Self::Workstation(_) | Self::Node(_) => true,
+        }
+    }
+
+    const fn is_workstation(&self) -> bool {
+        matches!(self, Self::Workstation(_))
+    }
+}
+
+impl Context {
+    pub fn request_heartbeat(&self) {
+        self.heartbeat_wake.notify_one();
     }
 
     async fn nix_daemon_ready(&self, slot: u16) -> bool {
@@ -766,11 +796,20 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     };
     let blocked = context.slots.blocked_snapshot();
     let veto = context.gate.current_veto();
-    let headroom = match &context.workstation {
-        None => context.headroom.sample(veto.as_ref()).await,
-        Some(workstation) => {
+    let headroom = match &context.machine_watch {
+        MachineWatch::Nothing | MachineWatch::Node(_) => {
+            context.headroom.sample(veto.as_ref()).await
+        },
+        MachineWatch::Workstation(workstation) => {
             let is_present = workstation.presence() == crate::workstation::Presence::Present;
             context.headroom.sample_for_known_owner(veto.as_ref(), is_present).await
+        },
+    };
+    let (owner_budget, budget_limit) = match &context.machine_watch {
+        MachineWatch::Nothing => (None, None),
+        MachineWatch::Workstation(workstation) => (Some(workstation.budget_report()), None),
+        MachineWatch::Node(node_watch) => {
+            (None, node_watch.budget_limit().map(crate::node::BudgetLimit::to_proto))
         },
     };
     let accepting_work =
@@ -785,22 +824,14 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         rooted_run_ids: rooted.keys().copied().collect(),
         gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
         headroom,
-        supports_budget_leasing: context.supports_budget_leasing(),
-        owner_budget: context
-            .workstation
-            .as_ref()
-            .map(crate::workstation::Workstation::budget_report),
+        supports_budget_leasing: context.machine_watch.supports_budget_leasing(),
+        owner_budget,
         build: crate::BUILD.map(str::to_owned),
-        budget_limit: context
-            .options
-            .node
-            .as_ref()
-            .and_then(|node| node.budget_limit)
-            .map(crate::node::BudgetLimit::to_proto),
+        budget_limit,
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
-    if let Some(node_watch) = &context.node_watch {
+    if let MachineWatch::Node(node_watch) = &context.machine_watch {
         let worker = response.worker.as_ref().filter(|worker| worker.budget_leasing);
         let budget = worker.and_then(|worker| worker.budget.as_ref());
         if node_watch.follow(budget, &context.gate) {
@@ -932,9 +963,9 @@ async fn check_machine(context: &Context) -> bool {
         .pause_file
         .as_deref()
         .is_some_and(|path| crate::workstation::check_pause(path, &context.gate));
-    let budget_changed = match &context.workstation {
-        None => false,
-        Some(workstation) => {
+    let watch_changed = match &context.machine_watch {
+        MachineWatch::Nothing => false,
+        MachineWatch::Workstation(workstation) => {
             workstation
                 .check(
                     &context.headroom,
@@ -944,14 +975,11 @@ async fn check_machine(context: &Context) -> bool {
                 )
                 .await
         },
-    };
-    let node_changed = match &context.node_watch {
-        None => false,
-        Some(node_watch) => {
+        MachineWatch::Node(node_watch) => {
             node_watch.check(&context.headroom, &context.gate, &context.running_jobs).await
         },
     };
-    pause_changed || budget_changed || node_changed
+    pause_changed || watch_changed
 }
 
 async fn machine_monitor(context: std::sync::Arc<Context>) {
@@ -972,7 +1000,7 @@ async fn watch_machine(context: &Context) {
 }
 
 async fn collect_garbage_for_workstation(context: &Context) {
-    if context.workstation.is_none() {
+    if !context.machine_watch.is_workstation() {
         return;
     }
     loop {
@@ -1058,7 +1086,7 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                     context.options.ci_slot_memory_mib,
                     context.options.max_concurrency,
                 ) {
-                    let weight = if context.workstation.is_some() { 0 } else { weight };
+                    let weight = if context.machine_watch.is_workstation() { 0 } else { weight };
                     permit.into_batch(weight, &held_by);
                 } else {
                     permit.into_ci();
@@ -1325,6 +1353,8 @@ pub async fn serve_with_runtime(
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Error> {
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
+    let has_deploy_label = options.labels.iter().any(|label| label == crate::options::DEPLOY_LABEL);
+    assert_eq!(options.is_deploy_worker(), has_deploy_label, "the deploy label sets the role");
     let local_work = crate::local_work::LocalWork::contain();
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
@@ -1399,12 +1429,8 @@ pub async fn serve_with_runtime(
         options.owner_active_cmd.clone(),
     )
     .with_nix_daemon_observer(options.nix_daemon_observer.clone());
-    let workstation = options.workstation.clone().map(crate::workstation::Workstation::new);
-    let node_watch = match &options.node {
-        None => None,
-        Some(node) => crate::node::NodeWatch::start(node, &headroom).await,
-    };
-    let supports_budget_leasing = workstation.is_some() || node_watch.is_some();
+    let machine_watch = MachineWatch::start(&options.role, &headroom).await;
+    let supports_budget_leasing = machine_watch.supports_budget_leasing();
     let bearer = credential(&options, &channel, probe, supports_budget_leasing).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
@@ -1452,8 +1478,7 @@ pub async fn serve_with_runtime(
         local_work,
         gate,
         headroom,
-        workstation,
-        node_watch,
+        machine_watch,
         running_jobs: crate::workstation::RunningJobs::default(),
         nix_gc,
         has_nix: probe.nix,
@@ -1529,9 +1554,8 @@ pub async fn serve_with_runtime(
         .gate
         .is_configured()
         .then(|| tokio::spawn(gate_monitor(std::sync::Arc::clone(&context))));
-    let watches_machine = context.workstation.is_some()
-        || context.node_watch.is_some()
-        || context.options.pause_file.is_some();
+    let watches_machine =
+        context.machine_watch.supports_budget_leasing() || context.options.pause_file.is_some();
     let machine_task =
         watches_machine.then(|| tokio::spawn(machine_monitor(std::sync::Arc::clone(&context))));
     let mut slot_result = Ok(());

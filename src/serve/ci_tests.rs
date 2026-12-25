@@ -4764,8 +4764,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
-        node: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "gate-worker".to_owned(),
@@ -5741,35 +5740,41 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
         .into_inner()
         .token;
 
-    let paired = worker_client
-        .pair(crate::proto::PairRequest {
-            pairing_token: token,
-            name: "budget-worker".to_owned(),
-            target: Some(crate::proto::WorkerTargetInput {
-                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
-            }),
-            hardware: Some(crate::proto::WorkerHardware {
-                cpu_cores: 16,
-                memory_mib: 32_768,
-                disk_free_mib: 200_000,
-            }),
-            capabilities: Some(crate::proto::WorkerCapabilities {
-                nix: true,
-                nix_eval_jobs: true,
-                podman: false,
-                docker: false,
-                fuzz: false,
-                batch_lane: None,
-            }),
-            labels: Vec::new(),
-            max_concurrency: 2,
-            accepting_work: true,
-            budget: None,
-            supports_budget_leasing: true,
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let pair_request = |budget| crate::proto::PairRequest {
+        pairing_token: token.clone(),
+        name: "budget-worker".to_owned(),
+        target: Some(crate::proto::WorkerTargetInput {
+            target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+        }),
+        hardware: Some(crate::proto::WorkerHardware {
+            cpu_cores: 16,
+            memory_mib: 32_768,
+            disk_free_mib: 200_000,
+        }),
+        capabilities: Some(crate::proto::WorkerCapabilities {
+            nix: true,
+            nix_eval_jobs: true,
+            podman: false,
+            docker: false,
+            fuzz: false,
+            batch_lane: None,
+        }),
+        labels: Vec::new(),
+        max_concurrency: 2,
+        accepting_work: true,
+        budget,
+        supports_budget_leasing: true,
+    };
+    let over_machine = crate::proto::WorkerBudget {
+        cores_millicores: 8_000,
+        memory_mib: 32_769,
+        max_jobs: None,
+        memory_floor_mib: None,
+    };
+    let refused = worker_client.pair(pair_request(Some(over_machine))).await.map(drop).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().contains("32768 MiB of memory in this worker's machine"));
+    let paired = worker_client.pair(pair_request(None)).await.unwrap().into_inner();
     let worker_id = paired.worker.as_ref().unwrap().id;
     let bearer = paired.bearer_token;
 
