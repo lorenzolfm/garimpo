@@ -302,7 +302,8 @@ fn each_cut_text_of_a_fix_is_named() {
         decided: None,
         rows: vec![features::fixes::view::Row {
             check,
-            before: Some(unreadable()),
+            at_start: Some(unreadable()),
+            before_deploy: Some(unreadable()),
             readings: vec![("After 1 hour", unreadable())],
             verdict: None,
         }],
@@ -316,7 +317,8 @@ fn each_cut_text_of_a_fix_is_named() {
         shown.cut,
         [
             cut("fix.results[0].title", "bytes", 1_024, 5_000),
-            cut("fix.results[0].before.problem", "bytes", 1_024, 5_000),
+            cut("fix.results[0].at_start.problem", "bytes", 1_024, 5_000),
+            cut("fix.results[0].before_deploy.problem", "bytes", 1_024, 5_000),
             cut("fix.results[0].readings[0].problem", "bytes", 1_024, 5_000),
             cut("fix.tried_before[0].solution", "bytes", 1_024, 5_000),
             cut("fix.tried_before[0].reason", "bytes", 4_096, 5_000),

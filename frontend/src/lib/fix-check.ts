@@ -77,9 +77,15 @@ export interface ReadingView {
 
 export interface CheckedView {
   check: CheckView;
-  before: ReadingView | null;
+  atStart: ReadingView | null;
+  beforeDeploy: ReadingView | null;
   readings: ReadingView[];
   verdict: VerdictName | null;
+}
+
+export interface BeforeLine {
+  text: string;
+  when: string;
 }
 
 export interface TriedView {
@@ -259,11 +265,17 @@ export function outcomeText(outcome: OutcomeView): string {
   }
 }
 
-export function beforeText({ check, before }: CheckedView): string {
-  if (check.before !== null) {
-    return formatPoint(check.before);
+export function beforeLines({ check, atStart, beforeDeploy }: CheckedView): BeforeLine[] {
+  const lines: BeforeLine[] = [];
+  if (beforeDeploy !== null) {
+    lines.push({ text: outcomeText(beforeDeploy.outcome), when: "just before the deploy" });
   }
-  return before === null ? "Not read yet" : outcomeText(before.outcome);
+  if (check.before !== null) {
+    lines.push({ text: formatPoint(check.before), when: "at the start" });
+  } else if (atStart !== null) {
+    lines.push({ text: outcomeText(atStart.outcome), when: "at the start" });
+  }
+  return lines;
 }
 
 export function stageText(fix: FixView): string {

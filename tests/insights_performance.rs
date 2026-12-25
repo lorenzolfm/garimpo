@@ -692,6 +692,172 @@ async fn reflect_does_not_mark_zero_sample_tracking_insight_as_improved() {
     close.close();
 }
 
+struct MergedAt(time::OffsetDateTime);
+
+impl features::loops::IssueTracker for MergedAt {
+    fn track_issue<'a>(
+        &'a self,
+        _: &'a database::types::GithubLogin,
+        _: &'a database::types::GithubRepoName,
+        _: Option<database::types::PositiveBigint>,
+        _: database::types::PositiveInteger,
+    ) -> features::loops::Tracking<'a> {
+        let merge = features::loops::Merge { at: self.0, commit: Some(fixed_sha(8)) };
+        let pull = features::loops::ClosingPullRequest {
+            number: 8.try_into().unwrap(),
+            state: features::loops::PullRequestState::Merged,
+            merge: Some(merge),
+        };
+        let issue = features::loops::TrackedIssue { is_open: false, closed_by: vec![pull] };
+        Box::pin(std::future::ready(Ok(issue)))
+    }
+}
+
+impl features::fixes::Releases for MergedAt {
+    fn contains_commit<'a>(
+        &'a self,
+        _: &'a database::types::GithubLogin,
+        _: &'a database::types::GithubRepoName,
+        _: Option<database::types::PositiveBigint>,
+        _: &'a database::types::Commit,
+        version: &'a database::types::fixes::RunningVersion,
+    ) -> features::fixes::Comparing<'a> {
+        unreachable!("a CI change isn't deployed as {}", version.as_str())
+    }
+}
+
+#[tokio::test]
+async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
+    for (has_enough_runs, seconds_after, expected) in [
+        (true, 200, sentinel::check::Verdict::NotFixed),
+        (true, 400, sentinel::check::Verdict::Worse),
+        (true, 50, sentinel::check::Verdict::Fixed),
+        (false, 400, sentinel::check::Verdict::NotFixed),
+    ] {
+        let test_db = database::testing::test_database().await;
+        let t0 = time::OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(t0));
+        let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+        let pool = db.pool();
+        let day = |days: i64| t0 + time::Duration::days(days);
+        let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+        let check = database::types::JobName::try_from("check").unwrap();
+        let runs = [(1, 100), (4, 200), (5, 200), (8, seconds_after), (9, seconds_after)];
+        let seeds = runs.map(|(at, seconds)| database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(7_000 + u32::try_from(at).unwrap()),
+            check_name: check.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: day(at),
+            started_at: day(at),
+            finished_at: day(at) + time::Duration::seconds(seconds),
+        });
+        let seed = async |seeds: &[database::queries::performance::SeedCompletedRun]| {
+            let seeds = seeds.to_vec();
+            let seeding = pool.write(async move |connection| {
+                for seed in &seeds {
+                    let _ = database::queries::performance::seed_completed_run(connection, seed)
+                        .await?;
+                }
+                Ok(())
+            });
+            database::within(database::Budget::of(1), seeding).await.unwrap();
+        };
+        seed(&seeds[..1]).await;
+        *clock.lock().unwrap() = day(2);
+        let metric = database::types::insights::InsightMetric::JobDurationP95;
+        let scope = database::types::insights::InsightScope::Check(check.clone());
+        let title = "Speed up the check".to_owned();
+        let input = features::insights::CreateInsightInput {
+            project_slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            target: database::types::insights::InsightTarget::try_new(metric, scope).unwrap(),
+            title: database::types::insights::InsightTitle::parse(title).unwrap(),
+            action: database::types::insights::InsightAction::parse("Cache".to_owned()).unwrap(),
+            github_issue_number: None,
+            baseline_days: features::insights::BaselineDays::DEFAULT,
+            threshold_ratio: database::types::insights::ThresholdRatio::DEFAULT,
+            reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7).unwrap(),
+            reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(2).unwrap(),
+        };
+        let creating = features::insights::create_insight_for_project(&pool, &input);
+        let created = database::within(database::Budget::of(1), creating).await.unwrap();
+        let features::insights::CreateInsightOutcome::Created(insight) = created else {
+            panic!("the project exists");
+        };
+        let id = features::inbox::item::ItemId::Insight(insight.id);
+        let around =
+            features::inbox::detail::Around { config: None, base_url: None, can_file: true };
+        let preparing = features::fixes::acts::prepare(&pool, around, id.clone(), None);
+        let prepared = Box::pin(database::within(database::Budget::of(1), preparing)).await;
+        let features::fixes::acts::PrepareOutcome::Prepared(prepared) = prepared.unwrap() else {
+            panic!("an insight has a plan");
+        };
+        let plan = prepared.plan.unwrap();
+        let opening = features::fixes::acts::open(&pool, id.clone(), &plan, None, None);
+        let opened = database::within(database::Budget::of(1), opening).await.unwrap();
+        assert_eq!(opened, features::fixes::acts::OpenOutcome::Opened);
+        let (client, connection) =
+            tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let link = "UPDATE insights SET github_issue_number = 201";
+        assert_eq!(client.execute(link, &[]).await.unwrap(), 1);
+
+        let merged = MergedAt(day(6));
+        let look = async || {
+            let sources = features::fixes::Sources {
+                pool: &pool,
+                config: None,
+                eyes: None,
+                github: Some(&merged),
+                signals: None,
+                integrations: None,
+            };
+            let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
+            let looking = features::fixes::watch::look_at_due(sources, || false);
+            let looked = Box::pin(database::within(budget, looking)).await.unwrap();
+            assert_eq!(looked.errors, 0);
+            looked.judged
+        };
+        look().await;
+        if has_enough_runs {
+            seed(&seeds[1..3]).await;
+        }
+        *clock.lock().unwrap() = day(6);
+        look().await;
+        seed(&seeds[3..]).await;
+        *clock.lock().unwrap() = day(14);
+        let closed = features::insights::IssueState::Closed { closed_at: day(6) };
+        let fetcher = FakeIssueFetcher { states: [(201, closed)].into() };
+        let reflecting = features::insights::reflect_once(&pool, Some(&fetcher));
+        let summary = database::within(database::Budget::of(3), reflecting).await.unwrap();
+        assert_eq!((summary.started_tracking, summary.evaluated), (1, 1));
+        let mut judged = 0;
+        for _ in 0..3 {
+            judged += look().await;
+        }
+        assert_eq!(judged, 1);
+        let of = database::queries::inbox::Item::Insight(insight.id);
+        let reading = pool.read(async move |connection| {
+            database::queries::fixes::watches_of(connection, &of).await
+        });
+        let watch = database::within(database::Budget::of(1), reading).await.unwrap().remove(0);
+        let database::queries::fixes::Phase::Judged { judged, .. } = &watch.phase else {
+            panic!("{watch:?}");
+        };
+        let verdict = features::fixes::verdict_from_db(judged.verdict);
+        let reason: &str = &judged.reason;
+        assert_eq!(verdict, expected, "{reason}");
+        let before =
+            if has_enough_runs { "200 just before the deploy" } else { "100 at the start" };
+        let before = format!("{before}, {seconds_after} now.");
+        assert!(reason.contains(&before), "{reason}");
+        close.close();
+    }
+}
+
 #[tokio::test]
 async fn postgres_rejects_illegal_insight_states_and_transitions() {
     let test_db = database::testing::test_database().await;

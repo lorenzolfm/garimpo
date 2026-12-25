@@ -416,19 +416,23 @@ the same signals again, and says whether the problem is gone. It only reads. It 
 when a person clicks.
 
 **The plan is fixed before the fix.** The page shows it before **Start**, and Start stores it with the
-values of that moment. Each check has a query, a limit and the value before. A person can change a
-limit, leave a check out, add one, or watch for longer, from 1 to 30 days. An edit is refused when the
-plan on the server changed since the page was opened.
+values of that moment. Each check has a query, a limit and the value at the start. A person can change
+a limit, leave a check out, add one, or watch for longer, from 1 to 30 days. An edit is refused when
+the plan on the server changed since the page was opened.
 
 | Check | From | Says |
 | --- | --- | --- |
 | The problem | The finding's own query and limit, whether Sentinel still reports it, each signal that a suggestion cites, or garimpo's measurement for an insight | Whether it is gone |
 | Extra ones | The solution or a person: PromQL, LogQL, one SQL query, or the name of a [saved query](../integrations.md#saved-queries) | Whether it is gone |
 | Guards | Error lines, restarts, pods that weren't ready for 10 minutes, unhealthy Argo CD apps | Whether something else broke |
-| Use | Normal log lines in a day, against the day before | Whether enough happened to prove anything |
+| Use | Normal log lines in a day, against the day before the deploy | Whether enough happened to prove anything |
 
 A cited signal is fixed when it is at least 20% better than the cited value. Lower counts as better
 unless the loop's agent said otherwise, and the plan says so.
+
+The sign of use reads at most 100 log lines from each hour of the day, so a day is at most 2,400
+lines. Counting all lines of a project with many logs takes longer than the 15 seconds that a check
+gets. This way the time doesn't grow with the logs, and a quiet project still has an exact count.
 
 **It waits for the deploy, and not for the merge.** The pull request that closes the issue gives the
 merge commit. The cluster's metrics give the versions that run: the `sha` label of
@@ -442,17 +446,39 @@ test starts with the merge, because nothing is deployed.
 - A later deploy doesn't end the watch. The timeline shows it, and a "Worse" names it.
 - After 30 days with no deploy, or 90 days with no merge, the verdict is "Can't tell".
 
-**When it reads.** The `check-fixes` cron looks each minute for what is due. garimpo reads 10 minutes
-after the deploy, after 1 hour, and at the end: 24 hours, or longer when a query looks further back or
-an insight needs more days. A check counts only when its whole window is after the deploy. Whether
-Sentinel still reports the problem counts 75 minutes later, after its next slow sweep. Everything is in
-Postgres, so a restart loses nothing.
+**"Worse" compares with just before the deploy.** The value that raised the finding, or the one from
+Start, can be days older than the deploy, and what happened in between isn't the fault of the fix. The
+page shows both values.
+
+- garimpo notices a deploy up to 5 minutes late, or up to an hour late after 3 days. So it asks the
+  metrics, logs and traces for a past moment: 5 minutes, 15 minutes, 1 hour or 3 hours before it
+  noticed the deploy, the first one at which no pod had the fix. It never goes back further than the
+  merge, because the fix can't run before that.
+- For an insight it measures the days before the merge, as many as the insight reflects on. With
+  fewer runs in those days than the insight needs for its own verdict, there is no such value.
+- A SQL query can't be asked about the past. garimpo runs it when it sees the merge and then each hour
+  until the deploy. A value that is over 2 hours old at the deploy doesn't count. A change that takes
+  effect with its merge has no such wait, so its SQL checks are never "Worse".
+- Whether Sentinel reports the problem is only a yes or a no, so that check is never "Worse".
+- There is no such value when someone pressed **Check now**, when the source didn't answer, or when the
+  fix already ran at all of those moments. Then a check of the problem can still say "Not fixed", but
+  not "Worse", and a guard over its limit says "Can't tell".
+
+**When it reads.** The `check-fixes` cron looks each minute for what is due. One look reads each check
+at most once, and the rest waits for the next minute. garimpo reads 10 minutes after the deploy, after
+1 hour, and at the end: 24 hours, or longer when a query looks further back or an insight needs more
+days. A check counts only when its whole window is after the deploy. Whether Sentinel still reports the
+problem counts 75 minutes later, after its next slow sweep. Everything is in Postgres, so a restart
+loses nothing.
+
+The checks of the problem give their verdict only at the end, because some values change once a day. A
+guard that breaks ends the watch at any reading, because a person needs that news at once.
 
 | Verdict | When | Then |
 | --- | --- | --- |
 | **Fixed** | At the end, no check of the problem is over its limit, and there was enough use | **Done**, with the values before and after |
 | **Not fixed** | At the end, one still is | **Needs you**, one grade higher, with what was tried |
-| **Worse** | At any reading after its window: the problem grew by over 25%, or a guard broke | **Act now**, naming the pull request to roll back. garimpo rolls nothing back |
+| **Worse** | At the end, the problem grew by over 25% since just before the deploy. At any reading after its window, a guard broke that was fine just before the deploy | **Act now**, naming the pull request to roll back. garimpo rolls nothing back |
 | **Can't tell** | At the end, data is missing or there was too little use | **Needs you** |
 
 Silence proves a fix only when a second query shows that the data still arrives. A source that was
@@ -472,7 +498,8 @@ A comment on an issue in a public repository has the verdict and a link, and no 
 What garimpo can't see:
 
 - Items that weren't started from their page, such as an issue that Sentinel filed by itself, have no
-  plan. **Check now** makes one, and the page says that the values before are missing or too late.
+  plan. **Check now** makes one, and the page says that the values before are missing or too late. Its
+  verdict is never "Worse".
 - An alert rule that someone deleted in Grafana looks like an alert that stopped.
 - It reads the cluster only through its metrics, and never through the Kubernetes API.
 
