@@ -1231,8 +1231,9 @@ mod tests {
             }),
             supports_budget_leasing: true,
             owner_budget: None,
+            budget_limit: None,
             fallback: false,
-            code_rule: crate::types::ci::CodeRule::AnyRun,
+            code_rule: Box::new(crate::types::ci::CodeRule::AnyRun),
             created_at: now,
             last_heartbeat_at: now,
         }
@@ -1244,6 +1245,7 @@ mod tests {
             run_id: crate::types::RunId::try_from(10).unwrap(),
             project_id: crate::types::ProjectId::try_from(1).unwrap(),
             priority: crate::types::ci::RunPriority::Normal,
+            trigger_event: crate::types::RunTriggerEvent::Push,
             name: crate::types::JobName::try_from("build-app".to_owned()).unwrap(),
             kind: crate::types::JobKind::NixBuild,
             required_arch: crate::types::WorkerArch::X86_64,
@@ -1280,6 +1282,14 @@ mod tests {
         }
     }
 
+    fn sample_sizes(job: &super::PlacementJob) -> super::JobSizes {
+        let mut sizes = super::JobSizes::default();
+        sizes
+            .expected
+            .insert(job.key(), crate::queries::job_resources::JobExpectedSize::default_slot());
+        sizes
+    }
+
     #[test]
     fn no_room_reports_memory_floor_pause_distinctly() {
         let job = sample_job(500);
@@ -1295,7 +1305,7 @@ mod tests {
             lane: crate::types::JobLeaseLane::Build,
             batch_size: None,
         };
-        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert_eq!(reason, "paused below memory floor on mac-mini-ci");
     }
 
@@ -1314,7 +1324,7 @@ mod tests {
             lane: crate::types::JobLeaseLane::Build,
             batch_size: None,
         };
-        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert_eq!(reason, "draining for job #412 on nix-builder-01");
     }
 
@@ -1333,7 +1343,7 @@ mod tests {
             lane: crate::types::JobLeaseLane::Build,
             batch_size: None,
         };
-        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert!(reason.starts_with("no able worker has "), "unexpected reason: {reason}");
     }
 
@@ -1352,7 +1362,7 @@ mod tests {
             lane: crate::types::JobLeaseLane::Build,
             batch_size: None,
         };
-        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert_eq!(reason, "no free build slot on nix-builder-01");
     }
 }
