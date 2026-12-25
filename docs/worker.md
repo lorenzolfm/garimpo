@@ -133,8 +133,11 @@ closure.
 ### Publication and cleanup
 
 An enabled project grants uploads on pushes to its default branch and any explicitly
-listed `cache_push_branches`. Tags, pull requests, batch jobs and local runs cannot
-publish. Once a command succeeds, the worker discovers Nix outputs, queries the cache
+listed `cache_push_branches`. Pull requests, tags, manual and scheduled runs, batch jobs,
+[steps with secrets](#steps-with-secrets) and local runs cannot publish. They add nothing to
+the cache, so they never fill it up. What they download counts as used and stays longer.
+
+Once a command succeeds, the worker discovers Nix outputs, queries the cache
 for missing closure paths, and streams only those NARs over gRPC while renewing its
 lease. Garimpo [checks the lease](security-policy.md#garimpo-cache-uploads) and
 publishes staged paths in the successful job completion transaction. An upload
@@ -148,6 +151,11 @@ be between zero and one byte below the maximum. Identical NARs count once across
 caches. A live download holds a shared file lock until its response body drops.
 Cleanup can stop advertising that NAR immediately. The orphan sweep unlinks the
 file once the lock is free.
+
+To see what fills the cache, look for `finished pushing trusted build outputs` in the logs of
+all workers. Each line has the `project`, the `run_id` and `bytes_uploaded`. An upload that
+fails partway logs `pushing build outputs to garimpo cache failed` instead, without a size.
+The paths it sent before that are still published if the job completes.
 
 Active uploads and each project's newest successful default-branch cache closure
 are protected, even if all paths were cache hits. Rerunning a job keeps the previous
