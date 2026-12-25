@@ -1,4 +1,6 @@
 const TRIED_MAX: usize = 5;
+pub const AT_START: &str = "At the start";
+pub const BEFORE_DEPLOY: &str = "Just before the deploy";
 
 pub(crate) struct Checked {
     watches: Vec<database::queries::fixes::Watch>,
@@ -176,7 +178,8 @@ pub struct Cell {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub check: sentinel::check::Check,
-    pub before: Option<Cell>,
+    pub at_start: Option<Cell>,
+    pub before_deploy: Option<Cell>,
     pub readings: Vec<(&'static str, Cell)>,
     pub verdict: Option<sentinel::check::Verdict>,
 }
@@ -310,11 +313,25 @@ pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -
 
 const fn stage_label(stage: database::types::fixes::FixStage) -> &'static str {
     match stage {
-        database::types::fixes::FixStage::Before => "Before",
+        database::types::fixes::FixStage::Before => AT_START,
+        database::types::fixes::FixStage::Waiting => "Waiting for the deploy",
+        database::types::fixes::FixStage::BeforeDeploy => BEFORE_DEPLOY,
         database::types::fixes::FixStage::Soon => "Soon after",
         database::types::fixes::FixStage::Hour => "After an hour",
         database::types::fixes::FixStage::Last => "At the end",
         database::types::fixes::FixStage::Asked => "When asked",
+    }
+}
+
+const fn is_after_deploy(stage: database::types::fixes::FixStage) -> bool {
+    match stage {
+        database::types::fixes::FixStage::Before
+        | database::types::fixes::FixStage::Waiting
+        | database::types::fixes::FixStage::BeforeDeploy => false,
+        database::types::fixes::FixStage::Soon
+        | database::types::fixes::FixStage::Hour
+        | database::types::fixes::FixStage::Last
+        | database::types::fixes::FixStage::Asked => true,
     }
 }
 
@@ -338,17 +355,24 @@ fn table(
                 reading: crate::fixes::watch::reading_of(read),
                 at: read.read_at,
             };
-            let before = of(0).next().map(cell);
+            let at = |round: i16, stage| of(round).find(|read| read.stage == stage).map(cell);
+            let at_start = at(0, database::types::fixes::FixStage::Before);
+            let before_deploy = at(*watch.round, database::types::fixes::FixStage::BeforeDeploy);
             let mut reads: Vec<_> =
-                if *watch.round == 0 { Vec::new() } else { of(*watch.round).collect() };
+                of(*watch.round).filter(|read| is_after_deploy(read.stage)).collect();
             reads.sort_by_key(|read| read.read_at);
             let verdict = reads.last().and_then(|last| {
+                let is_early = last.stage != database::types::fixes::FixStage::Last;
+                if is_early && check.role != sentinel::check::Role::Guard {
+                    return None;
+                }
                 let window = time::Duration::minutes(i64::from(check.settles_after_minutes()));
                 elapsed_at(last.read_at).filter(|elapsed| *elapsed >= window)?;
                 let after = crate::fixes::watch::reading_of(last);
                 let measured = sentinel::check::Measured {
                     check,
-                    before: before.as_ref().map(|cell| &cell.reading),
+                    at_start: at_start.as_ref().map(|cell| &cell.reading),
+                    before_deploy: before_deploy.as_ref().map(|cell| &cell.reading),
                     after: Some(&after),
                 };
                 Some(measured.verdict())
@@ -356,7 +380,8 @@ fn table(
             Row {
                 check: check.clone(),
                 readings: reads.iter().map(|read| (stage_label(read.stage), cell(read))).collect(),
-                before,
+                at_start,
+                before_deploy,
                 verdict,
             }
         })
@@ -420,10 +445,12 @@ pub(crate) fn comment(
                 Some(sentinel::check::Reading::Quiet) => "nothing".to_owned(),
                 Some(sentinel::check::Reading::Unreadable(_)) | None => "not read".to_owned(),
             };
-            let before = row
-                .check
-                .before
-                .map_or_else(|| shown(row.before.as_ref()), sentinel::config::format_value);
+            let is_read =
+                |cell: &&Cell| !matches!(cell.reading, sentinel::check::Reading::Unreadable(_));
+            let before = match (row.before_deploy.as_ref().filter(is_read), row.check.before) {
+                (None, Some(cited)) => sentinel::config::format_value(cited),
+                (before_deploy, _) => shown(before_deploy.or(row.at_start.as_ref())),
+            };
             let after = shown(row.readings.last().map(|(_, cell)| cell));
             let measured = format!("\n- {}: {before} before, {after} after", row.check.title);
             text.push_str(&measured);
