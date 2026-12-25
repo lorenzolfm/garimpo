@@ -338,6 +338,10 @@ let
         return [event for event in map(json.loads, lines) if event["event"] == kind]
 
 
+    def ended(job, kind="completed"):
+        return next((event for event in events(kind) if event["job"] == job), None)
+
+
     def running():
         ended = {event["job"] for kind in ("released", "completed") for event in events(kind)}
         return [event["job"] for event in events("leased") if event["job"] not in ended]
@@ -410,20 +414,19 @@ in
         assert int(kills) >= 1, kills
 
     with subtest("a build past its time limit ends, and frees its slot and its Nix build"):
-        earlier = builds()
-        stuck = queue("echo waiting; while :; do :; done", timeout_secs=20)
         filler = queue()
-        wait_for("a full worker", lambda: running() == [first, stuck, filler])
-        wait_for("the stuck build", lambda: len(builds()) > len(earlier) + 1)
-        waiting = queue(timeout_secs=20)
-        wait_for("the end of the stuck job", lambda: stuck not in running())
-        done = next(event for event in events("completed") if event["job"] == stuck)
+        wait_for("two builds", lambda: running() == [first, filler] and len(builds()) == 2)
+        stuck = queue("echo waiting; while :; do :; done", timeout_secs=40)
+        waiting = queue(timeout_secs=5)
+        wait_for("the end of the stuck job", lambda: ended(stuck))
+        done = ended(stuck)
         print(done)
         assert done["outcome"] == "timed_out", done
-        assert "time limit of 20.0s" in done["summary"], done
-        assert "waiting" in done["summary"], done
-        wait_for("the next job in its slot", lambda: waiting in running())
-        wait_for("the end of the next job", lambda: waiting not in running())
+        assert "time limit of 40.0s" in done["summary"], done
+        assert "job> waiting" in done["summary"], done
+        wait_for("the end of the next job", lambda: ended(waiting))
+        leased = next(event for event in events("leased") if event["job"] == waiting)
+        assert leased["at"] >= done["at"], (done, leased)
         wait_for("no orphaned build", lambda: len(builds()) == 2, 30)
         assert running() == [first, filler], running()
 
@@ -545,10 +548,6 @@ in
 
     def job_log(job):
         return machine.succeed(f"cat /srv/logs/{job} || true")
-
-
-    def ended(job, kind="completed"):
-        return next((event for event in events(kind) if event["job"] == job), None)
 
 
     def tested_two(job):
