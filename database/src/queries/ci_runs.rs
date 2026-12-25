@@ -4403,36 +4403,10 @@ enum LeaseQueue {
     Batch { yield_to_ready_ci: bool, include_dedicated_lanes: bool },
 }
 
-impl LeaseQueue {
-    const fn reserved(self) -> Option<crate::types::JobId> {
-        match self {
-            Self::BuildOnly { reserved } => reserved,
-            Self::AnyCi | Self::NixEval | Self::CachedBuild | Self::Batch { .. } => None,
-        }
-    }
-
-    const fn comparable_jobs(self) -> (&'static [crate::types::JobKind], Option<bool>) {
-        match self {
-            Self::AnyCi => (&crate::types::JobKind::CI, None),
-            Self::BuildOnly { .. } => {
-                (&[crate::types::JobKind::NixBuild, crate::types::JobKind::Step], Some(false))
-            },
-            Self::NixEval => (&[crate::types::JobKind::NixEval], Some(false)),
-            Self::CachedBuild => (&[crate::types::JobKind::NixBuild], Some(true)),
-            Self::Batch { .. } => (&crate::types::JobKind::BATCH, None),
-        }
-    }
-}
-
 const AVERAGE_DURATION_WINDOW: u16 = 500;
-const AGED_TURN: i64 = -1;
-const RESERVED_TURN: i64 = 0;
-const SHORTEST_DURATION_MS: i64 = 1;
 
 const _: () =
     assert!(AVERAGE_DURATION_WINDOW > crate::queries::job_resources::EXPECTED_SIZE_WINDOW);
-const _: () = assert!(AGED_TURN < RESERVED_TURN);
-const _: () = assert!(RESERVED_TURN < SHORTEST_DURATION_MS);
 
 fn aging_ceiling(
     last_lease_promoted: bool,
@@ -4506,9 +4480,10 @@ async fn find_eligible_jobs(
         )
     };
     let aged_before = connection.now().get() - LEASE_AGING_AFTER;
+    let aged = || job_queued_at().lt(aged_before);
     let priority = || {
         diesel::dsl::case_when(
-            job_queued_at().lt(aged_before).and(crate::schema::runs::priority.gt(aging_ceiling)),
+            aged().and(crate::schema::runs::priority.gt(aging_ceiling)),
             aging_ceiling.into_sql::<crate::schema::sql_types::RunPriority>(),
         )
         .otherwise(crate::schema::runs::priority)
@@ -4661,36 +4636,38 @@ async fn find_eligible_jobs(
         );
     let measured_since = connection.now().get()
         - time::Duration::days(crate::queries::job_resources::EXPECTED_SIZE_LOOKBACK_DAYS);
-    let (comparable_kinds, comparable_from_cache) = queue.comparable_jobs();
-    let expected_duration = crate::queries::sql_functions::coalesce_optional_bigint(
-        crate::queries::sql_functions::expected_job_duration_ms(
-            crate::schema::runs::project_id,
-            crate::schema::jobs::name,
-            crate::schema::jobs::required_arch,
-            cached_build_eligible(),
-            measured_since,
-            i32::from(crate::queries::job_resources::EXPECTED_SIZE_WINDOW),
-        ),
-        diesel::select(crate::queries::sql_functions::average_job_duration_ms(
-            comparable_kinds,
-            comparable_from_cache,
-            measured_since,
-            i32::from(AVERAGE_DURATION_WINDOW),
-        ))
-        .single_value(),
-    );
-    let fixed_turn =
-        |turn: i64| turn.into_sql::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>>();
-    let turn = diesel::dsl::case_when(job_queued_at().lt(aged_before), fixed_turn(AGED_TURN))
-        .when(crate::schema::jobs::id.nullable().eq(queue.reserved()), fixed_turn(RESERVED_TURN))
-        .otherwise(expected_duration);
-    let shortest_first = (
-        shadow().asc(),
-        priority().asc(),
-        turn.asc(),
-        crate::schema::jobs::created_at.asc(),
-        crate::schema::jobs::id.asc(),
-    );
+    let shortest_first = |comparable_kinds: &'static [crate::types::JobKind],
+                          comparable_from_cache: Option<bool>,
+                          reserved: Option<crate::types::JobId>| {
+        let average_duration =
+            diesel::select(crate::queries::sql_functions::average_job_duration_ms(
+                comparable_kinds,
+                comparable_from_cache,
+                measured_since,
+                i32::from(AVERAGE_DURATION_WINDOW),
+            ))
+            .single_value();
+        let expected_duration = crate::queries::sql_functions::coalesce_optional_bigint(
+            crate::queries::sql_functions::expected_job_duration_ms(
+                crate::schema::runs::project_id,
+                crate::schema::jobs::name,
+                crate::schema::jobs::required_arch,
+                cached_build_eligible(),
+                measured_since,
+                i32::from(crate::queries::job_resources::EXPECTED_SIZE_WINDOW),
+            ),
+            average_duration,
+        );
+        (
+            shadow().asc(),
+            priority().asc(),
+            aged().desc(),
+            crate::schema::jobs::id.nullable().eq(reserved).desc(),
+            diesel::dsl::case_when(diesel::dsl::not(aged()), expected_duration).asc(),
+            crate::schema::jobs::created_at.asc(),
+            crate::schema::jobs::id.asc(),
+        )
+    };
     let oldest_first = (
         shadow().asc(),
         priority().asc(),
@@ -4698,45 +4675,46 @@ async fn find_eligible_jobs(
         crate::schema::jobs::id.asc(),
     );
     let rows = match queue {
-        LeaseQueue::AnyCi => match lock {
-            CandidateLock::ForUpdateSkipLocked => {
-                ci.order(shortest_first)
-                    .select(EligibleJob::as_select())
-                    .for_update()
-                    .skip_locked()
-                    .load_up_to(connection, limit)
-                    .await?
-            },
-            CandidateLock::Unlocked => {
-                ci.order(shortest_first)
-                    .select(EligibleJob::as_select())
-                    .load_up_to(connection, limit)
-                    .await?
-            },
+        LeaseQueue::AnyCi => {
+            let ci = ci.order(shortest_first(&crate::types::JobKind::CI, None, None));
+            match lock {
+                CandidateLock::ForUpdateSkipLocked => {
+                    ci.select(EligibleJob::as_select())
+                        .for_update()
+                        .skip_locked()
+                        .load_up_to(connection, limit)
+                        .await?
+                },
+                CandidateLock::Unlocked => {
+                    ci.select(EligibleJob::as_select()).load_up_to(connection, limit).await?
+                },
+            }
         },
-        LeaseQueue::BuildOnly { .. } => match lock {
-            CandidateLock::ForUpdateSkipLocked => {
-                ci.filter(build_slot_ci)
-                    .order(shortest_first)
-                    .select(EligibleJob::as_select())
-                    .for_update()
-                    .skip_locked()
-                    .load_up_to(connection, limit)
-                    .await?
-            },
-            CandidateLock::Unlocked => {
-                ci.filter(build_slot_ci)
-                    .order(shortest_first)
-                    .select(EligibleJob::as_select())
-                    .load_up_to(connection, limit)
-                    .await?
-            },
+        LeaseQueue::BuildOnly { reserved } => {
+            let builds = ci.filter(build_slot_ci).order(shortest_first(
+                &[crate::types::JobKind::NixBuild, crate::types::JobKind::Step],
+                Some(false),
+                reserved,
+            ));
+            match lock {
+                CandidateLock::ForUpdateSkipLocked => {
+                    builds
+                        .select(EligibleJob::as_select())
+                        .for_update()
+                        .skip_locked()
+                        .load_up_to(connection, limit)
+                        .await?
+                },
+                CandidateLock::Unlocked => {
+                    builds.select(EligibleJob::as_select()).load_up_to(connection, limit).await?
+                },
+            }
         },
         LeaseQueue::NixEval => {
             assert!(worker.cap_nix_eval_jobs);
             assert_eq!(lock, CandidateLock::Unlocked);
             ci.filter(crate::schema::jobs::kind.eq(crate::types::JobKind::NixEval))
-                .order(shortest_first)
+                .order(shortest_first(&[crate::types::JobKind::NixEval], Some(false), None))
                 .select(EligibleJob::as_select())
                 .load_up_to(connection, limit)
                 .await?
@@ -4745,7 +4723,7 @@ async fn find_eligible_jobs(
             assert!(worker.cap_nix);
             assert_eq!(lock, CandidateLock::Unlocked);
             ci.filter(cached_build_eligible())
-                .order(shortest_first)
+                .order(shortest_first(&[crate::types::JobKind::NixBuild], Some(true), None))
                 .select(EligibleJob::as_select())
                 .load_up_to(connection, limit)
                 .await?

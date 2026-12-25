@@ -5413,14 +5413,21 @@ async fn check_aging_case(
             coverage.capped += 1;
         }
         last_overtook = overtook;
-        for job in waiting.iter().filter(|job| !case.batch && job.priority == chosen.priority) {
+        for job in waiting.iter().filter(|job| job.priority == chosen.priority) {
+            if case.batch {
+                assert!(chosen.id < job.id, "a newer batch job went first: {case:?}");
+                continue;
+            }
             if aged {
                 coverage.aged_before_shorter += usize::from(job.history < chosen.history);
                 continue;
             }
             let job_aged = now() - job.queued_at > time::Duration::HOUR;
             assert!(!job_aged, "a fresh job passed an aged one of its priority: {case:?}");
-            assert!(chosen.history <= job.history, "a longer job went first: {case:?}");
+            assert!(
+                (chosen.history, chosen.id) < (job.history, job.id),
+                "a longer job, or a newer one that takes as long, went first: {case:?}"
+            );
             coverage.shorter_first += usize::from(chosen.id > job.id);
         }
         for job in &waiting {
@@ -5659,7 +5666,7 @@ async fn only_recent_successes_of_the_default_branch_make_a_job_look_short()
 }
 
 #[tokio::test]
-async fn a_build_from_a_cache_is_compared_by_its_earlier_downloads()
+async fn builds_and_downloads_are_compared_only_with_their_own_kind()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
     let pool = &setup.database;
@@ -5668,22 +5675,24 @@ async fn a_build_from_a_cache_is_compared_by_its_earlier_downloads()
     let built = |seconds| PastAttempt { seconds, ..PastAttempt::SUCCEEDED };
     let cached = |seconds| PastAttempt { from_cache: true, ..built(seconds) };
     let nix_build = database::types::JobKind::NixBuild;
-    for (seed, (name, history)) in (900..).zip([
-        ("small-closure", [built(900), cached(2)]),
-        ("large-closure", [built(5), cached(60)]),
+    let nix_eval = database::types::JobKind::NixEval;
+    for (seed, (check, history)) in (900..).zip([
+        (("small-closure", nix_build), vec![built(900), cached(2)]),
+        (("large-closure", nix_build), vec![built(700), cached(60)]),
+        (("evaluation", nix_eval), vec![built(9_000)]),
     ]) {
-        record_history(pool, project, worker.id, (name, nix_build), seed, &history).await?;
+        record_history(pool, project, worker.id, check, seed, &history).await?;
     }
     for (lane, cache_status, order) in [
         (
             database::queries::ci_runs::LeaseRequestLane::CachedBuild,
             "cached",
-            ["small-closure", "large-closure"],
+            ["small-closure", "new", "large-closure"],
         ),
         (
             database::queries::ci_runs::LeaseRequestLane::Build,
             "not_built",
-            ["large-closure", "small-closure"],
+            ["large-closure", "new", "small-closure"],
         ),
     ] {
         let jobs = order
