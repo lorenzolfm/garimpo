@@ -1,5 +1,7 @@
-CREATE INDEX outbox_live_of_address
-  ON outbox (address) WHERE dead_at IS NULL AND expired_at IS NULL;
+DROP INDEX outbox_available;
+
+CREATE INDEX outbox_available
+  ON outbox (available_at) INCLUDE (address) WHERE dead_at IS NULL AND expired_at IS NULL;
 
 DROP INDEX outbox_expired;
 
