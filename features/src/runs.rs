@@ -390,6 +390,7 @@ pub async fn cancel_run(
                                 check_name: job.name.clone(),
                                 state: database::types::TerminalJobState::Cancelled,
                                 failure_cause: None,
+                                retried: None,
                                 worker,
                                 finished_at,
                             }

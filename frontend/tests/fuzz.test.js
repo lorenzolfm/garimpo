@@ -227,6 +227,7 @@ before(async () => {
             requiredLabels: ["homelab"],
             specJson: "{}",
             state: request.runId === 43n ? 11 : 10,
+            earlierAttempts: [],
             failureCause: 0,
             attempt: 1,
             maxAttempts: 1,
