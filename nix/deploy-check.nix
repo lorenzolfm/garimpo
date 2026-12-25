@@ -82,7 +82,7 @@ let
         manifest, image = pin.split("=", 1)
         assert manifest.startswith("apps/garimpo/")
         if manifest == "apps/garimpo/worker.yaml" and not os.environ.get("LEGACY_HOMELAB"):
-            pins.append(f"apps/github-runner/app.yaml={image}")
+            pins.append(f"{os.environ['OBSERVER']}={image}")
     if merge == "refused":
         sys.exit("the pull request was refused")
 
