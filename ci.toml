@@ -4,9 +4,7 @@ eval_workers = 1
 max_memory_size_mib = 6144
 extra_outputs = [
   "packages.{system}.axe-core",
-  "packages.{system}.deploy",
   "packages.{system}.runnerEntrypoint",
-  "packages.{system}.serviceClosures",
 ]
 
 [[steps]]
@@ -68,11 +66,10 @@ needs = [
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
   "preCommitHook",
-  "quickstart",
-  "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
   "sentinelProbes",
+  "server",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
   "shared-ci-fmtNix",
@@ -88,9 +85,7 @@ needs = [
   "workerDeploy",
   "workerImage",
   "packages.x86_64-linux.axe-core",
-  "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.runnerEntrypoint",
-  "packages.x86_64-linux.serviceClosures",
 ]
 secrets = [
   "CACHIX_AUTH_TOKEN",
@@ -137,11 +132,10 @@ needs = [
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
   "preCommitHook",
-  "quickstart",
-  "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
   "sentinelProbes",
+  "server",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
   "shared-ci-fmtNix",
@@ -157,9 +151,7 @@ needs = [
   "workerDeploy",
   "workerImage",
   "packages.x86_64-linux.axe-core",
-  "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.runnerEntrypoint",
-  "packages.x86_64-linux.serviceClosures",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
 command = ["nix", "run", "--no-update-lock-file", ".#publishBatchImages"]

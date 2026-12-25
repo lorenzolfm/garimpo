@@ -2,7 +2,7 @@ const RUNS_PER_TARGET_MAX: usize = 10;
 const CRASH_RATE_PREFIX: &str = "fuzz:crash-rate";
 const NO_WORK: &str = "fuzz:no-work";
 const NO_WORK_MIN_RUNS: u32 = 3;
-const NO_WORK_NAMED_MAX: usize = 3;
+const NAMED_MAX: usize = 3;
 const CRASHES_UNCONFIRMED: &str = "Recent runs of this fuzz target no longer confirm the crash \
                                    rate. A run that timed out without a crash does not count.";
 const WORK_RESUMED: &str = "Recent fuzz runs no longer confirm that a target does no work.";
@@ -13,7 +13,7 @@ const FINISHED: [database::types::JobState; 4] = [
     database::types::JobState::Failed,
 ];
 const _: () = assert!(RUNS_PER_TARGET_MAX >= 3);
-const _: () = assert!(NO_WORK_NAMED_MAX > 0);
+const _: () = assert!(NAMED_MAX > 0);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoWorkRuns {
@@ -66,7 +66,7 @@ impl RunResult {
     }
 }
 
-fn count(runs: usize) -> u32 {
+pub(super) fn count(runs: usize) -> u32 {
     u32::try_from(runs).unwrap_or(u32::MAX)
 }
 
@@ -103,16 +103,32 @@ fn belongs_to(
         || (target_id.is_some() && job.target_id == target_id)
 }
 
+pub(super) fn finished<'jobs>(
+    jobs: &'jobs [database::queries::runs::JobRow],
+    target: &database::queries::projects::TargetRow,
+) -> impl Iterator<Item = &'jobs database::queries::runs::JobRow> {
+    jobs.iter().filter(|job| {
+        FINISHED.contains(&job.state) && belongs_to(job, Some(target.id), target.name.as_str())
+    })
+}
+
 pub(super) fn finished_runs<'jobs>(
     jobs: &'jobs [database::queries::runs::JobRow],
     target: &database::queries::projects::TargetRow,
 ) -> Vec<&'jobs database::queries::runs::JobRow> {
-    jobs.iter()
-        .filter(|job| {
-            FINISHED.contains(&job.state) && belongs_to(job, Some(target.id), target.name.as_str())
-        })
-        .take(RUNS_PER_TARGET_MAX)
-        .collect()
+    finished(jobs, target).take(RUNS_PER_TARGET_MAX).collect()
+}
+
+pub(super) fn subject(targets: &[&str]) -> String {
+    if let [only] = targets {
+        return format!("Fuzz target {only}");
+    }
+    let mut names: Vec<_> = targets.iter().take(NAMED_MAX).copied().collect();
+    let more = format!("{} more", targets.len() - names.len());
+    if targets.len() > names.len() {
+        names.push(&more);
+    }
+    format!("{} fuzz targets ({})", targets.len(), names.join(", "))
 }
 
 pub(super) async fn load_artifacts(
@@ -275,9 +291,9 @@ pub(super) fn suggest_no_work(
     let enabled: Vec<_> = inputs.fuzz_targets.iter().filter(|stats| stats.enabled).collect();
     let idle: Vec<_> =
         enabled.iter().filter(|stats| stats.latest_no_work.total() >= NO_WORK_MIN_RUNS).collect();
-    let Some(first) = idle.first() else {
+    if idle.is_empty() {
         return;
-    };
+    }
     let kind = database::types::insights::InsightSignalKind::Fuzz;
     let metric = database::types::insights::InsightMetric::FailureRate;
     let runs = idle.iter().fold(NoWorkRuns::default(), |sum, stats| NoWorkRuns {
@@ -290,40 +306,25 @@ pub(super) fn suggest_no_work(
     assert!(sampled >= no_work);
     let share = (f64::from(no_work) / f64::from(sampled)).clamp(0.0, 1.0);
 
-    let (subject, title) = if idle.len() == 1 {
-        let name = &first.target_name;
-        (format!("Fuzz target {name}"), format!("Fuzz target {name} does no work"))
+    let names: Vec<_> = idle.iter().map(|stats| stats.target_name.as_str()).collect();
+    let subject = subject(&names);
+    let title = if idle.len() == 1 {
+        format!("{subject} does no work")
     } else {
-        let mut names: Vec<_> =
-            idle.iter().take(NO_WORK_NAMED_MAX).map(|stats| stats.target_name.as_str()).collect();
-        let rest = idle.len() - names.len();
-        let more = format!("{rest} more");
-        if rest > 0 {
-            names.push(&more);
-        }
-        (
-            format!("{} fuzz targets ({})", idle.len(), names.join(", ")),
-            format!("{} fuzz targets do no work", idle.len()),
-        )
+        format!("{} fuzz targets do no work", idle.len())
     };
     let ended = runs.describe();
     let finding =
         format!("{subject} recorded no executions in the latest {} runs: {ended}.", runs.total());
 
-    let shown = database::types::insights::INSIGHT_EVIDENCE_DETAILS_MAX;
-    let listed = if idle.len() > shown { shown - 1 } else { idle.len() };
-    let mut details: Vec<_> = idle
+    let details: Vec<_> = idle
         .iter()
-        .take(listed)
         .map(|stats| {
             let latest = stats.latest_no_work;
             let runs = latest.total();
             format!("{}: latest {runs} runs: {}", stats.target_name, latest.describe())
         })
         .collect();
-    if idle.len() > listed {
-        details.push(format!("{} more targets", idle.len() - listed));
-    }
 
     let confidence =
         crate::insights::suggest::make_confidence(0.75 + f64::from(runs.total().min(10)) * 0.02);

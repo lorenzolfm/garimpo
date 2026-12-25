@@ -1,6 +1,7 @@
 mod cargo;
 mod derivations;
 mod fleet;
+pub(crate) mod fuzz_trends;
 pub(crate) mod fuzzing;
 mod holds;
 mod recheck;
@@ -10,6 +11,8 @@ pub use derivations::BuildLog;
 pub use derivations::BuildScan;
 pub use derivations::Derivation;
 pub use derivations::DerivationBuild;
+pub use fuzz_trends::FuzzHistory;
+pub use fuzz_trends::FuzzRun;
 pub use fuzzing::NoWorkRuns;
 pub use holds::CompletedRun;
 pub use holds::FinishedJob;
@@ -33,10 +36,6 @@ const QUEUE_WAIT_P95_MIN_SECONDS: f64 = 60.0;
 const CACHE_RUNS_PER_CHECK: u32 = 8;
 const FUZZ_CRASH_RATE_MIN_RUNS: u32 = 3;
 const FUZZ_CRASH_RATE_THRESHOLD: f64 = 0.20;
-const FUZZ_EXEC_REGRESSION_DROP_RATIO: f64 = 0.30;
-const FUZZ_EXEC_REGRESSION_MIN_PREV: u64 = 100;
-const FUZZ_STAGNANT_MIN_RUNS: u32 = 3;
-const FUZZ_STAGNANT_MIN_EXECS: u64 = 10_000;
 const MUTATION_CLUSTER_MIN_SURVIVORS: u32 = 2;
 const MUTATION_CLUSTER_TOP_MAX: usize = 5;
 const MUTATION_REFLECT_WINDOW_DAYS: i16 = 1;
@@ -72,12 +71,6 @@ pub struct FuzzTargetRunStats {
     pub crashed_runs: u32,
     pub no_work_runs: u32,
     pub latest_no_work: fuzzing::NoWorkRuns,
-    pub latest_execs_per_sec: Option<u64>,
-    pub previous_execs_per_sec: Option<u64>,
-    pub stagnant_runs: u32,
-    pub latest_executions: Option<u64>,
-    pub latest_coverage_edges: Option<u64>,
-    pub latest_corpus_files: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +133,7 @@ pub struct SuggestionInputs {
     pub flaky_checks: Vec<crate::performance::FlakyCheckSummary>,
     pub fuzz_crashes: Vec<FuzzCrashSignal>,
     pub fuzz_targets: Vec<FuzzTargetRunStats>,
+    pub fuzz_histories: Vec<fuzz_trends::FuzzHistory>,
     pub mutation_clusters: Vec<MutationClusterSignal>,
     pub completed_runs: Vec<holds::CompletedRun>,
     pub build_scans: Vec<derivations::BuildScan>,
@@ -463,6 +457,7 @@ fn format_duration_brief(seconds: f64) -> String {
 
 fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
     fuzzing::suggest_no_work(inputs, out);
+    fuzz_trends::suggest(inputs, out);
     let kind = database::types::insights::InsightSignalKind::Fuzz;
     for crash in &inputs.fuzz_crashes {
         let fp = sanitize_fingerprint("fuzz:crash", &crash.signature);
@@ -652,188 +647,6 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                     baseline_sample_count: make_sample_count(target_stats.total_runs),
                 });
             }
-        }
-
-        if let (Some(latest), Some(previous)) =
-            (target_stats.latest_execs_per_sec, target_stats.previous_execs_per_sec)
-            && previous >= FUZZ_EXEC_REGRESSION_MIN_PREV
-            && latest < previous
-        {
-            let drop_bps =
-                u128::from(previous - latest).saturating_mul(10_000) / u128::from(previous);
-            let drop_ratio = f64::from(u32::try_from(drop_bps).unwrap_or(10_000)) / 10_000.0;
-            if drop_ratio >= FUZZ_EXEC_REGRESSION_DROP_RATIO {
-                let fp = sanitize_fingerprint("fuzz:exec-rate", &target_stats.target_name);
-                let metric = database::types::insights::InsightMetric::JobDurationP95;
-                let scope = check_or_project_scope(&format!("fuzz:{}", target_stats.target_name));
-                let target = database::types::insights::InsightTarget::try_new(metric, scope)
-                    .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
-                let baseline_value =
-                    database::types::insights::MetricValue::try_new(metric, drop_ratio * 100.0)
-                        .unwrap_or_else(|_| unreachable!("non-negative finite value is valid"));
-                let confidence = make_confidence(0.72);
-                let rank_score =
-                    make_rank(62.0 + drop_ratio * 25.0, confidence, kind, &inputs.outcome_history);
-                let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
-                let link = format!("/projects/{}/fuzzing", inputs.project_slug);
-                let evidence = make_evidence(
-                    &format!(
-                        "Fuzz target {} exec rate dropped {:.0}% ({} -> {} exec/s).",
-                        target_stats.target_name,
-                        drop_ratio * 100.0,
-                        previous,
-                        latest
-                    ),
-                    Some("fuzz_execs_per_sec"),
-                    Some(&query),
-                    Some(&link),
-                    Some("View fuzzing telemetry"),
-                    target_stats.total_runs.max(2),
-                    vec![
-                        format!("previous exec/s: {previous}"),
-                        format!("latest exec/s: {latest}"),
-                    ],
-                );
-                let options = make_options(vec![
-                    make_option(
-                        "Profile hot allocations or quadratic loops introduced in harness",
-                        "Restores fuzz throughput directly; needs flamegraph or perf comparison.",
-                        database::types::insights::OptionEffort::Medium,
-                        true,
-                    ),
-                    make_option(
-                        "Bound max_len and skip oversized inputs in fuzz harness",
-                        "Immediately recovers exec/s, but narrows maximum input size explored.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                    make_option(
-                        "Minimize bloated corpus entries slowing per-iteration replay",
-                        "Reduces corpus overhead without code edits; \
-                         may need periodic re-minimization.",
-                        database::types::insights::OptionEffort::Low,
-                        false,
-                    ),
-                ]);
-                out.push(SuggestedInsight {
-                    signal_kind: kind,
-                    fingerprint: fp,
-                    target,
-                    title: make_title(&format!(
-                        "Recover {:.0}% exec-rate drop on fuzz target {}",
-                        drop_ratio * 100.0,
-                        target_stats.target_name
-                    )),
-                    summary: make_summary(&format!(
-                        "Throughput on {} regressed from {} to {} exec/s.",
-                        target_stats.target_name, previous, latest
-                    )),
-                    action: make_action(&format!(
-                        "Profile and restore fuzz throughput on {} (down {:.0}% from {} exec/s).",
-                        target_stats.target_name,
-                        drop_ratio * 100.0,
-                        previous
-                    )),
-                    evidence,
-                    options,
-                    expected_impact: make_impact(&format!(
-                        "Restore ~{} exec/s throughput on {}",
-                        previous, target_stats.target_name
-                    )),
-                    confidence,
-                    rank_score,
-                    baseline_value,
-                    baseline_days: inputs.window_days,
-                    baseline_since: None,
-                    baseline_sample_count: make_sample_count(target_stats.total_runs.max(2)),
-                });
-            }
-        }
-
-        if target_stats.stagnant_runs >= FUZZ_STAGNANT_MIN_RUNS
-            && target_stats.latest_executions.unwrap_or(0) >= FUZZ_STAGNANT_MIN_EXECS
-        {
-            let fp = sanitize_fingerprint("fuzz:stagnant-corpus", &target_stats.target_name);
-            let metric = database::types::insights::InsightMetric::FailureRate;
-            let scope = check_or_project_scope(&format!("fuzz:{}", target_stats.target_name));
-            let target = database::types::insights::InsightTarget::try_new(metric, scope)
-                .unwrap_or_else(|_| unreachable!("FailureRate accepts check/project"));
-            let baseline_value = database::types::insights::MetricValue::try_new(metric, 0.0)
-                .unwrap_or_else(|_| unreachable!("0.0 is valid"));
-            let confidence = make_confidence(0.68);
-            let rank_score = make_rank(52.0, confidence, kind, &inputs.outcome_history);
-            let edges = target_stats.latest_coverage_edges.unwrap_or(0);
-            let files = target_stats.latest_corpus_files.unwrap_or(0);
-            let execs = target_stats.latest_executions.unwrap_or(0);
-            let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
-            let link = format!("/projects/{}/fuzzing", inputs.project_slug);
-            let evidence = make_evidence(
-                &format!(
-                    "Fuzz target {} had no coverage edge growth across {} consecutive runs \
-                     ({} edges, {} corpus files, {} execs).",
-                    target_stats.target_name, target_stats.stagnant_runs, edges, files, execs
-                ),
-                Some("fuzz_coverage_edges"),
-                Some(&query),
-                Some(&link),
-                Some("Inspect fuzz corpus"),
-                target_stats.stagnant_runs,
-                vec![
-                    format!("stagnant runs: {}", target_stats.stagnant_runs),
-                    format!("coverage edges: {edges}"),
-                    format!("corpus files: {files}"),
-                ],
-            );
-            let options = make_options(vec![
-                make_option(
-                    "Add realistic seed inputs and a libFuzzer dictionary",
-                    "Unblocks magic-byte/header parsing quickly with low code risk.",
-                    database::types::insights::OptionEffort::Low,
-                    true,
-                ),
-                make_option(
-                    "Switch target to structure-aware Arbitrary input generation",
-                    "Reaches deep semantic branches much faster; requires updating harness types.",
-                    database::types::insights::OptionEffort::Medium,
-                    false,
-                ),
-                make_option(
-                    "Reduce fuzzing slot frequency for saturated target",
-                    "Frees worker budget for active targets, but lowers chance of rare deep bugs.",
-                    database::types::insights::OptionEffort::Low,
-                    false,
-                ),
-            ]);
-            out.push(SuggestedInsight {
-                signal_kind: kind,
-                fingerprint: fp,
-                target,
-                title: make_title(&format!(
-                    "Unblock stagnant fuzz corpus on {}",
-                    target_stats.target_name
-                )),
-                summary: make_summary(&format!(
-                    "Coverage edges stalled at {} over {} runs of {}.",
-                    edges, target_stats.stagnant_runs, target_stats.target_name
-                )),
-                action: make_action(&format!(
-                    "Enrich seeds or use structure-aware fuzzing for {} \
-                     to break past {} coverage edges.",
-                    target_stats.target_name, edges
-                )),
-                evidence,
-                options,
-                expected_impact: make_impact(&format!(
-                    "Resume coverage edge growth on {}",
-                    target_stats.target_name
-                )),
-                confidence,
-                rank_score,
-                baseline_value,
-                baseline_days: inputs.window_days,
-                baseline_since: None,
-                baseline_sample_count: make_sample_count(target_stats.stagnant_runs),
-            });
         }
     }
 }
@@ -2123,24 +1936,6 @@ fn build_project_inputs(
             matching.iter().filter_map(|job| results_by_job.get(&job.id).copied()).collect();
         assert_eq!(results.len(), matching.len());
         let total_runs = u32::try_from(matching.len()).unwrap_or(u32::MAX);
-        let latest = matching[0];
-        let latest_execs_per_sec = latest.summary_json["execs_per_sec"].as_u64();
-        let previous_execs_per_sec =
-            matching.get(1).and_then(|job| job.summary_json["execs_per_sec"].as_u64());
-        let latest_executions = latest.summary_json["executions"].as_u64();
-        let latest_coverage_edges = latest.summary_json["coverage_edges"].as_u64();
-        let latest_corpus_files = latest.summary_json["corpus_files"].as_u64();
-        let stagnant_runs = if let Some(edges) = latest_coverage_edges {
-            u32::try_from(
-                matching
-                    .iter()
-                    .take_while(|job| job.summary_json["coverage_edges"].as_u64() == Some(edges))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX)
-        } else {
-            0
-        };
         fuzz_targets.push(FuzzTargetRunStats {
             target_name: target.name.clone().into_string(),
             enabled: target.enabled,
@@ -2148,12 +1943,6 @@ fn build_project_inputs(
             crashed_runs: fuzzing::crashed_runs(&results),
             no_work_runs: fuzzing::no_work_runs(&results),
             latest_no_work: fuzzing::latest_no_work(&results),
-            latest_execs_per_sec,
-            previous_execs_per_sec,
-            stagnant_runs,
-            latest_executions,
-            latest_coverage_edges,
-            latest_corpus_files,
         });
     }
 
@@ -2212,6 +2001,7 @@ fn build_project_inputs(
         flaky_checks: recent.flaky_checks,
         fuzz_crashes,
         fuzz_targets,
+        fuzz_histories: fuzz_trends::histories(&data.targets, &data.fuzz_jobs),
         mutation_clusters,
         completed_runs: data.completed_runs,
         build_scans,
@@ -2538,6 +2328,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs,
             build_scans,
@@ -2631,13 +2422,8 @@ mod tests {
                 crashed_runs: 2,
                 no_work_runs: 0,
                 latest_no_work: super::fuzzing::NoWorkRuns::default(),
-                latest_execs_per_sec: Some(400),
-                previous_execs_per_sec: Some(1000),
-                stagnant_runs: 4,
-                latest_executions: Some(25_000),
-                latest_coverage_edges: Some(312),
-                latest_corpus_files: Some(48),
             }],
+            fuzz_histories: Vec::new(),
             mutation_clusters: vec![super::MutationClusterSignal {
                 package: "database".to_owned(),
                 file: "database/src/queries/insights.rs".to_owned(),
@@ -2744,6 +2530,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: (0_i64..)
                 .take(super::SUGGESTIONS_PER_PROJECT_MAX + 1)
@@ -2899,6 +2686,7 @@ mod tests {
                 error_summary: Some("boom\x00line".to_owned()),
             }],
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: (1..=6)
                 .map(|id| completed_run(id, &[("clippy", 0, 900, false)]))
@@ -2998,6 +2786,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: vec![
                 super::MutationClusterSignal {
                     package: "misc".to_owned(),
@@ -3143,6 +2932,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: Vec::new(),
             build_scans: Vec::new(),
