@@ -42,6 +42,12 @@ Garimpo runs CI for trusted pushes to the project's default branch and for non-d
 they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
 target branch, push a new commit to get a check against the current target.
 
+A push starts no run when the message of its head commit contains `[skip ci]`, `[ci skip]`,
+`[no ci]`, `[skip actions]` or `[actions skip]`, in upper or lower case, or when its last line is
+`skip-checks: true`. A skipped push to the default branch still syncs the manifest. PRs ignore these
+markers and still get a check. A squash merge can copy the messages of its commits, so a marker in
+one of them also skips the run, and any deploy, of the merge.
+
 Trusted tag pushes also start CI by default. To limit tags, enable additional branches, or opt into
 CI runs on draft PRs, add a `[triggers]` table to the project's `garimpo.toml` on the default
 branch.
@@ -314,6 +320,9 @@ worker. It shows as skipped on the run page and in its GitHub check, and `garimp
 pass. Steps that need it are left out of the run, as they are for a step that `when.event` or
 `when.branch` filters out.
 
+Flake checks take `event`, `branch` and `paths` too, under `[nix.when]`.
+[Conditions for flake checks](docs/worker.md#conditions-for-flake-checks) has the rules.
+
 Pushes and pull requests share one run and one set of GitHub checks per project and head commit.
 Use `garimpo / all` for the aggregate check. If a run fails, use the rerun button to retry it.
 If the only run was cancelled, the next eligible delivery starts a fresh run. Later deliveries
@@ -331,8 +340,10 @@ requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high pr
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 
-Within a priority, older jobs go first. After an hour in the queue, a job can move ahead of
-higher-priority work. Priority never interrupts a running job.
+Within a priority, the job with the [shortest expected
+duration](docs/design/002-slots-and-runs.md#expected-duration) goes first. After an hour in the
+queue, a job goes ahead of the shorter ones, and can move ahead of higher-priority work. Priority
+never interrupts a running job.
 
 A newer commit on the same ref cancels pending webhook runs. On the default branch, a run
 that has already started finishes. On other refs, workers stop superseded jobs when they renew

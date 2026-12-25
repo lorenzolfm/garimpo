@@ -108,11 +108,6 @@ pub fn issue_with_explanation(
 }
 
 #[must_use]
-pub fn recurrence_comment(finding: &crate::finding::Finding, context: Context<'_>) -> String {
-    recurrence_comment_with_explanation(finding, context, None)
-}
-
-#[must_use]
 pub fn recurrence_comment_with_explanation(
     finding: &crate::finding::Finding,
     context: Context<'_>,

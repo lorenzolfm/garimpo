@@ -26,6 +26,7 @@ service ControlService {
   rpc TestNotifyChannel(TestNotifyChannelRequest) returns (TestNotifyChannelResponse);
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
   rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc ListRunAnnotations(ListRunAnnotationsRequest) returns (ListRunAnnotationsResponse);
   rpc GetDispatchInputs(GetDispatchInputsRequest) returns (GetDispatchInputsResponse);
   rpc TriggerRun(TriggerRunRequest) returns (TriggerRunResponse);
   rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
@@ -337,7 +338,17 @@ message WatchRunResponse {
   Run run = 1;
   repeated Job jobs = 2;
   repeated int64 job_ids_waiting_for_deploy_worker = 3;
-  repeated RunAnnotation annotations = 4;
+  reserved 4;
+  reserved "annotations";
+}
+
+message ListRunAnnotationsRequest {
+  int64 run_id = 1;
+}
+
+message ListRunAnnotationsResponse {
+  repeated RunAnnotation annotations = 1;
+  int64 annotations_version = 2;
 }
 
 message StreamJobLogsRequest {

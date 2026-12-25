@@ -110,7 +110,7 @@ fn linked(config: &sentinel::config::Config) -> sentinel::render::Context<'_> {
 
 fn rule_link_shown(config: &sentinel::config::Config, generator_url: &str) -> Result<bool, String> {
     let finding = alert_finding(config, &disk_alert(generator_url))?;
-    let comment = sentinel::render::recurrence_comment(&finding, bare());
+    let comment = sentinel::render::recurrence_comment_with_explanation(&finding, bare(), None);
     let line = format!("- [Open the alert rule in Grafana]({generator_url})\n");
     if comment.contains(&line) {
         return Ok(true);
@@ -157,7 +157,11 @@ fn wide_finding(
 }
 
 fn pad_to_fill_a_comment(config: &sentinel::config::Config) -> Result<usize, String> {
-    let shortest = sentinel::render::recurrence_comment(&wide_finding(config, 1)?, linked(config));
+    let shortest = sentinel::render::recurrence_comment_with_explanation(
+        &wide_finding(config, 1)?,
+        linked(config),
+        None,
+    );
     let length = shortest.chars().count();
     let pad = COMMENT_KEPT_MAX
         .checked_sub(length)
@@ -289,7 +293,7 @@ fn a_recurrence_comment_shows_the_alert_its_age_summary_description_labels_and_r
     ]
     .join("\n");
     assert_eq!(
-        sentinel::render::recurrence_comment(&finding, linked(&config)),
+        sentinel::render::recurrence_comment_with_explanation(&finding, linked(&config), None),
         format!("**Still happening.** {details}")
     );
     assert_eq!(
@@ -403,13 +407,17 @@ fn spans_show_minutes_then_hours_then_days() {
 fn a_comment_at_its_budget_is_kept_whole_and_one_character_more_is_truncated() {
     let config = wide_config().unwrap();
     let pad = pad_to_fill_a_comment(&config).unwrap();
-    let fits =
-        sentinel::render::recurrence_comment(&wide_finding(&config, pad).unwrap(), linked(&config));
+    let fits = sentinel::render::recurrence_comment_with_explanation(
+        &wide_finding(&config, pad).unwrap(),
+        linked(&config),
+        None,
+    );
     assert_eq!(fits.chars().count(), COMMENT_KEPT_MAX);
     assert!(!fits.contains(NOTICE));
-    let over = sentinel::render::recurrence_comment(
+    let over = sentinel::render::recurrence_comment_with_explanation(
         &wide_finding(&config, pad + 1).unwrap(),
         linked(&config),
+        None,
     );
     assert_eq!(over.chars().count(), COMMENT_KEPT_MAX + NOTICE.len());
     assert!(over.ends_with(NOTICE));
@@ -490,7 +498,7 @@ fn an_alert_summary_is_redacted_before_it_is_escaped() {
     let finding = alert_finding(&config, &alert).unwrap();
     let comment = |audience| {
         let context = sentinel::render::Context { audience, ..bare() };
-        sentinel::render::recurrence_comment(&finding, context)
+        sentinel::render::recurrence_comment_with_explanation(&finding, context, None)
     };
     let private = comment(sentinel::render::Audience::Private);
     assert!(

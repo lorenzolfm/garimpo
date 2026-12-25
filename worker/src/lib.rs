@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod batch;
 pub mod changed_files;
+pub mod check_conditions;
 pub mod config;
 pub mod daemon_observer;
 pub mod deploy_gates;
@@ -1294,6 +1295,8 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             if !eval_result.eval_errors.is_empty() {
                 return Err(RunError::PipelineFailed);
             }
+            crate::check_conditions::check_names(&config.nix, &eval_result.discovered, system)
+                .map_err(RunError::Config)?;
         },
         Command::RunLocal(args) => {
             let sink = crate::logs::TerminalLogSink::stderr();
@@ -1678,6 +1681,9 @@ fn write_pipeline_report(
         if !build.status.is_success() {
             writeln!(out, "{}", build.summary_markdown).map_err(RunError::Write)?;
         }
+    }
+    for (check, skip) in &outcome.check_skips {
+        writeln!(out, "[SKIP] {check}: {skip}").map_err(RunError::Write)?;
     }
     for step in &outcome.steps {
         let label = match &step.status {

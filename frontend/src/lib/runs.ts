@@ -628,7 +628,6 @@ export type RunAnnotationView = {
 export type RunSnapshot = {
   run: RunView;
   jobs: JobView[];
-  annotations?: RunAnnotationView[];
 };
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);

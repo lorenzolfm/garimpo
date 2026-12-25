@@ -337,13 +337,6 @@ fn invalid(error: impl std::fmt::Display) -> crate::mcp::tools::ToolCallError {
     crate::mcp::tools::ToolCallError::InvalidArguments(error.to_string())
 }
 
-fn parse_args<Args: serde::de::DeserializeOwned>(
-    arguments: serde_json::Value,
-) -> Result<Args, crate::mcp::tools::ToolCallError> {
-    serde_json::from_value(arguments)
-        .map_err(|error| invalid(format!("invalid arguments: {error}")))
-}
-
 fn parse_window(
     state: &crate::mcp::McpState,
     end: Option<&str>,
@@ -408,18 +401,13 @@ fn opened<T>(page: features::signals::Page<T>) -> (CutOutput, Vec<T>) {
     (cut, page.items)
 }
 
-fn json(output: impl serde::Serialize) -> serde_json::Value {
-    serde_json::to_value(output)
-        .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}"))
-}
-
 fn query_output<T, Item: serde::Serialize>(
     answered: features::signals::Answered<T>,
     bounds: BoundsOutput,
     map: impl Fn(T) -> Item,
 ) -> serde_json::Value {
     let (cut, items) = opened(answered.page);
-    json(QueryOutput {
+    crate::mcp::tools::encode_output(QueryOutput {
         notice: NOTICE,
         result_id: answered.result_id.to_string(),
         feed_public_id: answered.feed.public_id.to_string(),
@@ -480,7 +468,7 @@ async fn list_signals(
     asker: features::signals::Asker,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolCallError> {
-    let args: ListSignalsArgs = parse_args(arguments)?;
+    let args: ListSignalsArgs = crate::mcp::tools::parse_args(arguments)?;
     let limit_max = features::signals::SIGNALS_MAX;
     let limit = parse_limit(args.limit, features::signals::SIGNALS_DEFAULT, limit_max)?;
     let request = features::signals::ListRequest {
@@ -504,7 +492,7 @@ async fn list_signals(
             ..bounds
         },
     };
-    Ok(json(listed_output(args.signal, listed, bounds)))
+    Ok(crate::mcp::tools::encode_output(listed_output(args.signal, listed, bounds)))
 }
 
 async fn query_metrics(
@@ -513,7 +501,7 @@ async fn query_metrics(
     asker: features::signals::Asker,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolCallError> {
-    let args: QueryMetricsArgs = parse_args(arguments)?;
+    let args: QueryMetricsArgs = crate::mcp::tools::parse_args(arguments)?;
     let limit_max = features::signals::SERIES_MAX;
     let limit = parse_limit(args.limit, features::signals::SERIES_DEFAULT, limit_max)?;
     let window = parse_window(state, args.end.as_deref(), args.window_seconds)?;
@@ -542,7 +530,7 @@ async fn query_logs(
     asker: features::signals::Asker,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolCallError> {
-    let args: QueryLogsArgs = parse_args(arguments)?;
+    let args: QueryLogsArgs = crate::mcp::tools::parse_args(arguments)?;
     let limit_max = features::signals::LINES_MAX;
     let limit = parse_limit(args.limit, features::signals::LINES_DEFAULT, limit_max)?;
     let request = features::signals::QueryRequest {
@@ -569,7 +557,7 @@ async fn query_traces(
     asker: features::signals::Asker,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolCallError> {
-    let args: QueryTracesArgs = parse_args(arguments)?;
+    let args: QueryTracesArgs = crate::mcp::tools::parse_args(arguments)?;
     let limit_max = features::signals::TRACES_MAX;
     let limit = parse_limit(args.limit, features::signals::TRACES_DEFAULT, limit_max)?;
     let request = features::signals::QueryRequest {
