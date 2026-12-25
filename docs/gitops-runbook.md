@@ -564,7 +564,14 @@ manual run of any branch always checks. Pushes and pull requests leave both step
 - `properties` builds the `test` check with other settings. Its Postgres is inside the build, on
   disk, so Nix removes it however the sweep ends. It doesn't use `dev test` because the worker on
   homelab-2 has no `/bin/sh`, which Postgres needs to start.
-- `properties` runs only on a worker with the label `big`, which is the desktop. The build needs about 10 GiB, but garimpo doesn't count what a step builds, so on homelab-2 it put the sweep beside other builds and the Nix daemon ran out of memory. If the desktop is off, the step waits for it and the run doesn't end.
+- `properties` runs only on a worker with the label `big`, which is the desktop. The build needs about
+  10 GiB, but garimpo doesn't count what a step builds, so on homelab-2 it put the sweep beside other
+  builds and the Nix daemon ran out of memory.
+- Every nightly run has the `properties` step, also when it checks nothing. While the desktop is off,
+  no nightly run ends, and garimpo only notifies when a run ends. So until the desktop is back, you
+  also don't hear about a failed scan or a failed push of the nightly images.
+- garimpo doesn't make up for a missed schedule. If it is down at 04:00 UTC on a Monday, nothing
+  checks `main` that week, unless you start a manual run.
 - The deploy never waits for these steps, and `publish-batch-images` doesn't either.
 
 **garimpo reports no scheduled run on GitHub.** A failure reaches you only through a channel on the

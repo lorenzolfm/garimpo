@@ -51,7 +51,7 @@ pkgs.runCommand "garimpo-weekly-script"
         printf -v started '%012x' "$((started * 1000))"
         started="''${started:0:8}-''${started:8}-7000-8000-000000000000"
       fi
-      GARIMPO_EVENT="$event" GARIMPO_RUN_ID="$started" GARIMPO_STEP_SUMMARY=summary \
+      TZ=BRT3 GARIMPO_EVENT="$event" GARIMPO_RUN_ID="$started" GARIMPO_STEP_SUMMARY=summary \
         bash "$script/scripts/weekly.sh" "$check" >output 2>&1 || status=$?
       if [ "$status" != "$expected" ]; then
         fail "$event $4 $check ended with $status, not $expected"
