@@ -40,7 +40,7 @@ name = "vulnix"
 when.event = ["schedule", "workflow_dispatch"]
 arch = "x86_64-linux"
 timeout_secs = 3600
-needs = ["packages.x86_64-linux.serviceClosures"]
+needs = ["server"]
 command = [
   "nix", "develop", "--no-update-lock-file", ".", "--command",
   "bash", "scripts/weekly.sh", "vulnix",

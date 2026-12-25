@@ -195,11 +195,11 @@ is broken.
 - Add each new check, extra output and step that runs on a push to both `needs` lists. Add a
   package to `extra_outputs` if no gate builds it or its runtime closure needs a separate cache
   upload. garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix`
-  also rejects unknown names and covers `publish-batch-images`, which never runs on a push.
-  In the `server` check, `deploy` references all four service images and `serviceClosures`
-  references the service binaries and web app. `formatter` references `dev`. The entrypoint check
-  writes an empty file, so `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks
-  coverage by derivation path and rejects duplicate jobs when evaluating `server`, `deploy` or
+  also rejects unknown names and covers `publish-batch-images`, which never runs on a push. In the
+  `server` check, `deploy` references all four service images and `serviceClosures` references the
+  service binaries and web app. `formatter` references `dev`. The entrypoint check writes an empty
+  file, so `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by
+  derivation path and rejects duplicate jobs when evaluating `server`, `deploy` or
   `publishBatchImages`. Every run evaluates `server`, so every run checks coverage. Listing checks
   must only need names. Forcing all derivation paths there makes each replacement evaluator repeat
   the work after hitting its memory limit. The `rust-builds-ignore-commit` step tests discovery in
