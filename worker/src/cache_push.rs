@@ -866,11 +866,6 @@ impl ClosureDag {
         Self { states, dependents, ready, fallback_cursor: 0, remaining_to_dispatch }
     }
 
-    fn all(closure: &[LocalPathInfo]) -> Self {
-        let missing = vec![true; closure.len()];
-        Self::build(closure, &missing)
-    }
-
     fn for_missing(
         closure: &[LocalPathInfo],
         missing_set: &std::collections::BTreeSet<String>,
@@ -924,22 +919,6 @@ impl ClosureDag {
             }
         }
     }
-}
-
-#[must_use]
-pub fn order_closure_dependencies_first(closure: &[LocalPathInfo]) -> Vec<usize> {
-    let mut dag = ClosureDag::all(closure);
-    let mut ordered = Vec::with_capacity(closure.len());
-    for _ in 0..closure.len() {
-        let Some(node) = dag.next_ready(0) else {
-            break;
-        };
-        ordered.push(node);
-        dag.mark_completed(node);
-    }
-    assert_eq!(dag.remaining_to_dispatch, 0);
-    assert_eq!(ordered.len(), closure.len());
-    ordered
 }
 
 struct TempFileGuard {
@@ -2467,7 +2446,23 @@ mod tests {
             make(&format!("/nix/store/{mid_base}"), &[leaf_base]),
             make(&format!("/nix/store/{leaf_base}"), &[leaf_base]),
         ];
-        let order = crate::cache_push::order_closure_dependencies_first(&closure);
+        let drain_all = |items: &[crate::cache_push::LocalPathInfo]| {
+            let missing: std::collections::BTreeSet<String> =
+                items.iter().map(|entry| entry.store_path.clone()).collect();
+            let mut dag = crate::cache_push::ClosureDag::for_missing(items, &missing);
+            let mut ordered = Vec::with_capacity(items.len());
+            for _ in 0..items.len() {
+                let Some(node) = dag.next_ready(0) else {
+                    break;
+                };
+                ordered.push(node);
+                dag.mark_completed(node);
+            }
+            assert_eq!(dag.remaining_to_dispatch, 0);
+            assert_eq!(ordered.len(), items.len());
+            ordered
+        };
+        let order = drain_all(&closure);
         assert_eq!(order, vec![2, 1, 0]);
 
         let cyc_a = "11111111111111111111111111111111-a";
@@ -2476,7 +2471,7 @@ mod tests {
             make(&format!("/nix/store/{cyc_a}"), &[cyc_b]),
             make(&format!("/nix/store/{cyc_b}"), &[cyc_a]),
         ];
-        let cyc_order = crate::cache_push::order_closure_dependencies_first(&cyclic);
+        let cyc_order = drain_all(&cyclic);
         assert_eq!(cyc_order, vec![0, 1]);
     }
 

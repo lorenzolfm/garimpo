@@ -8,7 +8,7 @@ pub struct Exemption {
 fn applies_to(context: &crate::config::RunContext, default_branch: &str) -> bool {
     match context.event {
         crate::config::TriggerEvent::PullRequest => true,
-        crate::config::TriggerEvent::Push => context.branch_name() == Some(default_branch),
+        crate::config::TriggerEvent::Push => context.is_push_to(default_branch),
         crate::config::TriggerEvent::Tag
         | crate::config::TriggerEvent::WorkflowDispatch
         | crate::config::TriggerEvent::Schedule

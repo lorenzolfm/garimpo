@@ -95,8 +95,9 @@ streamable/downloadable log view backed by `logs/<run_id>.log`.
 - **Mutation runs:**
   - Summary counts parsed from `outcomes.json` by `artifacts::mutants`: total mutants, `caught`,
     `missed`, `unviable`, and `timeout`.
-  - Trend delta against the previous run on the same target (`newly_missed`, `newly_caught`, and
-    `still_missed` computed by `artifacts::mutants::diff_reports`).
+  - Trend delta against the previous run on the same target: `features::mutants::get_report`
+    compares each survivor's `artifacts::mutants::MutantKey` and marks the new ones
+    (`newly_missed`).
   - Structured table of surviving (missed) mutants showing file path, start/end line and column,
     function name, replacement diff, and diff path.
 
@@ -122,7 +123,7 @@ triage directly from the run/crash detail view:
 
 ## 6. Pure `artifacts` Crate Boundary
 
-All path validation, log/crash parsing, `cargo-mutants` parsing/diffing, and retention planning
+All path validation, log/crash parsing, `cargo-mutants` parsing, and retention planning
 live in the pure `artifacts` workspace crate with zero `std::fs`, `std::path`, or `std::process`
 usage. This allows `features` and `handlers` to reuse the same types and parsers directly while
 keeping all disk and subprocess I/O confined to the root `garimpo` binary and `runner` crate.

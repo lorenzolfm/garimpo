@@ -925,10 +925,6 @@ impl GitCloneAuth {
         Ok(Self { config_key, encoded_auth, header_value, token })
     }
 
-    pub fn apply_to_git_command(&self, command: &mut tokio::process::Command) {
-        command.envs(self.git_env());
-    }
-
     #[must_use]
     pub fn git_env(&self) -> [(&'static str, &str); 4] {
         [
@@ -1076,7 +1072,7 @@ mod tests {
         assert!(debug.contains(crate::secrets::REDACTED), "{debug}");
 
         let mut command = tokio::process::Command::new("git");
-        auth.apply_to_git_command(&mut command);
+        command.envs(auth.git_env());
         let envs: std::collections::BTreeMap<String, String> = command
             .as_std()
             .get_envs()

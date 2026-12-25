@@ -5969,6 +5969,95 @@ when.status = "always"
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_request() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let body = pr_payload(
+        REPO_ID,
+        &serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } }),
+        "lorenzolfm",
+        "lorenzolfm",
+        732,
+        &"a".repeat(40),
+        &"b".repeat(40),
+    );
+    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let eval = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    let eval_id = eval.job.unwrap().id;
+    start_push_job(&mut worker, &bearer, eval_id, eval.lease_id).await;
+    let check = |name: &str, spec: serde_json::Value| crate::proto::NewJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindInput {
+            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+        }),
+        depends_on: Vec::new(),
+        required_arch: Some(crate::proto::WorkerArchInput {
+            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+        }),
+        required_labels: vec!["homelab-2".to_owned()],
+        spec_json: spec.to_string(),
+        max_attempts: Some(1),
+    };
+    let boot = "checks.x86_64-linux.boot";
+    let mut report = crate::proto::ReportEvalJobsRequest {
+        eval_job_id: eval_id,
+        lease_id: eval.lease_id,
+        jobs: vec![
+            check("lint", serde_json::json!({ "flake_attr": "checks.x86_64-linux.lint" })),
+            check("boot", serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
+        ],
+    };
+    let refused = worker.report_eval_jobs(bearer_request(report.clone(), &bearer)).await;
+    assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
+    report.jobs[1].spec_json =
+        serde_json::json!({ "flake_attr": boot, "skip_reason": "branch" }).to_string();
+    drop(worker.report_eval_jobs(bearer_request(report, &bearer)).await.unwrap());
+    let evaluated = crate::proto::CompleteJobRequest {
+        job_id: eval_id,
+        lease_id: eval.lease_id,
+        outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+            crate::proto::JobSucceededInput { summary_markdown: None },
+        )),
+        stats: None,
+        summary_json: None,
+    };
+    drop(worker.complete_job(bearer_request(evaluated, &bearer)).await.unwrap());
+
+    let lint = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    let lint_job = lint.job.unwrap();
+    assert_eq!(lint_job.name, "lint");
+    start_push_job(&mut worker, &bearer, lint_job.id, lint.lease_id).await;
+    succeed_push_job(&mut worker, &bearer, lint_job.id, lint.lease_id, None).await;
+
+    let shown = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let skipped = shown.jobs.iter().find(|job| job.name == "boot").unwrap();
+    let reason = "The run's branch does not match when.branch.";
+    assert_eq!(skipped.state(), crate::proto::JobState::Skipped);
+    assert_eq!(skipped.summary_markdown.as_deref(), Some(reason));
+    for (name, conclusion, text) in
+        [("garimpo / boot", "neutral", reason), ("garimpo / all", "success", "1 skipped")]
+    {
+        tokio::time::timeout(WAIT_MAX, async {
+            loop {
+                let recorded = harness.mock_state.recorded().await;
+                if recorded.iter().any(|request| {
+                    request.body["name"] == name
+                        && request.body["conclusion"] == conclusion
+                        && request.body["output"]["summary"]
+                            .as_str()
+                            .is_some_and(|summary| summary.contains(text))
+                }) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} never finished as {conclusion}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
     let harness = WalkingHarness::start(false).await;
     let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
