@@ -52,6 +52,11 @@ pub(super) fn judge_open(
     if card.fingerprint.copied_finding().is_some() {
         return database::queries::insights::RecheckVerdict::Expire(COPIED.into());
     }
+    if crate::insights::suggest::fuzz_trends::is_about_a_single_target(&card.fingerprint) {
+        return database::queries::insights::RecheckVerdict::Expire(
+            crate::insights::suggest::fuzz_trends::SINGLE_TARGET_REPLACED.into(),
+        );
+    }
     judge_check(inputs, findings, confirmed, card)
 }
 
@@ -61,7 +66,9 @@ pub(super) fn judge_check(
     confirmed: &Confirmed,
     card: &database::queries::insights::OpenSuggestion,
 ) -> database::queries::insights::RecheckVerdict {
-    if let Some(verdict) = crate::insights::suggest::fuzzing::judge(inputs, confirmed, card) {
+    if let Some(verdict) = crate::insights::suggest::fuzzing::judge(inputs, confirmed, card)
+        .or_else(|| crate::insights::suggest::fuzz_trends::judge(inputs, confirmed, card))
+    {
         return verdict;
     }
     let Some(kind) = crate::insights::suggest::CheckCard::of(&card.fingerprint) else {

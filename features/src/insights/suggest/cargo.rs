@@ -717,6 +717,7 @@ mod tests {
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
             mutation_clusters: Vec::new(),
             completed_runs: cargo_scans
                 .iter()

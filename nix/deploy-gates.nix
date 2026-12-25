@@ -6,6 +6,7 @@
   checks,
   packages,
   services,
+  serverBuilds,
   deployImages,
   batchImages,
   dev,
@@ -31,22 +32,18 @@ let
     ++ packages.publishBatchImages.batchChecks
     ++ lib.attrValues batchImages
   );
-  covered = paths (services ++ lib.attrValues deployImages ++ [ dev ]) ++ batch;
+  server = lib.attrValues serverBuilds;
+  images = lib.attrValues deployImages;
+  covered = paths (services ++ server ++ images ++ [ dev ]) ++ batch;
   missing = lib.filterAttrs (_: drv: !(lib.elem drv.drvPath (covered ++ jobs))) packages;
-  required = paths [
-    packages.deploy
-    packages.serviceClosures
-    packages.runnerEntrypoint
-  ];
 
   distinct = lib.assertMsg (lib.allUnique jobs) "ci.toml: two jobs build the same derivation";
   noRedundant = lib.assertMsg (
     lib.intersectLists covered jobs == [ ]
   ) "ci.toml: a job builds a package covered by another gate or reserved for batch publication";
-  complete = lib.assertMsg (missing == { } && lib.subtractLists jobs required == [ ]) (
-    "ci.toml: missing deploy, serviceClosures, runnerEntrypoint or package builds: "
-    + lib.concatStringsSep ", " (lib.attrNames missing)
-  );
+  complete = lib.assertMsg (
+    missing == { }
+  ) "ci.toml: no job builds [${lib.concatStringsSep ", " (lib.attrNames missing)}]";
 
   same =
     list: listed: expected:
@@ -156,9 +153,6 @@ let
   knownOutputs = lib.assertMsg (
     unknown == [ ]
   ) "ci.toml: unknown outputs: ${lib.concatStringsSep ", " unknown}";
-  evaluatesDeploy = lib.assertMsg (lib.elem "packages.${system}.deploy" built) (
-    "ci.toml: extra_outputs must include deploy" + " to check derivation coverage"
-  );
 
   configuration =
     noneMayFail
@@ -169,7 +163,6 @@ let
     && registryOnly
     && scheduled
     && knownOutputs
-    && evaluatesDeploy
     && same "the deploy step's needs" deploy.needs gates
     && same "the publish-batch-images step's needs" publish.needs gates;
 in

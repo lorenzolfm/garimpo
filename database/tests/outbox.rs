@@ -1043,13 +1043,14 @@ async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_
 }
 
 #[tokio::test]
-async fn the_partial_indexes_serve_each_sweep_each_claim_predicate_and_the_expired_count() {
+async fn the_partial_indexes_serve_each_sweep_claim_predicate_and_live_or_expired_count() {
     let setup = Setup::new().await.unwrap();
     setup
         .client
         .batch_execute(
             "BEGIN;
              SET LOCAL enable_seqscan = off;
+             SET LOCAL enable_bitmapscan = off;
              INSERT INTO outbox (
                address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
                pause_max_ms, revivals, kind, concurrency
@@ -1108,7 +1109,18 @@ async fn the_partial_indexes_serve_each_sweep_each_claim_predicate_and_the_expir
          GROUP BY address
          ORDER BY count(*) DESC, address
          LIMIT 65",
-        "outbox_expired",
+        "Index Only Scan using outbox_expired on outbox",
+    )
+    .await;
+    uses_index(
+        "EXPLAIN SELECT address, count(*) FROM outbox
+         WHERE dead_at IS NULL
+           AND expired_at IS NULL
+         GROUP BY address
+         ORDER BY (address = ANY(ARRAY['a-message'::outbox_address])) DESC,
+           count(*) DESC, address
+         LIMIT 66",
+        "Index Only Scan using outbox_available on outbox",
     )
     .await;
     uses_index(
@@ -1652,6 +1664,50 @@ async fn a_state_of_more_addresses_than_a_count_gives_says_so_and_gives_the_most
     let last = counts.dead.last().unwrap();
     assert_eq!((last.address.as_str(), last.messages), ("dead-8", 1));
     assert_eq!((counts.waiting, counts.unhandled, counts.expired), (vec![], vec![], vec![]));
+}
+
+#[tokio::test]
+async fn high_volume_unhandled_addresses_never_evict_handled_waiting_counts() {
+    let setup = Setup::new().await.unwrap();
+    let unhandled_max = usize::from(database::queries::outbox::COUNTED_ADDRESSES_MAX.get());
+    let send_unhandled = async |from: usize, to: usize| {
+        let live = format!(
+            "INSERT INTO outbox (
+               address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
+               pause_max_ms, revivals, kind, concurrency
+             ) SELECT 'unhandled-' || n, '{{}}', now(), 0, now(), 12, 1000, 600000, 0,
+                 'lasting', 'concurrent'
+             FROM generate_series({from}, {to}) AS n,
+               generate_series(1, CASE n WHEN 1 THEN 4 ELSE 3 END)"
+        );
+        setup.client.batch_execute(&live).await.unwrap();
+    };
+    let assert_counts = async |waiting: &[_], last: &str, more: bool| {
+        let counts = setup.count(&[ADDRESS, OTHER]).await.unwrap();
+        assert_eq!(counts.waiting, waiting);
+        assert_eq!(counts.unhandled.len(), unhandled_max);
+        let unhandled = |address: &str, messages| database::queries::outbox::AddressCount {
+            address: address.to_owned(),
+            messages,
+        };
+        assert_eq!(
+            counts.unhandled[..2],
+            [unhandled("unhandled-1", 4), unhandled("unhandled-10", 3)]
+        );
+        assert_eq!(counts.unhandled.last(), Some(&unhandled(last, 3)));
+        assert_eq!((counts.dead, counts.expired), (vec![], vec![]));
+        assert_eq!(counts.more, more);
+    };
+
+    send_unhandled(1, unhandled_max).await;
+    setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+    assert_counts(&[counted(ADDRESS, 1)], "unhandled-9", false).await;
+
+    send_unhandled(unhandled_max + 1, unhandled_max + 1).await;
+    assert_counts(&[counted(ADDRESS, 1)], "unhandled-8", true).await;
+
+    setup.send(OTHER, serde_json::json!({})).await.unwrap();
+    assert_counts(&[counted(ADDRESS, 1), counted(OTHER, 1)], "unhandled-8", true).await;
 }
 
 #[tokio::test]

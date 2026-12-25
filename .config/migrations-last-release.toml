@@ -69,5 +69,6 @@ migrations = [
   "2026-12-24-150000-0000_one_inbox",
   "2026-12-24-190000-0000_sentinel_stopped",
   "2026-12-24-200000-0000_job_failure_cause",
+  "2026-12-24-203000-0000_outbox_covering_indexes",
   "2026-12-24-210000-0000_control_plane_admin_permissions",
 ]

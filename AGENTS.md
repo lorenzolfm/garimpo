@@ -123,11 +123,16 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   a hard veto and `garimpo-worker-ctl`)
 - `nixosWorkstationBatch` (Linux): `nix build .#checks.<sys>.nixosWorkstationBatch` (a VM with the
   real worker, its Podman and a private registry: confinement, limits and results of mutation runs)
-- `quickstart` (Linux): `nix build .#checks.<sys>.quickstart` (boots two VMs and follows
-  `docs/quickstart.md` with its own files and commands, the real server, web app and workers, and
-  `scripts/fake-github.py`, up to a deploy with a secret; slower without `/dev/kvm`)
-- `quickstartFlags` (Linux): `nix build .#checks.<sys>.quickstartFlags` (each command, option,
-  setting and worker module in `docs/quickstart.md` still exists)
+- `server` (Linux): `nix build .#checks.<sys>.server` (everything that needs the server package, in
+  one job, so that a run compiles it once). Build one part with its name, for example
+  `nix build .#checks.<sys>.server.quickstart`:
+  - `quickstart` boots two VMs and follows `docs/quickstart.md` with its own files and commands, the
+    real server, web app and workers, and `scripts/fake-github.py`, up to a deploy with a secret.
+    It is slower without `/dev/kvm`
+  - `quickstartFlags` checks that each command, option, setting and worker module in
+    `docs/quickstart.md` still exists
+  - `serviceClosures` lists the service binaries and the web app, so their closures get cached
+  - `deploy` (x86_64 Linux) is the deploy script with the four service images
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
@@ -147,8 +152,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   Manual sweeps start at the normal 256-case budget because tests check generated coverage.
   Some tests double the base count, so twice that count must fit in a `u32`.
 
-Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
-`deploy`, `serviceClosures`, `runnerEntrypoint`, and the deny, npm-audit, lint-base and
+Garimpo checks pull requests. The required `garimpo / all` includes the flake checks, the
+`runnerEntrypoint` and `axe-core` packages, and the deny, npm-audit, lint-base and
 rust-builds-ignore-commit steps.
 On `main`, garimpo's `deploy` step and GitHub Actions both publish and deploy the images, until
 the repository variable `DEPLOY_FROM_GITHUB` is `off`. A newer push replaces a queued workflow run
@@ -187,14 +192,19 @@ is broken.
   `extra_outputs` if no gate builds it or its runtime closure needs a separate cache upload.
   garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix` also
   rejects unknown names and covers `publish-batch-images`, which never runs on a push.
-  `deploy` references all four service images, `serviceClosures` references the service binaries
-  and web app, and `formatter` references `dev`. The entrypoint check writes an empty file, so
-  `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by derivation path
-  and rejects duplicate jobs when evaluating `deploy` or `publishBatchImages`. Keep `deploy` in
-  `extra_outputs` so every run checks coverage. Listing checks must only need names. Forcing all
-  derivation paths there makes each replacement evaluator repeat the work after hitting its memory
-  limit. The `rust-builds-ignore-commit` step tests discovery in a tree without `frontend/`.
-  Only `publishBatchImages` builds and tests the two batch images.
+  In the `server` check, `deploy` references all four service images and `serviceClosures`
+  references the service binaries and web app. `formatter` references `dev`. The entrypoint check
+  writes an empty file, so `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks
+  coverage by derivation path and rejects duplicate jobs when evaluating `server`, `deploy` or
+  `publishBatchImages`. Every run evaluates `server`, so every run checks coverage. Listing checks
+  must only need names. Forcing all derivation paths there makes each replacement evaluator repeat
+  the work after hitting its memory limit. The `rust-builds-ignore-commit` step tests discovery in
+  a tree without `frontend/`. Only `publishBatchImages` builds and tests the two batch images.
+- Put each build that needs the server package in `serverBuilds` in `flake.nix`, not in a check or
+  an extra output of its own. Two jobs can run on two machines, which don't share what a pull
+  request builds, and each would compile the server. A small job is worse: garimpo gives it the
+  few cores that it needed before, and jobs on the same machine wait while it compiles the server
+  with them.
 - A Rust derivation must not change with the commit or with files outside its sources, or each
   deploy compiles it again. The server reads its commit from `GARIMPO_COMMIT` when it starts. Add
   each new Rust build to `rustBuilds` in `flake.nix`, so that the `rust-builds-ignore-commit` step
@@ -207,7 +217,7 @@ is broken.
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of
   every worker that evaluates garimpo, or that worker refuses the evaluation. Raise homelab-2's
-  ceiling in homelab first. `packages.<sys>.deploy` alone needs about 4 GiB, because
+  ceiling in homelab first. The `server` check alone needs about 4 GiB, because
   `nix/deploy-gates.nix` forces every check.
 - `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.
