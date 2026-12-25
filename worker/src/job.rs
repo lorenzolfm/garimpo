@@ -8488,6 +8488,7 @@ mod tests {
         );
         let options = crate::options::RunOptions {
             workstation: None,
+            node: None,
             pause_file: None,
             server: "http://127.0.0.1:1".to_owned(),
             name: "test-worker".to_owned(),
@@ -8518,6 +8519,7 @@ mod tests {
             crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
         std::sync::Arc::new(crate::agent::Context {
             workstation: None,
+            node_watch: None,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options,
@@ -8572,10 +8574,12 @@ mod tests {
         );
         crate::agent::Context {
             workstation: None,
+            node_watch: None,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options: crate::options::RunOptions {
                 workstation: None,
+                node: None,
                 pause_file: None,
                 server: "http://127.0.0.1:1".to_owned(),
                 name: "test-worker".to_owned(),

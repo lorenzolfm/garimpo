@@ -348,6 +348,7 @@ pub struct Context {
     pub gate: std::sync::Arc<crate::gate::GateController>,
     pub headroom: crate::headroom::HeadroomSampler,
     pub workstation: Option<crate::workstation::Workstation>,
+    pub node_watch: Option<crate::node::NodeWatch>,
     pub running_jobs: crate::workstation::RunningJobs,
     pub nix_gc: crate::nix_gc::NixGc,
     pub has_nix: bool,
@@ -356,6 +357,10 @@ pub struct Context {
 impl Context {
     pub fn request_heartbeat(&self) {
         self.heartbeat_wake.notify_one();
+    }
+
+    const fn supports_budget_leasing(&self) -> bool {
+        self.workstation.is_some() || self.node_watch.is_some()
     }
 
     async fn nix_daemon_ready(&self, slot: u16) -> bool {
@@ -697,6 +702,7 @@ async fn credential(
     options: &crate::options::RunOptions,
     channel: &tonic::transport::Channel,
     probe: Probe,
+    supports_budget_leasing: bool,
 ) -> Result<Bearer, Error> {
     let path = options.state_dir.join(CREDENTIAL_FILE);
     match std::fs::metadata(&path) {
@@ -733,7 +739,7 @@ async fn credential(
             max_jobs: Some(u32::from(budget.max_jobs.get())),
             memory_floor_mib: Some(budget.memory_floor_mib.get()),
         }),
-        supports_budget_leasing: !options.is_deploy_worker(),
+        supports_budget_leasing,
     });
     request.set_timeout(RPC_TIMEOUT);
     let paired = client.pair(request).await.map_err(Error::Pair)?.into_inner();
@@ -779,15 +785,29 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         rooted_run_ids: rooted.keys().copied().collect(),
         gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
         headroom,
-        supports_budget_leasing: !context.options.is_deploy_worker(),
+        supports_budget_leasing: context.supports_budget_leasing(),
         owner_budget: context
             .workstation
             .as_ref()
             .map(crate::workstation::Workstation::budget_report),
         build: crate::BUILD.map(str::to_owned),
+        budget_limit: context
+            .options
+            .node
+            .as_ref()
+            .and_then(|node| node.budget_limit)
+            .map(crate::node::BudgetLimit::to_proto),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
+    if let Some(node_watch) = &context.node_watch {
+        let worker = response.worker.as_ref().filter(|worker| worker.budget_leasing);
+        let budget = worker.and_then(|worker| worker.budget.as_ref());
+        if node_watch.follow(budget, &context.gate) {
+            check_machine(context).await;
+            context.request_heartbeat();
+        }
+    }
     if !context.options.is_deploy_worker()
         && let Some(raw_limit) = response.build_concurrency_limit
     {
@@ -906,7 +926,7 @@ async fn gate_monitor(context: std::sync::Arc<Context>) {
     }
 }
 
-async fn check_owner(context: &Context) -> bool {
+async fn check_machine(context: &Context) -> bool {
     let pause_changed = context
         .options
         .pause_file
@@ -925,21 +945,27 @@ async fn check_owner(context: &Context) -> bool {
                 .await
         },
     };
-    pause_changed || budget_changed
+    let node_changed = match &context.node_watch {
+        None => false,
+        Some(node_watch) => {
+            node_watch.check(&context.headroom, &context.gate, &context.running_jobs).await
+        },
+    };
+    pause_changed || budget_changed || node_changed
 }
 
-async fn owner_monitor(context: std::sync::Arc<Context>) {
-    tokio::join!(watch_owner(&context), collect_garbage_for_workstation(&context));
+async fn machine_monitor(context: std::sync::Arc<Context>) {
+    tokio::join!(watch_machine(&context), collect_garbage_for_workstation(&context));
 }
 
-async fn watch_owner(context: &Context) {
+async fn watch_machine(context: &Context) {
     loop {
         tokio::select! {
             biased;
             () = context.shutdown.cancelled() => return,
-            () = tokio::time::sleep(crate::workstation::CHECK_EVERY) => {},
+            () = tokio::time::sleep(crate::pressure::CHECK_EVERY) => {},
         }
-        if check_owner(context).await {
+        if check_machine(context).await {
             context.request_heartbeat();
         }
     }
@@ -953,7 +979,7 @@ async fn collect_garbage_for_workstation(context: &Context) {
         tokio::select! {
             biased;
             () = context.shutdown.cancelled() => return,
-            () = tokio::time::sleep(crate::workstation::CHECK_EVERY) => {},
+            () = tokio::time::sleep(crate::pressure::CHECK_EVERY) => {},
         }
         collect_garbage_when_idle(context).await;
     }
@@ -1366,7 +1392,20 @@ pub async fn serve_with_runtime(
         .http2_keep_alive_interval(KEEPALIVE)
         .keep_alive_while_idle(true)
         .connect_lazy();
-    let bearer = credential(&options, &channel, probe).await?;
+    let headroom = crate::headroom::HeadroomSampler::new(
+        host.cpu_cores().get(),
+        probe.nix,
+        options.nix_daemon_cgroup.clone(),
+        options.owner_active_cmd.clone(),
+    )
+    .with_nix_daemon_observer(options.nix_daemon_observer.clone());
+    let workstation = options.workstation.clone().map(crate::workstation::Workstation::new);
+    let node_watch = match &options.node {
+        None => None,
+        Some(node) => crate::node::NodeWatch::start(node, &headroom).await,
+    };
+    let supports_budget_leasing = workstation.is_some() || node_watch.is_some();
+    let bearer = credential(&options, &channel, probe, supports_budget_leasing).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
     let max_poller_slots = if options.is_deploy_worker() {
@@ -1383,13 +1422,6 @@ pub async fn serve_with_runtime(
         batch_lane.is_some(),
     );
     let gate = std::sync::Arc::new(crate::gate::GateController::new(options.gate.clone()));
-    let headroom = crate::headroom::HeadroomSampler::new(
-        host.cpu_cores().get(),
-        probe.nix,
-        options.nix_daemon_cgroup.clone(),
-        options.owner_active_cmd.clone(),
-    )
-    .with_nix_daemon_observer(options.nix_daemon_observer.clone());
     let nix_gc = crate::nix_gc::NixGc::new(options.nix_gc);
     gate.check_initial().await;
     let context = std::sync::Arc::new(Context {
@@ -1420,13 +1452,14 @@ pub async fn serve_with_runtime(
         local_work,
         gate,
         headroom,
-        workstation: options.workstation.clone().map(crate::workstation::Workstation::new),
+        workstation,
+        node_watch,
         running_jobs: crate::workstation::RunningJobs::default(),
         nix_gc,
         has_nix: probe.nix,
         options,
     });
-    check_owner(&context).await;
+    check_machine(&context).await;
     loop {
         match heartbeat_once(&context, probe).await {
             Ok(drain_requested) => {
@@ -1496,8 +1529,11 @@ pub async fn serve_with_runtime(
         .gate
         .is_configured()
         .then(|| tokio::spawn(gate_monitor(std::sync::Arc::clone(&context))));
-    let owner_task = (context.workstation.is_some() || context.options.pause_file.is_some())
-        .then(|| tokio::spawn(owner_monitor(std::sync::Arc::clone(&context))));
+    let watches_machine = context.workstation.is_some()
+        || context.node_watch.is_some()
+        || context.options.pause_file.is_some();
+    let machine_task =
+        watches_machine.then(|| tokio::spawn(machine_monitor(std::sync::Arc::clone(&context))));
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
         if let Err(error) = joined.map_err(Error::Task).flatten() {
@@ -1506,7 +1542,7 @@ pub async fn serve_with_runtime(
         }
     }
     context.shutdown.cancel();
-    for task in [gate_task, owner_task].into_iter().flatten() {
+    for task in [gate_task, machine_task].into_iter().flatten() {
         task.await.map_err(Error::Task)?;
     }
     context.flake_probes.drain().await;

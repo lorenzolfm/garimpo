@@ -201,6 +201,7 @@ async fn a_shutdown_ends_the_podman_probe() {
         owner_active_cmd: None,
         budget: None,
         workstation: None,
+        node: None,
         pause_file: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();

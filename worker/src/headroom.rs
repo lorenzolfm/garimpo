@@ -100,8 +100,8 @@ impl HeadroomSampler {
         }
     }
 
-    pub async fn pressure(&self, state_dir: &std::path::Path) -> crate::workstation::Readings {
-        let mut readings = if cfg!(target_os = "macos") {
+    pub async fn node_pressure(&self) -> crate::pressure::Readings {
+        if cfg!(target_os = "macos") {
             macos_pressure(self.host_cores).await
         } else {
             linux_pressure(
@@ -109,14 +109,18 @@ impl HeadroomSampler {
                 std::path::Path::new("/sys/fs/cgroup"),
                 self.nix_daemon_cgroup.as_deref(),
             )
-        };
+        }
+    }
+
+    pub async fn pressure(&self, state_dir: &std::path::Path) -> crate::pressure::Readings {
+        let mut readings = self.node_pressure().await;
         let disk_used = [std::path::Path::new("/nix/store"), state_dir]
             .into_iter()
             .filter_map(|path| crate::nix_gc::DiskUsage::for_path(path).ok())
             .map(|usage| u32::from(usage.used_percent))
             .max();
         if let Some(percent) = disk_used {
-            readings.insert(crate::workstation::Signal::DiskUsed, percent);
+            readings.insert(crate::pressure::Signal::DiskUsed, percent);
         }
         readings
     }
@@ -409,11 +413,11 @@ fn whole_percent(value: f64, max: u32) -> u32 {
     percent
 }
 
-fn linux_pressure(
+pub(crate) fn linux_pressure(
     proc_root: &std::path::Path,
     cgroup_root: &std::path::Path,
     nix_daemon_cgroup: Option<&std::path::Path>,
-) -> crate::workstation::Readings {
+) -> crate::pressure::Readings {
     let own_cgroup =
         read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
     let holds_ci = |slice: &std::path::Path| {
@@ -437,14 +441,14 @@ fn linux_pressure(
     let memory_available_mib = read_mem_available_bytes(proc_root)
         .map(|bytes| u32::try_from(bytes / MIB).unwrap_or(MEMORY_MIB_MAX).min(MEMORY_MIB_MAX));
     let percents = [
-        (crate::workstation::Signal::CpuStall, cpu_stall),
-        (crate::workstation::Signal::MemoryStall, host_stall("memory")),
-        (crate::workstation::Signal::IoStall, host_stall("io")),
+        (crate::pressure::Signal::CpuStall, cpu_stall),
+        (crate::pressure::Signal::MemoryStall, host_stall("memory")),
+        (crate::pressure::Signal::IoStall, host_stall("io")),
     ];
     percents
         .into_iter()
         .filter_map(|(signal, value)| Some((signal, whole_percent(value?, 100))))
-        .chain(memory_available_mib.map(|mib| (crate::workstation::Signal::MemoryAvailable, mib)))
+        .chain(memory_available_mib.map(|mib| (crate::pressure::Signal::MemoryAvailable, mib)))
         .collect()
 }
 
@@ -701,7 +705,7 @@ async fn macos_sysctl(name: &str) -> Option<String> {
 }
 
 fn parse_macos_memory_stall(text: &str) -> Option<u32> {
-    let limits = crate::workstation::Limits::default_for(crate::workstation::Signal::MemoryStall);
+    let limits = crate::pressure::Limits::default_for(crate::pressure::Signal::MemoryStall);
     match text.trim() {
         "1" => Some(0),
         "2" => Some(limits.hold()),
@@ -712,10 +716,10 @@ fn parse_macos_memory_stall(text: &str) -> Option<u32> {
 
 fn parse_macos_load_percent(host_cores: u32, text: &str) -> Option<u32> {
     let load = parse_macos_load1(text)?;
-    Some(whole_percent(load * 100.0 / f64::from(host_cores), crate::workstation::LOAD_PERCENT_MAX))
+    Some(whole_percent(load * 100.0 / f64::from(host_cores), crate::pressure::LOAD_PERCENT_MAX))
 }
 
-async fn macos_pressure(host_cores: u32) -> crate::workstation::Readings {
+async fn macos_pressure(host_cores: u32) -> crate::pressure::Readings {
     let (memory_available, stall, load) = tokio::join!(
         macos_memory_available_mib(),
         macos_sysctl("kern.memorystatus_vm_pressure_level"),
@@ -723,12 +727,12 @@ async fn macos_pressure(host_cores: u32) -> crate::workstation::Readings {
     );
     let load = load.and_then(|text| parse_macos_load_percent(host_cores, &text));
     [
-        (crate::workstation::Signal::MemoryAvailable, memory_available),
+        (crate::pressure::Signal::MemoryAvailable, memory_available),
         (
-            crate::workstation::Signal::MemoryStall,
+            crate::pressure::Signal::MemoryStall,
             stall.and_then(|text| parse_macos_memory_stall(&text)),
         ),
-        (crate::workstation::Signal::Load, load),
+        (crate::pressure::Signal::Load, load),
     ]
     .into_iter()
     .filter_map(|(signal, value)| Some((signal, value?)))
@@ -1214,19 +1218,18 @@ Pages speculative:                         2768.
             crate::headroom::linux_pressure(&proc_root, &cgroup_root, daemon)
         };
         let own_daemon = read(None);
-        assert_eq!(own_daemon[&crate::workstation::Signal::CpuStall], 70);
-        assert_eq!(own_daemon[&crate::workstation::Signal::MemoryStall], 7);
-        assert_eq!(own_daemon[&crate::workstation::Signal::IoStall], 25);
-        assert_eq!(own_daemon[&crate::workstation::Signal::MemoryAvailable], 4_096);
+        assert_eq!(own_daemon[&crate::pressure::Signal::CpuStall], 70);
+        assert_eq!(own_daemon[&crate::pressure::Signal::MemoryStall], 7);
+        assert_eq!(own_daemon[&crate::pressure::Signal::IoStall], 25);
+        assert_eq!(own_daemon[&crate::pressure::Signal::MemoryAvailable], 4_096);
         let host_daemon = cgroup_root.join("system.slice/nix-daemon.service");
-        assert_eq!(read(Some(&host_daemon))[&crate::workstation::Signal::CpuStall], 12);
+        assert_eq!(read(Some(&host_daemon))[&crate::pressure::Signal::CpuStall], 12);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn macos_pressure_level_and_load_become_percentages() {
-        let limits =
-            crate::workstation::Limits::default_for(crate::workstation::Signal::MemoryStall);
+        let limits = crate::pressure::Limits::default_for(crate::pressure::Signal::MemoryStall);
         assert_eq!(crate::headroom::parse_macos_memory_stall("1\n"), Some(0));
         assert_eq!(crate::headroom::parse_macos_memory_stall("2\n"), Some(limits.hold()));
         assert_eq!(crate::headroom::parse_macos_memory_stall("4\n"), Some(limits.shed()));

@@ -836,14 +836,29 @@ fn parse_worker_budget(
 fn parse_budget_report(
     supports_budget_leasing: bool,
     owner_budget: Option<crate::grpc::whole::public::OwnerBudgetReport>,
+    budget_limit: Option<crate::grpc::whole::public::WorkerBudgetLimit>,
 ) -> Result<database::queries::ci_workers::WorkerBudgetReport, tonic::Status> {
+    let limit = budget_limit
+        .map(|limit| {
+            database::queries::ci_workers::WorkerBudgetLimit::try_from_raw(
+                limit.cores_millicores,
+                limit.memory_mib,
+            )
+            .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
+        })
+        .transpose()?;
     let Some(report) = owner_budget else {
         return Ok(if supports_budget_leasing {
-            database::queries::ci_workers::WorkerBudgetReport::Supported
+            database::queries::ci_workers::WorkerBudgetReport::Supported { limit }
         } else {
             database::queries::ci_workers::WorkerBudgetReport::Unsupported
         });
     };
+    if limit.is_some() {
+        return Err(tonic::Status::invalid_argument(
+            "owner_budget and budget_limit cannot be reported together",
+        ));
+    }
     if !supports_budget_leasing {
         return Err(tonic::Status::invalid_argument(
             "owner_budget requires supports_budget_leasing",
@@ -1056,6 +1071,10 @@ fn proto_worker(
         supports_budget_leasing: worker.supports_budget_leasing,
         code_rule: Some(proto_code_rule(&worker.code_rule)),
         owner_budget: worker.owner_budget.map(|applies| i32::from(proto_owner_budget(applies))),
+        budget_limit: worker.budget_limit.map(|limit| crate::proto::WorkerBudgetLimit {
+            cores_millicores: limit.cores_millicores_u32(),
+            memory_mib: limit.memory_mib_u32(),
+        }),
     }
 }
 
@@ -1971,12 +1990,16 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             blocked_ci_slots_by = blocked_ci_slots.as_ref().map(|hold| hold.by().as_str()),
             "worker heartbeat"
         );
+        let leased_by_budget = worker.scheduling.is_budget_enabled();
         let hardware = parse_hardware(&request.hardware)?;
         let capabilities = parse_capabilities(&request.capabilities)?;
         let gate = parse_worker_gate_report(request.gate)?;
         let headroom = parse_worker_headroom_report(request.headroom)?;
-        let budget_report =
-            parse_budget_report(request.supports_budget_leasing, request.owner_budget)?;
+        let budget_report = parse_budget_report(
+            request.supports_budget_leasing,
+            request.owner_budget,
+            request.budget_limit,
+        )?;
         let build = request
             .build
             .map(database::types::WorkerBuild::try_from)
@@ -2015,6 +2038,22 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
         match outcome {
             database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) => {
+                if leased_by_budget
+                    && let database::queries::ci_workers::WorkerScheduling::FixedSlots {
+                        saved_budget: Some(budget),
+                    } = *worker.scheduling
+                    && let Some(limit) = worker.budget_limit
+                    && !limit.holds(budget)
+                {
+                    tracing::warn!(
+                        worker_id = *worker.id,
+                        budget_cores_millicores = budget.cores_millicores_u32(),
+                        budget_memory_mib = budget.memory_mib_u32(),
+                        limit_cores_millicores = limit.cores_millicores_u32(),
+                        limit_memory_mib = limit.memory_mib_u32(),
+                        "the worker's node can no longer spare its budget; using fixed slots"
+                    );
+                }
                 let drain_requested = matches!(
                     worker.lifecycle,
                     database::queries::ci_workers::WorkerLifecycle::Draining { .. }

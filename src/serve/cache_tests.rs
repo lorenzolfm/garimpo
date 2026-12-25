@@ -2743,6 +2743,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
     std::fs::write(&token_file, pairing.token).unwrap();
     let options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "deployer".to_owned(),

@@ -72,6 +72,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 
     let unauth_hb = worker_client
         .heartbeat(crate::proto::HeartbeatRequest {
+            budget_limit: None,
             build: None,
             owner_budget: None,
             hardware: Some(crate::proto::WorkerHardware {
@@ -103,6 +104,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let beat = |build: &str| {
         bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: Some(build.to_owned()),
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -542,6 +544,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let revoked_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -2666,6 +2669,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     let mut root_client = worker_client.clone();
     let mut released = async || {
         let request = crate::proto::HeartbeatRequest {
+            budget_limit: None,
             build: None,
             owner_budget: None,
             hardware: worker.hardware,
@@ -2901,6 +2905,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     let make_hb = |blocked_ci_slots: u32, blocked_ci_slots_by: Option<&str>| {
         bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -3557,6 +3562,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -3930,6 +3936,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     let invalid_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -3967,6 +3974,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -4079,6 +4087,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -4385,6 +4394,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
             worker_client
                 .heartbeat(bearer_request(
                     crate::proto::HeartbeatRequest {
+                        budget_limit: None,
                         build: None,
                         owner_budget: None,
                         hardware: Some(crate::proto::WorkerHardware {
@@ -4755,6 +4765,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
 
     let options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "gate-worker".to_owned(),
@@ -4991,6 +5002,190 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     drop(std::fs::remove_dir_all(&temp_root));
 }
 
+async fn wait_for_worker(
+    control: &mut ControlClient,
+    description: &str,
+    is_ready: impl Fn(&crate::proto::Worker) -> bool,
+) -> crate::proto::Worker {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let workers = control
+            .list_workers(crate::proto::ListWorkersRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        let seen = format!("{workers:?}");
+        if let Some(worker) = workers.into_iter().find(&is_ready) {
+            return worker;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no worker {description}: {seen}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spare() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "nodedemo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "nodedemo".to_owned(),
+            github_repo_id: 6263,
+            installation_id: 2003,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    let host = garimpo_worker::HostInfo::detect().unwrap();
+    let arch = match host.arch() {
+        "aarch64" => crate::proto::worker_arch_input::Arch::Aarch64(()),
+        _ => crate::proto::worker_arch_input::Arch::X8664(()),
+    };
+    let run = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "1111111111111111111111111111111111111111".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "build".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput { arch: Some(arch) }),
+                required_labels: Vec::new(),
+                spec_json: serde_json::json!({ "command": ["true"] }).to_string(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+
+    let state_dir = std::env::temp_dir().join(format!("garimpo-node-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: None,
+            machine_name: Some("full-node".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let token_file = state_dir.join("token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+    let arguments = [
+        ["--server", &served.grpc_url],
+        ["--name", "full-node"],
+        ["--state-dir", state_dir.to_str().unwrap()],
+        ["--token-file", token_file.to_str().unwrap()],
+        ["--git-base-url", "file:///nonexistent"],
+        ["--nix-binary", "/nonexistent/nix"],
+        ["--budget-cores-millicores", "1000"],
+        ["--budget-memory-mib", "256"],
+        ["--budget-limit-cores-millicores", "2000"],
+        ["--budget-limit-memory-mib", "512"],
+        ["--pressure", "memory-available-mib=16777216:16777215"],
+    ];
+    let arguments = arguments.concat().into_iter().map(str::to_owned).collect();
+    let options = garimpo_worker::options::RunOptions::parse(arguments).unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        std::time::Duration::from_millis(50),
+        shutdown.clone(),
+    ));
+
+    let gated = wait_for_worker(&mut control, "that is gated", |worker| {
+        worker.status == i32::from(crate::proto::WorkerStatus::Gated)
+    })
+    .await;
+    assert!(gated.budget_leasing);
+    assert_eq!(
+        gated.budget_limit,
+        Some(crate::proto::WorkerBudgetLimit { cores_millicores: 2_000, memory_mib: 512 })
+    );
+    let gate = gated.gate.unwrap();
+    assert_eq!(gate.kind, i32::from(crate::proto::WorkerGateKind::Memory));
+    assert!(gate.reason.ends_with("MiB of memory available, limit 16777216 MiB"), "{gate:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let state = async |control: &mut ControlClient| {
+        let request = crate::proto::GetRunRequest { run_id: run.id };
+        control.get_run(request).await.unwrap().into_inner().jobs[0].state
+    };
+    let queued = i32::from(crate::proto::JobState::Queued);
+    assert_eq!(state(&mut control).await, queued);
+
+    let update = |budget_leasing, budget| crate::proto::UpdateWorkerRequest {
+        worker_id: gated.id,
+        max_concurrency: None,
+        labels: None,
+        paused: None,
+        drain: None,
+        budget_leasing: Some(budget_leasing),
+        budget,
+        clear_budget: false,
+        code_rule: None,
+    };
+    let too_large = crate::proto::WorkerBudget {
+        cores_millicores: 2_000,
+        memory_mib: 513,
+        max_jobs: None,
+        memory_floor_mib: None,
+    };
+    let refused = control.update_worker(update(true, Some(too_large))).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert!(refused.message().contains("2000m and 512 MiB"), "{refused:?}");
+
+    control.update_worker(update(false, None)).await.unwrap();
+    wait_for_worker(&mut control, "that is online", |worker| {
+        worker.status == i32::from(crate::proto::WorkerStatus::Online)
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while state(&mut control).await == queued {
+        assert!(tokio::time::Instant::now() < deadline, "fixed slots ignore the node's memory");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&state_dir).unwrap();
+}
+
 #[tokio::test]
 async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     let served = crate::testing::Served::start().await.unwrap();
@@ -5075,6 +5270,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -5107,6 +5303,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -5671,6 +5868,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_without_headroom = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -5709,6 +5907,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -5907,6 +6106,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_after_rollback = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                budget_limit: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {

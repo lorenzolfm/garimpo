@@ -59,6 +59,7 @@ pub(super) fn spawn_named_worker(
 ) {
     let options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),

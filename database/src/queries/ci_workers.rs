@@ -59,6 +59,78 @@ pub fn worker_default_slot_share(budget: u32, fixed_slots: u16) -> u32 {
     share
 }
 
+fn budget_cores(raw: u32) -> Option<crate::types::PositiveInteger> {
+    i32::try_from(raw)
+        .ok()
+        .filter(|v| {
+            (WORKER_BUDGET_CORES_MILLICORES_MIN..=WORKER_BUDGET_CORES_MILLICORES_MAX).contains(v)
+        })
+        .and_then(|v| crate::types::PositiveInteger::try_from(v).ok())
+}
+
+fn budget_memory(raw: u32) -> Option<crate::types::PositiveInteger> {
+    i32::try_from(raw)
+        .ok()
+        .filter(|v| (WORKER_BUDGET_MEMORY_MIB_MIN..=WORKER_BUDGET_MEMORY_MIB_MAX).contains(v))
+        .and_then(|v| crate::types::PositiveInteger::try_from(v).ok())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerBudgetLimit {
+    cores_millicores: crate::types::PositiveInteger,
+    memory_mib: crate::types::PositiveInteger,
+}
+
+impl WorkerBudgetLimit {
+    pub fn try_from_raw(
+        cores_millicores: u32,
+        memory_mib: u32,
+    ) -> Result<Self, crate::types::ci::InvalidValue> {
+        let cores_millicores = budget_cores(cores_millicores).ok_or_else(|| {
+            crate::types::ci::InvalidValue::new(
+                "budget limit cores_millicores must be in 1000..=256000",
+            )
+        })?;
+        let memory_mib = budget_memory(memory_mib).ok_or_else(|| {
+            crate::types::ci::InvalidValue::new("budget limit memory_mib must be in 256..=16777216")
+        })?;
+        Ok(Self { cores_millicores, memory_mib })
+    }
+
+    pub fn from_columns(
+        worker_id: crate::types::WorkerId,
+        cores_millicores: Option<crate::types::PositiveInteger>,
+        memory_mib: Option<crate::types::PositiveInteger>,
+    ) -> Result<Option<Self>, crate::Error> {
+        match (cores_millicores, memory_mib) {
+            (None, None) => Ok(None),
+            (Some(cores_millicores), Some(memory_mib)) => {
+                Ok(Some(Self { cores_millicores, memory_mib }))
+            },
+            _ => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has half a budget limit", *worker_id).into(),
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub fn holds(self, budget: WorkerBudget) -> bool {
+        *budget.cores_millicores <= *self.cores_millicores && *budget.memory_mib <= *self.memory_mib
+    }
+
+    #[must_use]
+    pub fn cores_millicores_u32(self) -> u32 {
+        u32::try_from(*self.cores_millicores)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger is positive"))
+    }
+
+    #[must_use]
+    pub fn memory_mib_u32(self) -> u32 {
+        u32::try_from(*self.memory_mib)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger is positive"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerBudget {
     cores_millicores: crate::types::PositiveInteger,
@@ -74,25 +146,12 @@ impl WorkerBudget {
         max_jobs: Option<u16>,
         memory_floor_mib: Option<u32>,
     ) -> Result<Self, crate::types::ci::InvalidValue> {
-        let cores = i32::try_from(cores_millicores)
-            .ok()
-            .filter(|&v| {
-                (WORKER_BUDGET_CORES_MILLICORES_MIN..=WORKER_BUDGET_CORES_MILLICORES_MAX)
-                    .contains(&v)
-            })
-            .and_then(|v| crate::types::PositiveInteger::try_from(v).ok())
-            .ok_or_else(|| {
-                crate::types::ci::InvalidValue::new(
-                    "budget cores_millicores must be in 1000..=256000",
-                )
-            })?;
-        let memory = i32::try_from(memory_mib)
-            .ok()
-            .filter(|&v| (WORKER_BUDGET_MEMORY_MIB_MIN..=WORKER_BUDGET_MEMORY_MIB_MAX).contains(&v))
-            .and_then(|v| crate::types::PositiveInteger::try_from(v).ok())
-            .ok_or_else(|| {
-                crate::types::ci::InvalidValue::new("budget memory_mib must be in 256..=16777216")
-            })?;
+        let cores = budget_cores(cores_millicores).ok_or_else(|| {
+            crate::types::ci::InvalidValue::new("budget cores_millicores must be in 1000..=256000")
+        })?;
+        let memory = budget_memory(memory_mib).ok_or_else(|| {
+            crate::types::ci::InvalidValue::new("budget memory_mib must be in 256..=16777216")
+        })?;
         let max_jobs_raw = max_jobs
             .map_or(Some(WORKER_BUDGET_MAX_JOBS_DEFAULT), |v| i16::try_from(v).ok())
             .filter(|&v| (1..=WORKER_BUDGET_MAX_JOBS_MAX).contains(&v))
@@ -274,7 +333,7 @@ pub struct OwnerBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerBudgetReport {
     Unsupported,
-    Supported,
+    Supported { limit: Option<WorkerBudgetLimit> },
     SetByOwner(OwnerBudget),
 }
 
@@ -282,7 +341,14 @@ impl WorkerBudgetReport {
     const fn owner(self) -> Option<OwnerBudget> {
         match self {
             Self::SetByOwner(owner) => Some(owner),
-            Self::Unsupported | Self::Supported => None,
+            Self::Unsupported | Self::Supported { .. } => None,
+        }
+    }
+
+    const fn limit(self) -> Option<WorkerBudgetLimit> {
+        match self {
+            Self::Supported { limit } => limit,
+            Self::Unsupported | Self::SetByOwner(_) => None,
         }
     }
 
@@ -708,8 +774,9 @@ pub struct Worker {
     pub scheduling: Box<WorkerScheduling>,
     pub supports_budget_leasing: bool,
     pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
+    pub budget_limit: Option<WorkerBudgetLimit>,
     pub fallback: bool,
-    pub code_rule: crate::types::ci::CodeRule,
+    pub code_rule: Box<crate::types::ci::CodeRule>,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
 }
@@ -767,6 +834,8 @@ struct WorkerRow {
     code_rule: crate::types::WorkerCodeRule,
     code_projects: Option<crate::types::ci::CodeProjects>,
     owner_budget: Option<crate::types::WorkerOwnerBudget>,
+    budget_limit_cores_millicores: Option<crate::types::PositiveInteger>,
+    budget_limit_memory_mib: Option<crate::types::PositiveInteger>,
 }
 
 impl Worker {
@@ -818,6 +887,8 @@ impl Worker {
             code_rule,
             code_projects,
             owner_budget,
+            budget_limit_cores_millicores,
+            budget_limit_memory_mib,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -957,6 +1028,16 @@ impl Worker {
         if owner_budget.is_some() && scheduling.budget().is_none() {
             return Err(corrupt(format!("worker {} has an owner budget with no budget", *id)));
         }
+        let budget_limit = WorkerBudgetLimit::from_columns(
+            id,
+            budget_limit_cores_millicores,
+            budget_limit_memory_mib,
+        )?;
+        if let (Some(limit), WorkerScheduling::Budget { budget, .. }) = (budget_limit, scheduling)
+            && !limit.holds(budget)
+        {
+            return Err(corrupt(format!("worker {} leases by a budget over its limit", *id)));
+        }
         Ok(Self {
             id,
             name,
@@ -971,11 +1052,30 @@ impl Worker {
             scheduling: Box::new(scheduling),
             supports_budget_leasing: supports_budget_leasing.is_some(),
             owner_budget,
+            budget_limit,
             fallback: fallback.is_some(),
-            code_rule,
+            code_rule: Box::new(code_rule),
             created_at,
             last_heartbeat_at,
         })
+    }
+
+    fn budget_refusal(&self, budget: WorkerBudget) -> Option<String> {
+        let (cores, memory) = (budget.cores_millicores_u32(), budget.memory_mib_u32());
+        match self.budget_limit {
+            Some(limit) if !limit.holds(budget) => Some(format!(
+                "a budget of {cores}m and {memory} MiB is larger than the {}m and {} MiB that this \
+                 worker's node can spare",
+                limit.cores_millicores_u32(),
+                limit.memory_mib_u32(),
+            )),
+            None if *budget.memory_mib > *self.hardware.memory_mib => Some(format!(
+                "a budget of {memory} MiB is larger than the {} MiB of memory in this worker's \
+                 machine",
+                *self.hardware.memory_mib,
+            )),
+            Some(_) | None => None,
+        }
     }
 
     #[must_use]
@@ -1202,6 +1302,10 @@ pub async fn pair_worker(
             crate::schema::workers::budget_reserved_job_id.eq(None::<crate::types::JobId>),
             crate::schema::workers::budget_reserved_skips
                 .eq(None::<crate::types::PositiveSmallint>),
+            crate::schema::workers::budget_limit_cores_millicores
+                .eq(None::<crate::types::PositiveInteger>),
+            crate::schema::workers::budget_limit_memory_mib
+                .eq(None::<crate::types::PositiveInteger>),
             crate::schema::workers::code_rule.eq(token.code_rule),
             crate::schema::workers::code_projects.eq(token.code_projects.as_ref()),
         ))
@@ -1248,6 +1352,7 @@ struct WorkerHeartbeatRow {
     budget_max_jobs: Option<crate::types::PositiveSmallint>,
     budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
     budget_reserved_job_id: Option<crate::types::JobId>,
+    budget_reserved_skips: Option<crate::types::PositiveSmallint>,
     build: Option<crate::types::WorkerBuild>,
     build_since: Option<time::OffsetDateTime>,
 }
@@ -1398,11 +1503,19 @@ pub async fn heartbeat_with_gate_and_budget(
         current.budget_memory_floor_mib,
     )?;
     let owner = budget_report.owner().filter(|_| !current.labels.reserve_for_deploys());
-    let was_enabled = current.budget_leasing_enabled.is_some();
-    let next_budget_enabled = was_enabled || (owner.is_some() && stored_budget.is_none());
     let next_budget = owner.map(|owner| owner.budget).or(stored_budget);
+    let next_limit = budget_report.limit();
+    let is_over_limit = matches!(
+        (next_limit, next_budget),
+        (Some(limit), Some(budget)) if !limit.holds(budget)
+    );
+    let was_enabled = current.budget_leasing_enabled.is_some();
+    let next_budget_enabled =
+        (was_enabled && !is_over_limit) || (owner.is_some() && stored_budget.is_none());
     assert!(!next_budget_enabled || next_budget.is_some());
-    assert!(current.budget_reserved_job_id.is_none() || next_budget_enabled);
+    assert!(current.budget_reserved_job_id.is_none() || was_enabled);
+    let next_reserved_job = current.budget_reserved_job_id.filter(|_| next_budget_enabled);
+    let next_reserved_skips = current.budget_reserved_skips.filter(|_| next_budget_enabled);
     let next_build_since = match (build, current.build_since) {
         (None, _) => None,
         (Some(reported), Some(since)) if current.build.as_ref() == Some(reported) => Some(since),
@@ -1454,6 +1567,12 @@ pub async fn heartbeat_with_gate_and_budget(
         crate::schema::workers::budget_max_jobs.eq(next_budget.map(WorkerBudget::max_jobs)),
         crate::schema::workers::budget_memory_floor_mib
             .eq(next_budget.map(WorkerBudget::memory_floor_mib)),
+        crate::schema::workers::budget_reserved_job_id.eq(next_reserved_job),
+        crate::schema::workers::budget_reserved_skips.eq(next_reserved_skips),
+        crate::schema::workers::budget_limit_cores_millicores
+            .eq(next_limit.map(|limit| limit.cores_millicores)),
+        crate::schema::workers::budget_limit_memory_mib
+            .eq(next_limit.map(|limit| limit.memory_mib)),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
@@ -1640,7 +1759,7 @@ pub struct WorkerUpdate {
 #[must_use]
 pub enum UpdateWorkerOutcome {
     Updated(Worker),
-    InvalidScheduling(&'static str),
+    InvalidScheduling(std::borrow::Cow<'static, str>),
     NotFound,
     Revoked,
 }
@@ -1668,7 +1787,7 @@ pub async fn update_worker(
     let next_labels = patch.labels.as_ref().unwrap_or(&current.labels);
     let next_fallback =
         patch.fallback.unwrap_or(current.fallback).then_some(crate::types::Tautology);
-    let next_code_rule = patch.code_rule.as_ref().unwrap_or(&current.code_rule);
+    let next_code_rule = patch.code_rule.as_ref().unwrap_or(&*current.code_rule);
     let now = connection.now();
     let (next_status, next_accepting, keep_gate) = match (&current.lifecycle, patch.drain) {
         (_, Some(true)) => (crate::types::WorkerStatus::Draining, false, false),
@@ -1706,7 +1825,7 @@ pub async fn update_worker(
         )
     {
         return Ok(UpdateWorkerOutcome::InvalidScheduling(
-            "this machine's owner sets its budgets in the worker's own configuration",
+            "this machine's owner sets its budgets in the worker's own configuration".into(),
         ));
     }
     let (next_budget_enabled, next_budget, keep_reservation) = match patch.scheduling {
@@ -1722,7 +1841,7 @@ pub async fn update_worker(
         WorkerSchedulingUpdate::EnableBudget => {
             let Some(existing) = current.scheduling.budget() else {
                 return Ok(UpdateWorkerOutcome::InvalidScheduling(
-                    "cannot enable budget leasing without a configured budget",
+                    "cannot enable budget leasing without a configured budget".into(),
                 ));
             };
             (true, Some(existing), current.scheduling.is_budget_enabled())
@@ -1732,8 +1851,19 @@ pub async fn update_worker(
     };
     if next_labels.reserve_for_deploys() && (next_budget_enabled || next_budget.is_some()) {
         return Ok(UpdateWorkerOutcome::InvalidScheduling(
-            "deploy workers cannot use budget leasing",
+            "deploy workers cannot use budget leasing".into(),
         ));
+    }
+    let asks_for_budget = match patch.scheduling {
+        WorkerSchedulingUpdate::SetBudget { .. } | WorkerSchedulingUpdate::EnableBudget => {
+            next_budget.filter(|_| current.owner_budget.is_none())
+        },
+        WorkerSchedulingUpdate::Keep
+        | WorkerSchedulingUpdate::SwitchToFixedSlots
+        | WorkerSchedulingUpdate::ClearBudget => None,
+    };
+    if let Some(refusal) = asks_for_budget.and_then(|budget| current.budget_refusal(budget)) {
+        return Ok(UpdateWorkerOutcome::InvalidScheduling(refusal.into()));
     }
     let (next_budget_cores, next_budget_mem, next_budget_max_jobs, next_budget_floor) = next_budget
         .map_or((None, None, None, None), |budget| {

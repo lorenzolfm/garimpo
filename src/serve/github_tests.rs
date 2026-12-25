@@ -5454,6 +5454,7 @@ async fn spawn_test_worker(
 
     let options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
@@ -6211,6 +6212,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
 
     let worker2_options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: harness.grpc_url.clone(),
         name: "homelab-restart".to_owned(),

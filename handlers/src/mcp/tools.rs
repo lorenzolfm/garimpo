@@ -1200,6 +1200,12 @@ pub(crate) struct McpWorkerBudgetOutput {
     pub(crate) memory_floor_mib: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerBudgetLimitOutput {
+    pub(crate) cores_millicores: u32,
+    pub(crate) memory_mib: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
@@ -1216,6 +1222,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) budget: Option<McpWorkerBudgetOutput>,
     pub(crate) supports_budget_leasing: bool,
     pub(crate) owner_budget: Option<String>,
+    pub(crate) budget_limit: Option<McpWorkerBudgetLimitOutput>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -2418,6 +2425,13 @@ async fn execute_json(
                                 memory_floor_mib: budget.memory_floor_mib_u32(),
                             }
                         });
+                    let budget_limit =
+                        item.worker.budget_limit().map_err(ToolCallError::Database)?.map(|limit| {
+                            McpWorkerBudgetLimitOutput {
+                                cores_millicores: limit.cores_millicores_u32(),
+                                memory_mib: limit.memory_mib_u32(),
+                            }
+                        });
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2432,6 +2446,7 @@ async fn execute_json(
                             .worker
                             .owner_budget
                             .map(|applies| applies.as_str().to_owned()),
+                        budget_limit,
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker

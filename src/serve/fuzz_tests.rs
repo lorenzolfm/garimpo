@@ -176,6 +176,7 @@ async fn start_worker(
 
     let options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
@@ -2166,6 +2167,7 @@ esac
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
     let options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "mut-diff-worker".to_owned(),
@@ -2849,6 +2851,7 @@ ci_slot_weight = 3
 
     let options = garimpo_worker::options::RunOptions {
         workstation: None,
+        node: None,
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "slot-weight-worker".to_owned(),
