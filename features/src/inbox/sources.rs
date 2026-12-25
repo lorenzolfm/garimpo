@@ -356,7 +356,7 @@ fn grade_insight(
         medium("Sentinel found it, and its finding is gone.")
     } else if is_one_of(&["metrics:flaky-check"]) {
         medium("A check passes and fails on the same code.")
-    } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work"]) {
+    } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work", "fuzz:slower"]) {
         medium("Fuzzing finds less than it could.")
     } else if fingerprint.starts_with("metrics:queue-wait") {
         medium("CI jobs wait long for a worker.")
