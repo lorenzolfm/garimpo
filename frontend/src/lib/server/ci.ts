@@ -977,6 +977,13 @@ export function workerView(worker: Worker): WorkerView {
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
     ownerBudget: ownerBudgetName(worker.ownerBudget),
+    budgetLimit:
+      worker.budgetLimit === undefined
+        ? null
+        : {
+            coresMillicores: worker.budgetLimit.coresMillicores,
+            memoryMib: worker.budgetLimit.memoryMib,
+          },
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),

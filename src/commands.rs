@@ -2039,9 +2039,12 @@ async fn worker_list(
         let owner = worker
             .owner_budget
             .map_or_else(String::new, |applies| format!("\t{} budget", applies.as_str()));
+        let limit = worker.budget_limit.map_or_else(String::new, |limit| {
+            format!("\tbudget limit {}", budget_limit_text(limit))
+        });
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}",
+            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}{limit}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),
@@ -2053,6 +2056,10 @@ async fn worker_list(
         .map_err(|error| format!("admin worker list: {error}"))?;
     }
     out.flush().map_err(|error| format!("admin worker list: {error}"))
+}
+
+fn budget_limit_text(limit: database::queries::ci_workers::WorkerBudgetLimit) -> String {
+    format!("{}m/{}MiB", limit.cores_millicores_u32(), limit.memory_mib_u32())
 }
 
 pub(crate) async fn admin_worker_revoke(
@@ -2146,7 +2153,7 @@ async fn worker_update(
             writeln!(
                 out,
                 "updated worker {} (id {}, status={}, paused={}, fallback={}, max_concurrency={}, \
-                 scheduling={}, labels={}, accepts={})",
+                 scheduling={}, budget_limit={}, labels={}, accepts={})",
                 worker.name.as_str(),
                 *worker.id,
                 worker.lifecycle.status().as_str(),
@@ -2154,6 +2161,7 @@ async fn worker_update(
                 worker.fallback,
                 worker.max_concurrency.get(),
                 scheduling,
+                worker.budget_limit.map_or_else(|| "undeclared".to_owned(), budget_limit_text),
                 labels.join(","),
                 worker.code_rule,
             )
@@ -4463,7 +4471,7 @@ mod tests {
         assert!(
             updated_text.contains(
                 "status=draining, paused=true, fallback=true, max_concurrency=4, \
-                 scheduling=fixed_slots, labels=workstation,nix"
+                 scheduling=fixed_slots, budget_limit=undeclared, labels=workstation,nix"
             ),
             "{updated_text}"
         );

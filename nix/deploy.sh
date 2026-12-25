@@ -13,6 +13,7 @@ declare -A manifests=(
   [garimpo-worker]=apps/garimpo/worker.yaml
   [garimpo-analyst]=apps/garimpo/analyst.yaml
 )
+observer_manifests=(apps/garimpo/nix-daemon.yaml apps/github-runner/app.yaml)
 declare -A pinned=()
 moves=()
 
@@ -47,7 +48,7 @@ read_pins() {
     if [ "${BASH_REMATCH[1]}" = "${manifests[$name]:-}" ]; then
       pinned[$name]="${BASH_REMATCH[6]%%@*}"
     elif [ "$name" != garimpo-worker ] ||
-      [ "${BASH_REMATCH[1]}" != apps/github-runner/app.yaml ]; then
+      [[ " ${observer_manifests[*]} " != *" ${BASH_REMATCH[1]} "* ]]; then
       stop "homelab pins $name outside ${manifests[$name]:-its manifests}: $line"
     fi
     if [ "${found[$name]:-${BASH_REMATCH[6]}}" != "${BASH_REMATCH[6]}" ]; then

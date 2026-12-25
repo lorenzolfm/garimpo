@@ -175,7 +175,7 @@ async fn start_worker(
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
@@ -2165,7 +2165,7 @@ esac
     let token_file = state_dir.join("pairing-token");
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "mut-diff-worker".to_owned(),
@@ -2848,7 +2848,7 @@ ci_slot_weight = 3
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: served.grpc_url.clone(),
         name: "slot-weight-worker".to_owned(),
