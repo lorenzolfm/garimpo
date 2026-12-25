@@ -1,4 +1,6 @@
-const GONE_AFTER: time::Duration = time::Duration::days(1);
+const COMEBACKS_WINDOW: time::Duration = time::Duration::days(7);
+const COMEBACKS_TO_STAY: u32 = 2;
+const COMES_BACK_NOTE: &str = "it stopped for now, but it keeps coming back";
 const UNCOUNTED_GONE_AFTER: time::Duration = time::Duration::hours(3);
 
 const _: () = assert!(
@@ -118,15 +120,11 @@ fn goal_of_finding(finding: &sentinel::finding::Finding) -> crate::inbox::item::
     }
 }
 
-const fn counts_missed_sweeps(state: database::types::sentinel::SentinelFindingState) -> bool {
-    match state {
-        database::types::sentinel::SentinelFindingState::Held
-        | database::types::sentinel::SentinelFindingState::Open
-        | database::types::sentinel::SentinelFindingState::Quiet => true,
-        database::types::sentinel::SentinelFindingState::Muted
-        | database::types::sentinel::SentinelFindingState::ClosedCompleted
-        | database::types::sentinel::SentinelFindingState::ClosedNotPlanned => false,
-    }
+fn comebacks_of(
+    row: &database::queries::sentinel::SentinelFinding,
+    now: time::OffsetDateTime,
+) -> u32 {
+    row.times_it_came_back_since(now - COMEBACKS_WINDOW)
 }
 
 fn is_finding_now(
@@ -135,14 +133,14 @@ fn is_finding_now(
     now: time::OffsetDateTime,
 ) -> bool {
     let absent = u32::try_from(*row.absent_sweeps).unwrap_or(u32::MAX);
-    let is_recent = counts_missed_sweeps(row.state) || now - row.last_seen <= UNCOUNTED_GONE_AFTER;
-    is_recent && sentinel::grade::is_now(finding.evidence(), absent)
+    let is_recent = row.state.counts_missed_sweeps() || now - row.last_seen <= UNCOUNTED_GONE_AFTER;
+    !row.stopped && is_recent && sentinel::grade::is_now(finding.evidence(), absent)
 }
 
 fn state_of_finding(
     row: &database::queries::sentinel::SentinelFinding,
     is_waiting: bool,
-    is_now: bool,
+    course: sentinel::grade::Course,
     now: time::OffsetDateTime,
 ) -> crate::inbox::item::State {
     if row.snoozed_until.is_some_and(|until| until > now) {
@@ -158,25 +156,34 @@ fn state_of_finding(
             crate::inbox::item::State::Held
         }
     });
+    let undecided = match reason_held {
+        Some(crate::inbox::item::State::Muted) => Some(crate::inbox::item::State::Muted),
+        _ if row.stopped && comebacks_of(row, now) >= COMEBACKS_TO_STAY => {
+            Some(crate::inbox::item::State::Held)
+        },
+        _ if row.stopped => Some(crate::inbox::item::State::Stopped),
+        held => held,
+    };
     match row.state {
         database::types::sentinel::SentinelFindingState::Muted => crate::inbox::item::State::Muted,
         database::types::sentinel::SentinelFindingState::ClosedNotPlanned => {
             crate::inbox::item::State::Closed
         },
         database::types::sentinel::SentinelFindingState::ClosedCompleted => {
-            reason_held.filter(|_| is_now).unwrap_or(crate::inbox::item::State::Closed)
+            let is_back = course.now || course.came_back;
+            undecided.filter(|_| is_back).unwrap_or(crate::inbox::item::State::Closed)
         },
         database::types::sentinel::SentinelFindingState::Open
         | database::types::sentinel::SentinelFindingState::Quiet => {
             crate::inbox::item::State::Filed
         },
-        database::types::sentinel::SentinelFindingState::Held => match reason_held {
-            Some(crate::inbox::item::State::Muted) => crate::inbox::item::State::Muted,
-            _ if !is_now && now - row.last_seen >= GONE_AFTER => crate::inbox::item::State::Stopped,
-            Some(held) => held,
-            None if is_now => crate::inbox::item::State::Filing,
-            None => crate::inbox::item::State::Stopped,
-        },
+        database::types::sentinel::SentinelFindingState::Held => undecided.unwrap_or({
+            if course.now {
+                crate::inbox::item::State::Filing
+            } else {
+                crate::inbox::item::State::Stopped
+            }
+        }),
     }
 }
 
@@ -186,6 +193,7 @@ fn note_of_finding(
 ) -> Option<String> {
     let refused = database::types::sentinel::SentinelFindingState::ClosedNotPlanned;
     match state {
+        crate::inbox::item::State::Held if row.stopped => Some(COMES_BACK_NOTE.to_owned()),
         crate::inbox::item::State::Held => row.hold_reason.as_deref().map(str::to_owned),
         crate::inbox::item::State::Muted => {
             row.mute_reason.as_deref().or(row.hold_reason.as_deref()).map(str::to_owned)
@@ -227,10 +235,12 @@ fn item_of_finding(
 ) -> crate::inbox::item::Item {
     let is_now = is_finding_now(row, &finding, around.now);
     let past = around.pasts.of(&row.fingerprint);
-    let course = sentinel::grade::Course { now: is_now, came_back: past.came_back(row.last_seen) };
+    let is_digest = finding.kind() == sentinel::finding::ProbeKind::Digest;
+    let came_back = !is_digest && past.came_back(row.last_seen);
+    let course = sentinel::grade::Course { now: is_now, came_back };
     let ruled = sentinel::grade::finding(&finding, course);
     let waiting = around.waiting.get(&row.fingerprint);
-    let state = state_of_finding(row, waiting.is_some(), is_now, around.now);
+    let state = state_of_finding(row, waiting.is_some(), course, around.now);
     let started_at =
         finding.alert().map_or(row.active_since, sentinel::finding::AlertEvidence::starts_at);
     let test_repo = finding.project_repo().map(ToString::to_string);
@@ -265,6 +275,8 @@ fn item_of_finding(
         started_at,
         raised_at: row.first_seen,
         changed_at: row.issue_updated_at.unwrap_or(row.last_seen),
+        stopped_at: row.stopped.then_some(row.last_seen),
+        comebacks: comebacks_of(row, around.now),
         issue_url: row.issue_url.as_deref().map(str::to_owned),
         pull_request_url: pull_request_url(issue_repo, pull_request),
         signal: is_now.then_some(crate::inbox::item::Signal { finding, started_at }),
@@ -344,7 +356,7 @@ fn grade_insight(
         medium("Sentinel found it, and its finding is gone.")
     } else if is_one_of(&["metrics:flaky-check"]) {
         medium("A check passes and fails on the same code.")
-    } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work"]) {
+    } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work", "fuzz:slower"]) {
         medium("Fuzzing finds less than it could.")
     } else if fingerprint.starts_with("metrics:queue-wait") {
         medium("CI jobs wait long for a worker.")
@@ -468,6 +480,8 @@ pub(super) async fn insight_items(
                 started_at: insight.created_at,
                 raised_at: insight.created_at,
                 changed_at: insight.updated_at,
+                stopped_at: None,
+                comebacks: 0,
                 issue_url,
                 pull_request_url: pull_request_url(repository, pull_request),
                 signal: None,
@@ -604,6 +618,8 @@ pub(super) async fn suggestion_items(
                 started_at: suggestion.created_at,
                 raised_at: suggestion.created_at,
                 changed_at: suggestion.state_changed_at,
+                stopped_at: None,
+                comebacks: 0,
                 issue_url: suggestion
                     .issue_url
                     .clone()

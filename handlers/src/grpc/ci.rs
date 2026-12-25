@@ -836,19 +836,41 @@ fn parse_worker_budget(
 fn parse_budget_report(
     supports_budget_leasing: bool,
     owner_budget: Option<crate::grpc::whole::public::OwnerBudgetReport>,
+    budget_limit: Option<crate::grpc::whole::public::WorkerBudgetLimit>,
 ) -> Result<database::queries::ci_workers::WorkerBudgetReport, tonic::Status> {
-    let Some(report) = owner_budget else {
-        return Ok(if supports_budget_leasing {
-            database::queries::ci_workers::WorkerBudgetReport::Supported
-        } else {
-            database::queries::ci_workers::WorkerBudgetReport::Unsupported
-        });
+    let report = match (supports_budget_leasing, owner_budget, budget_limit) {
+        (false, None, None) => {
+            return Ok(database::queries::ci_workers::WorkerBudgetReport::Unsupported);
+        },
+        (false, Some(_), _) => {
+            return Err(tonic::Status::invalid_argument(
+                "owner_budget requires supports_budget_leasing",
+            ));
+        },
+        (false, None, Some(_)) => {
+            return Err(tonic::Status::invalid_argument(
+                "budget_limit requires supports_budget_leasing",
+            ));
+        },
+        (true, None, limit) => {
+            let limit = limit
+                .map(|limit| {
+                    database::queries::ci_workers::WorkerBudgetLimit::try_from_raw(
+                        limit.cores_millicores,
+                        limit.memory_mib,
+                    )
+                })
+                .transpose()
+                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+            return Ok(database::queries::ci_workers::WorkerBudgetReport::Supported { limit });
+        },
+        (true, Some(_), Some(_)) => {
+            return Err(tonic::Status::invalid_argument(
+                "owner_budget and budget_limit cannot be reported together",
+            ));
+        },
+        (true, Some(report), None) => report,
     };
-    if !supports_budget_leasing {
-        return Err(tonic::Status::invalid_argument(
-            "owner_budget requires supports_budget_leasing",
-        ));
-    }
     let (applies, budget) = match report.applies {
         crate::grpc::whole::public::owner_budget_report::Applies::Away(budget) => {
             (database::types::WorkerOwnerBudget::Away, budget)
@@ -1056,6 +1078,10 @@ fn proto_worker(
         supports_budget_leasing: worker.supports_budget_leasing,
         code_rule: Some(proto_code_rule(&worker.code_rule)),
         owner_budget: worker.owner_budget.map(|applies| i32::from(proto_owner_budget(applies))),
+        budget_limit: worker.budget_limit.map(|limit| crate::proto::WorkerBudgetLimit {
+            cores_millicores: limit.cores_millicores_u32(),
+            memory_mib: limit.memory_mib_u32(),
+        }),
     }
 }
 
@@ -1297,6 +1323,87 @@ fn notification_feature_status(
     }
 }
 
+fn parse_window_days(
+    window_days: Option<u32>,
+) -> Result<features::performance::PerformanceWindowDays, tonic::Status> {
+    let Some(raw) = window_days else {
+        return Ok(features::performance::PerformanceWindowDays::DEFAULT);
+    };
+    let days = u16::try_from(raw).map_err(|_| {
+        tonic::Status::invalid_argument(format!(
+            "window_days must be in 1..={}",
+            features::performance::WINDOW_DAYS_MAX
+        ))
+    })?;
+    features::performance::PerformanceWindowDays::try_new(days)
+        .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
+}
+
+fn proto_failure_trend_day(day: &features::failures::TrendDay) -> crate::proto::FailureTrendDay {
+    let count = |runs: u64| {
+        u32::try_from(runs).unwrap_or_else(|_| unreachable!("a day's run count fits in u32"))
+    };
+    crate::proto::FailureTrendDay {
+        date: day.date.to_string(),
+        finished_runs: count(day.finished_runs),
+        failed_runs: day
+            .failed_runs
+            .iter()
+            .map(|(cause, runs)| crate::proto::FailureCauseRuns {
+                cause: proto_failure_cause(Some(*cause)).into(),
+                runs: count(*runs),
+            })
+            .collect(),
+    }
+}
+
+const fn proto_failure_cause(
+    cause: Option<database::types::FailureCause>,
+) -> crate::proto::FailureCause {
+    match cause {
+        None => crate::proto::FailureCause::Unspecified,
+        Some(database::types::FailureCause::Code) => crate::proto::FailureCause::Code,
+        Some(database::types::FailureCause::Deploy) => crate::proto::FailureCause::Deploy,
+        Some(database::types::FailureCause::Infrastructure) => {
+            crate::proto::FailureCause::Infrastructure
+        },
+        Some(database::types::FailureCause::Network) => crate::proto::FailureCause::Network,
+        Some(database::types::FailureCause::Timeout) => crate::proto::FailureCause::Timeout,
+        Some(database::types::FailureCause::Unknown) => crate::proto::FailureCause::Unknown,
+        Some(database::types::FailureCause::Dependency) => crate::proto::FailureCause::Dependency,
+    }
+}
+
+const fn proto_run_priority_reason(
+    reason: database::types::ci::RunPriorityReason,
+) -> crate::proto::RunPriorityReason {
+    match reason {
+        database::types::ci::RunPriorityReason::Push => crate::proto::RunPriorityReason::Push,
+        database::types::ci::RunPriorityReason::ProjectSetting => {
+            crate::proto::RunPriorityReason::ProjectSetting
+        },
+        database::types::ci::RunPriorityReason::HumanSender => {
+            crate::proto::RunPriorityReason::HumanSender
+        },
+        database::types::ci::RunPriorityReason::EarlierHumanPush => {
+            crate::proto::RunPriorityReason::EarlierHumanPush
+        },
+        database::types::ci::RunPriorityReason::BotSender => {
+            crate::proto::RunPriorityReason::BotSender
+        },
+        database::types::ci::RunPriorityReason::StartedByPerson => {
+            crate::proto::RunPriorityReason::StartedByPerson
+        },
+        database::types::ci::RunPriorityReason::SenderTypeUnavailable => {
+            crate::proto::RunPriorityReason::SenderTypeUnavailable
+        },
+        database::types::ci::RunPriorityReason::BotActor => {
+            crate::proto::RunPriorityReason::BotActor
+        },
+        database::types::ci::RunPriorityReason::Default => crate::proto::RunPriorityReason::Default,
+    }
+}
+
 fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     let trigger_event = match run.trigger.event() {
         database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
@@ -1334,7 +1441,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             Some(crate::grpc::timestamp(started_at)),
             Some(crate::grpc::timestamp(finished_at)),
         ),
-        database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => (
+        database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at, .. } => (
             crate::proto::RunState::Failed,
             None,
             None,
@@ -1366,6 +1473,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         },
     };
     crate::proto::Run {
+        failure_cause: proto_failure_cause(run.lifecycle.failure_cause()).into(),
         id: *run.id,
         project_id: *run.project_id,
         trigger_event: trigger_event.into(),
@@ -1385,6 +1493,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             database::types::ci::RunPriority::Low => crate::proto::RunPriority::Low,
         }
         .into(),
+        priority_reason: proto_run_priority_reason(run.priority_reason()).into(),
         state: state.into(),
         cancel_reason,
         superseded_by_run_id,
@@ -1678,6 +1787,8 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         measured_size: None,
         expected_size: None,
         network_failure: job.failed_on_the_network(),
+        failure_cause: proto_failure_cause(job.failure_cause).into(),
+        failure_line: job.failure_line.as_deref().map(str::to_owned),
     }
 }
 
@@ -1786,7 +1897,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
     );
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const QUERY_MISSING_PATHS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPLOAD_NAR_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -1862,6 +1973,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             features::ci_workers::PairOutcome::DeployBudgetUnsupported => {
                 Err(tonic::Status::invalid_argument("deploy workers cannot use budget leasing"))
             },
+            features::ci_workers::PairOutcome::BudgetRefused(refusal) => {
+                Err(tonic::Status::invalid_argument(refusal))
+            },
         }
     }
 
@@ -1886,12 +2000,16 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             blocked_ci_slots_by = blocked_ci_slots.as_ref().map(|hold| hold.by().as_str()),
             "worker heartbeat"
         );
+        let leased_by_budget = worker.scheduling.is_budget_enabled();
         let hardware = parse_hardware(&request.hardware)?;
         let capabilities = parse_capabilities(&request.capabilities)?;
         let gate = parse_worker_gate_report(request.gate)?;
         let headroom = parse_worker_headroom_report(request.headroom)?;
-        let budget_report =
-            parse_budget_report(request.supports_budget_leasing, request.owner_budget)?;
+        let budget_report = parse_budget_report(
+            request.supports_budget_leasing,
+            request.owner_budget,
+            request.budget_limit,
+        )?;
         let build = request
             .build
             .map(database::types::WorkerBuild::try_from)
@@ -1930,6 +2048,22 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
         match outcome {
             database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) => {
+                if leased_by_budget
+                    && let database::queries::ci_workers::WorkerScheduling::FixedSlots {
+                        saved_budget: Some(budget),
+                    } = *worker.scheduling
+                    && let Some(limit) = worker.budget_limit
+                    && !limit.holds(budget)
+                {
+                    tracing::warn!(
+                        worker_id = *worker.id,
+                        budget_cores_millicores = budget.cores_millicores_u32(),
+                        budget_memory_mib = budget.memory_mib_u32(),
+                        limit_cores_millicores = limit.cores_millicores_u32(),
+                        limit_memory_mib = limit.memory_mib_u32(),
+                        "the worker's node can no longer spare its budget; using fixed slots"
+                    );
+                }
                 let drain_requested = matches!(
                     worker.lifecycle,
                     database::queries::ci_workers::WorkerLifecycle::Draining { .. }
@@ -3572,6 +3706,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_FAILURE_TREND_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget =
@@ -4992,19 +5127,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
-        let window_days = match request.window_days {
-            None => features::performance::PerformanceWindowDays::DEFAULT,
-            Some(raw) => {
-                let days = u16::try_from(raw).map_err(|_| {
-                    tonic::Status::invalid_argument(format!(
-                        "window_days must be in 1..={}",
-                        features::performance::WINDOW_DAYS_MAX
-                    ))
-                })?;
-                features::performance::PerformanceWindowDays::try_new(days)
-                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
-            },
-        };
+        let window_days = parse_window_days(request.window_days)?;
         match features::performance::get_project_performance(
             &self.state.database,
             project_id,
@@ -5017,6 +5140,46 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 Ok(tonic::Response::new(proto_project_performance(&performance)))
             },
             features::performance::GetProjectPerformanceOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn get_failure_trend(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetFailureTrendRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetFailureTrendResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = request
+            .project_id
+            .map(|raw| {
+                database::types::ProjectId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))
+            })
+            .transpose()?;
+        let which = match request.runs {
+            crate::proto::FailureTrendRuns::All => database::queries::failures::TrendRuns::All,
+            crate::proto::FailureTrendRuns::DefaultBranch => {
+                database::queries::failures::TrendRuns::DefaultBranch
+            },
+            crate::proto::FailureTrendRuns::PullRequests => {
+                database::queries::failures::TrendRuns::PullRequests
+            },
+            crate::proto::FailureTrendRuns::Unspecified => {
+                return Err(tonic::Status::invalid_argument("runs must not be unspecified"));
+            },
+        };
+        let window_days = parse_window_days(request.window_days)?;
+        match features::failures::trend(&self.state.database, project_id, which, window_days)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::failures::TrendOutcome::Found(days) => {
+                Ok(tonic::Response::new(crate::proto::GetFailureTrendResponse {
+                    days: days.iter().map(proto_failure_trend_day).collect(),
+                }))
+            },
+            features::failures::TrendOutcome::ProjectNotFound => {
                 Err(tonic::Status::not_found("project not found"))
             },
         }
@@ -6158,6 +6321,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_budget_report_is_one_of_unsupported_limited_by_the_node_or_set_by_the_owner() {
+        let limit = |cores_millicores| crate::grpc::whole::public::WorkerBudgetLimit {
+            cores_millicores,
+            memory_mib: 9_391,
+        };
+        let owner = || crate::grpc::whole::public::OwnerBudgetReport {
+            applies: crate::grpc::whole::public::owner_budget_report::Applies::Away(
+                crate::grpc::whole::public::WorkerBudget {
+                    cores_millicores: 8_000,
+                    memory_mib: 8_192,
+                    max_jobs: None,
+                    memory_floor_mib: None,
+                },
+            ),
+        };
+        let parse = |supports, owner, limit| {
+            super::parse_budget_report(supports, owner, limit)
+                .map_err(|status| status.message().to_owned())
+        };
+        assert_eq!(
+            parse(false, None, None),
+            Ok(database::queries::ci_workers::WorkerBudgetReport::Unsupported)
+        );
+        assert_eq!(
+            parse(true, None, None),
+            Ok(database::queries::ci_workers::WorkerBudgetReport::Supported { limit: None })
+        );
+        assert!(matches!(
+            parse(true, None, Some(limit(8_705))),
+            Ok(database::queries::ci_workers::WorkerBudgetReport::Supported { limit: Some(_) })
+        ));
+        assert!(matches!(
+            parse(true, Some(owner()), None),
+            Ok(database::queries::ci_workers::WorkerBudgetReport::SetByOwner(_))
+        ));
+        for (supports, owner, limit, reason) in [
+            (false, Some(owner()), None, "owner_budget requires"),
+            (false, None, Some(limit(8_705)), "budget_limit requires"),
+            (true, Some(owner()), Some(limit(8_705)), "cannot be reported together"),
+            (true, None, Some(limit(999)), "must be in 1000..=256000"),
+        ] {
+            let refusal = parse(supports, owner, limit).unwrap_err();
+            assert!(refusal.contains(reason), "{refusal}");
+        }
+    }
+
     #[tokio::test]
     async fn stream_job_logs_releases_permit_before_draining_terminal_job() {
         let terminal_states = [
@@ -6466,6 +6676,8 @@ mod tests {
         let depends_on =
             database::types::ci::JobDependencies::parse(vec!["build".to_owned()], &name).unwrap();
         let job = database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(11).unwrap(),
             public_id: "01900000-0000-7000-8000-000000000011"
                 .parse::<database::types::Uuidv7>()
@@ -6547,6 +6759,8 @@ mod tests {
         let job_name = database::types::JobName::try_from(name).unwrap();
         let deps: Vec<String> = depends_on.into_iter().map(str::to_owned).collect();
         database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(id).unwrap(),
             public_id: "01900000-0000-7000-8000-000000004822"
                 .parse::<database::types::Uuidv7>()
@@ -6576,6 +6790,7 @@ mod tests {
         let failed_run = sample_run_record(database::queries::ci_runs::RunLifecycle::Failed {
             started_at: now,
             finished_at,
+            cause: None,
         });
         let cancelled_run =
             sample_run_record(database::queries::ci_runs::RunLifecycle::Cancelled {

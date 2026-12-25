@@ -46,7 +46,7 @@ let
     text = ''
       printf '%s\n' "$*" >>"$FAKES/arguments"
       [ "$CACHIX_AUTH_TOKEN" = cachix-secret ]
-      if env | grep --quiet --extended-regexp '(user|ghcr|homelab)-secret'; then
+      if env | grep --quiet --extended-regexp '(user|ghcr|homelab|deploy-key)-secret'; then
         echo "cachix got another secret" >&2
         exit 1
       fi
@@ -71,6 +71,7 @@ let
     with open(fakes / "arguments", "a", encoding="utf-8") as log:
         log.write(" ".join(arguments) + "\n")
     assert os.environ["GH_TOKEN"] == "homelab-secret"
+    assert os.environ["HOMELAB_DEPLOY_KEY"] == "deploy-key-secret"
     secrets = {"CACHIX_AUTH_TOKEN", "GHCR_TOKEN", "GHCR_USERNAME", "HOMELAB_REPO_TOKEN"}
     assert not secrets & set(os.environ)
 
@@ -81,7 +82,7 @@ let
         manifest, image = pin.split("=", 1)
         assert manifest.startswith("apps/garimpo/")
         if manifest == "apps/garimpo/worker.yaml" and not os.environ.get("LEGACY_HOMELAB"):
-            pins.append(f"apps/github-runner/app.yaml={image}")
+            pins.append(f"{os.environ['OBSERVER']}={image}")
     if merge == "refused":
         sys.exit("the pull request was refused")
 

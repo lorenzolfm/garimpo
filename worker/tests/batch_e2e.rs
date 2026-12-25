@@ -200,7 +200,7 @@ async fn a_shutdown_ends_the_podman_probe() {
         nix_daemon_observer: None,
         owner_active_cmd: None,
         budget: None,
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };

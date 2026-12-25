@@ -1034,6 +1034,7 @@ pub(crate) struct McpRunOutput {
     pub(crate) priority_reason: String,
     pub(crate) state: String,
     pub(crate) cancel_reason: Option<String>,
+    pub(crate) failure_cause: Option<String>,
     pub(crate) created_at: String,
     pub(crate) started_at: Option<String>,
     pub(crate) finished_at: Option<String>,
@@ -1084,6 +1085,8 @@ pub(crate) struct McpJobOutput {
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) network_failure: bool,
+    pub(crate) failure_cause: Option<String>,
+    pub(crate) failure_line: Option<String>,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -1197,6 +1200,12 @@ pub(crate) struct McpWorkerBudgetOutput {
     pub(crate) memory_floor_mib: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerBudgetLimitOutput {
+    pub(crate) cores_millicores: u32,
+    pub(crate) memory_mib: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
@@ -1213,6 +1222,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) budget: Option<McpWorkerBudgetOutput>,
     pub(crate) supports_budget_leasing: bool,
     pub(crate) owner_budget: Option<String>,
+    pub(crate) budget_limit: Option<McpWorkerBudgetLimitOutput>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -1953,6 +1963,7 @@ fn map_run(
         priority_reason: run.priority_reason().as_str().to_owned(),
         state: run.state.as_str().to_owned(),
         cancel_reason: run.cancel_reason.map(|reason| reason.as_str().to_owned()),
+        failure_cause: run.failure_cause.map(|cause| cause.as_str().to_owned()),
         created_at: format_timestamp(run.created_at),
         started_at: run.started_at.map(format_timestamp),
         finished_at: run.finished_at.map(format_timestamp),
@@ -2202,6 +2213,11 @@ async fn execute_json(
                                     .map(database::types::WorkerName::into_string),
                                 exit_code: item.job.exit_code,
                                 network_failure: item.job.network_failure.is_some(),
+                                failure_cause: item
+                                    .job
+                                    .failure_cause
+                                    .map(|cause| cause.as_str().to_owned()),
+                                failure_line: item.job.failure_line.as_deref().map(str::to_owned),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {
@@ -2409,6 +2425,13 @@ async fn execute_json(
                                 memory_floor_mib: budget.memory_floor_mib_u32(),
                             }
                         });
+                    let budget_limit =
+                        item.worker.budget_limit().map_err(ToolCallError::Database)?.map(|limit| {
+                            McpWorkerBudgetLimitOutput {
+                                cores_millicores: limit.cores_millicores_u32(),
+                                memory_mib: limit.memory_mib_u32(),
+                            }
+                        });
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2423,6 +2446,7 @@ async fn execute_json(
                             .worker
                             .owner_budget
                             .map(|applies| applies.as_str().to_owned()),
+                        budget_limit,
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker

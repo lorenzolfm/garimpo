@@ -500,13 +500,14 @@ jobs:
             echo "deploy_analyst=$deploy_analyst"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Deploy through a homelab pull request
+      - name: Deploy to homelab
         if: >-
           ${{ steps.compare.outputs.deploy_app == 'true'
           || steps.compare.outputs.deploy_worker == 'true'
           || steps.compare.outputs.deploy_analyst == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          HOMELAB_DEPLOY_KEY: ${{ secrets.HOMELAB_DEPLOY_KEY }}
           DEPLOY_APP: ${{ steps.compare.outputs.deploy_app }}
           DEPLOY_WORKER: ${{ steps.compare.outputs.deploy_worker }}
           DEPLOY_ANALYST: ${{ steps.compare.outputs.deploy_analyst }}

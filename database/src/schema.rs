@@ -362,6 +362,10 @@ pub mod sql_types {
     pub struct IntegrationRequest;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_failure_cause"))]
+    pub struct JobFailureCause;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_kind"))]
     pub struct JobKind;
 
@@ -1824,6 +1828,7 @@ diesel::table! {
     use super::sql_types::JobLeaseLane;
     use super::sql_types::PositiveInteger;
     use super::sql_types::NonEmptyText;
+    use super::sql_types::JobFailureCause;
 
     jobs (id) {
         id -> Int8,
@@ -1866,6 +1871,9 @@ diesel::table! {
         offered_to_worker_id -> Nullable<Int8>,
         placement -> Nullable<NonEmptyText>,
         network_failure -> Nullable<Tautology>,
+        failure_cause -> Nullable<JobFailureCause>,
+        failure_line -> Nullable<NonEmptyText>,
+        failure_patterns -> Nullable<PositiveSmallint>,
     }
 }
 
@@ -2409,6 +2417,7 @@ diesel::table! {
         config_sync_error -> Nullable<Text>,
         config_sync_error_at -> Nullable<Timestamptz>,
         hold_bot_pull_requests -> Nullable<Tautology>,
+        raise_pull_requests -> Nullable<Tautology>,
     }
 }
 
@@ -2628,6 +2637,8 @@ diesel::table! {
         updated_at -> Timestamptz,
         snoozed_until -> Nullable<Timestamptz>,
         active_since -> Timestamptz,
+        stopped -> Bool,
+        came_back_at -> Array<Nullable<Timestamptz>>,
     }
 }
 
@@ -2984,6 +2995,8 @@ diesel::table! {
         owner_budget -> Nullable<WorkerOwnerBudget>,
         build -> Nullable<WorkerBuild>,
         build_since -> Nullable<Timestamptz>,
+        budget_limit_cores_millicores -> Nullable<PositiveInteger>,
+        budget_limit_memory_mib -> Nullable<PositiveInteger>,
     }
 }
 

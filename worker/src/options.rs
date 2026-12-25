@@ -31,6 +31,8 @@ pub const BATCH_MAX_MEMORY_MIB_MAX: u32 = CI_SLOT_MEMORY_MIB_MAX;
 pub const LABELS_MAX: usize = 32;
 pub const COMMAND_ARGS_MAX: usize = 64;
 pub const DEPLOY_LABEL: &str = "deploy";
+const BUDGET_LIMIT_CORES: &str = "--budget-limit-cores-millicores";
+const BUDGET_LIMIT_MEMORY: &str = "--budget-limit-memory-mib";
 
 const _: () = assert!(LEASE_TTL_MIN.as_secs() <= LEASE_TTL_DEFAULT.as_secs());
 const _: () = assert!(LEASE_TTL_DEFAULT.as_secs() <= LEASE_TTL_MAX.as_secs());
@@ -103,8 +105,15 @@ pub struct RunOptions {
     pub owner_active_cmd: Option<std::path::PathBuf>,
     pub budget: Option<BudgetConfig>,
     pub step_cache: crate::step_cache::StepCacheConfig,
-    pub workstation: Option<crate::workstation::Config>,
+    pub role: Role,
     pub pause_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    Deploy,
+    Workstation(crate::workstation::Config),
+    Server(crate::node::Config),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +179,8 @@ struct Given {
     budget_memory_floor_mib: Option<String>,
     step_cache_max_mib: Option<String>,
     step_cache_idle_ttl_secs: Option<String>,
+    budget_limit_cores_millicores: Option<String>,
+    budget_limit_memory_mib: Option<String>,
     present_budget_cores_millicores: Option<String>,
     present_budget_memory_mib: Option<String>,
     present_budget_max_jobs: Option<String>,
@@ -214,8 +225,8 @@ fn seconds(
 
 impl RunOptions {
     #[must_use]
-    pub fn is_deploy_worker(&self) -> bool {
-        self.labels.iter().any(|label| label == DEPLOY_LABEL)
+    pub const fn is_deploy_worker(&self) -> bool {
+        matches!(self.role, Role::Deploy)
     }
 
     pub fn parse(arguments: Vec<String>) -> Result<Self, OptionError> {
@@ -261,6 +272,8 @@ impl RunOptions {
                 "--budget-memory-floor-mib" => "--budget-memory-floor-mib",
                 "--step-cache-max-mib" => "--step-cache-max-mib",
                 "--step-cache-idle-ttl-secs" => "--step-cache-idle-ttl-secs",
+                "--budget-limit-cores-millicores" => "--budget-limit-cores-millicores",
+                "--budget-limit-memory-mib" => "--budget-limit-memory-mib",
                 "--present-budget-cores-millicores" => "--present-budget-cores-millicores",
                 "--present-budget-memory-mib" => "--present-budget-memory-mib",
                 "--present-budget-max-jobs" => "--present-budget-max-jobs",
@@ -325,6 +338,12 @@ impl RunOptions {
                 },
                 "--step-cache-idle-ttl-secs" => {
                     set_once(&mut given.step_cache_idle_ttl_secs, name, value)?;
+                },
+                "--budget-limit-cores-millicores" => {
+                    set_once(&mut given.budget_limit_cores_millicores, name, value)?;
+                },
+                "--budget-limit-memory-mib" => {
+                    set_once(&mut given.budget_limit_memory_mib, name, value)?;
                 },
                 "--present-budget-cores-millicores" => {
                     set_once(&mut given.present_budget_cores_millicores, name, value)?;
@@ -535,6 +554,26 @@ impl RunOptions {
             given.present_budget_max_jobs.as_deref(),
             &given.pressure,
         )?;
+        let limits_given = [
+            (BUDGET_LIMIT_CORES, given.budget_limit_cores_millicores.is_some()),
+            (BUDGET_LIMIT_MEMORY, given.budget_limit_memory_mib.is_some()),
+        ];
+        let role = if is_deploy {
+            let reason = "deploy workers cannot use budget leasing";
+            refuse_given(&limits_given, reason)?;
+            refuse_given(&[("--pressure", !given.pressure.is_empty())], reason)?;
+            Role::Deploy
+        } else if let Some(workstation) = workstation {
+            refuse_given(&limits_given, "the owner of a workstation sets its budgets")?;
+            Role::Workstation(workstation)
+        } else {
+            Role::Server(parse_node_config(
+                budget,
+                given.budget_limit_cores_millicores.as_deref(),
+                given.budget_limit_memory_mib.as_deref(),
+                &given.pressure,
+            )?)
+        };
         let pause_file =
             given.pause_file.map(|raw| absolute_path("--pause-file", raw)).transpose()?;
         Ok(Self {
@@ -561,7 +600,7 @@ impl RunOptions {
             owner_active_cmd,
             budget,
             step_cache,
-            workstation,
+            role,
             pause_file,
         })
     }
@@ -604,19 +643,19 @@ fn parse_step_cache_config(
     Ok(crate::step_cache::StepCacheConfig { max_bytes, idle_ttl })
 }
 
-fn parse_pressure(values: &[String]) -> Result<crate::workstation::Thresholds, OptionError> {
+fn parse_pressure(values: &[String]) -> Result<crate::pressure::Thresholds, OptionError> {
     const INVALID: OptionError = OptionError::Invalid {
         flag: "--pressure",
         reason: "must be <signal>=<hold>:<shed>, where the shed limit is the worse one; signals \
                  are memory-available-mib, disk-used-percent, cpu-stall-percent, \
                  memory-stall-percent, io-stall-percent and load-percent",
     };
-    let mut thresholds = crate::workstation::Thresholds::default();
+    let mut thresholds = crate::pressure::Thresholds::default();
     let mut given = std::collections::BTreeSet::new();
     for value in values {
         let (name, limits) = value.split_once('=').ok_or(INVALID)?;
         let (hold, shed) = limits.split_once(':').ok_or(INVALID)?;
-        let signal = crate::workstation::Signal::ALL
+        let signal = crate::pressure::Signal::ALL
             .into_iter()
             .find(|signal| signal.flag_name() == name)
             .ok_or(INVALID)?;
@@ -625,7 +664,7 @@ fn parse_pressure(values: &[String]) -> Result<crate::workstation::Thresholds, O
         }
         let hold: u32 = hold.parse().map_err(|_| INVALID)?;
         let shed: u32 = shed.parse().map_err(|_| INVALID)?;
-        let limits = crate::workstation::Limits::try_new(signal, hold, shed).ok_or(INVALID)?;
+        let limits = crate::pressure::Limits::try_new(signal, hold, shed).ok_or(INVALID)?;
         thresholds.set(signal, limits);
     }
     Ok(thresholds)
@@ -643,7 +682,6 @@ fn parse_workstation_config(
             ("--present-budget-cores-millicores", cores_raw.is_some()),
             ("--present-budget-memory-mib", memory_raw.is_some()),
             ("--present-budget-max-jobs", max_jobs_raw.is_some()),
-            ("--pressure", !pressure.is_empty()),
         ] {
             if given {
                 return Err(OptionError::Invalid {
@@ -710,6 +748,73 @@ fn parse_workstation_config(
     Ok(Some(crate::workstation::Config { away, present, thresholds }))
 }
 
+fn refuse_given(flags: &[(&'static str, bool)], reason: &'static str) -> Result<(), OptionError> {
+    match flags.iter().find(|&&(_, given)| given) {
+        Some(&(flag, _)) => Err(OptionError::Invalid { flag, reason }),
+        None => Ok(()),
+    }
+}
+
+fn parse_node_config(
+    budget: Option<BudgetConfig>,
+    limit_cores_raw: Option<&str>,
+    limit_memory_raw: Option<&str>,
+    pressure: &[String],
+) -> Result<crate::node::Config, OptionError> {
+    let budget_limit = match (limit_cores_raw, limit_memory_raw) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(OptionError::Invalid {
+                flag: BUDGET_LIMIT_CORES,
+                reason: "must be set alongside --budget-limit-memory-mib",
+            });
+        },
+        (None, Some(_)) => {
+            return Err(OptionError::Invalid {
+                flag: BUDGET_LIMIT_MEMORY,
+                reason: "must be set alongside --budget-limit-cores-millicores",
+            });
+        },
+        (Some(cores), Some(memory)) => Some(crate::node::BudgetLimit {
+            cores_millicores: budget_cores(BUDGET_LIMIT_CORES, cores)?,
+            memory_mib: budget_memory(BUDGET_LIMIT_MEMORY, memory)?,
+        }),
+    };
+    if let (Some(limit), Some(budget)) = (budget_limit, budget)
+        && !limit.holds(&budget)
+    {
+        return Err(OptionError::Invalid {
+            flag: BUDGET_LIMIT_CORES,
+            reason: "--budget-cores-millicores and --budget-memory-mib must not be larger than \
+                     the budget limit",
+        });
+    }
+    let disk = crate::pressure::Signal::DiskUsed.flag_name();
+    if pressure.iter().any(|value| value.split('=').next() == Some(disk)) {
+        return Err(OptionError::Invalid {
+            flag: "--pressure",
+            reason: "disk-used-percent requires --present-budget-cores-millicores and \
+                     --present-budget-memory-mib; without them, use --gate-cmd or \
+                     --nix-gc-trigger-disk-percent",
+        });
+    }
+    Ok(crate::node::Config { thresholds: parse_pressure(pressure)?, budget_limit })
+}
+
+fn budget_cores(flag: &'static str, raw: &str) -> Result<std::num::NonZeroU32, OptionError> {
+    raw.parse::<std::num::NonZeroU32>()
+        .ok()
+        .filter(|v| (BUDGET_CORES_MILLICORES_MIN..=BUDGET_CORES_MILLICORES_MAX).contains(&v.get()))
+        .ok_or(OptionError::Invalid { flag, reason: "must be whole millicores in 1000..=256000" })
+}
+
+fn budget_memory(flag: &'static str, raw: &str) -> Result<std::num::NonZeroU32, OptionError> {
+    raw.parse::<std::num::NonZeroU32>()
+        .ok()
+        .filter(|v| (BUDGET_MEMORY_MIB_MIN..=BUDGET_MEMORY_MIB_MAX).contains(&v.get()))
+        .ok_or(OptionError::Invalid { flag, reason: "must be whole MiB in 256..=16777216" })
+}
+
 fn parse_budget_config(
     cores_raw: Option<&str>,
     memory_raw: Option<&str>,
@@ -735,22 +840,8 @@ fn parse_budget_config(
         flag: "--budget-memory-mib",
         reason: "must be set alongside --budget-cores-millicores",
     })?;
-    let cores_millicores = cores_text
-        .parse::<std::num::NonZeroU32>()
-        .ok()
-        .filter(|v| (BUDGET_CORES_MILLICORES_MIN..=BUDGET_CORES_MILLICORES_MAX).contains(&v.get()))
-        .ok_or(OptionError::Invalid {
-            flag: "--budget-cores-millicores",
-            reason: "must be whole millicores in 1000..=256000",
-        })?;
-    let memory_mib = memory_text
-        .parse::<std::num::NonZeroU32>()
-        .ok()
-        .filter(|v| (BUDGET_MEMORY_MIB_MIN..=BUDGET_MEMORY_MIB_MAX).contains(&v.get()))
-        .ok_or(OptionError::Invalid {
-            flag: "--budget-memory-mib",
-            reason: "must be whole MiB in 256..=16777216",
-        })?;
+    let cores_millicores = budget_cores("--budget-cores-millicores", cores_text)?;
+    let memory_mib = budget_memory("--budget-memory-mib", memory_text)?;
     let max_jobs = match max_jobs_raw {
         None => std::num::NonZeroU16::new(BUDGET_MAX_JOBS_DEFAULT)
             .unwrap_or_else(|| unreachable!("BUDGET_MAX_JOBS_DEFAULT is positive")),
@@ -1388,6 +1479,20 @@ mod tests {
         }
     }
 
+    fn server(options: crate::options::RunOptions) -> crate::node::Config {
+        match options.role {
+            crate::options::Role::Server(config) => config,
+            other => panic!("expected a server, got {other:?}"),
+        }
+    }
+
+    fn workstation(options: crate::options::RunOptions) -> crate::workstation::Config {
+        match options.role {
+            crate::options::Role::Workstation(config) => config,
+            other => panic!("expected a workstation, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parses_step_cache_quota_and_idle_ttl_options() {
         let default_parsed = parse(&REQUIRED).unwrap();
@@ -1420,31 +1525,32 @@ mod tests {
             let away = ["--budget-cores-millicores", "24000", "--budget-memory-mib", "40960"];
             parse(&[&REQUIRED[..], &away, extra].concat())
         };
-        assert_eq!(run(&[]).unwrap().workstation, None);
+        assert_eq!(server(run(&[]).unwrap()), crate::node::Config::default());
 
         let zero = ["--present-budget-cores-millicores", "0", "--present-budget-memory-mib", "0"];
-        let config = run(&zero).unwrap().workstation.unwrap();
+        let config = workstation(run(&zero).unwrap());
         assert_eq!(config.present, crate::workstation::PresentBudget::NoJobs);
         assert_eq!(config.away.cores_millicores.get(), 24_000);
-        assert_eq!(config.thresholds, crate::workstation::Thresholds::default());
+        assert_eq!(config.thresholds, crate::pressure::Thresholds::default());
 
         let share =
             ["--present-budget-cores-millicores", "4000", "--present-budget-memory-mib", "8192"];
         let pressure = ["--pressure", "cpu-stall-percent=30:60"];
-        let config = run(&[&share[..], &pressure].concat()).unwrap().workstation.unwrap();
+        let config = workstation(run(&[&share[..], &pressure].concat()).unwrap());
         let crate::workstation::PresentBudget::Share(present) = config.present else {
             panic!("expected a share, got {:?}", config.present);
         };
         assert_eq!((present.cores_millicores.get(), present.memory_mib.get()), (4_000, 8_192));
         assert_eq!(present.max_jobs, config.away.max_jobs);
-        let limits = config.thresholds.get(crate::workstation::Signal::CpuStall);
+        let limits = config.thresholds.get(crate::pressure::Signal::CpuStall);
         assert_eq!((limits.hold(), limits.shed()), (30, 60));
 
         for refused in [
             &["--present-budget-cores-millicores", "0"][..],
             &["--present-budget-cores-millicores", "0", "--present-budget-memory-mib", "256"],
             &["--present-budget-cores-millicores", "25000", "--present-budget-memory-mib", "256"],
-            &["--pressure", "cpu-stall-percent=30:60"],
+            &["--pressure", "disk-used-percent=70:75"],
+            &[&share[..], &LIMIT].concat(),
             &[&share[..], &["--pressure", "cpu-stall-percent=60:30"]].concat(),
             &[&share[..], &["--pressure", "memory-available-mib=1:2"]].concat(),
             &[&share[..], &["--pressure", "noise=1:2"]].concat(),
@@ -1455,5 +1561,41 @@ mod tests {
         }
         assert!(parse(&[&REQUIRED[..], &zero].concat()).is_err(), "it needs an away budget");
         assert!(run(&["--pause-file", "relative"]).is_err());
+    }
+
+    const LIMIT: [&str; 4] =
+        ["--budget-limit-cores-millicores", "11000", "--budget-limit-memory-mib", "9391"];
+
+    #[test]
+    fn a_server_worker_watches_its_node_and_declares_the_largest_budget_it_can_have() {
+        let run = |extra: &[&str]| parse(&[&REQUIRED[..], extra].concat());
+        assert_eq!(server(run(&[]).unwrap()), crate::node::Config::default());
+
+        let pressure = ["--pressure", "io-stall-percent=10:30"];
+        let node = server(run(&[&LIMIT[..], &pressure].concat()).unwrap());
+        let limit = node.budget_limit.unwrap();
+        assert_eq!((limit.cores_millicores.get(), limit.memory_mib.get()), (11_000, 9_391));
+        let io = node.thresholds.get(crate::pressure::Signal::IoStall);
+        assert_eq!((io.hold(), io.shed()), (10, 30));
+
+        let budget = |cores: &'static str, memory: &'static str| {
+            [&LIMIT[..], &["--budget-cores-millicores", cores, "--budget-memory-mib", memory]]
+                .concat()
+        };
+        assert!(run(&budget("11000", "9391")).unwrap().budget.is_some());
+        for refused in [
+            &LIMIT[..2],
+            &LIMIT[2..],
+            &["--budget-limit-cores-millicores", "999", "--budget-limit-memory-mib", "9391"],
+            &["--budget-limit-cores-millicores", "11000", "--budget-limit-memory-mib", "255"],
+            &budget("11001", "9391"),
+            &budget("11000", "9392"),
+            &["--pressure", "disk-used-percent=80:85"],
+            &[&["--label", "deploy"][..], &LIMIT].concat(),
+            &[&["--label", "deploy"][..], &pressure].concat(),
+        ] {
+            assert!(run(refused).is_err(), "{refused:?}");
+        }
+        assert!(run(&["--label", "deploy"]).unwrap().is_deploy_worker());
     }
 }

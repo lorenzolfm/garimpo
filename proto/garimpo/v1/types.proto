@@ -83,6 +83,19 @@ enum RunPriority {
   RUN_PRIORITY_LOW = 3;
 }
 
+enum RunPriorityReason {
+  RUN_PRIORITY_REASON_UNSPECIFIED = 0;
+  RUN_PRIORITY_REASON_PUSH = 1;
+  RUN_PRIORITY_REASON_PROJECT_SETTING = 2;
+  RUN_PRIORITY_REASON_HUMAN_SENDER = 3;
+  RUN_PRIORITY_REASON_EARLIER_HUMAN_PUSH = 4;
+  RUN_PRIORITY_REASON_BOT_SENDER = 5;
+  RUN_PRIORITY_REASON_STARTED_BY_PERSON = 6;
+  RUN_PRIORITY_REASON_SENDER_TYPE_UNAVAILABLE = 7;
+  RUN_PRIORITY_REASON_BOT_ACTOR = 8;
+  RUN_PRIORITY_REASON_DEFAULT = 9;
+}
+
 enum RunState {
   RUN_STATE_UNSPECIFIED = 0;
   RUN_STATE_PENDING = 1;
@@ -126,6 +139,17 @@ enum JobState {
   JOB_STATE_INCOMPLETE = 11;
   JOB_STATE_PREEMPTED = 12;
   JOB_STATE_SKIPPED = 13;
+}
+
+enum FailureCause {
+  FAILURE_CAUSE_UNSPECIFIED = 0;
+  FAILURE_CAUSE_CODE = 1;
+  FAILURE_CAUSE_DEPLOY = 2;
+  FAILURE_CAUSE_INFRASTRUCTURE = 3;
+  FAILURE_CAUSE_NETWORK = 4;
+  FAILURE_CAUSE_TIMEOUT = 5;
+  FAILURE_CAUSE_UNKNOWN = 6;
+  FAILURE_CAUSE_DEPENDENCY = 7;
 }
 
 enum JobLogStream {
@@ -223,6 +247,11 @@ message WorkerBudget {
   optional uint32 memory_floor_mib = 4;
 }
 
+message WorkerBudgetLimit {
+  uint32 cores_millicores = 1;
+  uint32 memory_mib = 2;
+}
+
 message JobResourceUsage {
   optional uint32 peak_memory_mib = 1;
   optional uint64 cpu_time_ms = 2;
@@ -314,6 +343,7 @@ message Worker {
   bool supports_budget_leasing = 21;
   WorkerCodeRule code_rule = 22;
   optional WorkerOwnerBudget owner_budget = 23;
+  optional WorkerBudgetLimit budget_limit = 24;
 }
 
 message ProjectNames {
@@ -399,6 +429,8 @@ message Run {
   map<string, string> inputs = 21;
   optional bool pr_prior_human_push = 22;
   RunActivity activity = 23;
+  FailureCause failure_cause = 24;
+  RunPriorityReason priority_reason = 25;
 }
 
 message Job {
@@ -430,6 +462,8 @@ message Job {
   optional JobExpectedSize expected_size = 26;
   optional string placement = 27;
   bool network_failure = 28;
+  FailureCause failure_cause = 29;
+  optional string failure_line = 30;
 }
 
 message JobLogChunk {

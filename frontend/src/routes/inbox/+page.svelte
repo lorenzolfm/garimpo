@@ -7,6 +7,7 @@
   import InboxCard from "$lib/components/inbox/InboxCard.svelte";
   import InboxIcon from "$lib/components/inbox/InboxIcon.svelte";
   import InboxRow from "$lib/components/inbox/InboxRow.svelte";
+  import StoppedGroup from "$lib/components/inbox/StoppedGroup.svelte";
   import {
     AlertBanner,
     Button,
@@ -373,7 +374,7 @@
       <SurfaceCard as="section" ariaLabelledby="empty-inbox" class="space-y-2">
         <h2 id="empty-inbox" class="text-lg font-semibold">
           {#if isFiltered(query) || query.group !== null}
-            Nothing matches
+            {data.stopped.length > 0 ? "Nothing that needs you matches" : "Nothing matches"}
           {:else if missing.length > 0}
             Nothing from the sources that loaded
           {:else if query.tray === "needs-you"}
@@ -406,6 +407,14 @@
           {/if}
         </p>
       </SurfaceCard>
+    {/if}
+    {#if data.stopped.length > 0}
+      <StoppedGroup
+        rows={data.stopped}
+        total={data.stoppedTotal}
+        {now}
+        allHref={inboxHref(query, { tray: "done", state: "stopped" })}
+      />
     {/if}
   </div>
 </div>

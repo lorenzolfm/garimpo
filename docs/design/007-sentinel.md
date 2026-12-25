@@ -272,28 +272,50 @@ holds back is still reported in the sweep summary with its reason:
    | `max_suggestions_per_repo_per_hour` | 3 |
    | `max_suggestions_per_repo_per_day` | 10 |
 
-   A suggestion counts when it is made, also if it is later withdrawn. A waiting suggestion spends
+   A suggestion counts when it is made. When it is [withdrawn](#a-finding-that-stops), it gives its
+   place in the day back, and the next sweep can use it for a finding that was held. It still counts
+   for the hour, so a finding that comes and goes can't flood the inbox. A waiting suggestion spends
    nothing again, and keeps its text until the action, issue, labels, repository or audience
    changes. The inbox files with a digest of the text it showed, so a press on text that changed is
    refused. Filing isn't limited, because a person does it.
 
    Findings compete for budget by their [grade](#grades) (Critical first), then by severity, then by
    fingerprint, so a sweep is deterministic for a given input. It is the grade that the inbox shows,
-   with a person's choice, a comeback and a failed fix. Closing notes for findings that stopped come
-   last.
+   with a person's choice, a comeback and a failed fix.
+
+   **The budget goes first to findings that are happening now.** Closing notes for findings that
+   stopped come last. They get what the others leave, and never take a place from a finding that is
+   happening.
 
    **A Critical finding isn't held because less urgent ones used up the budget.** Its suggestion is
    checked only against the Critical ones that were already made, with the same limits. So a storm of
-   Critical findings still stops at the limit, and both together can reach twice the limit. A Critical
-   suggestion also counts for the less urgent ones that come after it. `sentinel_actions` keeps the
-   grade that each suggestion was made with.
+   Critical findings still stops at the limit. The Critical ones, the others and the closing notes
+   each have that limit, so together they can reach three times it. A Critical suggestion also counts
+   for the less urgent ones that come after it. `sentinel_actions` keeps the grade that each
+   suggestion was made with.
 
    `max_model_calls_per_day` has no such exception. It is a hard limit, and the calls go to the
-   findings in the same order.
+   findings in the same order. A suggestion that is withdrawn gives no model call back.
 
 A sweep withdraws a waiting suggestion when it no longer fits: the issue changed state, the finding
-was snoozed or muted, the finding stopped for `quiet_after_hours` before anyone acted, or a quiet
-finding was active again.
+was snoozed or muted, the finding stopped before anyone acted, or a quiet finding was active again.
+
+### A Finding That Stops
+
+A finding **stopped** when both are true:
+
+- Its probe missed it in 2 sweeps or more. A sweep where the probe fails, or doesn't run, isn't
+  counted. So one gap of a probe that runs once an hour changes nothing.
+- Sentinel last saw it `withdraw_after_hours` ago or more: 1 by default, and from 1 to 24. For an
+  alert, the time that Grafana says it ended counts too.
+
+So with the default a suggestion that nobody acted on is withdrawn within one or two hours after its
+finding stops, and the finding leaves the list of [the inbox](009-loops.md#stopped-on-its-own).
+`quiet_after_hours` (24 by default) is another wait: it says when an issue that is open hears that its
+finding stopped.
+
+The sweep keeps the answer in `sentinel_findings.stopped`. When Sentinel sees the finding again, it
+clears it, starts the finding again, and adds the time to `came_back_at`, which holds the last 7 days.
 
 The planner is a pure function `plan(findings, ledger, policy, now) -> Plan` with no I/O and an
 explicit `now`.
@@ -366,8 +388,8 @@ Each finding raised in the last 28 days has one outcome:
 | --- | --- |
 | Acted on | A person filed it |
 | Dismissed | It is muted, or its issue was closed as not planned. **Unmute** takes the dismissal back |
-| Ignored | It waited 7 days or more, or it went away before anyone acted |
-| Undecided | It waits for less than 7 days, or is snoozed |
+| Ignored | It waited 7 days or more, or it went away before anyone acted and was raised over a day ago |
+| Undecided | It waits for less than 7 days, went away within a day, or is snoozed |
 
 - **Precision** is acted on / (acted on + dismissed + ignored).
 - **Time to action** is the median time from when Sentinel last raised a finding to a person's
@@ -460,8 +482,8 @@ issue. It leaves when so many passes in a row would be unlikely if it still fail
 A failure after the last one it left with brings it back in the next sweep, with its history of the
 last 14 days. A failure that a sweep reads late counts too. Nothing else brings it back: when old
 runs drop out of the 14 days, the rate changes, but a flake that left stays away until it fails again.
-The exception is a flake that failed again after its issue was closed. Sweeps don't count how often
-they miss a finding whose issue is closed, so a changed rate can bring that flake back.
+The exception is a flake whose issue was closed as not planned. Sweeps don't count how often they miss
+it, so a changed rate can bring it back, but it stays muted.
 
 Closing the issue as completed also counts as a fix. It starts a new count one day later, so branches
 without the fix don't reopen it.
@@ -536,9 +558,10 @@ can write that.
 | 10 | A disk that runs low, or something that is down, not ready or not healthy | High | Medium |
 | 11 | Any other with severity `warning` | Medium | Medium |
 
-- **Now** means that the probe saw it in one of its last 3 sweeps, and that Grafana didn't say that the
-  alert ended. Missed sweeps aren't counted for a finding that is muted or whose issue is closed, so
-  there it means the last 3 hours. A finding that stopped is never Critical.
+- **Now** means that the probe saw it in one of its last 3 sweeps, that it didn't
+  [stop](#a-finding-that-stops), and that Grafana didn't say that the alert ended. Missed sweeps
+  aren't counted for a finding that is muted or whose issue is closed as not planned, so there it
+  means the last 3 hours. A finding that stopped is never Critical by rule.
 - **About a backup**, **a disk**, **down** and so on are matched by whole words in the names of the
   probe and the alert, and by known Kubernetes metrics in the query. `CrashLoopBackOff` in the
   `reason` label is a crash loop.
@@ -566,8 +589,9 @@ The time runs from the first member, and rows don't chain: a finding that shares
 and a workload with another joins only the first. Two subjects of one probe aren't enough, because a
 slow probe sweeps once an hour and unrelated problems often start in the same sweep.
 
-A finding starts when Sentinel first saw it, or saw it again after it was gone for 3 sweeps or a day,
-or for 3 hours when it is muted or its issue is closed.
+A finding starts when Sentinel first saw it, or saw it again after it
+[stopped](#a-finding-that-stops) or was gone for 3 sweeps or a day. When it is muted, or its issue is
+closed as not planned, 3 hours are enough.
 An alert starts when Grafana says that it did. Garimpo can't tell apart problems that began before the
 first sweep of a probe, so on a new installation they can share a row.
 
@@ -635,11 +659,12 @@ check never reaches a public repository.
   When multiple Grafana label sets share a finding, the triage worker checks Grafana for active
   instances of that fingerprint before filing or quieting it. It also checks a repeated firing
   for an episode a sweep has already observed as absent.
-  A resolution advances only its finding's last-seen time and starts the
-  `quiet_after_hours` wait from the last observation or resolution, whichever is later. A later
-  sweep can suggest the Quiet comment when that wait expires. The server reserves a serial outbox
-  slot for webhook triage and checks for 75 usable Postgres connections across two pods and a
-  command.
+  A resolution advances only its finding's last-seen time and starts the `withdraw_after_hours`
+  and `quiet_after_hours` waits from the last observation or resolution, whichever is later. A
+  later sweep withdraws the suggestion, or suggests the Quiet comment, when its wait expires. A
+  resolution that comes after the finding stopped isn't a comeback. The server reserves a serial
+  outbox slot for webhook triage and checks for 75 usable Postgres connections across two pods and
+  a command.
 - **Test signals (#212, implemented).** [Project test probes](#project-test-probes) bring fuzz
   crashes, surviving mutants and repeated failures into the same planner, ledger and budgets.
 
@@ -661,6 +686,8 @@ max_suggestions_per_repo_per_day = 10
 default_visibility = "public"            # or "private"
 max_model_calls_per_day = 20
 recurrence_after_hours = 24
+withdraw_after_hours = 1                 # from 1 to 24; when a suggestion of a stopped finding goes
+quiet_after_hours = 24                   # when an open issue hears that its finding stopped
 cluster_datasource_uid = "mimir"         # optional; has the metrics of Kubernetes and Argo CD
 
 [[route]]

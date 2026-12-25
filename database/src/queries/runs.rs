@@ -80,6 +80,9 @@ pub struct RunRow {
     pub running_micros: crate::types::NonNegativeBigint,
     pub state_since: time::OffsetDateTime,
     pub released_at: Option<time::OffsetDateTime>,
+    #[diesel(select_expression = crate::queries::sql_functions::run_cause())]
+    #[diesel(select_expression_type = crate::queries::sql_functions::RunCause)]
+    pub failure_cause: Option<crate::types::FailureCause>,
 }
 
 impl RunRow {
@@ -139,6 +142,8 @@ pub struct JobRow {
     pub finished_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
     pub network_failure: Option<crate::types::Tautology>,
+    pub failure_cause: Option<crate::types::FailureCause>,
+    pub failure_line: Option<crate::types::NonEmptyText>,
 }
 
 impl JobRow {
@@ -1034,6 +1039,8 @@ pub async fn tick_expired_batch_jobs(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+                    crate::schema::jobs::failure_cause
+                        .eq(Some(crate::types::FailureCause::Infrastructure)),
                     crate::schema::jobs::summary_markdown.eq(Some(summary)),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),

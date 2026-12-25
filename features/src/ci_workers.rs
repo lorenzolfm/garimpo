@@ -83,6 +83,7 @@ pub enum PairOutcome {
     NameTaken,
     TooManyLabels,
     DeployBudgetUnsupported,
+    BudgetRefused(String),
 }
 
 #[expect(
@@ -172,6 +173,9 @@ pub async fn pair_worker_with_budget(
         },
         database::queries::ci_workers::PairWorkerOutcome::DeployBudgetUnsupported => {
             PairOutcome::DeployBudgetUnsupported
+        },
+        database::queries::ci_workers::PairWorkerOutcome::BudgetRefused(refusal) => {
+            PairOutcome::BudgetRefused(refusal)
         },
     })
 }

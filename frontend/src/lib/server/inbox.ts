@@ -226,6 +226,8 @@ function memberView(member: InboxMember): InboxMemberView {
       member.chosenGrade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, member.chosenGrade),
     startedAt: timestampToIso(member.startedAt),
     changedAt: timestampToIso(member.changedAt),
+    stoppedAt: timestampToIso(member.stoppedAt),
+    comebacks: member.comebacks,
     issueUrl: webUrl(member.issueUrl),
   };
 }
@@ -285,6 +287,8 @@ export async function listInbox(
     },
     actNow: response.actNow.map(rowView),
     actNowTotal: response.actNowTotal,
+    stopped: response.stopped.map(rowView),
+    stoppedTotal: response.stoppedTotal,
     groups: response.groups.map((group) => ({
       key: group.key,
       name: group.name,

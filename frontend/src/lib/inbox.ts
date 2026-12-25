@@ -61,6 +61,7 @@ export const CHECKS_HREF = "/inbox/checks";
 export const GROUPING_COOKIE = "inbox-grouping";
 export const SEARCH_MAX_LENGTH = 200;
 export const ROWS_PER_PAGE = 50;
+export const COMEBACKS_WINDOW = "in the last 7 days";
 export const ACT_NOW_KEY = "garimpo:act-now";
 export const ACT_NOW_REFRESH_MS = 60_000;
 export const AWAY_AFTER_MS = 5 * 60_000;
@@ -81,6 +82,8 @@ export interface InboxMemberView {
   chosenGrade: InboxGradeName | null;
   startedAt: string | null;
   changedAt: string | null;
+  stoppedAt: string | null;
+  comebacks: number;
   issueUrl: string | null;
 }
 
@@ -122,6 +125,8 @@ export interface InboxView {
   counts: Record<InboxTrayName, number>;
   actNow: InboxRowView[];
   actNowTotal: number;
+  stopped: InboxRowView[];
+  stoppedTotal: number;
   groups: InboxGroupView[];
   projectSlugs: string[];
   missing: InboxKindName[];
@@ -231,6 +236,10 @@ export function stateText(item: Pick<InboxMemberView, "state" | "note">): string
   return item.note === null ? label : `${label}: ${item.note}`;
 }
 
+export function comebacksText(comebacks: number): string {
+  return comebacks === 1 ? "came back once" : `came back ${comebacks} times`;
+}
+
 export function placeText(row: InboxRowView): string {
   const places = new Set(
     row.members.map((item) => item.projectSlug ?? item.subject).filter((place) => place !== null),
@@ -272,7 +281,7 @@ export function openForText(iso: string, now: number): string {
   return minutes > 0 ? `${minutes} min` : "less than a minute";
 }
 
-export function sinceText(iso: string, now: number, zone: string): string {
+export function momentText(iso: string, now: number, zone: string): string {
   const date = new Date(iso);
   const day = new Intl.DateTimeFormat("en-CA", { timeZone: zone });
   const clock = new Intl.DateTimeFormat("en-GB", {
@@ -281,14 +290,18 @@ export function sinceText(iso: string, now: number, zone: string): string {
     minute: "2-digit",
   }).format(date);
   if (day.format(date) === day.format(new Date(now))) {
-    return `since ${clock}`;
+    return clock;
   }
   const month = new Intl.DateTimeFormat("en-US", {
     timeZone: zone,
     month: "short",
     day: "numeric",
   }).format(date);
-  return `since ${month}, ${clock}`;
+  return `${month}, ${clock}`;
+}
+
+export function sinceText(iso: string, now: number, zone: string): string {
+  return `since ${momentText(iso, now, zone)}`;
 }
 
 export interface WeekView {

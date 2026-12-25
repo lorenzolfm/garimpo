@@ -101,6 +101,17 @@ const FILED: sentinel::learn::Place = sentinel::learn::Place::Filed;
 const WAITING: sentinel::learn::Place = sentinel::learn::Place::Waiting;
 
 #[test]
+fn a_finding_that_stopped_soon_after_its_suggestion_was_not_ignored_yet() {
+    let left = |ago| {
+        let raised_at = now() - ago;
+        let record = record(1, sentinel::learn::Place::Left, None);
+        sentinel::learn::Record { raised_at, ..record }.standing(now())
+    };
+    assert_eq!(left(DAY - time::Duration::SECOND), sentinel::learn::Standing::Undecided);
+    assert_eq!(left(DAY), sentinel::learn::Standing::Ignored);
+}
+
+#[test]
 fn a_finding_closed_as_not_planned_twice_is_offered_a_mute() {
     let once = sentinel::learn::Past { not_planned: 1, ..past(1) };
     let twice = sentinel::learn::Past { not_planned: 2, ..past(2) };

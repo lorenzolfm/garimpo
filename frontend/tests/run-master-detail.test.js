@@ -69,6 +69,7 @@ const sampleRun = {
   projectId: "1",
   trigger: "pull_request",
   priority: "normal",
+  priorityReason: "human_sender",
   refName: "refs/heads/feat/master-detail",
   headSha: "a1b2c3d4e5f67890abcdef1234567890abcdef12",
   actor: "lorenzolfm",
@@ -487,7 +488,10 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(page([{ ...build, placement }]), /Placement:[^]*best score: 11\.2 job slots/);
 
     const networkNote = /This job failed only on a network fetch/;
-    assert.match(page([{ ...build, state: "worker_lost", networkFailure: true }]), networkNote);
+    assert.match(
+      page([{ ...build, state: "worker_lost", networkFailure: true, failureCause: "network" }]),
+      networkNote,
+    );
     assert.doesNotMatch(page([{ ...build, state: "worker_lost" }]), networkNote);
   });
 

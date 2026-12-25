@@ -1,10 +1,22 @@
 import type { ActionResult } from "$app/forms";
 import type { StatusTone } from "$lib/components/ui";
+import type { FailureCauseName } from "$lib/failures";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
 import { assertInvariant } from "$lib/invariant";
 import { jobStateLabel } from "$lib/labels";
 
 export type RunPriority = "high" | "normal" | "low";
+
+export type RunPriorityReason =
+  | "push"
+  | "project_setting"
+  | "human_sender"
+  | "earlier_human_push"
+  | "bot_sender"
+  | "started_by_person"
+  | "sender_type_unavailable"
+  | "bot_actor"
+  | "default";
 
 export type RunView = {
   id: string;
@@ -12,13 +24,14 @@ export type RunView = {
   projectId: string;
   trigger: string;
   prSenderIsBot?: boolean;
-  prPriorHumanPush?: boolean;
   priority: RunPriority | null;
+  priorityReason: RunPriorityReason | null;
   refName: string;
   headSha: string;
   actor: string;
   state: string;
   cancelReason: string | null;
+  failureCause?: FailureCauseName | null;
   supersededByRunId: string | null;
   createdAt: string | null;
   startedAt: string | null;
@@ -184,21 +197,25 @@ export function branchFromRefName(refName: string): string | null {
   return refName.slice(prefix.length);
 }
 
-export type RunPriorityContext = Pick<
-  RunView,
-  "priority" | "trigger" | "prSenderIsBot" | "prPriorHumanPush"
->;
+export type RunPriorityContext = Pick<RunView, "priority" | "priorityReason" | "prSenderIsBot">;
+
+const RUN_PRIORITY_REASON_LABELS: Readonly<Record<RunPriorityReason, string | null>> = {
+  push: "push",
+  project_setting: "project setting",
+  human_sender: "human sender",
+  earlier_human_push: "earlier push by a person",
+  bot_sender: "bot sender",
+  started_by_person: "started by a person",
+  sender_type_unavailable: "sender type unavailable",
+  bot_actor: null,
+  default: null,
+};
 
 export function runPriorityLabel(run: RunPriorityContext): string {
   const label = `${run.priority} priority`;
-  if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
-  if (run.trigger !== "pull_request") return label;
-  if (run.prSenderIsBot === false) return `${label} (human sender)`;
-  if (run.prPriorHumanPush === true) return `${label} (earlier push by a person)`;
-  if (run.prSenderIsBot === true) {
-    return run.priority === "normal" ? `${label} (started by a person)` : `${label} (bot sender)`;
-  }
-  return `${label} (sender type unavailable)`;
+  const reason =
+    run.priorityReason === null ? null : RUN_PRIORITY_REASON_LABELS[run.priorityReason];
+  return reason === null ? label : `${label} (${reason})`;
 }
 
 export type RunPriorityBadge = {
@@ -284,6 +301,8 @@ export type JobView = {
   exitCode: number | null;
   summary: string | null;
   networkFailure?: boolean;
+  failureCause?: FailureCauseName | null;
+  failureLine?: string | null;
   replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;

@@ -758,6 +758,10 @@ pub(crate) fn slice_log_buffer(
 pub trait Runner: Send + Sync {
     async fn submit(&self, spec: &RunSpec) -> Result<JobHandle, crate::error::RunnerError>;
 
+    fn can_repeat_submit(&self) -> bool {
+        false
+    }
+
     async fn poll(&self, handle: &JobHandle) -> Result<JobState, crate::error::RunnerError>;
 
     async fn cancel(&self, handle: &JobHandle) -> Result<(), crate::error::RunnerError>;

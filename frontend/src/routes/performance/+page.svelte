@@ -1,8 +1,10 @@
 <script lang="ts">
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
+  import FailureCauseChart from "$lib/components/performance/FailureCauseChart.svelte";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
   import { AlertBanner, Button, PageHeader, SelectInput, SurfaceCard } from "$lib/components/ui";
+  import { writeFailureTrendFilter, type FailureTrendFilter } from "$lib/failures";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
   import type { PageData } from "./$types";
 
@@ -36,7 +38,9 @@
   let retrying = $state(false);
   const isPending = $derived(navigating.to?.route.id === "/performance" || retrying);
 
-  function navigatePerformance(params: URLSearchParams): void {
+  function navigatePerformance(params: URLSearchParams, filter?: FailureTrendFilter): void {
+    const failures = filter ?? data.failures;
+    if (failures !== undefined) writeFailureTrendFilter(params, failures);
     void goto(`/performance?${params.toString()}`).catch((caught) => {
       console.error("Performance navigation failed:", caught);
     });
@@ -51,15 +55,24 @@
     navigatePerformance(params);
   }
 
-  function selectWindow(days: WindowDays): void {
-    if (projectControls === null) return;
-    if (days === data.windowDays && data.state.kind === "ready") return;
+  function currentParams(selectedSlug: string, days: WindowDays): URLSearchParams {
     const params = new URLSearchParams();
-    params.set("project", projectControls.selectedSlug);
+    params.set("project", selectedSlug);
     params.set("days", String(days));
     const check = activeCheck?.checkName ?? selectedCheckName;
     if (check !== null) params.set("check", check);
-    navigatePerformance(params);
+    return params;
+  }
+
+  function selectWindow(days: WindowDays): void {
+    if (projectControls === null) return;
+    if (days === data.windowDays && data.state.kind === "ready") return;
+    navigatePerformance(currentParams(projectControls.selectedSlug, days));
+  }
+
+  function filterFailures(filter: FailureTrendFilter): void {
+    if (projectControls === null) return;
+    navigatePerformance(currentParams(projectControls.selectedSlug, data.windowDays), filter);
   }
 
   function selectCheck(checkName: string): void {
@@ -163,6 +176,14 @@
       Project '{projectControls.unknownRequestedSlug}' not found. Showing
       <span class="font-mono font-semibold">{projectControls.selectedSlug}</span> instead.
     </AlertBanner>
+  {/if}
+
+  {#if data.failures !== undefined && projectControls !== null}
+    <FailureCauseChart
+      trend={data.failures}
+      projectSlug={projectControls.selectedSlug}
+      onFilter={filterFailures}
+    />
   {/if}
 
   {#if data.state.kind === "projects_error" || data.state.kind === "performance_error"}

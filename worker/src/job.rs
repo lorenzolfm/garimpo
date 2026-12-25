@@ -3734,7 +3734,7 @@ async fn execute_nix_eval(
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
     }
-    let root_priority = match crate::nix::roots::RootPriority::try_from_proto(run.priority) {
+    let root_priority = match crate::nix::roots::RootPriority::for_run(run) {
         Ok(priority) => priority,
         Err(raw) => {
             return (
@@ -8668,7 +8668,7 @@ mod tests {
             crate::agent::bearer(&token),
         );
         let options = crate::options::RunOptions {
-            workstation: None,
+            role: crate::options::Role::Server(crate::node::Config::default()),
             pause_file: None,
             server: "http://127.0.0.1:1".to_owned(),
             name: "test-worker".to_owned(),
@@ -8699,7 +8699,7 @@ mod tests {
         let headroom =
             crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
         std::sync::Arc::new(crate::agent::Context {
-            workstation: None,
+            machine_watch: crate::agent::MachineWatch::Nothing,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options,
@@ -8753,11 +8753,11 @@ mod tests {
             crate::agent::bearer(&token),
         );
         crate::agent::Context {
-            workstation: None,
+            machine_watch: crate::agent::MachineWatch::Nothing,
             running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options: crate::options::RunOptions {
-                workstation: None,
+                role: crate::options::Role::Server(crate::node::Config::default()),
                 pause_file: None,
                 server: "http://127.0.0.1:1".to_owned(),
                 name: "test-worker".to_owned(),
@@ -8829,6 +8829,8 @@ mod tests {
         crate::proto::LeasedJobAssignment {
             expected_size: None,
             job: Some(crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: job_id,
                 run_id,
                 name: "build".to_owned(),
@@ -8859,10 +8861,12 @@ mod tests {
                 public_id: None,
             }),
             run: Some(crate::proto::Run {
+                failure_cause: 0,
                 pr_sender_is_bot: None,
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
                 id: run_id,
                 project_id: 1,
                 trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -9183,7 +9187,7 @@ mod tests {
             secrets = ["TOKEN"]
         "#;
         let (mut context, sha) = context_for_steps(&root, ci_toml);
-        std::sync::Arc::get_mut(&mut context).unwrap().options.labels = vec!["deploy".to_owned()];
+        std::sync::Arc::get_mut(&mut context).unwrap().options.role = crate::options::Role::Deploy;
         let mut assignment =
             step_assignment(1, &sha, "deploy", &["TOKEN"], &[("TOKEN", "fake-token")]);
         assignment.project.as_mut().unwrap().cache_name = Some("main".to_owned());
@@ -9870,6 +9874,7 @@ command = "touch {dir}/late-started"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 10,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -9890,11 +9895,14 @@ command = "touch {dir}/late-started"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 20,
             run_id: 10,
             name: "diff-check".to_owned(),
@@ -10024,6 +10032,8 @@ command = "touch {dir}/late-started"
     fn plans_eval_jobs_for_flake_checks_and_ci_toml_steps_with_when_filters() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -10343,6 +10353,7 @@ when.paths = ["docs/**"]
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 11,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -10363,11 +10374,14 @@ when.paths = ["docs/**"]
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 30,
             run_id: 11,
             name: "fmtRust".to_owned(),
@@ -10560,6 +10574,7 @@ command = \"true\"
     fn rejects_unspecified_proto_enums_and_reserved_or_invalid_eval_job_names() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let bad_run = crate::proto::Run {
+            failure_cause: 0,
             id: 1,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Unspecified),
@@ -10580,6 +10595,7 @@ command = \"true\"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
@@ -10615,6 +10631,8 @@ command = \"true\"
         );
 
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -11172,6 +11190,7 @@ command = \"true\"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 1,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -11192,11 +11211,14 @@ command = \"true\"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "build".to_owned(),
@@ -12472,6 +12494,8 @@ command = \"true\"
     #[test]
     fn plans_eval_jobs_for_matrix_steps_with_arch_routing_and_fan_in_limits() {
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -12647,6 +12671,7 @@ command = "echo publish"
             hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             id: 10,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
@@ -12667,12 +12692,15 @@ command = "echo publish"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
             inputs: std::collections::HashMap::new(),
         };
         let expanded_step = format!("matrix-echo/{host}/release");
         let job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 21,
             run_id: 10,
             name: expanded_step.clone(),
@@ -12775,6 +12803,7 @@ command = "echo publish"
             hold_bot_pull_requests: false,
         };
         let mut run = crate::proto::Run {
+            failure_cause: 0,
             id: 42,
             project_id: 1,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -12795,11 +12824,14 @@ command = "echo publish"
             pr_prior_human_push: None,
             activity: None,
             priority: i32::from(crate::proto::RunPriority::High),
+            priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
             public_id: Some("run-public-42".to_owned()),
             inputs: std::collections::HashMap::new(),
         };
         let mut job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 99,
             run_id: 42,
             name: "lint".to_owned(),
@@ -13136,6 +13168,7 @@ image = "alpine:3.21"
             cases
         {
             let run = crate::proto::Run {
+                failure_cause: 0,
                 id: 10,
                 project_id: 1,
                 trigger_event: i32::from(trigger),
@@ -13156,11 +13189,14 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: 20,
                 run_id: 10,
                 name: case_name.to_owned(),
@@ -13365,6 +13401,7 @@ image = "alpine:3.21"
                 hold_bot_pull_requests: false,
             };
             let run = crate::proto::Run {
+                failure_cause: 0,
                 id: run_id,
                 project_id: 1,
                 trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
@@ -13385,11 +13422,14 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::Low),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::BotSender),
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                failure_cause: 0,
+                failure_line: None,
                 id: job_id,
                 run_id,
                 name: "nix-eval".to_owned(),
@@ -13817,6 +13857,8 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
+                failure_cause: 0,
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
@@ -13845,6 +13887,8 @@ image = "alpine:3.21"
                 expected_size: None,
                 summary_markdown: None,
                 exit_code: None,
+                failure_cause: 0,
+                failure_line: None,
                 created_at: None,
                 started_at: None,
                 finished_at: None,
@@ -14595,6 +14639,8 @@ image = "alpine:3.21"
                 pr_prior_human_push: None,
                 activity: None,
                 priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
+                failure_cause: 0,
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
@@ -14623,6 +14669,8 @@ image = "alpine:3.21"
                 expected_size: None,
                 summary_markdown: None,
                 exit_code: None,
+                failure_cause: 0,
+                failure_line: None,
                 created_at: None,
                 started_at: None,
                 finished_at: None,

@@ -371,7 +371,9 @@ fn activity(
         count if count >= max => format!("Sentinel saw it in {max} sweeps or more."),
         count => format!("Sentinel saw it in {count} sweeps."),
     };
-    if *row.absent_sweeps > 0 {
+    if row.stopped {
+        text.push_str(" It stopped.");
+    } else if *row.absent_sweeps > 0 {
         text.push_str(" The newest sweep didn't see it.");
     }
     text.push_str(match (&known.investigation, &known.explanation) {

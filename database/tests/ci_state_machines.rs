@@ -1658,6 +1658,7 @@ fn declared_project(
         cache_name: None,
         cache_push_branches: database::types::ci::CachePushBranches::default(),
         hold_bot_pull_requests: false,
+        raise_pull_requests: false,
         enabled: true,
     })
 }
@@ -9128,6 +9129,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 &database::queries::ci_runs::JobCompletion::Incomplete {
                     summary_markdown: Some(summary_md.clone()),
                 },
+                None,
                 Some(&summary_json),
                 None,
                 None,
@@ -9150,6 +9152,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 &database::queries::ci_runs::JobCompletion::Incomplete {
                     summary_markdown: Some(summary_md.clone()),
                 },
+                None,
                 Some(&summary_json),
                 None,
                 None,
@@ -9807,6 +9810,13 @@ async fn a_pull_request_that_asks_for_the_deploy_label_and_secrets_fails_without
     assert_eq!(
         failure_summary(&ended.jobs[0]).unwrap(),
         "Step `steal` needs secrets, which a pull request run never gets."
+    );
+    assert_eq!(
+        ended.jobs.iter().map(|job| job.failure_cause).collect::<Vec<_>>(),
+        [
+            Some(database::types::FailureCause::Code),
+            Some(database::types::FailureCause::Dependency),
+        ]
     );
     assert_eq!(ended.jobs[1].lifecycle.state(), database::types::JobState::Cancelled);
     assert_eq!(
@@ -12027,7 +12037,7 @@ async fn send_budget_heartbeat(
                 None,
                 headroom.as_ref(),
                 if supports_budget_leasing {
-                    database::queries::ci_workers::WorkerBudgetReport::Supported
+                    database::queries::ci_workers::WorkerBudgetReport::Supported { limit: None }
                 } else {
                     database::queries::ci_workers::WorkerBudgetReport::Unsupported
                 },
@@ -12040,6 +12050,148 @@ async fn send_budget_heartbeat(
         return Err(format!("expected Recorded heartbeat outcome, got {outcome:?}").into());
     };
     Ok(worker)
+}
+
+async fn report_budget_limit(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    limit: Option<(u32, u32)>,
+) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
+    let hw = hardware()?;
+    let limit = limit
+        .map(|(cores, memory)| {
+            database::queries::ci_workers::WorkerBudgetLimit::try_from_raw(cores, memory)
+        })
+        .transpose()?;
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_workers::heartbeat_with_gate_and_budget(
+                connection,
+                worker_id,
+                hw,
+                capabilities(),
+                true,
+                None,
+                None,
+                None,
+                database::queries::ci_workers::WorkerBudgetReport::Supported { limit },
+                None,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) = outcome else {
+        return Err(format!("expected a recorded heartbeat, got {outcome:?}").into());
+    };
+    Ok(worker)
+}
+
+async fn schedule_worker(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate,
+) -> Result<Result<database::queries::ci_workers::Worker, String>, Box<dyn std::error::Error>> {
+    let patch = database::queries::ci_workers::WorkerUpdate { scheduling, ..Default::default() };
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(connection, worker_id, &patch).await
+        })
+        .await?;
+    match outcome {
+        database::queries::ci_workers::UpdateWorkerOutcome::Updated(worker) => Ok(Ok(worker)),
+        database::queries::ci_workers::UpdateWorkerOutcome::InvalidScheduling(reason) => {
+            Ok(Err(reason.into_owned()))
+        },
+        other => Err(format!("expected an update or a refusal, got {other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn a_budget_larger_than_the_node_can_spare_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", Vec::new(), 2).await?;
+    let budget = |cores, memory| {
+        database::queries::ci_workers::WorkerBudget::try_from_raw(cores, memory, None, None)
+    };
+    let set = |budget, enable| database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+        budget,
+        enable: Some(enable),
+    };
+    let enable = database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget;
+
+    let machine_mib = u32::try_from(*worker.hardware.memory_mib)?;
+    let refusal = schedule_worker(pool, worker.id, set(budget(1_000, machine_mib + 1)?, true))
+        .await?
+        .unwrap_err();
+    assert!(refusal.contains("of memory in this worker's machine"), "{refusal}");
+    schedule_worker(pool, worker.id, set(budget(12_000, 12_288)?, false)).await??;
+
+    let reported = report_budget_limit(pool, worker.id, Some((11_055, 9_391))).await?;
+    assert_eq!(reported.budget_limit.unwrap().memory_mib_u32(), 9_391);
+    assert_eq!(reported.scheduling.budget(), Some(budget(12_000, 12_288)?));
+    for (update, asked) in [
+        (enable, "12000m and 12288 MiB"),
+        (set(budget(11_055, 9_392)?, true), "11055m and 9392 MiB"),
+        (set(budget(11_056, 9_391)?, false), "11056m and 9391 MiB"),
+    ] {
+        let refusal = schedule_worker(pool, worker.id, update).await?.unwrap_err();
+        assert_eq!(
+            refusal,
+            format!(
+                "a budget of {asked} is larger than the 11055m and 9391 MiB that this worker's \
+                 node can spare"
+            )
+        );
+    }
+    let updated = schedule_worker(pool, worker.id, set(budget(11_055, 9_391)?, true)).await??;
+    assert!(updated.scheduling.is_budget_enabled());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_leases_by_fixed_slots_once_its_node_can_no_longer_spare_the_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", Vec::new(), 2).await?;
+    let budget =
+        database::queries::ci_workers::WorkerBudget::try_from_raw(6_000, 8_192, Some(4), None)?;
+    let scheduling = database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+        budget,
+        enable: Some(true),
+    };
+    schedule_worker(pool, worker.id, scheduling).await??;
+
+    let same = report_budget_limit(pool, worker.id, Some((6_000, 8_192))).await?;
+    assert!(same.scheduling.is_budget_enabled(), "a budget as large as the limit fits");
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let over = client
+        .execute("UPDATE workers SET budget_limit_memory_mib = 8191 WHERE id = $1", &[&*worker.id])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        over.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+        Some("workers_budget_within_limit")
+    );
+
+    let shrunk = report_budget_limit(pool, worker.id, Some((6_000, 8_191))).await?;
+    assert_eq!(
+        *shrunk.scheduling,
+        database::queries::ci_workers::WorkerScheduling::FixedSlots { saved_budget: Some(budget) }
+    );
+    let grown = report_budget_limit(pool, worker.id, Some((6_000, 8_192))).await?;
+    assert!(!grown.scheduling.is_budget_enabled(), "only an operator turns the budget on again");
+    let enable = database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget;
+    assert!(schedule_worker(pool, worker.id, enable).await??.scheduling.is_budget_enabled());
+    let undeclared = report_budget_limit(pool, worker.id, None).await?;
+    assert_eq!(undeclared.budget_limit, None);
+    assert!(undeclared.scheduling.is_budget_enabled());
+    Ok(())
 }
 
 async fn seed_default_branch_job_size(
@@ -13057,13 +13209,11 @@ async fn budget_leasing_memory_floor_and_hard_reservation_block_batch_jobs()
     Ok(())
 }
 
-async fn project_that_holds_bots(
+async fn reconcile_projects(
     pool: &database::Pool,
-    hold: bool,
-) -> Result<database::types::ProjectId, Box<dyn std::error::Error>> {
-    let mut declared = declared_project("holds-bots", "lorenzolfm", "holds-bots", 560)?;
-    declared.hold_bot_pull_requests = hold;
-    let declared = database::queries::ci_projects::DeclaredProjects::try_new(vec![declared])
+    declared: Vec<database::queries::ci_projects::DeclaredProject>,
+) -> Result<Vec<database::queries::ci_projects::Project>, Box<dyn std::error::Error>> {
+    let declared = database::queries::ci_projects::DeclaredProjects::try_new(declared)
         .map_err(|error| format!("{error:?}"))?;
     let outcome = pool
         .write(async |connection| {
@@ -13076,6 +13226,17 @@ async fn project_that_holds_bots(
     else {
         return Err(format!("expected Reconciled, got {outcome:?}").into());
     };
+    assert_eq!(upserted.len(), declared.as_slice().len());
+    Ok(upserted)
+}
+
+async fn project_that_holds_bots(
+    pool: &database::Pool,
+    hold: bool,
+) -> Result<database::types::ProjectId, Box<dyn std::error::Error>> {
+    let mut declared = declared_project("holds-bots", "lorenzolfm", "holds-bots", 560)?;
+    declared.hold_bot_pull_requests = hold;
+    let upserted = reconcile_projects(pool, vec![declared]).await?;
     assert_eq!(upserted[0].hold_bot_pull_requests, hold);
     Ok(upserted[0].id)
 }
@@ -13262,6 +13423,356 @@ async fn a_run_waits_while_its_jobs_are_queued_and_its_times_add_up_to_wall_time
     assert_eq!(activity.waiting, seconds(10 + 40 + 100));
     assert_eq!(activity.running, seconds(20 + 80 + 200));
     assert_eq!(activity.waiting + activity.running, finished_at - finished.created_at);
+    Ok(())
+}
+
+struct RaisedProjects {
+    raised: database::types::ProjectId,
+    normal: database::types::ProjectId,
+    raised_shadow: database::types::ProjectId,
+}
+
+async fn raised_projects(
+    pool: &database::Pool,
+) -> Result<RaisedProjects, Box<dyn std::error::Error>> {
+    let mut raised = declared_project("homelab", "lorenzolfm", "homelab", 682)?;
+    raised.raise_pull_requests = true;
+    raised.hold_bot_pull_requests = true;
+    let normal = declared_project("elo", "lorenzolfm", "elo", 683)?;
+    let mut raised_shadow = declared_project("lune", "lorenzolfm", "lune", 684)?;
+    raised_shadow.raise_pull_requests = true;
+    raised_shadow.mode = database::types::ProjectMode::Shadow;
+    let upserted = reconcile_projects(pool, vec![raised, normal, raised_shadow]).await?;
+    let [raised, normal, raised_shadow] = <[_; 3]>::try_from(upserted)
+        .map_err(|projects| format!("expected three projects, got {projects:?}"))?
+        .map(|project| project.id);
+    Ok(RaisedProjects { raised, normal, raised_shadow })
+}
+
+async fn push_to_pull_request(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    number: i32,
+    sender_is_bot: bool,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    create_triggered_run_as(
+        pool,
+        project_id,
+        pull_request_by(number, sender_is_bot)?,
+        &format!("refs/pull/{number}/head"),
+        usize::try_from(number)?,
+        if sender_is_bot { "example-bot[bot]" } else { "lorenzolfm" },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_persons_pull_request_in_a_raised_project_goes_before_an_older_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let projects = raised_projects(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let shadow = push_to_pull_request(pool, projects.raised_shadow, 1, false).await?;
+    setup.advance(std::time::Duration::from_secs(60));
+    let normal = push_to_pull_request(pool, projects.normal, 2, false).await?;
+    setup.advance(std::time::Duration::from_secs(60));
+    let raised = push_to_pull_request(pool, projects.raised, 3, false).await?;
+
+    for (run, priority, reason) in [
+        (
+            &shadow,
+            database::types::ci::RunPriority::Normal,
+            database::types::ci::RunPriorityReason::HumanSender,
+        ),
+        (
+            &normal,
+            database::types::ci::RunPriority::Normal,
+            database::types::ci::RunPriorityReason::HumanSender,
+        ),
+        (
+            &raised,
+            database::types::ci::RunPriority::High,
+            database::types::ci::RunPriorityReason::ProjectSetting,
+        ),
+    ] {
+        assert_eq!((run.run.priority, run.run.priority_reason()), (priority, reason));
+    }
+    for expected in [&raised, &normal, &shadow] {
+        assert_eq!(lease_ready_job(pool, worker.id, ttl).await?.run.id, expected.run.id);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_raised_project_raises_only_the_runs_that_a_person_started()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let raised = raised_projects(pool).await?.raised;
+    let decided =
+        |run: &database::queries::ci_runs::RunRecord| (run.priority, run.priority_reason());
+    let by_project = (
+        database::types::ci::RunPriority::High,
+        database::types::ci::RunPriorityReason::ProjectSetting,
+    );
+
+    let bot = push_to_pull_request(pool, raised, 1, true).await?;
+    assert_eq!(bot.run.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
+    assert_eq!(
+        decided(&bot.run),
+        (database::types::ci::RunPriority::Low, database::types::ci::RunPriorityReason::BotSender)
+    );
+    let released = release(pool, bot.run.id).await?.ok_or("the run was held")?;
+    assert_eq!(decided(&released.run), by_project);
+
+    let person = push_to_pull_request(pool, raised, 2, false).await?;
+    assert_eq!(decided(&person.run), by_project);
+    let bot_after_person = create_triggered_run_as(
+        pool,
+        raised,
+        pull_request_by(2, true)?,
+        "refs/pull/2/head",
+        3,
+        "example-bot[bot]",
+    )
+    .await?;
+    assert_eq!(decided(&bot_after_person.run), by_project);
+
+    let schedule = database::queries::ci_runs::RunTrigger::Schedule { base_sha: None };
+    let manual = database::queries::ci_runs::RunTrigger::Manual {
+        base_sha: None,
+        inputs: database::types::ci::RunInputs::empty(),
+    };
+    for (seed, trigger, actor, expected) in [
+        (
+            4,
+            schedule,
+            "example-bot[bot]",
+            (
+                database::types::ci::RunPriority::Low,
+                database::types::ci::RunPriorityReason::BotActor,
+            ),
+        ),
+        (
+            5,
+            manual,
+            "lorenzolfm",
+            (
+                database::types::ci::RunPriority::Normal,
+                database::types::ci::RunPriorityReason::Default,
+            ),
+        ),
+        (
+            6,
+            push_trigger(),
+            "lorenzolfm",
+            (database::types::ci::RunPriority::High, database::types::ci::RunPriorityReason::Push),
+        ),
+    ] {
+        let run =
+            create_triggered_run_as(pool, raised, trigger, "refs/heads/main", seed, actor).await?;
+        assert_eq!(decided(&run.run), expected, "{actor}");
+    }
+    Ok(())
+}
+
+async fn cancel_and_rerun(
+    pool: &database::Pool,
+    run_id: database::types::RunId,
+) -> Result<database::queries::ci_runs::RunRecord, Box<dyn std::error::Error>> {
+    let cancelled = pool
+        .write(async |connection| {
+            let reason = database::types::RunCancelReason::UserRequested;
+            database::queries::ci_runs::cancel_run(connection, run_id, reason).await
+        })
+        .await?;
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+    let rerun = pool
+        .write(async |connection| {
+            let mode = database::queries::ci_runs::RerunRunMode::All;
+            database::queries::ci_runs::rerun_run(connection, run_id, mode).await
+        })
+        .await?;
+    let database::queries::ci_runs::RerunRunOutcome::Requeued(rerun) = rerun else {
+        return Err(format!("expected Requeued, got {rerun:?}").into());
+    };
+    assert_eq!(rerun.run.lifecycle, database::queries::ci_runs::RunLifecycle::Pending);
+    Ok(rerun.run)
+}
+
+#[tokio::test]
+async fn the_setting_decides_when_a_person_starts_a_held_run_and_a_rerun_keeps_the_priority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let declare = async |raise| -> Result<_, Box<dyn std::error::Error>> {
+        let mut declared = declared_project("homelab", "lorenzolfm", "homelab", 682)?;
+        declared.hold_bot_pull_requests = true;
+        declared.raise_pull_requests = raise;
+        Ok(reconcile_projects(pool, vec![declared]).await?[0].id)
+    };
+    let priority_when = |raised| {
+        if raised {
+            database::types::ci::RunPriority::High
+        } else {
+            database::types::ci::RunPriority::Normal
+        }
+    };
+
+    for (number, raised) in [(1, true), (2, false)] {
+        let project = declare(raised).await?;
+        let held = push_to_pull_request(pool, project, number, true).await?.run.id;
+        setup.advance(std::time::Duration::from_secs(1));
+        let released = release(pool, held).await?.ok_or("the run was held")?;
+        assert_eq!(released.run.priority, priority_when(raised));
+
+        declare(!raised).await?;
+        setup.advance(std::time::Duration::from_secs(1));
+        let rerun = cancel_and_rerun(pool, held).await?;
+        assert_eq!(rerun.priority, priority_when(raised), "the rerun of run {number}");
+    }
+
+    for (number, raised) in [(3, true), (4, false)] {
+        let project = declare(!raised).await?;
+        let held = push_to_pull_request(pool, project, number, true).await?.run;
+        assert_eq!(held.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
+        setup.advance(std::time::Duration::from_secs(1));
+        declare(raised).await?;
+        let started = cancel_and_rerun(pool, held.id).await?;
+        assert_eq!(started.priority, priority_when(raised), "the first start of run {number}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_steady_stream_of_raised_runs_leaves_every_aged_job_its_bounded_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let projects = raised_projects(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "single-slot", vec!["nix".into()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let mut aged = Vec::new();
+    for number in 1..=3 {
+        aged.push(push_to_pull_request(pool, projects.normal, number, false).await?.run.id);
+        setup.advance(std::time::Duration::from_secs(1));
+    }
+    setup.advance(std::time::Duration::from_secs(3_601));
+
+    let active_leases_max = 1;
+    let leases_max = aged.len() * (2 * active_leases_max + 1);
+    let mut leased_after = Vec::new();
+    for (number, lease) in (100..).zip(1..=leases_max) {
+        push_to_pull_request(pool, projects.raised, number, false).await?;
+        push_to_pull_request(pool, projects.raised, number + 1_000, false).await?;
+        let leased = lease_ready_job(pool, worker.id, ttl).await?;
+        if leased.run.project_id == projects.normal {
+            assert_eq!(leased.run.id, aged[leased_after.len()]);
+            leased_after.push(lease);
+        }
+        succeed_leased_job(pool, worker.id, leased.job.id, leased.lease_id, ttl).await?;
+        setup.advance(std::time::Duration::from_secs(30));
+    }
+    assert_eq!(leased_after.len(), aged.len(), "{leased_after:?} within {leases_max} leases");
+    for (older, lease) in leased_after.iter().enumerate() {
+        assert!(*lease <= (older + 1) * (2 * active_leases_max + 1), "{leased_after:?}");
+    }
+    Ok(())
+}
+
+struct RootedStream<'a> {
+    pool: &'a database::Pool,
+    project_id: database::types::ProjectId,
+    worker_id: database::types::WorkerId,
+    ttl: database::queries::ci_runs::LeaseTtl,
+}
+
+impl RootedStream<'_> {
+    async fn queue(
+        &self,
+        number: i32,
+    ) -> Result<database::types::RunId, Box<dyn std::error::Error>> {
+        let webhook = NixEvalWebhook::PullRequest {
+            number: database::types::PositiveInteger::try_from(number)?,
+            sender_is_bot: false,
+            actor: "lorenzolfm",
+        };
+        let sha_seed = usize::try_from(number)?;
+        Ok(create_nix_eval_run(self.pool, self.project_id, webhook, sha_seed).await?.run.id)
+    }
+
+    async fn evaluate(&self) -> Result<Option<database::types::RunId>, Box<dyn std::error::Error>> {
+        let lane = database::queries::ci_runs::LeaseRequestLane::NixEval;
+        let eval = match lease_in_lane(self.pool, self.worker_id, self.ttl, lane).await? {
+            database::queries::ci_runs::LeaseJobOutcome::Leased(eval) => eval,
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob => return Ok(None),
+            other => return Err(format!("expected an evaluation or none, got {other:?}").into()),
+        };
+        let (worker_id, ttl) = (self.worker_id, self.ttl);
+        let renewed = self
+            .pool
+            .write(async |connection| {
+                let (job_id, lease_id) = (eval.job.id, eval.lease_id);
+                database::queries::ci_runs::renew_lease(
+                    connection, worker_id, job_id, lease_id, ttl, true,
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+        let build = job_spec("build", database::types::JobKind::NixBuild, vec![], 1)?;
+        report_eval_builds(self.pool, self.worker_id, &eval, &[build]).await?;
+        succeed_leased_job(self.pool, self.worker_id, eval.job.id, eval.lease_id, self.ttl).await?;
+        Ok(Some(eval.run.id))
+    }
+
+    async fn free_one_root(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let lane = database::queries::ci_runs::LeaseRequestLane::Build;
+        let leased = lease_in_lane(self.pool, self.worker_id, self.ttl, lane).await?;
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(build) = leased else {
+            return Err(format!("expected a build, got {leased:?}").into());
+        };
+        succeed_leased_job(self.pool, self.worker_id, build.job.id, build.lease_id, self.ttl).await
+    }
+}
+
+#[tokio::test]
+async fn raised_runs_share_the_normal_root_limit_so_an_aged_evaluation_gets_its_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let projects = raised_projects(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "rooted", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_hours(1))?;
+    let stream = RootedStream { pool, project_id: projects.raised, worker_id: worker.id, ttl };
+    let normal_max = i32::try_from(database::queries::ci_runs::NIX_ROOTED_RUNS_NORMAL_MAX)?;
+
+    for number in 1..=normal_max {
+        let run_id = stream.queue(number).await?;
+        assert_eq!(stream.evaluate().await?, Some(run_id));
+    }
+    let waiting = RootedStream { project_id: projects.normal, ..stream }.queue(1_000).await?;
+    setup.advance(std::time::Duration::from_secs(3_601));
+    let next_raised = stream.queue(2_000).await?;
+    assert_eq!(stream.evaluate().await?, None, "raised runs took a root reserved for pushes");
+
+    let push = NixEvalWebhook::Push { branch: "main", actor: "lorenzolfm" };
+    let push = create_nix_eval_run(pool, projects.normal, push, 3_000).await?.run.id;
+    assert_eq!(stream.evaluate().await?, Some(push));
+    stream.free_one_root().await?;
+
+    let leases_max = 3;
+    let mut evaluated = Vec::new();
+    for number in 1..=leases_max {
+        stream.queue(2_000 + number).await?;
+        stream.free_one_root().await?;
+        evaluated.push(stream.evaluate().await?.ok_or("a root is free")?);
+    }
+    assert!(evaluated.contains(&waiting), "{waiting:?} not in {evaluated:?}");
+    assert!(evaluated.contains(&next_raised), "{next_raised:?} not in {evaluated:?}");
     Ok(())
 }
 

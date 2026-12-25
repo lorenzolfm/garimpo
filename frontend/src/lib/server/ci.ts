@@ -1,4 +1,5 @@
 import * as env from "$app/env/private";
+import type { FailureCauseName, FailureTrendDayView, FailureTrendRunsName } from "$lib/failures";
 import type { InsightSignalKindName, ListedInsightView } from "$lib/insights";
 import type {
   CacheMachineInventoryView,
@@ -54,6 +55,7 @@ import type {
 } from "$lib/webhooks";
 import {
   DispatchInputType,
+  FailureTrendRuns,
   type DispatchInputSpec,
   type GetProjectPerformanceResponse,
   type GetRunResponse,
@@ -62,6 +64,7 @@ import {
   type ListUndeclaredReposResponse,
   type RegisteredCacheMachine,
 } from "$lib/proto/garimpo/v1/control";
+import type { FailureTrendDay } from "$lib/proto/garimpo/v1/control";
 import type {
   Insight,
   InsightMetricInput,
@@ -79,6 +82,7 @@ import type {
   Worker,
 } from "$lib/proto/garimpo/v1/types";
 import {
+  FailureCause,
   AnnotationStyle,
   InsightMetric,
   InsightSignalKind,
@@ -90,6 +94,7 @@ import {
   NotificationDeliveryStatus,
   RunCancelReason,
   RunPriority,
+  RunPriorityReason,
   RunSender,
   RunState,
   RunTriggerEvent,
@@ -164,6 +169,31 @@ function runPriority(priority: RunPriority): RunView["priority"] {
   }
 }
 
+function runPriorityReason(reason: RunPriorityReason): RunView["priorityReason"] {
+  switch (reason) {
+    case RunPriorityReason.PUSH:
+      return "push";
+    case RunPriorityReason.PROJECT_SETTING:
+      return "project_setting";
+    case RunPriorityReason.HUMAN_SENDER:
+      return "human_sender";
+    case RunPriorityReason.EARLIER_HUMAN_PUSH:
+      return "earlier_human_push";
+    case RunPriorityReason.BOT_SENDER:
+      return "bot_sender";
+    case RunPriorityReason.STARTED_BY_PERSON:
+      return "started_by_person";
+    case RunPriorityReason.SENDER_TYPE_UNAVAILABLE:
+      return "sender_type_unavailable";
+    case RunPriorityReason.BOT_ACTOR:
+      return "bot_actor";
+    case RunPriorityReason.DEFAULT:
+      return "default";
+    default:
+      return null;
+  }
+}
+
 function durationSeconds(duration: Duration | undefined): number {
   return duration === undefined ? 0 : Number(duration.seconds) + duration.nanos / 1e9;
 }
@@ -189,6 +219,29 @@ function runSenderName(sender: RunSender): "person" | "bot" {
   }
 }
 
+function failureCauseName(cause: FailureCause): FailureCauseName | null {
+  switch (cause) {
+    case FailureCause.UNSPECIFIED:
+      return null;
+    case FailureCause.CODE:
+      return "code";
+    case FailureCause.DEPLOY:
+      return "deploy";
+    case FailureCause.INFRASTRUCTURE:
+      return "infrastructure";
+    case FailureCause.NETWORK:
+      return "network";
+    case FailureCause.TIMEOUT:
+      return "timeout";
+    case FailureCause.UNKNOWN:
+      return "unknown";
+    case FailureCause.DEPENDENCY:
+      return "dependency";
+    default:
+      throw new InvalidResponseError(`Unknown FailureCause: ${String(cause)}`);
+  }
+}
+
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
@@ -199,11 +252,12 @@ export function runView(run: Run): RunView {
     headSha: run.headSha,
     actor: run.actor,
     priority: runPriority(run.priority),
+    priorityReason: runPriorityReason(run.priorityReason),
     prSenderIsBot: run.prSenderIsBot,
-    prPriorHumanPush: run.prPriorHumanPush,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
+    failureCause: failureCauseName(run.failureCause),
     supersededByRunId:
       run.supersededByRunId === undefined ? null : run.supersededByRunId.toString(),
     createdAt: iso(run.createdAt),
@@ -310,6 +364,8 @@ export function jobView(job: Job): JobView {
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
     networkFailure: job.networkFailure,
+    failureCause: failureCauseName(job.failureCause),
+    failureLine: job.failureLine ?? null,
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),
@@ -921,6 +977,13 @@ export function workerView(worker: Worker): WorkerView {
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
     ownerBudget: ownerBudgetName(worker.ownerBudget),
+    budgetLimit:
+      worker.budgetLimit === undefined
+        ? null
+        : {
+            coresMillicores: worker.budgetLimit.coresMillicores,
+            memoryMib: worker.budgetLimit.memoryMib,
+          },
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
@@ -1273,6 +1336,43 @@ export async function getProjectPerformance(
     windowDays,
   });
   return projectPerformanceView(response);
+}
+
+function failureTrendRuns(runs: FailureTrendRunsName): FailureTrendRuns {
+  switch (runs) {
+    case "all":
+      return FailureTrendRuns.ALL;
+    case "main":
+      return FailureTrendRuns.DEFAULT_BRANCH;
+    case "pull_requests":
+      return FailureTrendRuns.PULL_REQUESTS;
+  }
+}
+
+function failureTrendDay(day: FailureTrendDay): FailureTrendDayView {
+  const failedRuns: FailureTrendDayView["failedRuns"] = {};
+  for (const { cause, runs } of day.failedRuns) {
+    const name = failureCauseName(cause);
+    if (name === null) {
+      throw new InvalidResponseError("GetFailureTrend returned failed runs without a cause.");
+    }
+    failedRuns[name] = runs;
+  }
+  return { date: day.date, finishedRuns: day.finishedRuns, failedRuns };
+}
+
+export async function getFailureTrend(
+  projectId: bigint | undefined,
+  runs: FailureTrendRunsName,
+  windowDays: number,
+): Promise<FailureTrendDayView[]> {
+  const client = control();
+  const response = await unary(client, client.getFailureTrend, {
+    projectId,
+    runs: failureTrendRuns(runs),
+    windowDays,
+  });
+  return response.days.map(failureTrendDay);
 }
 
 function insightMetricInput(metric: InsightMetricName): InsightMetricInput {

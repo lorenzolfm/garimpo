@@ -332,6 +332,7 @@ describe("shadow mode on runs and projectSummaries", () => {
               projectId: "1",
               trigger: "push",
               priority: "high",
+              priorityReason: "push",
               refName: "refs/heads/main",
               headSha: "1111111111111111111111111111111111111111",
               actor: "lorenzolfm",
@@ -346,6 +347,7 @@ describe("shadow mode on runs and projectSummaries", () => {
               projectId: "2",
               trigger: "pull_request",
               priority: "normal",
+              priorityReason: "human_sender",
               refName: "refs/heads/trunk",
               headSha: "2222222222222222222222222222222222222222",
               actor: "lorenzolfm",
@@ -2946,6 +2948,7 @@ describe("machines page", () => {
                 memoryFloorMib: 2048,
               },
               supportsBudgetLeasing: true,
+              budgetLimit: { coresMillicores: 13000, memoryMib: 13312 },
               os: "linux",
               arch: "x86_64",
               cpuCores: 8,
@@ -2967,6 +2970,7 @@ describe("machines page", () => {
       body,
       /Budget leasing active: up to 12\.0 cores, 12\.0 GiB memory, max 8 jobs, 2\.0 GiB floor/,
     );
+    assert.match(body, /Largest budget its node can spare: 13\.0 cores, 13\.0 GiB memory/);
     assert.match(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Switch homelab-2 to fixed slots/);
   });
@@ -2990,6 +2994,10 @@ describe("machines page", () => {
     assert.equal(
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
       `Budget leasing active: ${summary}`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, supportsBudgetLeasing: false }),
+      `Fixed slots, because this worker can't lease by budget (${summary})`,
     );
   });
 

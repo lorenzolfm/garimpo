@@ -94,6 +94,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
 | `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
+| `[defaults]` | `pull_request_priority` | No | `"normal"` | Default for `pull_request_priority` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -107,6 +108,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
+| `[[projects]]` | `pull_request_priority` | No | `[defaults]` | `"high"` or `"normal"`. Priority of the pull request runs that people start. See [below](#raise-the-priority-of-pull-requests). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -152,6 +154,36 @@ garimpo ignores any other comment, and edits. A newer push from a bot supersedes
 each pull request has at most one. Turning the setting on also holds the pending bot runs of the
 project. Runs that have started continue. Turning it off doesn't start held runs: start them as
 above, or push again.
+
+### Raise the Priority of Pull Requests
+
+With `pull_request_priority = "high"`, the pull request runs that people start in the project get
+`high` priority, the same as pushes. Use it for a project with short checks that unblock other work.
+
+```toml
+[[projects]]
+repo = "lorenzolfm/homelab"
+pull_request_priority = "high"
+```
+
+- It raises each pull request run that would get `normal` priority: a person's push, a bot's push to
+  a pull request that a person has pushed to, and a held run that a person started.
+- Pull requests that only bots have pushed to, scheduled runs, manual runs and pushes keep their
+  priority. A shadow project's runs do too, even when the key is in `[defaults]`.
+- It applies to runs created, or started from held, after the server reads the new file. Other runs
+  keep the priority they have, also when they run again.
+- The run page says `high priority (project setting)`. In the API and in the MCP tools,
+  `priority_reason` is `project_setting`.
+- Jobs of other projects that have waited for more than an hour still get their turn. See
+  [Lease Order](design/002-slots-and-runs.md#lease-order).
+
+The first server version that accepts this key is the merge of
+[#722](https://github.com/lorenzolfm/garimpo/pull/722). An older server refuses to start on
+a key that it doesn't know. Deploy that version first, and add the key to homelab after.
+
+An older server can't read a run that was raised either. Before you roll back to one, remove the key
+and revert the migration `2026-12-25-060000-0000_pull_request_priority`, which sets those runs to
+`normal`.
 
 ---
 
@@ -412,14 +444,16 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
    move, together. The worker and the analyst move only when their inputs changed since the commit
    homelab pins for them. Homelab's `image_deploy.py` mirrors the worker pin from
-   `apps/garimpo/worker.yaml` to the observer in `apps/github-runner/app.yaml` in the same commit.
-   The observer must match the worker's commit and digest whenever present.
+   `apps/garimpo/worker.yaml` to the observer in `apps/garimpo/nix-daemon.yaml` in the same commit
+   (`apps/github-runner/app.yaml` until lorenzolfm/homelab#2158). The observer must match the
+   worker's commit and digest whenever present.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
 4. Uploads the packages `garimpo`, `web` and `garimpo-worker` to the
    [public cache](#the-public-cache). If that fails, it says so in its log and deploys anyway.
-5. Reads homelab again, opens the pull request and waits for its merge.
+5. Reads homelab again and has `image_deploy.py` push the pins to homelab's `main`. If `main` refuses
+   the push, that script merges a pull request instead.
 6. Reads homelab once more. If an older deploy landed on top, it deploys once more.
 
 | homelab pins | The step |
@@ -433,8 +467,9 @@ If the pins disagree, make them agree in homelab, then rerun the step. It also f
 request if a secret is missing or an image upload fails.
 
 The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only), `HOMELAB_REPO_TOKEN`
-(Contents and Pull requests on homelab) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo`
-only), on the project's Secrets tab, for `refs/heads/main`.
+(Contents and Pull requests on homelab), `HOMELAB_DEPLOY_KEY` (homelab's write deploy key, which only
+`image_deploy.py` gets) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo` only), on the
+project's Secrets tab, for `refs/heads/main`.
 
 ### The deploy restarts garimpo
 

@@ -62,6 +62,7 @@ pub use self::domain_text::WorkerBuild;
 pub use self::enums::AnnotationStyle;
 pub use self::enums::ArtifactKind;
 pub use self::enums::CommitPusher;
+pub use self::enums::FailureCause;
 pub use self::enums::JobKind;
 pub use self::enums::JobLeaseLane;
 pub use self::enums::JobLogStream;

@@ -223,11 +223,12 @@ jobs:
           esac
           echo "newer=$newer" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy through a homelab pull request
+      - name: Deploy to homelab
         if: ${{ steps.compare.outputs.newer == 'true' }}
         working-directory: homelab
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          HOMELAB_DEPLOY_KEY: ${{ secrets.HOMELAB_DEPLOY_KEY }}
           SHA: ${{ github.sha }}
           DIGEST: ${{ steps.digest.outputs.digest }}
           GIT_TERMINAL_PROMPT: '0'

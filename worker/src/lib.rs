@@ -39,7 +39,9 @@ mod job;
 pub mod machines;
 pub mod network_fetch;
 pub mod nix_daemon;
+pub mod node;
 pub mod options;
+pub mod pressure;
 mod process;
 pub mod publish;
 pub mod resources;
@@ -144,6 +146,29 @@ options (run):
   --nix-daemon-observer <path>
                               Unix socket of observe-nix-daemon for cross-pod headroom and sizing
   --owner-active-cmd <path>   executable owner-activity probe (0 = active, 1 = away)
+  --budget-cores-millicores <m>
+                              cores for builds leased by size instead of by slot (when pairing)
+  --budget-memory-mib <mib>   memory for builds leased by size (when pairing)
+  --budget-max-jobs <n>       builds at once within the budget, 1..=32 (default: 8)
+  --budget-memory-floor-mib <mib>
+                              available memory below which no build starts (default: 2048)
+  --budget-limit-cores-millicores <m>
+                              the largest budget an operator can set: what the node can
+                              allocate minus the requests of the pods that run no builds
+  --budget-limit-memory-mib <mib>
+                              the same limit for memory
+  --pressure <signal>=<hold>:<shed>
+                              take no new job from <hold>, give jobs back from <shed>
+                              (repeatable): memory-available-mib, memory-stall-percent,
+                              io-stall-percent, cpu-stall-percent, load-percent (macOS),
+                              and disk-used-percent with --present-budget-*
+  --present-budget-cores-millicores <m>
+                              the budget while the owner uses this workstation (0 = no jobs)
+  --present-budget-memory-mib <mib>
+                              memory of that budget
+  --present-budget-max-jobs <n>
+                              builds at once within that budget
+  --pause-file <path>         stop every job while this file exists
   --step-cache-max-mib <mib>  max worker-local step cache size in MiB (default: 10240)
   --step-cache-idle-ttl-secs <n>
                               idle seconds before a step cache entry expires (default: 604800)

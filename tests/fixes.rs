@@ -725,6 +725,39 @@ title = "Errors"
     }
 
     #[tokio::test]
+    async fn a_closed_issue_does_not_prove_that_sentinel_stopped_seeing_its_finding() {
+        for (is_swept, expected) in [
+            (true, sentinel::check::Reading::Found(0.0)),
+            (
+                false,
+                sentinel::check::Reading::Unreadable(
+                    "Sentinel hasn't looked for it since the deploy".to_owned(),
+                ),
+            ),
+        ] {
+            let bench = Bench::start().await;
+            bench.watched().await;
+            bench.world.set(|seen| seen.errors = Some(1.0));
+            *bench.clock.lock().unwrap() += DAY + HOUR;
+            bench.sweep(false).await;
+            bench
+                .sql(if is_swept {
+                    "UPDATE sentinel_findings SET state = 'closed_completed', updated_at = $1"
+                } else {
+                    "UPDATE sentinel_findings SET state = 'closed_completed', updated_at = $1,
+                         absent_sweeps = 0"
+                })
+                .await;
+            bench.look().await;
+            let fix = bench.detail().await.fix.unwrap();
+            assert!(matches!(fix.rows[1].check.place, sentinel::check::Place::Ledger));
+            let (_, last) = fix.rows[1].readings.last().unwrap();
+            assert_eq!(last.reading, expected);
+            bench.end();
+        }
+    }
+
+    #[tokio::test]
     async fn a_deploy_that_never_comes_asks_a_person_and_ends_as_unknown() {
         let bench = Bench::start().await;
         bench.file().await;

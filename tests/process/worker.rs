@@ -58,7 +58,7 @@ pub(super) fn spawn_named_worker(
     tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
 ) {
     let options = garimpo_worker::options::RunOptions {
-        workstation: None,
+        role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),

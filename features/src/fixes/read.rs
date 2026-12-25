@@ -342,13 +342,7 @@ impl Reader<'_> {
                 let control = database::queries::sentinel::control(connection).await?;
                 let is_slow = row.kind != database::types::sentinel::SentinelProbeKind::Alert;
                 let swept = if is_slow { control.slow_swept_at } else { control.swept_at };
-                let is_tracked = matches!(
-                    row.state,
-                    database::types::sentinel::SentinelFindingState::Held
-                        | database::types::sentinel::SentinelFindingState::Open
-                        | database::types::sentinel::SentinelFindingState::Quiet
-                );
-                let is_covered = !is_tracked || *row.absent_sweeps > 0;
+                let is_covered = !row.state.counts_missed_sweeps() || *row.absent_sweeps > 0;
                 Ok(if swept.is_some_and(|swept| swept >= from) && is_covered {
                     found(0.0)
                 } else {

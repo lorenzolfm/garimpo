@@ -29,6 +29,8 @@ pub(super) struct PlacementJob {
     pub(super) project_id: crate::types::ProjectId,
     #[diesel(select_expression = crate::schema::runs::priority)]
     pub(super) priority: crate::types::ci::RunPriority,
+    #[diesel(select_expression = crate::schema::runs::trigger_event)]
+    pub(super) trigger_event: crate::types::RunTriggerEvent,
     pub(super) name: crate::types::JobName,
     pub(super) kind: crate::types::JobKind,
     pub(super) required_arch: crate::types::WorkerArch,
@@ -355,7 +357,10 @@ impl Seat {
             crate::types::JobLeaseLane::NixEval => {
                 self.evals_free > 0
                     && self.rooted_nix_runs
-                        < crate::queries::ci_runs::nix_rooted_runs_limit_sql(job.priority)
+                        < crate::queries::ci_runs::nix_rooted_runs_limit_sql(
+                            job.trigger_event,
+                            job.priority,
+                        )
             },
             crate::types::JobLeaseLane::CachedBuild => self.cached_builds_free > 0,
             crate::types::JobLeaseLane::Batch => false,
@@ -917,7 +922,7 @@ fn names(seats: &[&Seat]) -> String {
 }
 
 fn refusal(worker: &crate::queries::ci_workers::Worker, origin: &CommitOrigin) -> String {
-    let why = match &worker.code_rule {
+    let why = match &*worker.code_rule {
         crate::types::ci::CodeRule::AnyRun => unreachable!("any run is never refused"),
         crate::types::ci::CodeRule::PersonPushed => match origin.pusher {
             crate::types::CommitPusher::Bot => "a bot pushed it".to_owned(),

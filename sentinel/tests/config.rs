@@ -134,6 +134,8 @@ fn defaults_fill_in_what_a_minimal_file_leaves_out() {
         }
     );
     assert_eq!(policy.recurrence_after(), time::Duration::hours(24));
+    assert_eq!(policy.withdraw_after(), time::Duration::hours(1));
+    assert_eq!(policy.quiet_after(), time::Duration::hours(24));
     assert_eq!(policy.default_evidence(), sentinel::config::EvidencePolicy::Templates);
     assert!(policy.grafana_url().is_none());
     let probe = &config.alert_probes()[0];
@@ -461,6 +463,20 @@ fn recurrence_accepts_one_hour_and_refuses_zero() {
     assert_eq!(config.policy().recurrence_after(), time::Duration::hours(1));
     let input = with_policy("recurrence_after_hours = 0");
     assert!(out_of_bounds(&input, "sentinel.recurrence_after_hours", "0", "1", "720"));
+}
+
+#[test]
+fn a_suggestion_is_withdrawn_one_to_twenty_four_hours_after_its_finding_stops() {
+    for hours in [1, 24] {
+        let input = with_policy(&format!("withdraw_after_hours = {hours}"));
+        let config = sentinel::config::parse(&input).unwrap();
+        assert_eq!(config.policy().withdraw_after(), time::Duration::hours(hours));
+        assert_eq!(config.policy().quiet_after(), time::Duration::hours(24));
+    }
+    for hours in ["0", "25"] {
+        let input = with_policy(&format!("withdraw_after_hours = {hours}"));
+        assert!(out_of_bounds(&input, "sentinel.withdraw_after_hours", hours, "1", "24"));
+    }
 }
 
 #[test]
