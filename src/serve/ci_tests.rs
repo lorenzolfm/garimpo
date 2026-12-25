@@ -6148,7 +6148,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 }
 
 #[tokio::test]
-async fn watch_run_omits_annotations_and_list_run_annotations_serves_ordered_snapshot() {
+async fn watch_run_announces_the_annotations_version_that_list_run_annotations_serves() {
     let served = crate::testing::Served::start().await.unwrap();
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
@@ -6259,7 +6259,6 @@ async fn watch_run_omits_annotations_and_list_run_annotations_serves_ordered_sna
     let mut stream =
         control.watch_run(crate::proto::WatchRunRequest { run_id }).await.unwrap().into_inner();
     let first = stream.message().await.unwrap().unwrap();
-    assert_eq!(first.annotations, Vec::<crate::proto::RunAnnotation>::new());
     assert_eq!(first.run.unwrap().annotations_version, 0);
 
     let assignment = worker_client
@@ -6324,10 +6323,6 @@ async fn watch_run_omits_annotations_and_list_run_annotations_serves_ordered_sna
 
     let mut saw_terminal = false;
     while let Some(frame) = stream.message().await.unwrap() {
-        assert!(
-            frame.annotations.is_empty(),
-            "WatchRunResponse must never carry inline annotations",
-        );
         let run = frame.run.unwrap();
         if run.state == i32::from(crate::proto::RunState::Succeeded) {
             assert_eq!(run.annotations_version, 1);

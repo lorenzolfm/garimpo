@@ -5009,7 +5009,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     &first.earlier_attempts,
                 ),
                 job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
-                annotations: Vec::new(),
             };
             let watcher = watcher.into_active();
             if sender.send(Ok(first_response)).await.is_ok()
@@ -5039,7 +5038,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(
                                             &next.deploy_waits,
                                         ),
-                                        annotations: Vec::new(),
                                     };
                                     if sender.send(Ok(response)).await.is_err() {
                                         break;

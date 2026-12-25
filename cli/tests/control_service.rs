@@ -410,7 +410,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 None,
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -424,7 +423,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 Some(0),
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -440,7 +438,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 Some(1),
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -456,7 +453,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 None,
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -472,7 +468,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 None,
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );

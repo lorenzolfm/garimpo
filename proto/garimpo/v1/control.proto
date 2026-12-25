@@ -338,7 +338,8 @@ message WatchRunResponse {
   Run run = 1;
   repeated Job jobs = 2;
   repeated int64 job_ids_waiting_for_deploy_worker = 3;
-  repeated RunAnnotation annotations = 4;
+  reserved 4;
+  reserved "annotations";
 }
 
 message ListRunAnnotationsRequest {
