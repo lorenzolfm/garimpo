@@ -10,7 +10,6 @@
     StatusBadge,
     SurfaceCard,
     type DataTableColumns,
-    type StatusTone,
   } from "$lib/components/ui";
   import { formatDuration as formatRunDuration } from "$lib/runs";
   import {
@@ -32,7 +31,6 @@
     type ProjectScheduleOption,
     type ScheduleView,
     type SlotDetailView,
-    type SlotDisplayState,
     type SlotView,
   } from "$lib/schedule";
 
@@ -75,22 +73,6 @@
     { label: "Allocated time" },
     { label: "Resources" },
   ];
-
-  function slotDisplayStateTone(state: SlotDisplayState): StatusTone {
-    switch (state) {
-      case "booked":
-      case "missed":
-        return "warning";
-      case "running":
-        return "info";
-      case "done":
-        return "ok";
-      case "crashed":
-        return "error";
-      case "cancelled":
-        return "neutral";
-    }
-  }
 
   const slot = $derived(detail.slot);
   const schedule = $derived(detail.schedule);
@@ -172,12 +154,7 @@
         >
           {slot.projectSlug} · {batchKindLabel(slot.kind)}
         </h2>
-        <StatusBadge
-          tone={slotDisplayStateTone(displayState)}
-          label={visual.label}
-          size="sm"
-          live={false}
-        />
+        <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
         {#if slotShardLabel}
           <StatusBadge tone="neutral" label={slotShardLabel} size="sm" live={false} />
         {/if}
