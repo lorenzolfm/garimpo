@@ -1515,6 +1515,10 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
         public_id: Some(run.public_id.to_string()),
+        ci_schedule: run.trigger.ci_schedule().map(|schedule| crate::proto::RunCiSchedule {
+            name: schedule.name.as_deref().map(str::to_owned),
+            cron_expression: (*schedule.cron_expression).to_owned(),
+        }),
         inputs: run.trigger.inputs().map_or_default(|inputs| {
             inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
         }),
@@ -4649,6 +4653,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 crate::grpc::whole::public::trigger_run_request::Trigger::Schedule(schedule) => {
                     database::queries::ci_runs::RunTrigger::Schedule {
                         base_sha: parse_opt_sha(schedule.base_sha)?,
+                        ci_schedule: None,
                     }
                 },
             };

@@ -149,9 +149,11 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         kind: ToolKind::ListSchedules,
         name: "list_schedules",
-        summary: "List recurring fuzz/mutation schedules and upcoming agenda slots, optionally \
-                  filtered by project (slug or public_id) and capacity_unit. Bounded to 50 \
-                  schedules and 50 slots per call.",
+        summary: "List recurring fuzz/mutation schedules, upcoming agenda slots, and the CI \
+                  schedules of each garimpo.toml with their next and last run, optionally \
+                  filtered by project (slug or public_id). With a capacity_unit it returns no CI \
+                  schedules, because they reserve no machine. Bounded to 50 schedules, 50 slots \
+                  and 50 CI schedules per call.",
     },
     ToolSpec {
         kind: ToolKind::ListFuzzTargetsAndRuns,
@@ -1328,13 +1330,37 @@ pub(crate) struct McpSlotOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpCiScheduleLastRunOutput {
+    pub(crate) run_id: i64,
+    pub(crate) run_public_id: String,
+    pub(crate) state: String,
+    pub(crate) scheduled_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpCiScheduleOutput {
+    pub(crate) public_id: String,
+    pub(crate) project_public_id: String,
+    pub(crate) project_slug: String,
+    pub(crate) name: Option<String>,
+    pub(crate) cron: String,
+    pub(crate) time_zone: String,
+    pub(crate) ref_name: String,
+    pub(crate) readiness: String,
+    pub(crate) next_run_at: Option<String>,
+    pub(crate) last_run: Option<McpCiScheduleLastRunOutput>,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct ListSchedulesOutput {
     pub(crate) schedules: Vec<McpScheduleOutput>,
     pub(crate) upcoming_slots: Vec<McpSlotOutput>,
+    pub(crate) ci_schedules: Vec<McpCiScheduleOutput>,
     pub(crate) window_start: String,
     pub(crate) window_end: String,
     pub(crate) schedules_truncated: bool,
     pub(crate) slots_truncated: bool,
+    pub(crate) ci_schedules_truncated: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1661,6 +1687,26 @@ fn map_schedule_row(
         last_run: last_run.map(map_schedule_last_run),
         created_at: format_timestamp(schedule.created_at),
         updated_at: format_timestamp(schedule.updated_at),
+    }
+}
+
+fn map_ci_schedule(view: features::ci_schedules::CiScheduleView) -> McpCiScheduleOutput {
+    McpCiScheduleOutput {
+        public_id: view.schedule.public_id.to_string(),
+        project_public_id: view.project_public_id.to_string(),
+        project_slug: view.project_slug.into_string(),
+        name: view.schedule.name.map(database::types::NonEmptyText::into_string),
+        cron: view.schedule.cron_expression.into_string(),
+        time_zone: view.schedule.time_zone.as_str().to_owned(),
+        ref_name: view.schedule.ref_name.as_str().to_owned(),
+        readiness: view.readiness.as_str().to_owned(),
+        next_run_at: view.next_run_at.map(format_timestamp),
+        last_run: view.last_run.map(|run| McpCiScheduleLastRunOutput {
+            run_id: *run.run_id,
+            run_public_id: run.run_public_id.to_string(),
+            state: run.state.as_str().to_owned(),
+            scheduled_at: format_timestamp(run.scheduled_at),
+        }),
     }
 }
 
@@ -2586,10 +2632,12 @@ async fn execute_json(
                 features::mcp::ListSchedulesOutcome::Listed {
                     schedules,
                     upcoming_slots,
+                    ci_schedules,
                     window_start,
                     window_end,
                     schedules_truncated,
                     slots_truncated,
+                    ci_schedules_truncated,
                 } => {
                     let output = ListSchedulesOutput {
                         schedules: schedules
@@ -2615,10 +2663,12 @@ async fn execute_json(
                                 )
                             })
                             .collect(),
+                        ci_schedules: ci_schedules.into_iter().map(map_ci_schedule).collect(),
                         window_start: format_timestamp(window_start),
                         window_end: format_timestamp(window_end),
                         schedules_truncated,
                         slots_truncated,
+                        ci_schedules_truncated,
                     };
                     Ok(serde_json::to_value(output).unwrap_or_else(|error| {
                         unreachable!("typed MCP output serializes: {error}")

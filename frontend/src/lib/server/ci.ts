@@ -282,6 +282,9 @@ export function runView(run: Run): RunView {
     priority: runPriority(run.priority),
     priorityReason: runPriorityReason(run.priorityReason),
     prSenderIsBot: run.prSenderIsBot,
+    ciSchedule: run.ciSchedule
+      ? { name: run.ciSchedule.name ?? null, cronExpression: run.ciSchedule.cronExpression }
+      : null,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),

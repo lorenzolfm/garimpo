@@ -42,6 +42,7 @@ fn defaults_apply_when_optional_sections_and_fields_are_omitted() {
     assert!(!config.triggers().on_tag());
     assert_eq!(config.triggers().tags(), Vec::<String>::new());
     assert!(!config.triggers().on_pull_request());
+    assert!(!config.triggers().on_draft_pull_request());
     assert_eq!(config.triggers().branches(), Vec::<String>::new());
     assert_eq!(config.fuzz_targets().len(), 1);
     assert_eq!(config.mutation_targets(), []);
@@ -59,13 +60,15 @@ fn defaults_apply_when_optional_sections_and_fields_are_omitted() {
 #[test]
 fn trigger_flags_and_stop_on_crash_false_round_trip() {
     let input = format!(
-        "{}\nstop_on_crash = false\n[triggers]\non_push = true\non_pull_request = true\n",
+        "{}\nstop_on_crash = false\n[triggers]\non_push = true\non_pull_request = true\n\
+         on_draft_pull_request = true\n",
         minimal_fuzz_config(),
     );
     let config = project_config::parse(&input).unwrap();
 
     assert!(config.triggers().on_push());
     assert!(config.triggers().on_pull_request());
+    assert!(config.triggers().on_draft_pull_request());
     assert!(!config.fuzz_targets()[0].stop_on_crash());
 }
 

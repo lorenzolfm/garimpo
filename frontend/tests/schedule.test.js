@@ -42,6 +42,11 @@ let slotDetailPanelComponent;
 let mockSchedules = [];
 /** @type {Array<any>} */
 let mockCiSchedules = [];
+/** @type {any[]} */
+let mockCiScheduleRuns = [];
+let failNextListCiScheduleRuns = false;
+/** @type {any} */
+let lastCiScheduleRunsRange = null;
 /** @type {Array<any>} */
 let mockSlots = [];
 /** @type {Map<string, { run: any; jobs: any[] }>} */
@@ -289,6 +294,14 @@ before(async () => {
         ? mockCiSchedules.filter((item) => item.projectPublicId === request.projectPublicId)
         : mockCiSchedules,
     }),
+    ListCiScheduleRuns: ({ request }) => {
+      lastCiScheduleRunsRange = request;
+      if (failNextListCiScheduleRuns) {
+        failNextListCiScheduleRuns = false;
+        throw Object.assign(new Error("backend unavailable"), { code: status.UNAVAILABLE });
+      }
+      return { schedules: mockCiScheduleRuns };
+    },
     ListSlots: () => ({ slots: mockSlots }),
     GetSlot: ({ request }) => {
       if (failNextGetSlotUnavailable) {
@@ -1742,6 +1755,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: null,
@@ -1854,6 +1869,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: null,
@@ -1962,6 +1979,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "homelab-1",
@@ -2172,6 +2191,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T08:00:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "m1",
@@ -2221,6 +2242,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T08:00:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "m1",
@@ -2757,6 +2780,217 @@ describe("schedule end-to-end HTTP flow", () => {
     } finally {
       mockCiSchedules = prev;
     }
+  });
+
+  const NIGHTLY_ID = "01950000-0000-7000-8000-000000000911";
+  const BLOCKED_ID = "01950000-0000-7000-8000-000000000912";
+
+  /** @param {Record<string, unknown>} overrides */
+  function ciSchedule(overrides) {
+    return {
+      publicId: NIGHTLY_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "batch-images",
+      cronExpression: "0 1 * * *",
+      refName: "refs/heads/main",
+      timeZone: "UTC",
+      readiness: 1,
+      createdAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+      updatedAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+      ...overrides,
+    };
+  }
+
+  /**
+   * @param {string} at
+   * @param {Record<string, unknown>} outcome
+   */
+  function occurrence(at, outcome) {
+    return { scheduledAt: protoTs(new Date(at)), outcome };
+  }
+
+  it("shows each CI schedule run on the week calendar and links past ones to the run", async () => {
+    const prevSchedules = mockCiSchedules;
+    const prevRuns = mockCiScheduleRuns;
+    const { name, cronExpression, refName, timeZone, projectSlug, projectPublicId } = ciSchedule(
+      {},
+    );
+    const nightly = { name, cronExpression, refName, timeZone, projectSlug, projectPublicId };
+    mockCiSchedules = [
+      ciSchedule({
+        lastRun: {
+          scheduledAt: protoTs(new Date("2026-12-15T01:00:00.000Z")),
+          runId: 4711n,
+          runPublicId: RUN_PUBLIC_ID,
+          state: 3,
+        },
+      }),
+      ciSchedule({
+        publicId: BLOCKED_ID,
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "garimpo",
+        name: "blocked-audit",
+        readiness: 3,
+      }),
+    ];
+    mockCiScheduleRuns = [
+      {
+        ...nightly,
+        ciSchedulePublicId: NIGHTLY_ID,
+        occurrences: {
+          oneofKind: "each",
+          each: {
+            occurrences: [
+              occurrence("2026-12-13T01:00:00.000Z", { oneofKind: "missed", missed: {} }),
+              occurrence("2026-12-14T01:00:00.000Z", { oneofKind: "missed", missed: {} }),
+              occurrence("2026-12-15T01:00:00.000Z", {
+                oneofKind: "started",
+                started: { runId: 4711n, runPublicId: RUN_PUBLIC_ID, state: 3 },
+              }),
+              occurrence("2026-12-16T01:00:00.000Z", { oneofKind: "skipped", skipped: 1 }),
+              occurrence("2026-12-17T01:00:00.000Z", { oneofKind: "upcoming", upcoming: {} }),
+            ],
+          },
+        },
+      },
+      {
+        ...nightly,
+        ciSchedulePublicId: BLOCKED_ID,
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "garimpo",
+        name: "blocked-audit",
+        occurrences: {
+          oneofKind: "each",
+          each: {
+            occurrences: [
+              occurrence("2026-12-18T23:30:00.000Z", { oneofKind: "upcoming", upcoming: {} }),
+            ],
+          },
+        },
+      },
+      {
+        ...nightly,
+        ciSchedulePublicId: undefined,
+        name: undefined,
+        cronExpression: "*/5 * * * *",
+        occurrences: {
+          oneofKind: "hourly",
+          hourly: {
+            hours: Array.from({ length: 9 * 24 }, (_, hour) => ({
+              startsAt: protoTs(new Date(Date.UTC(2026, 11, 13, hour))),
+              upcoming: hour < 96 ? 0 : 12,
+              started: hour < 96 ? 10 : 0,
+              skipped: hour < 96 ? 1 : 0,
+              missed: hour < 96 ? 1 : 0,
+            })),
+          },
+        },
+      },
+    ];
+    try {
+      const res = await fetch(`${origin}/schedule?week=2026-12-14`, {
+        headers: { cookie: COOKIE },
+      });
+      assert.equal(res.status, 200);
+      const markup = (await res.text()).split("<script>")[0];
+      assert.equal(lastCiScheduleRunsRange.rangeStart.seconds, 1_797_033_600n + 86_400n);
+      assert.equal(
+        lastCiScheduleRunsRange.rangeEnd.seconds - lastCiScheduleRunsRange.rangeStart.seconds,
+        9n * 86_400n,
+      );
+
+      const desktopStart = markup.indexOf('data-ci-schedules="desktop"');
+      const phoneStart = markup.indexOf('aria-label="Weekly schedule by day"');
+      assert.ok(desktopStart > 0 && phoneStart > desktopStart);
+      for (const layout of [markup.slice(desktopStart, phoneStart), markup.slice(phoneStart)]) {
+        assert.equal(layout.match(/title="batch-images · elo · 0 1 \* \* \*/g)?.length, 4);
+        assert.match(layout, />\s*01:00\s*</);
+        assert.match(layout, />Missed</);
+        assert.match(layout, />Skipped: project disabled</);
+        assert.match(layout, />Upcoming</);
+        assert.match(layout, />Won't run: missing branch head</);
+        assert.match(
+          layout,
+          /href="\/runs\/4711"[^>]*aria-label="CI schedule batch-images, elo, 01:00 on [^"]*: Succ/,
+        );
+        assert.equal(layout.match(/title="\*\/5 \* \* \* \*/g)?.length, 7);
+        assert.match(layout, />240 started · 24 skipped · 24 missed</);
+        assert.match(layout, />288 upcoming</);
+      }
+      assert.equal(markup.match(/data-ci-marker=/g)?.length, 5);
+      assert.match(markup, /CI schedule, reserves no machine/);
+      assert.match(
+        markup,
+        /href="\/runs\/4711"[^>]*>(?:\s|<!--.*?-->)*<time datetime="2026-12-15T01:00:00.000Z"/,
+      );
+
+      const filtered = await fetch(`${origin}/schedule?week=2026-12-14&project=garimpo`, {
+        headers: { cookie: COOKIE },
+      });
+      const filteredMarkup = (await filtered.text()).split("<script>")[0];
+      assert.match(filteredMarkup, /title="blocked-audit · garimpo/);
+      assert.doesNotMatch(filteredMarkup, /title="batch-images/);
+    } finally {
+      mockCiSchedules = prevSchedules;
+      mockCiScheduleRuns = prevRuns;
+    }
+  });
+
+  it("keeps the calendar and its slots when the CI schedule runs do not load", async () => {
+    failNextListCiScheduleRuns = true;
+    const res = await fetch(`${origin}/schedule`, { headers: { cookie: COOKIE } });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /Could not load CI schedules for the calendar/);
+    assert.match(html, /aria-label="Weekly schedule by day"/);
+    assert.doesNotMatch(html, /data-ci-schedules="desktop"/);
+  });
+
+  it("says that a frequent CI schedule won't run while something blocks it", () => {
+    const counts = { upcoming: 276, started: 0, skipped: 12, missed: 0 };
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(counts, "ready"), {
+      label: "12 skipped · 276 upcoming",
+      tone: "warning",
+    });
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(counts, "missing_branch_head"), {
+      label: "12 skipped · 276 won't run: missing branch head",
+      tone: "error",
+    });
+    const past = { ...counts, upcoming: 0, missed: 3 };
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(past, "project_disabled"), {
+      label: "12 skipped · 3 missed",
+      tone: "missed",
+    });
+  });
+
+  it("puts a CI schedule run on the viewer's local day", () => {
+    /** @type {any} */
+    const nightly = {
+      schedulePublicId: NIGHTLY_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "batch-images",
+      cronExpression: "0 1 * * *",
+      branch: "main",
+      timeZone: "UTC",
+      runs: {
+        kind: "each",
+        occurrences: [
+          { scheduledAt: "2026-12-14T01:00:00.000Z", outcome: { kind: "missed" } },
+          { scheduledAt: "2026-12-21T01:00:00.000Z", outcome: { kind: "upcoming" } },
+        ],
+      },
+    };
+    /** @param {string} timeZone */
+    const placed = (timeZone) =>
+      Object.entries(
+        scheduleLib.groupCiScheduleRunsByDay([nightly], new Map(), "2026-12-14", timeZone),
+      ).flatMap(([dateKey, entries]) =>
+        entries.map((entry) => [dateKey, entry.kind === "run" && entry.minuteOfDay]),
+      );
+    assert.deepEqual(placed("UTC"), [["2026-12-14", 60]]);
+    assert.deepEqual(placed("America/Sao_Paulo"), [["2026-12-20", 22 * 60]]);
   });
 
   it("lists a CI schedule in a zone only the server knows and flags a missing app", async () => {

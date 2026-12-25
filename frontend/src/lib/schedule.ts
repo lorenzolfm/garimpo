@@ -1,13 +1,14 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
-import { workerArchLabel } from "$lib/labels";
+import { runStateLabel, workerArchLabel } from "$lib/labels";
 import {
   formatExactCores,
   workerStatusTone,
   type WorkerBatchLaneView,
   type WorkerStatusName,
 } from "$lib/machines";
+import { stateTone } from "$lib/runs";
 import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
@@ -177,6 +178,11 @@ export interface ScheduleView {
   lastRun: ScheduleLastRunView | null;
 }
 
+export interface CiScheduleLastRunView {
+  runId: string;
+  scheduledAt: string;
+}
+
 export interface CiScheduleView {
   publicId: string;
   projectPublicId: string;
@@ -188,6 +194,7 @@ export interface CiScheduleView {
   timeZone: string;
   nextRunAt: string | null;
   lastFiredAt: string | null;
+  lastRun: CiScheduleLastRunView | null;
   readiness: CiScheduleReadiness;
   createdAt: string | null;
   updatedAt: string | null;
@@ -222,14 +229,196 @@ export function ciScheduleReadinessTone(readiness: CiScheduleReadiness): StatusT
   }
 }
 
-export function filterCiSchedulesByProject(
-  schedules: readonly CiScheduleView[],
+export function filterCiSchedulesByProject<T extends { projectSlug: string }>(
+  schedules: readonly T[],
   projectSlug: string | null,
-): CiScheduleView[] {
+): T[] {
   if (!projectSlug) {
     return [...schedules];
   }
   return schedules.filter((schedule) => schedule.projectSlug === projectSlug);
+}
+
+export type CiScheduleSkipReason = Exclude<CiScheduleReadiness, "ready">;
+
+export type CiScheduleOutcomeView =
+  | { kind: "upcoming" }
+  | { kind: "started"; runId: string; state: RunStateName }
+  | { kind: "skipped"; reason: CiScheduleSkipReason }
+  | { kind: "missed" };
+
+export interface CiScheduleOccurrenceView {
+  scheduledAt: string;
+  outcome: CiScheduleOutcomeView;
+}
+
+export interface CiScheduleRunCounts {
+  upcoming: number;
+  started: number;
+  skipped: number;
+  missed: number;
+}
+
+export interface CiScheduleHourView extends CiScheduleRunCounts {
+  startsAt: string;
+}
+
+export interface CiScheduleRunsView {
+  schedulePublicId: string | null;
+  projectPublicId: string;
+  projectSlug: string;
+  name: string | null;
+  cronExpression: string;
+  branch: string;
+  timeZone: string;
+  runs:
+    | { kind: "each"; occurrences: CiScheduleOccurrenceView[] }
+    | { kind: "hourly"; hours: CiScheduleHourView[] };
+}
+
+interface CiCalendarEntryBase {
+  key: string;
+  label: string;
+  projectSlug: string;
+  cronExpression: string;
+  timeZone: string;
+  readiness: CiScheduleReadiness;
+}
+
+export interface CiCalendarRun extends CiCalendarEntryBase {
+  kind: "run";
+  minuteOfDay: number;
+  scheduledAt: string;
+  outcome: CiScheduleOutcomeView;
+}
+
+export interface CiCalendarFrequentRuns extends CiCalendarEntryBase {
+  kind: "frequent";
+  counts: CiScheduleRunCounts;
+}
+
+export type CiCalendarEntry = CiCalendarRun | CiCalendarFrequentRuns;
+
+function compareCiCalendarEntries(a: CiCalendarEntry, b: CiCalendarEntry): number {
+  if (a.kind === "run" && b.kind === "run") {
+    return Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) || a.key.localeCompare(b.key);
+  }
+  if (a.kind === b.kind) {
+    return a.key.localeCompare(b.key);
+  }
+  return a.kind === "run" ? -1 : 1;
+}
+
+export function groupCiScheduleRunsByDay(
+  schedules: readonly CiScheduleRunsView[],
+  readinessByPublicId: ReadonlyMap<string, CiScheduleReadiness>,
+  weekStartDateKey: string,
+  timeZone: string,
+): Record<string, CiCalendarEntry[]> {
+  const byDay: Record<string, CiCalendarEntry[]> = {};
+  for (const dateKey of weekDateKeys(weekStartDateKey)) {
+    byDay[dateKey] = [];
+  }
+  for (const schedule of schedules) {
+    const { projectSlug, cronExpression, branch } = schedule;
+    const base = {
+      label: schedule.name ?? cronExpression,
+      projectSlug,
+      cronExpression,
+      timeZone: schedule.timeZone,
+      readiness: readinessByPublicId.get(schedule.schedulePublicId ?? "") ?? "ready",
+    };
+    const scheduleKey = [projectSlug, cronExpression, branch, schedule.timeZone].join("|");
+    if (schedule.runs.kind === "each") {
+      for (const { scheduledAt, outcome } of schedule.runs.occurrences) {
+        const { dateKey, minuteOfDay } = getTimeZoneDateParts(new Date(scheduledAt), timeZone);
+        byDay[dateKey]?.push({
+          ...base,
+          kind: "run",
+          key: `${scheduleKey}|${scheduledAt}`,
+          minuteOfDay,
+          scheduledAt,
+          outcome,
+        });
+      }
+      continue;
+    }
+    const countsByDay = new Map<string, CiScheduleRunCounts>();
+    for (const hour of schedule.runs.hours) {
+      const dateKey = localDateKey(new Date(hour.startsAt), timeZone);
+      const counts = countsByDay.get(dateKey) ?? { upcoming: 0, started: 0, skipped: 0, missed: 0 };
+      counts.upcoming += hour.upcoming;
+      counts.started += hour.started;
+      counts.skipped += hour.skipped;
+      counts.missed += hour.missed;
+      countsByDay.set(dateKey, counts);
+    }
+    for (const [dateKey, counts] of countsByDay) {
+      byDay[dateKey]?.push({ ...base, kind: "frequent", key: scheduleKey, counts });
+    }
+  }
+  for (const entries of Object.values(byDay)) {
+    entries.sort(compareCiCalendarEntries);
+  }
+  return byDay;
+}
+
+export interface CiCalendarStatus {
+  label: string;
+  tone: StatusTone | "missed";
+}
+
+export function ciCalendarFrequentStatus(
+  counts: CiScheduleRunCounts,
+  readiness: CiScheduleReadiness,
+): CiCalendarStatus {
+  const isBlocked = readiness !== "ready" && counts.upcoming > 0;
+  const upcomingLabel = isBlocked
+    ? `won't run: ${ciScheduleReadinessLabel(readiness).toLowerCase()}`
+    : "upcoming";
+  const parts: Array<[number, string]> = [
+    [counts.started, "started"],
+    [counts.skipped, "skipped"],
+    [counts.missed, "missed"],
+    [counts.upcoming, upcomingLabel],
+  ];
+  const label = parts
+    .filter(([count]) => count > 0)
+    .map(([count, name]) => `${count} ${name}`)
+    .join(" · ");
+  if (counts.missed > 0) {
+    return { label, tone: "missed" };
+  }
+  if (isBlocked) {
+    return { label, tone: ciScheduleReadinessTone(readiness) };
+  }
+  return { label, tone: counts.skipped > 0 ? "warning" : "neutral" };
+}
+
+export function ciCalendarRunStatus(
+  outcome: CiScheduleOutcomeView,
+  readiness: CiScheduleReadiness,
+): CiCalendarStatus {
+  switch (outcome.kind) {
+    case "upcoming":
+      return readiness === "ready"
+        ? { label: "Upcoming", tone: "neutral" }
+        : {
+            label: `Won't run: ${ciScheduleReadinessLabel(readiness).toLowerCase()}`,
+            tone: ciScheduleReadinessTone(readiness),
+          };
+    case "started":
+      return { label: runStateLabel(outcome.state), tone: stateTone(outcome.state) };
+    case "skipped":
+      return {
+        label: `Skipped: ${ciScheduleReadinessLabel(outcome.reason).toLowerCase()}`,
+        tone: "warning",
+      };
+    case "missed":
+      return { label: "Missed", tone: "missed" };
+    default:
+      return assertNever(outcome);
+  }
 }
 
 export interface SlotView {
