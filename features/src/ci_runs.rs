@@ -156,6 +156,27 @@ pub async fn get_run(
     })
 }
 
+#[must_use]
+pub enum ListRunAnnotationsOutcome {
+    Found(database::queries::ci_runs::RunAnnotationsSnapshot),
+    NotFound,
+}
+
+pub async fn list_run_annotations(
+    pool: &database::Pool,
+    run_id: database::types::RunId,
+) -> Result<ListRunAnnotationsOutcome, database::Error> {
+    let found = pool
+        .read(async move |connection| {
+            database::queries::ci_runs::get_run_annotations(connection, run_id).await
+        })
+        .await?;
+    Ok(match found {
+        Some(snapshot) => ListRunAnnotationsOutcome::Found(snapshot),
+        None => ListRunAnnotationsOutcome::NotFound,
+    })
+}
+
 pub async fn list_runs(
     pool: &database::Pool,
     filters: database::queries::ci_runs::RunListFilters,

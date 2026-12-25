@@ -439,9 +439,10 @@ message Run {
   FailureCause failure_cause = 24;
   RunPriorityReason priority_reason = 25;
   optional RunCiSchedule ci_schedule = 26;
-  optional string concurrency_group = 27;
-  optional uint32 concurrency_limit = 28;
-  optional bool cancel_in_progress = 29;
+  int64 annotations_version = 27;
+  optional string concurrency_group = 28;
+  optional uint32 concurrency_limit = 29;
+  optional bool cancel_in_progress = 30;
 }
 
 message RunCiSchedule {

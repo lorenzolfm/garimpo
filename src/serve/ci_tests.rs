@@ -6147,3 +6147,208 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
         .into_inner();
     assert_eq!(beat_after_rollback.build_concurrency_limit, Some(2));
 }
+
+#[tokio::test]
+async fn watch_run_announces_the_annotations_version_that_list_run_annotations_serves() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: None,
+            machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "ann-watch-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 1_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                fuzz: false,
+                batch_lane: None,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "ann-watch".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "ann-watch".to_owned(),
+            github_repo_id: 9101,
+            installation_id: 9102,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "d".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "step-a".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+    let job_id = triggered.jobs[0].id;
+
+    let mut stream =
+        control.watch_run(crate::proto::WatchRunRequest { run_id }).await.unwrap().into_inner();
+    let first = stream.message().await.unwrap().unwrap();
+    assert_eq!(first.run.unwrap().annotations_version, 0);
+
+    let assignment = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: assignment.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .upsert_run_annotations(bearer_request(
+            crate::proto::UpsertRunAnnotationsRequest {
+                job_id,
+                lease_id: assignment.lease_id,
+                annotations: vec![
+                    crate::proto::RunAnnotationInput {
+                        context: "alpha".to_owned(),
+                        style: i32::from(crate::proto::AnnotationStyle::Info),
+                        markdown: "first body".to_owned(),
+                    },
+                    crate::proto::RunAnnotationInput {
+                        context: "beta".to_owned(),
+                        style: i32::from(crate::proto::AnnotationStyle::Warning),
+                        markdown: "second body".to_owned(),
+                    },
+                ],
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: assignment.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_terminal = false;
+    while let Some(frame) = stream.message().await.unwrap() {
+        let run = frame.run.unwrap();
+        if run.state == i32::from(crate::proto::RunState::Succeeded) {
+            assert_eq!(run.annotations_version, 1);
+            saw_terminal = true;
+            break;
+        }
+    }
+    assert!(saw_terminal, "WatchRun stream must deliver terminal run frame");
+
+    let listed = control
+        .list_run_annotations(crate::proto::ListRunAnnotationsRequest { run_id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.annotations_version, 1);
+    let contexts: Vec<&str> = listed.annotations.iter().map(|item| item.context.as_str()).collect();
+    assert_eq!(contexts, vec!["alpha", "beta"]);
+
+    let got = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(got.run.unwrap().annotations_version, 1);
+    assert_eq!(got.annotations.len(), 2);
+
+    let missing = control
+        .list_run_annotations(crate::proto::ListRunAnnotationsRequest { run_id: 999_999 })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+}

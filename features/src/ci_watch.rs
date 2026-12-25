@@ -5,7 +5,7 @@ impl crate::watch::Watch for RunWatch {
 
     type Key = database::types::RunId;
 
-    type Value = database::queries::ci_runs::RunWithJobs;
+    type Value = database::queries::ci_runs::WatchedRun;
 
     fn key(text: &str) -> Option<Self::Key> {
         let raw: i64 = text.parse().ok()?;

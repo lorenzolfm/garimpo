@@ -45,6 +45,7 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         cancel_reason: (state == garimpo_cli::proto::RunState::Cancelled)
             .then(|| i32::from(garimpo_cli::proto::RunCancelReason::UserRequested)),
         version: 1,
+        annotations_version: 0,
         created_at: Some(ts(1_766_000_000)),
         started_at: Some(ts(1_766_000_010)),
         finished_at: matches!(
@@ -323,6 +324,14 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         }))
     }
 
+    async fn list_run_annotations(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::ListRunAnnotationsRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::ListRunAnnotationsResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
     async fn trigger_run(
         &self,
         request: tonic::Request<garimpo_cli::proto::TriggerRunRequest>,
@@ -407,7 +416,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 None,
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -421,7 +429,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 Some(0),
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -437,7 +444,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 Some(1),
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -453,7 +459,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 None,
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );
@@ -469,7 +474,6 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 None,
                             )],
                             job_ids_waiting_for_deploy_worker: Vec::new(),
-                            annotations: Vec::new(),
                         }))
                         .await,
                     );

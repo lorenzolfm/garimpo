@@ -1521,6 +1521,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         cancel_reason,
         superseded_by_run_id,
         version: *run.version,
+        annotations_version: *run.annotations_version,
         created_at: Some(crate::grpc::timestamp(run.created_at)),
         started_at,
         finished_at,
@@ -3762,6 +3763,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_RUN_ANNOTATIONS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_DISPATCH_INPUTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -4583,6 +4585,33 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         .await
     }
 
+    async fn list_run_annotations(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListRunAnnotationsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListRunAnnotationsResponse>, tonic::Status> {
+        let run_id = database::types::RunId::try_from(request.into_inner().run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let span = tracing::info_span!("list_run_annotations", run_id = *run_id);
+        async move {
+            match features::ci_runs::list_run_annotations(&self.state.database, run_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::ci_runs::ListRunAnnotationsOutcome::Found(found) => {
+                    Ok(tonic::Response::new(crate::proto::ListRunAnnotationsResponse {
+                        annotations: found.annotations.iter().map(proto_run_annotation).collect(),
+                        annotations_version: *found.annotations_version,
+                    }))
+                },
+                features::ci_runs::ListRunAnnotationsOutcome::NotFound => {
+                    Err(tonic::Status::not_found("run not found"))
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
     async fn trigger_run(
         &self,
         request: tonic::Request<crate::grpc::whole::public::TriggerRunRequest>,
@@ -5011,7 +5040,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     &first.earlier_attempts,
                 ),
                 job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
-                annotations: first.annotations.iter().map(proto_run_annotation).collect(),
             };
             let watcher = watcher.into_active();
             if sender.send(Ok(first_response)).await.is_ok()
@@ -5041,11 +5069,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(
                                             &next.deploy_waits,
                                         ),
-                                        annotations: next
-                                            .annotations
-                                            .iter()
-                                            .map(proto_run_annotation)
-                                            .collect(),
                                     };
                                     if sender.send(Ok(response)).await.is_err() {
                                         break;
@@ -6629,6 +6652,7 @@ mod tests {
             lifecycle,
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(1).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: Some(true),
             github_check_run_id: None,
             concurrency: None,

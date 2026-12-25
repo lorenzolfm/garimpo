@@ -1622,6 +1622,7 @@ mod tests {
             lifecycle: database::queries::ci_runs::RunLifecycle::Running { started_at: now },
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(1).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: None,
             concurrency: None,
             created_at: now,
