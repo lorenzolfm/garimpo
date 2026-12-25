@@ -493,6 +493,37 @@ describe("run detail master-detail SSR layout", () => {
       networkNote,
     );
     assert.doesNotMatch(page([{ ...build, state: "worker_lost" }]), networkNote);
+
+    assert.doesNotMatch(page([build]), /Earlier attempts/);
+    const retried = page([
+      {
+        ...build,
+        attempt: 3,
+        earlierAttempts: [
+          {
+            attempt: 1,
+            cause: "network",
+            line: "Could not resolve host: github.com",
+            workerName: "desktop",
+            retry: "automatic",
+            retriedAt: "2026-12-16T10:00:45.000Z",
+          },
+          {
+            attempt: 2,
+            cause: "infrastructure",
+            line: null,
+            workerName: "homelab-2",
+            retry: "manual",
+            retriedAt: "2026-12-16T10:03:00.000Z",
+          },
+        ],
+      },
+    ]);
+    assert.match(retried, /Earlier attempts/);
+    assert.match(retried, /Attempt 1 on[^]*desktop[^]*network\.[^]*Retried automatically/);
+    assert.match(retried, /Could not resolve host: github\.com/);
+    assert.match(retried, /Attempt 2 on[^]*homelab-2[^]*infrastructure\.[^]*Rerun by hand/);
+    assert.match(retried, /· attempt 3/);
   });
 
   it("omits failure banner on all-passing runs and picks running or first job", () => {

@@ -134,6 +134,7 @@ pub struct JobWithWorker {
     pub wait_reason: Option<String>,
     pub measured_size: Option<database::queries::job_resources::JobResourceUsage>,
     pub expected_size: database::queries::job_resources::JobExpectedSize,
+    pub earlier_attempts: Vec<database::queries::retries::EarlierAttempt>,
 }
 
 #[must_use]
@@ -632,9 +633,12 @@ pub async fn get_run(
             &expected_keys,
         )
         .await?;
+        let mut earlier_attempts =
+            database::queries::retries::of_runs(connection, &[run.id]).await?;
         let jobs = job_rows
             .into_iter()
             .map(|job| {
+                let earlier_attempts = earlier_attempts.remove(&job.id).unwrap_or_default();
                 let worker_name =
                     job.worker_id.and_then(|worker_id| worker_names.get(&worker_id).cloned());
                 let wait_reason = wait_reasons.remove(&job.id);
@@ -645,7 +649,14 @@ pub async fn get_run(
                     .unwrap_or_else(
                         database::queries::job_resources::JobExpectedSize::default_slot,
                     );
-                JobWithWorker { job, worker_name, wait_reason, measured_size, expected_size }
+                JobWithWorker {
+                    job,
+                    worker_name,
+                    wait_reason,
+                    measured_size,
+                    expected_size,
+                    earlier_attempts,
+                }
             })
             .collect();
         let artifacts =

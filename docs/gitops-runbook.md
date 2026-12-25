@@ -474,8 +474,9 @@ project's Secrets tab, for `refs/heads/main`.
 ### The deploy restarts garimpo
 
 Once the pull request merges, Argo CD replaces the server and, if its pins moved, the worker that
-runs the step. The step can then end as failed or lost although the deploy worked. After the merge
-it only checks homelab again, so nothing is lost:
+runs the step. The step can then end as failed or lost although the deploy worked. Garimpo doesn't
+[retry it by itself](worker.md#automatic-retries), because the step has secrets and doesn't say
+`safe_to_retry = true`. After the merge it only checks homelab again, so nothing is lost:
 
 - **Did it deploy?** Homelab's pins say so. The deploy worked if `garimpo` and `garimpo-web` name the
   commit, or a newer one:

@@ -1385,7 +1385,7 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
         .unwrap();
     let job_id = leased.job.unwrap().id;
     let lease_id = leased.lease_id;
-    let line = "npm error audit endpoint returned an error";
+    let line = "error: could not compile `elo` (lib) due to 1 error";
     let completed = worker_client
         .complete_job(bearer_request(
             crate::proto::CompleteJobRequest {
@@ -1405,18 +1405,18 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
         .await
         .unwrap()
         .into_inner();
-    let network = i32::from(crate::proto::FailureCause::Network);
-    assert_eq!(completed.job.unwrap().failure_cause, network);
+    let cause = i32::from(crate::proto::FailureCause::Code);
+    assert_eq!(completed.job.unwrap().failure_cause, cause);
 
     let got = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
-    assert_eq!(got.run.unwrap().failure_cause, network);
-    assert_eq!(got.jobs[0].failure_cause, network);
+    assert_eq!(got.run.unwrap().failure_cause, cause);
+    assert_eq!(got.jobs[0].failure_cause, cause);
     assert_eq!(got.jobs[0].failure_line.as_deref(), Some(line));
     let listed =
         control.list_runs(crate::proto::ListRunsRequest::default()).await.unwrap().into_inner();
     assert_eq!(
         listed.runs.iter().map(|run| (run.id, run.failure_cause)).collect::<Vec<_>>(),
-        [(run_id, network)]
+        [(run_id, cause)]
     );
 
     let request = |project_id, runs: crate::proto::FailureTrendRuns, window_days| {
@@ -1431,10 +1431,7 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
     let finished: Vec<_> = days.iter().filter(|day| day.finished_runs > 0).collect();
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].finished_runs, 1);
-    assert_eq!(
-        finished[0].failed_runs,
-        [crate::proto::FailureCauseRuns { cause: network, runs: 1 }]
-    );
+    assert_eq!(finished[0].failed_runs, [crate::proto::FailureCauseRuns { cause, runs: 1 }]);
     let pull_requests = crate::proto::FailureTrendRuns::PullRequests;
     let days = trend(request(None, pull_requests, Some(7))).await.unwrap();
     assert_eq!(days.len(), 7);

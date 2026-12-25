@@ -3415,6 +3415,9 @@ fn plan_eval_jobs(
         if let Some(retries) = step.max_attempts.delayed_retries() {
             spec.insert("retries".to_owned(), serde_json::json!(retries));
         }
+        if let Some(safe) = step.safe_to_retry {
+            spec.insert("safe_to_retry".to_owned(), serde_json::Value::Bool(safe));
+        }
         if step.allow_failure {
             spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
         }
@@ -5346,6 +5349,7 @@ async fn execute_step(
         }
     };
     let builtin_context_env = build_step_context_env(&run_context, run, job, project);
+    let mut may_run_again = secrets.is_empty();
     let (argv, step_env, command_label, artifact_rules, junit_reports) = match target {
         StepJobTarget::CiTomlStep { name: step_name, secrets: planned_secrets } => {
             let step_name = step_name.as_str();
@@ -5418,6 +5422,7 @@ async fn execute_step(
                 }
             }
             stopper.tighten_limit(step_cfg.timeout.as_duration());
+            may_run_again &= step_cfg.safe_to_retry != Some(false);
 
             let resolved_inputs = if run_context.event
                 == crate::config::TriggerEvent::WorkflowDispatch
@@ -5588,7 +5593,7 @@ async fn execute_step(
     let MeasuredRun { end, resources: measured, network_summary } = run_with_network_retries(
         &step,
         &command_label,
-        secrets.is_empty(),
+        may_run_again,
         || crate::resources::MeasureTarget::ProcessTree,
         || {
             summary_workspace = crate::step_summary::StepSummaryWorkspace::prepare(scratch)?;
@@ -8646,6 +8651,7 @@ mod tests {
         crate::proto::LeasedJobAssignment {
             expected_size: None,
             job: Some(crate::proto::Job {
+                earlier_attempts: Vec::new(),
                 failure_cause: 0,
                 failure_line: None,
                 id: job_id,
@@ -9075,32 +9081,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_step_with_secrets_is_marked_as_a_network_failure_but_runs_once() {
-        let root = std::env::temp_dir().join(format!("garimpo-marked-{}", uuid::Uuid::new_v4()));
-        let ci_toml = format!(
-            "[[steps]]\nname = \"deploy\"\nsecrets = [\"TOKEN\"]\ncommand = \"\"\"\n\
-             echo deploying\n{ADVISORY_FETCH_FAILS}exit 1\n\"\"\"\n"
-        );
-        let (context, sha) = context_for_steps(&root, &ci_toml);
-        let assignment = step_assignment(1, &sha, "deploy", &["TOKEN"], &[("TOKEN", "fake-token")]);
-        let (ending, _, logs) = execute_assignment(&context, &assignment).await;
-        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(
-            failed,
-        )) = ending
-        else {
-            panic!("expected a network failure, got {ending:?}, logs:\n{logs}");
-        };
-        assert!(failed.network_failure);
-        let summary = failed.summary_markdown.unwrap();
-        assert!(
-            summary.starts_with(
-                "Network failure: `step deploy` could not fetch the advisory database after 1 try"
-            ),
-            "{summary}"
-        );
-        assert_eq!(logs.matches("deploying").count(), 1, "{logs}");
+    async fn a_step_that_may_not_run_again_is_marked_as_a_network_failure_but_runs_once() {
+        let with_secret: (&str, &[&str], &[(&str, &str)]) =
+            ("secrets = [\"TOKEN\"]", &["TOKEN"], &[("TOKEN", "fake-token")]);
+        for (setting, planned, given) in [with_secret, ("safe_to_retry = false", &[], &[])] {
+            let root =
+                std::env::temp_dir().join(format!("garimpo-marked-{}", uuid::Uuid::new_v4()));
+            let ci_toml = format!(
+                "[[steps]]\nname = \"deploy\"\n{setting}\ncommand = \"\"\"\n\
+                 echo deploying\n{ADVISORY_FETCH_FAILS}exit 1\n\"\"\"\n"
+            );
+            let (context, sha) = context_for_steps(&root, &ci_toml);
+            let assignment = step_assignment(1, &sha, "deploy", planned, given);
+            let (ending, _, logs) = execute_assignment(&context, &assignment).await;
+            let crate::job::Ending::Complete(
+                crate::proto::complete_job_request::Outcome::InfraFailed(failed),
+            ) = ending
+            else {
+                panic!("{setting}: expected a network failure, got {ending:?}, logs:\n{logs}");
+            };
+            assert!(failed.network_failure, "{setting}");
+            let summary = failed.summary_markdown.unwrap();
+            assert!(
+                summary.starts_with(
+                    "Network failure: `step deploy` could not fetch the advisory database after \
+                     1 try"
+                ),
+                "{setting}: {summary}"
+            );
+            assert_eq!(logs.matches("deploying").count(), 1, "{setting}: {logs}");
 
-        drop(std::fs::remove_dir_all(&root));
+            drop(std::fs::remove_dir_all(&root));
+        }
     }
 
     #[tokio::test]
@@ -9718,6 +9730,7 @@ command = "touch {dir}/late-started"
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 20,
@@ -9849,6 +9862,7 @@ command = "touch {dir}/late-started"
     fn plans_eval_jobs_for_flake_checks_and_ci_toml_steps_with_when_filters() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let eval_job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 1,
@@ -9931,6 +9945,7 @@ command = "touch {dir}/late-started"
             "needs = [\"clippy\", \"lint\"]\n",
             "env = { GARIMPO_SKIP_IF_NEWER_READY = \"true\" }\n",
             "secrets = [\"DEPLOY_TOKEN\", \"API_KEY\"]\n",
+            "safe_to_retry = true\n",
             "command = \"echo ok\"\n",
         ))
         .unwrap();
@@ -9962,6 +9977,7 @@ command = "touch {dir}/late-started"
             serde_json::from_str::<serde_json::Value>(&post_gate.spec_json).unwrap(),
             serde_json::json!({
                 "ci_toml_step": "post-gate",
+                "safe_to_retry": true,
                 "secrets": ["DEPLOY_TOKEN", "API_KEY"],
                 "skip_if_newer_ready": true,
             })
@@ -10197,6 +10213,7 @@ when.paths = ["docs/**"]
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 30,
@@ -10448,6 +10465,7 @@ command = \"true\"
         );
 
         let eval_job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 1,
@@ -11034,6 +11052,7 @@ command = \"true\"
             inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 1,
@@ -12311,6 +12330,7 @@ command = \"true\"
     #[test]
     fn plans_eval_jobs_for_matrix_steps_with_arch_routing_and_fan_in_limits() {
         let eval_job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 1,
@@ -12516,6 +12536,7 @@ command = "echo publish"
         };
         let expanded_step = format!("matrix-echo/{host}/release");
         let job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 21,
@@ -12647,6 +12668,7 @@ command = "echo publish"
             inputs: std::collections::HashMap::new(),
         };
         let mut job = crate::proto::Job {
+            earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
             id: 99,
@@ -13012,6 +13034,7 @@ image = "alpine:3.21"
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                earlier_attempts: Vec::new(),
                 failure_cause: 0,
                 failure_line: None,
                 id: 20,
@@ -13245,6 +13268,7 @@ image = "alpine:3.21"
                 inputs: std::collections::HashMap::new(),
             };
             let job = crate::proto::Job {
+                earlier_attempts: Vec::new(),
                 failure_cause: 0,
                 failure_line: None,
                 id: job_id,

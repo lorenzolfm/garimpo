@@ -921,6 +921,40 @@ impl_pg_enum!(FailureCause as "job_failure_cause" over JobFailureCause);
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
 )]
+#[diesel(sql_type = crate::schema::sql_types::JobRetryKind)]
+pub enum RetryKind {
+    Automatic,
+    Setting,
+    Manual,
+}
+
+impl RetryKind {
+    pub const ALL: &[Self] = &[Self::Automatic, Self::Setting, Self::Manual];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Setting => "setting",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl_pg_enum!(RetryKind as "job_retry_kind" over JobRetryKind);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::JobLogStream)]
 pub enum JobLogStream {
     Stdout,
