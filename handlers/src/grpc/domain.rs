@@ -241,8 +241,11 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         measured_size: None,
         expected_size: None,
         retry_at: row.retry_at.map(crate::grpc::timestamp),
-        lost_on_workers: row.lost_on_workers.iter().flatten().flatten().cloned().collect(),
-        lost_lease_terminal: row.lost_lease_terminal.is_some(),
+        lost_on_workers: row
+            .lost_on_workers
+            .as_ref()
+            .map_or_else(Vec::new, database::types::ci::LostWorkers::to_strings),
+        lost_lease_terminal: row.ended_by_lost_lease(),
     }
 }
 

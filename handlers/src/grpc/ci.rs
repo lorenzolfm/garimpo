@@ -1624,7 +1624,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
     };
     let (state, worker_id, lease_id, expires_at, started_at, finished_at, summary, exit_code) =
         match &job.lifecycle {
-            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id } => (
+            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id, retry_at: _ } => (
                 crate::proto::JobState::Queued,
                 None,
                 last_lease_id.map_or(0, database::types::LeaseId::get),
@@ -1871,10 +1871,11 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         failure_cause: proto_failure_cause(job.failure_cause).into(),
         failure_line: job.failure_line.as_deref().map(str::to_owned),
         earlier_attempts: Vec::new(),
-        retry_at: job.retry_at.map(crate::grpc::timestamp),
-        lost_on_workers: job.lost_on_workers.as_ref().map_or_else(Vec::new, |lost| {
-            lost.as_slice().iter().map(|name| name.as_str().to_owned()).collect()
-        }),
+        retry_at: job.retry_at().map(crate::grpc::timestamp),
+        lost_on_workers: job
+            .lost_on_workers
+            .as_ref()
+            .map_or_else(Vec::new, database::types::ci::LostWorkers::to_strings),
         lost_lease_terminal: job.ended_by_lost_lease(),
     }
 }
@@ -6887,7 +6888,6 @@ mod tests {
             },
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
-            retry_at: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,
@@ -6969,7 +6969,6 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
-            retry_at: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,
@@ -7118,9 +7117,9 @@ mod tests {
             serde_json::json!({}),
             database::queries::ci_runs::JobLifecycle::Queued {
                 last_lease_id: Some(database::types::LeaseId::try_from(2).unwrap()),
+                retry_at: Some(retry_at),
             },
         );
-        job.retry_at = Some(retry_at);
         job.lost_on_workers = Some(lost);
 
         let mapped = super::proto_job(&job);
@@ -7128,7 +7127,6 @@ mod tests {
         assert_eq!(mapped.lost_on_workers, vec!["homelab-02"]);
         assert!(!mapped.lost_lease_terminal);
 
-        job.retry_at = None;
         job.lifecycle = database::queries::ci_runs::JobLifecycle::WorkerLost {
             worker_id: database::types::WorkerId::try_from(3).unwrap(),
             lease_id: database::types::LeaseId::try_from(3).unwrap(),

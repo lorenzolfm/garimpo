@@ -795,6 +795,40 @@ async fn a_tie_goes_to_the_fallback_worker() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_lost_lease_explains_a_wait_only_when_nothing_more_specific_does() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let only = fleet.pair_any("only").await?;
+    fleet.heartbeat(only, Some(free(60, 32))).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    assert!(fleet.ask(only).await?.is_some());
+    fleet.advance(61);
+    let batch = std::num::NonZeroU16::new(8).ok_or("eight leases")?;
+    fleet
+        .pool
+        .write(async |connection| {
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+        })
+        .await?;
+
+    fleet.heartbeat(only, Some(free(60, 32))).await?;
+    let lost = "lost lease on only — requeued 1/2, preferring fallback worker";
+    assert_eq!(fleet.waits(run).await?, [Some(lost.to_owned())]);
+
+    fleet
+        .update(
+            only,
+            database::queries::ci_workers::WorkerUpdate {
+                code_rule: Some(database::types::ci::CodeRule::PersonPushed),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let refused = "only does not accept this commit: garimpo did not see who pushed it";
+    assert_eq!(fleet.waits(run).await?, [Some(refused.to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_lost_lease_goes_to_the_fallback_unless_it_refuses_the_commit() -> TestResult {
     let fleet = Fleet::new().await?;
     let emptier = fleet.pair_any("emptier").await?;
