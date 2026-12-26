@@ -7,6 +7,110 @@ extra_outputs = [
   "packages.{system}.runnerEntrypoint",
 ]
 
+[nix.when."checks.{system}.analystImage"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "analyst/**",
+  "flake.lock",
+  "flake.nix",
+  "nix/analyst-image.nix",
+  "rust-toolchain.toml",
+]
+
+[nix.when."checks.{system}.clippyFuzz"]
+paths = [
+  "**/Cargo.toml",
+  "**/clippy.toml",
+  "Cargo.lock",
+  "flake.lock",
+  "flake.nix",
+  "fuzz/fuzz_targets/**",
+  "fuzz/src/**",
+  "rust-toolchain.toml",
+]
+
+[nix.when."checks.{system}.clippyIsolated"]
+paths = [
+  "**/Cargo.toml",
+  "**/clippy.toml",
+  "Cargo.lock",
+  "flake.lock",
+  "flake.nix",
+  "rust-toolchain.toml",
+]
+
+[nix.when."checks.{system}.nixosWorkstationBatch"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "nix/runner-entrypoint.nix",
+  "proto/garimpo/v1/worker.proto",
+  "runner/**",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
+]
+
+[nix.when."checks.{system}.nixosWorkstationShare"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "proto/garimpo/v1/worker.proto",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
+]
+
+[nix.when."checks.{system}.nixosWorkstationSteps"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "proto/garimpo/v1/worker.proto",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
+]
+
+[nix.when."checks.{system}.nixosWorkstationStops"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "proto/garimpo/v1/worker.proto",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
+]
+
+[nix.when."checks.{system}.workerImage"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/crate-dirs.nix",
+  "nix/worker-build.nix",
+  "nix/worker-image.nix",
+  "rust-toolchain.toml",
+  "worker/Cargo.toml",
+  "worker/src/agent.rs",
+  "worker/src/lib.rs",
+  "worker/src/main.rs",
+  "worker/src/options.rs",
+]
+
 [inputs.proptest_cases]
 type = "number"
 description = "Base case count of the property sweep (256 to 2147483647)"

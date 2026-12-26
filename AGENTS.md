@@ -159,9 +159,34 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks, the
 `runnerEntrypoint` and `axe-core` packages, and the deny, npm-audit, lint-base and
-rust-builds-ignore-commit steps.
+rust-builds-ignore-commit steps. It counts a check that the pull request skips as passed.
 On `main`, garimpo's `deploy` step publishes and deploys the images. GitHub Actions does it only
 when somebody starts `ci.yml` by hand. No workflow may use a self-hosted runner.
+
+### Checks that a pull request can skip
+
+A check that costs minutes and that a pull request rarely breaks has a list of `paths` under
+`[nix.when]` in `ci.toml`. A pull request skips it, unless it changes one of the paths. A push to
+`main`, a nightly run and a manual run never skip it, so the deploy still waits for it.
+
+- `clippyIsolated`: the manifests, `clippy.toml`, the toolchain and the flake
+- `clippyFuzz`: the same, and the code in `fuzz/`
+- `nixosWorkstation*`: the whole worker crate, because most of it takes part in how the worker
+  starts, stops or shares the machine, and the worker's Nix modules, protocol and dependencies
+- `workerImage` and `analystImage`: the image's Nix files, the dependencies, and the code that
+  starts the worker or the whole analyst crate. The `server` check still builds both images on every
+  pull request, so only the tests that run them are skipped
+
+What only a skipped check finds shows up after the merge and stops the deploy, for example code of
+one crate that compiles only because another crate turns a feature on. `dev clippy` runs the three
+clippy checks locally, and `nix build .#checks.<sys>.<name>` runs any of them.
+
+- Give no paths to a check that comes from the cache when its own files are the same, as
+  `nixosModuleBoot` does. It costs nothing, and paths could only skip it by mistake.
+- Prefer a directory, such as `worker/**`, to a list of its files. A new file then counts too.
+- No step that runs on a pull request can need such a check, because garimpo would skip the step
+  with it. `nix/deploy-gates.nix` checks this, that each name is a check or an extra output, and
+  that each path matches a file.
 
 Additional `dev` commands (`dev help` lists all):
 
