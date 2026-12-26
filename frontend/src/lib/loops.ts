@@ -230,6 +230,7 @@ export const NEW_LOOP: Readonly<LoopSettingsView> = {
 
 export const TOUR_PAGES_MAX = 8;
 export const OWN_LOOP = "own";
+export const ALL_TEMPLATES = "all";
 export const REDESIGN_TEMPLATE = "better-page";
 const REDESIGN_OBJECTIVE_MAX_LENGTH = 1_000;
 
@@ -322,11 +323,8 @@ export function pagesAsked(
   return { redesign: shown("redesign"), own: shown("own"), competitors: shown("competitors") };
 }
 
-export function tourText(tour: readonly TourPageView[], isCompetitor: boolean): string {
-  return tour
-    .filter((page) => page.isCompetitor === isCompetitor)
-    .map((page) => `${page.url} | ${page.label}`)
-    .join("\n");
+export function isTourUrl(url: string): boolean {
+  return url.startsWith("https://") && !/\s/.test(url) && URL.canParse(url);
 }
 
 function labelOfPage(url: URL, isCompetitor: boolean): string {
@@ -347,8 +345,8 @@ export function readTour(own: string, competitors: string): TourPageView[] | str
       }
       const [address, ...rest] = line.split("|");
       const url = address.trim();
-      if (!url.startsWith("https://") || /\s/.test(url) || !URL.canParse(url)) {
-        return `Write each page as https://address | Name, one on each line. Check "${line}".`;
+      if (!isTourUrl(url)) {
+        return `Each page needs an https:// address. Check "${line}".`;
       }
       const label = rest.join("|").trim() || labelOfPage(new URL(url), isCompetitor);
       if (label.length > LOOP_NAME_MAX_LENGTH) {
@@ -468,8 +466,10 @@ export function nextStep(state: SuggestionStateName): string {
   return NEXT_STEPS[state];
 }
 
+export type BoardColumnId = "new" | "progress" | "review" | "reflect" | "done";
+
 export const BOARD_COLUMNS: readonly {
-  id: string;
+  id: BoardColumnId;
   label: string;
   empty: string;
   states: readonly SuggestionStateName[];
