@@ -1292,6 +1292,29 @@ async fn wait_for_lease(
     .expect("timed out waiting for a lease")
 }
 
+async fn wait_until_handled<M: features::outbox::Message>(
+    pool: &database::Pool,
+    field: &str,
+    value: &str,
+) {
+    tokio::time::timeout(WAIT_MAX, async {
+        while database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                database::queries::outbox::has_live_with_field(connection, M::ADDRESS, field, value)
+                    .await
+            }),
+        )
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {:?} with {field} {value}", M::ADDRESS));
+}
+
 async fn start_push_job(worker: &mut WorkerClient, bearer: &str, job_id: i64, lease_id: i64) {
     let renewed = worker
         .renew_lease(bearer_request(
@@ -2738,6 +2761,7 @@ github_repo_id = 630001
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                reuse_key: None,
             }],
         })
         .await
@@ -4018,6 +4042,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                reuse_key: None,
             }],
         })
         .await
@@ -4052,6 +4077,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                reuse_key: None,
             }],
         })
         .await
@@ -5982,6 +6008,141 @@ when.status = "always"
     std::fs::remove_dir_all(temp).unwrap();
 }
 
+async fn start_leased_job(
+    worker: &mut WorkerClient,
+    bearer: &str,
+) -> crate::proto::LeasedJobAssignment {
+    let leased = wait_for_lease(worker, bearer).await.unwrap();
+    start_push_job(worker, bearer, leased.job.as_ref().unwrap().id, leased.lease_id).await;
+    leased
+}
+
+async fn succeed_leased_job(
+    worker: &mut WorkerClient,
+    bearer: &str,
+    leased: &crate::proto::LeasedJobAssignment,
+) -> crate::proto::RunState {
+    let request = crate::proto::CompleteJobRequest {
+        job_id: leased.job.as_ref().unwrap().id,
+        lease_id: leased.lease_id,
+        outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+            crate::proto::JobSucceededInput { summary_markdown: None },
+        )),
+        stats: None,
+        summary_json: None,
+    };
+    let completed = worker.complete_job(bearer_request(request, bearer)).await.unwrap();
+    completed.into_inner().run.unwrap().state()
+}
+
+async fn report_steps(
+    worker: &mut WorkerClient,
+    bearer: &str,
+    head_tree: &str,
+    steps: &[(&str, &[&str], u8)],
+) -> Vec<crate::proto::Job> {
+    let eval = start_leased_job(worker, bearer).await;
+    let jobs = steps
+        .iter()
+        .map(|&(name, needs, key)| crate::proto::NewJobInput {
+            name: name.to_owned(),
+            kind: Some(crate::proto::JobKindInput {
+                kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+            }),
+            depends_on: needs.iter().map(|need| (*need).to_owned()).collect(),
+            required_arch: Some(crate::proto::WorkerArchInput {
+                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+            }),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: serde_json::json!({ "ci_toml_step": name }).to_string(),
+            max_attempts: Some(1),
+            reuse_key: Some(vec![key; 32]),
+        })
+        .collect();
+    let request = crate::proto::ReportEvalJobsRequest {
+        eval_job_id: eval.job.as_ref().unwrap().id,
+        lease_id: eval.lease_id,
+        jobs,
+        head_tree: Some(head_tree.to_owned()),
+    };
+    let reported = worker.report_eval_jobs(bearer_request(request, bearer)).await.unwrap();
+    succeed_leased_job(worker, bearer, &eval).await;
+    reported.into_inner().jobs
+}
+
+#[tokio::test]
+async fn a_push_to_main_reuses_what_its_pull_request_passed_and_says_so() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let tree = "7".repeat(40);
+    let head = "a".repeat(40);
+
+    let repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+    let base = "b".repeat(40);
+    let body = pr_payload(REPO_ID, &repo, "lorenzolfm", "lorenzolfm", 7, &head, &base);
+    let source = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let reported = report_steps(&mut worker, &bearer, &tree, &[("lint", &[], 1)]).await;
+    assert_eq!(reported[0].reused_from_run_id, None);
+    let lint = start_leased_job(&mut worker, &bearer).await;
+    let state = succeed_leased_job(&mut worker, &bearer, &lint).await;
+    assert_eq!(state, crate::proto::RunState::Succeeded);
+
+    let pushed = accepted_run_id(&push_commit(&harness, "main", &"c".repeat(40)).await);
+    let steps: &[(&str, &[&str], u8)] = &[("lint", &[], 1), ("release", &["lint"], 2)];
+    let reported = report_steps(&mut worker, &bearer, &tree, steps).await;
+    let sources: Vec<Option<i64>> = reported.iter().map(|job| job.reused_from_run_id).collect();
+    assert_eq!(sources, [Some(source), None]);
+    let release = start_leased_job(&mut worker, &bearer).await;
+    assert_eq!(release.job.as_ref().unwrap().name, "release", "only the new job runs");
+    let state = succeed_leased_job(&mut worker, &bearer, &release).await;
+    assert_eq!(state, crate::proto::RunState::Succeeded);
+
+    let found =
+        control.get_run(crate::proto::GetRunRequest { run_id: pushed }).await.unwrap().into_inner();
+    let lint = found.jobs.iter().find(|job| job.name == "lint").unwrap();
+    assert_eq!(lint.state(), crate::proto::JobState::Succeeded);
+    assert_eq!((lint.worker_id, lint.attempt), (None, 0));
+    let text = format!("Reused from run #{source}, which passed on the same tree.");
+    assert_eq!(lint.summary_markdown.as_ref(), Some(&text));
+
+    let (pool, closer, _client) = crate::serve::mcp_tests::pool_of(&harness.test_database).await;
+    let grant = database::types::mcp::McpTokenGrant::Read { ttl: "1d".parse().unwrap() };
+    let token = crate::serve::mcp_tests::mint_token(&pool, "reuse", grant).await;
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool,
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
+    let arguments = serde_json::json!({ "run_id": pushed.to_string() });
+    let response = crate::serve::mcp_tests::call_tool(&router, &token, "get_run", arguments).await;
+    let shown = crate::serve::mcp_tests::tool_json(&response);
+    let shown = shown["jobs"].as_array().unwrap().iter().find(|job| job["name"] == "lint");
+    assert_eq!(shown.unwrap()["reused_from_run_id"], source);
+    assert_eq!(shown.unwrap()["summary_markdown"], text);
+    closer.close();
+
+    let run_link = format!("Reused from [run #{source}](");
+    for (name, field) in [("garimpo / lint", "summary"), ("garimpo / all", "text")] {
+        tokio::time::timeout(WAIT_MAX, async {
+            loop {
+                let recorded = harness.mock_state.recorded().await;
+                let says_so = recorded.iter().any(|request| {
+                    request.body["name"] == name
+                        && request.body["conclusion"] == "success"
+                        && request.body["output"][field]
+                            .as_str()
+                            .is_some_and(|said| said.contains(&run_link))
+                });
+                if says_so {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} never linked to the reused run"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_request() {
     let harness = WalkingHarness::start(false).await;
@@ -6011,6 +6172,7 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
         required_labels: vec!["homelab-2".to_owned()],
         spec_json: spec.to_string(),
         max_attempts: Some(1),
+        reuse_key: None,
     };
     let boot = "checks.x86_64-linux.boot";
     let mut report = crate::proto::ReportEvalJobsRequest {
@@ -6020,6 +6182,7 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
             check("lint", serde_json::json!({ "flake_attr": "checks.x86_64-linux.lint" })),
             check("boot", serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
         ],
+        head_tree: None,
     };
     let refused = worker.report_eval_jobs(bearer_request(report.clone(), &bearer)).await;
     assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
@@ -6795,6 +6958,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"flake_attr":"checks.x86_64-linux.fmtRust"}"#.to_owned(),
                         max_attempts: Some(1),
+                        reuse_key: None,
                     },
                     crate::proto::NewJobInput {
                         name: "clippy".to_owned(),
@@ -6808,6 +6972,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"flake_attr":"checks.x86_64-linux.clippy"}"#.to_owned(),
                         max_attempts: Some(1),
+                        reuse_key: None,
                     },
                     crate::proto::NewJobInput {
                         name: "lint".to_owned(),
@@ -6821,6 +6986,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
                         max_attempts: Some(1),
+                        reuse_key: None,
                     },
                     crate::proto::NewJobInput {
                         name: "mutants".to_owned(),
@@ -6834,8 +7000,10 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"ci_toml_step":"mutants"}"#.to_owned(),
                         max_attempts: Some(1),
+                        reuse_key: None,
                     },
                 ],
+                head_tree: None,
             },
             &bearer,
         ))
@@ -7866,27 +8034,12 @@ async fn stale_config_sync_plans_keep_newer_state_and_upsert_retries_a_failed_sy
     let file_key = ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned());
     let valid = sample_project_garimpo_toml("garimpo", &["frame"]);
 
-    tokio::time::timeout(WAIT_MAX, async {
-        while database::within(
-            database::Budget::of(1),
-            pool.read(async |connection| {
-                database::queries::outbox::has_live_with_field(
-                    connection,
-                    <features::github::SyncProjectConfig as features::outbox::Message>::ADDRESS,
-                    "project_id",
-                    &project_id.to_string(),
-                )
-                .await
-            }),
-        )
-        .await
-        .unwrap()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the sync enqueued on registration finishes");
+    wait_until_handled::<features::github::SyncProjectConfig>(
+        &pool,
+        "project_id",
+        &project_id.to_string(),
+    )
+    .await;
 
     harness
         .mock_state
@@ -9155,6 +9308,7 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
             required_labels: vec!["homelab-2".to_owned()],
             spec_json: "{}".to_owned(),
             max_attempts: Some(1),
+            reuse_key: None,
         }],
     };
     let started = control.trigger_run(request).await.unwrap().into_inner().run.unwrap();

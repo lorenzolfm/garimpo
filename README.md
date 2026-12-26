@@ -367,6 +367,14 @@ If the only run was cancelled, the next eligible delivery starts a fresh run. La
 reuse that replacement even if you rerun the original. Manual and scheduled runs stay independent,
 as do runs requested directly through the API.
 
+A push to the default branch doesn't repeat what its pull request already passed on the same git
+tree. Steps that declare secrets, keep artifacts or run only on pushes still run, and so do the Nix
+builds of a project with a cache. The step's definition, architecture, labels and `GARIMPO_BASE_SHA`
+must be the same too. Garimpo can't see that a step acts differently on the default branch, so give
+such a step `when.event = ["push"]`. See
+[the rule](docs/security-policy.md#results-reused-from-a-pull-request) and
+[how to turn it off](docs/gitops-runbook.md#reuse-pull-request-results).
+
 Workers take eligible CI jobs from gating projects before those from shadow projects.
 Within each group, pushes get high priority. For pull requests, GitHub's `sender.type`
 decides the priority. A person (`User`) gets normal priority even on a bot's pull request.

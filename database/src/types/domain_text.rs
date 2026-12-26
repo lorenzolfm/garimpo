@@ -5,6 +5,7 @@ pub const ANNOTATION_MARKDOWN_BYTES_MAX: usize = 1_048_576;
 pub const GITHUB_LOGIN_MAX_LEN: usize = 39;
 pub const GITHUB_REPO_NAME_MAX_LEN: usize = 100;
 pub const GIT_REF_NAME_MAX_LEN: usize = 255;
+const GIT_TREE_DIGITS: usize = 40;
 pub const JOB_NAME_MAX_LEN: usize = 128;
 pub const PULL_REQUEST_AUTHOR_MAX_LEN: usize = 128;
 pub const PULL_REQUEST_GHOST_AUTHOR: &str = "ghost";
@@ -87,6 +88,15 @@ fn check_git_ref_name(value: &str) -> Result<(), &'static str> {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
     {
         return Err("contains invalid characters");
+    }
+    Ok(())
+}
+
+fn check_git_tree(value: &str) -> Result<(), &'static str> {
+    if value.len() != GIT_TREE_DIGITS
+        || !value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("must be 40 lowercase hex digits");
     }
     Ok(())
 }
@@ -198,6 +208,10 @@ crate::types::diesel_macros::validated_text_domain!(
 crate::types::diesel_macros::validated_text_domain!(
     GitRefName as "git_ref_name" over GitRefName,
     check: check_git_ref_name
+);
+crate::types::diesel_macros::validated_text_domain!(
+    GitTree as "git_tree" over GitTree,
+    check: check_git_tree
 );
 crate::types::diesel_macros::validated_text_domain!(
     JobName as "job_name" over JobName,

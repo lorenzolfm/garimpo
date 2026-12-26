@@ -87,6 +87,10 @@ but all of its unfinished jobs are queued. It can move between the two many time
 [hold bot pull requests](../gitops-runbook.md#hold-bot-pull-requests): such a run is `held` until a
 person asks for it, and no worker leases its jobs.
 
+A job of a push run can start out as `succeeded` with the result of its pull request run. No worker
+leases it, and jobs that need it can start at once. See
+[Reuse Pull Request Results](../gitops-runbook.md#reuse-pull-request-results).
+
 ## Lease Order
 
 A worker that has a free slot leases one job per request. Gate projects come before shadow

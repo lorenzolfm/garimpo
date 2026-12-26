@@ -283,6 +283,7 @@ fn terminal_timestamps(
             started_at, finished_at, ..
         } => (Some(*started_at), *finished_at),
         database::queries::ci_runs::JobLifecycle::Refused { finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Reused { finished_at, .. }
         | database::queries::ci_runs::JobLifecycle::Skipped { finished_at, .. } => {
             (None, *finished_at)
         },

@@ -64,6 +64,7 @@ impl std::fmt::Display for PlacementScore {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PlacementRank {
+    pub built: bool,
     pub score: Option<PlacementScore>,
     pub fallback: bool,
 }
@@ -85,7 +86,7 @@ mod tests {
         let left = room(tenths_of_slots * 2_048 / 10 + 1, tenths_of_slots * 200);
         let score = crate::PlacementScore::new(left, false, false);
         assert_eq!(score.tenths(), u64::from(tenths_of_slots));
-        crate::PlacementRank { score: Some(score), fallback }
+        crate::PlacementRank { built: false, score: Some(score), fallback }
     }
 
     #[test]
@@ -107,8 +108,8 @@ mod tests {
 
     #[test]
     fn only_a_strictly_better_known_peer_makes_the_asker_wait() {
-        let unknown = crate::PlacementRank { score: None, fallback: false };
-        let unknown_fallback = crate::PlacementRank { score: None, fallback: true };
+        let unknown = crate::PlacementRank { built: false, score: None, fallback: false };
+        let unknown_fallback = crate::PlacementRank { built: false, score: None, fallback: true };
         assert!(rank(30, false).yields_to(rank(31, false)));
         assert!(!rank(31, false).yields_to(rank(30, true)));
         assert!(!rank(30, false).yields_to(rank(30, false)));
@@ -118,5 +119,15 @@ mod tests {
         assert!(unknown_fallback.yields_to(rank(0, false)));
         assert!(!rank(0, false).yields_to(unknown_fallback));
         assert!(!unknown.yields_to(unknown_fallback));
+    }
+
+    #[test]
+    fn the_worker_that_built_the_same_derivation_wins_over_any_score() {
+        let builder = crate::PlacementRank { built: true, ..rank(1, false) };
+        let silent_builder = crate::PlacementRank { score: None, ..builder };
+        assert!(rank(90, true).yields_to(builder));
+        assert!(!builder.yields_to(rank(90, true)));
+        assert!(!rank(1, false).yields_to(silent_builder));
+        assert!(builder.yields_to(crate::PlacementRank { built: true, ..rank(2, false) }));
     }
 }
