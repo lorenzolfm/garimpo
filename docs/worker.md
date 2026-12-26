@@ -861,8 +861,12 @@ Take the smallest. Watch the node for a day before you raise it.
 
 With `--nix-daemon-observer`, the worker reports the memory limit of the pod that runs its Nix daemon.
 garimpo keeps 1 GiB of it for the daemon, or a quarter of a limit below 4 GiB, and leases build jobs
-only while their expected memory fits in the rest. This needs no setting and also applies to fixed
-slots. A job that is larger than the rest goes to another worker or waits for one.
+only while their expected memory fits in the rest. This also applies to fixed slots. A job that is
+larger than the rest goes to another worker or waits for one.
+
+The worker needs no setting for this, but the observer must know the limit: pass it to
+`observe-nix-daemon` with `--daemon-memory-limit-bytes`, for example from the Kubernetes Downward API,
+or point `--daemon-cgroup` at the daemon's cgroup. Without either, garimpo has no limit to keep to.
 `garimpo admin worker list` shows both numbers.
 
 If the kernel kills the daemon anyway, the job's summary says so with the worker and the limit.

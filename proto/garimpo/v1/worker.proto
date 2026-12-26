@@ -70,7 +70,10 @@ message HeartbeatRequest {
 }
 
 message NixDaemonMemoryReport {
-  optional uint32 limit_mib = 1;
+  oneof limit {
+    uint32 limit_mib = 1;
+    google.protobuf.Empty unreadable = 2;
+  }
 }
 
 message HeartbeatResponse {

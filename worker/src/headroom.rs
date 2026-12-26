@@ -121,15 +121,16 @@ impl HeadroomSampler {
     #[must_use]
     pub fn nix_daemon_memory(&self) -> Option<crate::proto::NixDaemonMemoryReport> {
         self.nix_daemon_observer.as_ref()?;
-        match self.last_nix_daemon_limit() {
+        let limit = match self.last_nix_daemon_limit() {
             NixDaemonLimit::NeverRead => {
-                Some(crate::proto::NixDaemonMemoryReport { limit_mib: None })
+                crate::proto::nix_daemon_memory_report::Limit::Unreadable(())
             },
-            NixDaemonLimit::Absent => None,
+            NixDaemonLimit::Absent => return None,
             NixDaemonLimit::Mib(limit) => {
-                Some(crate::proto::NixDaemonMemoryReport { limit_mib: Some(limit) })
+                crate::proto::nix_daemon_memory_report::Limit::LimitMib(limit)
             },
-        }
+        };
+        Some(crate::proto::NixDaemonMemoryReport { limit: Some(limit) })
     }
 
     fn last_nix_daemon_limit(&self) -> NixDaemonLimit {
@@ -1261,17 +1262,22 @@ Pages speculative:                         2768.
         let sock = dir.join("obs.sock");
         let sampler = super::HeadroomSampler::new(8, true, None, None)
             .with_nix_daemon_observer(Some(sock.clone()));
-        let reported = |limit_mib| Some(crate::proto::NixDaemonMemoryReport { limit_mib });
+        let report = |limit| Some(crate::proto::NixDaemonMemoryReport { limit: Some(limit) });
+        let reported = |mib| report(crate::proto::nix_daemon_memory_report::Limit::LimitMib(mib));
 
         sampler.sample(None).await.unwrap();
-        assert_eq!(sampler.nix_daemon_memory(), reported(None), "it can't say that there is none");
+        assert_eq!(
+            sampler.nix_daemon_memory(),
+            report(crate::proto::nix_daemon_memory_report::Limit::Unreadable(())),
+            "it can't say that there is none"
+        );
         assert_eq!(sampler.nix_daemon_limit_mib(), None);
 
         for (limit, expected) in [
-            (Some(10_240), reported(Some(10_240))),
-            (Some(100), reported(Some(512))),
+            (Some(10_240), reported(10_240)),
+            (Some(100), reported(512)),
             (None, None),
-            (Some(10_240), reported(Some(10_240))),
+            (Some(10_240), reported(10_240)),
         ] {
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
             let payload = serde_json::to_vec(&crate::daemon_observer::ObserverSnapshot {
@@ -1302,7 +1308,7 @@ Pages speculative:                         2768.
         sampler.sample(None).await.unwrap();
         assert_eq!(
             sampler.nix_daemon_memory(),
-            reported(Some(10_240)),
+            reported(10_240),
             "a daemon that restarts still has its limit"
         );
         assert_eq!(sampler.nix_daemon_limit_mib(), Some(10_240));

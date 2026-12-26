@@ -155,33 +155,41 @@ CREATE OR REPLACE FUNCTION expected_job_sizes_batch(
   ) AS v(slot, val)
 $$;
 
-CREATE FUNCTION job_outgrows_nix_daemon(
-  target_job_id BIGINT,
-  room_mib INTEGER,
-  cutoff TIMESTAMPTZ,
-  window_limit INTEGER
-) RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
-  SELECT room_mib IS NOT NULL AND EXISTS (
-    SELECT 1
-    FROM jobs
-    JOIN runs ON runs.id = jobs.run_id
-    CROSS JOIN LATERAL expected_job_sizes_batch(
-      ARRAY[runs.project_id],
-      ARRAY[jobs.name],
-      ARRAY[jobs.required_arch],
+CREATE FUNCTION jobs_too_large_for_nix_daemon(
+  room_mib INTEGER, only_job_id BIGINT, cutoff TIMESTAMPTZ, window_limit INTEGER
+) RETURNS BIGINT[] LANGUAGE sql STABLE AS $$
+  WITH checks AS MATERIALIZED (
+    SELECT r.project_id, j.name, j.required_arch, array_agg(j.id) AS job_ids
+    FROM jobs AS j JOIN runs AS r ON r.id = j.run_id
+    WHERE room_mib IS NOT NULL
+      AND (only_job_id IS NULL OR j.id = only_job_id)
+      AND j.state = 'queued'
+      AND (
+        j.kind = 'step'
+        OR (
+          j.kind = 'nix_build'
+          AND (
+            j.require_build_slot IS NOT NULL
+            OR coalesce(j.spec_json->>'cache_status' NOT IN ('local', 'cached'), TRUE)
+            OR coalesce(j.spec_json->>'rebuild' = 'true', FALSE)
+          )
+        )
+      )
+    GROUP BY r.project_id, j.name, j.required_arch
+  ), sized AS MATERIALIZED (
+    SELECT checks.job_ids, greatest(size.expected[1], size.expected[5]) AS memory_mib
+    FROM checks CROSS JOIN LATERAL expected_job_sizes_batch(
+      ARRAY[checks.project_id],
+      ARRAY[checks.name],
+      ARRAY[checks.required_arch],
       cutoff,
       window_limit
-    ) AS sizes(expected)
-    WHERE jobs.id = target_job_id
-      AND jobs.kind IN ('nix_build', 'step')
-      AND greatest(
-        sizes.expected[1],
-        sizes.expected[5],
-        (
-          SELECT max(r.peak_memory_mib)
-          FROM job_attempt_resources AS r
-          WHERE r.job_id = jobs.id
-        )
-      ) > room_mib
+    ) AS size (expected)
   )
+  SELECT array_agg(job.id)
+  FROM sized CROSS JOIN LATERAL unnest(sized.job_ids) AS job (id)
+  WHERE greatest(
+    sized.memory_mib,
+    (SELECT max(a.peak_memory_mib) FROM job_attempt_resources AS a WHERE a.job_id = job.id)
+  ) > room_mib
 $$;

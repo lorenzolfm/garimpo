@@ -886,14 +886,16 @@ fn parse_nix_daemon_memory(
     let Some(report) = report else {
         return Ok(database::queries::ci_workers::NixDaemonMemoryReport::Unlimited);
     };
-    report.limit_mib.map_or(
-        Ok(database::queries::ci_workers::NixDaemonMemoryReport::Unreadable),
-        |limit| {
+    match report.limit {
+        crate::grpc::whole::public::nix_daemon_memory_report::Limit::Unreadable(()) => {
+            Ok(database::queries::ci_workers::NixDaemonMemoryReport::Unreadable)
+        },
+        crate::grpc::whole::public::nix_daemon_memory_report::Limit::LimitMib(limit) => {
             database::queries::ci_workers::NixDaemonMemoryLimit::try_from_mib(limit)
                 .map(database::queries::ci_workers::NixDaemonMemoryReport::Limited)
                 .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
         },
-    )
+    }
 }
 
 fn parse_budget_report(
@@ -2917,6 +2919,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     infra_failed,
                 ) => {
                     let network_failure = infra_failed.network_failure;
+                    if network_failure && infra_failed.out_of_memory {
+                        return Err(tonic::Status::invalid_argument(
+                            "a failure has one cause: network_failure or out_of_memory",
+                        ));
+                    }
                     match parse_summary(infra_failed.summary_markdown)? {
                         Some(summary_markdown) if network_failure => {
                             database::queries::ci_runs::JobCompletion::NetworkFailed {

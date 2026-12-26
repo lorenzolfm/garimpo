@@ -886,8 +886,10 @@ expected size of `server` was 262 MiB, although it compiles the whole server.
 ### 1. What the Worker Reports
 
 A worker that has a Nix daemon observer sends the daemon's memory limit in each heartbeat. The
-observer reads it from the cgroup of the daemon's pod, so nobody has to configure it, and a changed
-limit counts from the next heartbeat.
+observer gets it from `--daemon-memory-limit-bytes`, or from the daemon's cgroup with
+`--daemon-cgroup`. On `homelab-2` the Kubernetes Downward API fills in the option from the pod's own
+limit, so the number is only in one place. The server needs no setting, and a changed limit counts
+from the first heartbeat after the pod restarts with it.
 
 - The server stores the limit (`workers.nix_daemon_memory_limit_mib`) and works out the **room** for
   builds: the limit minus 1 GiB, or minus a quarter of a limit below 4 GiB. That part is for the
@@ -918,7 +920,8 @@ The rule uses the leases and not the daemon's available memory. The page cache o
 memory there, so a daemon that is nearly idle can look full, and a large job would never start.
 
 If a build uses more than its expected size, the sum of the real use can still pass the limit. The next
-lease then knows the larger size: a measured attempt counts at once, also one that failed.
+lease then knows the larger size: a measured attempt on the default branch counts at once, also one
+that failed, and so does an earlier attempt of the same job.
 
 ### 3. A Build That Compiled Nothing
 

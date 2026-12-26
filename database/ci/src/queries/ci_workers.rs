@@ -161,7 +161,12 @@ impl NixDaemonMemory {
         };
         match (limit_mib, room_mib) {
             (None, None) => Ok(None),
-            (Some(limit), Some(room)) if *room < *limit => {
+            (Some(limit), Some(room))
+                if (NIX_DAEMON_MEMORY_LIMIT_MIB_MIN..=NIX_DAEMON_MEMORY_LIMIT_MIB_MAX)
+                    .contains(&*limit)
+                    && *room >= WORKER_BUDGET_MEMORY_MIB_MIN
+                    && *room < *limit =>
+            {
                 Ok(Some(Self { limit_mib: raw(limit), room_mib: raw(room) }))
             },
             (limit, room) => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
@@ -322,7 +327,10 @@ impl WorkerBudget {
             .min(*self.memory_mib);
         let memory_mib = crate::types::PositiveInteger::try_from(memory_mib)
             .unwrap_or_else(|_| unreachable!("a budget's memory is at least the minimum"));
-        Self { memory_mib, ..self }
+        let within = Self { memory_mib, ..self };
+        assert!(within.memory_mib_u32() <= daemon.room_mib());
+        assert!(within.memory_mib_u32() <= self.memory_mib_u32());
+        within
     }
 
     #[must_use]

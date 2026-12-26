@@ -2008,3 +2008,22 @@ async fn a_build_that_compiled_nothing_does_not_make_a_job_small() -> TestResult
     assert_eq!(fleet.expected_size("lint").await?, (4_000, 1_000));
     Ok(())
 }
+
+#[tokio::test]
+async fn homelab_2_downloads_a_job_that_it_could_never_build() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let homelab = fleet.homelab_2(NIX_DAEMON_LIMIT_MIB).await?;
+    fleet.measured(homelab, 100, "test", on_main(10_292, 60)).await?;
+    let spec = serde_json::json!({ "cache_status": "cached" });
+    let cached = database::queries::ci_runs::NewJobSpec {
+        spec_json: database::types::ci::JobSpecJson::try_new(spec)?,
+        ..build("test")?
+    };
+    let run = fleet.run(1, vec![cached]).await?;
+    assert_eq!(fleet.waits(run).await?, [None]);
+
+    let lane = database::queries::ci_runs::LeaseRequestLane::CachedBuild;
+    let leased = fleet.ask_lane(homelab, lane).await?.ok_or("a download needs no memory")?;
+    assert_eq!(leased.job.name.as_str(), "test");
+    Ok(())
+}

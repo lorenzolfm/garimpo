@@ -3327,26 +3327,29 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
             &bearer,
         )
     };
-    let limit = |limit_mib| Some(crate::proto::NixDaemonMemoryReport { limit_mib });
+    let report = |limit| Some(crate::proto::NixDaemonMemoryReport { limit: Some(limit) });
+    let limit = |mib| report(crate::proto::nix_daemon_memory_report::Limit::LimitMib(mib));
+    let unreadable = report(crate::proto::nix_daemon_memory_report::Limit::Unreadable(()));
     let ten_gib = Some(crate::proto::NixDaemonMemory { limit_mib: 10_240, room_mib: 9_216 });
     for (report, expected) in [
         (None, None),
-        (limit(None), None),
-        (limit(Some(10_240)), ten_gib),
-        (limit(None), ten_gib),
-        (
-            limit(Some(2_048)),
-            Some(crate::proto::NixDaemonMemory { limit_mib: 2_048, room_mib: 1_536 }),
-        ),
+        (unreadable, None),
+        (limit(10_240), ten_gib),
+        (unreadable, ten_gib),
+        (limit(2_048), Some(crate::proto::NixDaemonMemory { limit_mib: 2_048, room_mib: 1_536 })),
         (None, None),
-        (limit(Some(10_240)), ten_gib),
+        (limit(10_240), ten_gib),
     ] {
         let beaten = worker_client.heartbeat(beat(report)).await.unwrap().into_inner();
         assert_eq!(beaten.worker.unwrap().nix_daemon_memory, expected, "after {report:?}");
     }
-    for limit_mib in [0, 511, 16_777_217, u32::MAX] {
-        let refused = worker_client.heartbeat(beat(limit(Some(limit_mib)))).await.unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{limit_mib}");
+    let refused_reports = [0, 511, 16_777_217, u32::MAX]
+        .map(limit)
+        .into_iter()
+        .chain([Some(crate::proto::NixDaemonMemoryReport { limit: None })]);
+    for report in refused_reports {
+        let refused = worker_client.heartbeat(beat(report)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{report:?}");
     }
     let listed = control
         .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
@@ -3418,15 +3421,16 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
             .into_inner()
             .assignment
             .unwrap();
-        let ended = worker_client
-            .complete_job(bearer_request(
+        let job_id = leased.job.unwrap().id;
+        let completion = |network_failure| {
+            bearer_request(
                 crate::proto::CompleteJobRequest {
-                    job_id: leased.job.unwrap().id,
+                    job_id,
                     lease_id: leased.lease_id,
                     outcome: Some(crate::proto::complete_job_request::Outcome::InfraFailed(
                         crate::proto::JobInfraFailedInput {
                             summary_markdown: Some("Infrastructure failure".to_owned()),
-                            network_failure: false,
+                            network_failure,
                             out_of_memory,
                         },
                     )),
@@ -3434,10 +3438,13 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
                     summary_json: None,
                 },
                 &bearer,
-            ))
-            .await
-            .unwrap()
-            .into_inner();
+            )
+        };
+        if out_of_memory {
+            let refused = worker_client.complete_job(completion(true)).await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "one failure, two causes");
+        }
+        let ended = worker_client.complete_job(completion(false)).await.unwrap().into_inner();
         assert_eq!(
             ended.job.unwrap().state,
             i32::from(crate::proto::JobState::Queued),

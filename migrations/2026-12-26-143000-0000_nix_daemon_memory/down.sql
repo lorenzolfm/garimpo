@@ -1,4 +1,4 @@
-DROP FUNCTION job_outgrows_nix_daemon(BIGINT, INTEGER, TIMESTAMPTZ, INTEGER);
+DROP FUNCTION jobs_too_large_for_nix_daemon(INTEGER, BIGINT, TIMESTAMPTZ, INTEGER);
 
 CREATE OR REPLACE FUNCTION expected_job_sizes_batch(
   target_project_ids BIGINT[],

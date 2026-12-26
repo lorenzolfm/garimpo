@@ -1225,8 +1225,9 @@ impl WaitingJob<'_> {
         let mut below_floor: Vec<&Seat> = Vec::new();
         let mut too_big: Option<scheduler::PlacementHeadroom> = None;
         let mut never_fits: Vec<String> = Vec::new();
-        let mut out_of_memory: Vec<&Seat> = Vec::new();
-        let mut needed_mib = 0;
+        let mut full: Vec<&Seat> = Vec::new();
+        let mut out_of_memory: std::collections::BTreeMap<u32, Vec<&Seat>> =
+            std::collections::BTreeMap::new();
         for &seat in seats {
             let size = seat.size(self.job, self.lane, sizes);
             match seat.build_block(self.job, size) {
@@ -1234,8 +1235,7 @@ impl WaitingJob<'_> {
                 BuildBlock::BelowMemoryFloor => below_floor.push(seat),
                 BuildBlock::TooBig => too_big = too_big.or(Some(size)),
                 BuildBlock::NoDaemonMemory => {
-                    out_of_memory.push(seat);
-                    needed_mib = size.memory_mib;
+                    out_of_memory.entry(size.memory_mib).or_default().push(seat);
                 },
                 BuildBlock::NeverFitsDaemon(daemon) => never_fits.push(format!(
                     "{} can't run it: it needs {} GiB, and the Nix daemon there has {} GiB for \
@@ -1244,7 +1244,7 @@ impl WaitingJob<'_> {
                     tenths_rounded_up(size.memory_mib, 1_024),
                     tenths_rounded_down(daemon.room_mib(), 1_024),
                 )),
-                BuildBlock::NoFreeSlot => {},
+                BuildBlock::NoFreeSlot => full.push(seat),
             }
         }
         let mut reasons: Vec<String> = reserved
@@ -1262,25 +1262,15 @@ impl WaitingJob<'_> {
                 tenths_rounded_up(size.cores_millicores, 1_000),
             ));
         }
-        if !out_of_memory.is_empty() {
-            reasons.push(format!(
+        reasons.extend(out_of_memory.iter().map(|(&needed_mib, seats)| {
+            format!(
                 "waiting for {} GiB of the Nix daemon's memory on {}",
                 tenths_rounded_up(needed_mib, 1_024),
-                names(&out_of_memory),
-            ));
-        }
-        if !never_fits.is_empty() && reasons.is_empty() {
-            let full: Vec<&Seat> = seats
-                .iter()
-                .copied()
-                .filter(|seat| {
-                    let size = seat.size(self.job, self.lane, sizes);
-                    seat.build_block(self.job, size) == BuildBlock::NoFreeSlot
-                })
-                .collect();
-            if !full.is_empty() {
-                reasons.push(format!("no free build slot on {}", names(&full)));
-            }
+                names(seats),
+            )
+        }));
+        if !never_fits.is_empty() && reasons.is_empty() && !full.is_empty() {
+            reasons.push(format!("no free build slot on {}", names(&full)));
         }
         reasons.extend(never_fits);
         (!reasons.is_empty()).then(|| reasons.join("; "))
