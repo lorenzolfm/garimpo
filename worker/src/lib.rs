@@ -17,6 +17,7 @@ pub mod nix;
 pub mod nix_gc;
 pub mod path_glob;
 pub mod pipeline;
+mod reuse_key;
 pub mod secrets;
 pub mod step;
 pub mod step_artifacts;
@@ -989,7 +990,7 @@ where
     }))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum NixSystem {
     X86_64Linux,
     Aarch64Linux,

@@ -912,7 +912,8 @@ pub const fn conclusion_for(
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
         | database::queries::ci_runs::JobLifecycle::Running { .. }
         | database::queries::ci_runs::JobLifecycle::Stopping { .. } => return None,
-        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => CheckRunConclusion::Success,
+        database::queries::ci_runs::JobLifecycle::Succeeded { .. }
+        | database::queries::ci_runs::JobLifecycle::Reused { .. } => CheckRunConclusion::Success,
         database::queries::ci_runs::JobLifecycle::Failed { .. }
         | database::queries::ci_runs::JobLifecycle::Refused { .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
@@ -1007,6 +1008,15 @@ fn skip_summary(base_url: &str, reason: database::queries::ci_runs::SkipReason) 
 }
 
 #[must_use]
+fn reuse_summary(base_url: &str, source_run_id: database::types::RunId) -> String {
+    format!(
+        "Reused from [run #{}]({}), which passed on the same tree.",
+        *source_run_id,
+        details_url(base_url, source_run_id),
+    )
+}
+
+#[must_use]
 pub fn run_check_run_output(
     base_url: &str,
     context: &database::queries::ci_runs::RunCheckContext,
@@ -1019,6 +1029,7 @@ pub fn run_check_run_output(
     let mut timed_out = 0_usize;
     let mut allowed = 0_usize;
     let mut skipped = 0_usize;
+    let mut reused = 0_usize;
     for job in &context.jobs {
         if job.is_allowed_failure() {
             allowed += 1;
@@ -1029,6 +1040,10 @@ pub fn run_check_run_output(
                 skipped += 1;
             },
             database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
+            database::queries::ci_runs::JobLifecycle::Reused { .. } => {
+                succeeded += 1;
+                reused += 1;
+            },
             database::queries::ci_runs::JobLifecycle::Incomplete { .. } => incomplete += 1,
             database::queries::ci_runs::JobLifecycle::Failed { .. }
             | database::queries::ci_runs::JobLifecycle::Refused { .. }
@@ -1053,6 +1068,9 @@ pub fn run_check_run_output(
     };
     if skipped > 0 {
         exceptions = format!("{exceptions}, {skipped} skipped");
+    }
+    if reused > 0 {
+        exceptions = format!("{exceptions}, {reused} reused");
     }
     let name = check_run_name(&AGGREGATE_JOB_NAME);
     let mode = context.project.mode;
@@ -1197,7 +1215,7 @@ pub fn run_check_run_output(
         let max_body = CHECK_RUN_OUTPUT_BYTES_MAX - AGGREGATE_TABLE_TRUNCATION_NOTE.len();
         let mut truncated = false;
         for job in &context.jobs {
-            let skip;
+            let linked;
             let (state_label, job_summary) = match &job.lifecycle {
                 database::queries::ci_runs::JobLifecycle::Queued { .. } => ("queued", ""),
                 database::queries::ci_runs::JobLifecycle::Leased { .. } => ("leased", ""),
@@ -1217,8 +1235,12 @@ pub fn run_check_run_output(
                     (label, summary_markdown.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => {
-                    skip = skip_summary(base_url, *reason);
-                    ("skipped", skip.as_str())
+                    linked = skip_summary(base_url, *reason);
+                    ("skipped", linked.as_str())
+                },
+                database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
+                    linked = reuse_summary(base_url, *source_run_id);
+                    ("reused", linked.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Cancelled {
                     summary_markdown, ..
@@ -1483,6 +1505,19 @@ pub fn check_run_output_header(
                 || format!("Shadow run #{run_id} failed on `{ref_name}` (not gating)."),
             );
             (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
+            let summary = reuse_summary(base_url, *source_run_id);
+            match mode {
+                database::types::ProjectMode::Gate => (
+                    format!("{name}: passed (reused)"),
+                    format!("{summary} Run #{run_id} on `{ref_name}`."),
+                ),
+                database::types::ProjectMode::Shadow => (
+                    format!("{name}: shadow passed (reused)"),
+                    format!("{summary} Shadow run #{run_id} on `{ref_name}` (not gating)."),
+                ),
+            }
         },
         database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => (
             format!("{name}: skipped"),
@@ -3969,6 +4004,7 @@ pub(crate) fn ci_input(
             required_labels: project.default_labels.clone(),
             spec_json,
             max_attempts,
+            reuse_key: None,
         }],
     }
 }
@@ -4094,7 +4130,10 @@ mod tests {
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
         let lease_id = database::types::LeaseId::try_from(1).unwrap();
         let non_terminal = [
-            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+            database::queries::ci_runs::JobLifecycle::Queued {
+                last_lease_id: None,
+                retry_at: None,
+            },
             database::queries::ci_runs::JobLifecycle::Leased {
                 worker_id,
                 lease_id,
@@ -4287,7 +4326,19 @@ mod tests {
                 "Replaced by [run #43](https://ci.example/runs/43).",
             ),
             (
-                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                database::queries::ci_runs::JobLifecycle::Reused {
+                    source_run_id: database::types::RunId::try_from(41).unwrap(),
+                    finished_at: now,
+                },
+                ": passed (reused)",
+                ": shadow passed (reused)",
+                "Reused from [run #41](https://ci.example/runs/41), which passed on the same tree.",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Queued {
+                    last_lease_id: None,
+                    retry_at: None,
+                },
                 ": queued",
                 ": shadow (queued)",
                 "not gating",
@@ -4469,7 +4520,10 @@ mod tests {
         ] {
             let mut context = make_context(
                 mode,
-                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                database::queries::ci_runs::JobLifecycle::Queued {
+                    last_lease_id: None,
+                    retry_at: None,
+                },
             );
             context.waits_for_deploy_worker = true;
             let (waiting_title, summary) =
@@ -4753,7 +4807,29 @@ mod tests {
         let (_, _, text) = crate::github::run_check_run_output("https://ci.example", &context);
         assert!(text.unwrap().contains("Replaced by [run #42](https://ci.example/runs/42)."));
 
-        let queued = || database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None };
+        context.jobs[2].lifecycle = database::queries::ci_runs::JobLifecycle::Reused {
+            source_run_id: database::types::RunId::try_from(41).unwrap(),
+            finished_at: now,
+        };
+        let (_, summary, text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
+        assert!(summary.contains("1 allowed failure, 1 reused"), "{summary}");
+        let table = text.unwrap();
+        let row = "`reused` | Reused from [run #41](https://ci.example/runs/41), which passed";
+        assert!(table.contains(row), "{table}");
+        assert_eq!(
+            crate::github::conclusion_for_job(
+                context.project.mode,
+                &context.jobs[2],
+                &serde_json::json!({}),
+            ),
+            Some(crate::github::CheckRunConclusion::Success)
+        );
+
+        let queued = || database::queries::ci_runs::JobLifecycle::Queued {
+            last_lease_id: None,
+            retry_at: None,
+        };
         context.jobs.push(make_job(4, "publish", queued()));
         context.jobs.push(make_job(5, "deploy", queued()));
         context.deploy_waits = [context.jobs[4].id].into();
@@ -5303,6 +5379,7 @@ memory_mib = 512
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            reuse_key: None,
         }
     }
 

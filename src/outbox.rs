@@ -165,10 +165,9 @@ impl Handler {
 }
 
 fn decoded<M: features::outbox::Message>(
-    claimed: &database::queries::outbox::Claimed,
+    payload: database::queries::outbox::Payload,
 ) -> Result<M, Delivered> {
-    let value = (**claimed.payload()).clone();
-    serde_json::from_value(value).map_err(|error| Delivered::Undecoded {
+    serde_json::from_value(payload.into_value()).map_err(|error| Delivered::Undecoded {
         type_name: std::any::type_name::<M>(),
         error: error.to_string(),
     })
@@ -181,11 +180,12 @@ fn deliver_in_database<M: InDatabase>(
     deadline: tokio::time::Instant,
 ) -> Delivery {
     Box::pin(async move {
-        let message = match decoded::<M>(&claimed) {
+        let (id, hold) = (claimed.id(), claimed.hold());
+        let message = match decoded::<M>(claimed.into_payload()) {
             Ok(message) => message,
             Err(failed) => return failed,
         };
-        let (id, hold, message) = (claimed.id(), claimed.hold(), std::sync::Arc::new(message));
+        let message = std::sync::Arc::new(message);
         let handled = writes.write(async move |connection| {
             if !database::queries::outbox::finish(connection, hold).await? {
                 return Ok(false);
@@ -209,13 +209,13 @@ fn deliver_prepared<M: Prepared>(
     deadline: tokio::time::Instant,
 ) -> Delivery {
     Box::pin(async move {
-        let message = match decoded::<M>(&claimed) {
+        let hold = claimed.hold();
+        let message = match decoded::<M>(claimed.into_payload()) {
             Ok(message) => message,
             Err(failed) => return failed,
         };
         let handled = async {
             let plan = database::within(M::TRANSACTIONS, M::prepare(context, message)).await?;
-            let hold = claimed.hold();
             writes
                 .write(async move |connection| {
                     if !database::queries::outbox::finish(connection, hold).await? {
@@ -242,17 +242,17 @@ fn deliver_outside<M: Outside>(
     deadline: tokio::time::Instant,
 ) -> Delivery {
     Box::pin(async move {
-        let message = match decoded::<M>(&claimed) {
+        let (id, hold) = (claimed.id(), claimed.hold());
+        let message = match decoded::<M>(claimed.into_payload()) {
             Ok(message) => message,
             Err(failed) => return failed,
         };
-        let handled = database::within(M::TRANSACTIONS, M::handle(context, claimed.id(), message));
+        let handled = database::within(M::TRANSACTIONS, M::handle(context, id, message));
         match tokio::time::timeout_at(deadline, handled).await {
             Err(_elapsed) => return timed_out(),
             Ok(Err(error)) => return Delivered::refused(&error),
             Ok(Ok(())) => {},
         }
-        let hold = claimed.hold();
         let finished = writes.write(async move |connection| {
             database::queries::outbox::finish(connection, hold).await
         });

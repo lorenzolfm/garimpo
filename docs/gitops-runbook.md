@@ -95,6 +95,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
 | `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
 | `[defaults]` | `pull_request_priority` | No | `"normal"` | Default for `pull_request_priority` of each project. |
+| `[defaults]` | `reuse_pull_request_results` | No | `true` | Default for `reuse_pull_request_results` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -109,6 +110,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
 | `[[projects]]` | `pull_request_priority` | No | `[defaults]` | `"high"` or `"normal"`. Priority of the pull request runs that people start. See [below](#raise-the-priority-of-pull-requests). |
+| `[[projects]]` | `reuse_pull_request_results` | No | `[defaults]` | Let a push to the default branch reuse what its pull request passed. See [below](#reuse-pull-request-results). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -184,6 +186,34 @@ a key that it doesn't know. Deploy that version first, and add the key to homela
 An older server can't read a run that was raised either. Before you roll back to one, remove the key
 and revert the migration `2026-12-25-060000-0000_pull_request_priority`, which sets those runs to
 `normal`.
+
+### Reuse Pull Request Results
+
+When a pull request is merged and `main` gets the tree that the pull request was checked with, the
+push run takes the results of the jobs that passed there and runs only the rest. The
+[security policy](security-policy.md#results-reused-from-a-pull-request) has the rule. This is on
+by default. To run every job on `main` again:
+
+```toml
+[[projects]]
+repo = "lorenzolfm/homelab"
+reuse_pull_request_results = false
+```
+
+- A merge or squash gives `main` the pull request's tree only if the branch was up to date with
+  `main`. Otherwise every job runs.
+- A project with a `cache` still runs its Nix builds, to publish them. They go to the worker that
+  built them for the pull request if it has room, so most of them only upload.
+- To run everything once, start a run of `main` by hand, or use **Rerun all jobs** on the push run.
+- A reused job shows **Reused** on the run page and in the GitHub check, with a link to the run it
+  came from. It has no log, worker or duration of its own.
+- A worker older than the server sends no tree and no hashes, so nothing is reused until you
+  upgrade it.
+
+A server without [#704](https://github.com/lorenzolfm/garimpo/issues/704) refuses to start on this
+key, and can't read a reused job. Deploy the server first, and add the key to homelab after. Before
+you roll back, remove the key and revert the migration
+`2026-12-26-010000-0000_reuse_pull_request_results`, which turns reused jobs into succeeded ones.
 
 ---
 

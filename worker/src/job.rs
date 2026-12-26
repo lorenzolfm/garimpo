@@ -56,6 +56,7 @@ const FETCH_LOW_SPEED_TIME: std::time::Duration = std::time::Duration::from_secs
 const FETCH_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const FETCH_REASON_MAX_BYTES: usize = 256;
 const MIRROR_PAIR_RECONCILE_MAX: u32 = 4;
+const HEAD_TREE_OUTPUT_BYTES_MAX: usize = 256;
 pub const BASE_SHA_ENV_KEY: &str = "GARIMPO_BASE_SHA";
 
 const fn fetch_backoff_secs(attempt: u32, initial_secs: u64, max_secs: u64) -> u64 {
@@ -3302,6 +3303,7 @@ fn plan_eval_jobs(
     run_context: &crate::config::RunContext,
     changed_files: &crate::changed_files::ChangedFiles,
     check_skips: &crate::check_conditions::Skips,
+    reuse: crate::reuse_key::Context<'_>,
 ) -> Result<PlannedEvalJobs, String> {
     let mut external_names = std::collections::BTreeSet::new();
     let nix_aliases = crate::nix::job_aliases(discovered);
@@ -3325,16 +3327,16 @@ fn plan_eval_jobs(
         let report = nix_job
             .to_eval_report(".", &eval_job.required_labels)
             .map_err(|error| format!("failed to build spec for `{}`: {error}", nix_job.job_name))?;
-        let spec_json = match check_skips.get(&nix_job.job_name) {
-            Some(skip) => {
-                skipped_check_count += 1;
-                serde_json::json!({
-                    "flake_attr": nix_job.flake_attr,
-                    "skip_reason": skip.as_str(),
-                })
-                .to_string()
-            },
-            None => report.spec_json,
+        let (spec_json, reuse_key) = if let Some(skip) = check_skips.get(&nix_job.job_name) {
+            skipped_check_count += 1;
+            let spec = serde_json::json!({
+                "flake_attr": nix_job.flake_attr,
+                "skip_reason": skip.as_str(),
+            });
+            (spec.to_string(), None)
+        } else {
+            let key = crate::reuse_key::of_build(&report.spec_json, &report.required_labels)?;
+            (report.spec_json, Some(key))
         };
         planned.push(crate::proto::NewJobInput {
             name: report.name,
@@ -3346,6 +3348,7 @@ fn plan_eval_jobs(
             required_labels: report.required_labels,
             spec_json,
             max_attempts: Some(1),
+            reuse_key,
         });
     }
 
@@ -3419,6 +3422,7 @@ fn plan_eval_jobs(
                 required_labels,
                 spec_json: serde_json::Value::Object(spec).to_string(),
                 max_attempts: Some(step.max_attempts.get()),
+                reuse_key: None,
             });
             skipped_steps.insert(step_name.to_owned());
             path_skipped_steps.push(step_name.to_owned());
@@ -3476,6 +3480,7 @@ fn plan_eval_jobs(
                 serde_json::Value::String(step.when.status.as_str().to_owned()),
             );
         }
+        let reuse_key = crate::reuse_key::of_step(step, &required_labels, reuse)?;
         let spec_json = serde_json::Value::Object(spec).to_string();
         planned.push(crate::proto::NewJobInput {
             name: step_name.to_owned(),
@@ -3487,6 +3492,7 @@ fn plan_eval_jobs(
             required_labels,
             spec_json,
             max_attempts: Some(step.max_attempts.get()),
+            reuse_key,
         });
         included_steps.insert(step_name.to_owned());
         step_count += 1;
@@ -3514,13 +3520,14 @@ async fn report_eval_jobs_with_retry(
     context: &crate::agent::Context,
     eval_job_id: i64,
     lease_id: i64,
+    head_tree: Option<String>,
     jobs: Vec<crate::proto::NewJobInput>,
     stopper: &mut crate::process::Stopper,
-) -> Result<usize, Ending> {
+) -> Result<Vec<crate::proto::Job>, Ending> {
     assert!(eval_job_id > 0);
     assert!(lease_id > 0);
     assert_ne!(jobs.len(), 0);
-    let payload = crate::proto::ReportEvalJobsRequest { eval_job_id, lease_id, jobs };
+    let payload = crate::proto::ReportEvalJobsRequest { eval_job_id, lease_id, jobs, head_tree };
     let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
         let mut request = tonic::Request::new(payload.clone());
@@ -3535,7 +3542,7 @@ async fn report_eval_jobs_with_retry(
             Err(cause) => return Err(stopped(cause, stopper.limit())),
         };
         match response {
-            Ok(response) => return Ok(response.into_inner().jobs.len()),
+            Ok(response) => return Ok(response.into_inner().jobs),
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
                 tracing::warn!(%status, "garimpo refused ReportEvalJobs: lease lost");
                 return Err(Ending::Abandon(crate::process::StopCause::LeaseLost));
@@ -3760,6 +3767,40 @@ fn eval_fetch_failure(
     }
 }
 
+async fn find_head_tree(
+    source: &std::path::Path,
+    head_sha: &str,
+    env: &[(String, String)],
+    stopper: &mut crate::process::Stopper,
+) -> Result<Option<String>, crate::process::StopCause> {
+    assert!(is_commit(head_sha));
+    let revision = format!("{head_sha}^{{tree}}");
+    let args = ["rev-parse", "--verify", "--end-of-options", revision.as_str()];
+    let found = crate::mutation_diff::run_git_capture(
+        source,
+        &args,
+        env,
+        HEAD_TREE_OUTPUT_BYTES_MAX,
+        stopper,
+    )
+    .await;
+    match found {
+        Ok(output) => {
+            let tree = String::from_utf8_lossy(&output).trim().to_owned();
+            if is_commit(&tree) {
+                return Ok(Some(tree));
+            }
+            tracing::warn!(head_sha, "git named no tree for the commit");
+            Ok(None)
+        },
+        Err(crate::mutation_diff::DiffCommandError::Failed(reason)) => {
+            tracing::warn!(head_sha, reason, "could not find the tree of the commit");
+            Ok(None)
+        },
+        Err(crate::mutation_diff::DiffCommandError::Stopped(cause)) => Err(cause),
+    }
+}
+
 async fn execute_nix_eval(
     context: &crate::agent::Context,
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
@@ -3807,6 +3848,11 @@ async fn execute_nix_eval(
     if let Some(ending) = fetched {
         return (ending, stats);
     }
+
+    let head_tree = match find_head_tree(&source, &run.head_sha, &env, stopper).await {
+        Ok(head_tree) => head_tree,
+        Err(cause) => return (stopped(cause, stopper.limit()), stats),
+    };
 
     let host_system = context.host.nix_system();
     let config = match load_ci_config(&source, project, host_system) {
@@ -4055,12 +4101,18 @@ async fn execute_nix_eval(
         default_branch,
         &changed_files,
     );
-    let mut planned =
-        match plan_eval_jobs(job, &discovered, &config, &run_context, &changed_files, &check_skips)
-        {
-            Ok(planned) => planned,
-            Err(reason) => return (failed(None, reason), stats),
-        };
+    let mut planned = match plan_eval_jobs(
+        job,
+        &discovered,
+        &config,
+        &run_context,
+        &changed_files,
+        &check_skips,
+        crate::reuse_key::Context::new(run, project),
+    ) {
+        Ok(planned) => planned,
+        Err(reason) => return (failed(None, reason), stats),
+    };
     match crate::deploy_gates::check(&config, &discovered, &run_context, default_branch) {
         Ok(exemptions) => {
             for crate::deploy_gates::Exemption { deploy, job, reason } in exemptions {
@@ -4147,13 +4199,19 @@ async fn execute_nix_eval(
         } else {
             None
         };
-        let reported_count =
-            match report_eval_jobs_with_retry(context, job.id, lease_id, planned.jobs, stopper)
-                .await
-            {
-                Ok(count) => count,
-                Err(ending) => return (ending, stats),
-            };
+        let reported = match report_eval_jobs_with_retry(
+            context,
+            job.id,
+            lease_id,
+            head_tree,
+            planned.jobs,
+            stopper,
+        )
+        .await
+        {
+            Ok(jobs) => jobs,
+            Err(ending) => return (ending, stats),
+        };
         if let Some(roots) = retained {
             let full = {
                 let mut rooted = context.nix_roots.lock().await;
@@ -4165,10 +4223,23 @@ async fn execute_nix_eval(
             }
         }
         let skipped_count = planned.path_skipped_steps.len() + check_skips.len();
-        let queued_count = reported_count.saturating_sub(skipped_count);
+        let mut reused_count = 0_usize;
+        for job in &reported {
+            if let Some(source) = job.reused_from_run_id {
+                reused_count += 1;
+                logs.system(&format!(
+                    "reusing the result of `{}` from run #{source}, which passed on the same tree",
+                    job.name
+                ))
+                .await;
+            }
+        }
+        let queued_count = reported.len().saturating_sub(skipped_count + reused_count);
+        let reused_text =
+            if reused_count > 0 { format!(", reused {reused_count}") } else { String::new() };
         let mutation_suffix = if mutation_diff_planned { " and 1 mutation-diff job" } else { "" };
         logs.system(&format!(
-            "queued {queued_count} job(s): {} flake check(s), \
+            "queued {queued_count} job(s){reused_text}: {} flake check(s), \
              {} ci.toml step(s){mutation_suffix}",
             planned.nix_count, planned.step_count
         ))
@@ -8360,6 +8431,46 @@ mod tests {
         assert_eq!(crate::job::elapsed_text(std::time::Duration::from_secs(3_725)), "1h 02m 05s");
     }
 
+    #[tokio::test]
+    async fn the_tree_of_a_commit_stays_the_same_when_it_is_squashed() {
+        let dir = std::env::temp_dir().join(format!("garimpo-head-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "--initial-branch=main"]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let empty = git(&dir, &["rev-parse", "HEAD"]);
+        git(&dir, &["checkout", "-qb", "topic"]);
+        for text in ["one", "two"] {
+            std::fs::write(dir.join("file"), text).unwrap();
+            git(&dir, &["add", "file"]);
+            git(&dir, &["commit", "-qm", text]);
+        }
+        let topic = git(&dir, &["rev-parse", "HEAD"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        git(&dir, &["merge", "-q", "--squash", "topic"]);
+        git(&dir, &["commit", "-qm", "squashed"]);
+        let squashed = git(&dir, &["rev-parse", "HEAD"]);
+        assert_ne!(topic, squashed);
+
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let env = [("PATH".to_owned(), runtime.path)];
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let mut trees = Vec::new();
+        for head in [&topic, &squashed, &empty, &"f".repeat(40)] {
+            trees.push(crate::job::find_head_tree(&dir, head, &env, &mut stopper).await.unwrap());
+        }
+        let expected = git(&dir, &["rev-parse", "topic^{tree}"]);
+        assert_eq!(trees[0], Some(expected));
+        assert_eq!(trees[1], trees[0]);
+        assert!(trees[2].is_some());
+        assert_ne!(trees[2], trees[0]);
+        assert_eq!(trees[3], None, "an unknown commit has no tree, and the evaluation goes on");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn takes_only_full_lowercase_commits_and_builds_the_clone_url() {
         assert!(crate::job::is_commit(&"a".repeat(40)));
@@ -9227,6 +9338,9 @@ mod tests {
                 earlier_attempts: Vec::new(),
                 failure_cause: 0,
                 failure_line: None,
+                retry_at: None,
+                lost_on_workers: Vec::new(),
+                lost_lease_terminal: false,
                 id: job_id,
                 run_id,
                 name: "build".to_owned(),
@@ -9243,6 +9357,7 @@ mod tests {
                 lease_expires_at: None,
                 exit_code: None,
                 replaced_by_run_id: None,
+                reused_from_run_id: None,
                 wait_reason: None,
                 placement: None,
                 network_failure: false,
@@ -10486,6 +10601,9 @@ command = "touch {dir}/late-started"
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 20,
             run_id: 10,
             name: "diff-check".to_owned(),
@@ -10502,6 +10620,7 @@ command = "touch {dir}/late-started"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -10618,6 +10737,9 @@ command = "touch {dir}/late-started"
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -10634,6 +10756,7 @@ command = "touch {dir}/late-started"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -10716,6 +10839,7 @@ command = "touch {dir}/late-started"
             &pr_ctx,
             &crate::changed_files::ChangedFiles::Unknown,
             &crate::check_conditions::Skips::new(),
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
         )
         .unwrap();
         assert_eq!(planned.nix_count, 2);
@@ -10777,6 +10901,7 @@ when.paths = ["docs/**"]
             &pr_ctx,
             &changed,
             &crate::check_conditions::Skips::new(),
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
         )
         .unwrap();
         assert_eq!(paths_planned.path_skipped_steps, ["ios"]);
@@ -10825,6 +10950,7 @@ needs = ["fmtRust"]
             &pr_ctx,
             &crate::changed_files::ChangedFiles::Unknown,
             &check_skips,
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
         )
         .unwrap();
         assert_eq!((gated.nix_count, gated.step_count), (1, 1));
@@ -10870,6 +10996,7 @@ needs = ["fmtRust"]
             &pr_ctx,
             &crate::changed_files::ChangedFiles::Unknown,
             &crate::check_conditions::Skips::new(),
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
         )
         .unwrap();
         assert_eq!(recovery_planned.skipped_steps, ["no-deps"]);
@@ -11026,6 +11153,9 @@ needs = ["fmtRust"]
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 30,
             run_id: 11,
             name: "fmtRust".to_owned(),
@@ -11042,6 +11172,7 @@ needs = ["fmtRust"]
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -11304,6 +11435,9 @@ command = \"true\"
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -11320,6 +11454,7 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -11356,7 +11491,8 @@ command = \"true\"
                 &empty_cfg,
                 &ctx,
                 &crate::changed_files::ChangedFiles::Unknown,
-                &crate::check_conditions::Skips::new()
+                &crate::check_conditions::Skips::new(),
+                crate::reuse_key::Context { base_sha: None, publishes_builds: false }
             )
             .is_err()
         );
@@ -11372,7 +11508,8 @@ command = \"true\"
                 &reserved_step_cfg,
                 &ctx,
                 &crate::changed_files::ChangedFiles::Unknown,
-                &crate::check_conditions::Skips::new()
+                &crate::check_conditions::Skips::new(),
+                crate::reuse_key::Context { base_sha: None, publishes_builds: false }
             )
             .is_err()
         );
@@ -11388,7 +11525,8 @@ command = \"true\"
                 &leading_underscore_cfg,
                 &ctx,
                 &crate::changed_files::ChangedFiles::Unknown,
-                &crate::check_conditions::Skips::new()
+                &crate::check_conditions::Skips::new(),
+                crate::reuse_key::Context { base_sha: None, publishes_builds: false }
             )
             .is_err()
         );
@@ -11404,7 +11542,8 @@ command = \"true\"
                 &bad_label_cfg,
                 &ctx,
                 &crate::changed_files::ChangedFiles::Unknown,
-                &crate::check_conditions::Skips::new()
+                &crate::check_conditions::Skips::new(),
+                crate::reuse_key::Context { base_sha: None, publishes_builds: false }
             )
             .is_err()
         );
@@ -11422,7 +11561,8 @@ command = \"true\"
                 &group_cfg,
                 &ctx,
                 &crate::changed_files::ChangedFiles::Unknown,
-                &crate::check_conditions::Skips::new()
+                &crate::check_conditions::Skips::new(),
+                crate::reuse_key::Context { base_sha: None, publishes_builds: false }
             )
             .is_ok()
         );
@@ -11433,6 +11573,7 @@ command = \"true\"
             &ctx,
             &crate::changed_files::ChangedFiles::Unknown,
             &crate::check_conditions::Skips::new(),
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
         ) else {
             panic!("expected matrix group collision");
         };
@@ -11899,6 +12040,9 @@ command = \"true\"
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 1,
             run_id: 1,
             name: "build".to_owned(),
@@ -11915,6 +12059,7 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -13177,6 +13322,9 @@ command = \"true\"
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 1,
             run_id: 1,
             name: "nix-eval".to_owned(),
@@ -13193,6 +13341,7 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -13233,6 +13382,7 @@ command = "echo publish"
             &crate::config::RunContext::push("refs/heads/main"),
             &crate::changed_files::ChangedFiles::Unknown,
             &crate::check_conditions::Skips::new(),
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
         )
         .unwrap();
         assert_eq!(planned.step_count, 6);
@@ -13286,6 +13436,7 @@ command = "echo publish"
             &crate::config::RunContext::push("refs/heads/main"),
             &crate::changed_files::ChangedFiles::Unknown,
             &crate::check_conditions::Skips::new(),
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
         ) else {
             panic!("expected fan-in limit error");
         };
@@ -13387,6 +13538,9 @@ command = "echo publish"
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 21,
             run_id: 10,
             name: expanded_step.clone(),
@@ -13403,6 +13557,7 @@ command = "echo publish"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -13521,6 +13676,9 @@ command = "echo publish"
             earlier_attempts: Vec::new(),
             failure_cause: 0,
             failure_line: None,
+            retry_at: None,
+            lost_on_workers: Vec::new(),
+            lost_lease_terminal: false,
             id: 99,
             run_id: 42,
             name: "lint".to_owned(),
@@ -13537,6 +13695,7 @@ command = "echo publish"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            reused_from_run_id: None,
             wait_reason: None,
             placement: None,
             network_failure: false,
@@ -13889,6 +14048,9 @@ image = "alpine:3.21"
                 earlier_attempts: Vec::new(),
                 failure_cause: 0,
                 failure_line: None,
+                retry_at: None,
+                lost_on_workers: Vec::new(),
+                lost_lease_terminal: false,
                 id: 20,
                 run_id: 10,
                 name: case_name.to_owned(),
@@ -13905,6 +14067,7 @@ image = "alpine:3.21"
                 lease_expires_at: None,
                 github_check_run_id: None,
                 replaced_by_run_id: None,
+                reused_from_run_id: None,
                 wait_reason: None,
                 placement: None,
                 network_failure: false,
@@ -14125,6 +14288,9 @@ image = "alpine:3.21"
                 earlier_attempts: Vec::new(),
                 failure_cause: 0,
                 failure_line: None,
+                retry_at: None,
+                lost_on_workers: Vec::new(),
+                lost_lease_terminal: false,
                 id: job_id,
                 run_id,
                 name: "nix-eval".to_owned(),
@@ -14141,6 +14307,7 @@ image = "alpine:3.21"
                 lease_expires_at: None,
                 github_check_run_id: None,
                 replaced_by_run_id: None,
+                reused_from_run_id: None,
                 wait_reason: None,
                 placement: None,
                 network_failure: false,
@@ -14562,6 +14729,9 @@ image = "alpine:3.21"
             };
             let job = crate::proto::Job {
                 earlier_attempts: Vec::new(),
+                retry_at: None,
+                lost_on_workers: Vec::new(),
+                lost_lease_terminal: false,
                 id: job_id,
                 run_id: job_id,
                 name: step_name.to_owned(),
@@ -14578,6 +14748,7 @@ image = "alpine:3.21"
                 lease_expires_at: None,
                 github_check_run_id: None,
                 replaced_by_run_id: None,
+                reused_from_run_id: None,
                 wait_reason: None,
                 placement: None,
                 network_failure: false,
@@ -15372,6 +15543,9 @@ image = "alpine:3.21"
             };
             let job = crate::proto::Job {
                 earlier_attempts: Vec::new(),
+                retry_at: None,
+                lost_on_workers: Vec::new(),
+                lost_lease_terminal: false,
                 id: job_id,
                 run_id: job_id,
                 name: "container-build".to_owned(),
@@ -15388,6 +15562,7 @@ image = "alpine:3.21"
                 lease_expires_at: None,
                 github_check_run_id: None,
                 replaced_by_run_id: None,
+                reused_from_run_id: None,
                 wait_reason: None,
                 placement: None,
                 network_failure: false,

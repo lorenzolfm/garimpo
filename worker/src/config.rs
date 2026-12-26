@@ -283,7 +283,7 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct StepName(String);
 
 impl StepName {
@@ -324,7 +324,7 @@ impl std::fmt::Display for StepName {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct Label(String);
 
 impl Label {
@@ -358,7 +358,7 @@ impl std::fmt::Display for Label {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct EnvKey(String);
 
 impl EnvKey {
@@ -386,7 +386,7 @@ impl std::fmt::Display for EnvKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct SecretName(String);
 
 impl SecretName {
@@ -516,7 +516,7 @@ impl std::fmt::Display for FlakeAttr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct FlakeInstallable(String);
 
 impl FlakeInstallable {
@@ -554,7 +554,7 @@ impl std::fmt::Display for FlakeInstallable {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct BranchPattern(String);
 
 impl BranchPattern {
@@ -615,7 +615,7 @@ impl std::fmt::Display for BranchPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PathFilter {
     include: Vec<String>,
     exclude: Vec<String>,
@@ -672,7 +672,9 @@ impl PathFilter {
 
 pub use project_config::glob_matches;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerEvent {
     Push,
@@ -783,7 +785,7 @@ impl RunContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum StepArch {
     X86_64,
     Aarch64,
@@ -879,7 +881,7 @@ impl From<JobTimeout> for u32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct StepMaxAttempts {
     total: u32,
     delayed: bool,
@@ -913,7 +915,7 @@ impl Default for StepMaxAttempts {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepWhenStatus {
     #[default]
@@ -933,7 +935,7 @@ impl StepWhenStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub struct StepCondition {
     pub branch: Vec<BranchPattern>,
     pub event: Vec<TriggerEvent>,
@@ -1020,7 +1022,7 @@ impl OutputCondition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum CommandSpec {
     Shell(String),
     Argv { program: String, args: Vec<String> },
@@ -1029,7 +1031,7 @@ pub enum CommandSpec {
 pub const PREPARE_ENV_KEY: &str = "GARIMPO_PREPARE";
 const NOT_IN_A_PREPARE_COMMAND: [char; 10] = ['"', '\'', '\\', '$', '`', '|', '&', ';', '<', '>'];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PrepareCommand {
     program: String,
     args: Vec<String>,
@@ -1072,33 +1074,33 @@ impl PrepareCommand {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NixRunSpec {
     pub installable: FlakeInstallable,
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum NixShellEnvironment {
     DefaultDevShell,
     DevShell(FlakeInstallable),
     Packages { first: FlakeInstallable, rest: Vec<FlakeInstallable> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NixShellSpec {
     pub environment: NixShellEnvironment,
     pub command: CommandSpec,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum StepAction {
     Command(CommandSpec),
     NixRun(NixRunSpec),
     NixShell(NixShellSpec),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerNetwork {
     #[default]
@@ -1106,14 +1108,14 @@ pub enum ContainerNetwork {
     Default,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ContainerSandbox {
     pub image: String,
     pub network: ContainerNetwork,
     pub read_only_workspace: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub enum SandboxMode {
     #[default]
     Default,
@@ -1122,7 +1124,7 @@ pub enum SandboxMode {
     Container(ContainerSandbox),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ExemptReason(String);
 
 impl ExemptReason {
@@ -1218,7 +1220,7 @@ fn most_specific<'a, T>(
         .map(|(_, value)| value)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct JunitReportPattern(String);
 
 impl JunitReportPattern {
@@ -1269,7 +1271,7 @@ impl std::fmt::Display for JunitReportPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct ArtifactName(String);
 
 impl ArtifactName {
@@ -1307,7 +1309,7 @@ impl std::fmt::Display for ArtifactName {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct ArtifactPathPattern(String);
 
 impl ArtifactPathPattern {
@@ -1322,7 +1324,7 @@ impl ArtifactPathPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct ArtifactTargetPath(String);
 
 impl ArtifactTargetPath {
@@ -1337,21 +1339,21 @@ impl ArtifactTargetPath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ArtifactUploadSpec {
     pub name: Option<ArtifactName>,
     pub paths: Vec<ArtifactPathPattern>,
     pub when: StepWhenStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ArtifactDownloadSpec {
     pub from: StepName,
     pub name: Option<ArtifactName>,
     pub path: Option<ArtifactTargetPath>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CachePolicy {
     #[default]
@@ -1372,13 +1374,13 @@ impl CachePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum CachePathRoot {
     Workspace,
     Home,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct CachePath {
     root: CachePathRoot,
     relative: String,
@@ -1422,7 +1424,7 @@ impl CachePath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum CacheKeySegment {
     Literal(String),
     Os,
@@ -1430,7 +1432,7 @@ pub enum CacheKeySegment {
     HashFiles(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CacheKeyTemplate {
     raw: String,
     segments: Vec<CacheKeySegment>,
@@ -1463,7 +1465,7 @@ impl CacheKeyTemplate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StepCacheSpec {
     pub paths: Vec<CachePath>,
     pub key: CacheKeyTemplate,
@@ -1478,7 +1480,7 @@ impl StepCacheSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StepConfig {
     pub name: StepName,
     pub group: Option<StepName>,

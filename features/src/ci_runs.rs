@@ -857,9 +857,11 @@ pub async fn report_eval_jobs(
     worker_id: database::types::WorkerId,
     eval_job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
+    head_tree: Option<&database::types::GitTree>,
     new_jobs: &[database::queries::ci_runs::NewJobSpec],
 ) -> Result<database::queries::ci_runs::ReportEvalJobsOutcome, database::Error> {
     let new_jobs = new_jobs.to_vec();
+    let head_tree = head_tree.cloned();
     let (outcome, project_slug) = pool
         .write(async move |connection| {
             let outcome = database::queries::ci_runs::report_eval_jobs(
@@ -867,6 +869,7 @@ pub async fn report_eval_jobs(
                 worker_id,
                 eval_job_id,
                 lease_id,
+                head_tree.as_ref(),
                 &new_jobs,
             )
             .await?;
@@ -1140,6 +1143,7 @@ pub async fn complete_job_with_summary(
                         finished_at,
                     ),
                     database::queries::ci_runs::JobLifecycle::Refused { .. }
+                    | database::queries::ci_runs::JobLifecycle::Reused { .. }
                     | database::queries::ci_runs::JobLifecycle::Skipped { .. }
                     | database::queries::ci_runs::JobLifecycle::Queued { .. }
                     | database::queries::ci_runs::JobLifecycle::Leased { .. }

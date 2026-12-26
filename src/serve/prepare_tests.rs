@@ -213,6 +213,7 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
                 required_labels: Vec::new(),
                 spec_json: spec.to_string(),
                 max_attempts: Some(1),
+                reuse_key: None,
             };
         let deploy = serde_json::json!({
             "ci_toml_step": "deploy", "secrets": ["DEPLOY_TOKEN"], "prepare": true,

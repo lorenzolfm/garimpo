@@ -854,6 +854,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                     required_labels: vec!["homelab".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    reuse_key: None,
                 },
                 crate::proto::NewJobInput {
                     name: "ci-priority-2".to_owned(),
@@ -867,6 +868,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                     required_labels: vec!["homelab".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    reuse_key: None,
                 },
             ],
         })
@@ -1026,6 +1028,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                 required_labels: vec!["homelab".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                reuse_key: None,
             }],
         })
         .await
