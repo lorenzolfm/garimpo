@@ -269,19 +269,36 @@ fn runs_per_prune(interval: database::queries::cron_runs::Interval) -> u64 {
     runs
 }
 
+const WRITE_PERMITS_MIN: usize = 2;
+
+fn write_permits(connections_max: std::num::NonZeroU16, crons: usize) -> usize {
+    assert!(crons >= BUILT_IN_COUNT, "{crons} crons, without the scheduler's own");
+    let pool = usize::from(connections_max.get());
+    let headroom = pool.saturating_sub(crons);
+    let permits = headroom.max(WRITE_PERMITS_MIN).min(pool).min(crons);
+    assert!(permits >= 1);
+    assert!(permits <= pool);
+    assert!(permits <= crons);
+    permits
+}
+
 pub async fn run(
     schedule: std::sync::Arc<Schedule>,
     context: Context,
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let turn = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(write_permits(
+        context.database.connections_max(),
+        schedule.crons().len(),
+    )));
     let mut tasks = stop::Tasks::new();
     let (crons_draining, crons_drain) = stop::Draining::within(&tasks);
     for &cron in schedule.crons() {
-        let (context, turn, draining) = (context.clone(), turn.clone(), crons_draining.clone());
+        let (context, permits, draining) =
+            (context.clone(), permits.clone(), crons_draining.clone());
         tasks.spawn(cron.key.get(), |stop| async move {
-            let writes = Writes { database: context.database.clone(), turn, stop: stop.clone() };
+            let writes = Writes { database: context.database.clone(), permits, stop: stop.clone() };
             while !draining.has_begun() {
                 let span = tracing::info_span!(
                     "cron slot",
@@ -290,17 +307,16 @@ pub async fn run(
                     cron.run = tracing::field::Empty,
                 );
                 let slot = async {
-                    let woke = tokio::time::Instant::now();
                     let (key, interval, timeout) = (cron.key, cron.interval, cron.timeout);
                     let claimed = writes
-                        .write(async move |connection| {
+                        .write_timed(async move |connection| {
                             database::queries::cron_runs::claim(connection, key, interval, timeout)
                                 .await
                         })
                         .await;
                     let answered = tokio::time::Instant::now();
-                    let claim = match claimed {
-                        Ok(claim) => claim,
+                    let (began, claim) = match claimed {
+                        Ok(claimed) => claimed,
                         Err(error) => {
                             let retry_after = RETRY_AFTER.min(cron.interval.get());
                             let retry_ms = retry_after.as_millis();
@@ -327,7 +343,7 @@ pub async fn run(
                         );
                     }
                     if let database::queries::cron_runs::SlotRun::Claimed(run) = &claim.run {
-                        let deadline = woke + cron.timeout.get();
+                        let deadline = began + cron.timeout.get();
                         if stop.is_closed() {
                             assert!(
                                 draining.has_begun(),
@@ -446,21 +462,29 @@ pub async fn run(
 
 struct Writes {
     database: database_runtime::Database,
-    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
     stop: stop::Stop,
 }
 
 impl Writes {
-    async fn write<T, Body>(&self, body: Body) -> Result<T, WriteError>
+    async fn write_timed<T, Body>(
+        &self,
+        body: Body,
+    ) -> Result<(tokio::time::Instant, T), WriteError>
     where
         Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
     {
         let written = async {
-            let turn = self.turn.lock().await;
+            let permit = self
+                .permits
+                .acquire()
+                .await
+                .unwrap_or_else(|_| unreachable!("the cron's write semaphore is never closed"));
+            let began = tokio::time::Instant::now();
             let written =
                 database::within(database::Budget::of(1), self.database.write(body)).await;
-            drop(turn);
-            written
+            drop(permit);
+            written.map(|value| (began, value))
         };
         let cut = async {
             self.stop.closed().await;
@@ -470,6 +494,13 @@ impl Writes {
             written = written => written.map_err(WriteError::Database),
             () = cut => Err(WriteError::CutShort),
         }
+    }
+
+    async fn write<T, Body>(&self, body: Body) -> Result<T, WriteError>
+    where
+        Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
+    {
+        self.write_timed(body).await.map(|(_, value)| value)
     }
 }
 
@@ -570,6 +601,16 @@ mod tests {
     #[test]
     fn the_crons_pool_has_a_connection_for_each_built_in_job_and_one_for_the_runner() {
         assert_eq!(crate::cron::CONNECTIONS_EXTRA, crate::cron::BUILT_IN.len() + 1);
+    }
+
+    #[test]
+    fn write_permits_size_to_pool_headroom_with_a_floor_of_two() {
+        let pool = |n| std::num::NonZeroU16::new(n).unwrap();
+        assert_eq!(crate::cron::write_permits(pool(15), 12), 3);
+        assert_eq!(crate::cron::write_permits(pool(4), 2), 2);
+        assert_eq!(crate::cron::write_permits(pool(4), 3), 2);
+        assert_eq!(crate::cron::write_permits(pool(1), 2), 1);
+        assert_eq!(crate::cron::write_permits(pool(4), 1), 1);
     }
 
     fn at(seconds: i64) -> time::OffsetDateTime {
