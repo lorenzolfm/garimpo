@@ -2,21 +2,30 @@
 let
   inherit (pkgs) lib;
 
-  program =
-    name: check:
-    lib.getExe (
-      pkgs.writeShellApplication {
-        inherit name;
-        inherit (check) text;
-        runtimeInputs = check.tools;
-        runtimeEnv = check.env or { };
-        inheritPath = false;
-      }
-    );
+  programs = lib.mapAttrs (
+    name:
+    {
+      tools,
+      text,
+      src ? null,
+      env ? { },
+    }:
+    {
+      inherit src;
+      program = lib.getExe (
+        pkgs.writeShellApplication {
+          inherit name text;
+          runtimeInputs = tools;
+          runtimeEnv = env;
+          inheritPath = false;
+        }
+      );
+    }
+  ) checks;
 
   start =
-    name: check: src:
-    "start ${name} alone ${name} ${program name check} ${src}\n";
+    name: program: src:
+    "start ${name} alone ${name} ${program} ${src}\n";
 
   run =
     name: attributes: starts:
@@ -36,9 +45,12 @@ let
     '';
 
   one =
-    name: check:
-    run "garimpo-lint-${name}" { src = check.src or null; } (start name check ''"''${src:-}"'');
+    name:
+    { src, program }:
+    run "garimpo-lint-${name}" { inherit src; } (start name program ''"''${src:-}"'');
 in
-run "garimpo-lint" { passthru = lib.mapAttrs one checks; } (
-  lib.concatStrings (lib.mapAttrsToList (name: check: start name check (check.src or "")) checks)
+run "garimpo-lint" { passthru = lib.mapAttrs one programs; } (
+  lib.concatStrings (
+    lib.mapAttrsToList (name: { src, program }: start name program (toString src)) programs
+  )
 )

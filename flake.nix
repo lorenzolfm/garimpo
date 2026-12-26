@@ -844,19 +844,9 @@
                 else
                   ''
                     latest="$(date --utc --date 'today + 6 months' +%F)"
-                    entries=(${
-                      lib.escapeShellArgs (
-                        lib.concatLists (
-                          lib.mapAttrsToList (name: entry: [
-                            name
-                            entry.until
-                          ]) entries
-                        )
-                      )
-                    })
-                    for ((index = 0; index < ''${#entries[@]}; index += 2)); do
-                      name="''${entries[index]}"
-                      until="''${entries[index + 1]}"
+                    ${lib.toShellVar "untils" (lib.mapAttrs (_: entry: entry.until) entries)}
+                    for name in "''${!untils[@]}"; do
+                      until="''${untils[$name]}"
                       if [ "$(date --utc --date "$until" +%F 2>/dev/null)" != "$until" ]; then
                         echo "vulnix.toml: $name's until, $until, is no day of the calendar" >&2
                         exit 1
