@@ -6,6 +6,7 @@ pub enum StepError {
     SecretNotAllowedForPullRequest { step: String, secret: String },
     SecretMasker(crate::secrets::SecretMaskerError),
     InvalidWorkspacePath(String),
+    InvalidWorkingDirectory { path: String, reason: &'static str },
     Io(String),
 }
 
@@ -21,6 +22,9 @@ impl std::fmt::Display for StepError {
             Self::SecretMasker(error) => std::fmt::Display::fmt(error, f),
             Self::InvalidWorkspacePath(path) => {
                 write!(f, "workspace path {path:?} cannot be safely mounted into container")
+            },
+            Self::InvalidWorkingDirectory { path, reason } => {
+                write!(f, "invalid working_directory {path:?}: {reason}")
             },
             Self::Io(message) => write!(f, "step execution I/O error: {message}"),
         }
@@ -153,7 +157,7 @@ pub fn build_step_invocation_with_summary(
     let offline = matches!(step.sandbox, crate::config::SandboxMode::NetworkNone);
     let (inner_program, inner_args, include_nix_vars) = match &step.action {
         crate::config::StepAction::Command(command) => {
-            let (prog, args) = expand_command_spec(command, &config.shell_binary);
+            let (prog, args) = expand_command_spec(command, step.shell, &config.shell_binary);
             (prog, args, false)
         },
         crate::config::StepAction::NixRun(nix_run) => {
@@ -168,7 +172,7 @@ pub fn build_step_invocation_with_summary(
         },
         crate::config::StepAction::NixShell(nix_shell) => {
             let (cmd_prog, cmd_args) =
-                expand_command_spec(&nix_shell.command, &config.shell_binary);
+                expand_command_spec(&nix_shell.command, step.shell, &config.shell_binary);
             let mut args = Vec::new();
             match &nix_shell.environment {
                 crate::config::NixShellEnvironment::DefaultDevShell => {
@@ -214,6 +218,10 @@ pub fn build_step_invocation_with_summary(
         },
         crate::config::SandboxMode::Container(container) => {
             let mount_mode = if container.read_only_workspace { "ro" } else { "rw" };
+            let container_workdir = match &step.working_directory {
+                Some(dir) => format!("/workspace/{}", dir.as_str()),
+                None => "/workspace".to_owned(),
+            };
             let mut args = vec![
                 "run".to_owned(),
                 "--rm".to_owned(),
@@ -222,7 +230,7 @@ pub fn build_step_invocation_with_summary(
                 "--security-opt=no-new-privileges:true".to_owned(),
                 format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
                 "--workdir".to_owned(),
-                "/workspace".to_owned(),
+                container_workdir,
                 "--volume".to_owned(),
                 format!("{}:/workspace:{mount_mode}", repo_dir.display()),
             ];
@@ -259,15 +267,66 @@ fn push_offline_substitute_flags(args: &mut Vec<String>, offline: bool) {
 
 fn expand_command_spec(
     command: &crate::config::CommandSpec,
-    shell_binary: &str,
+    shell: Option<crate::config::StepShell>,
+    default_shell_binary: &str,
 ) -> (String, Vec<String>) {
     match command {
-        crate::config::CommandSpec::Shell(script) => (
-            shell_binary.to_owned(),
-            vec!["-eu".to_owned(), "-c".to_owned(), "--".to_owned(), script.clone()],
-        ),
+        crate::config::CommandSpec::Shell(script) => match shell {
+            Some(preset) => {
+                let mut args: Vec<String> =
+                    preset.flags().iter().map(|flag| (*flag).to_owned()).collect();
+                args.push(script.clone());
+                (preset.as_str().to_owned(), args)
+            },
+            None => (
+                default_shell_binary.to_owned(),
+                vec!["-eu".to_owned(), "-c".to_owned(), "--".to_owned(), script.clone()],
+            ),
+        },
         crate::config::CommandSpec::Argv { program, args } => (program.clone(), args.clone()),
     }
+}
+
+fn resolve_working_directory(
+    repo_dir: &std::path::Path,
+    working_directory: Option<&crate::config::WorkingDirectory>,
+    is_container: bool,
+) -> Result<std::path::PathBuf, StepError> {
+    let Some(working_directory) = working_directory else {
+        return Ok(repo_dir.to_path_buf());
+    };
+    let relative = working_directory.as_str();
+    crate::step_artifacts::check_relative_path(relative).map_err(|reason| {
+        StepError::InvalidWorkingDirectory { path: relative.to_owned(), reason }
+    })?;
+    let mut current = repo_dir.to_path_buf();
+    for segment in relative.split('/') {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StepError::InvalidWorkingDirectory {
+                    path: relative.to_owned(),
+                    reason: "working_directory must not traverse a symbolic link",
+                });
+            },
+            Ok(_) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StepError::InvalidWorkingDirectory {
+                    path: relative.to_owned(),
+                    reason: "working_directory does not exist inside the repository",
+                });
+            },
+            Err(error) => return Err(StepError::Io(error.to_string())),
+        }
+    }
+    let meta = std::fs::metadata(&current).map_err(|error| StepError::Io(error.to_string()))?;
+    if !meta.is_dir() {
+        return Err(StepError::InvalidWorkingDirectory {
+            path: relative.to_owned(),
+            reason: "working_directory must be a directory",
+        });
+    }
+    if is_container { Ok(repo_dir.to_path_buf()) } else { Ok(current) }
 }
 
 pub(crate) fn run_context_env(context: &crate::config::RunContext) -> Vec<(&'static str, String)> {
@@ -461,11 +520,13 @@ pub(crate) async fn execute_step_with_masker(
             scrubbed.set_worker_var(key, value);
         }
 
+        let spawn_cwd =
+            resolve_working_directory(repo_dir, step.working_directory.as_ref(), is_container)?;
         let crate::process::PipedChild { mut child, stdout, stderr } =
             crate::process::spawn_scrubbed_piped(
                 &invocation.program,
                 &invocation.args,
-                Some(repo_dir),
+                Some(spawn_cwd.as_path()),
                 &scrubbed,
                 crate::process::ProcessGroup::New,
             )
@@ -1344,5 +1405,177 @@ image = "alpine:3.21"
         assert!(combined.contains("staging|true|[REDACTED]"), "unexpected logs: {combined}");
         assert!(!combined.contains("super_secret_token_value"));
         assert!(!combined.contains("override_attempt"));
+    }
+
+    #[test]
+    fn builds_invocations_for_shell_presets_and_container_working_directory() {
+        let toml = r#"
+[[steps]]
+name = "default-shell"
+command = "echo default"
+
+[[steps]]
+name = "bash-shell"
+shell = "bash"
+command = "echo bash"
+
+[[steps]]
+name = "dash-shell"
+shell = "dash"
+command = "echo dash"
+
+[[steps]]
+name = "zsh-nix-shell"
+shell = "zsh"
+nix_shell = "echo zsh"
+
+[[steps]]
+name = "container-subdir"
+working_directory = "frontend/app"
+command = ["npm", "test"]
+[steps.sandbox]
+mode = "container"
+image = "node:22-slim"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::default(),
+        );
+        let repo = std::path::Path::new("/work/repo");
+
+        let default_inv =
+            crate::step::build_step_invocation(&config.steps[0], repo, &exec_cfg, &[]);
+        assert_eq!(default_inv.program, "/bin/sh");
+        assert_eq!(default_inv.args, vec!["-eu", "-c", "--", "echo default"]);
+
+        let bash_inv = crate::step::build_step_invocation(&config.steps[1], repo, &exec_cfg, &[]);
+        assert_eq!(bash_inv.program, "bash");
+        assert_eq!(bash_inv.args, vec!["-euo", "pipefail", "-c", "--", "echo bash"]);
+
+        let dash_inv = crate::step::build_step_invocation(&config.steps[2], repo, &exec_cfg, &[]);
+        assert_eq!(dash_inv.program, "dash");
+        assert_eq!(dash_inv.args, vec!["-eu", "-c", "--", "echo dash"]);
+
+        let zsh_inv = crate::step::build_step_invocation(&config.steps[3], repo, &exec_cfg, &[]);
+        assert_eq!(zsh_inv.program, "nix");
+        assert_eq!(
+            zsh_inv.args,
+            vec!["develop", ".", "--command", "zsh", "-euo", "pipefail", "-c", "--", "echo zsh"]
+        );
+
+        let container_inv =
+            crate::step::build_step_invocation(&config.steps[4], repo, &exec_cfg, &[]);
+        assert_eq!(container_inv.program, "podman");
+        let workdir_pos = container_inv.args.iter().position(|arg| arg == "--workdir").unwrap();
+        assert_eq!(container_inv.args[workdir_pos + 1], "/workspace/frontend/app");
+    }
+
+    #[tokio::test]
+    async fn executes_host_step_in_working_directory_with_bash_pipefail() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-workdir-shell-test").unwrap();
+        let subdir = temp.path().join("packages/web");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("marker.txt"), "ok").unwrap();
+
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "check-dir"
+working_directory = "packages/web"
+shell = "bash"
+command = "test -f marker.txt && test -n \"$BASH_VERSION\" && pwd"
+
+[[steps]]
+name = "pipefail-check"
+working_directory = "packages/web"
+shell = "bash"
+command = "false | true"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let secrets = crate::secrets::SecretStore::new();
+        let ctx = crate::config::RunContext::push("refs/heads/main");
+
+        let ok_sink = crate::logs::MemoryLogSink::new();
+        let ok_outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[0],
+            &ctx,
+            &exec_cfg,
+            &secrets,
+            &ok_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_outcome.status, crate::step::StepStatus::Succeeded);
+        let expected_dir = std::fs::canonicalize(&subdir).unwrap();
+        assert!(ok_sink.combined_text().contains(&expected_dir.display().to_string()));
+
+        let fail_sink = crate::logs::MemoryLogSink::new();
+        let fail_outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[1],
+            &ctx,
+            &exec_cfg,
+            &secrets,
+            &fail_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fail_outcome.status, crate::step::StepStatus::Failed { exit_code: Some(1) });
+    }
+
+    #[tokio::test]
+    async fn rejects_symlink_missing_and_file_working_directory_at_execution() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-workdir-reject-test").unwrap();
+        let outside = crate::nix::TempDirGuard::create("garimpo-workdir-outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("link-dir")).unwrap();
+        std::fs::write(temp.path().join("plain-file"), "not a dir").unwrap();
+
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "symlink-step"
+working_directory = "link-dir"
+command = "true"
+
+[[steps]]
+name = "missing-step"
+working_directory = "does-not-exist"
+command = "true"
+
+[[steps]]
+name = "file-step"
+working_directory = "plain-file"
+command = "true"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let exec_cfg = crate::step::StepExecutorConfig::new(
+            crate::NixSystem::X86_64Linux,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        let secrets = crate::secrets::SecretStore::new();
+        let ctx = crate::config::RunContext::push("refs/heads/main");
+        let sink = crate::logs::MemoryLogSink::new();
+
+        for step in &config.steps {
+            let err =
+                crate::step::execute_step(temp.path(), step, &ctx, &exec_cfg, &secrets, &sink)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(err, crate::step::StepError::InvalidWorkingDirectory { .. }),
+                "expected InvalidWorkingDirectory for {}, got {err:?}",
+                step.name
+            );
+        }
     }
 }
