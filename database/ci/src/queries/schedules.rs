@@ -4,8 +4,6 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::schedules::table, crate::schema::projects::table);
-
 pub const SCHEDULES_LIMIT_MAX: u16 = 256;
 pub const SLOTS_LIST_LIMIT_MAX: u16 = 500;
 pub const SLOT_TICK_LIMIT_MAX: u16 = 255;
@@ -236,7 +234,7 @@ pub async fn is_valid_time_zone(
     connection: &mut crate::ReadConnection<'_>,
     time_zone: &crate::types::IanaTimeZone,
 ) -> Result<bool, crate::Error> {
-    diesel::select(crate::queries::sql_functions::is_valid_iana_time_zone(time_zone.as_str()))
+    diesel::select(database_schema::sql_functions::is_valid_iana_time_zone(time_zone.as_str()))
         .load_one(connection)
         .await
 }
@@ -246,7 +244,7 @@ pub async fn local_date_in_time_zone(
     at: time::OffsetDateTime,
     time_zone: &crate::types::IanaTimeZone,
 ) -> Result<time::Date, crate::Error> {
-    diesel::select(crate::queries::sql_functions::local_date_in_time_zone(at, time_zone))
+    diesel::select(database_schema::sql_functions::local_date_in_time_zone(at, time_zone))
         .load_one(connection)
         .await
 }
@@ -262,7 +260,7 @@ pub async fn schedule_starts_for_dates(
     }
     assert!(dates.len() <= MATERIALIZE_DATES_MAX);
     let result: Vec<time::OffsetDateTime> = diesel::select(
-        crate::queries::sql_functions::schedule_starts_for_dates(dates, start_minute, time_zone),
+        database_schema::sql_functions::schedule_starts_for_dates(dates, start_minute, time_zone),
     )
     .load_one(connection)
     .await?;
@@ -750,7 +748,7 @@ pub async fn list_schedules_by_ids(
 struct ScheduleRecentShardsRow {
     id: crate::types::ScheduleId,
     #[diesel(
-        select_expression = crate::queries::sql_functions::recent_schedule_shards(
+        select_expression = database_schema::sql_functions::recent_schedule_shards(
             crate::schema::schedules::id,
             crate::schema::schedules::shard_count,
         )

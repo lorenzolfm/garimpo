@@ -3,11 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(
-    crate::schema::integration_reads::table,
-    crate::schema::integration_read_outcomes::table
-);
-
 pub const KEPT: time::Duration = time::Duration::days(90);
 const PRUNED_PER_RECORD_MAX: u16 = 100;
 

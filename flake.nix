@@ -1007,7 +1007,7 @@
                   root = ./.;
                   fileset = pkgs.lib.fileset.unions [
                     ./.config/migrations-last-release.toml
-                    ./database/src/schema.rs
+                    ./database/schema/src/schema.rs
                     ./diesel.toml
                     ./migrations
                   ];
@@ -1234,8 +1234,9 @@
                 fi
 
                 diesel print-schema > "$NIX_BUILD_TOP/schema.rs"
-                if ! diff -u database/src/schema.rs "$NIX_BUILD_TOP/schema.rs"; then
-                  echo "database/src/schema.rs isn't what the migrations make: run dev schema" >&2
+                if ! diff -u database/schema/src/schema.rs "$NIX_BUILD_TOP/schema.rs"; then
+                  echo "database/schema/src/schema.rs isn't what the migrations make:" \
+                    "run dev schema" >&2
                   exit 1
                 fi
 

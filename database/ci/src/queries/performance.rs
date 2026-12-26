@@ -7,9 +7,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::runs::table);
-
 const WINDOW_RUNS_MAX: u16 = 5_000;
 const WINDOW_JOBS_MAX: u16 = 20_000;
 const WINDOW_WORKERS_MAX: u16 = 256;
@@ -425,7 +422,7 @@ pub async fn list_slot_occupants(
     assert!(to > from);
     let overlap = Elapsed::new(
         clipped_finish(crate::schema::jobs::finished_at, to),
-        crate::queries::sql_functions::greatest_timestamptz(
+        database_schema::sql_functions::greatest_timestamptz(
             crate::schema::jobs::started_at.assume_not_null(),
             from,
         ),

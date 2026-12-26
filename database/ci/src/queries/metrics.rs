@@ -4,16 +4,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-diesel::allow_columns_to_appear_in_same_group_by_clause!(
-    crate::schema::projects::slug,
-    crate::schema::jobs::name,
-    crate::schema::jobs::state,
-);
-diesel::allow_columns_to_appear_in_same_group_by_clause!(
-    crate::schema::projects::slug,
-    crate::schema::runs::state,
-);
-
 pub const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
 pub const COUNTED_RUN_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
 pub const OVERDUE_AFTER_MIN: std::time::Duration = std::time::Duration::from_secs(1);

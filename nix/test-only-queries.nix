@@ -74,7 +74,7 @@ pkgs.writeShellApplication {
       echo "usage: test-only-queries, from the root of a copy of the workspace" >&2
       exit 2
     fi
-    for file in database/src/queries.rs src/lib.rs; do
+    for file in database/src/queries.rs database/ci/src/queries.rs src/lib.rs; do
       if [ ! -f "$file" ]; then
         echo "test-only-queries: there is no $file here: run it from the root of the workspace" >&2
         exit 2
@@ -110,8 +110,8 @@ pkgs.writeShellApplication {
     EOF
 
     mapfile -t files < <(
-      find database/src \
-        \( -path database/src/queries.rs -o -path 'database/src/queries/*.rs' \) -type f |
+      find database/src database/ci/src \
+        \( -path '*/src/queries.rs' -o -path '*/src/queries/*.rs' \) -type f |
         LC_ALL=C sort
     )
     wait "$!"

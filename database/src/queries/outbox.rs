@@ -91,18 +91,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    const fn stored(self) -> StoredKind {
+    const fn stored(self) -> crate::types::OutboxKind {
         match self {
-            Self::Expiring(_) => StoredKind::Expiring,
-            Self::Lasting => StoredKind::Lasting,
+            Self::Expiring(_) => crate::types::OutboxKind::Expiring,
+            Self::Lasting => crate::types::OutboxKind::Lasting,
         }
-    }
-}
-
-crate::types::diesel_macros::sql_enum! {
-    StoredKind as crate::schema::sql_types::OutboxKind, "an", "outbox_kind" {
-        Expiring => "expiring",
-        Lasting => "lasting",
     }
 }
 
@@ -115,16 +108,16 @@ pub enum Expiry {
 impl Expiry {
     fn from_columns(
         id: MessageId,
-        kind: StoredKind,
+        kind: crate::types::OutboxKind,
         expires_at: Option<time::OffsetDateTime>,
     ) -> Self {
         match (kind, expires_at) {
-            (StoredKind::Expiring, Some(at)) => Self::Expiring(at),
-            (StoredKind::Lasting, None) => Self::Lasting,
-            (StoredKind::Lasting, Some(at)) => {
+            (crate::types::OutboxKind::Expiring, Some(at)) => Self::Expiring(at),
+            (crate::types::OutboxKind::Lasting, None) => Self::Lasting,
+            (crate::types::OutboxKind::Lasting, Some(at)) => {
                 unreachable!("{id:?}: an expiry at {at} on a lasting message")
             },
-            (StoredKind::Expiring, None) => {
+            (crate::types::OutboxKind::Expiring, None) => {
                 unreachable!("{id:?}: an expiring message with no expiry")
             },
         }
@@ -835,7 +828,7 @@ struct ClaimedRow {
     tries_max: crate::types::PositiveSmallint,
     pause_first_ms: crate::types::PositiveInteger,
     pause_max_ms: crate::types::PositiveInteger,
-    kind: StoredKind,
+    kind: crate::types::OutboxKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -992,13 +985,13 @@ fn dead() -> diesel::dsl::IsNotNull<crate::schema::outbox::dead_at> {
 }
 
 type Unexpired = diesel::dsl::Or<
-    diesel::dsl::Eq<crate::schema::outbox::kind, StoredKind>,
+    diesel::dsl::Eq<crate::schema::outbox::kind, crate::types::OutboxKind>,
     diesel::dsl::Gt<crate::schema::outbox::expires_at, crate::TransactionAt>,
 >;
 
 fn unexpired(now: crate::TransactionAt) -> Unexpired {
     crate::schema::outbox::kind
-        .eq(StoredKind::Lasting)
+        .eq(crate::types::OutboxKind::Lasting)
         .or(crate::schema::outbox::expires_at.gt(now))
 }
 
@@ -1127,7 +1120,7 @@ pub async fn claim(
     }
 
     let next_due = {
-        let lasting = || crate::schema::outbox::kind.eq(StoredKind::Lasting);
+        let lasting = || crate::schema::outbox::kind.eq(crate::types::OutboxKind::Lasting);
         let first = crate::schema::outbox::table
             .select(crate::schema::outbox::available_at)
             .filter(live())
@@ -1712,7 +1705,7 @@ pub async fn fail(
     let (put, ended) = match after_failure(hold.tries, hold.expiry, now.get()) {
         AfterFailure::Retry { at } => {
             let living = crate::schema::outbox::kind
-                .eq(StoredKind::Lasting)
+                .eq(crate::types::OutboxKind::Lasting)
                 .or(crate::schema::outbox::expires_at.gt(at));
             let back = diesel::update(ours.filter(living)).set((
                 crate::schema::outbox::available_at.eq(at),
@@ -1731,7 +1724,7 @@ pub async fn fail(
         },
         AfterFailure::Expired { by } => {
             let expired = crate::schema::outbox::kind
-                .eq(StoredKind::Expiring)
+                .eq(crate::types::OutboxKind::Expiring)
                 .and(crate::schema::outbox::expires_at.le(by));
             let end = diesel::update(ours.filter(expired)).set((
                 crate::schema::outbox::expired_at.eq(Some(now)),
@@ -1773,7 +1766,7 @@ pub async fn revive(
     }
     let past = dead_message()
         .select(crate::schema::outbox::expires_at.assume_not_null())
-        .filter(crate::schema::outbox::kind.eq(StoredKind::Expiring))
+        .filter(crate::schema::outbox::kind.eq(crate::types::OutboxKind::Expiring))
         .filter(crate::schema::outbox::expires_at.le(now));
     let past = past.load_at_most_one(connection).await?;
     Ok(past.map_or(Revival::NoneDead, |expires_at| Revival::PastItsExpiry { expires_at }))
@@ -1850,7 +1843,7 @@ pub async fn revive_all(
         .filter(dead.field(crate::schema::outbox::address).eq(address.0))
         .filter(
             dead.field(crate::schema::outbox::kind)
-                .eq(StoredKind::Lasting)
+                .eq(crate::types::OutboxKind::Lasting)
                 .or(dead.field(crate::schema::outbox::expires_at).gt(now)),
         )
         .order(dead.field(crate::schema::outbox::id))
@@ -1947,7 +1940,7 @@ struct DeadRow {
     )]
     last_error: OutboxError,
     expires_at: Option<time::OffsetDateTime>,
-    kind: StoredKind,
+    kind: crate::types::OutboxKind,
 }
 
 #[cfg(feature = "testing")]
@@ -2108,14 +2101,14 @@ pub async fn has_live_matching(
         .filter(live())
         .filter(crate::schema::outbox::address.eq(address))
         .filter(
-            crate::queries::sql_functions::jsonb_extract_path_text(
+            database_schema::sql_functions::jsonb_extract_path_text(
                 crate::schema::outbox::payload,
                 match_field,
             )
             .eq_any(match_values),
         )
         .filter(
-            crate::queries::sql_functions::jsonb_extract_path_text(
+            database_schema::sql_functions::jsonb_extract_path_text(
                 crate::schema::outbox::payload,
                 tag_field,
             )
@@ -2149,7 +2142,7 @@ async fn has_with_field(
         .filter(live())
         .filter(crate::schema::outbox::address.eq(address))
         .filter(
-            crate::queries::sql_functions::jsonb_extract_path_text(
+            database_schema::sql_functions::jsonb_extract_path_text(
                 crate::schema::outbox::payload,
                 field,
             )
@@ -2550,7 +2543,7 @@ mod tests {
         assert_eq!(
             crate::queries::outbox::Expiry::from_columns(
                 id,
-                crate::queries::outbox::StoredKind::Lasting,
+                crate::types::OutboxKind::Lasting,
                 None
             ),
             crate::queries::outbox::Expiry::Lasting
@@ -2558,7 +2551,7 @@ mod tests {
         assert_eq!(
             crate::queries::outbox::Expiry::from_columns(
                 id,
-                crate::queries::outbox::StoredKind::Expiring,
+                crate::types::OutboxKind::Expiring,
                 Some(at)
             ),
             crate::queries::outbox::Expiry::Expiring(at)
@@ -2572,7 +2565,7 @@ mod tests {
             crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
         let _ = crate::queries::outbox::Expiry::from_columns(
             id,
-            crate::queries::outbox::StoredKind::Lasting,
+            crate::types::OutboxKind::Lasting,
             Some(time::OffsetDateTime::UNIX_EPOCH),
         );
     }
@@ -2584,7 +2577,7 @@ mod tests {
             crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
         let _ = crate::queries::outbox::Expiry::from_columns(
             id,
-            crate::queries::outbox::StoredKind::Expiring,
+            crate::types::OutboxKind::Expiring,
             None,
         );
     }
@@ -2594,13 +2587,13 @@ mod tests {
         let lookup = || std::num::NonZeroU32::MIN;
         let read = |bytes: &'static [u8]| {
             let value = diesel::pg::PgValue::new(bytes, &lookup);
-            <crate::queries::outbox::StoredKind as diesel::deserialize::FromSql<
+            <crate::types::OutboxKind as diesel::deserialize::FromSql<
                 crate::schema::sql_types::OutboxKind,
                 diesel::pg::Pg,
             >>::from_sql(value)
         };
-        assert_eq!(read(b"expiring").unwrap(), crate::queries::outbox::StoredKind::Expiring);
-        assert_eq!(read(b"lasting").unwrap(), crate::queries::outbox::StoredKind::Lasting);
+        assert_eq!(read(b"expiring").unwrap(), crate::types::OutboxKind::Expiring);
+        assert_eq!(read(b"lasting").unwrap(), crate::types::OutboxKind::Lasting);
         let error = read(b"forever").unwrap_err().to_string();
         assert_eq!(error, "an outbox_kind of \"forever\"");
     }

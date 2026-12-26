@@ -117,6 +117,21 @@ let
         os.killpg(0, signal.SIGKILL)
   '';
 
+  nix = pkgs.writeShellApplication {
+    name = "nix";
+    text = ''
+      printf '%s\n' "$*" >>"$CALLS"
+      if [ "$1" = "''${FAIL:-}" ]; then
+        echo "refused: $1" >&2
+        exit 1
+      fi
+      case "$1" in
+        path-info) echo /nix/store/fake.drv ;;
+        build) echo "$PACKAGE" ;;
+      esac
+    '';
+  };
+
   fakes = name: names: pkgs.linkFarm name (lib.genAttrs names (image: pkgs.writeText image image));
 
   secretsOf =
@@ -151,5 +166,6 @@ pkgs.runCommand "garimpo-deploy-check"
   )
   ''
     bash ${./deploy-check.sh} ${imageDeploy}
+    PATH="${nix}/bin:$PATH" bash ${./evaluate-first-check.sh} ${../scripts/evaluate-first.sh}
     touch "$out"
   ''

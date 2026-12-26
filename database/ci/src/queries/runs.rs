@@ -4,8 +4,6 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::job_artifact_payloads::table);
-
 pub const LIST_RUNS_LIMIT_MAX: u16 = 100;
 pub const JOBS_PER_RUN_MAX: u16 = 256;
 pub const ARTIFACTS_PER_QUERY_MAX: u16 = 500;
@@ -80,8 +78,8 @@ pub struct RunRow {
     pub running_micros: crate::types::NonNegativeBigint,
     pub state_since: time::OffsetDateTime,
     pub released_at: Option<time::OffsetDateTime>,
-    #[diesel(select_expression = crate::queries::sql_functions::run_cause())]
-    #[diesel(select_expression_type = crate::queries::sql_functions::RunCause)]
+    #[diesel(select_expression = database_schema::sql_functions::run_cause())]
+    #[diesel(select_expression_type = database_schema::sql_functions::RunCause)]
     pub failure_cause: Option<crate::types::FailureCause>,
 }
 
@@ -671,7 +669,7 @@ pub async fn record_job_artifact_for_lease(
                 .filter(
                     crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact),
                 )
-                .filter(crate::queries::sql_functions::artifact_path_starts_with(
+                .filter(database_schema::sql_functions::artifact_path_starts_with(
                     crate::schema::job_artifacts::relative_path,
                     prefix,
                 ))
@@ -794,7 +792,7 @@ pub async fn list_upstream_step_artifacts_for_lease(
     let artifacts = crate::schema::job_artifacts::table
         .filter(crate::schema::job_artifacts::job_id.eq(upstream.id))
         .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact))
-        .filter(crate::queries::sql_functions::artifact_path_starts_with(
+        .filter(database_schema::sql_functions::artifact_path_starts_with(
             crate::schema::job_artifacts::relative_path,
             step_artifact_prefix(upstream.attempt),
         ))
@@ -1186,7 +1184,7 @@ pub async fn list_retention_artifacts(
         .await
 }
 
-type ProtectedArtifactBytesSum = crate::queries::sql_functions::sum_non_negative_bigint<
+type ProtectedArtifactBytesSum = database_schema::sql_functions::sum_non_negative_bigint<
     crate::schema::job_artifacts::size_bytes,
 >;
 
@@ -1194,7 +1192,7 @@ type ProtectedArtifactBytesSum = crate::queries::sql_functions::sum_non_negative
 #[diesel(table_name = crate::schema::job_artifacts)]
 struct ProtectedArtifactBytesRow {
     #[diesel(
-        select_expression = crate::queries::sql_functions::sum_non_negative_bigint(
+        select_expression = database_schema::sql_functions::sum_non_negative_bigint(
             crate::schema::job_artifacts::size_bytes
         )
     )]
@@ -1397,7 +1395,7 @@ pub async fn latest_mutation_jobs(
     let stopped_with_report = crate::schema::jobs::state
         .eq_any([crate::types::JobState::Preempted, crate::types::JobState::Cancelled])
         .and(
-            crate::queries::sql_functions::jsonb_extract_path_text(
+            database_schema::sql_functions::jsonb_extract_path_text(
                 crate::schema::jobs::summary_json,
                 "report_path",
             )
@@ -1487,7 +1485,7 @@ pub async fn previous_mutation_job(
     let stopped_with_report = crate::schema::jobs::state
         .eq_any([crate::types::JobState::Preempted, crate::types::JobState::Cancelled])
         .and(
-            crate::queries::sql_functions::jsonb_extract_path_text(
+            database_schema::sql_functions::jsonb_extract_path_text(
                 crate::schema::jobs::summary_json,
                 "report_path",
             )
@@ -1516,14 +1514,14 @@ pub async fn previous_mutation_job(
     let query = match shard {
         Some(shard) => query
             .filter(
-                crate::queries::sql_functions::jsonb_extract_path_text(
+                database_schema::sql_functions::jsonb_extract_path_text(
                     crate::schema::jobs::spec_json,
                     "shard_index",
                 )
                 .eq(Some(shard.index().get().to_string())),
             )
             .filter(
-                crate::queries::sql_functions::jsonb_extract_path_text(
+                database_schema::sql_functions::jsonb_extract_path_text(
                     crate::schema::jobs::spec_json,
                     "shard_count",
                 )
@@ -1531,14 +1529,14 @@ pub async fn previous_mutation_job(
             ),
         None => query
             .filter(
-                crate::queries::sql_functions::jsonb_extract_path_text(
+                database_schema::sql_functions::jsonb_extract_path_text(
                     crate::schema::jobs::spec_json,
                     "shard_index",
                 )
                 .is_null(),
             )
             .filter(
-                crate::queries::sql_functions::jsonb_extract_path_text(
+                database_schema::sql_functions::jsonb_extract_path_text(
                     crate::schema::jobs::spec_json,
                     "shard_count",
                 )

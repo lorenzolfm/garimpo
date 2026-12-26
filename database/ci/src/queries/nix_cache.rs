@@ -5,46 +5,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-impl diesel::query_source::TableNotEqual<crate::schema::nix_caches::table>
-    for crate::schema::nix_cache_narinfos::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::nix_cache_nars::table>
-    for crate::schema::nix_cache_narinfos::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::nix_cache_narinfos::table>
-    for crate::schema::nix_caches::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::nix_cache_nars::table>
-    for crate::schema::nix_caches::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::nix_cache_narinfos::table>
-    for crate::schema::nix_cache_nars::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::nix_caches::table>
-    for crate::schema::nix_cache_nars::table
-{
-}
-
-pair_not_equal!(
-    crate::schema::nix_cache_upstream_paths::table,
-    crate::schema::nix_cache_narinfos::table
-);
-pair_not_equal!(crate::schema::nix_cache_upstream_paths::table, crate::schema::nix_caches::table);
-pair_not_equal!(
-    crate::schema::nix_cache_upstream_paths::table,
-    crate::schema::nix_cache_nars::table
-);
-
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
@@ -215,7 +175,7 @@ pub async fn set_upstream_keys(
     .set((
         crate::schema::nix_caches::upstream_public_keys.eq(keys),
         crate::schema::nix_caches::updated_at.eq(
-            crate::queries::sql_functions::greatest_timestamptz(
+            database_schema::sql_functions::greatest_timestamptz(
                 crate::schema::nix_caches::updated_at,
                 now,
             ),
@@ -639,7 +599,7 @@ pub async fn touch_nar(
         .on_conflict(crate::schema::nix_cache_access::nar_id)
         .do_update()
         .set(crate::schema::nix_cache_access::accessed_at.eq(
-            crate::queries::sql_functions::greatest_timestamptz(
+            database_schema::sql_functions::greatest_timestamptz(
                 crate::schema::nix_cache_access::accessed_at,
                 now,
             ),

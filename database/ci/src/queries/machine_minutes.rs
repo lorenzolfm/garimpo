@@ -6,8 +6,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::job_attempt_resources::table, crate::schema::jobs::table);
-
 pub const RECENT_PULL_REQUEST_RUNS_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(300).unwrap();
 pub const DEFAULT_BRANCH_LOOKBACK_DAYS: i64 = 30;

@@ -94,7 +94,7 @@ pub(crate) mod sealed {
         note = "select a `#[derive(Queryable, Selectable)]` struct with `T::as_select()` or \
                 `T::as_returning()`, or one value, as `database::queries` says",
         note = "a type of one value that `database::Run` should give rows of goes in \
-                `database/src/shape.rs`"
+                `database/schema/src/shape.rs`"
     )]
     pub trait Shape {}
 }

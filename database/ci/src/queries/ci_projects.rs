@@ -584,7 +584,7 @@ pub async fn reconcile_git_projects(
                         .eq_any(&owners)
                         .and(crate::schema::projects::github_repo.eq_any(&repos))
                         .and(
-                            crate::queries::sql_functions::concat_github_repo_full_name(
+                            database_schema::sql_functions::concat_github_repo_full_name(
                                 REPO_FULL_NAME_SEPARATOR,
                                 crate::schema::projects::github_owner,
                                 crate::schema::projects::github_repo,

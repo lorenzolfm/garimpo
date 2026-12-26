@@ -5,8 +5,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::mcp_tokens::table, crate::schema::projects::table);
-
 pub const LIST_LIMIT_MAX: u16 = 200;
 
 #[derive(
