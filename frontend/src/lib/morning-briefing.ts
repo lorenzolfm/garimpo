@@ -1,5 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
-import { itemHref, kindHref } from "$lib/inbox";
+import { INBOX_GRADES, itemHref, kindHref, type InboxGradeName } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { rankInsights, type InsightSignalKindName, type ListedInsightView } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
@@ -54,8 +54,6 @@ export type BriefingSource<T> =
   | { readonly status: "ok"; readonly data: T }
   | { readonly status: "error"; readonly problem: string };
 
-export type BriefingFindingSeverity = "critical" | "warning" | "info" | "unknown";
-
 export type BriefingFindingState =
   "held" | "open" | "quiet" | "closed completed" | "closed not planned" | "muted" | "unknown";
 
@@ -72,7 +70,7 @@ export interface BriefingFinding {
   readonly fingerprint: string;
   readonly title: string;
   readonly subject: string;
-  readonly severity: BriefingFindingSeverity;
+  readonly grade: InboxGradeName | null;
   readonly state: BriefingFindingState;
   readonly lastSeen: string | null;
 }
@@ -159,7 +157,7 @@ export interface BriefingFindingItem {
   readonly fingerprint: string;
   readonly title: string;
   readonly subject: string;
-  readonly severity: BriefingFindingSeverity;
+  readonly grade: InboxGradeName | null;
   readonly lastSeen: string | null;
   readonly href: string;
 }
@@ -236,20 +234,6 @@ export function deriveBriefingViewState(
   }
 }
 
-export function parseFindingSeverity(raw: string): BriefingFindingSeverity {
-  assertInvariant(typeof raw === "string", "finding severity must be a string");
-  switch (raw.trim().toLowerCase()) {
-    case "critical":
-      return "critical";
-    case "warning":
-      return "warning";
-    case "info":
-      return "info";
-    default:
-      return "unknown";
-  }
-}
-
 export function parseFindingState(raw: string): BriefingFindingState {
   assertInvariant(typeof raw === "string", "finding state must be a string");
   switch (raw.trim().toLowerCase()) {
@@ -305,21 +289,6 @@ export function matchesDefaultBranch(refName: string, defaultBranch: string): bo
   return normalizeBranchRef(trimmedRef) === normalizedBranch;
 }
 
-export function findingSeverityTone(severity: BriefingFindingSeverity): StatusTone {
-  switch (severity) {
-    case "critical":
-      return "error";
-    case "warning":
-      return "warning";
-    case "info":
-      return "info";
-    case "unknown":
-      return "neutral";
-    default:
-      return assertNever(severity);
-  }
-}
-
 export function slotStatusTone(status: SlotStatusName): StatusTone {
   switch (status) {
     case "active":
@@ -337,19 +306,9 @@ export function slotStatusTone(status: SlotStatusName): StatusTone {
   }
 }
 
-function severityRank(severity: BriefingFindingSeverity): number {
-  switch (severity) {
-    case "critical":
-      return 3;
-    case "warning":
-      return 2;
-    case "info":
-      return 1;
-    case "unknown":
-      return 0;
-    default:
-      return assertNever(severity);
-  }
+function urgency(grade: InboxGradeName | null): number {
+  const rank = INBOX_GRADES.findIndex((known) => known.id === grade);
+  return rank < 0 ? INBOX_GRADES.length : rank;
 }
 
 function parseIsoMs(iso: string | null): number {
@@ -685,14 +644,10 @@ function deriveFindings(
 
   const openFindings = findingsSource.data.findings
     .filter((finding) => parseFindingState(finding.state) === "open")
-    .map((finding) => ({
-      ...finding,
-      severity: parseFindingSeverity(finding.severity),
-    }))
     .sort((left, right) => {
-      const severityDiff = severityRank(right.severity) - severityRank(left.severity);
-      if (severityDiff !== 0) {
-        return severityDiff;
+      const mostUrgentFirst = urgency(left.grade) - urgency(right.grade);
+      if (mostUrgentFirst !== 0) {
+        return mostUrgentFirst;
       }
       return parseIsoMs(right.lastSeen) - parseIsoMs(left.lastSeen);
     });
@@ -701,7 +656,7 @@ function deriveFindings(
     fingerprint: finding.fingerprint,
     title: finding.title,
     subject: finding.subject,
-    severity: finding.severity,
+    grade: finding.grade,
     lastSeen: finding.lastSeen,
     href: findingHref(finding.fingerprint),
   }));

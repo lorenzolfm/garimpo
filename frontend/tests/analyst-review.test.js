@@ -308,7 +308,7 @@ describe("a proposed probe", () => {
       [{ thresholdValue: "many" }, /finite number/],
       [{ kind: "logs" }, /Log probes do not accept/],
       [{ query: " " }, /Query must be/],
-      [{ severity: "loud" }, /Severity must be/],
+      [{ severity: "loud" }, /Priority must be Low, Medium/],
       [{ proposalPublicId: "1" }, /No such proposed probe/],
     ])) {
       const answer = await send("acceptProbe", changed);

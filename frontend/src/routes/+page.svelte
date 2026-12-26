@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { invalidate } from "$app/navigation";
   import {
     type BackendStatus,
@@ -189,7 +189,7 @@
     </div>
     <p class="shrink-0 font-mono text-xs text-fg-secondary">
       Last checked
-      <Timestamp iso={overview.status.checkedAt} />
+      <RelativeTime iso={overview.status.checkedAt} />
     </p>
   </AlertBanner>
 {/if}

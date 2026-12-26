@@ -133,12 +133,12 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
         Ci,
         worker,
         schedules,
-        sentinel,
         data_sources,
         observability,
         analyst,
         project_analysis,
         loops,
+        sentinel,
         machine_cache,
     )
 }

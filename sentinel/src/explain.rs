@@ -185,6 +185,7 @@ impl McpContext {
                     crate::render::code(&run.ref_name),
                     crate::render::code(&run.state),
                 ),
+                detail: None,
                 url: run_url(&run.public_id),
             }
         });
@@ -196,7 +197,13 @@ impl McpContext {
                 worker.active_jobs,
             );
             let id = format!("w{}", index + 1);
-            crate::solution::Source { id, label: "Worker".to_owned(), text, url: None }
+            crate::solution::Source {
+                id,
+                label: "Worker".to_owned(),
+                text,
+                detail: None,
+                url: None,
+            }
         });
         let crashes =
             self.crashes.iter().enumerate().map(|(index, crash)| crate::solution::Source {
@@ -207,6 +214,7 @@ impl McpContext {
                     crate::render::code(&crash.job_name),
                     crate::render::code(&crash.project_slug),
                 ),
+                detail: None,
                 url: run_url(&crash.run_public_id),
             });
         runs.chain(workers).chain(crashes).collect()

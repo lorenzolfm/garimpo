@@ -340,8 +340,8 @@ Rows are sorted by:
 
 ### One Cause, One Row
 
-Findings that share a probable cause are one row, such as "4 services restarting since 20:05", that
-opens to its members. [The rules](007-sentinel.md#one-cause-one-row) are fixed, and when they are
+Findings that share a probable cause, or that repeat, are one row, such as "3 services restarting:
+api, web and db", that opens to its members. [The rules](007-sentinel.md#one-cause-one-row) are fixed, and when they are
 unsure they don't merge. A row has the highest grade of its members. It holds several problems, so it
 says "4 together", and the counts count 4.
 
@@ -374,7 +374,9 @@ A finding, an insight and a suggestion open the same page, at `/inbox/<kind>/<id
 
 1. The goal and the kind, with arrows to the previous and the next item of the same tray.
 2. The grade, the goal, the state and the date issued.
-3. A title, then two or three sentences. Each ends with a chip that opens its source.
+3. A title, then **What is wrong**, **Why it matters** and **What to do**, each in a sentence or two.
+   What to do is the recommended solution. When garimpo can't recommend one, it says so and says what
+   to look at first.
 4. **Archive**, **Useful** (a heart) and, for a finding, **Snooze**. A muted finding has **Unmute**
    instead.
 5. Three tabs:
@@ -383,7 +385,7 @@ A finding, an insight and a suggestion open the same page, at `/inbox/<kind>/<id
 | --- | --- |
 | **Solutions** | One to three solutions, the recommended one first |
 | **Activity** | Each sweep that changed the item, its grade changes, what an investigation checked, who acted, the issue and the pull request |
-| **Evidence** | The chart with its threshold, then one line for each source, with its link and age |
+| **Evidence** | The chart with its limit, then one line for each source, with its link and age. Queries, labels and raw log lines are folded under **Technical detail**. A runbook is a numbered list with a button that copies each command |
 
 A **solution** has a title, a summary, three tags and a prompt. The color of a tag says whether it is
 good or bad for the person: a high impact is green, and a high risk is red. The tag always says it in
@@ -397,7 +399,7 @@ isn't possible, the page says why and the prompt can still be copied.
 
 | Item | Where its solutions come from |
 | --- | --- |
-| Finding | [An investigation, the model call that explains it, or its runbook](007-sentinel.md#solutions) |
+| Finding | [An investigation, the model call that explains it, or garimpo's own rules](007-sentinel.md#solutions) |
 | Insight | The options that garimpo's rules or the analyst gave it |
 | Suggestion | The options of the loop's agent |
 
@@ -521,15 +523,15 @@ What garimpo can't see:
 | `/projects/<slug>/loops/<loop>` | The loop's suggestions in tabs by lifecycle, its runs with tokens and cost, and its settings |
 | `/inbox/<kind>/<id>` | [The page of one item](#one-page-for-each-item). A design suggestion also has [a canvas](010-design-canvas.md) |
 
-- A row is one line: a state icon, the title, the age and, on hover or focus, **Start**. **Start**
-  opens the item where its issue text is read and filed. The details of a row hold the reason of its
+- A row is a state icon, the title, the age and, on hover or focus, **Start**. Under the title it names
+  the recommended fix. **Start** opens the item where its issue text is read and filed. The details of a row hold the reason of its
   grade, its state in words, its members and the control to change the grade.
 - One search box covers titles, subjects, projects, loops and probes. The filters are tray, project,
   kind (the source), grade and state. They are in the address, so a filtered inbox can be linked.
 - The inbox works from the keyboard: `j` and `k` move, `Enter` opens, `/` searches, `?` lists the
   shortcuts. Each row is also a plain link. On an item's page, `j` and `k` open the next and the
   previous item, and `1` to `3` go to a solution.
-- Times are relative, with the exact time on hover. Numbers in titles are rounded for people.
+- Times are relative on every page, with the exact time in São Paulo on hover. Numbers in titles are rounded for people.
 - A grade has an icon and a word, and never only a color. Text meets WCAG AA in the light and the dark
   theme, which follow the system setting.
 - The tabs of a loop wrap on a phone, and the cards stack. States have a label and not only a color.

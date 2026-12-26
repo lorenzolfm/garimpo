@@ -195,7 +195,7 @@ fn proto_finding(
         kind: proto_probe_kind(finding.kind),
         subject: finding.subject.as_str().to_owned(),
         severity: proto_severity(finding.severity),
-        title: finding.title.as_str().to_owned(),
+        title: features::sentinel::title_of(finding),
         state: proto_finding_state(finding.state),
         issue_repo: finding.issue_repo.as_ref().map(|repo| repo.as_str().to_owned()),
         issue_number,
@@ -212,6 +212,7 @@ fn proto_finding(
         updated_at: Some(proto_timestamp(finding.updated_at)),
         snoozed_until: finding.snoozed_until.map(proto_timestamp),
         suggested: None,
+        grade: None,
     }
 }
 
@@ -549,7 +550,7 @@ fn proto_change(
     };
     crate::proto::SentinelChange {
         id: *row.id,
-        title: proposal.change.to_string(),
+        title: proposal.title(),
         status: proto_change_status(row.status),
         evidence: proposal.evidence,
         affected: proposal.affected,
@@ -622,6 +623,10 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
                         .waiting
                         .get(&row.fingerprint)
                         .map(|action| proto_action_kind(action.kind)),
+                    grade: listed
+                        .grades
+                        .get(&row.fingerprint)
+                        .map(|grade| crate::grpc::inbox::proto_grade(*grade).into()),
                     ..proto_finding(row, grafana_url)
                 })
                 .collect(),

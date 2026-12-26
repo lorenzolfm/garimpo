@@ -1,17 +1,19 @@
 <script lang="ts">
-  import { formatTimestamp } from "$lib/format";
-  import { ageText } from "$lib/inbox";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { clock } from "$lib/clock";
+  import { exactTime } from "$lib/format";
+  import { activityText } from "$lib/inbox";
 
-  let {
-    iso,
-    now,
-    text = ageText,
-  }: {
-    iso: string;
-    now: number;
+  interface Props {
+    iso: string | null | undefined;
+    now?: number;
     text?: (iso: string, now: number) => string;
-  } = $props();
+  }
+
+  let { iso, now, text = activityText }: Props = $props();
 </script>
 
-<time datetime={iso} title={formatTimestamp(iso, $viewerZone)}>{text(iso, now)}</time>
+{#if iso && Number.isFinite(Date.parse(iso))}
+  <time datetime={iso} title={exactTime(iso)}>{text(iso, now ?? $clock)}</time>
+{:else}
+  —
+{/if}

@@ -21,6 +21,27 @@ export const INBOX_GRADES = [
 ] as const;
 export type InboxGradeName = (typeof INBOX_GRADES)[number]["id"];
 
+const SEVERITY_GRADES: Readonly<Record<string, InboxGradeName>> = {
+  critical: "critical",
+  high: "high",
+  warning: "medium",
+  info: "low",
+};
+
+export function gradeOfSeverity(severity: string): InboxGradeName | null {
+  return Object.hasOwn(SEVERITY_GRADES, severity) ? SEVERITY_GRADES[severity] : null;
+}
+
+export function checkName(id: string): string {
+  const words = id.replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+export function severityLabel(severity: string): string {
+  const grade = gradeOfSeverity(severity);
+  return grade === null ? "Not graded" : labelIn(INBOX_GRADES, grade);
+}
+
 export const INBOX_STATES = [
   { id: "got-worse", label: "Got worse", tray: "needs-you" },
   { id: "not-fixed", label: "Not fixed", tray: "needs-you" },
@@ -85,6 +106,7 @@ export interface InboxMemberView {
   stoppedAt: string | null;
   comebacks: number;
   issueUrl: string | null;
+  recommendedFix: string | null;
 }
 
 export interface InboxRowView {
@@ -95,6 +117,7 @@ export interface InboxRowView {
   startedAt: string | null;
   problems: number;
   members: InboxMemberView[];
+  recommendedFix: string | null;
 }
 
 export interface InboxGroupView {
@@ -240,7 +263,7 @@ export function comebacksText(comebacks: number): string {
   return comebacks === 1 ? "came back once" : `came back ${comebacks} times`;
 }
 
-export function placeText(row: InboxRowView): string {
+export function placeText(row: Pick<InboxRowView, "members">): string {
   const places = new Set(
     row.members.map((item) => item.projectSlug ?? item.subject).filter((place) => place !== null),
   );
@@ -263,8 +286,16 @@ export function ageText(iso: string, now: number): string {
 }
 
 export function activityText(iso: string, now: number): string {
+  const wait = ageText(new Date(now).toISOString(), Date.parse(iso));
+  if (wait !== "now") {
+    return `in ${wait}`;
+  }
   const age = ageText(iso, now);
   return age === "now" ? "just now" : `${age} ago`;
+}
+
+export function dueText(iso: string, now: number): string {
+  return Date.parse(iso) > now ? activityText(iso, now) : "due now";
 }
 
 export function openForText(iso: string, now: number): string {

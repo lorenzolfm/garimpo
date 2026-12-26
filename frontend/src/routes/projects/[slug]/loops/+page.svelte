@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import LoopForm from "$lib/components/loops/LoopForm.svelte";
   import {
     AlertBanner,
@@ -102,7 +102,7 @@
                 <span aria-hidden="true">·</span>
                 {#if loop.lastRun}
                   {@const badge = analysisStateBadge(loop.lastRun.state)}
-                  <span>Last run <Timestamp iso={loop.lastRun.requestedAt} /></span>
+                  <span>Last run <RelativeTime iso={loop.lastRun.requestedAt} /></span>
                   <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
                 {:else}
                   <span>Never ran</span>

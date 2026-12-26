@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import {
     AlertBanner,
     Button,
@@ -9,6 +9,7 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
+  import { dueText } from "$lib/inbox";
   import {
     VERDICTS,
     beforeLines,
@@ -79,16 +80,16 @@
           >
         </li>
       {/if}
-      {#if fix.mergedAt}<li>Merged <Timestamp iso={fix.mergedAt} /></li>{/if}
+      {#if fix.mergedAt}<li>Merged <RelativeTime iso={fix.mergedAt} /></li>{/if}
       {#if fix.deployedAt}
         <li>
-          Deployed <Timestamp iso={fix.deployedAt} />{fix.version
+          Deployed <RelativeTime iso={fix.deployedAt} />{fix.version
             ? `, version ${fix.version.slice(0, 10)}`
             : ""}
         </li>
       {/if}
       {#if fix.stage === "watching" && fix.nextLookAt}
-        <li>Next check <Timestamp iso={fix.nextLookAt} /></li>
+        <li>Next check <RelativeTime iso={fix.nextLookAt} text={dueText} /></li>
       {/if}
     </ul>
   </div>

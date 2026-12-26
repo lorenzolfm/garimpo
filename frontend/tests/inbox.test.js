@@ -323,6 +323,27 @@ describe("inbox page", () => {
     assert.doesNotMatch(body, /aria-label="Start: 2 services/);
   });
 
+  it("names the recommended fix under the title, and leaves the line out without one", async () => {
+    const fixed = member({ recommendedFix: "Delete <old> images" });
+    const shared = ["bazarr", "sonarr"].map((subject, index) =>
+      member({ item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) }, subject }),
+    );
+    inbox.groups = [
+      group("reliability", "Reliability", [
+        row([fixed], { recommendedFix: "Delete <old> images" }),
+        row(shared, { sharesCause: true, problems: 2, recommendedFix: "Add a second disk" }),
+        row([insight()]),
+      ]),
+    ];
+    const { body } = await visit("/inbox");
+    const fixes = [...body.matchAll(/<span[^>]*>Fix:<\/span>\s*([^<]*?(?:&lt;[^<]*)?)\s*<\/p>/g)];
+    assert.deepEqual(
+      fixes.map(([, fix]) => fix),
+      ["Delete &lt;old> images", "Add a second disk"],
+    );
+    assert.match(body, /2 together[^]*?Add a second disk|Add a second disk[^]*?2 together/);
+  });
+
   it("counts a finding and the insight made from it as one problem", async () => {
     const pair = row([
       member({ grade: proto.InboxGrade.CRITICAL, state: proto.InboxState.FILED }),
@@ -372,8 +393,8 @@ describe("inbox page", () => {
     assert.doesNotMatch(group, /^<details[^>]*\sopen/, "it is closed");
     assert.match(group, /<h2[^>]*>Stopped on its own<\/h2>\s*<span[^>]*>1</);
     assert.match(group, new RegExp(`href="/inbox/finding/${fingerprint}"[^>]*>\\s*Pool was empty`));
-    assert.match(group, /started\s*<time datetime="2026-12-20T03:10:00[^"]*">Dec 20, 03:10</);
-    assert.match(group, /stopped\s*<time datetime="2026-12-20T04:25:00[^"]*">Dec 20, 04:25</);
+    assert.match(group, /started\s*<time datetime="2026-12-20T03:10:00[^>]*>Dec 20, 00:10</);
+    assert.match(group, /stopped\s*<time[^>]*title="2026-12-20 01:25:00 GMT-3">Dec 20, 01:25</);
     assert.match(group, /came back once/);
     assert.doesNotMatch(group, /Start:|See everything/);
     assert.ok(body.indexOf("The lint check is slow") < body.indexOf(group));
@@ -582,6 +603,10 @@ describe("inbox helpers", () => {
     const now = Date.parse("2026-12-24T12:00:00Z");
     assert.equal(lib.activityText("2026-12-24T11:59:30Z", now), "just now");
     assert.equal(lib.activityText("2026-12-24T09:00:00Z", now), "3 h ago");
+    assert.equal(lib.activityText("2026-12-24T12:00:30Z", now), "just now");
+    assert.equal(lib.activityText("2026-12-24T18:00:00Z", now), "in 6 h");
+    assert.equal(lib.dueText("2026-12-26T12:00:00Z", now), "in 2 d");
+    assert.equal(lib.dueText("2026-12-24T09:00:00Z", now), "due now");
   });
 
   it("takes a person as away after five minutes without input", () => {
@@ -589,11 +614,22 @@ describe("inbox helpers", () => {
     assert.equal(lib.isAway(0, lib.AWAY_AFTER_MS), true);
   });
 
-  it("says since when in the viewer's zone, with the day when it isn't today", () => {
+  it("says since when in one zone, with the day when it isn't today", () => {
     const now = Date.parse("2026-12-24T01:00:00Z");
     assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "America/Sao_Paulo"), "since 20:05");
     assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "UTC"), "since Dec 23, 23:05");
     assert.equal(lib.momentText("2026-12-24T00:05:00Z", now, "UTC"), "00:05");
+  });
+
+  it("turns each severity into the grade word that the inbox shows", () => {
+    const words = ["critical", "high", "warning", "info", "unknown"].map(lib.severityLabel);
+    assert.deepEqual(words, ["Critical", "High", "Medium", "Low", "Not graded"]);
+    assert.equal(lib.gradeOfSeverity("toString"), null);
+  });
+
+  it("names a check in words", () => {
+    assert.equal(lib.checkName("container-restarts"), "Container restarts");
+    assert.equal(lib.checkName("p95_latency"), "P95 latency");
   });
 
   it("counts the times that a finding came back in words", () => {

@@ -2,6 +2,7 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const ACTIVE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(2_000).unwrap();
@@ -120,6 +121,60 @@ pub async fn last_completed(
         ))
         .select(Completed::as_select())
         .load_up_to(connection, TRACKED_MAX)
+        .await
+}
+
+pub const FIXES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwrap();
+
+#[derive(
+    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::analyses)]
+pub struct Solved {
+    #[diesel(select_expression = crate::schema::analyses::finding_fingerprint.assume_not_null())]
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub solutions_json: Option<serde_json::Value>,
+    #[diesel(select_expression = crate::schema::analyses::finished_at.assume_not_null())]
+    pub finished_at: time::OffsetDateTime,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::sentinel_explanations)]
+pub struct Explained {
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub explanation_json: serde_json::Value,
+}
+
+pub async fn last_explanations(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+) -> Result<Vec<Explained>, crate::Error> {
+    assert!(fingerprints.len() <= usize::from(FIXES_MAX.get()));
+    crate::schema::sentinel_explanations::table
+        .filter(crate::schema::sentinel_explanations::fingerprint.eq_any(fingerprints))
+        .select(Explained::as_select())
+        .load_up_to(connection, FIXES_MAX)
+        .await
+}
+
+pub async fn last_investigations(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+) -> Result<Vec<Solved>, crate::Error> {
+    assert!(fingerprints.len() <= usize::from(FIXES_MAX.get()));
+    crate::schema::analyses::table
+        .filter(crate::schema::analyses::finding_fingerprint.eq_any(fingerprints))
+        .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Completed))
+        .distinct_on(crate::schema::analyses::finding_fingerprint)
+        .order((
+            crate::schema::analyses::finding_fingerprint.asc(),
+            crate::schema::analyses::finished_at.desc(),
+            crate::schema::analyses::id.desc(),
+        ))
+        .select(Solved::as_select())
+        .load_up_to(connection, FIXES_MAX)
         .await
 }
 

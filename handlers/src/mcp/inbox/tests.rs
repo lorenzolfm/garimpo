@@ -26,6 +26,7 @@ fn item(number: i64, title: &str) -> features::inbox::item::Item {
         pull_request_url: None,
         signal: None,
         repeats: None,
+        fix: None,
     }
 }
 
@@ -47,6 +48,9 @@ fn detail() -> features::inbox::detail::Detail {
     features::inbox::detail::Detail {
         item: item(1, "Slow clippy"),
         goal: "Tests".to_owned(),
+        wrong: "Clippy takes 9 minutes.".to_owned(),
+        matters: "Each pull request waits for it.".to_owned(),
+        no_recommendation: None,
         claims: Vec::new(),
         sources: Vec::new(),
         offers: vec![offer(0, "Look here.".to_owned())],
@@ -173,6 +177,7 @@ fn a_row_shows_the_problems_it_groups_up_to_a_limit() {
         reason: "why.".to_owned(),
         started_at: AT,
         members,
+        fix: Some("Roll back the last deploy".to_owned()),
     };
     let shown = crate::mcp::inbox::map_row(row.clone(), BASE);
     assert_eq!((shown.item.title.as_str(), shown.item.grade), (row.title.as_str(), "critical"));
@@ -222,6 +227,7 @@ fn a_long_part_is_cut_at_its_limit_and_the_answer_says_so() {
         id: format!("e{number}"),
         label: "Log".to_owned(),
         text: if number == 1 { "l".repeat(5_000) } else { "line".to_owned() },
+        detail: (number == 1).then(|| "level=error".to_owned()),
         url: Some("/runs/12".to_owned()),
         at: None,
     };
@@ -353,13 +359,17 @@ fn an_item_that_stopped_gives_the_note_that_the_page_shows_in_place_of_its_promp
 fn an_item_without_solutions_says_so_and_gives_the_runbook_prompt() {
     let runbook = features::inbox::detail::Detail {
         origin: features::inbox::detail::Origin::Runbook,
+        no_recommendation: Some("Look first at the log.".to_owned()),
         ..detail()
     };
     let shown = crate::mcp::inbox::map_detail(runbook, BASE);
     assert_eq!((shown.solutions.len(), shown.solutions_from), (0, "runbook"));
-    assert_eq!(shown.no_solutions, Some(crate::mcp::inbox::NO_SOLUTIONS));
+    let why = shown.no_solutions.unwrap();
+    assert!(why.starts_with("Look first at the log. runbook_prompt is its evidence"), "{why}");
     assert_eq!(shown.runbook_prompt.unwrap().text, "Look here.");
     let shown = crate::mcp::inbox::map_detail(detail(), BASE);
     assert_eq!((shown.solutions.len(), shown.no_solutions), (1, None));
     assert!(shown.runbook_prompt.is_none());
+    assert_eq!(shown.what_is_wrong, "Clippy takes 9 minutes.");
+    assert_eq!(shown.why_it_matters, "Each pull request waits for it.");
 }

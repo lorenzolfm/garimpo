@@ -400,7 +400,9 @@ async fn the_command_previews_suggestions_and_writes_nothing() {
     assert_eq!(outcome.tally.held, 1);
     assert!(out.contains("a preview that stores and files nothing"), "{out}");
     assert!(
-        out.contains("open     lorenzolfm/garimpo [warning] [sentinel] garimpo-web: stuck in"),
+        out.contains(
+            "open     lorenzolfm/garimpo [warning] [sentinel] garimpo-web can't download its image"
+        ),
         "{out}"
     );
     assert!(out.contains("this hour's suggestions are used up"), "{out}");

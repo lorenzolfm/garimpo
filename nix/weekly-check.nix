@@ -22,19 +22,24 @@ let
     echo "sleep $*" >>calls
   '';
 in
-pkgs.runCommand "garimpo-weekly-script"
-  {
-    nativeBuildInputs = [
-      dev
-      nix
-      sleep
-    ];
-    script = lib.fileset.toSource {
-      inherit root;
-      fileset = root + "/scripts/weekly.sh";
-    };
-  }
-  ''
+{
+  tools = [
+    dev
+    nix
+    sleep
+    pkgs.bash
+    pkgs.coreutils
+    pkgs.gnugrep
+    pkgs.gnused
+  ];
+  text = ''
+    script=${
+      lib.fileset.toSource {
+        inherit root;
+        fileset = root + "/scripts/weekly.sh";
+      }
+    }/scripts/weekly.sh
+
     fail() {
       echo "$1" >&2
       cat calls output summary >&2
@@ -43,7 +48,9 @@ pkgs.runCommand "garimpo-weekly-script"
 
     run() {
       local expected="$1" want="$2" event="$3" started="$4" check="$5" status=0
-      printf '%s\n' $6 >statuses
+      local -a statuses
+      read -ra statuses <<<"$6"
+      printf '%s\n' "''${statuses[@]}" >statuses
       rm -f calls output summary expression
       touch calls output summary expression
       if [[ "$started" == *-* ]]; then
@@ -52,7 +59,7 @@ pkgs.runCommand "garimpo-weekly-script"
         started="''${started:0:8}-''${started:8}-7000-8000-000000000000"
       fi
       TZ=BRT3 GARIMPO_EVENT="$event" GARIMPO_RUN_ID="$started" GARIMPO_STEP_SUMMARY=summary \
-        bash "$script/scripts/weekly.sh" "$check" >output 2>&1 || status=$?
+        bash "$script" "$check" >output 2>&1 || status=$?
       if [ "$status" != "$expected" ]; then
         fail "$event $4 $check ended with $status, not $expected"
       fi
@@ -110,6 +117,5 @@ pkgs.runCommand "garimpo-weekly-script"
     unset GARIMPO_INPUT_PROPTEST_CASES
 
     run 2 "" workflow_dispatch "$friday" other 0
-
-    touch "$out"
-  ''
+  '';
+}
