@@ -5,12 +5,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::analyst_insights::table, crate::schema::projects::table);
-pair_not_equal!(
-    crate::schema::analyst_insight_evidence::table,
-    crate::schema::data_source_feeds::table
-);
-
 pub const PROPOSALS_LISTED_MAX: u16 = 64;
 pub const REJECTIONS_TOLD_MAX: u16 = 40;
 pub const INSIGHTS_LISTED_MAX: u16 = 128;

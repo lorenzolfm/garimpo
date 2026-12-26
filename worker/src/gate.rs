@@ -5,6 +5,7 @@ pub const GATE_INTERVAL_MIN: std::time::Duration = std::time::Duration::from_sec
 pub const GATE_INTERVAL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
 pub const GATE_HYSTERESIS_DEFAULT: std::time::Duration = std::time::Duration::from_mins(10);
 pub const GATE_HYSTERESIS_MAX: std::time::Duration = std::time::Duration::from_hours(24);
+pub const REPLACEMENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_mins(15);
 const GATE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const GATE_OUTPUT_BYTES_MAX: usize = 4_096;
 const GATE_DRAIN_BYTES_MAX: usize = 1_048_576;
@@ -15,6 +16,8 @@ const _: () = assert!(GATE_INTERVAL_MIN.as_secs() <= GATE_INTERVAL_DEFAULT.as_se
 const _: () = assert!(GATE_INTERVAL_DEFAULT.as_secs() <= GATE_INTERVAL_MAX.as_secs());
 const _: () = assert!(GATE_HYSTERESIS_DEFAULT.as_secs() <= GATE_HYSTERESIS_MAX.as_secs());
 const _: () = assert!(!GATE_CMD_TIMEOUT.is_zero());
+const _: () = assert!(!REPLACEMENT_WAIT_MAX.is_zero());
+const _: () = assert!(REPLACEMENT_WAIT_MAX.as_secs().is_multiple_of(60));
 const _: () = assert!(GATE_DRAIN_BYTES_MAX >= GATE_OUTPUT_BYTES_MAX);
 const _: () = assert!(GATE_OUTPUT_BYTES_MAX >= GATE_REASON_BYTES_MAX);
 const _: () = assert!(GATE_REASON_BYTES_MAX > 0);
@@ -144,10 +147,16 @@ struct Pause {
     cancel: GateCancelToken,
 }
 
+struct Replacement {
+    veto: GateVeto,
+    until: tokio::time::Instant,
+}
+
 struct GateInner {
     state: GateState,
     active_cancel: GateCancelToken,
     pause: Option<Pause>,
+    replacement: Option<Replacement>,
     hold: Option<GateVeto>,
 }
 
@@ -172,7 +181,18 @@ impl GateInner {
 
     fn veto(&self) -> Option<&GateVeto> {
         let pause = self.pause.as_ref().map(|pause| &pause.veto);
-        pause.or_else(|| self.checked_veto()).or(self.hold.as_ref())
+        let replacement = self.replacement.as_ref().map(|replacement| &replacement.veto);
+        pause.or_else(|| self.checked_veto()).or(replacement).or(self.hold.as_ref())
+    }
+
+    fn end_overdue_replacement(&mut self, now: tokio::time::Instant) {
+        if self.replacement.as_ref().is_some_and(|replacement| replacement.until <= now) {
+            self.replacement = None;
+            tracing::warn!(
+                waited_seconds = REPLACEMENT_WAIT_MAX.as_secs(),
+                "no new worker replaced this one; taking jobs again"
+            );
+        }
     }
 }
 
@@ -189,6 +209,7 @@ impl GateController {
             state: GateState::Available,
             active_cancel: GateCancelToken::new(),
             pause: None,
+            replacement: None,
             hold: None,
         };
         inner.assert_invariants();
@@ -206,14 +227,33 @@ impl GateController {
 
     #[must_use]
     pub fn current_veto(&self) -> Option<GateVeto> {
-        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.assert_invariants();
+        guard.end_overdue_replacement(tokio::time::Instant::now());
         guard.veto().cloned()
     }
 
     fn command_vetoes(&self) -> bool {
         let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.checked_veto().is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn wait_for_replacement(&self, project: &str, step: &str) -> String {
+        let minutes = REPLACEMENT_WAIT_MAX.as_secs() / 60;
+        let reason = sanitize_reason(&format!(
+            "step {step} of {project} replaces this worker, which takes no job until then, for \
+             {minutes} minutes at most"
+        ));
+        tracing::info!(reason, "waiting for a new worker to replace this one");
+        let veto = GateVeto { kind: crate::proto::WorkerGateKind::Custom, reason: reason.clone() };
+        let until = tokio::time::Instant::now() + REPLACEMENT_WAIT_MAX;
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
+        guard.replacement = Some(Replacement { veto, until });
+        assert!(guard.veto().is_some());
+        drop(guard);
+        reason
     }
 
     pub(crate) fn set_hold(&self, hold: Option<GateVeto>) -> bool {
@@ -674,6 +714,31 @@ mod tests {
         assert!(!running.is_cancelled());
         assert!(gate.set_hold(None));
         assert!(!gate.is_vetoed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_about_to_be_replaced_takes_no_job_until_the_wait_ends() {
+        let gate = crate::gate::GateController::new(None);
+        let running = gate.job_cancel_token();
+        let wake = tokio::sync::Notify::new();
+        assert!(gate.check_before_lease(&wake).await);
+
+        let reason = gate.wait_for_replacement("garimpo", "deploy");
+        let waiting = gate.current_veto().unwrap();
+        assert_eq!(waiting.kind, crate::proto::WorkerGateKind::Custom);
+        assert_eq!(waiting.reason, reason);
+        assert_eq!(
+            reason,
+            "step deploy of garimpo replaces this worker, which takes no job until then, for 15 \
+             minutes at most"
+        );
+        assert!(!running.is_cancelled(), "the job of another slot goes on");
+
+        let half = crate::gate::REPLACEMENT_WAIT_MAX / 2;
+        tokio::time::advance(half).await;
+        assert!(!gate.check_before_lease(&wake).await);
+        tokio::time::advance(half).await;
+        assert!(gate.check_before_lease(&wake).await, "no new worker came");
     }
 
     #[test]

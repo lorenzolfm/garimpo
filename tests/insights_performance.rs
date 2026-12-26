@@ -4872,7 +4872,7 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
                     .collect::<std::collections::BTreeSet<_>>()
             };
             let log_sites = sites("database/src/queries/insights.rs");
-            let mutation_sites = sites("database/src/queries/runs.rs");
+            let mutation_sites = sites("database/ci/src/queries/runs.rs");
             assert_eq!(log_sites.len(), 3);
             assert_eq!(mutation_sites.len(), 1);
             exporter.reset();

@@ -6,36 +6,6 @@ use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
 use std::io::Write as _;
 
-impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
-    for crate::schema::admin_sessions::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::table>
-    for crate::schema::admin_sessions::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
-    for crate::schema::admin_users::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_user_passwords::table>
-    for crate::schema::admin_users::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
-    for crate::schema::admin_user_passwords::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
-    for crate::schema::admin_user_passwords::table
-{
-}
-
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(30);
 
 pub const LAST_SEEN_STEP: std::time::Duration = std::time::Duration::from_mins(1);
@@ -351,15 +321,14 @@ pub async fn end_one_without_login(
     connection: &mut crate::WriteConnection<'_>,
     end: End,
 ) -> Result<bool, crate::Error> {
-    let row = crate::schema::admin_sessions::table
+    let oldest: Vec<Row> = crate::schema::admin_sessions::table
         .filter(open())
         .filter(crate::schema::admin_sessions::sign_in_attempt_id.is_null())
         .order(crate::schema::admin_sessions::id)
-        .limit(1)
         .select(Row::as_select())
-        .load_at_most_one(connection)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    let Some(row) = row else {
+    let Some(row) = oldest.into_iter().next() else {
         return Ok(false);
     };
     end_row(connection, row, end).await?;

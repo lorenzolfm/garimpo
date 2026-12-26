@@ -4,10 +4,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::suggestions::table, crate::schema::loops::table);
-pair_not_equal!(crate::schema::suggestions::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::suggestion_runs::table, crate::schema::runs::table);
-
 pub const OPTIONS_MIN: usize = 2;
 pub const OPTIONS_MAX: u16 = 3;
 pub const EVIDENCE_PER_SUGGESTION_MAX: u16 = 8;

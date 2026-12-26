@@ -13,9 +13,9 @@ note: |
   group, `super::*`, an enum's variants and a `use` in a macro_rules! body with it: write each
   name's path where it is used, one trait to each `as _`, and a trait's method in a macro body
   as `Trait::method(value)`.
-  Not checked: database/src/schema.rs, which `diesel print-schema` writes.
+  Not checked: database/schema/src/schema.rs, which `diesel print-schema` writes.
 ignores:
-  - database/src/schema.rs
+  - database/schema/src/schema.rs
 rule:
   any:
     - kind: use_declaration

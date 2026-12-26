@@ -3,10 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::design_screens::table, crate::schema::suggestions::table);
-pair_not_equal!(crate::schema::design_comments::table, crate::schema::suggestions::table);
-pair_not_equal!(crate::schema::design_versions::table, crate::schema::suggestions::table);
-
 pub const VERSIONS_PER_OPTION_MAX: u16 = 8;
 pub const VERSIONS_MAX: u16 = VERSIONS_PER_OPTION_MAX * crate::queries::suggestions::OPTIONS_MAX;
 pub const COMMENTS_MAX: u16 = 100;

@@ -126,6 +126,9 @@ export async function hasFilingFailed(fingerprint: string, actionId: string) {
 function talliesView(tallies?: SentinelTallies) {
   if (!tallies) throw new InvalidResponseError("Missing Sentinel tallies");
   const { raised, acted, dismissed, ignored, undecided, precision, minutesToAction } = tallies;
+  if (precision !== undefined && !(precision >= 0 && precision <= 1)) {
+    throw new InvalidResponseError("Sentinel precision must be between 0 and 1");
+  }
   return {
     raised,
     acted,

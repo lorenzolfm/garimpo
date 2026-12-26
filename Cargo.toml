@@ -110,6 +110,8 @@ members = [
   "blind_index",
   "cli",
   "database",
+  "database/ci",
+  "database/schema",
   "database_runtime",
   "doctest_macros",
   "features",
@@ -118,6 +120,7 @@ members = [
   "integrations",
   "json_logging",
   "keytext",
+  "merge_queue",
   "nix_cache_core",
   "password",
   "project_config",
@@ -166,7 +169,9 @@ bytes = { version = "1.12.1", features = ["std"], default-features = false }
 ciborium = { version = "0.2.2", features = ["std"], default-features = false }
 ctutils = { version = "0.4.8", default-features = false }
 database = { path = "database" }
+database_ci = { path = "database/ci" }
 database_runtime = { path = "database_runtime" }
+database_schema = { path = "database/schema" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
 diesel = { version = "2.3.14", features = [
   "64-column-tables",
