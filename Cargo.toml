@@ -118,6 +118,7 @@ members = [
   "integrations",
   "json_logging",
   "keytext",
+  "merge_queue",
   "nix_cache_core",
   "password",
   "project_config",
