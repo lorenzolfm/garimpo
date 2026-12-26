@@ -1157,6 +1157,13 @@ crate::types::diesel_macros::impl_sql_enum!(
     PullRequestState as "pull_request_state" over PullRequestState
 );
 
+crate::types::diesel_macros::sql_enum! {
+    pub OutboxKind as crate::schema::sql_types::OutboxKind, "an", "outbox_kind" {
+        Expiring => "expiring",
+        Lasting => "lasting",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

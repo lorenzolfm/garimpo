@@ -5,10 +5,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::job_retries::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::job_retries::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::job_retries::table, crate::schema::workers::table);
-
 pub const PER_JOB_MAX: i16 = 2;
 pub const PER_RUN_MAX: u16 = 20;
 pub const PER_PROJECT_HOUR_MAX: u16 = 60;

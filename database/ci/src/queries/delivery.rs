@@ -5,10 +5,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::runs::table, crate::schema::schedules::table);
-pair_not_equal!(crate::schema::slots::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::slots::table, crate::schema::schedules::table);
-
 pub const LONG_RUNNING_JOBS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
 pub const DURATION_SAMPLES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 pub const DURATION_SAMPLE_DAYS: i64 = 30;
@@ -217,7 +213,7 @@ pub async fn list_latest_deploys(
         )
         .filter(crate::schema::runs::created_at.ge(since))
         .filter(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Push))
-        .filter(crate::schema::runs::ref_name.eq(crate::queries::sql_functions::branch_ref_name(
+        .filter(crate::schema::runs::ref_name.eq(database_schema::sql_functions::branch_ref_name(
             BRANCH_REF_PREFIX,
             crate::schema::projects::default_branch,
         )))

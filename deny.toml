@@ -11,6 +11,7 @@ deny = [
   { crate = "blind_index", wrappers = [
     "blind_index",
     "database",
+    "database_schema",
     "features",
     "fuzz",
     "handlers",
@@ -29,6 +30,8 @@ deny = [
   ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "seal", wrappers = [
     "database",
+    "database_ci",
+    "database_schema",
     "features",
     "fuzz",
     "handlers",
@@ -42,9 +45,18 @@ deny = [
     "handlers",
     "garimpo",
   ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
+  { crate = "database_ci", wrappers = [
+    "database",
+  ], reason = "database re-exports it, so that every other crate names one crate" },
+  { crate = "database_schema", wrappers = [
+    "database",
+    "database_ci",
+  ], reason = "database re-exports it, so that every other crate names one crate" },
   { crate = "database_runtime", wrappers = [
     "database",
+    "database_ci",
     "database_runtime",
+    "database_schema",
     "garimpo",
   ], reason = "only garimpo builds a Database, acquires locks, migrates, or listens" },
   { crate = "totp", wrappers = [

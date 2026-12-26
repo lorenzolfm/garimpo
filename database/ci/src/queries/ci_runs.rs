@@ -10,26 +10,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-diesel::joinable!(crate::schema::jobs -> crate::schema::runs (run_id));
-
-pair_not_equal!(crate::schema::github_run_refs::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::github_run_refs::table);
-
-pair_not_equal!(crate::schema::jobs::table, crate::schema::run_annotations::table);
-pair_not_equal!(crate::schema::jobs::table, crate::schema::targets::table);
-pair_not_equal!(crate::schema::runs::table, crate::schema::targets::table);
-pair_not_equal!(crate::schema::projects::table, crate::schema::targets::table);
-pair_not_equal!(crate::schema::slots::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::slots::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::workers::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::workers::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::workers::table);
-pair_not_equal!(crate::schema::commit_pushes::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::commit_pushes::table, crate::schema::projects::table);
-
 pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
 pub const LEASE_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -407,8 +387,8 @@ struct RunRow {
     running_micros: crate::types::NonNegativeBigint,
     state_since: time::OffsetDateTime,
     released_at: Option<time::OffsetDateTime>,
-    #[diesel(select_expression = crate::queries::sql_functions::run_cause())]
-    #[diesel(select_expression_type = crate::queries::sql_functions::RunCause)]
+    #[diesel(select_expression = database_schema::sql_functions::run_cause())]
+    #[diesel(select_expression_type = database_schema::sql_functions::RunCause)]
     failure_cause: Option<crate::types::FailureCause>,
 }
 
@@ -3972,40 +3952,40 @@ pub enum LeaseJobOutcome {
     AtCapacity,
 }
 
-pub(crate) type JobStepPolicy = crate::queries::sql_functions::job_step_policy<
+pub(crate) type JobStepPolicy = database_schema::sql_functions::job_step_policy<
     crate::schema::jobs::kind,
     crate::schema::jobs::spec_json,
 >;
 
 fn job_step_policy() -> JobStepPolicy {
-    crate::queries::sql_functions::job_step_policy(
+    database_schema::sql_functions::job_step_policy(
         crate::schema::jobs::kind,
         crate::schema::jobs::spec_json,
     )
 }
 
-pub(crate) type JobQueuedAt = crate::queries::sql_functions::job_queued_at<
+pub(crate) type JobQueuedAt = database_schema::sql_functions::job_queued_at<
     crate::schema::jobs::run_id,
     crate::schema::jobs::depends_on,
     JobStepPolicy,
     crate::schema::jobs::attempt,
     crate::schema::jobs::github_check_run_id,
     crate::schema::jobs::created_at,
-    crate::queries::sql_functions::greatest_with_optional_timestamp<
+    database_schema::sql_functions::greatest_with_optional_timestamp<
         crate::schema::jobs::updated_at,
         crate::schema::jobs::retry_at,
     >,
 >;
 
 pub(crate) fn job_queued_at() -> JobQueuedAt {
-    crate::queries::sql_functions::job_queued_at(
+    database_schema::sql_functions::job_queued_at(
         crate::schema::jobs::run_id,
         crate::schema::jobs::depends_on,
         job_step_policy(),
         crate::schema::jobs::attempt,
         crate::schema::jobs::github_check_run_id,
         crate::schema::jobs::created_at,
-        crate::queries::sql_functions::greatest_with_optional_timestamp(
+        database_schema::sql_functions::greatest_with_optional_timestamp(
             crate::schema::jobs::updated_at,
             crate::schema::jobs::retry_at,
         ),
@@ -4026,19 +4006,19 @@ pub(crate) fn job_ready(now: time::OffsetDateTime) -> JobReady {
         .and(crate::schema::jobs::retry_at.is_null().or(crate::schema::jobs::retry_at.le(now)))
 }
 
-pub(crate) type JobSecretNames = crate::queries::sql_functions::job_secret_names<
+pub(crate) type JobSecretNames = database_schema::sql_functions::job_secret_names<
     crate::schema::jobs::kind,
     crate::schema::jobs::spec_json,
 >;
 
 fn job_secret_names() -> JobSecretNames {
-    crate::queries::sql_functions::job_secret_names(
+    database_schema::sql_functions::job_secret_names(
         crate::schema::jobs::kind,
         crate::schema::jobs::spec_json,
     )
 }
 
-pub(crate) type RunMayReceiveSecrets = crate::queries::sql_functions::run_may_receive_secrets<
+pub(crate) type RunMayReceiveSecrets = database_schema::sql_functions::run_may_receive_secrets<
     crate::schema::runs::project_id,
     crate::schema::runs::trigger_event,
     crate::schema::runs::ref_name,
@@ -4046,7 +4026,7 @@ pub(crate) type RunMayReceiveSecrets = crate::queries::sql_functions::run_may_re
 >;
 
 pub(crate) fn run_may_receive_secrets() -> RunMayReceiveSecrets {
-    crate::queries::sql_functions::run_may_receive_secrets(
+    database_schema::sql_functions::run_may_receive_secrets(
         crate::schema::runs::project_id,
         crate::schema::runs::trigger_event,
         crate::schema::runs::ref_name,
@@ -4163,18 +4143,18 @@ pub async fn list_waiting_prepares(
         .filter(run_may_receive_secrets())
         .filter(crate::schema::projects::enabled.eq(true))
         .filter(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Push))
-        .filter(crate::schema::runs::ref_name.eq(crate::queries::sql_functions::branch_ref_name(
+        .filter(crate::schema::runs::ref_name.eq(database_schema::sql_functions::branch_ref_name(
             "refs/heads/",
             crate::schema::projects::default_branch,
         )))
         .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
-        .filter(crate::queries::sql_functions::worker_accepts_commit(
+        .filter(database_schema::sql_functions::worker_accepts_commit(
             deployer.code_rule,
             deployer.code_projects.as_ref(),
             crate::schema::runs::project_id,
             crate::schema::runs::head_sha,
         ))
-        .filter(crate::queries::sql_functions::ready_successor(crate::schema::jobs::id).is_null())
+        .filter(database_schema::sql_functions::ready_successor(crate::schema::jobs::id).is_null())
         .select(crate::schema::jobs::id)
         .order((crate::schema::runs::id.asc(), crate::schema::jobs::id.asc()))
         .load_up_to(connection, WAITING_PREPARES_MAX)
@@ -4659,7 +4639,7 @@ async fn find_eligible_jobs(
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
             .filter(job_ready(connection.now().get()))
             .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
-            .filter(crate::queries::sql_functions::worker_accepts_commit(
+            .filter(database_schema::sql_functions::worker_accepts_commit(
                 worker.code_rule,
                 worker.code_projects.as_ref(),
                 crate::schema::runs::project_id,
@@ -4701,7 +4681,7 @@ async fn find_eligible_jobs(
                     .contains(vec![Some(crate::types::ci::DEPLOY_LABEL)])
                     .eq(deploys),
             )
-            .filter(crate::queries::sql_functions::worker_accepts_commit(
+            .filter(database_schema::sql_functions::worker_accepts_commit(
                 crate::schema::workers::code_rule,
                 crate::schema::workers::code_projects,
                 crate::schema::runs::project_id,
@@ -4765,7 +4745,7 @@ async fn find_eligible_jobs(
         .filter(crate::schema::jobs::kind.eq_any(supported))
         .filter(
             crate::schema::jobs::kind.ne(crate::types::JobKind::NixEval).or(
-                crate::queries::sql_functions::worker_rooted_nix_runs(
+                database_schema::sql_functions::worker_rooted_nix_runs(
                     (*worker_id).into_sql::<diesel::sql_types::BigInt>(),
                 )
                 .lt(eval_limit),
@@ -4790,13 +4770,13 @@ async fn find_eligible_jobs(
     let measured_since = connection.now().get()
         - time::Duration::days(crate::queries::job_resources::EXPECTED_SIZE_LOOKBACK_DAYS);
     let least_work_left_first = |reserved: Option<crate::types::JobId>| {
-        let runs_by_work_left = diesel::select(crate::queries::sql_functions::runs_by_work_left(
+        let runs_by_work_left = diesel::select(database_schema::sql_functions::runs_by_work_left(
             measured_since,
             i32::from(crate::queries::job_resources::EXPECTED_SIZE_WINDOW),
             i32::from(AVERAGE_DURATION_WINDOW),
         ))
         .single_value();
-        let run_position = crate::queries::sql_functions::position_in_bigints(
+        let run_position = database_schema::sql_functions::position_in_bigints(
             runs_by_work_left,
             crate::schema::runs::id,
         );
@@ -4877,7 +4857,7 @@ async fn find_eligible_jobs(
                 .filter(crate::schema::slots::kind.eq(crate::types::BatchKind::Fuzz))
                 .filter(crate::schema::slots::ends_at.lt(min_slot_end));
             let slot_worker =
-                crate::queries::sql_functions::slot_worker_name(crate::schema::jobs::run_id);
+                database_schema::sql_functions::slot_worker_name(crate::schema::jobs::run_id);
             let batch = eligible()
                 .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
                 .filter(slot_worker.is_null().or(slot_worker.eq(worker.name.as_str())))
@@ -5777,7 +5757,7 @@ async fn lease_job_inner(
                         }
                         let replacement: Option<crate::types::RunId> = crate::schema::jobs::table
                             .filter(crate::schema::jobs::id.eq(candidate.id))
-                            .select(crate::queries::sql_functions::ready_successor(
+                            .select(database_schema::sql_functions::ready_successor(
                                 crate::schema::jobs::id,
                             ))
                             .load_one(connection)
@@ -9234,9 +9214,9 @@ impl From<JobLogChunkRow> for JobLogChunk {
 }
 
 type JobLogChunkOctetLength =
-    crate::queries::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
+    database_schema::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
 type JobLogMaxSeq =
-    crate::queries::sql_functions::max_non_negative_bigint<crate::schema::job_log_chunks::seq>;
+    database_schema::sql_functions::max_non_negative_bigint<crate::schema::job_log_chunks::seq>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::job_log_chunks)]
@@ -9246,7 +9226,7 @@ struct JobLogTailMetaRow {
     lease_id: Option<crate::types::LeaseId>,
     lease_offset: Option<crate::types::NonNegativeBigint>,
     #[diesel(
-        select_expression = crate::queries::sql_functions::chunk_octet_length(
+        select_expression = database_schema::sql_functions::chunk_octet_length(
             crate::schema::job_log_chunks::data
         )
     )]
@@ -9259,7 +9239,7 @@ struct JobLogTailMetaRow {
 struct JobLogLatestSeqRow {
     job_id: crate::types::JobId,
     #[diesel(
-        select_expression = crate::queries::sql_functions::max_non_negative_bigint(
+        select_expression = database_schema::sql_functions::max_non_negative_bigint(
             crate::schema::job_log_chunks::seq
         )
     )]
@@ -10196,14 +10176,14 @@ struct RunAnnotationRow {
 struct RunAnnotationSizeRow {
     job_id: crate::types::JobId,
     context: crate::types::AnnotationContext,
-    #[diesel(select_expression = crate::queries::sql_functions::annotation_octet_length(
+    #[diesel(select_expression = database_schema::sql_functions::annotation_octet_length(
         crate::schema::run_annotations::markdown
     ))]
     #[diesel(select_expression_type = AnnotationOctetLength)]
     bytes: i32,
 }
 
-type AnnotationOctetLength = crate::queries::sql_functions::annotation_octet_length<
+type AnnotationOctetLength = database_schema::sql_functions::annotation_octet_length<
     crate::schema::run_annotations::markdown,
 >;
 

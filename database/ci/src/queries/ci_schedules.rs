@@ -4,11 +4,6 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::ci_schedules::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::ci_schedule_firings::table, crate::schema::ci_schedules::table);
-pair_not_equal!(crate::schema::ci_schedule_firings::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::ci_schedule_firings::table, crate::schema::runs::table);
-
 pub const CI_SCHEDULES_PER_PROJECT_MAX: u16 = 16;
 pub const CI_SCHEDULES_SCAN_MAX: u16 =
     crate::queries::ci_projects::DECLARED_PROJECTS_MAX * CI_SCHEDULES_PER_PROJECT_MAX;
@@ -211,7 +206,7 @@ pub async fn local_timestamp_in_time_zone(
     at: time::OffsetDateTime,
     time_zone: &crate::types::IanaTimeZone,
 ) -> Result<time::PrimitiveDateTime, crate::Error> {
-    diesel::select(crate::queries::sql_functions::local_timestamp_in_time_zone(at, time_zone))
+    diesel::select(database_schema::sql_functions::local_timestamp_in_time_zone(at, time_zone))
         .load_one(connection)
         .await
 }
@@ -229,7 +224,7 @@ pub async fn list_due_candidates(
         .order(crate::schema::ci_schedules::id.asc())
         .select((
             CiScheduleRow::as_select(),
-            crate::queries::sql_functions::local_timestamp_in_time_zone(
+            database_schema::sql_functions::local_timestamp_in_time_zone(
                 current_minute,
                 crate::schema::ci_schedules::time_zone,
             ),

@@ -51,14 +51,6 @@ pub enum WorkerVisibility {
     All,
 }
 
-pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::jobs::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::jobs::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::runs::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::insights::table, crate::schema::projects::table);
-
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
@@ -415,14 +407,14 @@ pub async fn get_job_identity_by_id(
 }
 
 type LogChunkOctetLength =
-    crate::queries::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
+    database_schema::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::job_log_chunks)]
 struct LogChunkTailRow {
     byte_offset: crate::types::NonNegativeInteger,
     #[diesel(
-        select_expression = crate::queries::sql_functions::chunk_octet_length(
+        select_expression = database_schema::sql_functions::chunk_octet_length(
             crate::schema::job_log_chunks::data
         )
     )]

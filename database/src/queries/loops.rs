@@ -4,8 +4,6 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::loops::table, crate::schema::projects::table);
-
 pub const LOOPS_PER_PROJECT_MAX: u16 = 20;
 pub const CONTEXT_ITEMS_PER_PROJECT_MAX: u16 = 20;
 pub const ACTIVE_LOOPS_MAX: u16 = 1_000;

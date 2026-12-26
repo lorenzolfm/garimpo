@@ -5,18 +5,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(
-    crate::schema::nix_cache_machine_paths::table,
-    crate::schema::nix_cache_machines::table
-);
-pair_not_equal!(crate::schema::nix_cache_machine_paths::table, crate::schema::nix_caches::table);
-pair_not_equal!(
-    crate::schema::nix_cache_machine_paths::table,
-    crate::schema::nix_cache_nars::table
-);
-pair_not_equal!(crate::schema::nix_cache_machines::table, crate::schema::nix_caches::table);
-pair_not_equal!(crate::schema::nix_cache_machines::table, crate::schema::nix_cache_nars::table);
-
 pub const MACHINES_MAX: u16 = 64;
 
 #[derive(
@@ -77,7 +65,7 @@ pub async fn revoke(
     )
     .set(
         crate::schema::nix_cache_machines::revoked_at.eq(
-            crate::queries::sql_functions::greatest_timestamptz(
+            database_schema::sql_functions::greatest_timestamptz(
                 crate::schema::nix_cache_machines::registered_at,
                 now,
             )

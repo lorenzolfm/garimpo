@@ -162,7 +162,7 @@ crate::types::diesel_macros::sql_enum! {
     }
 }
 
-pub(crate) const FINDING_COPY_PREFIXES: [&str; 3] =
+pub const FINDING_COPY_PREFIXES: [&str; 3] =
     ["logs:sentinel:", "metrics:sentinel:", "traces:sentinel:"];
 
 #[derive(

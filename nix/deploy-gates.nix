@@ -132,6 +132,25 @@ let
     + " anything else leaves the deploy to compile the images itself"
   );
 
+  evaluateFirst = [
+    "bash"
+    "scripts/evaluate-first.sh"
+  ];
+  evaluatesFirst =
+    mode: command: lib.take (lib.length evaluateFirst + 1) command == evaluateFirst ++ [ mode ];
+  freesTheEvaluator =
+    lib.assertMsg
+      (
+        evaluatesFirst "build" (lib.splitString " " (prepareCommand deploy))
+        && evaluatesFirst "run" (stepCommand deploy)
+        && evaluatesFirst "run" (stepCommand publish)
+      )
+      (
+        "ci.toml: the deploy and publish-batch-images steps and GARIMPO_PREPARE must build with"
+        + " scripts/evaluate-first.sh: nix run and nix build .#deploy keep the evaluator's 3 GiB"
+        + " until the build ends"
+      );
+
   pushToMain = {
     event = [ "push" ];
     branch = [ "main" ];
@@ -238,6 +257,7 @@ let
     && noneNeedWeekly
     && noCores
     && preparesTheDeploy
+    && freesTheEvaluator
     && onlyOnMain
     && neverOnAPush
     && noneSkippedOffPushes

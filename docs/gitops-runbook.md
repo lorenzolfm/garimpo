@@ -551,6 +551,10 @@ step's `GARIMPO_PREPARE` in `ci.toml` builds `.#deploy`, whose closure has the f
 public packages. It pushes and publishes nothing. The step's log starts with how that went. If it
 failed or was stopped, the step builds the rest itself.
 
+Both build with `scripts/evaluate-first.sh`. It evaluates `.#deploy` in a process that exits, and
+then builds the derivation by its path. With `nix run .#deploy`, the evaluator would keep its 3 GiB
+next to the compilers until the build ends, because the deploy worker has no Nix daemon.
+
 The image archives change with each commit, because each image names its commit in a label and in
 its environment. The binaries don't: the server reads its commit from `GARIMPO_COMMIT` when it
 starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit

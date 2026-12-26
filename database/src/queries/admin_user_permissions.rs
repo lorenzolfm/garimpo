@@ -4,20 +4,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-diesel::joinable!(
-    crate::schema::admin_user_permissions -> crate::schema::admin_users (admin_user_id)
-);
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
-    for crate::schema::admin_user_permissions::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::admin_user_permissions::table>
-    for crate::schema::admin_users::table
-{
-}
-
 pub const EXPIRY_MAX: time::Duration = time::Duration::hours(8760);
 
 pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();

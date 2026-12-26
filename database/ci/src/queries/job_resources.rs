@@ -516,7 +516,7 @@ async fn load_expected_sizes_batch(
     assert_eq!(key_count, required_arches.len());
     assert!(key_count > 0 && key_count <= EXPECTED_SIZE_KEYS_BATCH_MAX);
     let raw: Vec<Option<i32>> =
-        diesel::select(crate::queries::sql_functions::expected_job_sizes_batch(
+        diesel::select(database_schema::sql_functions::expected_job_sizes_batch(
             project_ids,
             job_names,
             required_arches,

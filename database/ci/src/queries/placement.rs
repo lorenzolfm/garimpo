@@ -42,7 +42,7 @@ pub(super) struct PlacementJob {
     pub(super) offered_at: Option<time::OffsetDateTime>,
     pub(super) offered_to_worker_id: Option<crate::types::WorkerId>,
     #[diesel(
-        select_expression = crate::queries::sql_functions::slot_worker_name(
+        select_expression = database_schema::sql_functions::slot_worker_name(
             crate::schema::jobs::run_id,
         ),
     )]
@@ -693,9 +693,9 @@ struct RootedRunsRow {
     id: crate::types::WorkerId,
     #[diesel(
         select_expression =
-            crate::queries::sql_functions::worker_rooted_nix_runs(crate::schema::workers::id),
+            database_schema::sql_functions::worker_rooted_nix_runs(crate::schema::workers::id),
         select_expression_type =
-            crate::queries::sql_functions::worker_rooted_nix_runs<crate::schema::workers::id>,
+            database_schema::sql_functions::worker_rooted_nix_runs<crate::schema::workers::id>,
     )]
     rooted_nix_runs: i32,
 }
@@ -1000,7 +1000,7 @@ impl Round {
         let job_ids: Vec<crate::types::JobId> = pending.iter().map(|&(job_id, _)| job_id).collect();
         let worker_ids: Vec<crate::types::WorkerId> =
             pending.iter().map(|&(_, worker_id)| worker_id).collect();
-        let updated: i32 = diesel::select(crate::queries::sql_functions::record_job_offers(
+        let updated: i32 = diesel::select(database_schema::sql_functions::record_job_offers(
             &job_ids,
             &worker_ids,
             self.now,

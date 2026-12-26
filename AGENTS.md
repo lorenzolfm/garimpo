@@ -191,7 +191,7 @@ clippy checks locally, and `nix build .#checks.<sys>.<name>` runs any of them.
 Additional `dev` commands (`dev help` lists all):
 
 - `dev check`: `cargo check --locked --all-targets --workspace`
-- `dev schema`: regenerate `database/src/schema.rs` from migrations
+- `dev schema`: regenerate `database/schema/src/schema.rs` from migrations
 - `dev migrate`: run pending migrations on local Postgres
 - `dev mutants`: run `cargo mutants` on nextest
 - `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
@@ -253,6 +253,11 @@ is broken.
   [while the checks run](docs/design/012-prepare-commands.md), without the step's secrets. It must
   end in ` .#deploy`, which `nix/deploy-gates.nix` checks. Whatever the deploy builds outside that
   closure, it builds after the checks.
+- Both steps and `GARIMPO_PREPARE` build with `scripts/evaluate-first.sh`, which
+  `nix/deploy-gates.nix` checks. The deploy worker has no Nix daemon, so `nix run` and
+  `nix build .#deploy` keep the evaluator's 3 GiB until the build ends. The script evaluates in a
+  process that exits, then builds the `.drv` by its path. `nix path-info --derivation` before
+  `nix run` doesn't help: `nix run` needs attributes that it doesn't cache, and evaluates again.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of
@@ -261,6 +266,19 @@ is broken.
   `nix/deploy-gates.nix` forces every check.
 - `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.
+
+## The `database` Crates
+
+One `rustc` compiled every query and needed 6.4 GiB, more than anything else in a deploy. So
+`database` is three crates, and every other crate still names only `database`, which re-exports the
+other two (`deny.toml` checks it):
+
+- `database/schema` (`database_schema`): the generated `schema.rs`, the types, the SQL functions,
+  and `joins.rs`. Only the crate that has the tables can say which of them a query may join, so
+  each `pair_not_equal!` and `joinable!` goes there.
+- `database/ci` (`database_ci`): the queries of runs, jobs, workers, placement, schedules and the
+  Nix cache.
+- `database`: all other queries, the doctests and the integration tests of all three.
 
 ## Repository Guardrails
 

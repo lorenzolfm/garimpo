@@ -1,0 +1,300 @@
+diesel::define_sql_function! {
+    #[sql_name = "starts_with"]
+    fn artifact_path_starts_with(
+        path: crate::schema::sql_types::ArtifactRelativePath,
+        prefix: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
+    fn job_step_policy(
+        kind: crate::schema::sql_types::JobKind,
+        spec_json: diesel::sql_types::Jsonb,
+    ) -> diesel::sql_types::Jsonb;
+}
+
+diesel::define_sql_function! {
+    fn ready_successor(
+        candidate: diesel::sql_types::BigInt,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>;
+}
+
+diesel::define_sql_function! {
+    fn worker_rooted_nix_runs(
+        target_worker: diesel::sql_types::BigInt,
+    ) -> diesel::sql_types::Integer;
+}
+
+diesel::define_sql_function! {
+    fn worker_accepts_commit(
+        rule: crate::schema::sql_types::WorkerCodeRule,
+        named: diesel::sql_types::Nullable<
+            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+        >,
+        run_project_id: diesel::sql_types::BigInt,
+        run_head_sha: crate::schema::sql_types::GitCommit,
+    ) -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
+    fn slot_worker_name(
+        target_run_id: diesel::sql_types::BigInt,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+
+diesel::define_sql_function! {
+    fn job_queued_at(
+        run_id: diesel::sql_types::BigInt,
+        dependencies: diesel::sql_types::Array<
+            diesel::sql_types::Nullable<diesel::sql_types::Text>,
+        >,
+        policy: diesel::sql_types::Jsonb,
+        attempts: crate::schema::sql_types::NonNegativeSmallint,
+        check_id: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveBigint>,
+        created: diesel::sql_types::Timestamptz,
+        updated: diesel::sql_types::Timestamptz,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>;
+}
+
+diesel::define_sql_function! {
+    fn job_secret_names(
+        kind: crate::schema::sql_types::JobKind,
+        spec_json: diesel::sql_types::Jsonb,
+    ) -> diesel::sql_types::Array<diesel::sql_types::Text>;
+}
+
+diesel::define_sql_function! {
+    fn run_may_receive_secrets(
+        project_id: diesel::sql_types::BigInt,
+        event: crate::schema::sql_types::RunTriggerEvent,
+        ref_name: crate::schema::sql_types::GitRefName,
+        names: diesel::sql_types::Array<diesel::sql_types::Text>,
+    ) -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "octet_length"]
+    fn annotation_octet_length(
+        data: crate::schema::sql_types::AnnotationMarkdown,
+    ) -> diesel::sql_types::Integer;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "octet_length"]
+    fn chunk_octet_length(
+        data: crate::schema::sql_types::JobLogChunkData,
+    ) -> diesel::sql_types::Integer;
+}
+
+diesel::define_sql_function! {
+    #[aggregate]
+    #[sql_name = "max"]
+    fn max_non_negative_bigint(
+        value: crate::schema::sql_types::NonNegativeBigint,
+    ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+}
+
+diesel::define_sql_function! {
+    fn utc_day(at: diesel::sql_types::Timestamptz) -> diesel::sql_types::Date;
+}
+
+diesel::define_sql_function! {
+    fn run_failure_cause(
+        target_run_id: diesel::sql_types::BigInt,
+        target_state: crate::schema::sql_types::RunState,
+    ) -> diesel::sql_types::Nullable<crate::schema::sql_types::JobFailureCause>;
+}
+
+pub type RunCause = run_failure_cause<crate::schema::runs::id, crate::schema::runs::state>;
+
+#[must_use]
+pub fn run_cause() -> RunCause {
+    run_failure_cause(crate::schema::runs::id, crate::schema::runs::state)
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "concat"]
+    fn branch_ref(
+        prefix: diesel::sql_types::Text,
+        branch: crate::schema::sql_types::NonEmptyText,
+    ) -> crate::schema::sql_types::GitRefName;
+}
+
+diesel::define_sql_function! {
+    #[aggregate]
+    #[sql_name = "min"]
+    fn min_non_negative_bigint(
+        value: crate::schema::sql_types::NonNegativeBigint,
+    ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+}
+
+diesel::define_sql_function! {
+    #[aggregate]
+    #[sql_name = "min"]
+    fn min_non_negative_integer(
+        value: crate::schema::sql_types::NonNegativeInteger,
+    ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeInteger>;
+}
+
+diesel::define_sql_function! {
+    #[aggregate]
+    #[sql_name = "sum"]
+    fn sum_non_negative_bigint(
+        value: crate::schema::sql_types::NonNegativeBigint,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Numeric>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "concat_ws"]
+    fn concat_github_repo_full_name(
+        separator: diesel::sql_types::Text,
+        owner: crate::schema::sql_types::GithubLogin,
+        repo: crate::schema::sql_types::GithubRepoName,
+    ) -> diesel::sql_types::Text;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "concat"]
+    fn branch_ref_name(
+        prefix: diesel::sql_types::Text,
+        branch: crate::schema::sql_types::NonEmptyText,
+    ) -> crate::schema::sql_types::GitRefName;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "jsonb_extract_path_text"]
+    fn jsonb_extract_path_text(
+        target: diesel::sql_types::Jsonb,
+        path: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "greatest"]
+    fn greatest_with_optional_timestamp(
+        left: diesel::sql_types::Timestamptz,
+        right: diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+    ) -> diesel::sql_types::Timestamptz;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "cardinality"]
+    fn text_array_cardinality(
+        array: diesel::sql_types::Nullable<
+            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+        >,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Integer>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "coalesce"]
+    fn coalesce_integer(
+        value: diesel::sql_types::Nullable<diesel::sql_types::Integer>,
+        fallback: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::Integer;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "int4"]
+    fn smallint_to_integer(
+        value: diesel::sql_types::SmallInt,
+    ) -> diesel::sql_types::Integer;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "greatest"]
+    fn greatest_timestamptz(
+        left: diesel::sql_types::Timestamptz,
+        right: diesel::sql_types::Timestamptz,
+    ) -> diesel::sql_types::Timestamptz;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "starts_with"]
+    fn insight_fingerprint_starts_with(
+        fingerprint: diesel::sql_types::Nullable<
+            crate::schema::sql_types::InsightFingerprint,
+        >,
+        prefix: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Bool>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "is_valid_iana_time_zone"]
+    fn is_valid_iana_time_zone(
+        tz: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "local_date_in_time_zone"]
+    fn local_date_in_time_zone(
+        at: diesel::sql_types::Timestamptz,
+        time_zone: crate::schema::sql_types::IanaTimeZone,
+    ) -> diesel::sql_types::Date;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "local_timestamp_in_time_zone"]
+    fn local_timestamp_in_time_zone(
+        at: diesel::sql_types::Timestamptz,
+        time_zone: crate::schema::sql_types::IanaTimeZone,
+    ) -> diesel::sql_types::Timestamp;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "schedule_starts_for_dates"]
+    fn schedule_starts_for_dates(
+        dates: diesel::sql_types::Array<diesel::sql_types::Date>,
+        start_minute: crate::schema::sql_types::MinuteOfDay,
+        time_zone: crate::schema::sql_types::IanaTimeZone,
+    ) -> diesel::sql_types::Array<diesel::sql_types::Timestamptz>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "recent_schedule_shards"]
+    fn recent_schedule_shards(
+        target_schedule_id: diesel::sql_types::BigInt,
+        target_shard_count: diesel::sql_types::Nullable<
+            crate::schema::sql_types::MutationShardCount,
+        >,
+    ) -> diesel::sql_types::Array<diesel::sql_types::SmallInt>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "expected_job_sizes_batch"]
+    fn expected_job_sizes_batch(
+        target_project_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        target_job_names: diesel::sql_types::Array<crate::schema::sql_types::JobName>,
+        target_required_arches: diesel::sql_types::Array<crate::schema::sql_types::WorkerArch>,
+        cutoff: diesel::sql_types::Timestamptz,
+        window_limit: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>;
+}
+
+diesel::define_sql_function! {
+    fn runs_by_work_left(
+        cutoff: diesel::sql_types::Timestamptz,
+        window_limit: diesel::sql_types::Integer,
+        average_window: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Array<diesel::sql_types::BigInt>>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "array_position"]
+    fn position_in_bigints(
+        values: diesel::sql_types::Nullable<
+            diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        >,
+        value: diesel::sql_types::BigInt,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Integer>;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "record_job_offers"]
+    fn record_job_offers(
+        job_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        worker_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        offered_at: diesel::sql_types::Timestamptz,
+    ) -> diesel::sql_types::Integer;
+}

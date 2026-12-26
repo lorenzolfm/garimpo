@@ -6,8 +6,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::sentinel_findings::table, crate::schema::sentinel_actions::table);
-
 pub const TRACKED_FINDINGS_MAX: u16 = 5_000;
 pub const LIST_LIMIT_DEFAULT: u16 = 100;
 pub const LIST_LIMIT_MAX: u16 = 256;
@@ -624,7 +622,7 @@ pub async fn withdraw_suggestion(
     id: crate::types::SentinelActionId,
     reason: &crate::types::NonEmptyText,
 ) -> Result<Option<SentinelAction>, crate::Error> {
-    let completed_at = crate::queries::sql_functions::greatest_timestamptz(
+    let completed_at = database_schema::sql_functions::greatest_timestamptz(
         crate::schema::sentinel_actions::created_at,
         connection.now().get(),
     )
@@ -970,7 +968,7 @@ async fn upsert_finding(
     let issue_url = observed.issue.as_ref().map(|link| &link.reference.url);
     let issue_created_at = observed.issue.as_ref().map(|link| link.created_at);
     let issue_updated_at = observed.issue.as_ref().map(|link| link.updated_at);
-    let monotonic_last_seen = crate::queries::sql_functions::greatest_timestamptz(
+    let monotonic_last_seen = database_schema::sql_functions::greatest_timestamptz(
         crate::schema::sentinel_findings::last_seen,
         observed.seen_at,
     );
@@ -1191,7 +1189,7 @@ pub async fn mark_action_succeeded(
     issue: &IssueRef,
     completed_at: time::OffsetDateTime,
 ) -> Result<Option<SentinelAction>, crate::Error> {
-    let monotonic_completed_at = crate::queries::sql_functions::greatest_timestamptz(
+    let monotonic_completed_at = database_schema::sql_functions::greatest_timestamptz(
         crate::schema::sentinel_actions::created_at,
         completed_at,
     )
@@ -1223,7 +1221,7 @@ pub async fn record_action_error(
     let message = crate::types::NonEmptyText::try_from(crate::queries::cut(error_text, 1024))
         .unwrap_or_else(|_| unreachable!("cut always produces non-empty text without NUL"));
     if permanent {
-        let monotonic_completed_at = crate::queries::sql_functions::greatest_timestamptz(
+        let monotonic_completed_at = database_schema::sql_functions::greatest_timestamptz(
             crate::schema::sentinel_actions::created_at,
             now,
         )

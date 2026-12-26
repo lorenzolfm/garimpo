@@ -6,15 +6,19 @@ license.workspace = true
 publish = false
 
 [features]
-testing = ["database_runtime/testing"]
+testing = [
+  "database_ci/testing",
+  "database_runtime/testing",
+  "database_schema/testing",
+]
 
 [dependencies]
 blind_index = { workspace = true }
+database_ci = { workspace = true }
 database_runtime = { workspace = true }
+database_schema = { workspace = true }
 diesel = { workspace = true }
-nix_cache_core = { workspace = true }
 password = { workspace = true }
-scheduler = { workspace = true }
 seal = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

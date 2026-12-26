@@ -116,12 +116,12 @@ where
     }
 }
 
-type DayKey = GroupKey<crate::queries::sql_functions::utc_day<crate::schema::runs::created_at>>;
+type DayKey = GroupKey<database_schema::sql_functions::utc_day<crate::schema::runs::created_at>>;
 type StateKey = GroupKey<crate::schema::runs::state>;
-type CauseKey = GroupKey<crate::queries::sql_functions::RunCause>;
+type CauseKey = GroupKey<database_schema::sql_functions::RunCause>;
 
 fn day_key() -> DayKey {
-    GroupKey(crate::queries::sql_functions::utc_day(crate::schema::runs::created_at))
+    GroupKey(database_schema::sql_functions::utc_day(crate::schema::runs::created_at))
 }
 
 const fn state_key() -> StateKey {
@@ -129,7 +129,7 @@ const fn state_key() -> StateKey {
 }
 
 fn cause_key() -> CauseKey {
-    GroupKey(crate::queries::sql_functions::run_cause())
+    GroupKey(database_schema::sql_functions::run_cause())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +189,7 @@ pub async fn count_finished_runs(
     query = match which {
         TrendRuns::All => query,
         TrendRuns::DefaultBranch => query.filter(crate::schema::runs::ref_name.eq(
-            crate::queries::sql_functions::branch_ref(
+            database_schema::sql_functions::branch_ref(
                 "refs/heads/",
                 crate::schema::projects::default_branch,
             ),

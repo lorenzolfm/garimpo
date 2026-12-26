@@ -3,16 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
-    for crate::schema::crons::table
-{
-}
-
-impl diesel::query_source::TableNotEqual<crate::schema::crons::table>
-    for crate::schema::admin_users::table
-{
-}
-
 pub const SWITCHES_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
