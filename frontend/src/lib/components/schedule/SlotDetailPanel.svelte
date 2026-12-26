@@ -28,6 +28,7 @@
     missingTargetsNotice,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
+    slotRunProblem,
     type ProjectScheduleOption,
     type ScheduleView,
     type SlotDetailView,
@@ -80,6 +81,7 @@
   const jobs = $derived(detail.jobs);
   const displayState = $derived(slotDisplayState(slot));
   const visual = $derived(SLOT_STATE_VISUALS[displayState]);
+  const problem = $derived(slotRunProblem(detail));
   const slotDurationSeconds = $derived(computeSlotDurationSeconds(slot.startsAt, slot.endsAt));
   const projectOption = $derived(
     projects.find((candidate) => candidate.publicId === slot.projectPublicId),
@@ -225,6 +227,27 @@
       Close
     </a>
   </div>
+
+  {#if problem}
+    <AlertBanner tone="error" title={problem.title}>
+      {#if problem.reason}
+        <p class="font-mono text-xs wrap-anywhere">{problem.reason}</p>
+      {:else}
+        <p class="text-xs">
+          No reason was recorded.
+          {#if runIdForLinks}
+            <a
+              href={`/runs/${runIdForLinks}`}
+              class="ml-1 font-mono font-medium text-fg-primary underline underline-offset-2
+                     hover:text-accent-hover"
+            >
+              Open run #{runIdForLinks}
+            </a>
+          {/if}
+        </p>
+      {/if}
+    </AlertBanner>
+  {/if}
 
   <nav aria-label="Related views" class="flex flex-wrap items-center gap-2">
     <Button href={projectHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">

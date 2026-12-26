@@ -1675,7 +1675,7 @@ fn map_slot_view(view: &features::schedules::SlotView) -> McpSlotOutput {
         view.project_public_id,
         &view.project_slug,
         view.schedule_public_id,
-        view.run_public_id,
+        view.run.as_ref().map(|run| run.public_id),
     )
 }
 
