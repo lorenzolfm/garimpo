@@ -11,7 +11,8 @@ fn applies_to(context: &crate::config::RunContext, default_branch: &str) -> bool
         crate::config::TriggerEvent::Push => context.is_push_to(default_branch),
         crate::config::TriggerEvent::Tag
         | crate::config::TriggerEvent::WorkflowDispatch
-        | crate::config::TriggerEvent::Schedule => false,
+        | crate::config::TriggerEvent::Schedule
+        | crate::config::TriggerEvent::Comment => false,
     }
 }
 

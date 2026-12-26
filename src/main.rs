@@ -613,6 +613,7 @@ async fn serve(
                 garimpo::cache::retention::run(pool, store, policy, stop)
             });
         }
+        let webhook_trusted_senders = std::sync::Arc::clone(&state.webhook_trusted_senders);
         let listeners = serve::DrainedListeners { grpc, admin_grpc, rest };
         let (draining, drain) = serve::spawn_drained(&mut tasks, listeners, state, admin);
         let (leader_outbox, leader_reaper, leader_sessions, leader_draining) = (
@@ -637,6 +638,7 @@ async fn serve(
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
             github: github_client.clone(),
+            trusted_senders: Some(webhook_trusted_senders),
             notifications: notification_delivery,
             sentinel: Some(sentinel_runtime),
         };

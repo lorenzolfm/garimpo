@@ -124,14 +124,19 @@ fn build_config(
 }
 
 pub fn run(data: &[u8]) {
-    for event_name in ["push", "pull_request", "check_run", "check_suite"] {
+    for event_name in ["push", "pull_request", "check_run", "check_suite", "issue_comment"] {
         if let Ok(project_config::ParsedWebhookEvent::Event(event)) =
             project_config::parse_github_webhook(event_name, data)
         {
             assert!(event.repo_url().starts_with("https://"));
-            assert_eq!(event.commit_sha().len(), 40);
             match event_name {
+                "issue_comment" => {
+                    assert_eq!(event.commit_sha(), None);
+                    assert_eq!(event.target_branch(), None);
+                    assert!(matches!(event, project_config::WebhookEvent::IssueComment(_)));
+                },
                 "check_run" => {
+                    assert!(event.commit_sha().is_some_and(|sha| sha.len() == 40));
                     assert_eq!(event.target_branch(), None);
                     assert!(matches!(
                         event,
@@ -143,6 +148,7 @@ pub fn run(data: &[u8]) {
                     ));
                 },
                 "check_suite" => {
+                    assert!(event.commit_sha().is_some_and(|sha| sha.len() == 40));
                     assert_eq!(event.target_branch(), None);
                     assert!(matches!(
                         event,
@@ -151,9 +157,11 @@ pub fn run(data: &[u8]) {
                     ));
                 },
                 "push" if matches!(&event, project_config::WebhookEvent::Push(p) if p.is_tag()) => {
+                    assert!(event.commit_sha().is_some_and(|sha| sha.len() == 40));
                     assert_eq!(event.target_branch(), None);
                 },
                 _ => {
+                    assert!(event.commit_sha().is_some_and(|sha| sha.len() == 40));
                     assert!(event.target_branch().is_some_and(|branch| !branch.is_empty()));
                 },
             }
@@ -236,13 +244,12 @@ pub fn run(data: &[u8]) {
             project_config::normalize_repo_url(event.repo_url()).as_deref(),
             Some(event.repo_url())
         );
-        assert_eq!(event.commit_sha().len(), 40);
-        assert!(
-            event
-                .commit_sha()
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        );
+        if let Some(commit_sha) = event.commit_sha() {
+            assert_eq!(commit_sha.len(), 40);
+            assert!(
+                commit_sha.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            );
+        }
 
         let senders: Vec<&str> = input.trusted_senders.iter().copied().take(SENDERS_MAX).collect();
         let trust =

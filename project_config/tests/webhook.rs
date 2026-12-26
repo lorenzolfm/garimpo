@@ -265,7 +265,7 @@ fn parses_branches_and_tags_and_ignores_deletions_and_unsupported_refs() {
     };
     assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/elo");
     assert_eq!(event.target_branch(), Some("main"));
-    assert_eq!(event.commit_sha(), SAMPLE_SHA);
+    assert_eq!(event.commit_sha(), Some(SAMPLE_SHA));
 
     let tag_push = push_json(
         "refs/tags/v0.1.0",
@@ -486,7 +486,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         };
         assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/elo");
         assert_eq!(event.target_branch(), Some("main"));
-        assert_eq!(event.commit_sha(), SAMPLE_SHA);
+        assert_eq!(event.commit_sha(), Some(SAMPLE_SHA));
         let project_config::WebhookEvent::PullRequest(pull_request) = event else {
             panic!("expected pull request variant for {action_name}");
         };
@@ -1613,7 +1613,7 @@ fn parses_check_run_and_check_suite_rerequested_events_and_ignores_other_actions
     };
     assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/garimpo");
     assert_eq!(event.repository_id(), Some(nonzero(42)));
-    assert_eq!(event.commit_sha(), SAMPLE_SHA);
+    assert_eq!(event.commit_sha(), Some(SAMPLE_SHA));
     assert_eq!(event.sender_login(), Some("lorenzolfm"));
     assert_eq!(event.target_branch(), None);
     let project_config::WebhookEvent::CheckRerun(ref rerun) = event else {
@@ -1648,7 +1648,7 @@ fn parses_check_run_and_check_suite_rerequested_events_and_ignores_other_actions
     };
     assert_eq!(suite_event.repo_url(), "https://github.com/lorenzolfm/garimpo");
     assert_eq!(suite_event.repository_id(), Some(nonzero(42)));
-    assert_eq!(suite_event.commit_sha(), SAMPLE_SHA);
+    assert_eq!(suite_event.commit_sha(), Some(SAMPLE_SHA));
     assert_eq!(suite_event.sender_login(), Some("lorenzolfm"));
     assert_eq!(suite_event.target_branch(), None);
     let project_config::WebhookEvent::CheckRerun(ref suite_rerun) = suite_event else {
@@ -1846,7 +1846,8 @@ fn rejects_malformed_check_rerun_payloads_and_enforces_sender_trust() {
 
 #[test]
 fn only_events_the_parser_acts_on_may_start_ci() {
-    let events = ["push", "pull_request", "check_run", "check_suite", "ping", "issues"];
+    let events =
+        ["push", "pull_request", "check_run", "check_suite", "issue_comment", "ping", "issues"];
     let actions = [
         "opened",
         "synchronize",
@@ -1856,6 +1857,9 @@ fn only_events_the_parser_acts_on_may_start_ci() {
         "labeled",
         "rerequested",
         "completed",
+        "created",
+        "edited",
+        "deleted",
     ];
     for event in events {
         for action in actions {
@@ -1870,9 +1874,199 @@ fn only_events_the_parser_acts_on_may_start_ci() {
         }
     }
     assert!(project_config::github_event_may_start_ci("push", None));
-    for event in ["pull_request", "check_run", "check_suite"] {
+    for event in ["pull_request", "check_run", "check_suite", "issue_comment"] {
         assert!(!project_config::github_event_may_start_ci(event, None), "{event}");
     }
+}
+
+#[test]
+fn parse_issue_comment_handles_open_pr_and_ignores_non_pr_closed_and_edited() {
+    let open_pr = serde_json::json!({
+        "action": "created",
+        "issue": {
+            "number": 77,
+            "state": "open",
+            "pull_request": { "url": "https://api.github.com/repos/lorenzolfm/garimpo/pulls/77" }
+        },
+        "comment": {
+            "id": 9001,
+            "body": "\r\n  /garimpo retest  \r\nflaky test retry"
+        },
+        "repository": {
+            "id": 42,
+            "html_url": "https://github.com/lorenzolfm/garimpo"
+        },
+        "sender": {
+            "login": "lorenzolfm",
+            "type": "User"
+        }
+    })
+    .to_string();
+    let parsed = project_config::parse_github_webhook("issue_comment", open_pr.as_bytes()).unwrap();
+    let project_config::ParsedWebhookEvent::Event(event) = parsed else {
+        panic!("expected issue_comment event");
+    };
+    assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/garimpo");
+    assert_eq!(event.repository_id(), Some(nonzero(42)));
+    assert_eq!(event.commit_sha(), None);
+    assert_eq!(event.target_branch(), None);
+    assert_eq!(event.sender_login(), Some("lorenzolfm"));
+    let project_config::WebhookEvent::IssueComment(ref comment) = event else {
+        panic!("expected IssueComment variant");
+    };
+    assert_eq!(comment.pull_request_number(), nonzero(77));
+    assert_eq!(comment.comment_id(), Some(nonzero(9001)));
+    assert_eq!(comment.command_line(), Some("/garimpo retest"));
+    assert_eq!(comment.sender_is_bot(), Some(false));
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&event, &["lorenzolfm"], false),
+        project_config::TrustCheck::Trusted
+    );
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&event, &["other"], false),
+        project_config::TrustCheck::UntrustedSender { sender: "lorenzolfm".to_owned() }
+    );
+
+    for action in ["edited", "deleted"] {
+        let payload = serde_json::json!({
+            "action": action,
+            "issue": { "number": 77, "state": "open", "pull_request": {} },
+            "comment": { "id": 1, "body": "/garimpo retest" },
+            "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+            "sender": { "login": "lorenzolfm" }
+        })
+        .to_string();
+        assert_eq!(
+            project_config::parse_github_webhook("issue_comment", payload.as_bytes()),
+            Ok(project_config::ParsedWebhookEvent::Ignored(
+                project_config::IgnoreReason::IssueCommentActionIgnored
+            ))
+        );
+    }
+
+    let plain_issue = serde_json::json!({
+        "action": "created",
+        "issue": { "number": 77, "state": "open" },
+        "comment": { "id": 1, "body": "/garimpo retest" },
+        "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        "sender": { "login": "lorenzolfm" }
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("issue_comment", plain_issue.as_bytes()),
+        Ok(project_config::ParsedWebhookEvent::Ignored(
+            project_config::IgnoreReason::IssueCommentNotPullRequest
+        ))
+    );
+
+    let closed_pr = serde_json::json!({
+        "action": "created",
+        "issue": { "number": 77, "state": "closed", "pull_request": {} },
+        "comment": { "id": 1, "body": "/garimpo retest" },
+        "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        "sender": { "login": "lorenzolfm" }
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("issue_comment", closed_pr.as_bytes()),
+        Ok(project_config::ParsedWebhookEvent::Ignored(
+            project_config::IgnoreReason::IssueCommentPullRequestClosed
+        ))
+    );
+}
+
+#[test]
+fn comment_trigger_config_parses_and_validates_commands_and_bounded_lines() {
+    let manifest = "\
+[project]
+slug = \"garimpo\"
+repo_url = \"https://github.com/lorenzolfm/garimpo\"
+default_branch = \"main\"
+
+[triggers.comments]
+prefixes = [\"/garimpo\", \"/\"]
+commands = [\"retest\", \"test\"]
+allow_steps = true
+allowed_steps = [\"e2e\", \"bench/linux\"]
+
+[[fuzz_targets]]
+name = \"target\"
+image = \"ghcr.io/lorenzolfm/garimpo-fuzz:main\"
+binary = \"/targets/target\"
+default_duration_seconds = 60
+cpu_millicores = 500
+memory_mib = 256
+";
+    let config = project_config::parse(manifest).unwrap();
+    let comments = config.triggers().comments().expect("comments table present");
+    assert!(comments.enabled());
+    assert_eq!(
+        comments.parse_command("/garimpo retest"),
+        Some(project_config::ParsedCommentCommand::Retest)
+    );
+    assert_eq!(
+        comments.parse_command("/retest"),
+        Some(project_config::ParsedCommentCommand::Retest)
+    );
+    assert_eq!(
+        comments.parse_command("/garimpo test"),
+        Some(project_config::ParsedCommentCommand::TestAll)
+    );
+    assert_eq!(
+        comments.parse_command("/garimpo test all"),
+        Some(project_config::ParsedCommentCommand::TestAll)
+    );
+    assert_eq!(
+        comments.parse_command("/test all"),
+        Some(project_config::ParsedCommentCommand::TestAll)
+    );
+    assert_eq!(
+        comments.parse_command("/garimpo test e2e"),
+        Some(project_config::ParsedCommentCommand::TestStep { step: "e2e".to_owned() })
+    );
+    assert_eq!(
+        comments.parse_command("/test bench/linux"),
+        Some(project_config::ParsedCommentCommand::TestStep { step: "bench/linux".to_owned() })
+    );
+    assert_eq!(comments.parse_command("/garimpo test forbidden"), None);
+    assert_eq!(comments.parse_command("> /garimpo retest"), None);
+    assert_eq!(comments.parse_command("/garimpo2 retest"), None);
+    assert_eq!(comments.parse_command("/garimpo test e2e extra"), None);
+
+    let quoted_payload = serde_json::json!({
+        "action": "created",
+        "issue": { "number": 77, "state": "open", "pull_request": {} },
+        "comment": { "id": 2, "body": "> quoted\n/garimpo retest" },
+        "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        "sender": { "login": "lorenzolfm" }
+    })
+    .to_string();
+    let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::IssueComment(
+        quoted,
+    )) = project_config::parse_github_webhook("issue_comment", quoted_payload.as_bytes()).unwrap()
+    else {
+        panic!("expected issue comment");
+    };
+    assert_eq!(quoted.command_line(), Some("> quoted"));
+    assert_eq!(comments.parse_command(quoted.command_line().unwrap()), None);
+
+    let long_line = format!("/garimpo {}", "a".repeat(500));
+    let long_payload = serde_json::json!({
+        "action": "created",
+        "issue": { "number": 77, "state": "open", "pull_request": {} },
+        "comment": { "id": 3, "body": long_line },
+        "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        "sender": { "login": "lorenzolfm" }
+    })
+    .to_string();
+    let parsed_long =
+        project_config::parse_github_webhook("issue_comment", long_payload.as_bytes()).unwrap();
+    let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::IssueComment(c)) =
+        parsed_long
+    else {
+        panic!("expected issue comment");
+    };
+    assert_eq!(c.command_line(), None);
 }
 
 #[test]

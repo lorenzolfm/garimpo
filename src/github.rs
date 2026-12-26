@@ -14,6 +14,10 @@ pub use crate::github::client::CreatedCheckRun;
 pub use crate::github::client::DEFAULT_API_BASE_URL;
 pub use crate::github::client::DetailsBaseUrl;
 pub use crate::github::client::GithubError;
+pub use crate::github::client::PullRequestFetch;
+pub use crate::github::client::PullRequestLookup;
+pub use crate::github::client::PullRequestSnapshot;
+pub use crate::github::client::PullRequestState;
 pub use crate::github::client::RepoFileFetch;
 pub use crate::github::client::RepoFileLookup;
 pub use crate::github::client::RepoIdLookup;
@@ -1126,6 +1130,456 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                             slug = &*current.slug,
                             reason = reason.as_str(),
                             "rejected garimpo.toml from GitHub during database validation"
+                        );
+                    },
+                }
+                Ok(())
+            },
+        }
+    }
+}
+
+pub struct ResolvePullRequestCommentPlan(ResolvePullRequestCommentAction);
+
+enum ResolvePullRequestCommentAction {
+    NoOp,
+    ClearInstallationId {
+        project_id: database::types::ProjectId,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        expected_installation_id: database::types::PositiveBigint,
+    },
+    UpdateInstallationId {
+        project_id: database::types::ProjectId,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        update: InstallationIdUpdate,
+    },
+    Retest {
+        project_id: database::types::ProjectId,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        head_sha: database::types::Commit,
+        installation_update: Option<InstallationIdUpdate>,
+    },
+    CreateRun {
+        project_id: database::types::ProjectId,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        input: Box<database::queries::ci_runs::CreateRunInput>,
+        installation_update: Option<InstallationIdUpdate>,
+    },
+}
+
+impl crate::outbox::Prepared for features::github::ResolvePullRequestComment {
+    const TRANSACTIONS: database::Budget = database::Budget::of(1);
+    type Plan = ResolvePullRequestCommentPlan;
+
+    async fn prepare(
+        context: crate::outbox::Context,
+        message: Self,
+    ) -> Result<Self::Plan, crate::outbox::Error> {
+        let project_id = message.project_id();
+        let Some(github) = context.github else {
+            tracing::warn!(
+                project_id = *project_id,
+                pr_number = *message.pull_request_number(),
+                "skipping PR comment resolution because GitHub App is not configured"
+            );
+            return Ok(ResolvePullRequestCommentPlan(ResolvePullRequestCommentAction::NoOp));
+        };
+        let Some(trusted_senders) = context.trusted_senders else {
+            tracing::warn!(
+                project_id = *project_id,
+                pr_number = *message.pull_request_number(),
+                "skipping PR comment resolution because trusted senders are not configured"
+            );
+            return Ok(ResolvePullRequestCommentPlan(ResolvePullRequestCommentAction::NoOp));
+        };
+
+        let pool = context.database.pool();
+        let project = pool
+            .read(async move |connection| {
+                database::queries::ci_projects::find_project_by_id(connection, project_id).await
+            })
+            .await?;
+        let Some(project) = project else {
+            tracing::warn!(
+                project_id = *project_id,
+                pr_number = *message.pull_request_number(),
+                "project vanished before PR comment resolution"
+            );
+            return Ok(ResolvePullRequestCommentPlan(ResolvePullRequestCommentAction::NoOp));
+        };
+        assert_eq!(project.id, project_id);
+        tracing::Span::current().record("project", project.slug.as_str());
+        if !project.enabled || project.installation_id.is_none() || project.github_repo_id.is_none()
+        {
+            tracing::info!(
+                project_id = *project_id,
+                slug = project.slug.as_str(),
+                pr_number = *message.pull_request_number(),
+                "skipping PR comment resolution for disabled or unlinked project"
+            );
+            return Ok(ResolvePullRequestCommentPlan(ResolvePullRequestCommentAction::NoOp));
+        }
+
+        let effective = features::github::effective_trusted(&project, &trusted_senders);
+        let sender_trusted = effective
+            .iter()
+            .any(|allowed| allowed.as_str().eq_ignore_ascii_case(message.sender_login().as_str()));
+        if !sender_trusted {
+            tracing::warn!(
+                project_id = *project_id,
+                slug = project.slug.as_str(),
+                pr_number = *message.pull_request_number(),
+                sender = message.sender_login().as_str(),
+                "rejecting PR comment resolution: sender is no longer trusted"
+            );
+            return Ok(ResolvePullRequestCommentPlan(ResolvePullRequestCommentAction::NoOp));
+        }
+
+        let expected_installation_id = project.installation_id;
+        let fetched = match github
+            .fetch_pull_request(
+                &project.github_owner,
+                &project.github_repo,
+                expected_installation_id,
+                message.pull_request_number(),
+            )
+            .await
+        {
+            Ok(fetched) => fetched,
+            Err(crate::github::client::GithubError::AppNotInstalled { owner, repo }) => {
+                tracing::error!(
+                    project_id = *project_id,
+                    slug = project.slug.as_str(),
+                    repo = format!("{owner}/{repo}"),
+                    "GitHub App is not installed on repository; skipping PR comment resolution"
+                );
+                return Ok(ResolvePullRequestCommentPlan(match expected_installation_id {
+                    Some(expected_installation_id) => {
+                        ResolvePullRequestCommentAction::ClearInstallationId {
+                            project_id,
+                            github_owner: project.github_owner,
+                            github_repo: project.github_repo,
+                            expected_installation_id,
+                        }
+                    },
+                    None => ResolvePullRequestCommentAction::NoOp,
+                }));
+            },
+            Err(crate::github::client::GithubError::InvalidResponse(reason)) => {
+                tracing::warn!(
+                    project_id = *project_id,
+                    slug = project.slug.as_str(),
+                    pr_number = *message.pull_request_number(),
+                    %reason,
+                    "ignoring unreadable pull request response from GitHub"
+                );
+                return Ok(ResolvePullRequestCommentPlan(ResolvePullRequestCommentAction::NoOp));
+            },
+            Err(error) => return Err(error.into()),
+        };
+
+        let installation_update = fetched
+            .refreshed_installation_id
+            .and_then(|fresh| InstallationIdUpdate::new(expected_installation_id, fresh));
+        let fallback_action =
+            |github_owner: database::types::GithubLogin,
+             github_repo: database::types::GithubRepoName| {
+                match installation_update {
+                    Some(update) => ResolvePullRequestCommentAction::UpdateInstallationId {
+                        project_id,
+                        github_owner,
+                        github_repo,
+                        update,
+                    },
+                    None => ResolvePullRequestCommentAction::NoOp,
+                }
+            };
+
+        let crate::github::client::PullRequestLookup::Found(snapshot) = fetched.pull_request else {
+            tracing::info!(
+                project_id = *project_id,
+                slug = project.slug.as_str(),
+                pr_number = *message.pull_request_number(),
+                "pull request not found on GitHub; ignoring comment command"
+            );
+            return Ok(ResolvePullRequestCommentPlan(fallback_action(
+                project.github_owner,
+                project.github_repo,
+            )));
+        };
+
+        if snapshot.state != crate::github::client::PullRequestState::Open || snapshot.merged {
+            tracing::info!(
+                project_id = *project_id,
+                slug = project.slug.as_str(),
+                pr_number = *snapshot.number,
+                merged = snapshot.merged,
+                "pull request is no longer open; ignoring comment command"
+            );
+            return Ok(ResolvePullRequestCommentPlan(fallback_action(
+                project.github_owner,
+                project.github_repo,
+            )));
+        }
+
+        let same_repository = snapshot.head_repo_id == Some(snapshot.base_repo_id)
+            && Some(snapshot.base_repo_id) == project.github_repo_id;
+        if !same_repository {
+            tracing::warn!(
+                project_id = *project_id,
+                slug = project.slug.as_str(),
+                pr_number = *snapshot.number,
+                "ignoring PR comment command: pull request head is not in the same repository"
+            );
+            return Ok(ResolvePullRequestCommentPlan(fallback_action(
+                project.github_owner,
+                project.github_repo,
+            )));
+        }
+
+        let author_trusted = snapshot.author_login.as_ref().is_some_and(|author| {
+            effective.iter().any(|allowed| allowed.as_str().eq_ignore_ascii_case(author.as_str()))
+        });
+        if !author_trusted {
+            tracing::warn!(
+                project_id = *project_id,
+                slug = project.slug.as_str(),
+                pr_number = *snapshot.number,
+                "ignoring PR comment command: pull request author is not trusted"
+            );
+            return Ok(ResolvePullRequestCommentPlan(fallback_action(
+                project.github_owner,
+                project.github_repo,
+            )));
+        }
+
+        let action = match message.command() {
+            features::github::CommentTriggerCommand::Retest => {
+                ResolvePullRequestCommentAction::Retest {
+                    project_id,
+                    github_owner: project.github_owner,
+                    github_repo: project.github_repo,
+                    head_sha: snapshot.head_sha,
+                    installation_update,
+                }
+            },
+            features::github::CommentTriggerCommand::TestAll => {
+                match features::github::build_comment_pull_request_run_input(
+                    &project,
+                    snapshot.number,
+                    snapshot.head_sha,
+                    snapshot.base_sha,
+                    message.sender_login().clone(),
+                    message.sender_is_bot(),
+                    None,
+                ) {
+                    Ok(input) => ResolvePullRequestCommentAction::CreateRun {
+                        project_id,
+                        github_owner: project.github_owner,
+                        github_repo: project.github_repo,
+                        input: Box::new(input),
+                        installation_update,
+                    },
+                    Err(reason) => {
+                        tracing::warn!(
+                            project_id = *project_id,
+                            pr_number = *snapshot.number,
+                            %reason,
+                            "unable to build comment PR run input"
+                        );
+                        fallback_action(project.github_owner, project.github_repo)
+                    },
+                }
+            },
+            features::github::CommentTriggerCommand::TestStep { step } => {
+                match features::github::build_comment_pull_request_run_input(
+                    &project,
+                    snapshot.number,
+                    snapshot.head_sha,
+                    snapshot.base_sha,
+                    message.sender_login().clone(),
+                    message.sender_is_bot(),
+                    Some(step.as_str()),
+                ) {
+                    Ok(input) => ResolvePullRequestCommentAction::CreateRun {
+                        project_id,
+                        github_owner: project.github_owner,
+                        github_repo: project.github_repo,
+                        input: Box::new(input),
+                        installation_update,
+                    },
+                    Err(reason) => {
+                        tracing::warn!(
+                            project_id = *project_id,
+                            pr_number = *snapshot.number,
+                            step = step.as_str(),
+                            %reason,
+                            "unable to build comment opt-in step run input"
+                        );
+                        fallback_action(project.github_owner, project.github_repo)
+                    },
+                }
+            },
+        };
+        Ok(ResolvePullRequestCommentPlan(action))
+    }
+
+    async fn commit(
+        connection: &mut database::WriteConnection<'_>,
+        plan: &Self::Plan,
+    ) -> Result<(), database::Error> {
+        match &plan.0 {
+            ResolvePullRequestCommentAction::NoOp => Ok(()),
+            ResolvePullRequestCommentAction::ClearInstallationId {
+                project_id,
+                github_owner,
+                github_repo,
+                expected_installation_id,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                if !repo_matches_current(&current, github_owner, github_repo) {
+                    return Ok(());
+                }
+                let outcome = database::queries::ci_projects::update_project_installation_id(
+                    connection,
+                    *project_id,
+                    Some(*expected_installation_id),
+                    None,
+                )
+                .await?;
+                tracing::info!(
+                    project_id = **project_id,
+                    installation_id = **expected_installation_id,
+                    ?outcome,
+                    "cleared stale GitHub App installation ID during PR comment resolution"
+                );
+                Ok(())
+            },
+            ResolvePullRequestCommentAction::UpdateInstallationId {
+                project_id,
+                github_owner,
+                github_repo,
+                update,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                if !repo_matches_current(&current, github_owner, github_repo) {
+                    return Ok(());
+                }
+                persist_refreshed_installation_id(connection, *project_id, *update).await
+            },
+            ResolvePullRequestCommentAction::Retest {
+                project_id,
+                github_owner,
+                github_repo,
+                head_sha,
+                installation_update,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                if !current.enabled || !repo_matches_current(&current, github_owner, github_repo) {
+                    return Ok(());
+                }
+                if let Some(update) = *installation_update {
+                    persist_refreshed_installation_id(connection, *project_id, update).await?;
+                }
+                let Some(run_id) = database::queries::ci_runs::find_latest_github_run_by_head_sha(
+                    connection,
+                    *project_id,
+                    head_sha,
+                )
+                .await?
+                else {
+                    tracing::info!(
+                        project_id = **project_id,
+                        head_sha = head_sha.as_str(),
+                        "retest comment found no existing run for live PR head commit"
+                    );
+                    return Ok(());
+                };
+                let Some(existing) =
+                    database::queries::ci_runs::get_run(connection, run_id).await?
+                else {
+                    return Ok(());
+                };
+                if existing.run.lifecycle.state() == database::types::RunState::Succeeded {
+                    tracing::info!(
+                        project_id = **project_id,
+                        run_id = *run_id,
+                        "retest comment skipped because latest run already succeeded"
+                    );
+                    return Ok(());
+                }
+                match features::github::requeue_eligible_jobs_for_run(connection, run_id).await? {
+                    features::github::RequeueEligibleJobsOutcome::Requeued(job_id) => {
+                        tracing::info!(
+                            project_id = **project_id,
+                            run_id = *run_id,
+                            job_id = *job_id,
+                            head_sha = head_sha.as_str(),
+                            "requeued failed jobs from PR retest comment"
+                        );
+                    },
+                    features::github::RequeueEligibleJobsOutcome::NoneEligible => {},
+                }
+                Ok(())
+            },
+            ResolvePullRequestCommentAction::CreateRun {
+                project_id,
+                github_owner,
+                github_repo,
+                input,
+                installation_update,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                if !current.enabled || !repo_matches_current(&current, github_owner, github_repo) {
+                    return Ok(());
+                }
+                if let Some(update) = *installation_update {
+                    persist_refreshed_installation_id(connection, *project_id, update).await?;
+                }
+                match database::queries::ci_runs::create_run(connection, input).await? {
+                    database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => {
+                        let Some(job) = run_with_jobs.jobs.first() else {
+                            unreachable!("comment PR run creates exactly one eval job");
+                        };
+                        features::github::enqueue_initial_run_check_reports(
+                            connection,
+                            run_with_jobs.run.id,
+                            job.id,
+                        )
+                        .await?;
+                        tracing::info!(
+                            project_id = **project_id,
+                            run_id = *run_with_jobs.run.id,
+                            job_id = *job.id,
+                            head_sha = run_with_jobs.run.head_sha.as_str(),
+                            "created independent PR run from comment command"
+                        );
+                    },
+                    other => {
+                        tracing::warn!(
+                            project_id = **project_id,
+                            ?other,
+                            "unable to create independent PR run from comment command"
                         );
                     },
                 }

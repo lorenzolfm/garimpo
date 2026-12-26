@@ -84,6 +84,7 @@ enum WebhookStatusBody {
     Deduplicated { delivery_id: String, run_id: i64 },
     Ignored { delivery_id: String, reason: String },
     Rejected { delivery_id: String, reason: String },
+    Queued { delivery_id: String },
     Accepted { delivery_id: String, run_id: i64, job_id: i64 },
 }
 
@@ -244,6 +245,11 @@ async fn handle_github_webhook_in_span(
         features::github::IngestWebhookOutcome::Rejected { delivery_id, reason } => Ok((
             axum::http::StatusCode::FORBIDDEN,
             axum::Json(WebhookStatusBody::Rejected { delivery_id, reason }),
+        )
+            .into_response()),
+        features::github::IngestWebhookOutcome::Queued { delivery_id } => Ok((
+            axum::http::StatusCode::ACCEPTED,
+            axum::Json(WebhookStatusBody::Queued { delivery_id }),
         )
             .into_response()),
         features::github::IngestWebhookOutcome::Accepted(features::github::AcceptedWebhook {

@@ -16,6 +16,11 @@ pub const TRIGGER_SCHEDULES_MAX: usize = 16;
 pub const TRIGGER_SCHEDULE_NAME_MAX_LEN: usize = 64;
 pub const TRIGGER_SCHEDULE_TIME_ZONE_MAX_LEN: usize = 64;
 pub const TRIGGER_SCHEDULE_TIME_ZONE_DEFAULT: &str = "UTC";
+pub const TRIGGER_COMMENT_PREFIXES_MAX: usize = 8;
+pub const TRIGGER_COMMENT_PREFIX_MAX_LEN: usize = 32;
+pub const TRIGGER_COMMENT_PREFIX_DEFAULT: &str = "/garimpo";
+pub const TRIGGER_COMMENT_ALLOWED_STEPS_MAX: usize = 64;
+pub const TRIGGER_COMMENT_STEP_MAX_LEN: usize = 128;
 pub const PRIORITY_PATH_PREFIXES_MAX: usize = 32;
 pub const PRIORITY_PATH_PREFIX_MAX_LEN: usize = 128;
 
@@ -62,6 +67,10 @@ const _: () = assert!(TRIGGER_BRANCHES_MAX > 0);
 const _: () = assert!(TRIGGER_SCHEDULES_MAX > 0);
 const _: () = assert!(TRIGGER_SCHEDULE_NAME_MAX_LEN > 0);
 const _: () = assert!(TRIGGER_SCHEDULE_TIME_ZONE_MAX_LEN > 0);
+const _: () = assert!(TRIGGER_COMMENT_PREFIXES_MAX > 0);
+const _: () = assert!(TRIGGER_COMMENT_PREFIX_MAX_LEN > 0);
+const _: () = assert!(TRIGGER_COMMENT_ALLOWED_STEPS_MAX > 0);
+const _: () = assert!(TRIGGER_COMMENT_STEP_MAX_LEN > 0);
 const _: () = assert!(PRIORITY_PATH_PREFIXES_MAX > 0);
 const _: () = assert!(PRIORITY_PATH_PREFIX_MAX_LEN > 0);
 const _: () = assert!(CPU_MILLICORES_MIN > 0);
@@ -170,6 +179,13 @@ pub(crate) fn validate(
                     time_zone: schedule.time_zone,
                 })
                 .collect(),
+            comments: raw.triggers.comments.map(|comments| crate::schema::CommentTriggerConfig {
+                enabled: comments.enabled,
+                prefixes: comments.prefixes,
+                commands: comments.commands,
+                allow_steps: comments.allow_steps,
+                allowed_steps: comments.allowed_steps,
+            }),
         },
         fuzz_targets: raw
             .fuzz_targets
@@ -365,6 +381,103 @@ fn validate_triggers(
     }
     assert!(seen_schedule_names.len() <= TRIGGER_SCHEDULES_MAX);
     assert!(seen_schedule_keys.len() <= TRIGGER_SCHEDULES_MAX);
+    if let Some(comments) = &triggers.comments {
+        validate_comment_triggers(comments, errors);
+    }
+}
+
+fn validate_comment_triggers(
+    comments: &crate::schema::RawCommentTriggerConfig,
+    errors: &mut Vec<crate::error::ValidationError>,
+) {
+    if comments.enabled && comments.prefixes.is_empty() {
+        errors.push(crate::error::ValidationError::EmptyTriggerCommentPrefixes);
+    }
+    if comments.prefixes.len() > TRIGGER_COMMENT_PREFIXES_MAX {
+        errors.push(crate::error::ValidationError::TooManyTriggerCommentPrefixes {
+            count: comments.prefixes.len(),
+            max: TRIGGER_COMMENT_PREFIXES_MAX,
+        });
+    }
+    let mut seen_prefixes = std::collections::BTreeSet::new();
+    for (index, prefix) in comments.prefixes.iter().enumerate().take(TRIGGER_COMMENT_PREFIXES_MAX) {
+        if !is_valid_comment_prefix(prefix) {
+            errors.push(crate::error::ValidationError::InvalidTriggerCommentPrefix {
+                path: format!("triggers.comments.prefixes[{index}]"),
+                value: prefix.clone(),
+            });
+        } else if !seen_prefixes.insert(prefix.as_str()) {
+            errors.push(crate::error::ValidationError::DuplicateTriggerCommentPrefix {
+                path: format!("triggers.comments.prefixes[{index}]"),
+                prefix: prefix.clone(),
+            });
+        }
+    }
+    if comments.enabled && comments.commands.is_empty() {
+        errors.push(crate::error::ValidationError::EmptyTriggerCommentCommands);
+    }
+    let mut seen_commands = std::collections::BTreeSet::new();
+    for (index, command) in comments.commands.iter().enumerate() {
+        if !seen_commands.insert(*command) {
+            let name = match command {
+                crate::schema::CommentCommandKind::Retest => "retest",
+                crate::schema::CommentCommandKind::Test => "test",
+            };
+            errors.push(crate::error::ValidationError::DuplicateTriggerCommentCommand {
+                path: format!("triggers.comments.commands[{index}]"),
+                command: name,
+            });
+        }
+    }
+    if !comments.allow_steps && !comments.allowed_steps.is_empty() {
+        errors.push(crate::error::ValidationError::TriggerCommentAllowedStepsDisabled);
+    }
+    if comments.allowed_steps.len() > TRIGGER_COMMENT_ALLOWED_STEPS_MAX {
+        errors.push(crate::error::ValidationError::TooManyTriggerCommentAllowedSteps {
+            count: comments.allowed_steps.len(),
+            max: TRIGGER_COMMENT_ALLOWED_STEPS_MAX,
+        });
+    }
+    let mut seen_steps = std::collections::BTreeSet::new();
+    for (index, step) in
+        comments.allowed_steps.iter().enumerate().take(TRIGGER_COMMENT_ALLOWED_STEPS_MAX)
+    {
+        if !is_valid_comment_step_name(step) {
+            errors.push(crate::error::ValidationError::InvalidTriggerCommentAllowedStep {
+                path: format!("triggers.comments.allowed_steps[{index}]"),
+                value: step.clone(),
+            });
+        } else if !seen_steps.insert(step.as_str()) {
+            errors.push(crate::error::ValidationError::DuplicateTriggerCommentAllowedStep {
+                path: format!("triggers.comments.allowed_steps[{index}]"),
+                step: step.clone(),
+            });
+        }
+    }
+}
+
+fn is_valid_comment_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > TRIGGER_COMMENT_PREFIX_MAX_LEN {
+        return false;
+    }
+    if bytes[0] != b'/' {
+        return false;
+    }
+    bytes.iter().all(u8::is_ascii_graphic)
+}
+
+pub(crate) fn is_valid_comment_step_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > TRIGGER_COMMENT_STEP_MAX_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..].iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+    })
 }
 
 fn is_valid_schedule_name(value: &str) -> bool {

@@ -7,6 +7,11 @@ pub const WEBHOOK_DELIVERY_ID_MAX_LEN: usize = 128;
 pub const GITHUB_SENDER_LOGIN_MAX_LEN: usize = 44;
 pub const DELIVERY_DEDUP_CAPACITY_MAX: usize = 65_536;
 pub const TRUSTED_SENDERS_MAX: usize = 64;
+pub const COMMENT_COMMAND_LINE_MAX_LEN: usize = 256;
+
+const COMMENT_BODY_SCAN_BYTES_MAX: usize = 1_024;
+const ISSUE_COMMENT_CREATED_ACTION: &str = "created";
+const ISSUE_STATE_OPEN: &str = "open";
 
 const GITHUB_LOGIN_BASE_MAX_LEN: usize = 39;
 const GITHUB_BOT_SUFFIX: &str = "[bot]";
@@ -328,6 +333,7 @@ pub enum WebhookEvent {
     Push(PushEvent),
     PullRequest(Box<PullRequestEvent>),
     CheckRerun(CheckRerunEvent),
+    IssueComment(Box<IssueCommentEvent>),
 }
 
 impl WebhookEvent {
@@ -337,15 +343,17 @@ impl WebhookEvent {
             Self::Push(push) => push.repo_url(),
             Self::PullRequest(pull_request) => pull_request.repo_url(),
             Self::CheckRerun(check_rerun) => check_rerun.repo_url(),
+            Self::IssueComment(comment) => comment.repo_url(),
         }
     }
 
     #[must_use]
-    pub fn commit_sha(&self) -> &str {
+    pub fn commit_sha(&self) -> Option<&str> {
         match self {
-            Self::Push(push) => push.commit_sha(),
-            Self::PullRequest(pull_request) => pull_request.commit_sha(),
-            Self::CheckRerun(check_rerun) => check_rerun.commit_sha(),
+            Self::Push(push) => Some(push.commit_sha()),
+            Self::PullRequest(pull_request) => Some(pull_request.commit_sha()),
+            Self::CheckRerun(check_rerun) => Some(check_rerun.commit_sha()),
+            Self::IssueComment(_) => None,
         }
     }
 
@@ -354,7 +362,7 @@ impl WebhookEvent {
         match self {
             Self::Push(push) => push.branch(),
             Self::PullRequest(pull_request) => Some(pull_request.base_branch()),
-            Self::CheckRerun(_) => None,
+            Self::CheckRerun(_) | Self::IssueComment(_) => None,
         }
     }
 
@@ -364,6 +372,7 @@ impl WebhookEvent {
             Self::Push(push) => push.sender_login(),
             Self::PullRequest(pull_request) => pull_request.sender_login(),
             Self::CheckRerun(check_rerun) => check_rerun.sender_login(),
+            Self::IssueComment(comment) => comment.sender_login(),
         }
     }
 
@@ -373,7 +382,56 @@ impl WebhookEvent {
             Self::Push(push) => push.repository_id(),
             Self::PullRequest(pull_request) => pull_request.repository_id(),
             Self::CheckRerun(check_rerun) => check_rerun.repository_id(),
+            Self::IssueComment(comment) => comment.repository_id(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueCommentEvent {
+    repo_url: String,
+    repository_id: Option<std::num::NonZeroU64>,
+    pull_request_number: std::num::NonZeroU64,
+    comment_id: Option<std::num::NonZeroU64>,
+    command_line: Option<String>,
+    sender_login: Option<String>,
+    sender_is_bot: Option<bool>,
+}
+
+impl IssueCommentEvent {
+    #[must_use]
+    pub fn repo_url(&self) -> &str {
+        &self.repo_url
+    }
+
+    #[must_use]
+    pub const fn repository_id(&self) -> Option<std::num::NonZeroU64> {
+        self.repository_id
+    }
+
+    #[must_use]
+    pub const fn pull_request_number(&self) -> std::num::NonZeroU64 {
+        self.pull_request_number
+    }
+
+    #[must_use]
+    pub const fn comment_id(&self) -> Option<std::num::NonZeroU64> {
+        self.comment_id
+    }
+
+    #[must_use]
+    pub fn command_line(&self) -> Option<&str> {
+        self.command_line.as_deref()
+    }
+
+    #[must_use]
+    pub fn sender_login(&self) -> Option<&str> {
+        self.sender_login.as_deref()
+    }
+
+    #[must_use]
+    pub const fn sender_is_bot(&self) -> Option<bool> {
+        self.sender_is_bot
     }
 }
 
@@ -656,6 +714,9 @@ pub enum IgnoreReason {
     TagDeleted,
     PullRequestActionIgnored,
     CheckActionIgnored,
+    IssueCommentActionIgnored,
+    IssueCommentNotPullRequest,
+    IssueCommentPullRequestClosed,
 }
 
 impl std::fmt::Display for IgnoreReason {
@@ -668,6 +729,13 @@ impl std::fmt::Display for IgnoreReason {
             Self::TagDeleted => formatter.write_str("tag deletion push"),
             Self::PullRequestActionIgnored => formatter.write_str("ignored pull request action"),
             Self::CheckActionIgnored => formatter.write_str("ignored check action"),
+            Self::IssueCommentActionIgnored => formatter.write_str("ignored issue comment action"),
+            Self::IssueCommentNotPullRequest => {
+                formatter.write_str("issue comment is not on a pull request")
+            },
+            Self::IssueCommentPullRequestClosed => {
+                formatter.write_str("issue comment is on a closed pull request")
+            },
         }
     }
 }
@@ -698,6 +766,11 @@ pub enum WebhookParseError {
     InvalidCheckRunId { value: u64 },
     MissingCheckSuite,
     MissingCheckHeadSha,
+    MissingIssue,
+    MissingIssueNumber,
+    InvalidIssueNumber { value: u64 },
+    MissingComment,
+    InvalidCommentId { value: u64 },
 }
 
 impl std::fmt::Display for WebhookParseError {
@@ -775,6 +848,21 @@ impl std::fmt::Display for WebhookParseError {
                 formatter.write_str("check_suite payload is missing check_suite object")
             },
             Self::MissingCheckHeadSha => formatter.write_str("check payload is missing head_sha"),
+            Self::MissingIssue => {
+                formatter.write_str("issue_comment payload is missing issue object")
+            },
+            Self::MissingIssueNumber => {
+                formatter.write_str("issue_comment payload is missing issue.number")
+            },
+            Self::InvalidIssueNumber { value } => {
+                write!(formatter, "issue_comment issue.number {value} must be at least 1")
+            },
+            Self::MissingComment => {
+                formatter.write_str("issue_comment payload is missing comment object")
+            },
+            Self::InvalidCommentId { value } => {
+                write!(formatter, "issue_comment comment.id {value} must be at least 1")
+            },
         }
     }
 }
@@ -805,6 +893,7 @@ pub fn parse_github_webhook(
         "pull_request" => parse_pull_request_payload(payload),
         "check_run" => parse_check_run_payload(payload),
         "check_suite" => parse_check_suite_payload(payload),
+        "issue_comment" => parse_issue_comment_payload(payload),
         _ => Ok(ParsedWebhookEvent::Ignored(IgnoreReason::UnsupportedEvent)),
     }
 }
@@ -846,6 +935,7 @@ pub enum SkipReason {
     BranchNotAllowed,
     TagNotAllowed,
     CheckRerun,
+    IssueComment,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -862,6 +952,9 @@ impl std::fmt::Display for SkipReason {
             Self::BranchNotAllowed => formatter.write_str("branch not in trigger allowlist"),
             Self::TagNotAllowed => formatter.write_str("tag not in trigger allowlist"),
             Self::CheckRerun => formatter.write_str("check rerun does not trigger a new run"),
+            Self::IssueComment => {
+                formatter.write_str("issue comment is resolved asynchronously via outbox")
+            },
         }
     }
 }
@@ -871,8 +964,10 @@ pub fn evaluate_trigger(
     event: &WebhookEvent,
 ) -> TriggerDecision {
     assert!(event.repo_url().starts_with(HTTPS_SCHEME));
-    assert_eq!(event.commit_sha().len(), COMMIT_SHA_HEX_LEN);
-    assert_ne!(event.commit_sha(), ZERO_COMMIT_SHA);
+    if let Some(commit_sha) = event.commit_sha() {
+        assert_eq!(commit_sha.len(), COMMIT_SHA_HEX_LEN);
+        assert_ne!(commit_sha, ZERO_COMMIT_SHA);
+    }
     let Some(config_repo) = normalize_repo_url(config.project().repo_url()) else {
         return TriggerDecision::Skip(SkipReason::RepositoryMismatch);
     };
@@ -933,6 +1028,7 @@ pub fn evaluate_trigger(
             }
         },
         WebhookEvent::CheckRerun(_) => TriggerDecision::Skip(SkipReason::CheckRerun),
+        WebhookEvent::IssueComment(_) => TriggerDecision::Skip(SkipReason::IssueComment),
     }
 }
 
@@ -1056,6 +1152,28 @@ struct RawCheckSuitePayload {
 #[derive(serde::Deserialize)]
 struct RawCheckSuite {
     head_sha: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawIssueCommentPayload {
+    action: String,
+    issue: Option<RawIssue>,
+    comment: Option<RawIssueComment>,
+    repository: Option<RawRepository>,
+    sender: Option<RawSender>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawIssue {
+    number: Option<u64>,
+    state: Option<String>,
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawIssueComment {
+    id: Option<u64>,
+    body: Option<String>,
 }
 
 fn has_skip_ci_directive(message: &str) -> bool {
@@ -1210,23 +1328,23 @@ pub struct RunComment {
 }
 
 #[derive(serde::Deserialize)]
-struct RawIssueCommentPayload {
+struct RawRunCommentPayload {
     action: String,
-    issue: Option<RawCommentedIssue>,
-    comment: Option<RawIssueComment>,
+    issue: Option<RawRunCommentIssue>,
+    comment: Option<RawRunComment>,
     repository: Option<RawRepository>,
     sender: Option<RawSender>,
 }
 
 #[derive(serde::Deserialize)]
-struct RawCommentedIssue {
+struct RawRunCommentIssue {
     number: Option<u64>,
     state: Option<String>,
     pull_request: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(serde::Deserialize)]
-struct RawIssueComment {
+struct RawRunComment {
     body: Option<String>,
     author_association: Option<String>,
     user: Option<RawSender>,
@@ -1237,7 +1355,7 @@ pub fn parse_run_comment(event_name: &str, payload: &[u8]) -> Option<RunComment>
     if event_name != RUN_COMMENT_EVENT || payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
         return None;
     }
-    let raw: RawIssueCommentPayload = serde_json::from_slice(payload).ok()?;
+    let raw: RawRunCommentPayload = serde_json::from_slice(payload).ok()?;
     let issue = raw.issue?;
     let comment = raw.comment?;
     if raw.action != RUN_COMMENT_ACTION
@@ -1424,6 +1542,81 @@ fn parse_check_suite_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webho
         raw.sender.as_ref(),
         CheckRerunTarget::CheckSuite,
     )
+}
+
+fn extract_bounded_command_line(body: Option<&str>) -> Option<String> {
+    let body = body?;
+    let mut scan_end = body.len().min(COMMENT_BODY_SCAN_BYTES_MAX);
+    while scan_end > 0 && !body.is_char_boundary(scan_end) {
+        scan_end -= 1;
+    }
+    let window = &body[..scan_end];
+    let mut skipped_bytes = 0_usize;
+    for raw_line in window.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            skipped_bytes = skipped_bytes.saturating_add(raw_line.len().saturating_add(1));
+            continue;
+        }
+        let line_truncated = scan_end < body.len()
+            && skipped_bytes.saturating_add(raw_line.len()) >= scan_end
+            && !body[scan_end..].starts_with('\n');
+        if line_truncated || trimmed.len() > COMMENT_COMMAND_LINE_MAX_LEN {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
+fn parse_issue_comment_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
+    let raw: RawIssueCommentPayload = serde_json::from_slice(payload)
+        .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
+    if raw.action.as_str() != ISSUE_COMMENT_CREATED_ACTION {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::IssueCommentActionIgnored));
+    }
+    let issue = raw.issue.ok_or(WebhookParseError::MissingIssue)?;
+    if !issue.pull_request.as_ref().is_some_and(serde_json::Value::is_object) {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::IssueCommentNotPullRequest));
+    }
+    if issue.state.as_deref() != Some(ISSUE_STATE_OPEN) {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::IssueCommentPullRequestClosed));
+    }
+    let raw_number = issue.number.ok_or(WebhookParseError::MissingIssueNumber)?;
+    let pull_request_number = std::num::NonZeroU64::new(raw_number)
+        .ok_or(WebhookParseError::InvalidIssueNumber { value: raw_number })?;
+    let comment = raw.comment.ok_or(WebhookParseError::MissingComment)?;
+    let comment_id = match comment.id {
+        None => None,
+        Some(value) => Some(
+            std::num::NonZeroU64::new(value)
+                .ok_or(WebhookParseError::InvalidCommentId { value })?,
+        ),
+    };
+    let repo_url = extract_repo_url(raw.repository.as_ref())?;
+    let repository_id = extract_optional_repo_id(
+        raw.repository.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )?;
+    let sender_login = extract_optional_sender_login(raw.sender.as_ref())?;
+    let sender_is_bot = match raw.sender.and_then(|sender| sender.account_type).as_deref() {
+        Some("Bot") => Some(true),
+        Some("User") => Some(false),
+        _ => None,
+    };
+    let command_line = extract_bounded_command_line(comment.body.as_deref());
+    assert!(repo_url.starts_with(HTTPS_SCHEME));
+    Ok(ParsedWebhookEvent::Event(WebhookEvent::IssueComment(Box::new(IssueCommentEvent {
+        repo_url,
+        repository_id,
+        pull_request_number,
+        comment_id,
+        command_line,
+        sender_login,
+        sender_is_bot,
+    }))))
 }
 
 fn extract_repo_url(repository: Option<&RawRepository>) -> Result<String, WebhookParseError> {

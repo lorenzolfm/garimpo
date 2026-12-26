@@ -96,6 +96,8 @@ pub struct TriggerPolicy {
     pub(crate) tags: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) schedules: Vec<TriggerSchedule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) comments: Option<CommentTriggerConfig>,
 }
 
 impl TriggerPolicy {
@@ -132,6 +134,118 @@ impl TriggerPolicy {
     #[must_use]
     pub fn schedules(&self) -> &[TriggerSchedule] {
         &self.schedules
+    }
+
+    #[must_use]
+    pub const fn comments(&self) -> Option<&CommentTriggerConfig> {
+        self.comments.as_ref()
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentCommandKind {
+    Retest,
+    Test,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedCommentCommand {
+    Retest,
+    TestAll,
+    TestStep { step: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CommentTriggerConfig {
+    pub(crate) enabled: bool,
+    pub(crate) prefixes: Vec<String>,
+    pub(crate) commands: Vec<CommentCommandKind>,
+    pub(crate) allow_steps: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) allowed_steps: Vec<String>,
+}
+
+impl CommentTriggerConfig {
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
+    pub fn prefixes(&self) -> &[String] {
+        &self.prefixes
+    }
+
+    #[must_use]
+    pub fn commands(&self) -> &[CommentCommandKind] {
+        &self.commands
+    }
+
+    #[must_use]
+    pub const fn allow_steps(&self) -> bool {
+        self.allow_steps
+    }
+
+    #[must_use]
+    pub fn allowed_steps(&self) -> &[String] {
+        &self.allowed_steps
+    }
+
+    #[must_use]
+    pub fn parse_command(&self, line: &str) -> Option<ParsedCommentCommand> {
+        if !self.enabled {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.len() > crate::webhook::COMMENT_COMMAND_LINE_MAX_LEN {
+            return None;
+        }
+        let remainder = self.strip_configured_prefix(trimmed)?;
+        let mut tokens = remainder.split_ascii_whitespace();
+        let command = tokens.next()?;
+        let argument = tokens.next();
+        if tokens.next().is_some() {
+            return None;
+        }
+        match (command, argument) {
+            ("retest", None) if self.commands.contains(&CommentCommandKind::Retest) => {
+                Some(ParsedCommentCommand::Retest)
+            },
+            ("test", None | Some("all")) if self.commands.contains(&CommentCommandKind::Test) => {
+                Some(ParsedCommentCommand::TestAll)
+            },
+            ("test", Some(step))
+                if self.commands.contains(&CommentCommandKind::Test)
+                    && self.allow_steps
+                    && crate::validate::is_valid_comment_step_name(step)
+                    && (self.allowed_steps.is_empty()
+                        || self.allowed_steps.iter().any(|allowed| allowed == step)) =>
+            {
+                Some(ParsedCommentCommand::TestStep { step: step.to_owned() })
+            },
+            _ => None,
+        }
+    }
+
+    fn strip_configured_prefix<'a>(&self, trimmed: &'a str) -> Option<&'a str> {
+        for prefix in &self.prefixes {
+            let Some(rest) = trimmed.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            if prefix.ends_with('/') {
+                if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
+                    return Some(rest);
+                }
+            } else if let Some(first) = rest.as_bytes().first()
+                && first.is_ascii_whitespace()
+            {
+                return Some(rest.trim_start());
+            }
+        }
+        None
     }
 }
 
@@ -449,6 +563,23 @@ pub(crate) struct RawTriggerPolicy {
     pub(crate) tags: Vec<String>,
     #[serde(default)]
     pub(crate) schedules: Vec<RawTriggerSchedule>,
+    #[serde(default)]
+    pub(crate) comments: Option<RawCommentTriggerConfig>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawCommentTriggerConfig {
+    #[serde(default = "default_comment_trigger_enabled")]
+    pub(crate) enabled: bool,
+    #[serde(default = "default_comment_prefixes")]
+    pub(crate) prefixes: Vec<String>,
+    #[serde(default = "default_comment_commands")]
+    pub(crate) commands: Vec<CommentCommandKind>,
+    #[serde(default = "default_comment_allow_steps")]
+    pub(crate) allow_steps: bool,
+    #[serde(default)]
+    pub(crate) allowed_steps: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -548,4 +679,20 @@ fn default_machine_minutes_accept_label() -> String {
 
 fn default_schedule_time_zone() -> String {
     crate::validate::TRIGGER_SCHEDULE_TIME_ZONE_DEFAULT.to_owned()
+}
+
+const fn default_comment_trigger_enabled() -> bool {
+    true
+}
+
+fn default_comment_prefixes() -> Vec<String> {
+    vec![crate::validate::TRIGGER_COMMENT_PREFIX_DEFAULT.to_owned()]
+}
+
+fn default_comment_commands() -> Vec<CommentCommandKind> {
+    vec![CommentCommandKind::Retest, CommentCommandKind::Test]
+}
+
+const fn default_comment_allow_steps() -> bool {
+    true
 }
