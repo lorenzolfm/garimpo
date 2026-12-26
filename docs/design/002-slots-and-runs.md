@@ -231,7 +231,10 @@ long builds:
   `ci.toml` `step` jobs.
   - In **fixed-slot mode** (the default, and always used for deploy workers, older workers, or
     workers with unknown/stale headroom), concurrency is `max_concurrency`, reduced by
-    `blocked_ci_slots` during a heavy batch job (minimum `1`).
+    `blocked_ci_slots` during a heavy batch job (minimum `1`). Except on deploy workers, a build also
+    needs its measured cores to be unreserved. If the first in line has to wait for them, no other
+    build passes it
+    ([008-placement.md](008-placement.md#step-7-740--implemented-cores-reserved-on-fixed-slots)).
   - In **budget mode**, concurrency is governed by the worker's operator-configured CPU/memory
     budget and fresh live headroom up to `budget_max_jobs` (default `8`, maximum `32`), pausing
     below `budget_memory_floor_mib` (default `2,048 MiB`). While a heavy batch job holds

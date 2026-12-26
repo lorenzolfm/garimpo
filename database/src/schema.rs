@@ -1923,6 +1923,7 @@ diesel::table! {
         automatic_retries -> Nullable<PositiveSmallint>,
         avoid_worker_id -> Nullable<Int8>,
         avoid_worker_until -> Nullable<Timestamptz>,
+        reserved_cores_millicores -> Nullable<PositiveInteger>,
     }
 }
 

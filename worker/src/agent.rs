@@ -784,7 +784,7 @@ async fn credential(
 }
 
 async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::Status> {
-    let hardware = hardware(probe, &context.options.state_dir)
+    let mut hardware = hardware(probe, &context.options.state_dir)
         .await
         .map_err(|error| tonic::Status::internal(error.to_string()))?;
     let mut capabilities = probe.capabilities();
@@ -805,6 +805,9 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
             context.headroom.sample_for_known_owner(veto.as_ref(), is_present).await
         },
     };
+    if let Some(cores) = context.headroom.remote_daemon_cores() {
+        hardware.cpu_cores = cores.get();
+    }
     let (owner_budget, budget_limit) = match &context.machine_watch {
         MachineWatch::Nothing => (None, None),
         MachineWatch::Workstation(workstation) => (Some(workstation.budget_report()), None),

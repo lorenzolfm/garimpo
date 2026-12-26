@@ -724,7 +724,8 @@ wait up to 15 seconds for a better one
 
 ## Budget-based build leasing
 
-By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots. An operator can
+By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots, as long as their
+[measured cores](#cores-reserved-on-each-worker) fit the worker. An operator can
 switch any non-deploy worker to budget-based leasing so small builds run alongside long builds
 within a CPU and memory budget bounded by fresh live headroom (see
 [008-placement.md](design/008-placement.md#step-2-530--implemented-budget-based-leasing-on-one-worker)):
@@ -750,6 +751,54 @@ slots** rollback control. For freshly paired workers, `garimpo-worker run` accep
 and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
 active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
 deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
+
+### Cores reserved on each worker
+
+Each build reserves the cores that it used in its last runs on the default branch. When the next build
+in line needs more cores than are left, it waits until one ends. A worker with a budget reserves out of
+the budget. One with fixed slots reserves out of the cores that it reports, which with
+`--nix-daemon-observer` is the CPU limit of the Nix daemon's pod
+([the rules](design/008-placement.md#step-7-740--implemented-cores-reserved-on-fixed-slots)).
+
+This shows the average number of reserved cores in each hour of the last 3 days, next to the cores that
+the worker has now:
+
+```sql
+WITH hours AS (
+  SELECT h AS start, h + interval '1 hour' AS stop
+  FROM generate_series(
+    date_trunc('hour', now() - interval '3 days'),
+    date_trunc('hour', now()) - interval '1 hour',
+    interval '1 hour'
+  ) AS h
+)
+SELECT
+  hours.start AS hour,
+  w.name AS worker,
+  round(coalesce(sum(
+    j.reserved_cores_millicores / 1000.0 * extract(
+      epoch FROM least(coalesce(j.finished_at, now()), hours.stop)
+        - greatest(j.started_at, hours.start)
+    ) / 3600
+  ), 0), 1) AS reserved_cores,
+  CASE
+    WHEN w.budget_leasing_enabled THEN round(w.budget_cores_millicores / 1000.0, 1)
+    ELSE w.cpu_cores
+  END AS available_cores
+FROM hours
+CROSS JOIN workers AS w
+LEFT JOIN jobs AS j
+  ON j.worker_id = w.id
+  AND j.reserved_cores_millicores IS NOT NULL
+  AND j.started_at < hours.stop
+  AND coalesce(j.finished_at, now()) > hours.start
+WHERE w.revoked_at IS NULL AND NOT 'deploy' = ANY (w.labels)
+GROUP BY hours.start, w.id
+ORDER BY worker, hour;
+```
+
+A worker with fixed slots can go above its cores for a while: evaluations never wait, and a build that
+is larger than the worker runs when no other build does.
 
 ### Size a budget for a shared node
 
