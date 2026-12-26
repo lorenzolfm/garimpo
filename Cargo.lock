@@ -955,6 +955,7 @@ dependencies = [
  "password",
  "project_config",
  "seal",
+ "serde",
  "serde_json",
  "sha2",
  "telemetry",
