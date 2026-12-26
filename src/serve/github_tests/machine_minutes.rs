@@ -70,6 +70,13 @@ struct Check {
     title: String,
 }
 
+struct Leased {
+    run_id: i64,
+    job_id: i64,
+    lease_id: i64,
+    name: String,
+}
+
 struct Budget {
     harness: crate::serve::github_tests::WalkingHarness,
     control: crate::serve::github_tests::ControlClient,
@@ -143,14 +150,16 @@ impl Budget {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: build.spec(name).to_string(),
                 max_attempts: Some(1),
+                reuse_key: None,
             })
             .collect();
         self.worker
             .report_eval_jobs(crate::serve::github_tests::bearer_request(
                 crate::proto::ReportEvalJobsRequest {
-                    eval_job_id: eval.0,
-                    lease_id: eval.1,
+                    eval_job_id: eval.job_id,
+                    lease_id: eval.lease_id,
                     jobs: reported,
+                    head_tree: None,
                     run_concurrency: None,
                 },
                 &self.bearer,
@@ -160,16 +169,23 @@ impl Budget {
         self.complete(&eval, Build::Took { wall_minutes: 1, cpu_minutes: 1 }).await;
         for _ in jobs.iter().filter(|(_, build)| !matches!(build, Build::Skipped)) {
             let leased = self.lease(sha).await;
-            let (_, build) = jobs.iter().find(|(name, _)| *name == leased.2).unwrap();
+            let (_, build) = jobs.iter().find(|(name, _)| *name == leased.name).unwrap();
             self.complete(&leased, *build).await;
         }
+        crate::serve::github_tests::wait_until_handled::<features::github::ReportCheckRun>(
+            &self.harness.public_db.pool(),
+            features::github::MACHINE_MINUTES_RUN_FIELD,
+            &eval.run_id.to_string(),
+        )
+        .await;
     }
 
-    async fn lease(&mut self, sha: &str) -> (i64, i64, String) {
+    async fn lease(&mut self, sha: &str) -> Leased {
         let leased = crate::serve::github_tests::wait_for_lease(&mut self.worker, &self.bearer)
             .await
             .unwrap();
-        assert_eq!(leased.run.unwrap().head_sha, sha);
+        let run = leased.run.unwrap();
+        assert_eq!(run.head_sha, sha);
         let job = leased.job.unwrap();
         self.worker
             .renew_lease(crate::serve::github_tests::bearer_request(
@@ -183,15 +199,15 @@ impl Budget {
             ))
             .await
             .unwrap();
-        (job.id, leased.lease_id, job.name)
+        Leased { run_id: run.id, job_id: job.id, lease_id: leased.lease_id, name: job.name }
     }
 
-    async fn complete(&mut self, leased: &(i64, i64, String), build: Build) {
+    async fn complete(&mut self, leased: &Leased, build: Build) {
         self.worker
             .complete_job(crate::serve::github_tests::bearer_request(
                 crate::proto::CompleteJobRequest {
-                    job_id: leased.0,
-                    lease_id: leased.1,
+                    job_id: leased.job_id,
+                    lease_id: leased.lease_id,
                     outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
                         crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
                     )),

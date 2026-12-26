@@ -52,6 +52,7 @@ flowchart TD
 | Runner lateral movement | Internal service access | [Layer 4 egress rules][runner-egress] |
 | Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
 | Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads), [separate machine builds](#builds-from-registered-machines) |
+| A pull request's result hides a failure on `main` | Unchecked code gets deployed | [Reuse only the same job of a trusted run on the same tree](#results-reused-from-a-pull-request) |
 
 [runner-egress]: #hardened-calico-networkpolicy-manifests
 
@@ -158,6 +159,46 @@ shared between them. Revoking stops uploads and downloads at once. Paths that a 
 downloaded stay in its store until you
 [delete them](worker.md#revoke-a-machine); until then, jobs with such an output fail. If a
 worker can't check a job's outputs, the job log says so, but the job doesn't fail.
+
+### Results reused from a pull request
+
+A push to the default branch can take a job's result from a pull request run instead of running the
+job again. That makes a result from before the merge count on `main`, so all of this must hold:
+
+- **The same job.** Both runs are of the same project and have the same git tree. The job has the
+  same name, kind, architecture and definition. The worker that evaluates the run reads the tree id
+  from its own checkout and hashes the definition: for a step, everything `ci.toml` says about it,
+  the labels it requires and `GARIMPO_BASE_SHA`; for a Nix build, its derivation and labels.
+- **A trusted run.** Garimpo itself ran the job, in a pull request run that a webhook started and
+  that succeeded. Such a run starts only if the project trusts the pull request's author and the
+  person or bot that triggered it, and never for a fork. The project must still trust the one that
+  triggered it when `main` is pushed. A held run that a person released is never a source, and
+  nothing is reused in a project that trusts any author. A reused result is never the source of
+  another one.
+- **No secrets, no deploy.** A step that declares secrets always runs. So does a step that keeps
+  artifacts, a step with another `when.status` than `"on_success"`, and every job that needs a job
+  that runs.
+- **Published builds are built on `main`.** In a project with a Garimpo cache, every Nix build runs
+  again, because [only a push publishes](#garimpo-cache-uploads). So does a step that runs
+  `nix flake check`, or whose command mentions `nix build` or `nix-build`, also in a shell script
+  in `ci.toml`. Placement prefers the worker that built the same derivation, so usually only the
+  upload is left to do.
+
+The server decides. The database refuses a reused job unless its run is a push to the default
+branch of a project that allows this and its source matches. The worker only sends the tree id and
+the hashes, which can't change later, and a job without a hash always runs.
+
+Garimpo can't tell what a step without secrets does. These steps must have
+`when.event = ["push"]` or declare a secret, or their pull request result is reused:
+
+- a step that behaves differently on `main`, for example one that reads `GARIMPO_EVENT` or
+  publishes with a credential of its worker;
+- a step of a project with a cache that calls a script from the repository which leaves a `result`
+  link of `nix build` in the checkout. On a push, garimpo publishes what such links point to.
+
+The run page, the GitHub check and the MCP tool `get_run` say that a result was reused and name the
+run it came from. A project can [turn this off](gitops-runbook.md#reuse-pull-request-results), and a
+run that somebody starts by hand runs every job.
 
 ---
 

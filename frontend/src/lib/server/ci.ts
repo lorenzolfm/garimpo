@@ -393,6 +393,7 @@ export function jobView(job: Job): JobView {
           },
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
+    reusedFromRunId: job.reusedFromRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
     networkFailure: job.networkFailure,
     failureCause: failureCauseName(job.failureCause),

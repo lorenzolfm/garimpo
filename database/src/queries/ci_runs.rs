@@ -741,6 +741,10 @@ pub enum JobLifecycle {
         finished_at: time::OffsetDateTime,
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+    Reused {
+        source_run_id: crate::types::RunId,
+        finished_at: time::OffsetDateTime,
+    },
     Failed {
         worker_id: crate::types::WorkerId,
         lease_id: crate::types::LeaseId,
@@ -854,6 +858,11 @@ impl SkipReason {
     }
 }
 
+#[must_use]
+pub fn describe_reuse(source_run_id: crate::types::RunId) -> String {
+    format!("Reused from run #{}, which passed on the same tree.", *source_run_id)
+}
+
 impl JobLifecycle {
     #[must_use]
     pub const fn state(&self) -> crate::types::JobState {
@@ -862,7 +871,7 @@ impl JobLifecycle {
             Self::Leased { .. } => crate::types::JobState::Leased,
             Self::Running { .. } => crate::types::JobState::Running,
             Self::Stopping { .. } => crate::types::JobState::Stopping,
-            Self::Succeeded { .. } => crate::types::JobState::Succeeded,
+            Self::Succeeded { .. } | Self::Reused { .. } => crate::types::JobState::Succeeded,
             Self::Failed { .. } | Self::Refused { .. } => crate::types::JobState::Failed,
             Self::Skipped { .. } | Self::Cancelled { .. } => crate::types::JobState::Cancelled,
             Self::TimedOut { .. } => crate::types::JobState::TimedOut,
@@ -886,6 +895,7 @@ impl JobLifecycle {
             | Self::Stopping { worker_id, lease_id, .. } => Some((*worker_id, *lease_id)),
             Self::Queued { .. }
             | Self::Succeeded { .. }
+            | Self::Reused { .. }
             | Self::Failed { .. }
             | Self::Refused { .. }
             | Self::Skipped { .. }
@@ -998,6 +1008,7 @@ struct JobRow {
     required_labels: crate::types::ci::Labels,
     spec_json: crate::types::ci::JobSpecJson,
     replaced_by_run_id: Option<crate::types::RunId>,
+    reused_from_run_id: Option<crate::types::RunId>,
     condition_skipped: Option<crate::types::Tautology>,
     state: crate::types::JobState,
     attempt: crate::types::NonNegativeSmallint,
@@ -1043,6 +1054,7 @@ impl JobRecord {
             required_labels,
             spec_json,
             replaced_by_run_id,
+            reused_from_run_id,
             condition_skipped,
             state,
             attempt,
@@ -1292,6 +1304,20 @@ impl JobRecord {
                     started_at,
                     stopping_at,
                 }
+            },
+            crate::types::JobState::Succeeded if let Some(source_run_id) = reused_from_run_id => {
+                let (None, None, None, None, Some(finished_at), None, None) = (
+                    worker_id,
+                    positive_lease,
+                    lease_expires_at,
+                    started_at,
+                    finished_at,
+                    exit_code,
+                    summary_markdown,
+                ) else {
+                    return Err(corrupt(format!("reused job {} has worker output", *id)));
+                };
+                JobLifecycle::Reused { source_run_id, finished_at }
             },
             crate::types::JobState::Succeeded => {
                 let (
@@ -2132,6 +2158,7 @@ pub struct NewJobSpec {
     pub required_labels: crate::types::ci::Labels,
     pub spec_json: crate::types::ci::JobSpecJson,
     pub max_attempts: crate::types::ci::MaxAttempts,
+    pub reuse_key: Option<crate::types::Sha256Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2163,6 +2190,7 @@ enum VisitState {
 }
 
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
+const CACHE_STATUS_KEY: &str = "cache_status";
 const SKIP_REASON_KEY: &str = "skip_reason";
 const SKIP_REASON_EVENT: &str = "event";
 const SKIP_REASON_BRANCH: &str = "branch";
@@ -2283,6 +2311,7 @@ async fn insert_jobs(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
     specs: &[NewJobSpec],
+    reuse: Option<&crate::queries::reuse::Reuse>,
 ) -> Result<Vec<JobRecord>, crate::Error> {
     assert!(!specs.is_empty(), "insert_jobs requires at least one job");
     assert!(
@@ -2300,8 +2329,12 @@ async fn insert_jobs(
         .iter()
         .map(|job| {
             let job_public_id = crate::types::Uuidv7::new(now);
+            let source_run_id = reuse.and_then(|reuse| reuse.source_of(&job.name));
             let (state, condition_skipped, finished_at) = if job.is_planned_skip() {
+                assert!(source_run_id.is_none(), "a planned skip has no result to reuse");
                 (crate::types::JobState::Cancelled, Some(crate::types::Tautology), Some(now.get()))
+            } else if source_run_id.is_some() {
+                (crate::types::JobState::Succeeded, None, Some(now.get()))
             } else {
                 (crate::types::JobState::Queued, None, None)
             };
@@ -2325,6 +2358,8 @@ async fn insert_jobs(
                 crate::schema::jobs::spec_json.eq(&job.spec_json),
                 crate::schema::jobs::state.eq(state),
                 crate::schema::jobs::condition_skipped.eq(condition_skipped),
+                crate::schema::jobs::reuse_key.eq(job.reuse_key),
+                crate::schema::jobs::reused_from_run_id.eq(source_run_id),
                 crate::schema::jobs::attempt.eq(zero_attempt),
                 crate::schema::jobs::max_attempts.eq(job.max_attempts),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
@@ -3092,7 +3127,7 @@ async fn insert_run(
     if run.trigger.pr_prior_human_push() {
         assert_ne!(run.priority, crate::types::ci::RunPriority::Low);
     }
-    let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
+    let jobs = insert_jobs(connection, run.id, &input.jobs, None).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
     let (measured_sizes, expected_sizes) =
@@ -6368,6 +6403,14 @@ pub enum ReportEvalJobsOutcome {
     InvalidDag,
 }
 
+fn same_definition(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
+        return left == right;
+    };
+    let defined = |(key, _): &(&String, &serde_json::Value)| key.as_str() != CACHE_STATUS_KEY;
+    left.iter().filter(defined).eq(right.iter().filter(defined))
+}
+
 fn match_idempotent_eval_jobs(
     existing_rows: Vec<JobRow>,
     eval_job_name: &crate::types::JobName,
@@ -6391,7 +6434,7 @@ fn match_idempotent_eval_jobs(
             && existing.depends_on == spec.depends_on
             && existing.required_arch == spec.required_arch
             && existing.required_labels == spec.required_labels
-            && existing.spec_json == spec.spec_json
+            && same_definition(existing.spec_json.as_value(), spec.spec_json.as_value())
             && existing.max_attempts.get() >= spec.max_attempts.get();
         if !same_spec {
             return Ok(Err(existing_rows));
@@ -6513,15 +6556,40 @@ pub async fn pending_nix_runs(
         .await
 }
 
+async fn record_head_tree(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    head_tree: &crate::types::GitTree,
+) -> Result<(), crate::Error> {
+    diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_id))
+            .filter(crate::schema::runs::head_tree.is_null()),
+    )
+    .set(crate::schema::runs::head_tree.eq(Some(head_tree)))
+    .execute_at_most(connection, 1)
+    .await?;
+    Ok(())
+}
+
 pub async fn report_eval_jobs(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     eval_job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
+    head_tree: Option<&crate::types::GitTree>,
     new_jobs: &[NewJobSpec],
 ) -> Result<ReportEvalJobsOutcome, crate::Error> {
-    report_eval_jobs_with_concurrency(connection, worker_id, eval_job_id, lease_id, new_jobs, None)
-        .await
+    report_eval_jobs_with_concurrency(
+        connection,
+        worker_id,
+        eval_job_id,
+        lease_id,
+        head_tree,
+        new_jobs,
+        None,
+    )
+    .await
 }
 
 pub async fn report_eval_jobs_with_concurrency(
@@ -6529,6 +6597,7 @@ pub async fn report_eval_jobs_with_concurrency(
     worker_id: crate::types::WorkerId,
     eval_job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
+    head_tree: Option<&crate::types::GitTree>,
     new_jobs: &[NewJobSpec],
     run_concurrency: Option<&ConcurrencyPolicy>,
 ) -> Result<ReportEvalJobsOutcome, crate::Error> {
@@ -6597,7 +6666,14 @@ pub async fn report_eval_jobs_with_concurrency(
         .get_one(connection)
         .await?;
     }
-    let inserted = insert_jobs(connection, eval_row.run_id, new_jobs).await?;
+    if let Some(head_tree) = head_tree {
+        record_head_tree(connection, eval_row.run_id, head_tree).await?;
+    }
+    let reuse = crate::queries::reuse::Reuse::find(connection, eval_row.run_id, new_jobs).await?;
+    if let Some(reuse) = &reuse {
+        reuse.count_as_default_branch(connection).await?;
+    }
+    let inserted = insert_jobs(connection, eval_row.run_id, new_jobs, reuse.as_ref()).await?;
     let run = bump_run_version_locked(connection, &run_row, AnnotationsChange::Unchanged).await?;
     let mut superseded_runs = Vec::new();
     if let Some(policy) = run_concurrency
@@ -8813,6 +8889,7 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::condition_skipped.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::replaced_by_run_id.eq(None::<crate::types::RunId>),
+                crate::schema::jobs::reused_from_run_id.eq(None::<crate::types::RunId>),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
                 crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
                 crate::schema::jobs::leased_expected_memory_mib
@@ -9245,6 +9322,15 @@ impl TryFrom<crate::types::ci::JobSpecJson> for StepPolicy {
 }
 
 impl NewJobSpec {
+    #[must_use]
+    pub(super) fn may_be_reused(&self) -> bool {
+        let spec = self.spec_json.as_value();
+        self.reuse_key.is_some()
+            && matches!(self.kind, crate::types::JobKind::NixBuild | crate::types::JobKind::Step)
+            && !self.is_planned_skip()
+            && declared_ci_toml_secrets(self.kind, spec).is_empty()
+    }
+
     fn is_planned_skip(&self) -> bool {
         planned_skip(self.kind, self.spec_json.as_value()).is_some()
     }
@@ -10409,13 +10495,20 @@ pub async fn finished_test_job(
 
 pub const MAIN_TEST_JOBS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(3).unwrap();
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs)]
+struct MainTestJobRow {
+    run_id: crate::types::RunId,
+    reused_from_run_id: Option<crate::types::RunId>,
+}
+
 pub async fn earlier_main_test_jobs(
     connection: &mut crate::ReadConnection<'_>,
     job: &FinishedTestJob,
 ) -> Result<Vec<FinishedTestJob>, crate::Error> {
     let main = crate::types::GitRefName::try_from("refs/heads/main")
         .unwrap_or_else(|_| unreachable!("main is a valid branch ref"));
-    crate::schema::runs::table
+    let passed: Vec<MainTestJobRow> = crate::schema::runs::table
         .inner_join(
             crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
@@ -10426,12 +10519,26 @@ pub async fn earlier_main_test_jobs(
         .filter(crate::schema::jobs::kind.eq(job.kind))
         .filter(crate::schema::jobs::required_arch.eq(job.required_arch))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Succeeded))
-        .filter(crate::schema::jobs::started_at.is_not_null())
         .filter(crate::schema::jobs::finished_at.le(job.started_at))
         .order(crate::schema::runs::id.desc())
-        .select(FinishedTestJob::as_select())
+        .select(MainTestJobRow::as_select())
         .load_up_to(connection, MAIN_TEST_JOBS_MAX)
-        .await
+        .await?;
+    let ran_in: Vec<crate::types::RunId> =
+        passed.iter().map(|row| row.reused_from_run_id.unwrap_or(row.run_id)).collect();
+    let mut jobs: Vec<FinishedTestJob> = crate::schema::jobs::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(crate::schema::jobs::run_id.eq_any(&ran_in))
+        .filter(crate::schema::jobs::name.eq(&job.name))
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Succeeded))
+        .filter(crate::schema::jobs::started_at.is_not_null())
+        .select(FinishedTestJob::as_select())
+        .load_at_most(connection, MAIN_TEST_JOBS_MAX.get())
+        .await?;
+    jobs.sort_by_key(|found| ran_in.iter().position(|run| *run == found.run_id));
+    Ok(jobs)
 }
 
 #[derive(diesel::Queryable, diesel::Selectable)]

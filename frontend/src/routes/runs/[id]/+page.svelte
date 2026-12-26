@@ -1710,6 +1710,9 @@
         {#if job.replacedByRunId}
           <span>· replaced by #{job.replacedByRunId}</span>
         {/if}
+        {#if job.reusedFromRunId}
+          <span>· reused from #{job.reusedFromRunId}</span>
+        {/if}
         {#if job.exitCode !== null}
           <span>· exit {job.exitCode}</span>
         {/if}
@@ -2201,6 +2204,13 @@
               href={`/runs/${selectedJob.replacedByRunId}`}
             >
               Replaced by run #{selectedJob.replacedByRunId} →
+            </a>
+          {:else if selectedJob.reusedFromRunId}
+            <a
+              class="block px-4 py-3 text-xs text-accent hover:underline"
+              href={`/runs/${selectedJob.reusedFromRunId}`}
+            >
+              Reused from run #{selectedJob.reusedFromRunId}, which passed on the same tree →
             </a>
           {:else if selectedJob.summary}
             <MarkdownSummary content={selectedJob.summary} />

@@ -125,6 +125,7 @@ pub struct JobRow {
     pub spec_json: serde_json::Value,
     pub state: crate::types::JobState,
     pub replaced_by_run_id: Option<crate::types::RunId>,
+    pub reused_from_run_id: Option<crate::types::RunId>,
     pub condition_skipped: Option<crate::types::Tautology>,
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::PositiveSmallint,

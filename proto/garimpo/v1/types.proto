@@ -329,6 +329,7 @@ message NewJobInput {
   repeated string required_labels = 5;
   string spec_json = 6;
   optional uint32 max_attempts = 7;
+  optional bytes reuse_key = 8;
 }
 
 message Worker {
@@ -492,9 +493,10 @@ message Job {
   optional google.protobuf.Timestamp retry_at = 32;
   repeated string lost_on_workers = 33;
   bool lost_lease_terminal = 34;
-  optional string concurrency_group = 35;
-  optional uint32 concurrency_limit = 36;
-  optional bool cancel_in_progress = 37;
+  optional int64 reused_from_run_id = 35;
+  optional string concurrency_group = 36;
+  optional uint32 concurrency_limit = 37;
+  optional bool cancel_in_progress = 38;
 }
 
 message JobEarlierAttempt {

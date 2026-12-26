@@ -51,6 +51,7 @@ pub mod placement;
 pub mod projects;
 pub mod pull_requests;
 pub mod retries;
+mod reuse;
 pub mod reviews;
 pub mod runs;
 pub mod schedules;
