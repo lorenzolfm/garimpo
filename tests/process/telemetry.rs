@@ -988,6 +988,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
         matrix_group: None,
         matrix_fail_fast: None,
         matrix_max_parallel: None,
+        reuse_key: None,
     };
     let triggered = control
         .trigger_run(crate::proto::TriggerRunRequest {
@@ -1299,6 +1300,7 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
                 matrix_group: None,
                 matrix_fail_fast: None,
                 matrix_max_parallel: None,
+                reuse_key: None,
             }],
         })
         .await
@@ -1530,6 +1532,7 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
                 matrix_group: None,
                 matrix_fail_fast: None,
                 matrix_max_parallel: None,
+                reuse_key: None,
             }],
         })
         .await

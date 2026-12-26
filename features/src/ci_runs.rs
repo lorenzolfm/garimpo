@@ -608,6 +608,42 @@ pub async fn lease_job_in_lane(
     Ok(LeaseAssignmentOutcome::Assigned { leased, project, secrets })
 }
 
+pub async fn list_waiting_prepares(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+) -> Result<Vec<database::types::JobId>, database::Error> {
+    pool.read(async move |connection| {
+        database::queries::ci_runs::list_waiting_prepares(connection, worker_id).await
+    })
+    .await
+}
+
+#[must_use]
+#[derive(Debug)]
+pub enum FindPrepareOutcome {
+    Found(Box<database::queries::ci_runs::JobCheckContext>),
+    NotWaiting,
+}
+
+pub async fn find_waiting_prepare(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+) -> Result<FindPrepareOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let waiting =
+            database::queries::ci_runs::list_waiting_prepares(connection, worker_id).await?;
+        if !waiting.contains(&job_id) {
+            return Ok(FindPrepareOutcome::NotWaiting);
+        }
+        let found = database::queries::ci_runs::get_job_check_context(connection, job_id).await?;
+        Ok(found.map_or(FindPrepareOutcome::NotWaiting, |found| {
+            FindPrepareOutcome::Found(Box::new(found))
+        }))
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reaped {
     pub offline_workers: usize,
@@ -821,9 +857,11 @@ pub async fn report_eval_jobs(
     worker_id: database::types::WorkerId,
     eval_job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
+    head_tree: Option<&database::types::GitTree>,
     new_jobs: &[database::queries::ci_runs::NewJobSpec],
 ) -> Result<database::queries::ci_runs::ReportEvalJobsOutcome, database::Error> {
     let new_jobs = new_jobs.to_vec();
+    let head_tree = head_tree.cloned();
     let (outcome, project_slug) = pool
         .write(async move |connection| {
             let outcome = database::queries::ci_runs::report_eval_jobs(
@@ -831,6 +869,7 @@ pub async fn report_eval_jobs(
                 worker_id,
                 eval_job_id,
                 lease_id,
+                head_tree.as_ref(),
                 &new_jobs,
             )
             .await?;
@@ -982,6 +1021,7 @@ pub async fn complete_job_with_summary(
                         )
                         .await?;
                     }
+                    crate::machine_minutes::enqueue_for_finished_run(connection, run).await?;
                     crate::notifications::enqueue_run_notifications(
                         connection,
                         run.id,
@@ -1103,6 +1143,7 @@ pub async fn complete_job_with_summary(
                         finished_at,
                     ),
                     database::queries::ci_runs::JobLifecycle::Refused { .. }
+                    | database::queries::ci_runs::JobLifecycle::Reused { .. }
                     | database::queries::ci_runs::JobLifecycle::Skipped { .. }
                     | database::queries::ci_runs::JobLifecycle::Queued { .. }
                     | database::queries::ci_runs::JobLifecycle::Leased { .. }

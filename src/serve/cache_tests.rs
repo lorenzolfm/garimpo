@@ -629,6 +629,7 @@ impl CacheGrpcHarness {
                     matrix_group: None,
                     matrix_fail_fast: None,
                     matrix_max_parallel: None,
+                    reuse_key: None,
                 }],
             })
             .await
@@ -2493,6 +2494,129 @@ async fn a_step_with_secrets_waits_for_a_deploy_worker_that_gets_no_cache() {
     assert_eq!(refused.code(), tonic::Code::PermissionDenied);
 }
 
+#[tokio::test]
+async fn a_deploy_worker_learns_what_to_prepare_and_never_its_secrets() {
+    let mut harness = CacheGrpcHarness::start(
+        "grpc-prepare",
+        false,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let ordinary = harness.pair_worker("ordinary").await;
+    let deployer = harness.pair_labelled_worker("deployer", &["nix", "deploy"]).await;
+    let project = harness.upsert_project("prepared-app", 5104, None).await;
+    harness
+        .control
+        .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
+            project_id: project.id,
+            name: "DEPLOY_TOKEN".to_owned(),
+            branch_pattern: "refs/heads/main".to_owned(),
+            plaintext_value: b"fake-token".to_vec(),
+        })
+        .await
+        .unwrap();
+    let lease = |bearer: &str| {
+        bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None, lane: None }, bearer)
+    };
+    let get = |bearer: &str, job_id: i64| {
+        bearer_request(crate::proto::GetPrepareRequest { job_id }, bearer)
+    };
+    let waiting = |answer: crate::proto::LeaseJobResponse| {
+        assert!(answer.assignment.is_none());
+        answer.prepares.map(|prepares| prepares.job_ids)
+    };
+    let idle = harness.worker.lease_job(lease(&deployer)).await.unwrap().into_inner();
+    assert_eq!(waiting(idle), Some(Vec::new()));
+    let idle = harness.worker.lease_job(lease(&ordinary)).await.unwrap().into_inner();
+    assert_eq!(waiting(idle), None);
+
+    let step = |name: &str, depends_on: &[&str], spec_json: &str| crate::proto::NewJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindInput {
+            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+        }),
+        depends_on: depends_on.iter().map(|&need| need.to_owned()).collect(),
+        required_arch: Some(crate::proto::WorkerArchInput {
+            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+        }),
+        required_labels: vec!["nix".to_owned()],
+        spec_json: spec_json.to_owned(),
+        max_attempts: Some(1),
+        matrix_group: None,
+        matrix_fail_fast: None,
+        matrix_max_parallel: None,
+        reuse_key: None,
+    };
+    let triggered = harness
+        .control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "a".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                step("build", &[], r#"{"ci_toml_step":"build"}"#),
+                step(
+                    "deploy",
+                    &["build"],
+                    r#"{"ci_toml_step":"deploy","secrets":["DEPLOY_TOKEN"],"prepare":true}"#,
+                ),
+            ],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let id_of = |name: &str| triggered.jobs.iter().find(|job| job.name == name).unwrap().id;
+    let (build, deploy) = (id_of("build"), id_of("deploy"));
+
+    let answer = harness.worker.lease_job(lease(&deployer)).await.unwrap().into_inner();
+    assert_eq!(waiting(answer), Some(vec![deploy]));
+    let prepare = harness.worker.get_prepare(get(&deployer, deploy)).await.unwrap().into_inner();
+    let sent = prost::Message::encode_to_vec(&prepare);
+    assert!(!sent.windows(b"fake-token".len()).any(|part| part == b"fake-token"));
+    assert_eq!(prepare.clone_token, None);
+    assert_eq!(prepare.project.unwrap().id, project.id);
+    assert_eq!(prepare.run.unwrap().id, triggered.run.unwrap().id);
+    let job = prepare.job.unwrap();
+    assert_eq!((job.id, job.state()), (deploy, crate::proto::JobState::Queued));
+
+    for (bearer, job_id, code) in [
+        (&deployer, build, tonic::Code::NotFound),
+        (&deployer, deploy + 1000, tonic::Code::NotFound),
+        (&deployer, 0, tonic::Code::InvalidArgument),
+        (&ordinary, deploy, tonic::Code::NotFound),
+        (&"not-a-worker".to_owned(), deploy, tonic::Code::Unauthenticated),
+    ] {
+        let refused = harness.worker.get_prepare(get(bearer, job_id)).await.err().unwrap();
+        assert_eq!(refused.code(), code, "job {job_id}: {refused}");
+    }
+
+    let workers = harness.control.list_workers(crate::proto::ListWorkersRequest::default());
+    let workers = workers.await.unwrap().into_inner().workers;
+    let deployer_id = workers.iter().find(|worker| worker.name == "deployer").unwrap().id;
+    for (paused, expected) in [(true, vec![]), (false, vec![deploy])] {
+        let update = crate::proto::UpdateWorkerRequest {
+            worker_id: deployer_id,
+            paused: Some(paused),
+            ..crate::proto::UpdateWorkerRequest::default()
+        };
+        harness.control.update_worker(update).await.unwrap();
+        let answer = harness.worker.lease_job(lease(&deployer)).await.unwrap().into_inner();
+        assert_eq!(waiting(answer), Some(expected), "paused: {paused}");
+    }
+
+    let leased = harness.lease_job(&ordinary).await;
+    assert_eq!(leased.job.unwrap().id, build);
+    harness.complete_job(&ordinary, build, leased.lease_id, false).await;
+    let answer = harness.worker.lease_job(lease(&deployer)).await.unwrap().into_inner();
+    assert_eq!(waiting(answer), Some(Vec::new()));
+    let refused = harness.worker.get_prepare(get(&deployer, deploy)).await.err().unwrap();
+    assert_eq!(refused.code(), tonic::Code::NotFound);
+}
+
 async fn flake_input(
     worker: &mut WorkerClient,
     bearer: &str,
@@ -2640,6 +2764,7 @@ async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secre
         matrix_group: None,
         matrix_fail_fast: None,
         matrix_max_parallel: None,
+        reuse_key: None,
     };
     let jobs = || {
         vec![
@@ -2799,6 +2924,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
             budget: None,
             clear_budget: false,
             code_rule: None,
+            fallback: None,
         })
         .await
         .unwrap();
@@ -2851,6 +2977,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
                 matrix_group: None,
                 matrix_fail_fast: None,
                 matrix_max_parallel: None,
+                reuse_key: None,
             }],
         })
         .await

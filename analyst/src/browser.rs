@@ -18,7 +18,7 @@ const AXE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const OUTLINE_BYTES_MAX: usize = 16_384;
 
 const SPEAK_OVER_PIPES: &str = r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#;
-const FLAGS: [&str; 15] = [
+const FLAGS: [&str; 17] = [
     "--headless=new",
     "--remote-debugging-pipe",
     "--no-first-run",
@@ -34,10 +34,14 @@ const FLAGS: [&str; 15] = [
     "--metrics-recording-only",
     "--mute-audio",
     "--password-store=basic",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 ];
 
 const BLANK: &str = "about:blank";
 const RESOLVE_NOTHING: &str = "--host-resolver-rules=MAP * ~NOTFOUND";
+const RESOLVE_PROXY_ONLY: &str = "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1";
+const PROXY_BYPASS_NONE: &str = "--proxy-bypass-list=<-loopback>";
 
 const COMMON: &str = include_str!("browser/common.js");
 const AUDIT: &str = include_str!("browser/audit.js");
@@ -270,6 +274,8 @@ pub enum Error {
     Answer(&'static str),
     PageStatus(u64),
     AxeScript(std::io::Error),
+    BlockedUrl(&'static str),
+    Proxy(std::io::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -284,6 +290,8 @@ impl std::fmt::Display for Error {
             Self::Answer(what) => write!(formatter, "the browser gave no {what}"),
             Self::AxeScript(error) => write!(formatter, "failed to read axe-core: {error}"),
             Self::PageStatus(status) => write!(formatter, "the page answered {status}"),
+            Self::BlockedUrl(reason) => write!(formatter, "the address can't be opened: {reason}"),
+            Self::Proxy(error) => write!(formatter, "the browser's proxy didn't start: {error}"),
         }
     }
 }
@@ -316,6 +324,7 @@ pub struct Chrome {
     environment: crate::harness::Environment,
     work_root: std::sync::Arc<crate::work_dir::WorkRoot>,
     axe: Option<String>,
+    policy: crate::proxy::Policy,
 }
 
 struct Session {
@@ -324,6 +333,7 @@ struct Session {
     child: tokio::process::Child,
     _group: crate::process::Group,
     _profile: crate::work_dir::WorkDir,
+    _proxy: Option<crate::proxy::EgressProxy>,
     last_id: u64,
     tab: Option<String>,
     has_loaded: bool,
@@ -414,7 +424,15 @@ impl Session {
         Ok(())
     }
 
-    async fn visit(&mut self, url: &str) -> Result<(), Error> {
+    async fn visit(&mut self, page: crate::proxy::PageUrl<'_>) -> Result<(), Error> {
+        self.navigate(page.as_str()).await
+    }
+
+    async fn visit_blank(&mut self) -> Result<(), Error> {
+        self.navigate(BLANK).await
+    }
+
+    async fn navigate(&mut self, url: &str) -> Result<(), Error> {
         self.has_loaded = false;
         let visited = self.call("Page.navigate", serde_json::json!({ "url": url })).await?;
         if let Some(why) = visited["errorText"].as_str().filter(|why| !why.is_empty()) {
@@ -527,7 +545,20 @@ impl Chrome {
         environment: crate::harness::Environment,
         work_root: impl Into<std::sync::Arc<crate::work_dir::WorkRoot>>,
     ) -> Self {
-        Self { binary, environment, work_root: work_root.into(), axe: None }
+        Self {
+            binary,
+            environment,
+            work_root: work_root.into(),
+            axe: None,
+            policy: crate::proxy::Policy::default(),
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_test_targets(mut self, targets: &[std::net::SocketAddr]) -> Self {
+        self.policy = crate::proxy::Policy::with_test_targets(targets);
+        self
     }
 
     pub fn with_axe(mut self, script: &std::path::Path) -> Result<Self, Error> {
@@ -540,14 +571,31 @@ impl Chrome {
         Ok(self)
     }
 
-    fn start(&self, network: Network) -> Result<Session, Error> {
+    async fn start(&self, network: Network) -> Result<Session, Error> {
         let profile = crate::work_dir::WorkDir::new(&self.work_root).map_err(Error::WorkDir)?;
+        let proxy = match network {
+            Network::Open => Some(
+                crate::proxy::EgressProxy::start(self.policy.clone())
+                    .await
+                    .map_err(Error::Proxy)?,
+            ),
+            Network::Cut => None,
+        };
         let mut command = tokio::process::Command::new("/bin/sh");
         self.environment.apply_away_from_home(&mut command, profile.path());
+        command.args(["-c", SPEAK_OVER_PIPES, &self.binary]).args(FLAGS);
+        match &proxy {
+            Some(egress) => {
+                command
+                    .arg(format!("--proxy-server=http://127.0.0.1:{}", egress.port()))
+                    .arg(PROXY_BYPASS_NONE)
+                    .arg(RESOLVE_PROXY_ONLY);
+            },
+            None => {
+                command.arg(RESOLVE_NOTHING);
+            },
+        }
         command
-            .args(["-c", SPEAK_OVER_PIPES, &self.binary])
-            .args(FLAGS)
-            .args((network == Network::Cut).then_some(RESOLVE_NOTHING))
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .current_dir(profile.path());
         let (mut child, group) = crate::process::spawn(&mut command).map_err(Error::NotStarted)?;
@@ -560,6 +608,7 @@ impl Chrome {
             child,
             _group: group,
             _profile: profile,
+            _proxy: proxy,
             last_id: 0,
             tab: None,
             has_loaded: false,
@@ -570,7 +619,7 @@ impl Chrome {
 
     pub async fn check(&self) -> Result<String, Error> {
         bounded(async {
-            let mut session = self.start(Network::Cut)?;
+            let mut session = self.start(Network::Cut).await?;
             let version = session.call("Browser.getVersion", serde_json::json!({})).await?;
             session.close().await;
             Ok(version["product"].as_str().ok_or(Error::Answer("version"))?.to_owned())
@@ -579,13 +628,14 @@ impl Chrome {
     }
 
     async fn capture_page(&self, url: &str) -> Result<Captured, Error> {
-        let mut session = self.start(Network::Open)?;
+        let page = crate::proxy::PageUrl::parse(url, &self.policy).map_err(Error::BlockedUrl)?;
+        let mut session = self.start(Network::Open).await?;
         let frame = session.open_tab().await?;
         let mut screens = Vec::with_capacity(SIZES.len());
         let mut facts = None;
         for size in &SIZES {
             session.resize(size).await?;
-            session.visit(url).await?;
+            session.visit(page).await?;
             let settled = session.evaluate(&frame, SETTLE).await?;
             let status = settled["status"].as_u64().unwrap_or(0);
             if status >= 400 {
@@ -607,7 +657,8 @@ impl Chrome {
     }
 
     async fn tour_page(&self, url: &str) -> Result<Seen, Error> {
-        let mut session = self.start(Network::Open)?;
+        let page = crate::proxy::PageUrl::parse(url, &self.policy).map_err(Error::BlockedUrl)?;
+        let mut session = self.start(Network::Open).await?;
         let frame = session.open_tab().await?;
         session.call("Network.enable", serde_json::json!({})).await?;
         let off = serde_json::json!({ "cacheDisabled": true });
@@ -616,10 +667,10 @@ impl Chrome {
             Seen { items: Vec::new(), measures: Vec::new(), about: String::new(), screens: vec![] };
         for size in &SIZES {
             let is_first = seen.screens.is_empty();
-            session.visit(BLANK).await?;
+            session.visit_blank().await?;
             session.resize(size).await?;
             session.traffic = Some(Traffic::default());
-            session.visit(url).await?;
+            session.visit(page).await?;
             let vitals = session.evaluate(&frame, VITALS).await?;
             let settled = session.evaluate(&frame, SETTLE).await?;
             let status = settled["status"].as_u64().unwrap_or(0);
@@ -683,7 +734,7 @@ impl Chrome {
         html: &str,
         css: &str,
     ) -> Result<crate::proto::RenderedVariant, Error> {
-        let mut session = self.start(Network::Cut)?;
+        let mut session = self.start(Network::Cut).await?;
         let frame = session.open_tab().await?;
         let off = serde_json::json!({ "value": true });
         session.call("Emulation.setScriptExecutionDisabled", off).await?;

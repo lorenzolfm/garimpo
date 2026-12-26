@@ -99,79 +99,7 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg> for G
     }
 }
 
-macro_rules! sql_enum {
-    (
-        $vis:vis $name:ident as $sql:ty, $pg_name:literal {
-            $($variant:ident => $label:literal),+ $(,)?
-        }
-    ) => {
-        $crate::types::ci::sql_enum! {
-            $vis $name as $sql, "a", $pg_name {
-                $($variant => $label),+
-            }
-        }
-    };
-    (
-        $vis:vis $name:ident as $sql:ty, $article:literal, $pg_name:literal {
-            $($variant:ident => $label:literal),+ $(,)?
-        }
-    ) => {
-        #[derive(
-            Debug,
-            Clone,
-            Copy,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = $sql)]
-        $vis enum $name {
-            $($variant),+
-        }
-
-        impl $name {
-            $vis const ALL: &[Self] = &[$(Self::$variant),+];
-
-            #[must_use]
-            $vis const fn label(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $label),+
-                }
-            }
-        }
-
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                std::io::Write::write_all(out, self.label().as_bytes())?;
-                Ok(diesel::serialize::IsNull::No)
-            }
-        }
-
-        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                Self::ALL
-                    .iter()
-                    .copied()
-                    .find(|variant| variant.label().as_bytes() == bytes.as_bytes())
-                    .ok_or_else(|| {
-                        let text = String::from_utf8_lossy(bytes.as_bytes());
-                        format!(concat!($article, " ", $pg_name, " of {:?}"), text).into()
-                    })
-            }
-        }
-    };
-}
-
-pub(crate) use sql_enum;
-
-sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub RunPriority as crate::schema::sql_types::RunPriority, "run_priority" {
         High => "high",
         Normal => "normal",
@@ -477,83 +405,6 @@ impl std::fmt::Display for InvalidValue {
 
 impl std::error::Error for InvalidValue {}
 
-macro_rules! validated_text {
-    ($name:ident as $sql:ty, $domain:literal, $validate:ident, $reason:literal) => {
-        #[derive(
-            Debug,
-            Clone,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = $sql)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn parse(text: impl Into<String>) -> Result<Self, InvalidValue> {
-                let text = text.into();
-                if !$validate(&text) {
-                    return Err(InvalidValue($reason));
-                }
-                Ok(Self(text))
-            }
-
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            #[must_use]
-            pub fn into_string(self) -> String {
-                self.0
-            }
-        }
-
-        impl std::ops::Deref for $name {
-            type Target = str;
-
-            fn deref(&self) -> &Self::Target {
-                &self.0
-            }
-        }
-
-        impl TryFrom<String> for $name {
-            type Error = InvalidValue;
-
-            fn try_from(text: String) -> Result<Self, Self::Error> {
-                Self::parse(text)
-            }
-        }
-
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-                    self.0.as_str(),
-                    &mut out.reborrow(),
-                )
-            }
-        }
-
-        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text: String = diesel::deserialize::FromSql::<
-                    diesel::sql_types::Text,
-                    diesel::pg::Pg,
-                >::from_sql(bytes)?;
-                Self::parse(text)
-                    .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
-            }
-        }
-    };
-}
-
 pub(crate) const fn is_label(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > LABEL_SIZE_MAX {
@@ -628,18 +479,20 @@ fn is_branch_pattern(text: &str) -> bool {
     true
 }
 
-validated_text!(
+crate::types::diesel_macros::parsed_text_domain!(
     SecretName as crate::schema::sql_types::SecretName,
-    "secret_name",
-    is_secret_name,
-    "must match ^[A-Z][A-Z0-9_]{0,63}$"
+    domain: "secret_name",
+    error: InvalidValue,
+    predicate: is_secret_name,
+    reason: "must match ^[A-Z][A-Z0-9_]{0,63}$"
 );
 
-validated_text!(
+crate::types::diesel_macros::parsed_text_domain!(
     BranchPattern as crate::schema::sql_types::BranchPattern,
-    "branch_pattern",
-    is_branch_pattern,
-    "must start with 'refs/heads/' or 'refs/tags/' and never 'refs/pull/'"
+    domain: "branch_pattern",
+    error: InvalidValue,
+    predicate: is_branch_pattern,
+    reason: "must start with 'refs/heads/' or 'refs/tags/' and never 'refs/pull/'"
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1201,6 +1054,17 @@ impl TrustPolicy {
     }
 
     #[must_use]
+    pub fn trusts(&self, actor: &crate::types::GithubActor) -> bool {
+        match self {
+            Self::TrustedAuthorsOnly { authors, .. } => authors
+                .as_slice()
+                .iter()
+                .any(|author| author.as_str().eq_ignore_ascii_case(actor.as_str())),
+            Self::AnyAuthor => false,
+        }
+    }
+
+    #[must_use]
     pub fn stored_authors(&self) -> Vec<Option<String>> {
         match self {
             Self::TrustedAuthorsOnly { authors, .. } => {
@@ -1309,6 +1173,11 @@ impl LostWorkers {
     #[must_use]
     pub fn as_slice(&self) -> &[crate::types::WorkerName] {
         &self.0
+    }
+
+    #[must_use]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.0.iter().map(|name| name.as_str().to_owned()).collect()
     }
 
     #[expect(

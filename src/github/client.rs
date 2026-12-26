@@ -1245,6 +1245,7 @@ impl Drop for AbortOnDrop {
 enum CheckRunLockKey {
     Job(i64),
     Run(i64),
+    MachineMinutes(i64),
 }
 
 impl From<features::github::CheckRunTarget> for CheckRunLockKey {
@@ -1252,6 +1253,9 @@ impl From<features::github::CheckRunTarget> for CheckRunLockKey {
         match target {
             features::github::CheckRunTarget::Job(job_id) => Self::Job(*job_id),
             features::github::CheckRunTarget::Run(run_id) => Self::Run(*run_id),
+            features::github::CheckRunTarget::MachineMinutes(run_id) => {
+                Self::MachineMinutes(*run_id)
+            },
         }
     }
 }

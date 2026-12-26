@@ -1,13 +1,20 @@
 import * as env from "$app/env/private";
 import {
   PAIRING_TTL_DEFAULT,
+  hasDeployLabel,
+  parseBudgetCoresMillicores,
+  parseBudgetMaxJobs,
+  parseBudgetMemoryFloorMib,
+  parseBudgetMemoryMib,
   parseCodeRule,
   parseLabelsInput,
   parseMachineName,
   parseMaxConcurrency,
   parsePairingTtlSeconds,
+  parseSchedulingMode,
   resolveWorkerServerUrlWithStatus,
   type CacheMachinesLoadState,
+  type WorkerBudgetView,
   type WorkerView,
 } from "$lib/machines";
 import {
@@ -81,6 +88,21 @@ function text(form: FormData, name: string): string {
   const value = form.get(name);
   return typeof value === "string" ? value : "";
 }
+
+function textOr(form: FormData, name: string, absent: string): string {
+  return form.has(name) ? text(form, name) : absent;
+}
+
+type UpdateFieldErrors = {
+  maxConcurrency?: string;
+  labels?: string;
+  codeRule?: string;
+  schedulingMode?: string;
+  budgetCoresMillicores?: string;
+  budgetMemoryMib?: string;
+  budgetMaxJobs?: string;
+  budgetMemoryFloorMib?: string;
+};
 
 function errorStatus(caught: unknown): number {
   const code = grpcCode(caught);
@@ -265,15 +287,34 @@ export const actions = {
     const rawWorkerId = text(form, "workerId");
     const rawMaxConcurrency = text(form, "maxConcurrency");
     const rawLabels = form.get("labels");
+    const originalSchedulingMode = text(form, "originalSchedulingMode") || "fixed";
+    const originalBudgetCoresMillicores = text(form, "originalBudgetCoresMillicores");
+    const originalBudgetMemoryMib = text(form, "originalBudgetMemoryMib");
+    const originalBudgetMaxJobs = text(form, "originalBudgetMaxJobs");
+    const originalBudgetMemoryFloorMib = text(form, "originalBudgetMemoryFloorMib");
+    const fallbackChecked = form.get("fallback") === "true";
+    const originalFallback = text(form, "originalFallback") === "true";
     const values = {
       maxConcurrency: rawMaxConcurrency,
       originalSlots: text(form, "originalSlots"),
-      originalLabels: text(form, "originalLabels"),
       labels: text(form, "labels"),
+      originalLabels: text(form, "originalLabels"),
       codeRule: text(form, "codeRule"),
       codeProjects: text(form, "codeProjects"),
       originalCodeRule: text(form, "originalCodeRule"),
       originalCodeProjects: text(form, "originalCodeProjects"),
+      schedulingMode: textOr(form, "schedulingMode", originalSchedulingMode),
+      originalSchedulingMode,
+      budgetCoresMillicores: textOr(form, "budgetCoresMillicores", originalBudgetCoresMillicores),
+      budgetMemoryMib: textOr(form, "budgetMemoryMib", originalBudgetMemoryMib),
+      budgetMaxJobs: textOr(form, "budgetMaxJobs", originalBudgetMaxJobs),
+      budgetMemoryFloorMib: textOr(form, "budgetMemoryFloorMib", originalBudgetMemoryFloorMib),
+      originalBudgetCoresMillicores,
+      originalBudgetMemoryMib,
+      originalBudgetMaxJobs,
+      originalBudgetMemoryFloorMib,
+      fallback: fallbackChecked,
+      originalFallback,
     };
 
     const workerId = parseId(rawWorkerId);
@@ -283,7 +324,7 @@ export const actions = {
         ok: false as const,
         workerId: rawWorkerId,
         problem: "Invalid worker id.",
-        fieldErrors: {} as { maxConcurrency?: string; labels?: string; codeRule?: string },
+        fieldErrors: {} as UpdateFieldErrors,
         values,
       });
     }
@@ -291,13 +332,57 @@ export const actions = {
     const parsedSlots = parseMaxConcurrency(rawMaxConcurrency);
     const parsedLabels = parseLabelsInput(rawLabels);
     const parsedRule = parseCodeRule(values.codeRule, form.get("codeProjects"));
-    if (!parsedSlots.ok || !parsedLabels.ok || !parsedRule.ok) {
-      const fieldErrors = {
-        maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,
-        labels: parsedLabels.ok ? undefined : parsedLabels.problem,
-        codeRule: parsedRule.ok ? undefined : parsedRule.problem,
-      };
-      const problem = "Check the worker settings below.";
+    const parsedMode = parseSchedulingMode(values.schedulingMode);
+    const fieldErrors: UpdateFieldErrors = {
+      maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,
+      labels: parsedLabels.ok ? undefined : parsedLabels.problem,
+      codeRule: parsedRule.ok ? undefined : parsedRule.problem,
+      schedulingMode: parsedMode.ok ? undefined : parsedMode.problem,
+    };
+
+    const wantsBudget = parsedMode.ok && parsedMode.value === "budget";
+    const hadBudget = originalBudgetCoresMillicores.trim().length > 0;
+    const hasBudget =
+      values.budgetCoresMillicores.trim().length > 0 ||
+      values.budgetMemoryMib.trim().length > 0 ||
+      values.budgetMaxJobs.trim().length > 0 ||
+      values.budgetMemoryFloorMib.trim().length > 0;
+    const budgetChanged =
+      values.budgetCoresMillicores.trim() !== originalBudgetCoresMillicores.trim() ||
+      values.budgetMemoryMib.trim() !== originalBudgetMemoryMib.trim() ||
+      values.budgetMaxJobs.trim() !== originalBudgetMaxJobs.trim() ||
+      values.budgetMemoryFloorMib.trim() !== originalBudgetMemoryFloorMib.trim();
+
+    let budget: WorkerBudgetView | undefined;
+    if (parsedLabels.ok && hasDeployLabel(parsedLabels.value)) {
+      if (wantsBudget) {
+        fieldErrors.schedulingMode = "Deploy workers cannot use budget leasing.";
+      } else if (hasBudget) {
+        fieldErrors.schedulingMode = "Deploy workers cannot keep a saved budget. Clear it first.";
+      }
+    } else if (budgetChanged || (wantsBudget && !hadBudget)) {
+      const cores = parseBudgetCoresMillicores(values.budgetCoresMillicores);
+      const memory = parseBudgetMemoryMib(values.budgetMemoryMib);
+      const maxJobs = parseBudgetMaxJobs(values.budgetMaxJobs);
+      const memoryFloor = parseBudgetMemoryFloorMib(values.budgetMemoryFloorMib);
+      if (cores.ok && memory.ok && maxJobs.ok && memoryFloor.ok) {
+        budget = {
+          coresMillicores: cores.value,
+          memoryMib: memory.value,
+          maxJobs: maxJobs.value,
+          memoryFloorMib: memoryFloor.value,
+        };
+      } else {
+        fieldErrors.budgetCoresMillicores = cores.ok ? undefined : cores.problem;
+        fieldErrors.budgetMemoryMib = memory.ok ? undefined : memory.problem;
+        fieldErrors.budgetMaxJobs = maxJobs.ok ? undefined : maxJobs.problem;
+        fieldErrors.budgetMemoryFloorMib = memoryFloor.ok ? undefined : memoryFloor.problem;
+      }
+    }
+
+    const hasFieldErrors = Object.values(fieldErrors).some((problem) => problem !== undefined);
+    if (!parsedSlots.ok || !parsedLabels.ok || !parsedRule.ok || !parsedMode.ok || hasFieldErrors) {
+      const problem = fieldErrors.schedulingMode ?? "Check the worker settings below.";
       return fail(400, {
         action: "update" as const,
         ok: false as const,
@@ -319,7 +404,17 @@ export const actions = {
         values.originalCodeRule === parsedRule.value.kind &&
         values.originalCodeProjects === parsedRule.value.projects.join(", ");
       const codeRule = keepsRule ? undefined : parsedRule.value;
-      const updated = await updateWorker({ workerId, maxConcurrency, labels, codeRule });
+      const modeChanged = parsedMode.value !== originalSchedulingMode;
+      const fallback = fallbackChecked === originalFallback ? undefined : fallbackChecked;
+      const updated = await updateWorker({
+        workerId,
+        maxConcurrency,
+        labels,
+        codeRule,
+        budgetLeasing: modeChanged ? wantsBudget : undefined,
+        budget,
+        fallback,
+      });
       return { action: "update" as const, ok: true as const, worker: workerView(updated) };
     } catch (caught) {
       console.error("UpdateWorker (update) failed:", caught);
@@ -328,35 +423,35 @@ export const actions = {
         ok: false as const,
         workerId: rawWorkerId,
         problem: grpcProblem(caught),
-        fieldErrors: {} as { maxConcurrency?: string; labels?: string; codeRule?: string },
+        fieldErrors: {} as UpdateFieldErrors,
         values,
       });
     }
   },
 
-  fixedSlots: async ({ request }) => {
+  clearBudget: async ({ request }) => {
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const workerId = parseId(rawWorkerId);
     if (workerId === null) {
       return fail(400, {
-        action: "fixedSlots" as const,
+        action: "clearBudget" as const,
         ok: false as const,
         workerId: rawWorkerId,
         problem: "Invalid worker id.",
       });
     }
     try {
-      const updated = await updateWorker({ workerId, budgetLeasing: false });
+      const updated = await updateWorker({ workerId, clearBudget: true });
       return {
-        action: "fixedSlots" as const,
+        action: "clearBudget" as const,
         ok: true as const,
         worker: workerView(updated),
       };
     } catch (caught) {
-      console.error("UpdateWorker (fixedSlots) failed:", caught);
+      console.error("UpdateWorker (clearBudget) failed:", caught);
       return fail(errorStatus(caught), {
-        action: "fixedSlots" as const,
+        action: "clearBudget" as const,
         ok: false as const,
         workerId: rawWorkerId,
         problem: grpcProblem(caught),

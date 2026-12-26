@@ -278,6 +278,10 @@ pub mod sql_types {
     pub struct GitRefName;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "git_tree"))]
+    pub struct GitTree;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "github_actor"))]
     pub struct GithubActor;
 
@@ -1875,6 +1879,7 @@ diesel::table! {
     use super::sql_types::PositiveInteger;
     use super::sql_types::NonEmptyText;
     use super::sql_types::JobFailureCause;
+    use super::sql_types::Sha256;
 
     jobs (id) {
         id -> Int8,
@@ -1923,6 +1928,8 @@ diesel::table! {
         automatic_retries -> Nullable<PositiveSmallint>,
         avoid_worker_id -> Nullable<Int8>,
         avoid_worker_until -> Nullable<Timestamptz>,
+        reuse_key -> Nullable<Sha256>,
+        reused_from_run_id -> Nullable<Int8>,
         matrix_group -> Nullable<JobName>,
         matrix_fail_fast -> Nullable<Bool>,
         matrix_max_parallel -> Nullable<PositiveSmallint>,
@@ -2470,6 +2477,7 @@ diesel::table! {
         config_sync_error_at -> Nullable<Timestamptz>,
         hold_bot_pull_requests -> Nullable<Tautology>,
         raise_pull_requests -> Nullable<Tautology>,
+        ignore_pull_request_results -> Nullable<Tautology>,
     }
 }
 
@@ -2492,6 +2500,16 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveBigint;
+
+    run_machine_minutes_checks (run_id) {
+        run_id -> Int8,
+        github_check_run_id -> PositiveBigint,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::RunTriggerEvent;
     use super::sql_types::GitRefName;
@@ -2506,6 +2524,7 @@ diesel::table! {
     use super::sql_types::Tautology;
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::NonEmptyText;
+    use super::sql_types::GitTree;
 
     runs (id) {
         id -> Int8,
@@ -2540,6 +2559,7 @@ diesel::table! {
         ci_schedule_name -> Nullable<NonEmptyText>,
         ci_schedule_cron -> Nullable<NonEmptyText>,
         annotations_version -> NonNegativeBigint,
+        head_tree -> Nullable<GitTree>,
     }
 }
 
@@ -3156,6 +3176,7 @@ diesel::joinable!(project_pull_request_syncs -> projects (project_id));
 diesel::joinable!(project_pull_requests -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(run_annotations -> jobs (job_id));
+diesel::joinable!(run_machine_minutes_checks -> runs (run_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(schedules -> projects (project_id));
 diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));

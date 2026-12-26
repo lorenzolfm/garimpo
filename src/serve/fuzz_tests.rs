@@ -856,6 +856,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                     matrix_group: None,
                     matrix_fail_fast: None,
                     matrix_max_parallel: None,
+                    reuse_key: None,
                 },
                 crate::proto::NewJobInput {
                     name: "ci-priority-2".to_owned(),
@@ -872,6 +873,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                     matrix_group: None,
                     matrix_fail_fast: None,
                     matrix_max_parallel: None,
+                    reuse_key: None,
                 },
             ],
         })
@@ -1034,6 +1036,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                 matrix_group: None,
                 matrix_fail_fast: None,
                 matrix_max_parallel: None,
+                reuse_key: None,
             }],
         })
         .await

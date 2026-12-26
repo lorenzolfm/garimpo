@@ -619,6 +619,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
                 spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                 max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
                 matrix: None,
+                reuse_key: None,
             }],
         },
     )
@@ -956,6 +957,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
             matrix: None,
+            reuse_key: None,
         }
     };
     let created = features::ci_runs::trigger_run(

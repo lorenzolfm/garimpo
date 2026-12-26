@@ -468,7 +468,8 @@ function fixView(fix: InboxFix): FixView {
       : null,
     rows: fix.rows.map((row) => ({
       check: checkView(row.check),
-      before: row.before ? readingView(row.before) : null,
+      atStart: row.atStart ? readingView(row.atStart) : null,
+      beforeDeploy: row.beforeDeploy ? readingView(row.beforeDeploy) : null,
       readings: row.readings.map(readingView),
       verdict: row.verdict === FixVerdict.UNSPECIFIED ? null : nameOf(VERDICTS, row.verdict),
     })),

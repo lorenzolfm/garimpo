@@ -21,7 +21,11 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   }
   try {
     const found = await getProjectLoops(token, params.slug);
-    return { ...found, chosen: chosenTemplate(found.templates, url.searchParams) };
+    return {
+      ...found,
+      chosen: chosenTemplate(found.templates, url.searchParams),
+      isChoosing: url.searchParams.has("template"),
+    };
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);

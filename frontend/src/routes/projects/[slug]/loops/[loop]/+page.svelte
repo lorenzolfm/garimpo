@@ -10,7 +10,14 @@
     SectionHeading,
     StatusBadge,
     SurfaceCard,
+    TabList,
   } from "$lib/components/ui";
+  import {
+    buildSuggestionTabs,
+    defaultSuggestionTab,
+    visibleSuggestionsForTab,
+    type SuggestionTab,
+  } from "$lib/components/loops/loop-ui";
   import { analysisStateBadge, failureText, rejectionText } from "$lib/analyses";
   import {
     LOOP_CADENCES,
@@ -29,11 +36,19 @@
   const REFRESH_EVERY_MS = 10_000;
 
   let { data, form, params }: PageProps = $props();
+  const tabUid = $props.id();
   let asking = $state(false);
+  let pausing = $state(false);
+  let picked = $state<{ loopId: string; tab: SuggestionTab } | null>(null);
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
   const loop = $derived(data.loop);
   const board = $derived(boardOf(data.suggestions));
+  const suggestionTabs = $derived(buildSuggestionTabs(board));
+  const activeTab = $derived(
+    picked?.loopId === loop.publicId ? picked.tab : defaultSuggestionTab(board),
+  );
+  const activeSuggestions = $derived(visibleSuggestionsForTab(board, activeTab));
   const blocker = $derived(runBlocker(loop));
   const isRunning = $derived(isRunOpen(loop.lastRun));
 
@@ -64,7 +79,12 @@
     >
     <div class="flex flex-wrap items-start justify-between gap-4">
       <div class="min-w-0 max-w-3xl flex-[1_1_20rem] space-y-2">
-        <h2 id="loop-name" class="text-xl font-semibold wrap-anywhere">{loop.settings.name}</h2>
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h2 id="loop-name" class="text-xl font-semibold wrap-anywhere">{loop.settings.name}</h2>
+          {#if loop.paused}
+            <StatusBadge tone="neutral" label="Paused" size="sm" live={false} />
+          {/if}
+        </div>
         <p class="whitespace-pre-wrap text-fg-secondary wrap-anywhere">{loop.settings.objective}</p>
         <p class="text-xs text-fg-secondary">
           {labelOf(LOOP_CADENCES, loop.settings.cadence)} · Last 7 days: {usageText(loop)}
@@ -95,6 +115,25 @@
       <div class="flex flex-wrap gap-2">
         <form
           method="POST"
+          action="?/pause"
+          use:enhance={() => {
+            pausing = true;
+            return async ({ update }) => {
+              try {
+                await update();
+              } finally {
+                pausing = false;
+              }
+            };
+          }}
+        >
+          <HiddenInput name="paused" value={loop.paused ? "false" : "true"} />
+          <Button type="submit" variant="secondary" disabled={pausing}>
+            {pausing ? (loop.paused ? "Resuming…" : "Pausing…") : loop.paused ? "Resume" : "Pause"}
+          </Button>
+        </form>
+        <form
+          method="POST"
           action="?/run"
           use:enhance={() => {
             asking = true;
@@ -114,10 +153,6 @@
           >
             {asking ? "Asking…" : "Run now"}
           </Button>
-        </form>
-        <form method="POST" action="?/pause" use:enhance>
-          <HiddenInput name="paused" value={loop.paused ? "false" : "true"} />
-          <Button type="submit" variant="secondary">{loop.paused ? "Resume" : "Pause"}</Button>
         </form>
       </div>
     </div>
@@ -139,43 +174,57 @@
         {/if}
       </p>
     {:else}
-      <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-        {#each board as column (column.id)}
-          <section aria-labelledby={`column-${column.id}`} class="min-w-0 space-y-3">
-            <h3 id={`column-${column.id}`} class="flex gap-2 text-sm font-semibold">
-              {column.label}
-              <span class="font-mono text-fg-secondary">{column.suggestions.length}</span>
-            </h3>
-            {#if column.suggestions.length === 0}
-              <p
-                class="rounded-control border border-dashed border-border-default px-3 py-4 text-xs
-                       text-fg-secondary"
-              >
-                {column.empty}
-              </p>
-            {:else}
-              <ul class="space-y-3">
-                {#each column.suggestions as suggestion (suggestion.publicId)}
-                  {@const badge = suggestionBadge(suggestion.state)}
-                  <li>
-                    <a
-                      href={`/inbox/suggestion/${suggestion.publicId}`}
-                      class="surface-card block space-y-2 rounded-control border
-                             border-border-subtle p-4 transition-colors hover:border-border-strong"
+      <div class="space-y-4">
+        <TabList
+          label="Filter suggestions by status"
+          items={suggestionTabs}
+          value={activeTab}
+          onchange={(next) => {
+            picked = { loopId: loop.publicId, tab: next };
+          }}
+          tabIdPrefix={`${tabUid}-tab`}
+          panelIdPrefix={`${tabUid}-panel`}
+        />
+        <div
+          role="tabpanel"
+          id={`${tabUid}-panel-${activeTab}`}
+          aria-labelledby={`${tabUid}-tab-${activeTab}`}
+        >
+          {#if activeSuggestions.suggestions.length === 0}
+            <p
+              class="rounded-control border border-dashed border-border-default px-4 py-6 text-sm
+                     text-fg-secondary"
+            >
+              {activeSuggestions.emptyMessage}
+            </p>
+          {:else}
+            <ul
+              class="divide-y divide-border-subtle overflow-hidden rounded-card border
+                     border-border-subtle bg-surface-subtle/40"
+            >
+              {#each activeSuggestions.suggestions as suggestion (suggestion.publicId)}
+                {@const badge = suggestionBadge(suggestion.state)}
+                <li>
+                  <a
+                    href={`/inbox/suggestion/${suggestion.publicId}`}
+                    class="flex flex-col justify-between gap-2 px-5 py-4 transition-colors
+                           hover:bg-surface-elevated/60 sm:flex-row sm:items-center sm:gap-4"
+                  >
+                    <span class="min-w-0 text-sm font-medium text-fg-primary wrap-anywhere">
+                      {suggestion.title}
+                    </span>
+                    <span
+                      class="flex shrink-0 flex-wrap items-center gap-3 text-xs text-fg-secondary"
                     >
-                      <span class="block text-sm font-medium wrap-anywhere">{suggestion.title}</span
-                      >
-                      <span class="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
-                        <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
-                        <span>{impactText(suggestion.impact)}</span>
-                      </span>
-                    </a>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
-          </section>
-        {/each}
+                      <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
+                      <span class="sm:w-28 sm:text-right">{impactText(suggestion.impact)}</span>
+                    </span>
+                  </a>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
       </div>
     {/if}
   </section>

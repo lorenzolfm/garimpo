@@ -10,13 +10,15 @@ const FILE_BYTES_MAX: u64 = 1024 * 1024 * 1024;
 const NAR_BYTES_MAX: u64 = 8 * 1024 * 1024 * 1024;
 const STORE_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 const STORE_OUTPUT_BYTES_MAX: usize = 1024 * 1024;
-const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 const DOWNLOAD_TRIES_MAX: u32 = 4;
 const DOWNLOAD_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const SHARE_ARCHIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 const ARCHIVE_TRY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 pub(crate) const STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 const STORE_HASH_BYTES: usize = 20;
+const DOWNLOAD_CONCURRENCY: std::num::NonZeroUsize = std::num::NonZeroUsize::new(8).unwrap();
+const KEEP_CONCURRENCY: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
 
 const _: () = assert!(INPUTS_MAX <= crate::cache_push::CACHE_PUSH_ROOT_PATHS_MAX);
 const _: () = assert!(FILE_BYTES_MAX <= NAR_BYTES_MAX);
@@ -414,36 +416,39 @@ impl<S: NarSource> Prefetch<'_, S> {
         tokio::fs::create_dir_all(cache.join("nar")).await?;
         tokio::fs::write(cache.join("nix-cache-info"), "StoreDir: /nix/store\n").await?;
         let deadline = tokio::time::Instant::now() + self.stage_timeout;
-        for input in absent {
-            let hash = store_hash(&input.store_path);
-            let file = format!("nar/{hash}.nar.zst");
-            let target = cache.join(&file);
-            let fetch = self.nars.fetch(&input.store_path, &target);
-            let Ok(fetched) = tokio::time::timeout_at(deadline, fetch).await else {
+        let mut pool = BoundedPool::new(absent, DOWNLOAD_CONCURRENCY, async |input| {
+            let target = cache.join(nar_file(input));
+            (input, self.nars.fetch(&input.store_path, &target).await)
+        });
+        let gave_up = loop {
+            let Ok(next) = tokio::time::timeout_at(deadline, pool.next()).await else {
                 let limit = crate::job::backoff_text(self.stage_timeout);
-                logs.system(&format!("garimpo did not send every flake input within {limit}"))
-                    .await;
-                break;
+                break Some(format!("garimpo did not send every flake input within {limit}"));
             };
+            let Some((input, fetched)) = next else { break None };
             match fetched {
                 Ok(nar_size) => {
-                    let info = narinfo(input, &file, nar_size);
-                    tokio::fs::write(cache.join(format!("{hash}.narinfo")), info).await?;
+                    let info = narinfo(input, &nar_file(input), nar_size);
+                    tokio::fs::write(cache.join(narinfo_file(input)), info).await?;
                 },
                 Err(status) if status.code() == tonic::Code::NotFound => {},
                 Err(status) => {
-                    logs.system(&format!(
+                    let line = format!(
                         "garimpo could not send flake input {}: {} ({:?})",
                         input.store_path,
                         status.message(),
                         status.code()
-                    ))
-                    .await;
+                    );
                     if !concerns_one_input(status.code()) {
-                        break;
+                        break Some(line);
                     }
+                    logs.system(&line).await;
                 },
             }
+        };
+        drop(pool);
+        if let Some(line) = gave_up {
+            logs.system(&line).await;
         }
         Ok(cache)
     }
@@ -472,26 +477,22 @@ impl<S: NarSource> Prefetch<'_, S> {
             }
         }
         let deadline = tokio::time::Instant::now() + self.stage_timeout;
-        let mut left = Vec::new();
-        for input in inputs {
+        let obtainable = inputs.iter().filter(|input| match origin {
+            Origin::Garimpo(cache) => cache.join(narinfo_file(input)).is_file(),
+            Origin::Store | Origin::BinaryCaches => true,
+        });
+        let mut pool = BoundedPool::new(obtainable, KEEP_CONCURRENCY, async |input| {
             let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if time_left.is_zero() {
-                left.push(input.clone());
-                continue;
+                return None;
             }
-            let hash = store_hash(&input.store_path);
-            if let Origin::Garimpo(cache) = origin
-                && !cache.join(format!("{hash}.narinfo")).is_file()
-            {
-                left.push(input.clone());
-                continue;
-            }
+            let path = &input.store_path;
             let mut args = options.clone();
             args.extend([
                 "--add-root".to_owned(),
-                roots.join(hash).to_string_lossy().into_owned(),
+                roots.join(store_hash(path)).to_string_lossy().into_owned(),
                 "--realise".to_owned(),
-                input.store_path.clone(),
+                path.clone(),
             ]);
             let ran = crate::cache_push::run_nix_capture(
                 &program,
@@ -504,19 +505,22 @@ impl<S: NarSource> Prefetch<'_, S> {
             )
             .await;
             match ran {
-                Ok((status, ..)) if status.success() => {},
+                Ok((status, ..)) if status.success() => Some(input),
                 Ok((status, _, stderr)) => {
-                    let path = &input.store_path;
                     tracing::debug!(path, ?origin, %status, stderr, "Nix got no flake input");
-                    left.push(input.clone());
+                    None
                 },
                 Err(error) => {
-                    tracing::warn!(path = input.store_path, %error, "could not keep a flake input");
-                    left.push(input.clone());
+                    tracing::warn!(path, %error, "could not keep a flake input");
+                    None
                 },
             }
+        });
+        let mut kept = std::collections::BTreeSet::new();
+        while let Some(realised) = pool.next().await {
+            kept.extend(realised);
         }
-        left
+        inputs.iter().filter(|input| !kept.contains(input)).cloned().collect()
     }
 
     async fn archive(
@@ -575,9 +579,61 @@ impl<S: NarSource> Prefetch<'_, S> {
     }
 }
 
+struct BoundedPool<I, F, Make> {
+    items: I,
+    make: Make,
+    in_flight: Vec<std::pin::Pin<Box<F>>>,
+    in_flight_max: std::num::NonZeroUsize,
+}
+
+impl<I, F, Make> BoundedPool<I, F, Make>
+where
+    I: Iterator,
+    F: std::future::Future,
+    Make: FnMut(I::Item) -> F,
+{
+    fn new(
+        items: impl IntoIterator<IntoIter = I>,
+        in_flight_max: std::num::NonZeroUsize,
+        make: Make,
+    ) -> Self {
+        let in_flight = Vec::with_capacity(in_flight_max.get());
+        Self { items: items.into_iter(), make, in_flight, in_flight_max }
+    }
+
+    async fn next(&mut self) -> Option<F::Output> {
+        while self.in_flight.len() < self.in_flight_max.get()
+            && let Some(item) = self.items.next()
+        {
+            self.in_flight.push(Box::pin((self.make)(item)));
+        }
+        if self.in_flight.is_empty() {
+            return None;
+        }
+        std::future::poll_fn(|cx| {
+            for index in 0..self.in_flight.len() {
+                if let std::task::Poll::Ready(output) = self.in_flight[index].as_mut().poll(cx) {
+                    drop(self.in_flight.swap_remove(index));
+                    return std::task::Poll::Ready(Some(output));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+}
+
 fn store_hash(store_path: &str) -> &str {
     let name = store_path.strip_prefix("/nix/store/").unwrap_or(store_path);
     name.split_once('-').map_or(name, |(hash, _)| hash)
+}
+
+fn nar_file(input: &LockedInput) -> String {
+    format!("nar/{}.nar.zst", store_hash(&input.store_path))
+}
+
+fn narinfo_file(input: &LockedInput) -> String {
+    format!("{}.narinfo", store_hash(&input.store_path))
 }
 
 fn narinfo(input: &LockedInput, file: &str, nar_size: u64) -> String {
@@ -836,5 +892,236 @@ fi
         assert_eq!((counts.in_store, counts.missing), (1, 1));
         assert!(log.contains("the network was used"), "{log}");
         assert!(log.contains("1 not fetched"), "{log}");
+    }
+
+    fn synthetic_inputs(count: usize) -> Vec<crate::flake_inputs::LockedInput> {
+        let mut inputs: Vec<crate::flake_inputs::LockedInput> = (0..count)
+            .map(|index| {
+                let mut nar_sha256 = [0_u8; 32];
+                let bytes = u64::try_from(index).unwrap().to_le_bytes();
+                nar_sha256[..8].copy_from_slice(&bytes);
+                crate::flake_inputs::LockedInput {
+                    store_path: crate::flake_inputs::source_store_path(&nar_sha256),
+                    nar_sha256,
+                }
+            })
+            .collect();
+        inputs.sort();
+        inputs
+    }
+
+    #[derive(Default)]
+    struct SlowNars {
+        plans: std::collections::BTreeMap<String, (std::time::Duration, Option<tonic::Code>)>,
+        started: std::sync::atomic::AtomicUsize,
+        in_flight: std::sync::atomic::AtomicUsize,
+        in_flight_peak: std::sync::atomic::AtomicUsize,
+    }
+
+    struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::flake_inputs::NarSource for SlowNars {
+        async fn fetch(
+            &self,
+            store_path: &str,
+            target: &std::path::Path,
+        ) -> Result<u64, tonic::Status> {
+            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let active = self.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let _in_flight = InFlight(&self.in_flight);
+            self.in_flight_peak.fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            let (delay, refusal) = self.plans[store_path];
+            tokio::time::sleep(delay).await;
+            if let Some(code) = refusal {
+                return Err(tonic::Status::new(code, "refused"));
+            }
+            tokio::fs::write(target, store_path).await?;
+            Ok(u64::try_from(store_path.len()).unwrap())
+        }
+    }
+
+    struct Downloaded {
+        nars: SlowNars,
+        sent: Vec<crate::flake_inputs::LockedInput>,
+        log: String,
+        elapsed: std::time::Duration,
+    }
+
+    async fn download_slowly(
+        inputs: &[crate::flake_inputs::LockedInput],
+        stage_timeout: std::time::Duration,
+        plan: impl Fn(usize) -> (std::time::Duration, Option<tonic::Code>),
+    ) -> Downloaded {
+        let temp = crate::nix::TempDirGuard::create("garimpo-flake-downloads").unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let plans = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| (input.store_path.clone(), plan(index)))
+            .collect();
+        let prefetch = crate::flake_inputs::Prefetch {
+            nars: SlowNars { plans, ..SlowNars::default() },
+            nix_binary: "nix",
+            source: temp.path(),
+            scratch: temp.path(),
+            env: &[],
+            stage_timeout,
+            shutdown: &shutdown,
+        };
+        let (logs, mut receiver) = crate::upload::channel();
+        let started_at = tokio::time::Instant::now();
+        let cache = prefetch.download(inputs, &logs).await.unwrap();
+        let elapsed = started_at.elapsed();
+        drop(logs);
+        let mut log = Vec::new();
+        while let Some((_, bytes, _)) = receiver.recv().await {
+            log.extend_from_slice(&bytes);
+        }
+        let sent = inputs
+            .iter()
+            .filter(|input| cache.join(crate::flake_inputs::narinfo_file(input)).is_file())
+            .cloned()
+            .collect();
+        Downloaded { nars: prefetch.nars, sent, log: String::from_utf8(log).unwrap(), elapsed }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downloads_overlap_up_to_their_limit() {
+        const DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+        let in_flight_max = crate::flake_inputs::DOWNLOAD_CONCURRENCY.get();
+        let inputs = synthetic_inputs(in_flight_max * 2);
+        let mut downloaded =
+            download_slowly(&inputs, crate::flake_inputs::STAGE_TIMEOUT, |_| (DELAY, None)).await;
+        assert_eq!(*downloaded.nars.in_flight_peak.get_mut(), in_flight_max);
+        assert_eq!(*downloaded.nars.started.get_mut(), inputs.len());
+        assert_eq!(downloaded.sent, inputs);
+        assert_eq!(downloaded.log, "");
+        assert!(downloaded.elapsed >= DELAY * 2, "{:?}", downloaded.elapsed);
+        assert!(downloaded.elapsed < DELAY * 3, "{:?}", downloaded.elapsed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downloads_end_with_the_stage_and_keep_what_was_sent() {
+        let stage_timeout = std::time::Duration::from_secs(10);
+        let inputs = synthetic_inputs(crate::flake_inputs::DOWNLOAD_CONCURRENCY.get() * 2);
+        let mut downloaded = download_slowly(&inputs, stage_timeout, |index| {
+            (if index < 2 { stage_timeout / 10 } else { stage_timeout * 2 }, None)
+        })
+        .await;
+        assert_eq!(*downloaded.nars.in_flight.get_mut(), 0);
+        assert_eq!(downloaded.sent, inputs[..2]);
+        let log = downloaded.log;
+        assert_eq!(log.matches("did not send every flake input within").count(), 1, "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(downloaded.elapsed >= stage_timeout, "{:?}", downloaded.elapsed);
+        assert!(downloaded.elapsed < stage_timeout * 2, "{:?}", downloaded.elapsed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_of_the_whole_deploy_ends_the_downloads_in_flight() {
+        const DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+        let in_flight_max = crate::flake_inputs::DOWNLOAD_CONCURRENCY.get();
+        let inputs = synthetic_inputs(in_flight_max * 2);
+        let mut downloaded =
+            download_slowly(&inputs, crate::flake_inputs::STAGE_TIMEOUT, |index| {
+                if index == 0 {
+                    (DELAY, Some(tonic::Code::PermissionDenied))
+                } else {
+                    (DELAY * 10, None)
+                }
+            })
+            .await;
+        assert_eq!(*downloaded.nars.started.get_mut(), in_flight_max);
+        assert_eq!(*downloaded.nars.in_flight.get_mut(), 0);
+        assert_eq!(downloaded.sent, []);
+        let log = downloaded.log;
+        assert!(log.contains(&format!("send flake input {}", inputs[0].store_path)), "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(downloaded.elapsed < DELAY * 2, "{:?}", downloaded.elapsed);
+    }
+
+    const WAITING_NIX_STORE: &str = r#"#!/bin/sh
+set -eu
+state="$(dirname "$0")"
+while [ "$1" != "--add-root" ]; do
+  shift
+done
+root="$2"
+path="$4"
+name="${path#/nix/store/}"
+: > "$state/active/$name"
+trap 'rm -f "$state/active/$name"' EXIT
+ls "$state/active" | wc -l >> "$state/active-counts"
+: > "$state/started/$name"
+wanted="$(cat "$state/started-before-exit")"
+if [ "$path" = "$(cat "$state/slowest")" ]; then
+  wanted=$((wanted + 1))
+fi
+tries=0
+while [ "$(ls "$state/started" | wc -l)" -lt "$wanted" ]; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 1000 ]
+  sleep 0.01
+done
+grep -qxF "$path" "$state/valid"
+: > "$root"
+"#;
+
+    #[tokio::test]
+    async fn realisations_overlap_up_to_their_limit_and_leave_the_rest_in_order() {
+        let in_flight_max = crate::flake_inputs::KEEP_CONCURRENCY.get();
+        let inputs = synthetic_inputs(in_flight_max * 2);
+        let (refused, valid) = inputs.split_at(in_flight_max);
+        let temp = crate::nix::TempDirGuard::create("garimpo-flake-realise").unwrap();
+        let root = temp.path();
+        let scratch = root.join("scratch");
+        for directory in ["scratch", "active", "started"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        let valid_paths: String =
+            valid.iter().flat_map(|input| [input.store_path.as_str(), "\n"]).collect();
+        std::fs::write(root.join("valid"), valid_paths).unwrap();
+        std::fs::write(root.join("slowest"), &inputs[0].store_path).unwrap();
+        std::fs::write(root.join("started-before-exit"), in_flight_max.to_string()).unwrap();
+        std::fs::write(root.join("nix-store"), WAITING_NIX_STORE).unwrap();
+        std::fs::set_permissions(root.join("nix-store"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let path = crate::secrets::WorkerRuntimeEnv::from_host_minimal().path;
+        let nix_binary = root.join("nix").to_string_lossy().into_owned();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let prefetch = crate::flake_inputs::Prefetch {
+            nars: FakeNars(std::collections::BTreeMap::new()),
+            nix_binary: &nix_binary,
+            source: root,
+            scratch: &scratch,
+            env: &[("PATH".to_owned(), path)],
+            stage_timeout: crate::flake_inputs::STAGE_TIMEOUT,
+            shutdown: &shutdown,
+        };
+
+        let left = prefetch.keep(&inputs, crate::flake_inputs::Origin::BinaryCaches).await;
+        assert_eq!(left, refused);
+        let counts = std::fs::read_to_string(root.join("active-counts")).unwrap();
+        let counts: Vec<usize> = counts.lines().map(|line| line.trim().parse().unwrap()).collect();
+        assert_eq!(counts.len(), inputs.len());
+        assert_eq!(counts.into_iter().max(), Some(in_flight_max));
+        let kept = std::fs::read_dir(scratch.join("flake-input-roots")).unwrap().count();
+        assert_eq!(kept, valid.len());
+
+        let cache = root.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let (sent, not_sent) = valid.split_at(1);
+        std::fs::write(cache.join(crate::flake_inputs::narinfo_file(&sent[0])), "").unwrap();
+        std::fs::remove_file(root.join("active-counts")).unwrap();
+        let left = prefetch.keep(valid, crate::flake_inputs::Origin::Garimpo(&cache)).await;
+        assert_eq!(left, not_sent);
+        let counts = std::fs::read_to_string(root.join("active-counts")).unwrap();
+        assert_eq!(counts.lines().count(), 1, "Nix is asked only for what garimpo sent");
     }
 }

@@ -154,6 +154,7 @@ impl Server {
                     matrix_group: None,
                     matrix_fail_fast: None,
                     matrix_max_parallel: None,
+                    reuse_key: None,
                 }],
             })
             .await?;

@@ -787,9 +787,10 @@ message FixReading {
 
 message FixRow {
   FixCheck check = 1;
-  optional FixReading before = 2;
+  optional FixReading at_start = 2;
   repeated FixReading readings = 3;
   FixVerdict verdict = 4;
+  optional FixReading before_deploy = 5;
 }
 
 message FixTried {

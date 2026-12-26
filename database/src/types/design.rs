@@ -4,7 +4,7 @@ pub const PERMILLE: i16 = 1_000;
 
 const WEBP_HEADER_BYTES: usize = 12;
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub DesignViewport as crate::schema::sql_types::DesignViewport, "design_viewport" {
         Desktop => "desktop",
         Mobile => "mobile",
@@ -21,7 +21,7 @@ fn check_design_code(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     DesignCode as "design_code" over DesignCode,
     check: check_design_code
 );

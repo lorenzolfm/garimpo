@@ -530,6 +530,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
         matrix_group: None,
         matrix_fail_fast: None,
         matrix_max_parallel: None,
+        reuse_key: None,
     };
 
     control

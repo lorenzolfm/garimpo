@@ -319,6 +319,7 @@ async fn execute_trigger(
             matrix_group: None,
             matrix_fail_fast: None,
             matrix_max_parallel: None,
+            reuse_key: None,
         }],
     };
 
@@ -396,6 +397,7 @@ fn parse_jobs_file(path: &std::path::Path) -> Result<Vec<crate::proto::NewJobInp
             matrix_group: None,
             matrix_fail_fast: None,
             matrix_max_parallel: None,
+            reuse_key: None,
         });
     }
     Ok(jobs)

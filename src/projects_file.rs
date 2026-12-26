@@ -1071,6 +1071,7 @@ mode = \"shadow\"
                 spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                 max_attempts: database::types::ci::MaxAttempts::DEFAULT,
                 matrix: None,
+                reuse_key: None,
             }],
         };
         let created = database::within(

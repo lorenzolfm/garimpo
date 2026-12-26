@@ -159,7 +159,15 @@ async fn a_failed_fix_takes_a_comment_but_no_reopening_while_its_finding_is_unde
     let insight: database::types::InsightId = copy.id.parse::<i64>().unwrap().try_into().unwrap();
     let id = features::inbox::item::ItemId::Insight(insight);
     let pool = &watched.harness.pool;
-    let plan = sentinel::check::Plan::new(Vec::new(), sentinel::check::Deploy::Merge);
+    let problem = sentinel::check::Proposal {
+        title: "Pods".to_owned(),
+        source: sentinel::check::Source::Metrics,
+        query: "up".to_owned(),
+        comparison: sentinel::config::Comparison::Above,
+        threshold: 0.0,
+    };
+    let checks = vec![problem.into_check(15)];
+    let plan = sentinel::check::Plan::new(checks, sentinel::check::Deploy::Merge);
     let opening = features::fixes::acts::open(pool, id.clone(), &plan, None, None);
     let watched_from_now = database::within(database::Budget::of(1), opening).await.unwrap();
     assert_eq!(watched_from_now, features::fixes::acts::OpenOutcome::Opened);

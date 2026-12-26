@@ -125,9 +125,13 @@ pub struct JobRow {
     pub spec_json: serde_json::Value,
     pub state: crate::types::JobState,
     pub replaced_by_run_id: Option<crate::types::RunId>,
+    pub reused_from_run_id: Option<crate::types::RunId>,
     pub condition_skipped: Option<crate::types::Tautology>,
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::PositiveSmallint,
+    pub retry_at: Option<time::OffsetDateTime>,
+    pub lost_on_workers: Option<crate::types::ci::LostWorkers>,
+    pub lost_lease_terminal: Option<crate::types::Tautology>,
     pub worker_id: Option<crate::types::WorkerId>,
     pub placement: Option<crate::types::NonEmptyText>,
     pub lease_id: crate::types::NonNegativeBigint,
@@ -158,6 +162,12 @@ impl JobRow {
         ))
     }
 
+    #[must_use]
+    pub fn ended_by_lost_lease(&self) -> bool {
+        self.state == crate::types::JobState::WorkerLost
+            && (self.lost_lease_terminal.is_some() || self.summary_markdown.is_none())
+    }
+
     pub fn to_wait_target(
         &self,
     ) -> Result<Option<crate::queries::ci_runs::JobWaitTarget>, crate::Error> {
@@ -178,6 +188,8 @@ impl JobRow {
             required_arch: self.required_arch,
             required_labels,
             is_deploy,
+            retry_at: self.retry_at,
+            lost_on_workers: self.lost_on_workers.clone(),
         }))
     }
 }

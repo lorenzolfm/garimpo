@@ -815,12 +815,10 @@ async fn record(template: &'static str, stores: [String; 2]) {
     if let Some(script) = variable("GARIMPO_TEST_AXE") {
         chrome = chrome.with_axe(std::path::Path::new(&script)).unwrap();
     }
-    let browser = RealChrome {
-        chrome,
-        shop: site("shop").await,
-        rival: site("rival").await,
-        notes: notes.clone(),
-    };
+    let (shop, rival) = (site("shop").await, site("rival").await);
+    let targets = [&shop, &rival].map(|url| url.strip_prefix("http://").unwrap().parse().unwrap());
+    let chrome = chrome.with_test_targets(&targets);
+    let browser = RealChrome { chrome, shop, rival, notes: notes.clone() };
     let claude = garimpo_analyst::claude::Claude::new(
         needed("GARIMPO_RECORD_CLAUDE"),
         variable("GARIMPO_RECORD_MODEL"),

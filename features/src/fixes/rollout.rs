@@ -100,6 +100,7 @@ pub type Compared =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rollout {
     Runs(database::types::fixes::RunningVersion),
+    Partly,
     NotYet,
     Unknown(String),
 }
@@ -154,6 +155,9 @@ pub fn rollout(
     }
     if watched.iter().any(|found| is_left_out(found, compared)) {
         return Rollout::Unknown("too many versions of this repository run at once".to_owned());
+    }
+    if deployments.values().flatten().any(|holds| *holds == crate::fixes::Holds::Yes) {
+        return Rollout::Partly;
     }
     Rollout::NotYet
 }
@@ -218,7 +222,7 @@ mod tests {
         let runs = |version: &str| super::Rollout::Runs(version.try_into().unwrap());
         let (new, old) = (pod("shop", Some(FIXED)), pod("shop", Some(OLD)));
         assert_eq!(decide(std::slice::from_ref(&new), None), runs(FIXED));
-        assert_eq!(decide(&[new.clone(), old.clone()], None), super::Rollout::NotYet);
+        assert_eq!(decide(&[new.clone(), old.clone()], None), super::Rollout::Partly);
         assert_eq!(decide(std::slice::from_ref(&old), None), super::Rollout::NotYet);
         let web = pod("shop-web", Some(OLD));
         assert_eq!(decide(&[new.clone(), web.clone()], None), runs(FIXED));

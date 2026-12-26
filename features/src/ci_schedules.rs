@@ -917,6 +917,7 @@ memory_mib = 256
                 spec_json,
                 max_attempts: database::types::ci::MaxAttempts::DEFAULT,
                 matrix: None,
+                reuse_key: None,
             }],
         };
         let outcome = crate::ci_runs::trigger_run(pool, &input).await.unwrap();

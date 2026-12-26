@@ -339,6 +339,7 @@ impl CheckRunStage {
 pub enum CheckRunTarget {
     Job(database::types::JobId),
     Run(database::types::RunId),
+    MachineMinutes(database::types::RunId),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -347,8 +348,12 @@ struct ReportCheckRunWire {
     job_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_minutes_run_id: Option<i64>,
     stage: CheckRunStage,
 }
+
+pub const MACHINE_MINUTES_RUN_FIELD: &str = "machine_minutes_run_id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportCheckRun {
@@ -365,6 +370,11 @@ impl ReportCheckRun {
     #[must_use]
     pub const fn for_run(run_id: database::types::RunId, stage: CheckRunStage) -> Self {
         Self { target: CheckRunTarget::Run(run_id), stage }
+    }
+
+    #[must_use]
+    pub const fn machine_minutes(run_id: database::types::RunId) -> Self {
+        Self { target: CheckRunTarget::MachineMinutes(run_id), stage: CheckRunStage::Completed }
     }
 
     #[must_use]
@@ -410,14 +420,17 @@ impl ReportCheckRun {
 
 impl serde::Serialize for ReportCheckRun {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = match self.target {
-            CheckRunTarget::Job(job_id) => {
-                ReportCheckRunWire { job_id: Some(*job_id), run_id: None, stage: self.stage }
-            },
-            CheckRunTarget::Run(run_id) => {
-                ReportCheckRunWire { job_id: None, run_id: Some(*run_id), stage: self.stage }
-            },
+        let mut wire = ReportCheckRunWire {
+            job_id: None,
+            run_id: None,
+            machine_minutes_run_id: None,
+            stage: self.stage,
         };
+        match self.target {
+            CheckRunTarget::Job(job_id) => wire.job_id = Some(*job_id),
+            CheckRunTarget::Run(run_id) => wire.run_id = Some(*run_id),
+            CheckRunTarget::MachineMinutes(run_id) => wire.machine_minutes_run_id = Some(*run_id),
+        }
         serde::Serialize::serialize(&wire, serializer)
     }
 }
@@ -425,8 +438,15 @@ impl serde::Serialize for ReportCheckRun {
 impl<'de> serde::Deserialize<'de> for ReportCheckRun {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = <ReportCheckRunWire as serde::Deserialize>::deserialize(deserializer)?;
-        let target = match (wire.job_id, wire.run_id) {
-            (Some(raw_job_id), None) => {
+        let parse_run_id = |raw_run_id: i64| {
+            database::types::RunId::try_from(raw_run_id).map_err(|error| {
+                <D::Error as serde::de::Error>::custom(format!(
+                    "invalid run_id {raw_run_id}: {error}"
+                ))
+            })
+        };
+        let target = match (wire.job_id, wire.run_id, wire.machine_minutes_run_id) {
+            (Some(raw_job_id), None, None) => {
                 let job_id = database::types::JobId::try_from(raw_job_id).map_err(|error| {
                     <D::Error as serde::de::Error>::custom(format!(
                         "invalid job_id {raw_job_id}: {error}"
@@ -434,17 +454,14 @@ impl<'de> serde::Deserialize<'de> for ReportCheckRun {
                 })?;
                 CheckRunTarget::Job(job_id)
             },
-            (None, Some(raw_run_id)) => {
-                let run_id = database::types::RunId::try_from(raw_run_id).map_err(|error| {
-                    <D::Error as serde::de::Error>::custom(format!(
-                        "invalid run_id {raw_run_id}: {error}"
-                    ))
-                })?;
-                CheckRunTarget::Run(run_id)
+            (None, Some(raw_run_id), None) => CheckRunTarget::Run(parse_run_id(raw_run_id)?),
+            (None, None, Some(raw_run_id)) if wire.stage == CheckRunStage::Completed => {
+                CheckRunTarget::MachineMinutes(parse_run_id(raw_run_id)?)
             },
             _ => {
                 return Err(<D::Error as serde::de::Error>::custom(
-                    "ReportCheckRun must specify exactly one of job_id or run_id",
+                    "ReportCheckRun must specify exactly one of job_id, run_id or, when \
+                     completed, machine_minutes_run_id",
                 ));
             },
         };
@@ -612,6 +629,21 @@ async fn load_project_trigger_config(
         return Ok(LoadedProjectConfig::Invalid);
     }
     Ok(LoadedProjectConfig::Loaded(Box::new(config)))
+}
+
+pub(crate) async fn load_project_config(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+) -> Result<Option<Box<project_config::ProjectConfig>>, database::Error> {
+    let repo_url = format!(
+        "https://github.com/{}/{}",
+        project.github_owner.as_str(),
+        project.github_repo.as_str()
+    );
+    match load_project_trigger_config(connection, project, &repo_url).await? {
+        LoadedProjectConfig::Loaded(config) => Ok(Some(config)),
+        LoadedProjectConfig::Missing | LoadedProjectConfig::Invalid => Ok(None),
+    }
 }
 
 async fn accepts_additional_push(
@@ -880,7 +912,8 @@ pub const fn conclusion_for(
         | database::queries::ci_runs::JobLifecycle::Leased { .. }
         | database::queries::ci_runs::JobLifecycle::Running { .. }
         | database::queries::ci_runs::JobLifecycle::Stopping { .. } => return None,
-        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => CheckRunConclusion::Success,
+        database::queries::ci_runs::JobLifecycle::Succeeded { .. }
+        | database::queries::ci_runs::JobLifecycle::Reused { .. } => CheckRunConclusion::Success,
         database::queries::ci_runs::JobLifecycle::Failed { .. }
         | database::queries::ci_runs::JobLifecycle::Refused { .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
@@ -975,6 +1008,15 @@ fn skip_summary(base_url: &str, reason: database::queries::ci_runs::SkipReason) 
 }
 
 #[must_use]
+fn reuse_summary(base_url: &str, source_run_id: database::types::RunId) -> String {
+    format!(
+        "Reused from [run #{}]({}), which passed on the same tree.",
+        *source_run_id,
+        details_url(base_url, source_run_id),
+    )
+}
+
+#[must_use]
 pub fn run_check_run_output(
     base_url: &str,
     context: &database::queries::ci_runs::RunCheckContext,
@@ -987,6 +1029,7 @@ pub fn run_check_run_output(
     let mut timed_out = 0_usize;
     let mut allowed = 0_usize;
     let mut skipped = 0_usize;
+    let mut reused = 0_usize;
     for job in &context.jobs {
         if job.is_allowed_failure() {
             allowed += 1;
@@ -997,6 +1040,10 @@ pub fn run_check_run_output(
                 skipped += 1;
             },
             database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
+            database::queries::ci_runs::JobLifecycle::Reused { .. } => {
+                succeeded += 1;
+                reused += 1;
+            },
             database::queries::ci_runs::JobLifecycle::Incomplete { .. } => incomplete += 1,
             database::queries::ci_runs::JobLifecycle::Failed { .. }
             | database::queries::ci_runs::JobLifecycle::Refused { .. }
@@ -1021,6 +1068,9 @@ pub fn run_check_run_output(
     };
     if skipped > 0 {
         exceptions = format!("{exceptions}, {skipped} skipped");
+    }
+    if reused > 0 {
+        exceptions = format!("{exceptions}, {reused} reused");
     }
     let name = check_run_name(&AGGREGATE_JOB_NAME);
     let mode = context.project.mode;
@@ -1165,7 +1215,7 @@ pub fn run_check_run_output(
         let max_body = CHECK_RUN_OUTPUT_BYTES_MAX - AGGREGATE_TABLE_TRUNCATION_NOTE.len();
         let mut truncated = false;
         for job in &context.jobs {
-            let skip;
+            let linked;
             let (state_label, job_summary) = match &job.lifecycle {
                 database::queries::ci_runs::JobLifecycle::Queued { .. } => ("queued", ""),
                 database::queries::ci_runs::JobLifecycle::Leased { .. } => ("leased", ""),
@@ -1185,8 +1235,12 @@ pub fn run_check_run_output(
                     (label, summary_markdown.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => {
-                    skip = skip_summary(base_url, *reason);
-                    ("skipped", skip.as_str())
+                    linked = skip_summary(base_url, *reason);
+                    ("skipped", linked.as_str())
+                },
+                database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
+                    linked = reuse_summary(base_url, *source_run_id);
+                    ("reused", linked.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Cancelled {
                     summary_markdown, ..
@@ -1451,6 +1505,19 @@ pub fn check_run_output_header(
                 || format!("Shadow run #{run_id} failed on `{ref_name}` (not gating)."),
             );
             (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
+            let summary = reuse_summary(base_url, *source_run_id);
+            match mode {
+                database::types::ProjectMode::Gate => (
+                    format!("{name}: passed (reused)"),
+                    format!("{summary} Run #{run_id} on `{ref_name}`."),
+                ),
+                database::types::ProjectMode::Shadow => (
+                    format!("{name}: shadow passed (reused)"),
+                    format!("{summary} Shadow run #{run_id} on `{ref_name}` (not gating)."),
+                ),
+            }
         },
         database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => (
             format!("{name}: skipped"),
@@ -2201,6 +2268,7 @@ async fn apply_payload_in_tx(
         connection,
         event_name,
         evaluated.metadata.project_id,
+        evaluated.metadata.action.as_deref(),
         payload,
     )
     .await?;
@@ -2463,6 +2531,7 @@ async fn observe_pull_request_webhook_in_tx(
     connection: &mut database::WriteConnection<'_>,
     event_name: &database::queries::github_webhook_deliveries::WebhookEventName,
     project_id: Option<database::types::ProjectId>,
+    action: Option<&str>,
     payload: &[u8],
 ) -> Result<(), database::Error> {
     if event_name.as_str() != "pull_request" {
@@ -2482,7 +2551,12 @@ async fn observe_pull_request_webhook_in_tx(
             return Ok(());
         },
     };
-    database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await
+    database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await?;
+    if crate::machine_minutes::is_label_change(event_name.as_str(), action) {
+        crate::machine_minutes::enqueue_for_label_change(connection, project_id, record.number)
+            .await?;
+    }
+    Ok(())
 }
 
 fn extract_verified_payload_metadata(
@@ -2877,6 +2951,7 @@ async fn ingest_github_webhook_inner(
                 connection,
                 event_name_ref,
                 evaluated.metadata.project_id,
+                evaluated.metadata.action.as_deref(),
                 payload_bytes,
             )
             .await?;
@@ -3930,6 +4005,7 @@ pub(crate) fn ci_input(
             spec_json,
             max_attempts,
             matrix: None,
+            reuse_key: None,
         }],
     }
 }
@@ -4055,7 +4131,10 @@ mod tests {
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
         let lease_id = database::types::LeaseId::try_from(1).unwrap();
         let non_terminal = [
-            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+            database::queries::ci_runs::JobLifecycle::Queued {
+                last_lease_id: None,
+                retry_at: None,
+            },
             database::queries::ci_runs::JobLifecycle::Leased {
                 worker_id,
                 lease_id,
@@ -4249,7 +4328,19 @@ mod tests {
                 "Replaced by [run #43](https://ci.example/runs/43).",
             ),
             (
-                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                database::queries::ci_runs::JobLifecycle::Reused {
+                    source_run_id: database::types::RunId::try_from(41).unwrap(),
+                    finished_at: now,
+                },
+                ": passed (reused)",
+                ": shadow passed (reused)",
+                "Reused from [run #41](https://ci.example/runs/41), which passed on the same tree.",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::Queued {
+                    last_lease_id: None,
+                    retry_at: None,
+                },
                 ": queued",
                 ": shadow (queued)",
                 "not gating",
@@ -4431,7 +4522,10 @@ mod tests {
         ] {
             let mut context = make_context(
                 mode,
-                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                database::queries::ci_runs::JobLifecycle::Queued {
+                    last_lease_id: None,
+                    retry_at: None,
+                },
             );
             context.waits_for_deploy_worker = true;
             let (waiting_title, summary) =
@@ -4716,7 +4810,29 @@ mod tests {
         let (_, _, text) = crate::github::run_check_run_output("https://ci.example", &context);
         assert!(text.unwrap().contains("Replaced by [run #42](https://ci.example/runs/42)."));
 
-        let queued = || database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None };
+        context.jobs[2].lifecycle = database::queries::ci_runs::JobLifecycle::Reused {
+            source_run_id: database::types::RunId::try_from(41).unwrap(),
+            finished_at: now,
+        };
+        let (_, summary, text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
+        assert!(summary.contains("1 allowed failure, 1 reused"), "{summary}");
+        let table = text.unwrap();
+        let row = "`reused` | Reused from [run #41](https://ci.example/runs/41), which passed";
+        assert!(table.contains(row), "{table}");
+        assert_eq!(
+            crate::github::conclusion_for_job(
+                context.project.mode,
+                &context.jobs[2],
+                &serde_json::json!({}),
+            ),
+            Some(crate::github::CheckRunConclusion::Success)
+        );
+
+        let queued = || database::queries::ci_runs::JobLifecycle::Queued {
+            last_lease_id: None,
+            retry_at: None,
+        };
         context.jobs.push(make_job(4, "publish", queued()));
         context.jobs.push(make_job(5, "deploy", queued()));
         context.deploy_waits = [context.jobs[4].id].into();
@@ -5268,6 +5384,7 @@ memory_mib = 512
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
             matrix: None,
+            reuse_key: None,
         }
     }
 

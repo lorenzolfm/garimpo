@@ -1315,12 +1315,42 @@ pub async fn check_logs(
     let counted = std::time::Duration::from_secs((window.seconds() - 1).into());
     let found = or_refuse!(garimpo.reader.log_counts(place, &scoped, counted, ONE_POINT).await);
     let count: f64 = latest_values(&found).into_iter().sum();
+    Ok(Outcome::Read(or_refuse!(counted_lines(garimpo, &grounds, window, count).await)))
+}
+
+async fn counted_lines(
+    garimpo: Garimpo<'_>,
+    grounds: &Grounds,
+    window: Window,
+    count: f64,
+) -> Result<Checked, Refusal> {
     if count > 0.0 {
-        return Ok(Outcome::Read(Checked::Values(vec![count])));
+        return Ok(Checked::Values(vec![count]));
     }
-    let everything = or_refuse!(scope.everything());
-    let any = or_refuse!(garimpo.reader.log_lines(grounds.place(window), &everything, 1).await);
-    Ok(Outcome::Read(if any.is_empty() { Checked::Silent } else { Checked::Quiet }))
+    let everything = grounds.scope.logs()?.everything()?;
+    let any = garimpo.reader.log_lines(grounds.place(window), &everything, 1).await?;
+    Ok(if any.is_empty() { Checked::Silent } else { Checked::Quiet })
+}
+
+pub async fn check_use_of_logs(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    pipeline: &str,
+    window: Window,
+) -> Result<Outcome<Checked>, database::Error> {
+    let feed = crate::observability::FeedChoice::Default;
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Logs, feed).await?);
+    let scoped = or_refuse!(grounds.scope.logs().and_then(|scope| scope.scope(pipeline)));
+    let per_hour = sentinel::check::USE_LINES_PER_HOUR_MAX;
+    let (mut lines, mut end) = (0, window.end);
+    while end > window.start {
+        let start = (end - time::Duration::HOUR).max(window.start);
+        let place = grounds.place(Window { start, end });
+        let found = or_refuse!(garimpo.reader.log_lines(place, &scoped, per_hour.into()).await);
+        lines += found.len().min(per_hour.into());
+        end = start;
+    }
+    Ok(Outcome::Read(or_refuse!(counted_lines(garimpo, &grounds, window, count_of(lines)).await)))
 }
 
 pub async fn is_zero_measured(

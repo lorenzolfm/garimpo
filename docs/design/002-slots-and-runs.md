@@ -87,6 +87,10 @@ but all of its unfinished jobs are queued. It can move between the two many time
 [hold bot pull requests](../gitops-runbook.md#hold-bot-pull-requests): such a run is `held` until a
 person asks for it, and no worker leases its jobs.
 
+A job of a push run can start out as `succeeded` with the result of its pull request run. No worker
+leases it, and jobs that need it can start at once. See
+[Reuse Pull Request Results](../gitops-runbook.md#reuse-pull-request-results).
+
 ## Lease Order
 
 A worker that has a free slot leases one job per request. Gate projects come before shadow
@@ -268,9 +272,11 @@ long builds:
   ([008-placement.md](008-placement.md#step-5-533--implemented-mutation-runs-on-the-desktop)).
 
 Deploy workers (`--label deploy`) only lease `step` jobs declaring secrets on `build` and never
-poll `nix_eval` or `cached_build`. Older workers that omit the requested lane in `LeaseJobRequest`
-continue leasing all supported CI kinds into their `max_concurrency` build slots, and new workers
-only activate dedicated lanes once the server advertises `dedicated_lanes` in `HeartbeatResponse`.
+poll `nix_eval` or `cached_build`. While they have no such job, they can run a [prepare
+command](012-prepare-commands.md), which is not a job and holds no slot. Older workers that omit the
+requested lane in `LeaseJobRequest` continue leasing all supported CI kinds into their
+`max_concurrency` build slots, and new workers only activate dedicated lanes once the server
+advertises `dedicated_lanes` in `HeartbeatResponse`.
 
 ### Nix Roots
 

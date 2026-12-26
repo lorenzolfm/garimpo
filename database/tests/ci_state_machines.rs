@@ -176,6 +176,7 @@ fn job_spec(
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({ "attr": name }))?,
         max_attempts: database::types::ci::MaxAttempts::try_new(max_attempts)?,
         matrix: None,
+        reuse_key: None,
     })
 }
 
@@ -792,7 +793,10 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
     };
     assert_eq!(
         requeued.lifecycle,
-        database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: Some(lease_a.lease_id) }
+        database::queries::ci_runs::JobLifecycle::Queued {
+            last_lease_id: Some(lease_a.lease_id),
+            retry_at: None
+        }
     );
 
     let second_attempt = setup
@@ -929,6 +933,7 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
                 worker_b.id,
                 job_id,
                 lease_b.lease_id,
+                None,
                 &child_jobs,
             )
             .await
@@ -1686,6 +1691,7 @@ fn declared_project(
         hold_bot_pull_requests: false,
         raise_pull_requests: false,
         enabled: true,
+        reuse_pull_request_results: true,
     })
 }
 
@@ -1951,6 +1957,7 @@ async fn update_project_installation_id_uses_cas_and_create_run_rejects_uninstal
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
             matrix: None,
+            reuse_key: None,
         }],
     };
     let rejected = setup
@@ -2513,6 +2520,7 @@ fn custom_job_spec(
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({ "attr": name }))?,
         max_attempts: database::types::ci::MaxAttempts::DEFAULT,
         matrix: None,
+        reuse_key: None,
     })
 }
 
@@ -3179,6 +3187,7 @@ async fn reconcile_nullable_github_repo_id_and_list_projects_reports_last_run_fl
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
             matrix: None,
+            reuse_key: None,
         }],
     };
     let rejected = setup
@@ -4367,6 +4376,7 @@ async fn report_eval_builds(
                 worker_id,
                 eval.job.id,
                 eval.lease_id,
+                None,
                 builds,
             )
             .await
@@ -5278,7 +5288,7 @@ struct AgingCase {
     steps: Vec<AgingStep>,
 }
 
-fn aging_cases() -> impl proptest::strategy::Strategy<Value = AgingCase> {
+fn aging_cases(batch: bool) -> impl proptest::strategy::Strategy<Value = AgingCase> {
     use proptest::strategy::Strategy as _;
     let priority = || proptest::sample::select(database::types::ci::RunPriority::ALL);
     let history = || proptest::sample::select(History::ALL.to_vec());
@@ -5293,12 +5303,11 @@ fn aging_cases() -> impl proptest::strategy::Strategy<Value = AgingCase> {
             |(arrival, elapsed_minutes, finished)| AgingStep { arrival, elapsed_minutes, finished },
         );
     (
-        proptest::arbitrary::any::<bool>(),
         1_i16..=3,
         proptest::collection::vec((priority(), history()), 1..=5),
         proptest::collection::vec(step, 1..=12),
     )
-        .prop_map(|(batch, max_concurrency, backlog, steps)| AgingCase {
+        .prop_map(move |(max_concurrency, backlog, steps)| AgingCase {
             batch,
             max_concurrency,
             backlog,
@@ -5324,8 +5333,7 @@ struct HeldJob {
 struct AgingCoverage {
     cases: usize,
     queued: usize,
-    ci_overtakes: usize,
-    batch_overtakes: usize,
+    overtakes: usize,
     capped: usize,
     aged_arrivals: usize,
     shorter_first: usize,
@@ -5408,11 +5416,7 @@ async fn check_aging_case(
             assert!(aged, "only aging lets a job overtake: {case:?}");
             assert!(!aged_slot_taken, "a second aged job overtook: {case:?}");
             assert!(!last_overtook, "aged jobs overtook twice in a row: {case:?}");
-            *(if case.batch {
-                &mut coverage.batch_overtakes
-            } else {
-                &mut coverage.ci_overtakes
-            }) += 1;
+            coverage.overtakes += 1;
         } else if aged_slot_taken {
             coverage.capped += 1;
         }
@@ -5450,36 +5454,42 @@ async fn check_aging_case(
     Ok(())
 }
 
-#[test]
-fn every_aged_job_is_leased_within_a_bounded_number_of_leases() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+fn check_aging_cases(batch: bool) -> Result<AgingCoverage, Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
     let config = proptest::test_runner::Config {
-        cases: proptest::test_runner::Config::default().cases.div_ceil(8),
+        cases: proptest::test_runner::Config::default().cases.div_ceil(16),
         failure_persistence: None,
         ..proptest::test_runner::Config::default()
     };
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let coverage = std::cell::RefCell::new(AgingCoverage::default());
     let setup = runtime.block_on(Setup::new());
-    let project_id = runtime.block_on(create_sample_project(&setup.database)).unwrap().id;
-    runner
-        .run(&aging_cases(), |case| {
-            runtime
-                .block_on(check_aging_case(&setup, project_id, &case, &mut coverage.borrow_mut()))
-                .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))
-        })
-        .unwrap();
+    let project_id = runtime.block_on(create_sample_project(&setup.database))?.id;
+    runner.run(&aging_cases(batch), |case| {
+        runtime
+            .block_on(check_aging_case(&setup, project_id, &case, &mut coverage.borrow_mut()))
+            .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))
+    })?;
+    Ok(coverage.into_inner())
+}
+
+#[test]
+fn every_aged_ci_job_is_leased_within_a_bounded_number_of_leases()
+-> Result<(), Box<dyn std::error::Error>> {
     let AgingCoverage {
-        ci_overtakes,
-        batch_overtakes,
-        capped,
-        aged_arrivals,
-        shorter_first,
-        aged_before_shorter,
-        ..
-    } = coverage.into_inner();
-    assert!(ci_overtakes > 0 && batch_overtakes > 0 && capped > 0 && aged_arrivals > 0);
+        overtakes, capped, aged_arrivals, shorter_first, aged_before_shorter, ..
+    } = check_aging_cases(false)?;
+    assert!(overtakes > 0 && capped > 0 && aged_arrivals > 0);
     assert!(shorter_first > 0 && aged_before_shorter > 0);
+    Ok(())
+}
+
+#[test]
+fn every_aged_batch_job_is_leased_within_a_bounded_number_of_leases()
+-> Result<(), Box<dyn std::error::Error>> {
+    let AgingCoverage { overtakes, aged_arrivals, .. } = check_aging_cases(true)?;
+    assert!(overtakes > 0 && aged_arrivals > 0);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -7096,6 +7106,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &reserved,
             )
             .await
@@ -7116,6 +7127,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &batch,
             )
             .await
@@ -7136,6 +7148,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &batch,
             )
             .await
@@ -7166,6 +7179,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &conflicting,
             )
             .await
@@ -8946,6 +8960,9 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
         serde_json::json!({"skip_if_newer_ready": "true", "secrets": ["TOKEN"]}),
         serde_json::json!({"skip_if_newer_ready": true, "secrets": []}),
         serde_json::json!({"skip_if_newer_ready": true, "secrets": [null]}),
+        serde_json::json!({"prepare": true}),
+        serde_json::json!({"prepare": "true", "secrets": ["TOKEN"]}),
+        serde_json::json!({"prepare": true, "secrets": []}),
         serde_json::json!({"skip_reason": "paths", "allow_failure": true}),
         serde_json::json!({"safe_to_retry": "true"}),
         serde_json::json!({"safe_to_retry": null}),
@@ -9060,6 +9077,7 @@ async fn planned_skips_never_queue_and_survive_reruns() -> Result<(), Box<dyn st
                     worker.id,
                     eval.job.id,
                     eval.lease_id,
+                    None,
                     &batch,
                 )
                 .await
@@ -10403,16 +10421,23 @@ async fn deploy_push(
     check: bool,
     opt_in: bool,
 ) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    let deploy =
+        serde_json::json!({"secrets": ["TOKEN"], "skip_if_newer_ready": opt_in, "retries": 2});
+    push_with_deploy(pool, project, seed, check, deploy).await
+}
+
+async fn push_with_deploy(
+    pool: &database::Pool,
+    project: database::types::ProjectId,
+    seed: usize,
+    check: bool,
+    deploy: serde_json::Value,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
     let mut jobs = Vec::new();
     if check {
         jobs.push(ci_step("build", vec![], 1, serde_json::json!({}))?);
     }
-    jobs.push(ci_step(
-        "deploy",
-        if check { vec!["build"] } else { vec![] },
-        3,
-        serde_json::json!({"secrets": ["TOKEN"], "skip_if_newer_ready": opt_in, "retries": 2}),
-    )?);
+    jobs.push(ci_step("deploy", if check { vec!["build"] } else { vec![] }, 3, deploy)?);
     let base_sha = Some(database::types::Commit::try_from(format!("{:040x}", seed - 1))?);
     let trigger = database::queries::ci_runs::RunTrigger::Push { base_sha };
     let input = database::queries::ci_runs::CreateRunInput {
@@ -10471,6 +10496,189 @@ async fn ready_deploys_skip_waiting_merges_and_preserve_the_running_deploy()
                 reason: database::queries::ci_runs::SkipReason::Replaced(by), ..
             } if by == ids[2]
         )));
+    }
+    Ok(())
+}
+
+async fn prepared_push(
+    pool: &database::Pool,
+    project: database::types::ProjectId,
+    seed: usize,
+    check: bool,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    let deploy = serde_json::json!({
+        "secrets": ["TOKEN"], "prepare": true, "skip_if_newer_ready": true, "retries": 2,
+    });
+    push_with_deploy(pool, project, seed, check, deploy).await
+}
+
+async fn waiting_prepares(
+    pool: &database::Pool,
+    worker: &database::queries::ci_workers::Worker,
+) -> Result<Vec<database::types::JobId>, database::Error> {
+    pool.read(async |connection| {
+        database::queries::ci_runs::list_waiting_prepares(connection, worker.id).await
+    })
+    .await
+}
+
+fn deploy_job(
+    run: &database::queries::ci_runs::RunWithJobs,
+) -> Result<database::types::JobId, &'static str> {
+    let deploy = run.jobs.iter().find(|job| job.name.as_str() == "deploy");
+    deploy.map(|job| job.id).ok_or("the run has no deploy")
+}
+
+#[tokio::test]
+async fn a_deploy_worker_prepares_the_oldest_waiting_deploys_until_they_are_leased_or_cancelled()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 1).await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let first = prepared_push(pool, project.id, 1, true).await?;
+    let second = prepared_push(pool, project.id, 2, true).await?;
+    let both = [deploy_job(&first)?, deploy_job(&second)?];
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both);
+    assert_eq!(waiting_prepares(pool, &worker).await?, []);
+    assert!(next_lease(pool, deployer.id).await?.is_none(), "preparing is not leasing");
+
+    let build = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(build.run.id, first.run.id);
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both);
+    let _ = finish_step(pool, worker.id, &build, failed_step()).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both[1..], "a failed check ends it");
+
+    let build = lease_ready_job(pool, worker.id, ttl).await?;
+    succeed_leased_job(pool, worker.id, build.job.id, build.lease_id, ttl).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both[1..], "it is ready but not leased");
+    assert_eq!(next_lease(pool, deployer.id).await?.unwrap().job.id, both[1]);
+    assert_eq!(waiting_prepares(pool, &deployer).await?, []);
+
+    let third = prepared_push(pool, project.id, 3, true).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, [deploy_job(&third)?]);
+    let cancelled = pool
+        .write(async |connection| {
+            let reason = database::types::RunCancelReason::UserRequested;
+            database::queries::ci_runs::cancel_run(connection, third.run.id, reason).await
+        })
+        .await?;
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+    assert_eq!(waiting_prepares(pool, &deployer).await?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_newer_ready_deploy_ends_the_prepare_command_that_it_replaces()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let old = prepared_push(pool, project.id, 1, false).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, [deploy_job(&old)?]);
+    let checking = prepared_push(pool, project.id, 2, true).await?;
+    let both = [deploy_job(&old)?, deploy_job(&checking)?];
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both, "its checks still run");
+    let ready = prepared_push(pool, project.id, 3, false).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, [deploy_job(&ready)?]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_push_to_the_default_branch_that_may_get_its_secrets_is_prepared()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/*").await?;
+    store_secret(pool, project.id, "TOKEN", "refs/tags/*").await?;
+    store_secret(pool, project.id, "RELEASE", "refs/heads/release").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let push = || database::queries::ci_runs::RunTrigger::Push { base_sha: None };
+    let deploy = |spec: serde_json::Value| ci_step("deploy", vec!["build"], 1, spec);
+    let prepared = || serde_json::json!({"secrets": ["TOKEN"], "prepare": true});
+    let cases = [
+        (push(), "refs/heads/main", prepared(), true),
+        (push(), "refs/heads/release", prepared(), false),
+        (push(), "refs/tags/v1", prepared(), false),
+        (pull_request_trigger()?, "refs/pull/7/head", prepared(), false),
+        (
+            database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
+            "refs/heads/main",
+            prepared(),
+            false,
+        ),
+        (push(), "refs/heads/main", serde_json::json!({"secrets": ["TOKEN"]}), false),
+        (
+            push(),
+            "refs/heads/main",
+            serde_json::json!({"secrets": ["TOKEN"], "prepare": false}),
+            false,
+        ),
+        (
+            push(),
+            "refs/heads/main",
+            serde_json::json!({"secrets": ["TOKEN", "RELEASE"], "prepare": true}),
+            false,
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (index, (trigger, ref_name, spec, listed)) in cases.into_iter().enumerate() {
+        let jobs = vec![ci_step("build", vec![], 1, serde_json::json!({}))?, deploy(spec)?];
+        let run = run_on_ref(pool, project.id, trigger, ref_name, index + 1, jobs).await?;
+        if listed {
+            expected.push(deploy_job(&run)?);
+        }
+        assert_eq!(waiting_prepares(pool, &deployer).await?, expected, "case {index}");
+    }
+    assert_eq!(expected.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_prepares_only_what_it_could_lease() -> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let most = usize::from(database::queries::ci_runs::WAITING_PREPARES_MAX.get());
+    let mut expected = Vec::new();
+    for seed in 1..=most + 1 {
+        expected.push(deploy_job(&prepared_push(pool, project.id, seed, true).await?)?);
+    }
+    expected.truncate(most);
+    assert_eq!(waiting_prepares(pool, &deployer).await?, expected);
+    for (stop, resume) in [
+        ("UPDATE workers SET paused = TRUE", "UPDATE workers SET paused = FALSE"),
+        ("UPDATE workers SET accepting_work = FALSE", "UPDATE workers SET accepting_work = TRUE"),
+        ("UPDATE workers SET labels = '{nix}'", "UPDATE workers SET labels = '{nix,deploy}'"),
+        ("UPDATE workers SET labels = '{deploy}'", "UPDATE workers SET labels = '{nix,deploy}'"),
+        ("UPDATE projects SET enabled = FALSE", "UPDATE projects SET enabled = TRUE"),
+        ("DELETE FROM project_secrets", "SELECT 1"),
+    ] {
+        client.execute(stop, &[]).await?;
+        assert_eq!(waiting_prepares(pool, &deployer).await?, [], "{stop}");
+        client.execute(resume, &[]).await?;
+        if resume != "SELECT 1" {
+            assert_eq!(waiting_prepares(pool, &deployer).await?, expected, "{resume}");
+        }
     }
     Ok(())
 }
@@ -12141,6 +12349,7 @@ async fn cached_run_finishes_while_four_long_builds_hold_all_build_slots()
                 worker.id,
                 eval_lease.job.id,
                 eval_lease.lease_id,
+                None,
                 &evaluated_jobs,
             )
             .await
@@ -12841,7 +13050,7 @@ async fn replay_homelab_2_burst_measures_queue_skip_share_and_cached_run_latency
                     let reported = pool
                         .write(async |connection| {
                             database::queries::ci_runs::report_eval_jobs(
-                                connection, worker.id, job_id, lease_id, &specs,
+                                connection, worker.id, job_id, lease_id, None, &specs,
                             )
                             .await
                         })
