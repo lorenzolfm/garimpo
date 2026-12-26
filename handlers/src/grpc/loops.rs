@@ -1077,7 +1077,8 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     ) -> Result<tonic::Response<crate::proto::ListInboxResponse>, tonic::Status> {
         self.authorize(request.metadata()).await?;
         let query = crate::grpc::inbox::parse_query(request.into_inner())?;
-        let inbox = features::inbox::inbox(&self.state.database, &query)
+        let config = self.state.sentinel_config.as_ref();
+        let inbox = features::inbox::inbox(&self.state.database, config, &query)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::grpc::inbox::proto_inbox(inbox)))

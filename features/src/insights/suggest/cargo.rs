@@ -282,7 +282,7 @@ impl CostTotals {
     }
 
     fn describe(&self, runs: f64) -> String {
-        let brief = |seconds: f64| crate::insights::suggest::format_duration_brief(seconds / runs);
+        let brief = |seconds: f64| crate::insights::wording::duration(seconds / runs);
         let mut parts = Vec::new();
         if self.measured > 0.0 {
             parts.push(format!(
@@ -292,7 +292,7 @@ impl CostTotals {
         }
         if self.crate_share > 0.0 {
             parts.push(format!(
-                "{} estimated from the share of external crates",
+                "{} estimated from the number of dependencies",
                 brief(self.crate_share)
             ));
         }
@@ -331,9 +331,9 @@ impl WeeklyCost {
         let rank = (floor * bound / (floor + bound)).min(UPPER_BOUND_RANK_MAX);
         Some(Self {
             rank: database::types::insights::InsightRankScore::try_new(rank).ok()?,
-            impact: crate::insights::suggest::make_impact(&format!(
-                "At most {bound:.1} min lost/week"
-            )),
+            impact: crate::insights::suggest::make_impact(
+                &crate::insights::wording::lost_a_week(bound).replacen("about", "at most", 1),
+            ),
             confidence: 0.40,
         })
     }
@@ -416,57 +416,65 @@ impl Fix {
     fn action(self) -> &'static str {
         match self {
             Self::CacheSelections => {
-                "The rebuilds come from package selections that the deps derivation did not build. \
-                 Each selection resolves its own dependency features."
+                "The rebuilds come from package selections that the prepared dependencies don't \
+                 cover. Each selection turns on its own features of the dependencies."
             },
             Self::AlignFlags => {
                 "The commands that rebuild use another profile, target, features or flags than \
-                 the commands that reuse the cached dependencies."
+                 the commands that reuse the prepared dependencies."
             },
             Self::CacheCommands => {
-                "The deps derivation did not build what these commands need. The logs do not \
-                 show a difference in package selection or flags that explains it."
+                "The step that prepares the dependencies didn't build what these commands need. \
+                 The logs show no difference in packages or flags that explains it."
             },
         }
     }
 
     fn options(
         self,
+        check: &str,
         misses: &[&crate::insights::suggest::CargoCommandRun],
     ) -> database::types::insights::InsightOptions {
-        let (title, labels) = if self == Self::CacheSelections {
-            (
-                "Run these package selections in the deps derivation",
-                list_labels(misses.iter().map(|miss| miss.selection_label())),
-            )
+        let (what, labels) = if self == Self::CacheSelections {
+            ("packages", list_labels(misses.iter().map(|miss| miss.selection_label())))
         } else {
-            (
-                "Run these Cargo commands in the deps derivation",
-                list_labels(misses.iter().map(|miss| miss.command_label().to_owned())),
-            )
+            ("commands", list_labels(misses.iter().map(|miss| miss.command_label().to_owned())))
         };
+        let impact = |recommended: bool| {
+            if recommended {
+                crate::insights::suggest::HIGH
+            } else {
+                crate::insights::suggest::MEDIUM
+            }
+        };
+        let align = self == Self::AlignFlags;
         crate::insights::suggest::make_options(vec![
             crate::insights::suggest::make_option(
-                title,
+                &format!("Prepare the dependencies of {check} for these {what} too"),
                 &format!(
-                    "Caches the dependency features that each one resolves, but the deps \
-                     derivation takes longer to build. Add {labels}."
+                    "Add {labels} to the step that builds the dependencies. The check then reuses \
+                     them, but that step takes longer."
                 ),
-                database::types::insights::OptionEffort::Low,
-                self != Self::AlignFlags,
+                [impact(!align), crate::insights::suggest::LOW, crate::insights::suggest::LOW],
+                !align,
             ),
             crate::insights::suggest::make_option(
-                "Align the profile, target, features and flags with the deps derivation",
-                "Reuses the cached dependencies without building more of them. \
-                 Does not help commands that only select other packages.",
-                database::types::insights::OptionEffort::Low,
-                self == Self::AlignFlags,
+                &format!("Use the same build settings in {check} as for its dependencies"),
+                "Give the commands the profile, target, features and flags of the prepared \
+                 dependencies. That needs no extra build, but it doesn't help commands that only \
+                 select other packages.",
+                [impact(align), crate::insights::suggest::LOW, crate::insights::suggest::LOW],
+                align,
             ),
             crate::insights::suggest::make_option(
-                "Create a separate deps derivation for this check",
-                "Keeps the extra dependency builds out of the other checks. \
-                 Adds one derivation to build and cache.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Prepare a separate set of dependencies for check {check}"),
+                "The other checks then don't wait for builds that only this one needs. It is one \
+                 more set to build and to keep in the cache.",
+                [
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                ],
                 false,
             ),
         ])
@@ -498,15 +506,15 @@ fn describe_job(
     scan: &crate::insights::suggest::CargoJobScan,
     misses: &[&crate::insights::suggest::CargoCommandRun],
 ) -> String {
-    let workspace = misses.iter().fold(0_u32, |sum, run| sum.saturating_add(run.workspace_crates));
+    let named = crate::insights::wording::name(&scan.check_name);
     format!(
-        "{} of {} Cargo commands in run #{} rebuilt {} external crates. \
-         They also built {workspace} workspace crates and took {} in total.",
+        "Check {named} restores its dependencies and then builds some of them again. In run #{}, \
+         {} of its {} Cargo commands built {} dependencies again and took {}.",
+        *scan.run_id,
         misses.len(),
         scan.commands.len(),
-        *scan.run_id,
-        scan.external_crates(),
-        crate::insights::suggest::format_duration_brief(misses.iter().map(|run| run.seconds).sum())
+        crate::insights::wording::count(scan.external_crates()),
+        crate::insights::wording::duration(misses.iter().map(|run| run.seconds).sum())
     )
 }
 
@@ -589,33 +597,34 @@ fn suggest_for_check(
     let misses = latest.misses();
     let worst = misses.first()?;
     let fix = Fix::for_job(latest);
+    let named = crate::insights::wording::name(check);
     let affected = describe_job(latest, &misses);
     let mut details = vec![
-        affected.clone(),
-        format!("Rebuild cost per affected run: {}.", costs.describe(f64::from(count))),
+        format!("The rebuilds cost each affected run {}.", costs.describe(f64::from(count))),
         format!(
-            "Projected {count} misses in {scanned} scans across {runs} uncached successful runs. \
-             The check held {held_runs} of those {count} runs open, for {} of the rebuild cost \
-             per run.",
-            crate::insights::suggest::format_duration_brief(held_costs.total() / f64::from(count))
+            "garimpo read the logs of {scanned} of the {runs} successful runs that built \
+             something, and {count} of them rebuilt dependencies. {held_runs} of those {count} \
+             waited for this check alone, for {} of the rebuild time in each.",
+            crate::insights::wording::duration(held_costs.total() / f64::from(count))
         ),
     ];
     details.extend(now.describe_shift());
     for miss in misses.iter().take(LISTED_COMMANDS_MAX) {
         details.push(format!(
-            "{} external and {} workspace crates in {}: {}",
+            "{} dependencies and {} own crates in {}: {}",
             miss.external_crates,
             miss.workspace_crates,
-            crate::insights::suggest::format_duration_brief(miss.seconds),
+            crate::insights::wording::duration(miss.seconds),
             miss.command_label()
         ));
     }
     if misses.len() > LISTED_COMMANDS_MAX {
-        details.push(format!("{} more affected commands.", misses.len() - LISTED_COMMANDS_MAX));
+        details.push(format!("{} more commands", misses.len() - LISTED_COMMANDS_MAX));
     }
     let evidence = crate::insights::suggest::make_evidence(
         &format!(
-            "{check} rebuilt external crates after restoring artifacts in {count} runs from {}.",
+            "Check {named} built dependencies again that it had just restored, in {} from {}.",
+            crate::insights::wording::plural(count, "run", "runs"),
             inputs.recent_period()
         ),
         Some("cargo_dependency_cache_miss"),
@@ -629,13 +638,14 @@ fn suggest_for_check(
         signal_kind: database::types::insights::InsightSignalKind::Metrics,
         fingerprint: crate::insights::suggest::CheckCard::CargoCacheMiss.fingerprint(check),
         target,
-        title: crate::insights::suggest::make_title(&format!(
-            "Repeated Cargo dependency rebuilds in {check}"
+        title: crate::insights::suggest::make_title(&crate::insights::wording::rebuild_title(
+            &inputs.project_slug,
+            check,
         )),
         summary: crate::insights::suggest::make_summary(&affected),
         action: crate::insights::suggest::make_action(fix.action()),
         evidence,
-        options: fix.options(&misses),
+        options: fix.options(&named, &misses),
         expected_impact: weekly.impact,
         confidence: crate::insights::suggest::make_confidence(weekly.confidence),
         rank_score: weekly.rank,
@@ -778,14 +788,20 @@ mod tests {
         let cards = suggest(&[("clippy", log(&commands))], 40);
         assert_eq!(cards.len(), 1);
         let card = &cards[0];
+        crate::insights::suggest::reading_tests::assert_card_reads_well(
+            card,
+            "clippy",
+            "garimpo",
+            "Check clippy of garimpo rebuilds dependencies that are already built",
+        );
         let (title, tradeoffs) = recommended(card);
-        assert_eq!(title, "Run these package selections in the deps derivation");
+        assert_eq!(title, "Prepare the dependencies of clippy for these packages too");
         assert!(tradeoffs.contains("`-p database --lib`"), "{tradeoffs}");
         let summary = card.summary.as_str();
-        assert!(summary.contains("10 of 12 Cargo commands"), "{summary}");
-        assert!(summary.contains("rebuilt 187 external crates"), "{summary}");
+        assert!(summary.contains("10 of its 12 Cargo commands"), "{summary}");
+        assert!(summary.contains("built 187 dependencies again"), "{summary}");
         let details = card.evidence.details();
-        assert!(details.iter().any(|line| line.contains("2 more affected commands")));
+        assert!(details.iter().any(|line| line.contains("2 more commands")));
         let whole = 40.0 * 69.54 / 60.0;
         assert!(card.rank_score.get() > 10.0 && card.rank_score.get() < whole * 0.85);
     }
@@ -833,7 +849,7 @@ mod tests {
             "cargo clippy --release --workspace --features extra",
         ] {
             let cards = suggest(&[("clippy", log(&[clean, (miss, 40, 4, "60")]))], 40);
-            assert!(recommended(&cards[0]).0.starts_with("Align the profile"), "{miss}");
+            assert!(recommended(&cards[0]).0.starts_with("Use the same build settings"), "{miss}");
         }
     }
 
@@ -853,11 +869,11 @@ mod tests {
             [("cargo clippy --workspace", 40, 4, "60"), ("cargo test --workspace", 40, 4, "60")];
         let cards = suggest(&[("all", log(&commands))], 40);
         let (title, tradeoffs) = recommended(&cards[0]);
-        assert_eq!(title, "Run these Cargo commands in the deps derivation");
+        assert_eq!(title, "Prepare the dependencies of all for these commands too");
         assert!(tradeoffs.contains("`cargo clippy --workspace`, `cargo test --workspace`"));
 
         let cards = suggest(&[("untraced", log(&[("cargo", 40, 4, "60")]))], 40);
-        assert!(recommended(&cards[0]).1.ends_with("Add the commands listed in the evidence."));
+        assert!(recommended(&cards[0]).1.starts_with("Add the commands listed in the evidence to"));
     }
 
     #[test]
@@ -872,7 +888,7 @@ mod tests {
         ];
         for commands in [other_subcommand, clean_after_the_rebuild] {
             let cards = suggest(&[("check", log(&commands))], 40);
-            assert_eq!(recommended(&cards[0]).0, "Run these Cargo commands in the deps derivation");
+            assert!(recommended(&cards[0]).0.ends_with("for these commands too"));
         }
     }
 
@@ -880,11 +896,11 @@ mod tests {
     fn misses_without_a_clean_command_never_recommend_aligning_flags() {
         let one = ("cargo clippy --workspace", 40, 4, "60");
         let cards = suggest(&[("clippy", log(&[one]))], 40);
-        assert_eq!(recommended(&cards[0]).0, "Run these Cargo commands in the deps derivation");
+        assert!(recommended(&cards[0]).0.ends_with("for these commands too"));
 
         let several = [("cargo clippy -p a", 40, 4, "60"), ("cargo clippy -p b", 40, 4, "60")];
         let cards = suggest(&[("clippy", log(&several))], 40);
-        assert_eq!(recommended(&cards[0]).0, "Run these package selections in the deps derivation");
+        assert!(recommended(&cards[0]).0.ends_with("for these packages too"));
     }
 
     #[test]
@@ -893,10 +909,10 @@ mod tests {
         let split = log(&[("cargo build --workspace", 6, 6, "31")]);
         let cards = suggest(&[("unsplit", unsplit), ("split", split)], 40);
         assert_eq!(cards.len(), 2);
-        assert!(cards[0].title.as_str().ends_with("split"));
-        assert!(cards[0].expected_impact.as_str().starts_with("~10.3 min"));
-        assert!(cards[1].title.as_str().ends_with("unsplit"));
-        assert_eq!(cards[1].expected_impact.as_str(), "At most 400.0 min lost/week");
+        assert!(cards[0].title.as_str().starts_with("Check split of"));
+        assert_eq!(cards[0].expected_impact.as_str(), "about 10 min lost a week");
+        assert!(cards[1].title.as_str().starts_with("Check unsplit of"));
+        assert_eq!(cards[1].expected_impact.as_str(), "at most 6.7 h lost a week");
         assert!(cards[0].rank_score.get() > cards[1].rank_score.get());
     }
 

@@ -121,14 +121,24 @@ pub(super) fn finished_runs<'jobs>(
 
 pub(super) fn subject(targets: &[&str]) -> String {
     if let [only] = targets {
-        return format!("Fuzz target {only}");
+        return format!("Fuzz target {}", crate::insights::wording::name(only));
     }
-    let mut names: Vec<_> = targets.iter().take(NAMED_MAX).copied().collect();
-    let more = format!("{} more", targets.len() - names.len());
+    let mut names: Vec<_> = targets
+        .iter()
+        .take(NAMED_MAX)
+        .map(|target| crate::insights::wording::name(target))
+        .collect();
     if targets.len() > names.len() {
-        names.push(&more);
+        names.push(format!("{} more", targets.len() - names.len()));
     }
     format!("{} fuzz targets ({})", targets.len(), names.join(", "))
+}
+
+pub(super) fn them(targets: &[&str]) -> String {
+    match targets {
+        [only] => crate::insights::wording::name(only),
+        _ => format!("these {} fuzz targets", targets.len()),
+    }
 }
 
 pub(super) async fn load_artifacts(
@@ -308,14 +318,17 @@ pub(super) fn suggest_no_work(
 
     let names: Vec<_> = idle.iter().map(|stats| stats.target_name.as_str()).collect();
     let subject = subject(&names);
-    let title = if idle.len() == 1 {
-        format!("{subject} does no work")
-    } else {
-        format!("{} fuzz targets do no work", idle.len())
-    };
+    let them = them(&names);
     let ended = runs.describe();
-    let finding =
-        format!("{subject} recorded no executions in the latest {} runs: {ended}.", runs.total());
+    let finding = format!(
+        "{subject} did not try a single input in the latest {} runs: {ended}.",
+        runs.total()
+    );
+    let gain = if idle.len() == 1 {
+        "Its runs then test the code again instead of only holding a slot."
+    } else {
+        "Targets that share one cause recover together."
+    };
 
     let details: Vec<_> = idle
         .iter()
@@ -337,7 +350,10 @@ pub(super) fn suggest_no_work(
             database::types::insights::InsightScope::Project,
         )
         .unwrap_or_else(|_| unreachable!("FailureRate accepts Project scope")),
-        title: crate::insights::suggest::make_title(&title),
+        title: crate::insights::suggest::make_title(&crate::insights::wording::no_work_title(
+            &inputs.project_slug,
+            &names,
+        )),
         summary: crate::insights::suggest::make_summary(&finding),
         action: crate::insights::suggest::make_action(
             "Read the log of the latest run and find out why it ended before the fuzzer started.",
@@ -353,27 +369,43 @@ pub(super) fn suggest_no_work(
         ),
         options: crate::insights::suggest::make_options(vec![
             crate::insights::suggest::make_option(
-                "Fix what stops the fuzzer from starting",
-                "Check the image, the build and the pod events of the latest run. \
-                 Targets that share one cause recover together.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Fix what stops {them} from starting"),
+                &format!(
+                    "Open the log of the latest run, and check the image and the build first. \
+                     {gain}"
+                ),
+                [
+                    crate::insights::suggest::HIGH,
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                ],
                 true,
             ),
             crate::insights::suggest::make_option(
-                "Raise the time limit of the run",
-                "Helps only when setup uses up the limit, and takes more of the booked slot.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Give {them} more time for a run"),
+                "It helps only if the setup uses up the time limit. A longer run also holds its \
+                 slot for longer.",
+                [
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::LOW,
+                ],
                 false,
             ),
             crate::insights::suggest::make_option(
-                "Disable the target until it can run",
-                "Frees the slot for other targets, but leaves this code without fuzzing.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Pause {them} until the cause is fixed"),
+                "The slot is then free for other targets. Nothing fuzzes this code in the \
+                 meantime.",
+                [
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::MEDIUM,
+                ],
                 false,
             ),
         ]),
         expected_impact: crate::insights::suggest::make_impact(
-            "Fuzzing slots run the targets again instead of ending without any executions",
+            "The fuzzing slots test code again instead of ending without a result",
         ),
         confidence,
         rank_score: crate::insights::suggest::make_rank(

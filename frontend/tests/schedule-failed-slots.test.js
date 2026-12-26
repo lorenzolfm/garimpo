@@ -2,32 +2,33 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
-/** @type {import("vite").ViteDevServer | undefined} */
+const PROJECT_ID = "01950000-0000-7000-8000-000000000001";
+const SCHEDULE_ID = "01950000-0000-7000-8000-000000000101";
+const SLOT_FAILED_ID = "01950000-0000-7000-8000-000000000201";
+const SLOT_CRASHED_ID = "01950000-0000-7000-8000-000000000202";
+const SLOT_DONE_ID = "01950000-0000-7000-8000-000000000203";
+const RUN_PUBLIC_ID = "01950000-0000-7000-8000-000000000301";
+
+/** @type {import("vite").ViteDevServer} */
 let vite;
-/** @type {typeof import("svelte/server").render} */
-let render;
 /** @type {typeof import("../src/lib/schedule")} */
 let scheduleLib;
-/** @type {typeof import("../src/lib/week-calendar")} */
-let weekCalendarLib;
+/** @type {typeof import("../src/lib/server/schedule")} */
+let serverScheduleLib;
+/** @type {typeof import("svelte/server").render} */
+let render;
 /** @type {import("svelte").Component<any>} */
-let WeekCalendar;
+let weekCalendarComponent;
 /** @type {import("svelte").Component<any>} */
-let SlotDetailPanel;
-
-const PROJECT_ID = "0194b1a0-0000-7000-8000-000000000001";
-const SCHEDULE_ID = "0194b1a0-0000-7000-8000-000000000010";
-const SLOT_ID = "0194b1a0-0000-7000-8000-000000000100";
-const RUN_PUBLIC_ID = "0194b1a0-0000-7000-8000-000000000200";
-const NEWER_RUN_PUBLIC_ID = "0194b1a0-0000-7000-8000-000000000201";
+let slotDetailPanelComponent;
 
 /**
- * @param {Partial<import("../src/lib/schedule").SlotView>} [overrides]
+ * @param {Partial<import("../src/lib/schedule").SlotView>} overrides
  * @returns {import("../src/lib/schedule").SlotView}
  */
 function makeSlot(overrides = {}) {
   return {
-    publicId: SLOT_ID,
+    publicId: SLOT_FAILED_ID,
     projectPublicId: PROJECT_ID,
     projectSlug: "garimpo",
     schedulePublicId: SCHEDULE_ID,
@@ -44,39 +45,28 @@ function makeSlot(overrides = {}) {
     hasCrashedJob: false,
     failureReason: null,
     createdAt: "2026-12-21T00:00:00.000Z",
-    updatedAt: "2026-12-22T01:00:02.000Z",
+    updatedAt: "2026-12-22T01:00:01.000Z",
     shardIndex: 3,
     shardCount: 7,
     ...overrides,
   };
 }
 
-/**
- * @param {Partial<import("../src/lib/schedule").ScheduleView>} [overrides]
- * @returns {import("../src/lib/schedule").ScheduleView}
- */
+/** @param {Partial<import("../src/lib/schedule").ScheduleView>} overrides */
 function makeSchedule(overrides = {}) {
   return {
     publicId: SCHEDULE_ID,
     projectPublicId: PROJECT_ID,
     projectSlug: "garimpo",
-    kind: "mutation",
+    kind: /** @type {"mutation"} */ ("mutation"),
     capacityUnit: "homelab-2",
-    daysOfWeek: {
-      monday: true,
-      tuesday: true,
-      wednesday: true,
-      thursday: true,
-      friday: true,
-      saturday: true,
-      sunday: true,
-    },
+    daysOfWeek: scheduleLib.everyNightDays(),
     startMinuteOfDay: 60,
     timeZone: "UTC",
-    durationSeconds: 14_400,
+    durationSeconds: 14400,
     enabled: true,
     createdAt: "2026-12-01T00:00:00.000Z",
-    updatedAt: "2026-12-21T00:00:00.000Z",
+    updatedAt: "2026-12-22T00:00:00.000Z",
     shardCount: 7,
     nextShard: 4,
     shardCoverage: null,
@@ -85,10 +75,7 @@ function makeSchedule(overrides = {}) {
   };
 }
 
-/**
- * @param {Partial<import("../src/lib/schedule").SlotRunView>} [overrides]
- * @returns {import("../src/lib/schedule").SlotRunView}
- */
+/** @param {Partial<import("../src/lib/schedule").SlotRunView>} overrides */
 function makeRun(overrides = {}) {
   return {
     id: "8412",
@@ -99,38 +86,41 @@ function makeRun(overrides = {}) {
     headSha: "abcdef1234567890",
     actor: "garimpo[bot]",
     createdAt: "2026-12-22T01:00:00.000Z",
-    startedAt: "2026-12-22T01:00:01.000Z",
-    finishedAt: "2026-12-22T01:00:02.000Z",
+    startedAt: "2026-12-22T01:00:00.000Z",
+    finishedAt: "2026-12-22T01:00:01.000Z",
     ...overrides,
   };
 }
 
 before(async () => {
   vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
+    logLevel: "silent",
   });
-  ({ render } = await vite.ssrLoadModule("svelte/server"));
   scheduleLib = /** @type {typeof import("../src/lib/schedule")} */ (
     await vite.ssrLoadModule("/src/lib/schedule.ts")
   );
-  weekCalendarLib = /** @type {typeof import("../src/lib/week-calendar")} */ (
-    await vite.ssrLoadModule("/src/lib/week-calendar.ts")
+  serverScheduleLib = /** @type {typeof import("../src/lib/server/schedule")} */ (
+    await vite.ssrLoadModule("/src/lib/server/schedule.ts")
   );
-  WeekCalendar = (await vite.ssrLoadModule("/src/lib/components/schedule/WeekCalendar.svelte"))
-    .default;
-  SlotDetailPanel = (
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  weekCalendarComponent = (
+    await vite.ssrLoadModule("/src/lib/components/schedule/WeekCalendar.svelte")
+  ).default;
+  slotDetailPanelComponent = (
     await vite.ssrLoadModule("/src/lib/components/schedule/SlotDetailPanel.svelte")
   ).default;
 });
 
 after(async () => {
-  await vite?.close();
+  if (vite) {
+    await vite.close();
+  }
 });
 
-describe("failed slot display state classification", () => {
-  it("classifies completed non-crashed failed runs as failed", () => {
+describe("failed slot classification and visuals", () => {
+  it("classifies completed slots by their run's result and puts a crash first", () => {
     assert.equal(
       scheduleLib.slotDisplayState({
         status: "completed",
@@ -139,9 +129,6 @@ describe("failed slot display state classification", () => {
       }),
       "failed",
     );
-  });
-
-  it("preserves crash precedence over failed runState", () => {
     assert.equal(
       scheduleLib.slotDisplayState({
         status: "completed",
@@ -150,9 +137,6 @@ describe("failed slot display state classification", () => {
       }),
       "crashed",
     );
-  });
-
-  it("classifies completed succeeded or unspecified runState slots as done", () => {
     assert.equal(
       scheduleLib.slotDisplayState({
         status: "completed",
@@ -165,20 +149,21 @@ describe("failed slot display state classification", () => {
       scheduleLib.slotDisplayState({
         status: "completed",
         hasCrashedJob: false,
-        runState: null,
+        runState: "cancelled",
       }),
-      "done",
+      "cancelled",
     );
     assert.equal(
       scheduleLib.slotDisplayState({
-        status: "completed",
+        status: "active",
         hasCrashedJob: false,
+        runState: "failed",
       }),
-      "done",
+      "running",
     );
   });
 
-  it("uses semantic error tokens for SLOT_STATE_VISUALS.failed", () => {
+  it("defines semantic error styling tokens for failed slots", () => {
     const visual = scheduleLib.SLOT_STATE_VISUALS.failed;
     assert.equal(visual.label, "failed");
     assert.equal(visual.tone, "error");
@@ -189,191 +174,233 @@ describe("failed slot display state classification", () => {
   });
 });
 
-describe("slotFailureReason resolution", () => {
-  const denial =
-    "Run failed: target garimpo-mutants requests 4 CPU / 4096 MiB, exceeding homelab-2 limit";
+describe("slotView", () => {
+  const slotProto = {
+    publicId: SLOT_FAILED_ID,
+    projectPublicId: PROJECT_ID,
+    projectSlug: "garimpo",
+    kind: 1,
+    capacityUnit: "homelab-2",
+    startsAt: { seconds: 1_798_000_000n, nanos: 0 },
+    endsAt: { seconds: 1_798_003_600n, nanos: 0 },
+    status: 3,
+    runId: 8412n,
+    runPublicId: RUN_PUBLIC_ID,
+    runState: 4,
+    hasCrashedJob: false,
+    failureReason: "  batch admission denied on homelab-2\n",
+  };
 
-  it("prefers slot.failureReason for current failed slots", () => {
-    const reason = scheduleLib.slotFailureReason({
-      slot: makeSlot({ failureReason: denial }),
-      schedule: makeSchedule({
-        lastRun: {
-          runId: "8412",
-          runPublicId: RUN_PUBLIC_ID,
-          state: "failed",
-          startedAt: "2026-12-22T01:00:01.000Z",
-          finishedAt: "2026-12-22T01:00:02.000Z",
-          failureReason: "stale schedule summary",
-        },
-      }),
-      run: makeRun(),
-    });
-    assert.equal(reason, denial);
+  it("carries the failure reason of the slot's own run", () => {
+    const slot = serverScheduleLib.slotView(slotProto);
+    assert.equal(slot.runState, "failed");
+    assert.equal(slot.failureReason, "batch admission denied on homelab-2");
+    assert.equal(
+      serverScheduleLib.slotView({ ...slotProto, failureReason: undefined }).failureReason,
+      null,
+    );
   });
 
-  it("returns stored slot.failureReason for historical slots even after a newer run", () => {
-    const historicalReason = "historical night admission failure";
-    const reason = scheduleLib.slotFailureReason({
-      slot: makeSlot({ failureReason: historicalReason }),
-      schedule: makeSchedule({
-        lastRun: {
-          runId: "9001",
-          runPublicId: NEWER_RUN_PUBLIC_ID,
-          state: "succeeded",
-          startedAt: "2026-12-23T01:00:01.000Z",
-          finishedAt: "2026-12-23T04:00:00.000Z",
-          failureReason: null,
-        },
-      }),
-      run: makeRun(),
-    });
-    assert.equal(reason, historicalReason);
-  });
-
-  it("does not leak an unrelated schedule.lastRun.failureReason onto historical slots", () => {
-    const reason = scheduleLib.slotFailureReason({
-      slot: makeSlot({ failureReason: null }),
-      schedule: makeSchedule({
-        lastRun: {
-          runId: "9001",
-          runPublicId: NEWER_RUN_PUBLIC_ID,
-          state: "failed",
-          startedAt: "2026-12-23T01:00:01.000Z",
-          finishedAt: "2026-12-23T01:00:02.000Z",
-          failureReason: "newer night failure",
-        },
-      }),
-      run: makeRun(),
-    });
-    assert.equal(reason, null);
-  });
-
-  it("falls back to matching schedule.lastRun.failureReason when slot reason is unset", () => {
-    const reason = scheduleLib.slotFailureReason({
-      slot: makeSlot({ failureReason: null }),
-      schedule: makeSchedule({
-        lastRun: {
-          runId: "8412",
-          runPublicId: RUN_PUBLIC_ID,
-          state: "failed",
-          startedAt: "2026-12-22T01:00:01.000Z",
-          finishedAt: "2026-12-22T01:00:02.000Z",
-          failureReason: denial,
-        },
-      }),
-      run: makeRun(),
-    });
-    assert.equal(reason, denial);
-  });
-
-  it("resolves slot.failureReason for one-off failed slots without a schedule", () => {
-    const reason = scheduleLib.slotFailureReason({
-      slot: makeSlot({
-        schedulePublicId: null,
-        scheduleDate: null,
-        scheduleTimeZone: null,
-        failureReason: denial,
-      }),
-      schedule: null,
-      run: makeRun(),
-    });
-    assert.equal(reason, denial);
-  });
-
-  it("formats run.cancelReason for cancelled slots and ignores unspecified", () => {
-    const cancelledReason = scheduleLib.slotFailureReason({
-      slot: makeSlot({ status: "cancelled", runState: "cancelled", failureReason: null }),
-      schedule: null,
-      run: makeRun({ state: "cancelled", cancelReason: "timeout" }),
-    });
-    assert.equal(cancelledReason, "Run cancelled: Timed out");
-
-    const unspecifiedReason = scheduleLib.slotFailureReason({
-      slot: makeSlot({ status: "cancelled", runState: "cancelled", failureReason: null }),
-      schedule: null,
-      run: makeRun({ state: "cancelled", cancelReason: "unspecified" }),
-    });
-    assert.equal(unspecifiedReason, null);
+  it("rejects a reason on a run that did not fail, and a run without its state", () => {
+    assert.throws(
+      () => serverScheduleLib.slotView({ ...slotProto, runState: 3 }),
+      /has failure_reason on state 'succeeded'/,
+    );
+    assert.throws(
+      () =>
+        serverScheduleLib.slotView({
+          ...slotProto,
+          runState: undefined,
+          failureReason: undefined,
+        }),
+      /run_id and run_state disagree/,
+    );
+    assert.throws(
+      () =>
+        serverScheduleLib.slotView({
+          ...slotProto,
+          status: 4,
+          runId: undefined,
+          failureReason: undefined,
+        }),
+      /run_id and run_state disagree/,
+    );
   });
 });
 
-describe("WeekCalendar and SlotDetailPanel failed slot rendering", () => {
-  it("renders failed slots with error styling and failed aria-label on desktop and mobile", () => {
-    const slot = makeSlot();
-    const segmentsByDay = scheduleLib.segmentSlotsForWeek([slot], "2026-12-21", "UTC");
-    const segment = segmentsByDay["2026-12-22"][0];
-    assert.equal(segment.displayState, "failed");
-    const expectedAria = weekCalendarLib.segmentAriaLabel(segment, "UTC");
-    assert.match(expectedAria, /garimpo mutation, shard 3\/7, failed, 01:00–05:00 on homelab-2/);
+describe("slotRunProblem", () => {
+  it("titles the problem by the run's result, also before the slot completes", () => {
+    const failureReason = "worker lost during fuzzing";
+    const run = makeRun();
+    assert.deepEqual(scheduleLib.slotRunProblem({ slot: makeSlot({ failureReason }), run }), {
+      title: "Run failed",
+      reason: failureReason,
+    });
+    assert.deepEqual(
+      scheduleLib.slotRunProblem({ slot: makeSlot({ status: "active", failureReason }), run }),
+      { title: "Run failed", reason: failureReason },
+    );
+    assert.deepEqual(
+      scheduleLib.slotRunProblem({ slot: makeSlot({ hasCrashedJob: true, failureReason }), run }),
+      { title: "Crash detected", reason: failureReason },
+    );
+  });
 
-    const { body } = render(WeekCalendar, {
+  it("prefers the reason of a cancelled run's jobs over the generic cancel reason", () => {
+    const run = makeRun({ state: "cancelled", cancelReason: "timeout" });
+    const failureReason = "Not started before its slot ended: desktop is offline";
+    assert.deepEqual(
+      scheduleLib.slotRunProblem({
+        slot: makeSlot({ runState: "cancelled", failureReason }),
+        run,
+      }),
+      { title: "Run cancelled", reason: failureReason },
+    );
+    assert.deepEqual(
+      scheduleLib.slotRunProblem({ slot: makeSlot({ runState: "cancelled" }), run }),
+      { title: "Run cancelled", reason: "Timed out" },
+    );
+  });
+
+  it("reports nothing for a slot without a run or with a run that did not fail", () => {
+    for (const runState of /** @type {const} */ ([null, "pending", "running", "succeeded"])) {
+      assert.equal(scheduleLib.slotRunProblem({ slot: makeSlot({ runState }), run: null }), null);
+    }
+  });
+});
+
+describe("WeekCalendar failed slot rendering", () => {
+  it("renders failed slots with error styling and failed aria-label on desktop and mobile", () => {
+    const failedSlot = makeSlot({
+      publicId: SLOT_FAILED_ID,
+      status: "completed",
+      runState: "failed",
+      hasCrashedJob: false,
+    });
+    const crashedSlot = makeSlot({
+      publicId: SLOT_CRASHED_ID,
+      projectSlug: "lune",
+      kind: "fuzz",
+      startsAt: "2026-12-23T01:00:00.000Z",
+      endsAt: "2026-12-23T04:00:00.000Z",
+      status: "completed",
+      runState: "failed",
+      hasCrashedJob: true,
+      shardIndex: null,
+      shardCount: null,
+    });
+    const doneSlot = makeSlot({
+      publicId: SLOT_DONE_ID,
+      projectSlug: "elo",
+      kind: "fuzz",
+      startsAt: "2026-12-21T01:00:00.000Z",
+      endsAt: "2026-12-21T04:00:00.000Z",
+      status: "completed",
+      runState: "succeeded",
+      hasCrashedJob: false,
+      shardIndex: null,
+      shardCount: null,
+    });
+
+    const rendered = render(weekCalendarComponent, {
       props: {
-        slots: [slot],
+        slots: [doneSlot, failedSlot, crashedSlot],
         ciSchedules: [],
         ciScheduleRuns: [],
         weekStart: "2026-12-21",
         browserTimeZone: "UTC",
-        now: new Date("2026-12-24T11:30:00.000Z"),
-        selectedSlotId: slot.publicId,
+        now: new Date("2026-12-24T12:00:00.000Z"),
+        selectedSlotId: SLOT_FAILED_ID,
         slotHref: (/** @type {string} */ id) => `/schedule?slot=${id}`,
         onSelectOpenSlot: () => {},
       },
     });
-    const ariaMatches = body.match(
-      /garimpo mutation, shard 3\/7, failed, 01:00–05:00 on homelab-2/g,
+
+    const failedAriaMatches = rendered.body.match(
+      /aria-label="garimpo mutation, shard 3\/7, failed,/g,
     );
-    assert.equal(ariaMatches?.length, 2, "expected failed aria-label on both desktop and mobile");
-    assert.match(body, /border-status-error-border bg-status-error-bg text-status-error-text/);
-    assert.doesNotMatch(body, /bg-status-ok-bg/);
+    assert.equal(failedAriaMatches?.length, 2);
+    assert.match(rendered.body, /aria-label="lune fuzz, crashed,/);
+    assert.match(rendered.body, /aria-label="elo fuzz, done,/);
+    assert.match(rendered.body, /border-status-error-border bg-status-error-bg/);
   });
+});
 
-  it("renders error AlertBanner with failure reason in SlotDetailPanel", () => {
-    const denial =
-      "target garimpo-mutants requests 4 CPU / 4096 MiB, exceeding homelab-2 batch admission limit";
-    const { body } = render(SlotDetailPanel, {
+describe("SlotDetailPanel failure reason banner", () => {
+  /** @param {import("../src/lib/schedule").SlotDetailView} detail */
+  function renderPanel(detail) {
+    return render(slotDetailPanelComponent, {
       props: {
-        detail: {
-          slot: makeSlot({ failureReason: denial }),
-          schedule: makeSchedule(),
-          run: makeRun(),
-          jobs: [],
-        },
+        detail,
         projects: [],
         browserTimeZone: "UTC",
-        now: new Date("2026-12-24T11:30:00.000Z"),
+        now: new Date("2026-12-24T12:00:00.000Z"),
         closeHref: "/schedule",
         onEditSchedule: () => {},
         onEditSlot: () => {},
         onActionCompleted: () => {},
       },
     });
-    assert.match(body, /role="alert"/);
-    assert.match(body, /border-status-error-border bg-status-error-bg text-status-error-text/);
-    assert.ok(body.includes(denial));
-    assert.match(body, /Open run #8412/);
+  }
+
+  it("renders error AlertBanner with slot.failureReason and failed badge", () => {
+    const reason =
+      "target garimpo-mutants requests 4 CPU / 4096 MiB, exceeding homelab-2 batch limit";
+    const rendered = renderPanel({
+      slot: makeSlot({ failureReason: reason }),
+      schedule: makeSchedule(),
+      run: makeRun(),
+      jobs: [],
+    });
+
+    assert.match(rendered.body, /role="alert"/);
+    assert.match(rendered.body, /Run failed/);
+    assert.ok(rendered.body.includes(reason));
+    assert.match(rendered.body, /bg-status-error-bg/);
   });
 
-  it("falls back gracefully with run link when a failed slot has no stored reason", () => {
-    const { body } = render(SlotDetailPanel, {
-      props: {
-        detail: {
-          slot: makeSlot({ failureReason: null }),
-          schedule: null,
-          run: makeRun(),
-          jobs: [],
-        },
-        projects: [],
-        browserTimeZone: "UTC",
-        now: new Date("2026-12-24T11:30:00.000Z"),
-        closeHref: "/schedule",
-        onEditSchedule: () => {},
-        onEditSlot: () => {},
-        onActionCompleted: () => {},
-      },
+  it("links to the run when a failed slot has no reason", () => {
+    const rendered = renderPanel({
+      slot: makeSlot(),
+      schedule: makeSchedule(),
+      run: makeRun(),
+      jobs: [],
     });
-    assert.match(body, /role="alert"/);
-    assert.match(body, /This slot's run failed\./);
-    assert.match(body, /href="\/runs\/8412"/);
-    assert.match(body, /Open run #8412/);
+
+    assert.match(rendered.body, /role="alert"/);
+    assert.match(rendered.body, /No reason was recorded\./);
+    assert.equal(rendered.body.match(/href="\/runs\/8412"/g)?.length, 2);
+  });
+
+  it("renders formatted cancelReason for cancelled slots", () => {
+    const rendered = renderPanel({
+      slot: makeSlot({
+        status: "cancelled",
+        runState: "cancelled",
+        failureReason: null,
+      }),
+      schedule: makeSchedule(),
+      run: makeRun({ state: "cancelled", cancelReason: "timeout" }),
+      jobs: [],
+    });
+
+    assert.match(rendered.body, /role="alert"/);
+    assert.match(rendered.body, /Run cancelled/);
+    assert.match(rendered.body, /Timed out/);
+  });
+
+  it("omits error AlertBanner for succeeded slots", () => {
+    const rendered = renderPanel({
+      slot: makeSlot({
+        status: "completed",
+        runState: "succeeded",
+        failureReason: null,
+      }),
+      schedule: makeSchedule(),
+      run: makeRun({ state: "succeeded" }),
+      jobs: [],
+    });
+
+    assert.doesNotMatch(rendered.body, /role="alert"/);
   });
 });

@@ -1796,11 +1796,12 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     assert_eq!(unverified[0].target.scope().to_string(), "check:rare");
     assert!(unverified[0].recheck_note.as_deref().unwrap().contains("3 of the 5 needed"));
     assert_eq!(cards.iter().map(|c| c.rank_score.get()).collect::<Vec<_>>(), [75., 50., 50.]);
-    let fleet = cards.iter().find(|c| c.title.as_str() == "Fleet CI queue wait").unwrap();
+    let fleet =
+        cards.iter().find(|c| c.title.as_str().starts_with("CI jobs of the fleet")).unwrap();
     for name in ["garimpo", "app-2", "app-3", "app-4", "app-5"] {
         assert!(fleet.evidence.affected_projects().iter().any(|(_, slug)| slug.as_str() == name));
     }
-    assert!(fleet.summary.as_ref().unwrap().as_str().contains("4 slots"));
+    assert!(fleet.summary.as_ref().unwrap().as_str().contains("4 job slots"));
     assert!(original.contains(&*fleet.previous_insight_id.unwrap()));
     let filtered = database::within(
         database::Budget::of(1),
@@ -1844,13 +1845,14 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
         assert!(!body.contains(private_detail));
     }
     assert!(cards.iter().any(|c| c.action.as_str().contains("workspace-tests")));
-    assert!(cards.iter().any(|c| c.action.as_str().contains("timings are missing")));
+    assert!(cards.iter().any(|c| c.action.as_str().contains("don't show which step")));
     for card in &cards {
         assert!(card.evidence.sample_count() >= 5);
-        assert!(card.expected_impact.as_ref().unwrap().as_str().contains("min lost/week"));
+        assert!(card.expected_impact.as_ref().unwrap().as_str().ends_with("lost a week"));
         if card.id != fleet.id {
             assert!(original.contains(&*card.id));
-            assert!(card.summary.as_ref().unwrap().as_str().contains("Daily p95"));
+            let details = card.evidence.details();
+            assert!(details.iter().any(|line| line.starts_with("The slowest runs of a day went")));
         }
     }
     let history = list(true).await.unwrap();
@@ -2093,7 +2095,7 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
         time::Duration::WEEK
     );
     assert!(regressed.evidence.summary().contains("from 2026-12-07 to 2026-12-14"));
-    assert!(regressed.summary.as_ref().unwrap().as_str().contains("2026-11-28"));
+    assert!(regressed.evidence.details().iter().any(|line| line.contains("2026-11-28")));
 
     let history = list(true).await.unwrap();
     let reason = |key: &str| {
@@ -2247,7 +2249,7 @@ async fn sweep_follows_a_check_that_became_slow_and_expires_it_once_it_is_fast_a
     assert_eq!(slow[0].baseline_window_start, slow_since);
     assert_eq!(slow[0].baseline_window_end, now);
     let details = slow[0].evidence.details();
-    assert!(details[0].contains("from a median of 1.5m to 10.0m on 2026-12-13"), "{details:?}");
+    assert!(details[0].contains("from 1.5 min to 10 min on 2026-12-13"), "{details:?}");
 
     record(now, 10, 90).await;
     *clock.lock().unwrap() = now + time::Duration::hours(10);
@@ -2586,11 +2588,14 @@ async fn sweep_ranks_queues_checks_and_shared_builds_by_how_much_later_runs_fini
         ]
     );
     let shared = &cards[1];
-    assert_eq!(shared.title.as_str(), "Building app-tested-0.1.0 holds up image and package");
+    assert_eq!(
+        shared.title.as_str(),
+        "Building app-tested-0.1.0 holds up image and package of checks"
+    );
     let details = shared.evidence.details();
     assert!(
         details.iter().any(|line| {
-            line.contains("11.7m over 5 uncached runs. 5 of 10 runs (50%) were cached")
+            line.contains("measured over 5 runs. Another 5 runs (50%) had nothing to build.")
         }),
         "{details:?}"
     );
@@ -2689,10 +2694,10 @@ async fn sweep_counts_every_cargo_command_that_rebuilt_dependencies() {
     assert_eq!(card.fingerprint.as_ref().unwrap().as_str(), "metrics:cargo-cache-miss:clippy");
     assert!((card.rank_score.get() - 18.0).abs() < 1e-6);
     let summary = card.summary.as_ref().unwrap().as_str();
-    assert!(summary.contains("2 of 3 Cargo commands"), "{summary}");
-    assert!(summary.contains("rebuilt 6 external crates"), "{summary}");
+    assert!(summary.contains("2 of its 3 Cargo commands"), "{summary}");
+    assert!(summary.contains("built 6 dependencies again"), "{summary}");
     let option = card.options.as_slice().iter().find(|option| option.recommended()).unwrap();
-    assert!(option.title().contains("package selections"));
+    assert!(option.title().ends_with("for these packages too"));
     assert!(option.tradeoffs().contains("`-p seal --lib`, `-p totp --lib`"));
     close.close();
 }
@@ -3561,7 +3566,9 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
     assert_eq!(insights.len(), 2);
 
     let seal_insight = &insights[0];
-    assert!(seal_insight.title.as_str().contains("seal/src/lib.rs::verify_tag"));
+    assert!(
+        seal_insight.title.as_str().ends_with("miss 5 changes in verify_tag of seal/src/lib.rs")
+    );
     assert_eq!(
         seal_insight.target.metric(),
         database::types::insights::InsightMetric::MutationClusterSurvivors
@@ -3569,12 +3576,12 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
     assert!((seal_insight.baseline_value.get() - 5.0).abs() < 1e-6);
     assert_eq!(seal_insight.options.as_slice().len(), 3);
     assert!(seal_insight.options.as_slice()[0].recommended());
-    assert!(seal_insight.options.as_slice()[0].title().contains("behavioral or invariant test"));
-    assert!(seal_insight.options.as_slice()[1].title().contains("Delete dead or unreachable"));
-    assert!(seal_insight.options.as_slice()[2].title().contains(".cargo/mutants.toml"));
+    assert!(seal_insight.options.as_slice()[0].title().starts_with("Add a test"));
+    assert!(seal_insight.options.as_slice()[1].title().starts_with("Remove the code"));
+    assert!(seal_insight.options.as_slice()[2].title().starts_with("Exclude"));
 
     let db_insight = &insights[1];
-    assert!(db_insight.title.as_str().contains("database/src/queries/insights.rs::check_bounds"));
+    assert!(db_insight.title.as_str().ends_with("miss 3 changes in check_bounds of insights.rs"));
     assert!((db_insight.baseline_value.get() - 3.0).abs() < 1e-6);
 
     let opener = RecordingIssueOpener {
@@ -4335,12 +4342,14 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     assert!(open["fuzz:crash-rate:unknown"].recheck_note.is_some());
     let crasher = &open["fuzz:crash-rate:crasher"];
     assert!((crasher.baseline_value.get() - 0.4).abs() < 1e-9);
-    assert!(crasher.evidence.summary().contains("crashed in 2/5 recent runs"));
+    assert!(
+        crasher.evidence.summary().starts_with("2 of the 5 latest runs of fuzz target crasher")
+    );
     let no_work = &open["fuzz:no-work"];
-    assert_eq!(no_work.title.as_str(), "Fuzz target idle does no work");
+    assert_eq!(no_work.title.as_str(), "Fuzz target idle of garimpo ends before fuzzing starts");
     assert_eq!(
         no_work.evidence.summary(),
-        "Fuzz target idle recorded no executions in the latest 3 runs: 2 timed out, 1 failed."
+        "Fuzz target idle did not try a single input in the latest 3 runs: 2 timed out, 1 failed."
     );
     assert!((no_work.baseline_value.get() - 3.0 / 11.0).abs() < 1e-9);
     let history = list(true).await;
@@ -4356,7 +4365,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     assert_eq!(keys(&shared), keys(&open));
     let no_work = &shared["fuzz:no-work"];
     assert_eq!(no_work.id, open["fuzz:no-work"].id);
-    assert_eq!(no_work.title.as_str(), "2 fuzz targets do no work");
+    assert_eq!(no_work.title.as_str(), "2 fuzz targets of garimpo end before fuzzing starts");
     assert!(no_work.evidence.summary().contains("(idle, second)"));
     assert!(no_work.evidence.details().contains(&"second: latest 3 runs: 3 timed out".to_owned()));
 
@@ -4478,7 +4487,7 @@ async fn stuck_and_slower_fuzz_targets_share_a_card_until_none_is_left() {
         ["fuzz:slower", "fuzz:stagnant-corpus:frame", "fuzz:stuck"]
     );
     assert_eq!(targets_of(&open["fuzz:slower"]), ["rpc"]);
-    assert_eq!(open["fuzz:slower"].title.as_str(), "Fuzz target rpc got 50% slower");
+    assert_eq!(open["fuzz:slower"].title.as_str(), "Fuzz target rpc of garimpo got 50% slower");
     assert_eq!(targets_of(&open["fuzz:stuck"]), ["frame", "parser", "rpc"]);
     let started = &open["fuzz:stagnant-corpus:frame"];
     assert!(started.resolution.is_none());

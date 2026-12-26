@@ -47,14 +47,23 @@ fn claims(
 
 fn sources(insights: &[database::queries::analyses::CitedInsight]) -> Vec<Cited> {
     let mut found: Vec<Cited> = Vec::new();
-    let mut add = |id: String, label: &str, text: &str, is_from_database: bool| {
-        let text = sentinel::render::code(text);
+    let mut add = |id: String, label: &str, text: String, detail: String, is_from_database| {
         if let Some(known) = found.iter_mut().find(|cited| cited.source.id == id) {
-            known.source.text.push_str("; ");
+            known.source.text.push(' ');
             known.source.text.push_str(&text);
+            if let Some(known) = &mut known.source.detail {
+                known.push('\n');
+                known.push_str(&detail);
+            }
             return;
         }
-        let source = sentinel::solution::Source { id, label: label.to_owned(), text, url: None };
+        let source = sentinel::solution::Source {
+            id,
+            label: label.to_owned(),
+            text,
+            detail: Some(detail),
+            url: None,
+        };
         found.push(Cited { source, is_from_database });
     };
     for cited in insights {
@@ -64,16 +73,20 @@ fn sources(insights: &[database::queries::analyses::CitedInsight]) -> Vec<Cited>
                 database::types::observability::ProjectProbeKind::Logs => "Logs",
                 database::types::observability::ProjectProbeKind::Traces => "Traces",
             };
-            add(evidence.result_id.to_string(), label, &measured(evidence), false);
+            let id = evidence.result_id.to_string();
+            add(id, label, measured_plainly(evidence), measured(evidence), false);
         }
         for evidence in &cited.database_evidence {
-            add(evidence.result_id.to_string(), "Database", &counted(evidence), true);
+            let id = evidence.result_id.to_string();
+            add(id, "Database", counted_plainly(evidence), counted(evidence), true);
         }
     }
     found
 }
 
-fn stored_solutions(json: Option<serde_json::Value>) -> Vec<sentinel::solution::Solution> {
+pub(crate) fn stored_solutions(
+    json: Option<serde_json::Value>,
+) -> Vec<sentinel::solution::Solution> {
     let Some(json) = json else {
         return Vec::new();
     };
@@ -148,6 +161,28 @@ fn measured(evidence: &database::queries::analyses::Evidence) -> String {
         sentinel::config::format_value(evidence.observed_value),
         sentinel::render::when(evidence.window_start),
         sentinel::render::when(evidence.window_end),
+    )
+}
+
+fn measured_plainly(evidence: &database::queries::analyses::Evidence) -> String {
+    format!(
+        "The {} was {} between {} and {}.",
+        evidence.measure.label(),
+        sentinel::problem::words::number(evidence.observed_value),
+        sentinel::render::when(evidence.window_start),
+        sentinel::render::when(evidence.window_end),
+    )
+}
+
+fn counted_plainly(evidence: &database::queries::analyses::DatabaseEvidence) -> String {
+    let what = evidence.column_name.as_ref().map_or_else(
+        || "number of rows".to_owned(),
+        |column| sentinel::problem::words::spoken(column.as_str()),
+    );
+    format!(
+        "The {what} was {} on {}.",
+        sentinel::problem::words::number(evidence.observed_value),
+        sentinel::render::when(evidence.asked_at),
     )
 }
 

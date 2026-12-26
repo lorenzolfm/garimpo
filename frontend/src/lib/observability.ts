@@ -1,4 +1,5 @@
 import { FEED_TYPE_LABELS, type DataSourceView, type FeedTypeName } from "$lib/data-sources";
+import { severityLabel } from "$lib/inbox";
 import { isTrimmedUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
@@ -319,18 +320,6 @@ export function formatWindowSeconds(seconds: number): string {
   return `${seconds}s`;
 }
 
-export function severityTone(severity: ProjectProbeSeverityName): "info" | "warning" | "error" {
-  switch (severity) {
-    case "info":
-      return "info";
-    case "warning":
-      return "warning";
-    case "high":
-    case "critical":
-      return "error";
-  }
-}
-
 export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResult {
   const errors: string[] = [];
   const name = draft.name.trim();
@@ -375,7 +364,7 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
     ? (draft.severity as ProjectProbeSeverityName)
     : null;
   if (!severity) {
-    errors.push("Severity must be info, warning, high, or critical.");
+    errors.push("Priority must be Low, Medium, High, or Critical.");
   }
 
   const hasComp = draft.thresholdComparator.trim().length > 0;
@@ -407,9 +396,10 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
       ? formatWindowSeconds(parsedWindow)
       : `${rawWindow || "?"}s`;
   const statusWord = draft.enabled ? "enabled" : "paused";
+  const priority = severity ? severityLabel(severity) : "?";
   const summary =
     `${name || "unnamed-probe"} · ${kind ?? "?"} via ${draft.feed?.name ?? "?"} · ` +
-    `trigger ${thresholdSummary} over ${windowLabel} · ${severity ?? "?"} (${statusWord})`;
+    `trigger ${thresholdSummary} over ${windowLabel} · ${priority} (${statusWord})`;
 
   return {
     valid: errors.length === 0,

@@ -201,8 +201,16 @@ function nameOf<Name extends string>(names: Record<Name, number>, value: number)
   return found;
 }
 
+export function gradeName(grade: InboxGrade | undefined): InboxGradeName | null {
+  return grade === undefined || grade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, grade);
+}
+
 function webUrl(url: string | undefined): string | null {
   return url !== undefined && /^https?:\/\//.test(url) ? url : null;
+}
+
+function textOrNull(text: string): string | null {
+  return text.trim() || null;
 }
 
 function memberView(member: InboxMember): InboxMemberView {
@@ -222,13 +230,13 @@ function memberView(member: InboxMember): InboxMemberView {
     grade: nameOf(GRADES, member.grade),
     reason: member.reason,
     ruledGrade: nameOf(GRADES, member.ruledGrade),
-    chosenGrade:
-      member.chosenGrade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, member.chosenGrade),
+    chosenGrade: gradeName(member.chosenGrade),
     startedAt: timestampToIso(member.startedAt),
     changedAt: timestampToIso(member.changedAt),
     stoppedAt: timestampToIso(member.stoppedAt),
     comebacks: member.comebacks,
     issueUrl: webUrl(member.issueUrl),
+    recommendedFix: textOrNull(member.recommendedFix),
   };
 }
 
@@ -244,6 +252,7 @@ function rowView(row: InboxRow): InboxRowView {
     startedAt: timestampToIso(row.startedAt),
     problems: row.problems,
     members: row.members.map(memberView),
+    recommendedFix: textOrNull(row.recommendedFix),
   };
 }
 
@@ -353,8 +362,15 @@ function linkOf(url: string | undefined): string | null {
   return url !== undefined && /^\/(?![/\\])/.test(url) ? url : webUrl(url);
 }
 
-function sourceView({ id, label, text, url, at }: InboxSource): SourceView {
-  return { id, label, text, url: linkOf(url), at: timestampToIso(at) };
+function sourceView(source: InboxSource): SourceView {
+  return {
+    id: source.id,
+    label: source.label,
+    text: source.text,
+    technicalDetail: textOrNull(source.technicalDetail),
+    url: linkOf(source.url),
+    at: timestampToIso(source.at),
+  };
 }
 
 function ratingView(rating: InboxRating | undefined): RatingView {
@@ -541,6 +557,9 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
   return {
     member: memberView(found.member),
     goal: found.goal,
+    whatIsWrong: textOrNull(found.whatIsWrong),
+    whyItMatters: textOrNull(found.whyItMatters),
+    noRecommendation: textOrNull(found.noRecommendation),
     claims: found.claims.map(({ text, sourceIds }) => ({ text, sourceIds })),
     sources: found.sources.map(sourceView),
     solutions: found.solutions.map((solution) => ({

@@ -15,6 +15,7 @@
   import { INBOX_KINDS, itemHref, labelIn } from "$lib/inbox";
   import {
     ITEM_TABS,
+    RUNBOOK_SOURCE,
     STARTED_POLLS_MAX,
     STARTED_POLL_MS,
     needsStepUp,
@@ -35,6 +36,7 @@
   import ItemActivity from "./ItemActivity.svelte";
   import ItemEvidence from "./ItemEvidence.svelte";
   import ItemHeader from "./ItemHeader.svelte";
+  import Runbook from "./Runbook.svelte";
   import SolutionCard, { type PromptDraft } from "./SolutionCard.svelte";
 
   interface Props {
@@ -71,6 +73,8 @@
     }
     return planEdits?.digest === item.plan.digest ? planEdits : planEdit(item.plan);
   });
+  const runbook = $derived(item.sources.find(({ id }) => id === RUNBOOK_SOURCE) ?? null);
+  const facts = $derived(item.sources.filter((source) => source !== runbook));
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 
   let tab = $state<ItemTabName>("solutions");
@@ -192,8 +196,16 @@
     await goto(outcome.location, { refreshAll: true });
   }
 
+  async function openSolution(index: number) {
+    tab = "solutions";
+    await tick();
+    const card = document.getElementById(`solution-${index + 1}`);
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView();
+  }
+
   async function openSource(id: string) {
-    tab = "evidence";
+    tab = id === RUNBOOK_SOURCE ? "solutions" : "evidence";
     await tick();
     document.getElementById(`source-${id}`)?.focus();
   }
@@ -218,9 +230,7 @@
     const solution = optionOfKey(event.key, item.solutions.length);
     if (solution !== null) {
       event.preventDefault();
-      tab = "solutions";
-      await tick();
-      document.getElementById(`solution-${solution + 1}`)?.focus();
+      await openSolution(solution);
     }
   }
 
@@ -258,8 +268,23 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#snippet steps()}
+  {#if runbook}
+    <section
+      id={`source-${runbook.id}`}
+      tabindex="-1"
+      aria-labelledby={`${uid}-runbook`}
+      class="surface-card scroll-mt-20 space-y-4 rounded-card border border-border-subtle p-5
+             sm:p-6"
+    >
+      <h3 id={`${uid}-runbook`} class="text-lg font-semibold tracking-tight">Runbook</h3>
+      <Runbook text={runbook.text} />
+    </section>
+  {/if}
+{/snippet}
+
 <div class="space-y-6">
-  <ItemHeader {item} {now} onsource={openSource} />
+  <ItemHeader {item} {now} onsource={openSource} onsolution={openSolution} />
 
   {#if problem}
     <AlertBanner>{problem}</AlertBanner>
@@ -350,11 +375,13 @@
       {#if item.plan && plan}
         <FixPlan plan={item.plan} edit={plan} onedit={(edit) => (planEdits = edit)} />
       {/if}
+      {#if item.noRecommendation !== null}{@render steps()}{/if}
       {#each item.solutions as solution, index (solution.option)}
         <SolutionCard
           {solution}
           {index}
           count={item.solutions.length}
+          isRecommended={item.noRecommendation === null}
           {ready}
           draft={draftOf(solution)}
           isEdited={edits[keyOf(solution)] !== undefined}
@@ -372,6 +399,7 @@
           onselect={() => pickSolution(solution)}
         />
       {/each}
+      {#if item.noRecommendation === null}{@render steps()}{/if}
       {#if design}<DesignSystem system={design.system} />{/if}
     </div>
 
@@ -383,7 +411,7 @@
     >
       <SurfaceCard as="section" ariaLabelledby={`${uid}-activity`} class="space-y-4">
         <h2 id={`${uid}-activity`} class="text-lg font-semibold tracking-tight">Activity</h2>
-        <ItemActivity summary={item.activity} events={item.events} />
+        <ItemActivity summary={item.activity} events={item.events} {now} />
       </SurfaceCard>
     </div>
 
@@ -395,7 +423,7 @@
     >
       <SurfaceCard as="section" ariaLabelledby={`${uid}-evidence`} class="space-y-4">
         <h2 id={`${uid}-evidence`} class="text-lg font-semibold tracking-tight">Evidence</h2>
-        <ItemEvidence sources={item.sources} chart={item.chart} {now} />
+        <ItemEvidence sources={facts} chart={item.chart} {now} />
         {#if suggestion}<SuggestionEvidence detail={suggestion} />{/if}
       </SurfaceCard>
     </div>

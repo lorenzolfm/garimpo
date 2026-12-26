@@ -746,7 +746,7 @@ min_active_minutes = 0
     assert_eq!(suggestion.issue_number, None);
     assert!(suggestion.title.unwrap().contains("db"), "{}", suggestion.body);
     assert!(suggestion.labels.contains(&"sentinel".to_owned()));
-    for section in ["What happened", "Evidence", "Likely cause", "Suggested fix"] {
+    for section in ["What happened", "Why it matters", "Likely cause", "What to do", "Evidence"] {
         assert!(suggestion.body.contains(section), "{}", suggestion.body);
     }
     let suggested = harness
@@ -1186,7 +1186,7 @@ min_active_minutes = 0
     );
     let findings = harness.client.list_findings(list.clone()).await.unwrap().into_inner().findings;
     assert_eq!(findings.len(), 2);
-    let fp = &findings.iter().find(|row| row.title == "DiskFull").unwrap().fingerprint;
+    let fp = &findings.iter().find(|row| row.title.contains("disk")).unwrap().fingerprint;
     harness.press(fp, crate::proto::SentinelActionKind::Open).await;
     let opened = harness.wait_for_state(fp, crate::proto::SentinelFindingState::Open).await;
     assert_eq!(opened.sightings.len(), 1);
@@ -1240,7 +1240,7 @@ min_active_minutes = 0
         .into_inner()
         .findings
         .into_iter()
-        .find(|row| row.title == "Noise")
+        .find(|row| row.title.contains("oise"))
         .unwrap();
     assert_eq!(noise.absent_sweeps, 0);
     assert_eq!(noise.state, i32::from(crate::proto::SentinelFindingState::Held));
@@ -1473,7 +1473,7 @@ min_active_minutes = 0
     send_alert(&harness.router, &alerts[1]).await;
     wait_for_webhook_sql(
         &db,
-        "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'Second'
+        "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'db: Second'
          AND hold_reason = 'today''s suggestions are used up')",
     )
     .await;

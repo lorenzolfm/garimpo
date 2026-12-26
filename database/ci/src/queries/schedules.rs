@@ -594,22 +594,59 @@ struct RunFailureJobRow {
     summary_markdown: Option<crate::types::SummaryMarkdown>,
 }
 
-async fn load_slot_end_reasons(
+async fn load_failing_job_reasons(
     connection: &mut crate::ReadConnection<'_>,
-    runs: &std::collections::BTreeMap<crate::types::RunId, crate::queries::runs::RunRow>,
+    run_ids: &[crate::types::RunId],
 ) -> Result<std::collections::BTreeMap<crate::types::RunId, String>, crate::Error> {
-    let cancelled: Vec<crate::types::RunId> = runs
-        .values()
-        .filter(|run| run.state == crate::types::RunState::Cancelled)
-        .map(|run| run.id)
-        .collect();
-    if cancelled.is_empty() {
+    if run_ids.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
-    let count = u16::try_from(cancelled.len())
+    let count = u16::try_from(run_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
+    let failing_states = [
+        crate::types::JobState::Failed,
+        crate::types::JobState::WorkerLost,
+        crate::types::JobState::TimedOut,
+        crate::types::JobState::Crashed,
+        crate::types::JobState::Preempted,
+    ];
+    let jobs: Vec<RunFailureJobRow> = crate::schema::jobs::table
+        .filter(
+            crate::schema::jobs::run_id
+                .eq_any(run_ids)
+                .and(crate::schema::jobs::state.eq_any(failing_states)),
+        )
+        .distinct_on(crate::schema::jobs::run_id)
+        .order((crate::schema::jobs::run_id.asc(), crate::schema::jobs::id.asc()))
+        .select(RunFailureJobRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    Ok(jobs
+        .into_iter()
+        .map(|job| {
+            let reason = job
+                .summary_markdown
+                .as_ref()
+                .and_then(extract_schedule_failure_reason)
+                .unwrap_or_else(|| {
+                    format!("{} ended as {}", job.name.as_str(), job.state.as_str())
+                });
+            (job.run_id, reason)
+        })
+        .collect())
+}
+
+async fn load_slot_end_reasons(
+    connection: &mut crate::ReadConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<std::collections::BTreeMap<crate::types::RunId, String>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(run_ids.len())
         .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
     let jobs: Vec<RunFailureJobRow> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::run_id.eq_any(&cancelled))
+        .filter(crate::schema::jobs::run_id.eq_any(run_ids))
         .filter(
             crate::schema::jobs::state
                 .eq_any([crate::types::JobState::Cancelled, crate::types::JobState::Preempted]),
@@ -633,50 +670,29 @@ pub async fn list_run_failure_reasons(
     connection: &mut crate::ReadConnection<'_>,
     runs: &std::collections::BTreeMap<crate::types::RunId, crate::queries::runs::RunRow>,
 ) -> Result<std::collections::BTreeMap<crate::types::RunId, String>, crate::Error> {
-    if runs.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
     assert!(runs.len() <= usize::from(SLOTS_LIST_LIMIT_MAX));
-    let failed_run_ids: Vec<crate::types::RunId> = runs
+    let failed: Vec<crate::types::RunId> = runs
         .values()
         .filter(|run| run.state == crate::types::RunState::Failed)
         .map(|run| run.id)
         .collect();
-    let mut failure_reasons = std::collections::BTreeMap::new();
-    if !failed_run_ids.is_empty() {
-        let failed_count = u16::try_from(failed_run_ids.len())
-            .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
-        let failing_states = [
-            crate::types::JobState::Failed,
-            crate::types::JobState::WorkerLost,
-            crate::types::JobState::TimedOut,
-            crate::types::JobState::Crashed,
-            crate::types::JobState::Preempted,
-        ];
-        let failing_jobs: Vec<RunFailureJobRow> = crate::schema::jobs::table
-            .filter(
-                crate::schema::jobs::run_id
-                    .eq_any(&failed_run_ids)
-                    .and(crate::schema::jobs::state.eq_any(failing_states)),
-            )
-            .distinct_on(crate::schema::jobs::run_id)
-            .order((crate::schema::jobs::run_id.asc(), crate::schema::jobs::id.asc()))
-            .select(RunFailureJobRow::as_select())
-            .load_at_most(connection, failed_count)
-            .await?;
-        for job in failing_jobs {
-            let reason = job
-                .summary_markdown
-                .as_ref()
-                .and_then(extract_schedule_failure_reason)
-                .unwrap_or_else(|| {
-                    format!("{} ended as {}", job.name.as_str(), job.state.as_str())
-                });
-            failure_reasons.insert(job.run_id, reason);
-        }
-    }
-    failure_reasons.extend(load_slot_end_reasons(connection, runs).await?);
-    Ok(failure_reasons)
+    let mut reasons = load_failing_job_reasons(connection, &failed).await?;
+    let without_failing_job: Vec<crate::types::RunId> = runs
+        .values()
+        .filter(|run| match run.state {
+            crate::types::RunState::Failed => !reasons.contains_key(&run.id),
+            crate::types::RunState::Cancelled => true,
+            crate::types::RunState::Held
+            | crate::types::RunState::Pending
+            | crate::types::RunState::Waiting
+            | crate::types::RunState::Running
+            | crate::types::RunState::Succeeded => false,
+        })
+        .map(|run| run.id)
+        .collect();
+    reasons.extend(load_slot_end_reasons(connection, &without_failing_job).await?);
+    assert!(reasons.len() <= runs.len());
+    Ok(reasons)
 }
 
 pub async fn list_last_runs_for_schedules(

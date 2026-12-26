@@ -28,7 +28,7 @@
     missingTargetsNotice,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
-    slotFailureReason,
+    slotRunProblem,
     type ProjectScheduleOption,
     type ScheduleView,
     type SlotDetailView,
@@ -81,7 +81,7 @@
   const jobs = $derived(detail.jobs);
   const displayState = $derived(slotDisplayState(slot));
   const visual = $derived(SLOT_STATE_VISUALS[displayState]);
-  const failureReason = $derived(slotFailureReason(detail));
+  const problem = $derived(slotRunProblem(detail));
   const slotDurationSeconds = $derived(computeSlotDurationSeconds(slot.startsAt, slot.endsAt));
   const projectOption = $derived(
     projects.find((candidate) => candidate.publicId === slot.projectPublicId),
@@ -228,25 +228,24 @@
     </a>
   </div>
 
-  {#if failureReason}
-    <AlertBanner tone="error">
-      <p class="break-words">{failureReason}</p>
-    </AlertBanner>
-  {:else if displayState === "failed"}
-    <AlertBanner tone="error">
-      <p>
-        This slot's run failed.
-        {#if runIdForLinks}
-          Inspect
-          <a
-            href={`/runs/${runIdForLinks}`}
-            class="font-mono font-medium underline underline-offset-2 hover:text-fg-primary"
-          >
-            run #{runIdForLinks}
-          </a>
-          for details.
-        {/if}
-      </p>
+  {#if problem}
+    <AlertBanner tone="error" title={problem.title}>
+      {#if problem.reason}
+        <p class="font-mono text-xs wrap-anywhere">{problem.reason}</p>
+      {:else}
+        <p class="text-xs">
+          No reason was recorded.
+          {#if runIdForLinks}
+            <a
+              href={`/runs/${runIdForLinks}`}
+              class="ml-1 font-mono font-medium text-fg-primary underline underline-offset-2
+                     hover:text-accent-hover"
+            >
+              Open run #{runIdForLinks}
+            </a>
+          {/if}
+        </p>
+      {/if}
     </AlertBanner>
   {/if}
 

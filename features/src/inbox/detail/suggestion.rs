@@ -30,6 +30,7 @@ fn sources(detail: &database::queries::suggestions::Detail) -> Vec<crate::inbox:
             id: format!("run-{}", *run.run_id),
             label: format!("Run {}", *run.run_id),
             text: run.note.as_str().to_owned(),
+            detail: None,
             url: Some(format!("/runs/{}", *run.run_id)),
             at: Some(run.created_at),
         });
@@ -44,6 +45,7 @@ fn sources(detail: &database::queries::suggestions::Detail) -> Vec<crate::inbox:
             }
             .to_owned(),
             text: signal.note.as_str().to_owned(),
+            detail: None,
             url: None,
             at: Some(signal.window_end),
         });
@@ -53,6 +55,7 @@ fn sources(detail: &database::queries::suggestions::Detail) -> Vec<crate::inbox:
             id: format!("page-{}", index + 1),
             label: "Page".to_owned(),
             text: page.note.as_str().to_owned(),
+            detail: None,
             url: Some(page.url.as_str().to_owned()),
             at: Some(page.captured_at),
         });
@@ -62,6 +65,7 @@ fn sources(detail: &database::queries::suggestions::Detail) -> Vec<crate::inbox:
             id: "design".to_owned(),
             label: "Page".to_owned(),
             text: "The page as it was when the loop looked at it.".to_owned(),
+            detail: None,
             url: Some(design.page.url.as_str().to_owned()),
             at: Some(design.page.captured_at),
         });
@@ -202,6 +206,10 @@ pub(super) async fn read(
         })
         .collect();
     offers.sort_by_key(|offer| (offer.option != recommended, offer.option));
+    let matters = offers
+        .first()
+        .and_then(|offer| offer.impact.note.clone())
+        .unwrap_or_else(|| suggestion.problem.as_str().to_owned());
     let claim = sentinel::solution::Claim {
         text: suggestion.problem.as_str().to_owned(),
         sources: sources.iter().map(|source| source.id.clone()).collect(),
@@ -209,6 +217,9 @@ pub(super) async fn read(
     let count = sources.len();
     let from = if count == 1 { "one source".to_owned() } else { format!("{count} sources") };
     Ok(Some(crate::inbox::detail::Found {
+        wrong: suggestion.problem.as_str().to_owned(),
+        matters,
+        no_recommendation: None,
         claims: vec![claim],
         sources,
         offers,
