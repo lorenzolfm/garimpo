@@ -1,5 +1,7 @@
 DROP TRIGGER jobs_check_reuse ON jobs;
 DROP FUNCTION jobs_check_reuse();
+DROP TRIGGER runs_head_tree ON runs;
+DROP FUNCTION runs_head_tree();
 
 ALTER TABLE jobs
   DROP CONSTRAINT jobs_state,

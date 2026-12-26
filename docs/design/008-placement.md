@@ -560,8 +560,9 @@ score = slots / 2   when the owner is present
   garbage collection can empty a store sooner. A wrong guess costs downloads and nothing else.
 - **Already built (#704):** a worker that finished a Nix build of the same derivation in the last 24
   hours, in any run, comes before every worker that didn't, whatever their scores. Only fetching or
-  uploading the output is left there. Between two such workers the score decides. A push to `main`
-  thus publishes what the pull request built without building it again.
+  uploading the output is left there. Between two such workers the score decides. No worker waits
+  for a builder whose headroom is unknown. A push to `main` thus publishes what the pull request
+  built without building it again.
 - **Ties** go to the fallback worker (#462), then to the worker that asked.
 
 Batch jobs (fuzzing and mutation) and deploy jobs are not scored. The first able worker gets them.

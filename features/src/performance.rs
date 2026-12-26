@@ -1441,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn only_successful_nix_builds_without_work_count_as_cached() {
+    fn only_successful_nix_builds_without_work_and_reused_jobs_count_as_cached() {
         let build = |output_existed, seconds| {
             let at = time::OffsetDateTime::UNIX_EPOCH;
             let mut job = sample_job(
@@ -1466,6 +1466,10 @@ mod tests {
         assert!(!super::is_cached(&failed));
         let mut step = build(false, 0);
         step.kind = database::types::JobKind::Step;
+        assert!(!super::is_cached(&step));
+        (step.worker_id, step.started_at) = (None, None);
+        assert!(super::is_cached(&step), "a reused step did no work");
+        step.state = database::types::JobState::Cancelled;
         assert!(!super::is_cached(&step));
     }
 

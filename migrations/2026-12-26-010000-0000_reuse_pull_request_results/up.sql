@@ -145,19 +145,37 @@ CREATE INDEX jobs_reused_from ON jobs (reused_from_run_id, name)
 
 CREATE INDEX jobs_by_reuse_key ON jobs (reuse_key) WHERE reuse_key IS NOT NULL;
 
+CREATE FUNCTION runs_head_tree() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'a run head_tree is immutable once set'
+    USING ERRCODE = 'check_violation', CONSTRAINT = 'runs_head_tree';
+END
+$$;
+
+CREATE TRIGGER runs_head_tree BEFORE UPDATE OF head_tree ON runs
+  FOR EACH ROW WHEN (OLD.head_tree IS NOT NULL AND NEW.head_tree IS DISTINCT FROM OLD.head_tree)
+  EXECUTE FUNCTION runs_head_tree();
+
 CREATE FUNCTION jobs_check_reuse() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+  IF TG_OP = 'UPDATE' AND NEW.reuse_key IS DISTINCT FROM OLD.reuse_key THEN
+    RAISE EXCEPTION 'a job reuse_key is immutable'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_check_reuse';
+  END IF;
   IF NEW.reused_from_run_id IS NULL
     OR (TG_OP = 'UPDATE' AND NEW.reused_from_run_id = OLD.reused_from_run_id) THEN
     RETURN NEW;
   END IF;
   IF TG_OP = 'INSERT' AND EXISTS (
     SELECT FROM runs AS run
+    JOIN projects AS project ON project.id = run.project_id
     JOIN runs AS source ON source.project_id = run.project_id AND source.head_tree = run.head_tree
     JOIN jobs AS earlier ON earlier.run_id = source.id AND earlier.name = NEW.name
     WHERE run.id = NEW.run_id
       AND run.trigger_event = 'push'
       AND run.webhook_role = 'primary'
+      AND run.ref_name = 'refs/heads/' || project.default_branch
+      AND project.ignore_pull_request_results IS NULL
       AND source.id = NEW.reused_from_run_id
       AND source.trigger_event = 'pull_request'
       AND source.webhook_role = 'primary'
@@ -176,5 +194,5 @@ BEGIN
 END
 $$;
 
-CREATE TRIGGER jobs_check_reuse BEFORE INSERT OR UPDATE OF reused_from_run_id ON jobs
+CREATE TRIGGER jobs_check_reuse BEFORE INSERT OR UPDATE OF reuse_key, reused_from_run_id ON jobs
   FOR EACH ROW EXECUTE FUNCTION jobs_check_reuse();

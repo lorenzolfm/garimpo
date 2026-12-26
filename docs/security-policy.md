@@ -179,16 +179,22 @@ job again. That makes a result from before the merge count on `main`, so all of 
   artifacts, a step with another `when.status` than `"on_success"`, and every job that needs a job
   that runs.
 - **Published builds are built on `main`.** In a project with a Garimpo cache, every Nix build runs
-  again, because [only a push publishes](#garimpo-cache-uploads), and so do steps whose command is
-  `nix build` or `nix flake check`. Placement prefers the worker that built the same derivation, so
-  usually only the upload is left to do.
+  again, because [only a push publishes](#garimpo-cache-uploads). So does a step that runs
+  `nix flake check`, or whose command mentions `nix build` or `nix-build`, also in a shell script
+  in `ci.toml`. Placement prefers the worker that built the same derivation, so usually only the
+  upload is left to do.
 
-The server decides, and the database refuses a reused job whose source doesn't match. The worker
-only sends the tree id and the hashes, and a job without a hash always runs.
+The server decides. The database refuses a reused job unless its run is a push to the default
+branch of a project that allows this and its source matches. The worker only sends the tree id and
+the hashes, which can't change later, and a job without a hash always runs.
 
-Garimpo can't tell what a step without secrets does. A step that behaves differently on `main`, for
-example one that reads `GARIMPO_EVENT` or publishes with a credential of its worker, must have
-`when.event = ["push"]` or declare its secret. Otherwise its pull request result is reused.
+Garimpo can't tell what a step without secrets does. These steps must have
+`when.event = ["push"]` or declare a secret, or their pull request result is reused:
+
+- a step that behaves differently on `main`, for example one that reads `GARIMPO_EVENT` or
+  publishes with a credential of its worker;
+- a step of a project with a cache that calls a script from the repository which leaves a `result`
+  link of `nix build` in the checkout. On a push, garimpo publishes what such links point to.
 
 The run page, the GitHub check and the MCP tool `get_run` say that a result was reused and name the
 run it came from. A project can [turn this off](gitops-runbook.md#reuse-pull-request-results), and a

@@ -582,9 +582,42 @@ async fn the_database_accepts_only_a_result_of_the_same_job() -> TestResult {
     let refused = client.execute(reuse, &[&*push, &*source]).await.unwrap_err();
     assert_eq!(refused.as_db_error().unwrap().constraint(), Some("jobs_check_reuse"));
 
+    let release = bench.push(3, "refs/heads/release", 1, &jobs()?).await?;
+    let refused = client.execute(reuse, &[&*release, &*source]).await.unwrap_err();
+    assert_eq!(refused.as_db_error().unwrap().constraint(), Some("jobs_check_reuse"));
+
+    bench.set(&Settings { reuse: false, ..SETTINGS }).await?;
+    let turned_off = bench.push(4, MAIN, 1, &jobs()?).await?;
+    let refused = client.execute(reuse, &[&*turned_off, &*source]).await.unwrap_err();
+    assert_eq!(refused.as_db_error().unwrap().constraint(), Some("jobs_check_reuse"));
+
     let point = "UPDATE jobs SET reused_from_run_id = $2 WHERE run_id = $1 AND name = 'test'";
     let refused = client.execute(point, &[&*push, &*source]).await.unwrap_err();
     assert_eq!(refused.as_db_error().unwrap().constraint(), Some("jobs_check_reuse"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_tree_of_a_run_and_the_key_of_a_job_never_change() -> TestResult {
+    let bench = Bench::new(&SETTINGS).await?;
+    let push = bench.push(1, MAIN, 1, &jobs()?).await?;
+    let client = bench.client().await?;
+    for (change, constraint) in [
+        ("UPDATE runs SET head_tree = repeat('f', 40) WHERE id = $1", "runs_head_tree"),
+        ("UPDATE runs SET head_tree = NULL WHERE id = $1", "runs_head_tree"),
+        (
+            "UPDATE jobs SET reuse_key = decode(repeat('ff', 32), 'hex')
+             WHERE run_id = $1 AND name = 'test'",
+            "jobs_check_reuse",
+        ),
+        (
+            "UPDATE jobs SET reuse_key = NULL WHERE run_id = $1 AND name = 'test'",
+            "jobs_check_reuse",
+        ),
+    ] {
+        let refused = client.execute(change, &[&*push]).await.unwrap_err();
+        assert_eq!(refused.as_db_error().unwrap().constraint(), Some(constraint), "{change}");
+    }
     Ok(())
 }
 

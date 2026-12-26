@@ -954,6 +954,25 @@ async fn the_worker_that_already_built_a_derivation_gets_it_again() -> TestResul
 }
 
 #[tokio::test]
+async fn a_builder_with_unknown_headroom_does_not_hide_a_better_worker() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let builder = fleet.pair_any("builder").await?;
+    let small = fleet.pair_any("small").await?;
+    let large = fleet.pair_any("large").await?;
+    let reuse_key = Some(database::types::Sha256Digest::from([1; 32]));
+    let same = database::queries::ci_runs::NewJobSpec { reuse_key, ..build("test")? };
+    fleet.succeeded_with(builder, 90, same.clone(), (2, 2), 1).await?;
+    fleet.heartbeat(builder, None).await?;
+    fleet.heartbeat(small, Some(free(18, 18))).await?;
+    fleet.heartbeat(large, Some(free(60, 60))).await?;
+
+    fleet.run(1, vec![same]).await?;
+    assert_eq!(fleet.ask(small).await?, None, "the large worker is known to have more room");
+    assert!(fleet.ask(large).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_evaluation_cannot_drop_the_labels_that_its_project_requires() -> TestResult {
     let fleet = Fleet::new().await?;
     let worker = fleet.pair_any("homelab-2").await?;

@@ -45,22 +45,45 @@ pub(crate) fn of_build(spec_json: &str, required_labels: &[String]) -> Result<Ve
     digest(&KeyedBuild { version: VERSION, build: &build, required_labels })
 }
 
-fn publishes(step: &crate::config::StepConfig, context: Context<'_>) -> bool {
-    let crate::config::StepAction::Command(command) = &step.action else {
+fn command_texts(command: &crate::config::CommandSpec) -> Vec<&str> {
+    match command {
+        crate::config::CommandSpec::Shell(script) => vec![script],
+        crate::config::CommandSpec::Argv { program, args } => {
+            std::iter::once(program).chain(args).map(String::as_str).collect()
+        },
+    }
+}
+
+fn is_flake_check(action: &crate::config::StepAction) -> bool {
+    let crate::config::StepAction::Command(crate::config::CommandSpec::Argv { program, args }) =
+        action
+    else {
         return false;
     };
-    let argv = match command {
-        crate::config::CommandSpec::Shell(_) => return false,
-        crate::config::CommandSpec::Argv { program, args } => {
-            std::iter::once(program).chain(args).cloned().collect::<Vec<String>>()
-        },
+    let argv: Vec<String> = std::iter::once(program).chain(args).cloned().collect();
+    matches!(
+        crate::cache_push::extract_nix_invocation(&argv).kind,
+        crate::cache_push::NixCommandKind::FlakeCheck { .. }
+    )
+}
+
+fn mentions_nix_build(action: &crate::config::StepAction) -> bool {
+    let texts = match action {
+        crate::config::StepAction::Command(command) => command_texts(command),
+        crate::config::StepAction::NixRun(run) => run.args.iter().map(String::as_str).collect(),
+        crate::config::StepAction::NixShell(shell) => command_texts(&shell.command),
     };
-    context.publishes_builds
-        && match crate::cache_push::extract_nix_invocation(&argv).kind {
-            crate::cache_push::NixCommandKind::FlakeCheck { .. }
-            | crate::cache_push::NixCommandKind::Build { .. } => true,
-            crate::cache_push::NixCommandKind::Other => false,
-        }
+    let words = || {
+        texts.iter().flat_map(|text| {
+            text.split(|char: char| !char.is_ascii_alphanumeric() && !matches!(char, '-' | '_'))
+        })
+    };
+    words().any(|word| word == "nix-build")
+        || words().skip_while(|word| *word != "nix").any(|word| word == "build")
+}
+
+fn may_publish(step: &crate::config::StepConfig, context: Context<'_>) -> bool {
+    context.publishes_builds && (is_flake_check(&step.action) || mentions_nix_build(&step.action))
 }
 
 pub(crate) fn of_step(
@@ -71,7 +94,7 @@ pub(crate) fn of_step(
     let must_run = !step.secrets.is_empty()
         || !step.artifacts.is_empty()
         || step.when.status != crate::config::StepWhenStatus::OnSuccess
-        || publishes(step, context);
+        || may_publish(step, context);
     if must_run {
         return Ok(None);
     }
@@ -138,8 +161,15 @@ mod tests {
             ("command = [\"nix\", \"build\", \".#web\"]", true),
             ("command = [\"nix\", \"flake\", \"check\"]", true),
             ("command = [\"nix\", \"fmt\"]", false),
-            ("command = \"nix build .#web\"", false),
+            ("command = [\"nix\", \"run\", \".#dev\", \"--\", \"deny\"]", false),
+            ("command = \"nix build .#web\"", true),
+            ("command = \"set -e; out=$(/run/bin/nix -L build .#web)\"", true),
+            ("command = \"nix-build web.nix\"", true),
+            ("command = [\"bash\", \"-c\", \"nix build .#web\"]", true),
+            ("nix_shell.command = \"nix build .#web\"", true),
+            ("nix_shell.command = \"cargo build\"", false),
             ("nix_run = \".#lint\"", false),
+            ("nix_run = \"nixpkgs#bash -- -c 'nix build .#web'\"", true),
         ] {
             assert!(step_key(toml, PLAIN).is_some(), "{toml}");
             assert_eq!(step_key(toml, publishing).is_none(), published, "{toml}");

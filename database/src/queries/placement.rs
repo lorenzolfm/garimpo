@@ -941,7 +941,7 @@ impl Round {
                     )
                 })
             })
-            .max_by_key(|&(rank, id, ..)| (rank, id));
+            .max_by_key(|&(rank, id, ..)| (rank.score.is_some(), rank, id));
         let Some((peer_rank, _, index, peer_size, peer_state)) = best else {
             return take("only able worker with room".to_owned());
         };
