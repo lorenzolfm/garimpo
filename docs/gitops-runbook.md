@@ -176,7 +176,7 @@ pull_request_priority = "high"
   keep the priority they have, also when they run again.
 - The run page says `high priority (project setting)`. In the API and in the MCP tools,
   `priority_reason` is `project_setting`.
-- Jobs of other projects that have waited for more than an hour still get their turn. See
+- Jobs of other projects that have waited for more than 45 minutes still get their turn. See
   [Lease Order](design/002-slots-and-runs.md#lease-order).
 
 The first server version that accepts this key is the merge of
@@ -576,8 +576,8 @@ either image. A failed build or smoke test marks the run as failed.
 - Its only secrets are `GHCR_USERNAME` and `GHCR_TOKEN`. It can't change homelab.
 - It runs on the deploy worker, which takes one job at a time. A scheduled run has low priority, so
   a deploy that already waits goes first, unless this step has been ready for
-  [over an hour](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs waits
-  for it to end.
+  [over 45 minutes](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs
+  waits for it to end.
 - It links its two images under `/nix/var/nix/gcroots/deploy` too, so the next run builds only what
   changed. The deploy's links and its own don't replace each other.
 - To run it by hand, start a manual run of the `main` branch: **Run…** on the Projects page, or

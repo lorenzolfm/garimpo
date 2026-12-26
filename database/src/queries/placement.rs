@@ -905,7 +905,10 @@ impl Round {
             return take("only able worker online".to_owned());
         }
         if queued_at < self.now - crate::queries::ci_runs::LEASE_AGING_AFTER {
-            return take("waited over an hour, so the first able worker took it".to_owned());
+            return take(format!(
+                "waited over {} min, so the first able worker took it",
+                crate::queries::ci_runs::LEASE_AGING_AFTER.whole_minutes(),
+            ));
         }
         if job.offered_at.is_some() && !job.offer_is_open(self.now) {
             if job.offered_to_worker_id == Some(self.asker.worker.id) {
