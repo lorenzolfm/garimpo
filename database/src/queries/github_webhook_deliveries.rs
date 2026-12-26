@@ -329,8 +329,8 @@ struct DeliveryProjectScopeRow {
     project_id: Option<crate::types::ProjectId>,
 }
 
-const PRUNE_BATCH_MAX: u16 = 1_000;
-const PRUNE_SCOPES_MAX: u16 = 500;
+const PRUNE_BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_000).unwrap();
+const PRUNE_SCOPES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(500).unwrap();
 
 fn payload_fields(
     now: time::OffsetDateTime,
@@ -445,10 +445,10 @@ type OutcomeColumns<'a> = (
 );
 
 fn outcome_columns<'a>(
-    now: time::OffsetDateTime,
+    now: crate::TransactionAt,
     record: &'a WebhookDeliveryOutcomeRecord<'a>,
 ) -> OutcomeColumns<'a> {
-    let (payload, payload_bytes, payload_expires_at) = payload_fields(now, record.payload);
+    let (payload, payload_bytes, payload_expires_at) = payload_fields(now.get(), record.payload);
     (
         crate::schema::github_webhook_deliveries::status.eq(Some(record.status)),
         crate::schema::github_webhook_deliveries::reason.eq(record.reason),
@@ -500,7 +500,7 @@ pub async fn update_delivery_outcome(
     delivery_id: &WebhookDeliveryId,
     record: &WebhookDeliveryOutcomeRecord<'_>,
 ) -> Result<WebhookDeliverySummary, crate::Error> {
-    let now = connection.now().get();
+    let now = connection.now();
     let row: DeliverySummaryRow =
         diesel::update(crate::schema::github_webhook_deliveries::table.find(&delivery_id.0))
             .set(outcome_columns(now, record))
@@ -524,7 +524,7 @@ pub async fn record_synthetic_delivery(
                 crate::schema::github_webhook_deliveries::delivery_id.eq(&delivery_id.0),
                 crate::schema::github_webhook_deliveries::event_name.eq(&event_name.0),
                 crate::schema::github_webhook_deliveries::received_at.eq(now),
-                outcome_columns(now.get(), record),
+                outcome_columns(now, record),
             ))
             .returning(DeliveryIdRow::as_select())
             .get_one(connection)
@@ -603,9 +603,10 @@ pub async fn list_deliveries(
     connection: &mut crate::ReadConnection<'_>,
     filter: &WebhookDeliveryFilter,
 ) -> Result<ListDeliveriesOutcome, crate::Error> {
-    let clamped_limit = filter.limit.clamp(1, DELIVERY_LIST_LIMIT_MAX);
-    let page_size = u16::try_from(clamped_limit).unwrap_or(u16::MAX);
-    let fetch_limit = i64::from(clamped_limit) + 1;
+    let page_max = u16::try_from(filter.limit.clamp(1, DELIVERY_LIST_LIMIT_MAX))
+        .ok()
+        .and_then(std::num::NonZeroU16::new)
+        .unwrap_or_else(|| unreachable!("a page holds 1 to {DELIVERY_LIST_LIMIT_MAX} deliveries"));
 
     let cursor: Option<DeliveryCursorRow> = match &filter.before_delivery_id {
         Some(before_id) => {
@@ -649,24 +650,12 @@ pub async fn list_deliveries(
         );
     }
 
-    let mut rows: Vec<DeliverySummaryRow> = query
-        .order(newest_delivery_order())
-        .limit(fetch_limit)
-        .load_at_most(connection, page_size.saturating_add(1))
-        .await?;
-
-    let target_len = usize::try_from(clamped_limit).unwrap_or(usize::MAX);
-    let has_more = rows.len() > target_len;
-    if has_more {
-        rows.truncate(target_len);
-    }
+    let page: crate::Page<DeliverySummaryRow> =
+        query.order(newest_delivery_order()).load_page(connection, page_max).await?;
+    let next_before_delivery_id =
+        page.more_after().map(|last| WebhookDeliveryId(last.delivery_id.clone()));
     let deliveries: Vec<WebhookDeliverySummary> =
-        rows.into_iter().map(WebhookDeliverySummary::from).collect();
-    let next_before_delivery_id = if has_more {
-        deliveries.last().map(|delivery| delivery.delivery_id.clone())
-    } else {
-        None
-    };
+        page.into_rows().into_iter().map(WebhookDeliverySummary::from).collect();
 
     Ok(ListDeliveriesOutcome::Listed(WebhookDeliveryPage { deliveries, next_before_delivery_id }))
 }
@@ -721,8 +710,7 @@ pub async fn prune_expired_payloads(
             crate::schema::github_webhook_deliveries::payload_expires_at.asc(),
             crate::schema::github_webhook_deliveries::delivery_id.asc(),
         ))
-        .limit(i64::from(PRUNE_BATCH_MAX))
-        .load_at_most(connection, PRUNE_BATCH_MAX)
+        .load_up_to(connection, PRUNE_BATCH_MAX)
         .await?;
     let expired_keys: Vec<_> = expired_ids.into_iter().map(|row| row.delivery_id).collect();
     let mut total = prune_delivery_ids(connection, now, &expired_keys).await?;
@@ -731,8 +719,7 @@ pub async fn prune_expired_payloads(
         .select(DeliveryProjectScopeRow::as_select())
         .filter(crate::schema::github_webhook_deliveries::payload.is_not_null())
         .distinct()
-        .limit(i64::from(PRUNE_SCOPES_MAX))
-        .load_at_most(connection, PRUNE_SCOPES_MAX)
+        .load_up_to(connection, PRUNE_SCOPES_MAX)
         .await?;
 
     for scope in scopes {
@@ -747,8 +734,7 @@ pub async fn prune_expired_payloads(
         )
         .order(newest_delivery_order())
         .offset(per_scope_cap)
-        .limit(i64::from(PRUNE_BATCH_MAX))
-        .load_at_most(connection, PRUNE_BATCH_MAX)
+        .load_up_to(connection, PRUNE_BATCH_MAX)
         .await?;
         if !excess_rows.is_empty() {
             let excess_keys: Vec<_> = excess_rows.into_iter().map(|row| row.delivery_id).collect();
@@ -889,273 +875,225 @@ mod tests {
         .unwrap()
     }
 
-    fn assert_outcome_columns_match(
-        updated: &super::WebhookDeliveryDetail,
-        synthetic: &super::WebhookDeliveryDetail,
+    async fn synthetic_delivery_id(
+        client: &tokio_postgres::Client,
+        kind: super::SyntheticDeliveryKind,
+    ) -> super::WebhookDeliveryId {
+        let pattern = format!("{}-%", kind.id_prefix());
+        let raw: String = client
+            .query_one(
+                "SELECT delivery_id::text FROM github_webhook_deliveries WHERE delivery_id LIKE $1",
+                &[&pattern],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        super::WebhookDeliveryId::parse(raw).unwrap()
+    }
+
+    fn assert_stored(
+        delivery: &super::WebhookDeliveryDetail,
+        record: &super::WebhookDeliveryOutcomeRecord<'_>,
     ) {
-        assert_eq!(updated.summary.status, synthetic.summary.status);
-        assert_eq!(updated.summary.reason, synthetic.summary.reason);
-        assert_eq!(updated.summary.http_status, synthetic.summary.http_status);
-        assert_eq!(updated.summary.project_id, synthetic.summary.project_id);
-        assert_eq!(updated.summary.github_repo_id, synthetic.summary.github_repo_id);
-        assert_eq!(updated.summary.action, synthetic.summary.action);
-        assert_eq!(updated.summary.ref_name, synthetic.summary.ref_name);
-        assert_eq!(updated.summary.head_sha, synthetic.summary.head_sha);
-        assert_eq!(updated.summary.actor, synthetic.summary.actor);
-        assert_eq!(updated.summary.run_id, synthetic.summary.run_id);
-        assert_eq!(updated.summary.deduplicated_run_id, synthetic.summary.deduplicated_run_id);
-        assert_eq!(updated.summary.job_id, synthetic.summary.job_id);
-        assert_eq!(updated.payload, synthetic.payload);
-        assert_eq!(updated.summary.payload_bytes, synthetic.summary.payload_bytes);
-        assert_eq!(updated.summary.payload_expires_at, synthetic.summary.payload_expires_at);
-        assert_eq!(updated.summary.payload_available, synthetic.summary.payload_available);
-        assert_eq!(updated.summary.payload_expired, synthetic.summary.payload_expired);
+        let summary = &delivery.summary;
+        assert_eq!(summary.status, Some(record.status));
+        assert_eq!(summary.reason.as_deref(), record.reason);
+        assert_eq!(summary.http_status, Some(record.http_status));
+        assert_eq!(summary.project_id, record.metadata.project_id);
+        assert_eq!(summary.github_repo_id, record.metadata.github_repo_id);
+        assert_eq!(summary.action, record.metadata.action);
+        assert_eq!(summary.ref_name, record.metadata.ref_name);
+        assert_eq!(summary.head_sha, record.metadata.head_sha);
+        assert_eq!(summary.actor, record.metadata.actor);
+        assert_eq!(summary.run_id, record.run_id);
+        assert_eq!(summary.deduplicated_run_id, record.deduplicated_run_id);
+        assert_eq!(summary.job_id, record.job_id);
+        assert_eq!(delivery.payload.as_deref(), record.payload);
+        assert_eq!(
+            summary.payload_bytes,
+            record.payload.map(|payload| i32::try_from(payload.len()).unwrap()),
+        );
+        let retention = time::Duration::days(super::WEBHOOK_PAYLOAD_RETENTION_DAYS);
+        assert_eq!(
+            summary.payload_expires_at,
+            record.payload.map(|_| summary.received_at + retention),
+        );
+        assert_eq!(summary.payload_available, record.payload.is_some());
+        assert!(!summary.payload_expired);
     }
 
     #[tokio::test]
-    async fn update_delivery_outcome_and_record_synthetic_delivery_persist_identical_columns() {
+    async fn an_update_and_a_synthetic_insert_store_each_column_of_the_outcome() {
         let fixture = setup().await;
         let event_name = super::WebhookEventName::parse("push").unwrap();
-        let github_repo_id = crate::types::PositiveBigint::try_from(987_654).unwrap();
-        let accepted_payload = br#"{"event":"accepted","ref":"refs/heads/main"}"#;
-        let deduplicated_payload = br#"{"event":"deduplicated","ref":"refs/heads/main"}"#;
-
-        let base_metadata = super::WebhookDeliveryMetadata {
+        let metadata = super::WebhookDeliveryMetadata {
             project_id: Some(fixture.project_id),
-            github_repo_id: Some(github_repo_id),
+            github_repo_id: Some(crate::types::PositiveBigint::try_from(987_654).unwrap()),
             action: Some("synchronize".to_owned()),
             ref_name: Some("refs/heads/main".to_owned()),
             head_sha: Some("a".repeat(40)),
             actor: Some("octocat".to_owned()),
         };
-
-        let accepted_record = super::WebhookDeliveryOutcomeRecord {
+        let accepted = super::WebhookDeliveryOutcomeRecord {
             status: crate::types::WebhookDeliveryStatus::Accepted,
             reason: Some("queued build"),
             http_status: 202,
-            metadata: base_metadata.clone(),
+            metadata: metadata.clone(),
             run_id: Some(fixture.run_id),
             deduplicated_run_id: None,
             job_id: Some(fixture.job_id),
-            payload: Some(accepted_payload),
+            payload: Some(br#"{"event":"accepted"}"#),
         };
-        let accepted_id = super::WebhookDeliveryId::parse("delivery-accepted-1").unwrap();
-
-        let deduplicated_record = super::WebhookDeliveryOutcomeRecord {
+        let deduplicated = super::WebhookDeliveryOutcomeRecord {
             status: crate::types::WebhookDeliveryStatus::Deduplicated,
             reason: Some("matched active run"),
             http_status: 200,
-            metadata: base_metadata,
+            metadata,
             run_id: None,
             deduplicated_run_id: Some(fixture.run_id),
             job_id: None,
-            payload: Some(deduplicated_payload),
+            payload: Some(br#"{"event":"deduplicated"}"#),
         };
-        let deduplicated_id = super::WebhookDeliveryId::parse("delivery-dedup-1").unwrap();
-
-        crate::within(
-            crate::Budget::of(1),
-            fixture.pool.write(async |connection| {
-                assert_eq!(
-                    super::record_delivery(connection, &accepted_id, &event_name).await?,
-                    super::RecordDeliveryOutcome::Recorded,
-                );
-                let accepted_summary =
-                    super::update_delivery_outcome(connection, &accepted_id, &accepted_record)
-                        .await?;
-                assert_eq!(accepted_summary.delivery_id, accepted_id);
-                super::record_synthetic_delivery(
-                    connection,
-                    super::SyntheticDeliveryKind::Replay,
-                    &event_name,
-                    &accepted_record,
-                )
-                .await?;
-
-                assert_eq!(
-                    super::record_delivery(connection, &deduplicated_id, &event_name).await?,
-                    super::RecordDeliveryOutcome::Recorded,
-                );
-                let dedup_summary = super::update_delivery_outcome(
-                    connection,
-                    &deduplicated_id,
-                    &deduplicated_record,
-                )
-                .await?;
-                assert_eq!(dedup_summary.delivery_id, deduplicated_id);
-                super::record_synthetic_delivery(
-                    connection,
-                    super::SyntheticDeliveryKind::Duplicate,
-                    &event_name,
-                    &deduplicated_record,
-                )
-                .await?;
-                Ok(())
-            }),
-        )
-        .await
-        .unwrap();
-
-        let synthetic_accepted_raw: String = fixture
-            .client
-            .query_one(
-                "SELECT delivery_id::text FROM github_webhook_deliveries \
-                 WHERE delivery_id LIKE 'replay-%'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        let synthetic_dedup_raw: String = fixture
-            .client
-            .query_one(
-                "SELECT delivery_id::text FROM github_webhook_deliveries \
-                 WHERE delivery_id LIKE 'dup-%'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        let synthetic_accepted_id =
-            super::WebhookDeliveryId::parse(synthetic_accepted_raw).unwrap();
-        let synthetic_dedup_id = super::WebhookDeliveryId::parse(synthetic_dedup_raw).unwrap();
-
-        let updated_accepted = read_delivery(&fixture.pool, &accepted_id).await;
-        let synthetic_accepted = read_delivery(&fixture.pool, &synthetic_accepted_id).await;
-        let updated_dedup = read_delivery(&fixture.pool, &deduplicated_id).await;
-        let synthetic_dedup = read_delivery(&fixture.pool, &synthetic_dedup_id).await;
-
-        assert_eq!(
-            updated_accepted.summary.status,
-            Some(crate::types::WebhookDeliveryStatus::Accepted),
-        );
-        assert_eq!(updated_accepted.summary.run_id, Some(fixture.run_id));
-        assert_eq!(updated_accepted.summary.job_id, Some(fixture.job_id));
-        assert_eq!(
-            updated_accepted.summary.payload_bytes,
-            i32::try_from(accepted_payload.len()).ok(),
-        );
-        assert!(updated_accepted.summary.payload_expires_at.is_some());
-        assert_outcome_columns_match(&updated_accepted, &synthetic_accepted);
-
-        assert_eq!(
-            updated_dedup.summary.status,
-            Some(crate::types::WebhookDeliveryStatus::Deduplicated),
-        );
-        assert_eq!(updated_dedup.summary.deduplicated_run_id, Some(fixture.run_id));
-        assert_eq!(
-            updated_dedup.summary.payload_bytes,
-            i32::try_from(deduplicated_payload.len()).ok(),
-        );
-        assert!(updated_dedup.summary.payload_expires_at.is_some());
-        assert_outcome_columns_match(&updated_dedup, &synthetic_dedup);
-    }
-
-    #[tokio::test]
-    async fn project_scope_and_newest_ordering_apply_across_list_and_prune() {
-        let fixture = setup().await;
-        let event_name = super::WebhookEventName::parse("push").unwrap();
-        let project_a = super::WebhookDeliveryId::parse("delivery-a").unwrap();
-        let project_b = super::WebhookDeliveryId::parse("delivery-b").unwrap();
-        let unmatched_a = super::WebhookDeliveryId::parse("unmatched-a").unwrap();
-        let unmatched_b = super::WebhookDeliveryId::parse("unmatched-b").unwrap();
-
-        let project_record = super::WebhookDeliveryOutcomeRecord {
-            status: crate::types::WebhookDeliveryStatus::Ignored,
+        let bare = super::WebhookDeliveryOutcomeRecord {
+            status: crate::types::WebhookDeliveryStatus::BadRequest,
             reason: None,
-            http_status: 200,
-            metadata: super::WebhookDeliveryMetadata {
-                project_id: Some(fixture.project_id),
-                ..super::WebhookDeliveryMetadata::default()
-            },
-            run_id: None,
-            deduplicated_run_id: None,
-            job_id: None,
-            payload: Some(b"project-payload"),
-        };
-        let unmatched_record = super::WebhookDeliveryOutcomeRecord {
-            status: crate::types::WebhookDeliveryStatus::Ignored,
-            reason: None,
-            http_status: 200,
+            http_status: 400,
             metadata: super::WebhookDeliveryMetadata::default(),
             run_id: None,
             deduplicated_run_id: None,
             job_id: None,
-            payload: Some(b"unmatched-payload"),
+            payload: None,
         };
 
-        crate::within(
-            crate::Budget::of(1),
-            fixture.pool.write(async |connection| {
-                for id in [&project_a, &project_b] {
+        for (kind, record) in [
+            (super::SyntheticDeliveryKind::Replay, &accepted),
+            (super::SyntheticDeliveryKind::Duplicate, &deduplicated),
+            (super::SyntheticDeliveryKind::BadRequest, &bare),
+        ] {
+            let updated_id =
+                super::WebhookDeliveryId::parse(format!("updated-{}", kind.id_prefix())).unwrap();
+            let returned = crate::within(
+                crate::Budget::of(1),
+                fixture.pool.write(async |connection| {
                     assert_eq!(
-                        super::record_delivery(connection, id, &event_name).await?,
+                        super::record_delivery(connection, &updated_id, &event_name).await?,
                         super::RecordDeliveryOutcome::Recorded,
                     );
-                    let summary =
-                        super::update_delivery_outcome(connection, id, &project_record).await?;
-                    assert_eq!(summary.project_id, Some(fixture.project_id));
-                }
-                for id in [&unmatched_a, &unmatched_b] {
-                    assert_eq!(
-                        super::record_delivery(connection, id, &event_name).await?,
-                        super::RecordDeliveryOutcome::Recorded,
-                    );
-                    let summary =
-                        super::update_delivery_outcome(connection, id, &unmatched_record).await?;
-                    assert_eq!(summary.project_id, None);
-                }
-                Ok(())
-            }),
-        )
-        .await
-        .unwrap();
+                    super::record_synthetic_delivery(connection, kind, &event_name, record).await?;
+                    super::update_delivery_outcome(connection, &updated_id, record).await
+                }),
+            )
+            .await
+            .unwrap();
+            let synthetic_id = synthetic_delivery_id(&fixture.client, kind).await;
 
-        let (project_page, unmatched_page) = crate::within(
-            crate::Budget::of(1),
-            fixture.pool.read(async |connection| {
-                let project_page = super::list_deliveries(
-                    connection,
-                    &super::WebhookDeliveryFilter {
-                        scope: super::WebhookDeliveryScope::Project(fixture.project_id),
-                        status: None,
-                        event_name: None,
-                        limit: 10,
-                        before_delivery_id: None,
-                    },
-                )
-                .await?;
-                let unmatched_page = super::list_deliveries(
-                    connection,
-                    &super::WebhookDeliveryFilter {
-                        scope: super::WebhookDeliveryScope::Unmatched,
-                        status: None,
-                        event_name: None,
-                        limit: 10,
-                        before_delivery_id: None,
-                    },
-                )
-                .await?;
-                Ok((project_page, unmatched_page))
-            }),
-        )
-        .await
-        .unwrap();
+            let updated = read_delivery(&fixture.pool, &updated_id).await;
+            assert_eq!(updated.summary, returned);
+            assert_stored(&updated, record);
+            assert_stored(&read_delivery(&fixture.pool, &synthetic_id).await, record);
+        }
+    }
 
-        let super::ListDeliveriesOutcome::Listed(project_page) = project_page else {
-            panic!("expected listed project page");
-        };
-        let super::ListDeliveriesOutcome::Listed(unmatched_page) = unmatched_page else {
-            panic!("expected listed unmatched page");
-        };
-        assert_eq!(
-            project_page.deliveries.iter().map(|d| d.delivery_id.as_str()).collect::<Vec<_>>(),
-            vec!["delivery-b", "delivery-a"],
-        );
-        assert_eq!(
-            unmatched_page.deliveries.iter().map(|d| d.delivery_id.as_str()).collect::<Vec<_>>(),
-            vec!["unmatched-b", "unmatched-a"],
-        );
+    async fn page_through(
+        pool: &crate::Pool,
+        scope: super::WebhookDeliveryScope,
+    ) -> Vec<(String, bool)> {
+        const PAGES_MAX: usize = 8;
+        let mut listed = Vec::new();
+        let mut before_delivery_id = None;
+        for _ in 0..PAGES_MAX {
+            let filter = super::WebhookDeliveryFilter {
+                scope,
+                status: None,
+                event_name: None,
+                limit: 1,
+                before_delivery_id,
+            };
+            let outcome = crate::within(
+                crate::Budget::of(1),
+                pool.read(async |connection| super::list_deliveries(connection, &filter).await),
+            )
+            .await
+            .unwrap();
+            let super::ListDeliveriesOutcome::Listed(page) = outcome else {
+                panic!("the cursor {:?} is not found", filter.before_delivery_id);
+            };
+            listed.extend(page.deliveries.into_iter().map(|delivery| {
+                (delivery.delivery_id.as_str().to_owned(), delivery.payload_available)
+            }));
+            before_delivery_id = page.next_before_delivery_id;
+            if before_delivery_id.is_none() {
+                return listed;
+            }
+        }
+        panic!("more than {PAGES_MAX} pages: {listed:?}");
+    }
+
+    #[tokio::test]
+    async fn each_scope_lists_its_newest_first_and_prunes_the_payloads_past_its_cap() {
+        let fixture = setup().await;
+        let event_name = super::WebhookEventName::parse("push").unwrap();
+        let payload = b"payload";
+        let scopes = [
+            ("project", super::WebhookDeliveryScope::Project(fixture.project_id)),
+            ("unmatched", super::WebhookDeliveryScope::Unmatched),
+        ];
+
+        for (prefix, scope) in scopes {
+            let project_id = match scope {
+                super::WebhookDeliveryScope::Project(project_id) => Some(project_id),
+                super::WebhookDeliveryScope::Unmatched => None,
+            };
+            let record = super::WebhookDeliveryOutcomeRecord {
+                status: crate::types::WebhookDeliveryStatus::Ignored,
+                reason: None,
+                http_status: 200,
+                metadata: super::WebhookDeliveryMetadata {
+                    project_id,
+                    ..super::WebhookDeliveryMetadata::default()
+                },
+                run_id: None,
+                deduplicated_run_id: None,
+                job_id: None,
+                payload: Some(payload),
+            };
+            crate::within(
+                crate::Budget::of(1),
+                fixture.pool.write(async |connection| {
+                    let now = connection.now().get();
+                    for (suffix, age_minutes) in [("a", 1), ("b", 2), ("c", 2)] {
+                        let delivery_id =
+                            super::WebhookDeliveryId::parse(format!("{prefix}-{suffix}")).unwrap();
+                        let received_at = now - time::Duration::minutes(age_minutes);
+                        assert_eq!(
+                            super::record_missed_delivery(
+                                connection,
+                                &delivery_id,
+                                &event_name,
+                                received_at,
+                            )
+                            .await?,
+                            super::RecordDeliveryOutcome::Recorded,
+                        );
+                        let summary =
+                            super::update_delivery_outcome(connection, &delivery_id, &record)
+                                .await?;
+                        assert_eq!(summary.received_at, received_at);
+                    }
+                    Ok(())
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        for (prefix, scope) in scopes {
+            assert_eq!(
+                page_through(&fixture.pool, scope).await,
+                [("a", true), ("c", true), ("b", true)]
+                    .map(|(suffix, available)| (format!("{prefix}-{suffix}"), available)),
+            );
+        }
 
         let pruned = crate::within(
             crate::Budget::of(1),
@@ -1165,15 +1103,52 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(pruned.pruned_count, 2);
+        assert_eq!(pruned.pruned_count, 4);
+        assert_eq!(pruned.reclaimed_bytes, 4 * u64::try_from(payload.len()).unwrap());
 
-        let pa = read_delivery(&fixture.pool, &project_a).await;
-        let pb = read_delivery(&fixture.pool, &project_b).await;
-        let ua = read_delivery(&fixture.pool, &unmatched_a).await;
-        let ub = read_delivery(&fixture.pool, &unmatched_b).await;
-        assert!(pa.payload.is_none());
-        assert!(pb.payload.is_some());
-        assert!(ua.payload.is_none());
-        assert!(ub.payload.is_some());
+        for (prefix, scope) in scopes {
+            assert_eq!(
+                page_through(&fixture.pool, scope).await,
+                [("a", true), ("c", false), ("b", false)]
+                    .map(|(suffix, available)| (format!("{prefix}-{suffix}"), available)),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prune_of_more_than_a_batch_leaves_the_rest_to_the_next_one() {
+        let fixture = setup().await;
+        let batch = i64::from(super::PRUNE_BATCH_MAX.get());
+        let cap = super::WEBHOOK_PAYLOAD_CAP_PER_SCOPE;
+
+        for (prefix, expires_in_hours, count) in
+            [("expired", -1, batch + 1), ("excess", 1, cap + batch + 1)]
+        {
+            fixture
+                .client
+                .execute(
+                    "INSERT INTO github_webhook_deliveries (
+                       delivery_id, event_name, received_at, payload, payload_bytes,
+                       payload_expires_at
+                     ) SELECT $1::text || '-' || n, 'push', now(), 'x'::bytea, 1,
+                         now() + make_interval(hours => $2)
+                       FROM generate_series(1, $3::bigint) AS n",
+                    &[&prefix, &expires_in_hours, &count],
+                )
+                .await
+                .unwrap();
+            for expected in [super::PRUNE_BATCH_MAX.get(), 1, 0] {
+                let pruned = crate::within(
+                    crate::Budget::of(1),
+                    fixture.pool.write(async |connection| {
+                        super::prune_expired_payloads(connection, cap).await
+                    }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(pruned.pruned_count, u64::from(expected), "{prefix}");
+                assert_eq!(pruned.reclaimed_bytes, u64::from(expected), "{prefix}");
+            }
+        }
     }
 }
