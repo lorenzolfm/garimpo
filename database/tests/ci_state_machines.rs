@@ -791,7 +791,10 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
     };
     assert_eq!(
         requeued.lifecycle,
-        database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: Some(lease_a.lease_id) }
+        database::queries::ci_runs::JobLifecycle::Queued {
+            last_lease_id: Some(lease_a.lease_id),
+            retry_at: None
+        }
     );
 
     let second_attempt = setup

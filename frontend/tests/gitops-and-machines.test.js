@@ -1277,6 +1277,19 @@ describe("machines page", () => {
     assert.equal(slotsOnly.maxConcurrency, 3);
     assert.equal(slotsOnly.labels, undefined);
     assert.equal(slotsOnly.codeRule, undefined);
+    assert.equal(slotsOnly.fallback, undefined);
+
+    fields.set("originalFallback", "false");
+    fields.set("fallback", "true");
+    assert.equal((await save()).fallback, true);
+
+    fields.set("originalFallback", "true");
+    fields.delete("fallback");
+    assert.equal((await save()).fallback, false);
+
+    fields.set("originalFallback", "false");
+    fields.delete("fallback");
+    assert.equal((await save()).fallback, undefined);
 
     fields.set("maxConcurrency", "2");
     fields.set("labels", "");
@@ -3385,6 +3398,49 @@ describe("machines page", () => {
     });
     assert.equal(clearRejected.status, 400);
     assert.equal(clearRejected.data.action, "clearBudget");
+  });
+
+  it("maps fallback in workerView and renders badge and edit toggle on /machines", async () => {
+    const { WorkerArch, WorkerOs, WorkerStatus } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const mapped = workerView({
+      id: 19n,
+      name: "homelab-fallback",
+      status: WorkerStatus.ONLINE,
+      os: WorkerOs.LINUX,
+      arch: WorkerArch.X86_64,
+      labels: ["homelab"],
+      maxConcurrency: 4,
+      paused: false,
+      acceptingWork: true,
+      blockedCiSlots: 0,
+      budgetLeasing: false,
+      supportsBudgetLeasing: false,
+      fallback: true,
+    });
+    assert.equal(mapped.fallback, true);
+
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: null,
+          controls: { edit: "19" },
+          workers: [
+            {
+              ...mapped,
+              capabilities: ["nix"],
+            },
+          ],
+        },
+      },
+    });
+    assert.match(body, />fallback</);
+    assert.match(body, /name="originalFallback" value="true"/);
+    assert.match(body, /Fallback worker/);
+    assert.match(body, /Prefer for jobs requeued after a lost lease/);
   });
 
   it("preserves fuzz capability and batchLane in workerView and renders them on /machines", () => {

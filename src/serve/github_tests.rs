@@ -6020,6 +6020,7 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
             check("lint", serde_json::json!({ "flake_attr": "checks.x86_64-linux.lint" })),
             check("boot", serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
         ],
+        run_concurrency: None,
     };
     let refused = worker.report_eval_jobs(bearer_request(report.clone(), &bearer)).await;
     assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);

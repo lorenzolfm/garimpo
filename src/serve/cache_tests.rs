@@ -2912,6 +2912,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
             budget: None,
             clear_budget: false,
             code_rule: None,
+            fallback: None,
         })
         .await
         .unwrap();

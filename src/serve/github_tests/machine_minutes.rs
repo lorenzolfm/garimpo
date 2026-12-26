@@ -151,6 +151,7 @@ impl Budget {
                     eval_job_id: eval.0,
                     lease_id: eval.1,
                     jobs: reported,
+                    run_concurrency: None,
                 },
                 &self.bearer,
             ))

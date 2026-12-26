@@ -4094,7 +4094,10 @@ mod tests {
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
         let lease_id = database::types::LeaseId::try_from(1).unwrap();
         let non_terminal = [
-            database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+            database::queries::ci_runs::JobLifecycle::Queued {
+                last_lease_id: None,
+                retry_at: None,
+            },
             database::queries::ci_runs::JobLifecycle::Leased {
                 worker_id,
                 lease_id,
@@ -4290,7 +4293,10 @@ mod tests {
                 "Replaced by [run #43](https://ci.example/runs/43).",
             ),
             (
-                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                database::queries::ci_runs::JobLifecycle::Queued {
+                    last_lease_id: None,
+                    retry_at: None,
+                },
                 ": queued",
                 ": shadow (queued)",
                 "not gating",
@@ -4472,7 +4478,10 @@ mod tests {
         ] {
             let mut context = make_context(
                 mode,
-                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+                database::queries::ci_runs::JobLifecycle::Queued {
+                    last_lease_id: None,
+                    retry_at: None,
+                },
             );
             context.waits_for_deploy_worker = true;
             let (waiting_title, summary) =
@@ -4759,7 +4768,10 @@ mod tests {
         let (_, _, text) = crate::github::run_check_run_output("https://ci.example", &context);
         assert!(text.unwrap().contains("Replaced by [run #42](https://ci.example/runs/42)."));
 
-        let queued = || database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None };
+        let queued = || database::queries::ci_runs::JobLifecycle::Queued {
+            last_lease_id: None,
+            retry_at: None,
+        };
         context.jobs.push(make_job(4, "publish", queued()));
         context.jobs.push(make_job(5, "deploy", queued()));
         context.deploy_waits = [context.jobs[4].id].into();
