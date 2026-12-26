@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-testing = ["database_runtime/testing", "database_schema/testing"]
+testing = ["database_runtime/testing"]
 
 [dependencies]
 database_runtime = { workspace = true }
@@ -16,9 +16,6 @@ scheduler = { workspace = true }
 seal = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true }
-
-[dev-dependencies]
-database_runtime = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

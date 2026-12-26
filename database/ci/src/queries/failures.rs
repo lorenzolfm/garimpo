@@ -189,7 +189,7 @@ pub async fn count_finished_runs(
     query = match which {
         TrendRuns::All => query,
         TrendRuns::DefaultBranch => query.filter(crate::schema::runs::ref_name.eq(
-            database_schema::sql_functions::branch_ref(
+            database_schema::sql_functions::branch_ref_name(
                 "refs/heads/",
                 crate::schema::projects::default_branch,
             ),

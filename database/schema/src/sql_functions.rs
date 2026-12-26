@@ -113,14 +113,6 @@ pub fn run_cause() -> RunCause {
 }
 
 diesel::define_sql_function! {
-    #[sql_name = "concat"]
-    fn branch_ref(
-        prefix: diesel::sql_types::Text,
-        branch: crate::schema::sql_types::NonEmptyText,
-    ) -> crate::schema::sql_types::GitRefName;
-}
-
-diesel::define_sql_function! {
     #[aggregate]
     #[sql_name = "min"]
     fn min_non_negative_bigint(
@@ -175,30 +167,6 @@ diesel::define_sql_function! {
         left: diesel::sql_types::Timestamptz,
         right: diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
     ) -> diesel::sql_types::Timestamptz;
-}
-
-diesel::define_sql_function! {
-    #[sql_name = "cardinality"]
-    fn text_array_cardinality(
-        array: diesel::sql_types::Nullable<
-            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
-        >,
-    ) -> diesel::sql_types::Nullable<diesel::sql_types::Integer>;
-}
-
-diesel::define_sql_function! {
-    #[sql_name = "coalesce"]
-    fn coalesce_integer(
-        value: diesel::sql_types::Nullable<diesel::sql_types::Integer>,
-        fallback: diesel::sql_types::Integer,
-    ) -> diesel::sql_types::Integer;
-}
-
-diesel::define_sql_function! {
-    #[sql_name = "int4"]
-    fn smallint_to_integer(
-        value: diesel::sql_types::SmallInt,
-    ) -> diesel::sql_types::Integer;
 }
 
 diesel::define_sql_function! {

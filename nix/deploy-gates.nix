@@ -127,28 +127,24 @@ let
     + " leave build parallelism to the worker's /etc/nix/nix.conf"
   );
 
-  preparesTheDeploy = lib.assertMsg (lib.hasSuffix " .#deploy" (prepareCommand deploy)) (
-    "ci.toml: the deploy step's GARIMPO_PREPARE must build .#deploy, the script that the step runs:"
-    + " anything else leaves the deploy to compile the images itself"
-  );
-
-  evaluateFirst = [
+  evaluateFirst = mode: output: [
     "bash"
     "scripts/evaluate-first.sh"
+    mode
+    ".#${output}"
   ];
-  evaluatesFirst =
-    mode: command: lib.take (lib.length evaluateFirst + 1) command == evaluateFirst ++ [ mode ];
   freesTheEvaluator =
     lib.assertMsg
       (
-        evaluatesFirst "build" (lib.splitString " " (prepareCommand deploy))
-        && evaluatesFirst "run" (stepCommand deploy)
-        && evaluatesFirst "run" (stepCommand publish)
+        prepareCommand deploy == lib.concatStringsSep " " (evaluateFirst "build" "deploy")
+        && stepCommand deploy == evaluateFirst "run" "deploy"
+        && stepCommand publish == evaluateFirst "run" "publishBatchImages"
       )
       (
-        "ci.toml: the deploy and publish-batch-images steps and GARIMPO_PREPARE must build with"
-        + " scripts/evaluate-first.sh: nix run and nix build .#deploy keep the evaluator's 3 GiB"
-        + " until the build ends"
+        "ci.toml: the deploy step must run bash scripts/evaluate-first.sh run .#deploy, its"
+        + " GARIMPO_PREPARE the same with build, and publish-batch-images the same with run"
+        + " .#publishBatchImages: nix run and nix build .#deploy keep the evaluator's 3 GiB until"
+        + " the build ends, and garimpo ignores a prepare command that fails"
       );
 
   pushToMain = {
@@ -256,7 +252,6 @@ let
     && noneMaySkip
     && noneNeedWeekly
     && noCores
-    && preparesTheDeploy
     && freesTheEvaluator
     && onlyOnMain
     && neverOnAPush

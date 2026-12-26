@@ -86,7 +86,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   change detection and transitive crate coverage)
 - `deployScript` (x86_64 Linux): `nix build .#checks.<sys>.deployScript` (`nix/deploy.sh` and
   `nix/publish-batch-images.sh` against a fake homelab, registry and `image_deploy.py`, each with
-  the secrets `ci.toml` gives it)
+  the secrets `ci.toml` gives it, and `scripts/evaluate-first.sh` against a fake `nix`)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
 - `sentinelProbes`: `nix build .#checks.<sys>.sentinelProbes` (each metric probe of
@@ -250,14 +250,14 @@ is broken.
 - `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need
   the one deploy worker, so on a push each deploy would wait for it.
 - `GARIMPO_PREPARE` in the `deploy` step is what the deploy worker builds
-  [while the checks run](docs/design/012-prepare-commands.md), without the step's secrets. It must
-  end in ` .#deploy`, which `nix/deploy-gates.nix` checks. Whatever the deploy builds outside that
-  closure, it builds after the checks.
-- Both steps and `GARIMPO_PREPARE` build with `scripts/evaluate-first.sh`, which
-  `nix/deploy-gates.nix` checks. The deploy worker has no Nix daemon, so `nix run` and
-  `nix build .#deploy` keep the evaluator's 3 GiB until the build ends. The script evaluates in a
-  process that exits, then builds the `.drv` by its path. `nix path-info --derivation` before
-  `nix run` doesn't help: `nix run` needs attributes that it doesn't cache, and evaluates again.
+  [while the checks run](docs/design/012-prepare-commands.md), without the step's secrets. Whatever
+  the deploy builds outside the closure of `.#deploy`, it builds after the checks.
+- Both steps and `GARIMPO_PREPARE` build with `scripts/evaluate-first.sh`. `nix/deploy-gates.nix`
+  checks all three commands word for word, because garimpo ignores a prepare command that fails.
+  The deploy worker has no Nix daemon, so `nix run` and `nix build .#deploy` keep the evaluator's
+  3 GiB until the build ends. The script evaluates in a process that exits, then builds the `.drv`
+  by its path. `nix path-info --derivation` before `nix run` doesn't help: `nix run` needs
+  attributes that it doesn't cache, and evaluates again.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of

@@ -6,11 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-testing = [
-  "database_ci/testing",
-  "database_runtime/testing",
-  "database_schema/testing",
-]
+testing = ["database_ci/testing", "database_runtime/testing"]
 
 [dependencies]
 blind_index = { workspace = true }

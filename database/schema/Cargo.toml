@@ -5,9 +5,6 @@ edition = "2024"
 license.workspace = true
 publish = false
 
-[features]
-testing = ["database_runtime/testing"]
-
 [dependencies]
 blind_index = { workspace = true }
 database_runtime = { workspace = true }
