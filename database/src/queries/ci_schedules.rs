@@ -419,7 +419,7 @@ pub async fn find_last_run(
     connection: &mut crate::ReadConnection<'_>,
     spec: &CiScheduleSpec,
 ) -> Result<Option<CiScheduleRun>, crate::Error> {
-    let row: Option<FiringRow> = crate::schema::ci_schedule_firings::table
+    let newest: Vec<FiringRow> = crate::schema::ci_schedule_firings::table
         .left_join(crate::schema::runs::table)
         .filter(
             crate::schema::ci_schedule_firings::project_id
@@ -430,11 +430,10 @@ pub async fn find_last_run(
                 .and(crate::schema::ci_schedule_firings::run_id.is_not_null()),
         )
         .order(crate::schema::ci_schedule_firings::scheduled_at.desc())
-        .limit(1)
         .select(FiringRow::as_select())
-        .load_at_most_one(connection)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    match row.map(CiScheduleFiring::try_from).transpose()? {
+    match newest.into_iter().next().map(CiScheduleFiring::try_from).transpose()? {
         Some(CiScheduleFiring::Started(run)) => Ok(Some(run)),
         Some(CiScheduleFiring::Skipped { .. }) => unreachable!("filtered run_id IS NOT NULL"),
         None => Ok(None),
