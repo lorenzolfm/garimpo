@@ -24,7 +24,7 @@ pub use crate::budget::Budgeting;
 pub use crate::{
     budget::{Budget, within},
     connection::{
-        Page, ReadConnection, Run, TransactionAt, WithDelete, WithUpdate, WriteConnection,
+        CteWrite, Page, ReadConnection, Run, TransactionAt, WritableCte, WriteConnection,
         sealed::Shape,
     },
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},

@@ -887,6 +887,16 @@ pub enum Room {
     Shared(Concurrency),
 }
 
+impl Room {
+    const fn rows_max(self) -> u16 {
+        match self {
+            Self::Full => 0,
+            Self::Open(open) => open.rows_max().get(),
+            Self::Shared(_) => 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AddressRoom {
     pub address: Address,
@@ -1003,12 +1013,13 @@ pub async fn claim(
         let lapsed = OutboxError::cut(
             "the claim of its try lapsed past its expiry, as its worker died or ran past it",
         );
-        let sweep = database_runtime::WithUpdate::new(ExpireSweep {
+        let sweep = ExpireSweep {
             now,
             addresses,
             limit: i64::from(EXPIRED_MAX.get()),
             lapsed,
-        });
+            returning: EndedRow::as_returning(),
+        };
         let expired_rows: Vec<EndedRow> = sweep.get_at_most(connection, EXPIRED_MAX.get()).await?;
         expired_rows
             .into_iter()
@@ -1020,14 +1031,15 @@ pub async fn claim(
             OutboxError::cut("the claim of its last try lapsed, as its worker died or ran past it");
         let released_error =
             OutboxError::cut("the claim of its try lapsed, as its worker died or ran past it");
-        let sweep = database_runtime::WithUpdate::new(LapsedSweep {
+        let sweep = LapsedSweep {
             now,
             addresses,
             buried_limit: i64::from(BURIED_MAX.get()),
             released_limit: i64::from(RELEASED_MAX.get()),
             buried_error,
             released_error,
-        });
+            returning: EndedRow::as_returning(),
+        };
         let lapsed_max = BURIED_MAX.get() + RELEASED_MAX.get();
         let lapsed_rows: Vec<(EndedRow, bool)> = sweep.get_at_most(connection, lapsed_max).await?;
         let mut buried = Vec::new();
@@ -1042,77 +1054,73 @@ pub async fn claim(
         (buried, released)
     };
     let purged = {
-        let sweep = database_runtime::WithDelete::new(PurgeSweep {
-            cutoff: now.get() - EXPIRED_KEPT_FOR,
-            limit: i64::from(PURGED_MAX.get()),
-        });
+        let sweep =
+            PurgeSweep { cutoff: now.get() - EXPIRED_KEPT_FOR, limit: i64::from(PURGED_MAX.get()) };
         sweep.execute_at_most(connection, usize::from(PURGED_MAX.get())).await?
     };
 
     let token = crate::types::Uuidv7::new(now);
     let available_at = now.get() + CLAIM_FOR;
     let mut messages = Vec::with_capacity(requested);
-    let mut open_concurrent_addresses = Vec::new();
-    let mut open_concurrent_limits = Vec::new();
+    let mut open_concurrent = Vec::new();
     let mut open_concurrent_requested = 0_u16;
-    let mut open_serial_addresses = Vec::new();
+    let mut open_serial = Vec::new();
     let mut shared_concurrent = Vec::new();
     let mut shared_serial = Vec::new();
     for &AddressRoom { address, room } in &rooms.entries {
         match room {
             Room::Full => {},
             Room::Open(OpenRoom::Concurrent(rows_max)) => {
-                open_concurrent_addresses.push(address);
-                open_concurrent_limits.push(i32::from(rows_max.get()));
+                open_concurrent.push((address, i32::from(rows_max.get())));
                 open_concurrent_requested += rows_max.get();
             },
-            Room::Open(OpenRoom::Serial) => open_serial_addresses.push(address),
+            Room::Open(OpenRoom::Serial) => open_serial.push(address),
             Room::Shared(Concurrency::Concurrent) => shared_concurrent.push(address),
             Room::Shared(Concurrency::Serial) => shared_serial.push(address),
         }
     }
 
-    if !open_concurrent_addresses.is_empty() {
-        let take = database_runtime::WithUpdate::new(ClaimOpenConcurrent {
-            addresses: &open_concurrent_addresses,
-            limits: &open_concurrent_limits,
+    if !open_concurrent.is_empty() {
+        let (open_concurrent, limits): (Vec<_>, Vec<_>) = open_concurrent.into_iter().unzip();
+        let take = ClaimOpenConcurrent {
+            addresses: &open_concurrent,
+            limits: &limits,
             now,
             available_at,
             token,
-        });
+            returning: ClaimedRow::as_returning(),
+        };
         let claimed: Vec<ClaimedRow> =
             take.get_at_most(connection, open_concurrent_requested).await?;
-        messages.extend(
-            claimed.into_iter().map(|row| claimed_message(row, token, &open_concurrent_addresses)),
-        );
+        messages
+            .extend(claimed.into_iter().map(|row| claimed_message(row, token, &open_concurrent)));
     }
 
-    if !open_serial_addresses.is_empty() {
-        let serial_requested =
-            u16::try_from(open_serial_addresses.len()).unwrap_or_else(|_| unreachable!());
-        let take = database_runtime::WithUpdate::new(ClaimOpenSerial {
-            addresses: &open_serial_addresses,
+    if !open_serial.is_empty() {
+        let serial_requested = u16::try_from(open_serial.len()).unwrap_or_else(|_| unreachable!());
+        let take = ClaimOpenSerial {
+            addresses: &open_serial,
             now,
             available_at,
             token,
-        });
+            returning: ClaimedRow::as_returning(),
+        };
         let claimed: Vec<ClaimedRow> = take
             .get_at_most(connection, serial_requested)
             .await
             .map_err(map_serial_claim_conflict)?;
-        messages.extend(
-            claimed.into_iter().map(|row| claimed_message(row, token, &open_serial_addresses)),
-        );
+        messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, &open_serial)));
     }
 
     if !shared_concurrent.is_empty() || !shared_serial.is_empty() {
-        let take = database_runtime::WithUpdate::new(ClaimShared {
+        let take = ClaimShared {
             concurrent: &shared_concurrent,
             serial: &shared_serial,
             now,
             available_at,
             token,
-        });
+            returning: ClaimedRow::as_returning(),
+        };
         let claimed: Vec<ClaimedRow> =
             take.get_at_most(connection, 1).await.map_err(map_serial_claim_conflict)?;
         messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, addresses)));
@@ -1135,6 +1143,11 @@ pub async fn claim(
         first.into_rows().into_iter().next()
     };
     assert!(messages.len() <= requested, "{} claimed of {requested} requested", messages.len());
+    for &AddressRoom { address, room } in &rooms.entries {
+        let claimed = messages.iter().filter(|message| message.address == address).count();
+        let rows_max = room.rows_max();
+        assert!(claimed <= usize::from(rows_max), "{claimed} of {address:?}, past {rows_max}");
+    }
     assert!(expired.len() <= usize::from(EXPIRED_MAX.get()), "{} expired", expired.len());
     assert!(buried.len() <= usize::from(BURIED_MAX.get()), "{} buried", buried.len());
     assert!(released <= usize::from(RELEASED_MAX.get()), "{released} released");
@@ -1193,6 +1206,11 @@ struct ExpireSweep<'a> {
     addresses: &'a [Address],
     limit: i64,
     lapsed: OutboxError,
+    returning: diesel::dsl::AsSelect<EndedRow, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for ExpireSweep<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
 }
 
 impl diesel::query_builder::QueryId for ExpireSweep<'_> {
@@ -1235,9 +1253,9 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ExpireSweep<'_> {
         out.push_sql(
             " ELSE outbox.last_error END \
              WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
-             RETURNING outbox.id, outbox.address",
+             RETURNING ",
         );
-        Ok(())
+        self.returning.walk_ast(out)
     }
 }
 
@@ -1248,6 +1266,11 @@ struct LapsedSweep<'a> {
     released_limit: i64,
     buried_error: OutboxError,
     released_error: OutboxError,
+    returning: diesel::dsl::AsSelect<EndedRow, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for LapsedSweep<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
 }
 
 impl diesel::query_builder::QueryId for LapsedSweep<'_> {
@@ -1322,8 +1345,10 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for LapsedSweep<'_> {
         )?;
         out.push_sql(
             " END FROM picked WHERE outbox.id = picked.id \
-             RETURNING outbox.id, outbox.address, picked.bury",
+             RETURNING ",
         );
+        self.returning.walk_ast(out.reborrow())?;
+        out.push_sql(", picked.bury");
         Ok(())
     }
 }
@@ -1331,6 +1356,10 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for LapsedSweep<'_> {
 struct PurgeSweep {
     cutoff: time::OffsetDateTime,
     limit: i64,
+}
+
+impl database_runtime::WritableCte for PurgeSweep {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Delete;
 }
 
 impl diesel::query_builder::QueryId for PurgeSweep {
@@ -1359,6 +1388,11 @@ struct ClaimOpenConcurrent<'a> {
     now: crate::TransactionAt,
     available_at: time::OffsetDateTime,
     token: crate::types::Uuidv7,
+    returning: diesel::dsl::AsSelect<ClaimedRow, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for ClaimOpenConcurrent<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
 }
 
 impl diesel::query_builder::QueryId for ClaimOpenConcurrent<'_> {
@@ -1425,11 +1459,9 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenConcurren
         out.push_sql(
             ", concurrency = 'concurrent' \
              WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
-             RETURNING outbox.id, outbox.address, outbox.payload, outbox.attempts, \
-             outbox.expires_at, outbox.tries_max, outbox.pause_first_ms, outbox.pause_max_ms, \
-             outbox.kind",
+             RETURNING ",
         );
-        Ok(())
+        self.returning.walk_ast(out)
     }
 }
 
@@ -1438,6 +1470,11 @@ struct ClaimOpenSerial<'a> {
     now: crate::TransactionAt,
     available_at: time::OffsetDateTime,
     token: crate::types::Uuidv7,
+    returning: diesel::dsl::AsSelect<ClaimedRow, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for ClaimOpenSerial<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
 }
 
 impl diesel::query_builder::QueryId for ClaimOpenSerial<'_> {
@@ -1461,14 +1498,14 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenSerial<'_
             [Address],
         >(self.addresses)?;
         out.push_sql(
-            ") AS room(address) \
+            ") WITH ORDINALITY AS room(address, position) \
              WHERE NOT EXISTS (\
              SELECT 1 FROM outbox AS held \
              WHERE held.address = room.address \
              AND held.claim IS NOT NULL \
              AND held.dead_at IS NULL \
              AND held.expired_at IS NULL\
-             )), picked AS (\
+             ) ORDER BY room.position), picked AS (\
              SELECT candidate.id \
              FROM open_rooms AS room \
              CROSS JOIN LATERAL (\
@@ -1499,11 +1536,9 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenSerial<'_
         out.push_sql(
             ", concurrency = 'serial' \
              WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
-             RETURNING outbox.id, outbox.address, outbox.payload, outbox.attempts, \
-             outbox.expires_at, outbox.tries_max, outbox.pause_first_ms, outbox.pause_max_ms, \
-             outbox.kind",
+             RETURNING ",
         );
-        Ok(())
+        self.returning.walk_ast(out)
     }
 }
 
@@ -1513,6 +1548,11 @@ struct ClaimShared<'a> {
     now: crate::TransactionAt,
     available_at: time::OffsetDateTime,
     token: crate::types::Uuidv7,
+    returning: diesel::dsl::AsSelect<ClaimedRow, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for ClaimShared<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
 }
 
 impl diesel::query_builder::QueryId for ClaimShared<'_> {
@@ -1570,7 +1610,7 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimShared<'_> {
         out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
         out.push_sql(
             ") AND o.attempts < o.tries_max \
-             AND o.address IN (SELECT address FROM claimable) \
+             AND o.address = ANY(ARRAY(SELECT address FROM claimable)) \
              ORDER BY o.available_at, o.id \
              FOR UPDATE SKIP LOCKED \
              LIMIT 1) \
@@ -1591,11 +1631,9 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimShared<'_> {
             ") THEN 'serial'::outbox_concurrency \
              ELSE 'concurrent'::outbox_concurrency END \
              WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
-             RETURNING outbox.id, outbox.address, outbox.payload, outbox.attempts, \
-             outbox.expires_at, outbox.tries_max, outbox.pause_first_ms, outbox.pause_max_ms, \
-             outbox.kind",
+             RETURNING ",
         );
-        Ok(())
+        self.returning.walk_ast(out)
     }
 }
 

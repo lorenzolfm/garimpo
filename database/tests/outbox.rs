@@ -3789,72 +3789,65 @@ fn sends_claims_finishes_fails_and_revives_in_any_order_leave_the_table_the_mode
     assert_eq!(seen.into_inner(), ALL_OBSERVED.into_iter().collect());
 }
 
-const SIXTY_FOUR_ADDRESSES: [database::queries::outbox::Address; 64] = [
-    database::queries::outbox::Address::new("addr-00"),
-    database::queries::outbox::Address::new("addr-01"),
-    database::queries::outbox::Address::new("addr-02"),
-    database::queries::outbox::Address::new("addr-03"),
-    database::queries::outbox::Address::new("addr-04"),
-    database::queries::outbox::Address::new("addr-05"),
-    database::queries::outbox::Address::new("addr-06"),
-    database::queries::outbox::Address::new("addr-07"),
-    database::queries::outbox::Address::new("addr-08"),
-    database::queries::outbox::Address::new("addr-09"),
-    database::queries::outbox::Address::new("addr-10"),
-    database::queries::outbox::Address::new("addr-11"),
-    database::queries::outbox::Address::new("addr-12"),
-    database::queries::outbox::Address::new("addr-13"),
-    database::queries::outbox::Address::new("addr-14"),
-    database::queries::outbox::Address::new("addr-15"),
-    database::queries::outbox::Address::new("addr-16"),
-    database::queries::outbox::Address::new("addr-17"),
-    database::queries::outbox::Address::new("addr-18"),
-    database::queries::outbox::Address::new("addr-19"),
-    database::queries::outbox::Address::new("addr-20"),
-    database::queries::outbox::Address::new("addr-21"),
-    database::queries::outbox::Address::new("addr-22"),
-    database::queries::outbox::Address::new("addr-23"),
-    database::queries::outbox::Address::new("addr-24"),
-    database::queries::outbox::Address::new("addr-25"),
-    database::queries::outbox::Address::new("addr-26"),
-    database::queries::outbox::Address::new("addr-27"),
-    database::queries::outbox::Address::new("addr-28"),
-    database::queries::outbox::Address::new("addr-29"),
-    database::queries::outbox::Address::new("addr-30"),
-    database::queries::outbox::Address::new("addr-31"),
-    database::queries::outbox::Address::new("addr-32"),
-    database::queries::outbox::Address::new("addr-33"),
-    database::queries::outbox::Address::new("addr-34"),
-    database::queries::outbox::Address::new("addr-35"),
-    database::queries::outbox::Address::new("addr-36"),
-    database::queries::outbox::Address::new("addr-37"),
-    database::queries::outbox::Address::new("addr-38"),
-    database::queries::outbox::Address::new("addr-39"),
-    database::queries::outbox::Address::new("addr-40"),
-    database::queries::outbox::Address::new("addr-41"),
-    database::queries::outbox::Address::new("addr-42"),
-    database::queries::outbox::Address::new("addr-43"),
-    database::queries::outbox::Address::new("addr-44"),
-    database::queries::outbox::Address::new("addr-45"),
-    database::queries::outbox::Address::new("addr-46"),
-    database::queries::outbox::Address::new("addr-47"),
-    database::queries::outbox::Address::new("addr-48"),
-    database::queries::outbox::Address::new("addr-49"),
-    database::queries::outbox::Address::new("addr-50"),
-    database::queries::outbox::Address::new("addr-51"),
-    database::queries::outbox::Address::new("addr-52"),
-    database::queries::outbox::Address::new("addr-53"),
-    database::queries::outbox::Address::new("addr-54"),
-    database::queries::outbox::Address::new("addr-55"),
-    database::queries::outbox::Address::new("addr-56"),
-    database::queries::outbox::Address::new("addr-57"),
-    database::queries::outbox::Address::new("addr-58"),
-    database::queries::outbox::Address::new("addr-59"),
-    database::queries::outbox::Address::new("addr-60"),
-    database::queries::outbox::Address::new("addr-61"),
-    database::queries::outbox::Address::new("addr-62"),
-    database::queries::outbox::Address::new("addr-63"),
-];
+fn numbered_addresses<const COUNT: usize>() -> [database::queries::outbox::Address; COUNT] {
+    std::array::from_fn(|index| {
+        database::queries::outbox::Address::new(format!("address-{index:02}").leak())
+    })
+}
+
+#[tokio::test]
+async fn a_claim_locks_its_serial_addresses_in_their_order_whatever_the_plan() {
+    let setup = Setup::new().await.unwrap();
+    setup
+        .client
+        .batch_execute(
+            "DO $$ BEGIN
+               EXECUTE format('ALTER DATABASE %I SET enable_nestloop = off', current_database());
+             END $$",
+        )
+        .await
+        .unwrap();
+    let addresses = numbered_addresses::<16>();
+    let mut sent = Vec::with_capacity(addresses.len());
+    for &address in &addresses {
+        sent.push(setup.send_serial(address, serde_json::json!({})).await.unwrap());
+    }
+
+    setup.client.batch_execute("BEGIN").await.unwrap();
+    let first = "SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE";
+    assert_eq!(setup.client.execute(first, &[&*sent[0]]).await.unwrap(), 1);
+
+    let database =
+        database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroU16::MIN);
+    let worker = tokio::spawn(async move {
+        database
+            .write(async move |connection| {
+                let rooms = addresses.map(|address| room(address, SERIAL)).to_vec();
+                let rooms = database::queries::outbox::Rooms::new(rooms).unwrap();
+                database::queries::outbox::claim(connection, &rooms).await
+            })
+            .await
+    });
+    let blocked = tokio::time::timeout(WAIT_MAX, async {
+        let waiting = "SELECT 1 FROM pg_locks
+                       WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+        while setup.client.query(waiting, &[]).await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let unlocked = "SELECT id FROM outbox WHERE id <> $1 ORDER BY id FOR UPDATE SKIP LOCKED";
+    let unlocked = setup.client.query(unlocked, &[&*sent[0]]).await.unwrap();
+    setup.client.batch_execute("ROLLBACK").await.unwrap();
+    blocked.unwrap();
+
+    let claim = tokio::time::timeout(WAIT_MAX, worker).await.unwrap().unwrap().unwrap();
+    let claimed: std::collections::BTreeSet<_> = ids(&claim).into_iter().collect();
+    assert_eq!(claimed, sent.iter().copied().collect());
+    let unlocked: Vec<i64> = unlocked.iter().map(|row| row.get(0)).collect();
+    let later: Vec<i64> = sent[1..].iter().map(|id| **id).collect();
+    assert_eq!(unlocked, later, "a claim waiting for its first address holds a later one");
+}
 
 #[tokio::test]
 async fn claiming_sixty_four_addresses_runs_at_most_seven_statements() {
@@ -3871,11 +3864,12 @@ async fn claiming_sixty_four_addresses_runs_at_most_seven_statements() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let setup = Setup::new().await.unwrap();
-    for &address in &SIXTY_FOUR_ADDRESSES {
+    let addresses = numbered_addresses::<{ database::queries::outbox::ADDRESSES_MAX }>();
+    for &address in &addresses {
         let _ = setup.send(address, serde_json::json!({"ok": true})).await.unwrap();
     }
 
-    let open_only: Vec<_> = SIXTY_FOUR_ADDRESSES
+    let open_only: Vec<_> = addresses
         .iter()
         .map(|&address| database::queries::outbox::AddressRoom {
             address,
@@ -3894,10 +3888,10 @@ async fn claiming_sixty_four_addresses_runs_at_most_seven_statements() {
     for message in &claimed_open.messages {
         assert!(setup.finish(message.hold()).await.unwrap());
     }
-    for &address in &SIXTY_FOUR_ADDRESSES {
+    for &address in &addresses {
         let _ = setup.send(address, serde_json::json!({"round": 2})).await.unwrap();
     }
-    let mixed: Vec<_> = SIXTY_FOUR_ADDRESSES
+    let mixed: Vec<_> = addresses
         .iter()
         .enumerate()
         .map(|(index, &address)| {

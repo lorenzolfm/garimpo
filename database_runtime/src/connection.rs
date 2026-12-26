@@ -342,71 +342,24 @@ impl<Table: diesel::query_source::QuerySource, Where, Returning>
     const OPERATION: crate::call::Operation = crate::call::Operation::Delete;
 }
 
-pub struct WithUpdate<Query>(Query);
-
-impl<Query> WithUpdate<Query> {
-    #[must_use]
-    pub const fn new(query: Query) -> Self {
-        Self(query)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CteWrite {
+    Update,
+    Delete,
 }
 
-impl<Query: diesel::query_builder::QueryId> diesel::query_builder::QueryId for WithUpdate<Query> {
-    type QueryId = WithUpdate<Query::QueryId>;
-
-    const HAS_STATIC_QUERY_ID: bool = Query::HAS_STATIC_QUERY_ID;
+pub trait WritableCte {
+    const WRITE: CteWrite;
 }
 
-impl<Query: diesel::query_builder::QueryFragment<diesel::pg::Pg>>
-    diesel::query_builder::QueryFragment<diesel::pg::Pg> for WithUpdate<Query>
-{
-    fn walk_ast<'b>(
-        &'b self,
-        pass: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
-    ) -> diesel::QueryResult<()> {
-        self.0.walk_ast(pass)
-    }
+impl<Statement: WritableCte> sealed::Runnable<WriteConnection<'_>> for Statement {
+    const OPERATION: crate::call::Operation = match Statement::WRITE {
+        CteWrite::Update => crate::call::Operation::Update,
+        CteWrite::Delete => crate::call::Operation::Delete,
+    };
 }
 
-impl<Query: diesel::query_builder::Query> diesel::query_builder::Query for WithUpdate<Query> {
-    type SqlType = Query::SqlType;
-}
-
-impl<Query> sealed::Runnable<WriteConnection<'_>> for WithUpdate<Query> {
-    const OPERATION: crate::call::Operation = crate::call::Operation::Update;
-}
-
-impl<Query> sealed::Returning for WithUpdate<Query> {}
-
-pub struct WithDelete<Query>(Query);
-
-impl<Query> WithDelete<Query> {
-    #[must_use]
-    pub const fn new(query: Query) -> Self {
-        Self(query)
-    }
-}
-
-impl<Query: diesel::query_builder::QueryId> diesel::query_builder::QueryId for WithDelete<Query> {
-    type QueryId = WithDelete<Query::QueryId>;
-
-    const HAS_STATIC_QUERY_ID: bool = Query::HAS_STATIC_QUERY_ID;
-}
-
-impl<Query: diesel::query_builder::QueryFragment<diesel::pg::Pg>>
-    diesel::query_builder::QueryFragment<diesel::pg::Pg> for WithDelete<Query>
-{
-    fn walk_ast<'b>(
-        &'b self,
-        pass: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
-    ) -> diesel::QueryResult<()> {
-        self.0.walk_ast(pass)
-    }
-}
-
-impl<Query> sealed::Runnable<WriteConnection<'_>> for WithDelete<Query> {
-    const OPERATION: crate::call::Operation = crate::call::Operation::Delete;
-}
+impl<Statement: WritableCte> sealed::Returning for Statement {}
 
 type RunResult<Value> = Result<Value, crate::Error>;
 
