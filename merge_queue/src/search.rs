@@ -1,4 +1,11 @@
 pub const BATCH_RUNS_MAX: usize = 4;
+const WHOLE_BATCH_RUNS_MAX: usize = 2;
+
+const _: () = assert!(BATCH_RUNS_MAX > WHOLE_BATCH_RUNS_MAX);
+const _: () = assert!(
+    1 << (BATCH_RUNS_MAX - WHOLE_BATCH_RUNS_MAX)
+        == crate::batch::BATCH_ENTRIES_MAX.next_power_of_two()
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunResult {
@@ -36,7 +43,7 @@ impl<Id: Copy + Eq> crate::batch::Batch<Id> {
         assert!(finished.len() <= BATCH_RUNS_MAX);
         let size = self.entries().len();
 
-        for (index, run) in finished.iter().take(2).enumerate() {
+        for (index, run) in finished.iter().take(WHOLE_BATCH_RUNS_MAX).enumerate() {
             assert_eq!(run.entries, size);
             if run.result == RunResult::Passed {
                 assert_eq!(finished.len(), index + 1);
@@ -83,5 +90,6 @@ impl<Id: Copy + Eq> crate::batch::Batch<Id> {
 fn commit_to_search(passed: usize, failed: usize) -> Option<usize> {
     assert!(passed < failed);
     let middle = (passed + failed).div_ceil(2);
+    assert!(passed < middle);
     (middle < failed).then_some(middle)
 }

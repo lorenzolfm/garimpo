@@ -17,6 +17,7 @@ pub use crate::line::GiveUp;
 pub use crate::line::LineEvent;
 pub use crate::line::LineState;
 pub use crate::line::MAIN_MOVES_MAX;
+pub use crate::line::MainMoves;
 pub use crate::line::PauseCause;
 pub use crate::line::WORK_TRIES_MAX;
 pub use crate::search::BATCH_RUNS_MAX;

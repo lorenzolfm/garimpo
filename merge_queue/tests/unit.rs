@@ -127,6 +127,27 @@ fn a_batch_has_one_entry_while_main_is_red_and_a_paused_line_forms_none() {
 }
 
 #[test]
+fn a_batch_can_be_made_again_from_its_entries() {
+    for size in 1..=merge_queue::BATCH_ENTRIES_MAX {
+        let batch = batch_of(size);
+        assert_eq!(merge_queue::Batch::new(batch.entries().to_vec()), Some(batch));
+    }
+    assert_eq!(merge_queue::Batch::<u32>::new(Vec::new()), None);
+}
+
+#[test]
+#[should_panic(expected = "assertion")]
+fn a_batch_of_five_is_refused() {
+    drop(merge_queue::Batch::new(vec![1, 2, 3, 4, 5]));
+}
+
+#[test]
+#[should_panic(expected = "assertion")]
+fn a_batch_with_the_same_entry_twice_is_refused() {
+    drop(merge_queue::Batch::new(vec![1, 2, 1]));
+}
+
+#[test]
 fn an_entry_leaves_for_a_conflict_with_main_and_stays_for_one_with_an_earlier_entry() {
     let clean = merge_queue::Merge::Clean;
     let with_main = merge_queue::Merge::ConflictsWithMain;
@@ -259,7 +280,8 @@ fn the_line_pauses_when_main_moved_under_three_batches_in_a_row() {
         (merge_queue::LineEvent::PersonResumed, false),
     ] {
         let line = after_all(&[moved, moved, between]);
-        let main_moves_in_a_row = if starts_again { 0 } else { 2 };
+        let count = if starts_again { 0 } else { 2 };
+        let main_moves_in_a_row = merge_queue::MainMoves::new(count).unwrap();
         let running = merge_queue::LineState::Running { main_moves_in_a_row };
         assert_eq!(line, running, "{between:?}");
         assert_eq!(line.after(moved) == paused, !starts_again, "{between:?}");
@@ -267,6 +289,22 @@ fn the_line_pauses_when_main_moved_under_three_batches_in_a_row() {
 
     let resumed = paused.after(merge_queue::LineEvent::PersonResumed);
     assert_eq!(resumed, merge_queue::LineState::STARTED);
+}
+
+#[test]
+fn a_running_line_cannot_have_the_moves_that_pause_it() {
+    for count in 0..3 {
+        assert_eq!(merge_queue::MainMoves::new(count).unwrap().count(), count);
+    }
+    for count in [3, 4, u32::MAX] {
+        assert_eq!(merge_queue::MainMoves::new(count), None);
+    }
+}
+
+#[test]
+#[should_panic(expected = "assertion")]
+fn work_that_failed_without_a_try_is_refused() {
+    after_all(&[merge_queue::LineEvent::WorkFailed { tries: 0 }]);
 }
 
 #[test]

@@ -6,8 +6,29 @@ const _: () = assert!(MAIN_MOVES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineState {
-    Running { main_moves_in_a_row: u32 },
+    Running { main_moves_in_a_row: MainMoves },
     Paused(PauseCause),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MainMoves(u32);
+
+impl MainMoves {
+    pub const ZERO: Self = Self(0);
+
+    #[must_use]
+    pub const fn new(count: u32) -> Option<Self> {
+        if count < MAIN_MOVES_MAX { Some(Self(count)) } else { None }
+    }
+
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.0
+    }
+
+    const fn one_more(self) -> Option<Self> {
+        Self::new(self.0 + 1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,17 +63,14 @@ pub enum GiveUp {
 }
 
 impl LineState {
-    pub const STARTED: Self = Self::Running { main_moves_in_a_row: 0 };
+    pub const STARTED: Self = Self::Running { main_moves_in_a_row: MainMoves::ZERO };
 
     #[must_use]
     pub fn after(self, event: LineEvent) -> Self {
         match self {
-            Self::Running { main_moves_in_a_row } => {
-                assert!(main_moves_in_a_row < MAIN_MOVES_MAX);
-                running_after(main_moves_in_a_row, event)
-            },
+            Self::Running { main_moves_in_a_row } => running_after(main_moves_in_a_row, event),
             Self::Paused(cause) if cause.ends_at(event) => Self::STARTED,
-            Self::Paused(cause) => match running_after(0, event) {
+            Self::Paused(cause) => match running_after(MainMoves::ZERO, event) {
                 Self::Paused(new) if cause.can_end_alone() && !new.can_end_alone() => {
                     Self::Paused(new)
                 },
@@ -87,18 +105,14 @@ impl PauseCause {
     }
 }
 
-const fn running_after(main_moves_in_a_row: u32, event: LineEvent) -> LineState {
+const fn running_after(main_moves_in_a_row: MainMoves, event: LineEvent) -> LineState {
     let unchanged = LineState::Running { main_moves_in_a_row };
     match event {
         LineEvent::BatchLanded
         | LineEvent::BatchGivenUp(GiveUp::EntryLeft | GiveUp::NothingLands) => LineState::STARTED,
-        LineEvent::BatchGivenUp(GiveUp::MainMoved) => {
-            let moves = main_moves_in_a_row + 1;
-            if moves < MAIN_MOVES_MAX {
-                LineState::Running { main_moves_in_a_row: moves }
-            } else {
-                LineState::Paused(PauseCause::MainKeptMoving)
-            }
+        LineEvent::BatchGivenUp(GiveUp::MainMoved) => match main_moves_in_a_row.one_more() {
+            Some(main_moves_in_a_row) => LineState::Running { main_moves_in_a_row },
+            None => LineState::Paused(PauseCause::MainKeptMoving),
         },
         LineEvent::BatchGivenUp(GiveUp::MainIsRed) => LineState::Paused(PauseCause::MainIsRed),
         LineEvent::BatchGivenUp(GiveUp::ClientTreeDiffers) => {
@@ -106,6 +120,7 @@ const fn running_after(main_moves_in_a_row: u32, event: LineEvent) -> LineState 
         },
         LineEvent::LandedTreeDiffers => LineState::Paused(PauseCause::LandedTreeDiffers),
         LineEvent::WorkFailed { tries } => {
+            assert!(tries > 0);
             if tries < WORK_TRIES_MAX {
                 unchanged
             } else {

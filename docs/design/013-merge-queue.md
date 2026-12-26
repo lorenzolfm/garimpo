@@ -166,7 +166,7 @@ The page shows the cause.
 | `main` got another tree than the tested one | A person resumes it |
 | `main` moved under three batches in a row | A person resumes it |
 | The ruleset lacks a rule that the line needs | garimpo sees the rule again |
-| [`main` is red](#when-main-is-red), and a batch of one failed | `main` is green, or a person resumes it |
+| [`main` is red](#when-main-is-red), and the first entry of a batch failed | `main` is green, or a person resumes it |
 
 The fourth cause is a limit. Without it, merges outside the line could cost run after run while
 nothing in the line lands. The count starts again when a batch ends for another reason, and when the
@@ -349,8 +349,13 @@ The `merge_queue` crate holds the rules of the line as pure functions, without I
 | `LineState::after` | Whether the line runs or is paused after an event, and why |
 
 `next_step` takes all finished runs of the batch in order, so garimpo can ask again after a restart.
-A run that was cancelled or lost its worker isn't one of them. A merge that GitHub refuses because
-`main` moved is the event `BatchGivenUp(MainMoved)`, not a failed try.
+`Batch::new` makes the batch again from its entries, and `MainMoves::new` the count of a running
+line. A run that was cancelled or lost its worker isn't a finished one. A merge that GitHub refuses
+because `main` moved is the event `BatchGivenUp(MainMoved)`, not a failed try.
+
+`MainPassed` and `RulesComplete` change only a line that is paused for that cause. garimpo sends
+them each time it sees a green `main` or all the rules, not only when that changes. Otherwise a
+`main` that turned green just before the line paused would leave it paused.
 
 ## What It Should Save
 

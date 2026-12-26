@@ -27,7 +27,8 @@ pub struct Entry<Id> {
 pub struct Batch<Id>(Vec<Id>);
 
 impl<Id: Copy + Eq> Batch<Id> {
-    pub(crate) fn new(entries: Vec<Id>) -> Option<Self> {
+    #[must_use]
+    pub fn new(entries: Vec<Id>) -> Option<Self> {
         assert!(entries.len() <= BATCH_ENTRIES_MAX);
         for (place, id) in entries.iter().enumerate() {
             assert!(!entries.iter().take(place).any(|earlier| earlier == id));
