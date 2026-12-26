@@ -68,9 +68,10 @@ The leader reads these from Postgres once a minute, and they stop when it stops 
 | `garimpo.worker.unavailable` | `garimpo_worker_unavailable` | ObservableGauge (`f64`) | `s` | `worker.name`, `worker.status`, `worker.gate` | How long a worker has been offline or gated. |
 | `garimpo.worker.build.behind` | `garimpo_worker_build_behind` | ObservableGauge (`f64`) | `s` | `worker.name` | `0` on the newest build, or how long ago a worker first reported a newer one. Leaves out offline workers. |
 
-A worker's build is a hash of the sources that it was built from (`nix/worker-build.nix`), so two
-machines with the same sources report the same build on any platform. A worker built without Nix
-reports none.
+A worker's build is a hash of the sources that it was built from (`nix/worker-build.nix`, and
+`workerBuild` in `nix/files.nix`), so two machines with the same sources report the same build on any
+platform. Only the crates that the worker is made of count, without their tests. A worker built
+without Nix reports none.
 
 The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 `garimpo_job_queued_oldest_seconds` there.

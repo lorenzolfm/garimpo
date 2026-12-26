@@ -39,15 +39,22 @@ let
         name: builtins.filter (dep: builtins.hasAttr dep packagesByName) packagesByName.${name}.deps
       ) visited
     );
+  closureOf =
+    package:
+    let
+      packages = builtins.foldl' step [ package ] memberDirs;
+    in
+    lib.sort builtins.lessThan (map (name: packagesByName.${name}.member) packages);
   crateDirsOf =
     dir: package:
     let
-      packages = builtins.foldl' step [ package ] memberDirs;
-      crateDirs = lib.sort builtins.lessThan (map (name: packagesByName.${name}.member) packages);
+      crateDirs = closureOf package;
     in
     assert lib.assertMsg (
       builtins.elem dir crateDirs && lib.all (crate: crate != "" && crate != ".") crateDirs
     ) "nix/crate-dirs.nix: invalid workspace crate directories for ${package}";
     crateDirs;
 in
-crateDirsOf
+{
+  inherit closureOf crateDirsOf memberDirs;
+}
