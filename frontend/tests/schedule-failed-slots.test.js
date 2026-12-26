@@ -159,10 +159,10 @@ describe("failed slot classification and visuals", () => {
   it("defines semantic error styling tokens for failed slots", () => {
     const visual = scheduleLib.SLOT_STATE_VISUALS.failed;
     assert.equal(visual.label, "failed");
+    assert.equal(visual.tone, "error");
     assert.match(visual.blockClass, /border-status-error-border/);
     assert.match(visual.blockClass, /bg-status-error-bg/);
     assert.match(visual.blockClass, /text-status-error-text/);
-    assert.match(visual.badgeClass, /bg-status-error-bg/);
     assert.equal(visual.dotClass, "bg-status-error-dot");
   });
 });

@@ -747,10 +747,10 @@ export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
   },
   failed: {
     label: "failed",
+    tone: "error",
     blockClass:
       "border-status-error-border bg-status-error-bg text-status-error-text " +
       "hover:border-status-error-dot/75",
-    badgeClass: "border-status-error-border bg-status-error-bg text-status-error-text",
     dotClass: "bg-status-error-dot",
   },
   missed: {
