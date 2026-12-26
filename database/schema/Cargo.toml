@@ -9,6 +9,7 @@ publish = false
 blind_index = { workspace = true }
 database_runtime = { workspace = true }
 diesel = { workspace = true }
+merge_queue = { workspace = true }
 nix_cache_core = { workspace = true }
 seal = { workspace = true }
 serde_json = { workspace = true }

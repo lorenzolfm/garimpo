@@ -25,6 +25,8 @@ pub mod loops;
 pub mod mcp_actions;
 pub mod mcp_read;
 pub mod mcp_tokens;
+#[cfg(feature = "testing")]
+pub mod merge_queue;
 pub mod notifications;
 pub mod observability;
 pub mod outbox;

@@ -442,6 +442,22 @@ pub mod sql_types {
     pub struct McpTokenScope;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "merge_queue_give_up_cause"))]
+    pub struct MergeQueueGiveUpCause;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "merge_queue_leave_reason"))]
+    pub struct MergeQueueLeaveReason;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "merge_queue_pause_cause"))]
+    pub struct MergeQueuePauseCause;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "merge_queue_run_result"))]
+    pub struct MergeQueueRunResult;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "metric_goal"))]
     pub struct MetricGoal;
 
@@ -2043,6 +2059,95 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::GitCommit;
+
+    merge_queue_batch_entries (batch_id, place) {
+        batch_id -> Int8,
+        place -> PositiveSmallint,
+        project_id -> Int8,
+        entry_id -> Int8,
+        combined_sha -> Nullable<GitCommit>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::MergeQueueRunResult;
+    use super::sql_types::Tautology;
+
+    merge_queue_batch_runs (batch_id, number) {
+        batch_id -> Int8,
+        number -> PositiveSmallint,
+        project_id -> Int8,
+        last_place -> PositiveSmallint,
+        run_id -> Int8,
+        result -> Nullable<MergeQueueRunResult>,
+        created_at -> Timestamptz,
+        finished_at -> Nullable<Timestamptz>,
+        passed -> Nullable<Tautology>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::GitCommit;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::MergeQueueGiveUpCause;
+    use super::sql_types::Tautology;
+
+    merge_queue_batches (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        main_sha -> GitCommit,
+        entry_count -> PositiveSmallint,
+        landed_run_number -> Nullable<PositiveSmallint>,
+        give_up_cause -> Nullable<MergeQueueGiveUpCause>,
+        formed_at -> Timestamptz,
+        ended_at -> Nullable<Timestamptz>,
+        landed -> Nullable<Tautology>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::GitCommit;
+    use super::sql_types::MergeQueueLeaveReason;
+
+    merge_queue_entries (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        pr_number -> PositiveInteger,
+        head_sha -> GitCommit,
+        place -> Nullable<Int2>,
+        left_reason -> Nullable<MergeQueueLeaveReason>,
+        joined_at -> Timestamptz,
+        left_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::MergeQueuePauseCause;
+
+    merge_queue_lines (project_id) {
+        project_id -> Int8,
+        main_moves_in_a_row -> Nullable<NonNegativeSmallint>,
+        pause_cause -> Nullable<MergeQueuePauseCause>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     nix_cache_access (nar_id) {
         nar_id -> Int8,
         accessed_at -> Timestamptz,
@@ -3152,6 +3257,10 @@ diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_tokens -> projects (project_id));
+diesel::joinable!(merge_queue_batch_runs -> runs (run_id));
+diesel::joinable!(merge_queue_batches -> merge_queue_lines (project_id));
+diesel::joinable!(merge_queue_entries -> merge_queue_lines (project_id));
+diesel::joinable!(merge_queue_lines -> projects (project_id));
 diesel::joinable!(nix_cache_access -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
 diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));

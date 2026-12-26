@@ -72,6 +72,10 @@ pair_not_equal!(crate::schema::loops::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::mcp_run_actions::table, crate::schema::mcp_tokens::table);
 pair_not_equal!(crate::schema::mcp_tokens::table, crate::schema::projects::table);
 pair_not_equal!(
+    crate::schema::merge_queue_batch_entries::table,
+    crate::schema::merge_queue_entries::table
+);
+pair_not_equal!(
     crate::schema::nix_cache_machine_paths::table,
     crate::schema::nix_cache_machines::table
 );
