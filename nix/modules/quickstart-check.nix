@@ -138,6 +138,11 @@ let
       (module "garimpo-cache.nix")
       (module "garimpo-server.nix")
     ];
+    services.postgresql.settings = {
+      fsync = false;
+      synchronous_commit = false;
+      full_page_writes = false;
+    };
     systemd.services.garimpo.environment.GITHUB_API_BASE_URL = "http://127.0.0.1:9000";
   };
 

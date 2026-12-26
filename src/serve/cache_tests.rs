@@ -447,6 +447,7 @@ impl CacheGrpcHarness {
             commit: features::admin_logs::RunningCommit::NONE,
             run_watch,
             job_logs_watch,
+            job_logs: features::job_logs::new().0,
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,

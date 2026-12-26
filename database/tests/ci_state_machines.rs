@@ -2134,6 +2134,7 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
         database::queries::ci_runs::AppendLogChunksOutcome::Appended(
             database::queries::ci_runs::AppendedLogChunks {
                 chunks_accepted: 3,
+                chunks_stored: 3,
                 last_seq: Some(database::types::NonNegativeBigint::try_from(2).unwrap()),
                 total_bytes: database::types::NonNegativeInteger::try_from(18).unwrap(),
                 truncated: false,
@@ -2166,6 +2167,7 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
         database::queries::ci_runs::AppendLogChunksOutcome::Appended(
             database::queries::ci_runs::AppendedLogChunks {
                 chunks_accepted: 1,
+                chunks_stored: 1,
                 last_seq: Some(database::types::NonNegativeBigint::try_from(3).unwrap()),
                 total_bytes: database::types::NonNegativeInteger::try_from(23).unwrap(),
                 truncated: false,
@@ -10205,10 +10207,11 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
         .await
         .unwrap()
     };
-    let appended = |accepted, last_seq: i64, total: i32| {
+    let appended = |accepted, stored, last_seq: i64, total: i32| {
         database::queries::ci_runs::AppendLogChunksOutcome::Appended(
             database::queries::ci_runs::AppendedLogChunks {
                 chunks_accepted: accepted,
+                chunks_stored: stored,
                 last_seq: Some(database::types::NonNegativeBigint::try_from(last_seq).unwrap()),
                 total_bytes: database::types::NonNegativeInteger::try_from(total).unwrap(),
                 truncated: false,
@@ -10217,9 +10220,9 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
     };
 
     let batch = [chunk("ab", 0, 0), chunk("ab", 2, 0)];
-    assert_eq!(append(first.lease_id, &batch[..1]).await, appended(1, 0, 2));
-    assert_eq!(append(first.lease_id, &batch).await, appended(2, 1, 4));
-    assert_eq!(append(first.lease_id, &batch).await, appended(2, 1, 4));
+    assert_eq!(append(first.lease_id, &batch[..1]).await, appended(1, 1, 0, 2));
+    assert_eq!(append(first.lease_id, &batch).await, appended(2, 1, 1, 4));
+    assert_eq!(append(first.lease_id, &batch).await, appended(2, 0, 1, 4));
 
     let mut stderr = chunk("ab", 2, 0);
     stderr.stream = database::types::JobLogStream::Stderr;
@@ -10247,8 +10250,8 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
     let notice = "[garimpo-worker] 6 bytes of log were lost to a failed upload\n";
     let total = 4 + i32::try_from(notice.len()).unwrap() + 1;
     let after_loss = [chunk("z", 10, 8)];
-    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 3, total));
-    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 3, total));
+    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 2, 3, total));
+    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 0, 3, total));
 
     setup.advance(std::time::Duration::from_secs(31));
     let expired = pool
@@ -10264,8 +10267,81 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
         append(first.lease_id, &batch).await,
         database::queries::ci_runs::AppendLogChunksOutcome::StaleLease
     );
-    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 4, total + 2));
-    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 4, total + 2));
+    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 1, 4, total + 2));
+    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 0, 4, total + 2));
+}
+
+#[tokio::test]
+async fn an_append_of_log_chunks_commits_without_a_notification_and_the_jobs_end_sends_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "quiet", vec!["nix".to_owned()], 1).await?;
+    let trigger = database::queries::ci_runs::RunTrigger::Manual {
+        base_sha: None,
+        inputs: database::types::ci::RunInputs::empty(),
+    };
+    let jobs = vec![job_spec("logs", database::types::JobKind::Step, vec![], 1)?];
+    run_on_ref(pool, project.id, trigger, "refs/heads/main", 1, jobs).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let leased = lease_and_start_job(pool, worker.id, ttl).await?;
+    let job_id = leased.job.id;
+
+    let (sessions, _close) = database_runtime::Sessions::new(setup.test_database.database_url());
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await?;
+    let chunk = database::queries::ci_runs::LogChunkInput {
+        received_at: None,
+        stream: database::types::JobLogStream::Stdout,
+        data: database::types::ci::JobLogChunkData::try_new(b"line\n".to_vec())?,
+        position: None,
+    };
+    let appended = pool
+        .write(async |connection| {
+            database::queries::ci_runs::append_log_chunks(
+                connection,
+                worker.id,
+                job_id,
+                leased.lease_id,
+                std::slice::from_ref(&chunk),
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        appended,
+        database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended)
+            if appended.chunks_stored == 1
+    ));
+    pool.write(async |connection| {
+        let watch = database::listen::Channel::Watch;
+        database::listen::notify(connection, watch, "after the append").await
+    })
+    .await?;
+    let completion =
+        database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let completed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                job_id,
+                leased.lease_id,
+                &completion,
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let ended = format!("job-logs {}", *job_id);
+    let mut heard = Vec::new();
+    while heard.last() != Some(&ended) {
+        heard.push(tokio::time::timeout(CONNECTION_WAIT_MAX.get(), listener.next()).await??);
+    }
+    assert_eq!(heard.first().map(String::as_str), Some("after the append"), "{heard:?}");
+    Ok(())
 }
 
 fn pull_request_trigger()
