@@ -112,6 +112,39 @@ The schedule page shows each run of these schedules in its week calendar, above 
 they reserve no machine. A past run links to its CI run, or says that it was missed or why it was
 skipped. A schedule that runs more than five times a day gets one entry per day with the counts.
 
+To see what a PR adds to the cost of each run, add a `[machine_minutes]` table to `garimpo.toml` on
+the default branch. Both keys are optional, and these are their defaults:
+
+```toml
+[machine_minutes]
+max_increase = 10
+accept_label = "ci-cost-increase"
+```
+
+After each PR run that passes, garimpo then posts the check `garimpo / machine minutes`. It says how
+many minutes the PR adds, and lists them per job:
+
+| Job | What counts |
+| --- | --- |
+| New | Its whole time |
+| Slower | The difference from the median of the last 10 merged PRs, but only if it took longer and used more CPU than in all of them |
+| Removed | The median, as saved time |
+| Cache hit, fuzzing, mutation testing | Nothing |
+
+- A job is new if none of those merged PRs had it, not even as skipped by `when.paths`, and the
+  default branch didn't build it in the last 30 days.
+- The check fails if the PR adds more than `max_increase` minutes. To accept the increase, add the
+  label to the PR. The check then passes without a new run, and fails again if you remove the label.
+- It compares with merged PRs and not with the runs of the default branch, because those get most
+  results from the cache that the PR filled. It needs at least 3 merged PRs with a passed run, and is
+  neutral until then.
+- It is also neutral when the PR adds a job whose result was already in a cache, for example because
+  you built it on a machine that is also a worker. garimpo then doesn't know how long it takes.
+- It is not a part of `garimpo / all`. To block a merge on it, make it a required check on GitHub.
+
+**Upgrade the server and every worker, including the MacBook, before adding `[machine_minutes]`.**
+Older ones reject unknown keys in `garimpo.toml`.
+
 Each step runs once by default. Set `retries` from 0 to 3 for extra attempts after a failure or
 timeout. With `retries = 2`, garimpo waits one minute before the second attempt and five minutes
 before the third. A fourth attempt also waits five minutes. The worker slot is free during each
@@ -195,6 +228,11 @@ fails before it starts. Otherwise it runs on a worker with the reserved label `d
 only such steps. Until one is free, the step stays queued and the run says that it waits for a
 deploy worker. Asking for the label `deploy` in `ci.toml` doesn't get a job onto that worker.
 [Steps with secrets](docs/worker.md#steps-with-secrets) explains how to run one.
+
+If a deploy spends most of its time building, let that worker build while the checks run. Add
+`env = { GARIMPO_PREPARE = "nix build --no-link .#deploy" }` to the step. The command gets no
+secrets, and the step still waits for its needs. See
+[how it works](docs/worker.md#prepare-a-deploy-while-the-checks-run).
 
 A step with secrets that runs on a push to the default branch counts as a deploy, and it must need
 every other job of that run: the flake checks, the `extra_outputs` and the steps. Otherwise a check
@@ -451,6 +489,8 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Loops](docs/design/009-loops.md) — standing questions about a project: an agent suggests changes with evidence and options, and a person starts each one from the inbox.
 - [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
 - [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
+- [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
+- [Merge queue](docs/design/013-merge-queue.md) — a proposal, not built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
 - [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
 - [Integrations](docs/integrations.md) — what an agent may read about a project: its database, GitHub repository and website, with saved queries, budgets, masking and a log, and what you must provide for each.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.

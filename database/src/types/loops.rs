@@ -7,7 +7,7 @@ pub const RUNS_PER_WEEK_MAX: i16 = 35;
 pub const TOKENS_PER_WEEK_MIN: i64 = 100_000;
 pub const TOKENS_PER_WEEK_MAX: i64 = 100_000_000;
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub LoopCadence as crate::schema::sql_types::LoopCadence, "loop_cadence" {
         Manual => "manual",
         Daily => "daily",
@@ -15,7 +15,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub ContextKind as crate::schema::sql_types::ContextKind, "context_kind" {
         Link => "link",
         Note => "note",
@@ -24,7 +24,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SuggestionState as crate::schema::sql_types::SuggestionState, "suggestion_state" {
         New => "new",
         Started => "started",
@@ -51,7 +51,7 @@ impl SuggestionState {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SuggestionLevel as crate::schema::sql_types::SuggestionLevel, "suggestion_level" {
         Low => "low",
         Medium => "medium",
@@ -59,7 +59,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SuggestionOutcome as crate::schema::sql_types::SuggestionOutcome, "suggestion_outcome" {
         Worked => "worked",
         DidNotWork => "did_not_work",
@@ -137,19 +137,19 @@ fn check_issue_url(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     LoopName as "loop_name" over LoopName,
     check: check_loop_name
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     LoopText as "loop_text" over LoopText,
     check: check_loop_text
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     ContextUrl as "context_url" over ContextUrl,
     check: check_context_url
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     GithubIssueUrl as "github_issue_url" over GithubIssueUrl,
     check: check_issue_url
 );
@@ -166,7 +166,7 @@ fn check_loop_template(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     LoopTemplate as "loop_template" over LoopTemplate,
     check: check_loop_template
 );
@@ -270,7 +270,7 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for 
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub PageMeasure as crate::schema::sql_types::PageMeasure, "page_measure" {
         TtfbMs => "ttfb_ms",
         FcpMs => "fcp_ms",

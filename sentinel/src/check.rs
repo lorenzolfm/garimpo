@@ -5,6 +5,7 @@ pub const WINDOW_MINUTES_MAX: u32 = 7 * 24 * 60;
 pub const WATCH_HOURS_MIN: u32 = 24;
 pub const WATCH_HOURS_MAX: u32 = 30 * 24;
 pub const LEDGER_LAG_MINUTES: u32 = 75;
+pub const USE_LINES_PER_HOUR_MAX: u16 = 100;
 
 const STALE_MINUTES: u32 = 5;
 
@@ -135,6 +136,19 @@ impl Check {
             | Place::Insight => 0,
         };
         self.window_minutes.saturating_add(lag)
+    }
+
+    #[must_use]
+    pub fn is_use_of_logs(&self) -> bool {
+        self.role == Role::Traffic && self.place == Place::Project { source: Source::Logs }
+    }
+
+    fn use_max(&self) -> f64 {
+        if self.is_use_of_logs() {
+            f64::from(self.window_minutes.div_ceil(60)) * f64::from(USE_LINES_PER_HOUR_MAX)
+        } else {
+            f64::INFINITY
+        }
     }
 }
 
@@ -295,7 +309,8 @@ impl Verdict {
 #[derive(Debug, Clone, Copy)]
 pub struct Measured<'a> {
     pub check: &'a Check,
-    pub before: Option<&'a Reading>,
+    pub at_start: Option<&'a Reading>,
+    pub before_deploy: Option<&'a Reading>,
     pub after: Option<&'a Reading>,
 }
 
@@ -329,15 +344,22 @@ fn is_further(check: &Check, before: f64, after: f64, share: f64) -> bool {
 }
 
 impl Measured<'_> {
-    #[must_use]
-    pub fn before_value(&self) -> Option<f64> {
-        self.check.before.or_else(|| self.before.and_then(Reading::value))
+    fn value_at_start(&self) -> Option<f64> {
+        self.check.before.or_else(|| self.at_start.and_then(Reading::value))
+    }
+
+    fn usual(&self) -> Option<f64> {
+        let usual = match self.before_deploy {
+            Some(Reading::Found(value)) => Some(*value),
+            Some(Reading::Quiet) => Some(0.0),
+            Some(Reading::Unreadable(_)) | None => self.value_at_start(),
+        };
+        usual.map(|usual| usual.min(self.check.use_max()))
     }
 
     #[must_use]
     pub fn verdict(&self) -> Verdict {
         let breaches = |value: f64| self.check.comparison.breaches(value, self.check.threshold);
-        let before = self.before_value();
         let after = match self.after {
             None | Some(Reading::Unreadable(_)) => return Verdict::CantTell,
             Some(Reading::Quiet) => None,
@@ -346,7 +368,7 @@ impl Measured<'_> {
         match self.check.role {
             Role::Problem => match after.filter(|value| breaches(*value)) {
                 None => Verdict::Fixed,
-                Some(after) => match before {
+                Some(after) => match self.before_deploy.and_then(Reading::value) {
                     Some(before) if is_further(self.check, before, after, WORSE_SHARE) => {
                         Verdict::Worse
                     },
@@ -355,20 +377,20 @@ impl Measured<'_> {
             },
             Role::Guard => match after.filter(|value| breaches(*value)) {
                 None => Verdict::Fixed,
-                Some(after) => match (before, self.before) {
-                    (Some(before), _) => {
-                        let is_worse = !breaches(before)
-                            || is_further(self.check, before, after, GUARD_WORSE_SHARE);
+                Some(after) => match self.before_deploy {
+                    Some(Reading::Found(before)) => {
+                        let is_worse = !breaches(*before)
+                            || is_further(self.check, *before, after, GUARD_WORSE_SHARE);
                         if is_worse { Verdict::Worse } else { Verdict::Fixed }
                     },
-                    (None, Some(Reading::Quiet)) => Verdict::Worse,
-                    (None, _) => Verdict::CantTell,
+                    Some(Reading::Quiet) => Verdict::Worse,
+                    Some(Reading::Unreadable(_)) | None => Verdict::CantTell,
                 },
             },
             Role::Traffic => {
                 let seen = after.unwrap_or(0.0);
-                let is_enough =
-                    !breaches(seen) && before.is_none_or(|before| seen >= before * TRAFFIC_SHARE);
+                let is_enough = !breaches(seen)
+                    && self.usual().is_none_or(|usual| seen >= usual * TRAFFIC_SHARE);
                 if is_enough { Verdict::Fixed } else { Verdict::CantTell }
             },
         }
@@ -377,42 +399,60 @@ impl Measured<'_> {
     fn sentence(&self) -> String {
         let shown = crate::config::format_value;
         let title = &self.check.title;
-        match self.after {
-            None => format!("{title}: nothing was read."),
-            Some(Reading::Unreadable(why)) => format!("{title}: {why}."),
-            Some(Reading::Quiet) => format!("{title}: nothing is reported any more."),
-            Some(Reading::Found(after)) => match self.before_value() {
-                Some(before) => {
-                    format!("{title}: {} before, {} now.", shown(before), shown(*after))
-                },
-                None => format!("{title}: {} now.", shown(*after)),
+        let after = match self.after {
+            None => return format!("{title}: nothing was read."),
+            Some(Reading::Unreadable(why)) => return format!("{title}: {why}."),
+            Some(Reading::Quiet) => return format!("{title}: nothing is reported any more."),
+            Some(Reading::Found(after)) => shown(*after),
+        };
+        match (self.before_deploy, self.value_at_start()) {
+            (Some(Reading::Found(before)), _) => {
+                format!("{title}: {} just before the deploy, {after} now.", shown(*before))
             },
+            (Some(Reading::Quiet), _) => {
+                format!("{title}: nothing just before the deploy, {after} now.")
+            },
+            (Some(Reading::Unreadable(_)) | None, Some(start)) => {
+                format!("{title}: {} at the start, {after} now.", shown(start))
+            },
+            (Some(Reading::Unreadable(_)) | None, None) => format!("{title}: {after} now."),
         }
     }
 }
 
+fn judged(verdict: Verdict, said: &[String]) -> Judged {
+    let reason: String = said.join(" ").chars().take(REASON_MAX_CHARS).collect();
+    assert_ne!(reason, "");
+    Judged { verdict, reason }
+}
+
+fn sentences(
+    measured: &[Measured<'_>],
+    verdict: Verdict,
+    is_wanted: impl Fn(Role) -> bool,
+) -> Vec<String> {
+    measured
+        .iter()
+        .filter(|measured| is_wanted(measured.check.role) && measured.verdict() == verdict)
+        .map(Measured::sentence)
+        .collect()
+}
+
+#[must_use]
+pub fn judge_early(measured: &[Measured<'_>]) -> Option<Judged> {
+    let broken = sentences(measured, Verdict::Worse, |role| role == Role::Guard);
+    (!broken.is_empty()).then(|| judged(Verdict::Worse, &broken))
+}
+
 #[must_use]
 pub fn judge(measured: &[Measured<'_>]) -> Judged {
-    let judged = |verdict, said: Vec<String>| {
-        let reason: String = said.join(" ").chars().take(REASON_MAX_CHARS).collect();
-        assert_ne!(reason, "");
-        Judged { verdict, reason }
-    };
-    let of = |role: Option<Role>, verdict: Verdict| -> Vec<String> {
-        measured
-            .iter()
-            .filter(|measured| role.is_none_or(|role| measured.check.role == role))
-            .filter(|measured| measured.verdict() == verdict)
-            .map(Measured::sentence)
-            .collect()
-    };
-    let worse = of(None, Verdict::Worse);
+    let worse = sentences(measured, Verdict::Worse, |_| true);
     if !worse.is_empty() {
-        return judged(Verdict::Worse, worse);
+        return judged(Verdict::Worse, &worse);
     }
-    let not_fixed = of(Some(Role::Problem), Verdict::NotFixed);
+    let not_fixed = sentences(measured, Verdict::NotFixed, |_| true);
     if !not_fixed.is_empty() {
-        return judged(Verdict::NotFixed, not_fixed);
+        return judged(Verdict::NotFixed, &not_fixed);
     }
     let unread: Vec<String> = measured
         .iter()
@@ -429,14 +469,14 @@ pub fn judge(measured: &[Measured<'_>]) -> Judged {
         })
         .collect();
     if !unread.is_empty() {
-        return judged(Verdict::CantTell, unread);
+        return judged(Verdict::CantTell, &unread);
     }
-    let fixed = of(Some(Role::Problem), Verdict::Fixed);
+    let fixed = sentences(measured, Verdict::Fixed, |role| role == Role::Problem);
     if fixed.is_empty() {
         let nothing = "No check says whether the problem is gone.".to_owned();
-        return judged(Verdict::CantTell, vec![nothing]);
+        return judged(Verdict::CantTell, &[nothing]);
     }
-    judged(Verdict::Fixed, fixed)
+    judged(Verdict::Fixed, &fixed)
 }
 
 #[cfg(test)]
@@ -457,11 +497,11 @@ mod tests {
 
     fn verdict(
         role: super::Role,
-        before: Option<&super::Reading>,
+        before_deploy: Option<&super::Reading>,
         after: Option<&super::Reading>,
     ) -> super::Verdict {
         let check = check(role, crate::config::Comparison::Above);
-        super::Measured { check: &check, before, after }.verdict()
+        super::Measured { check: &check, at_start: None, before_deploy, after }.verdict()
     }
 
     const fn found(value: f64) -> super::Reading {
@@ -469,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn a_problem_is_fixed_not_fixed_or_worse_by_its_threshold_and_its_value_before() {
+    fn a_problem_is_fixed_not_fixed_or_worse_by_its_limit_and_its_value_before_the_deploy() {
         let problem = super::Role::Problem;
         let before = found(40.0);
         for (after, expected) in [
@@ -486,11 +526,57 @@ mod tests {
         let low = check(problem, crate::config::Comparison::Below);
         let read = |after: f64| {
             let (before, after) = (found(8.0), found(after));
-            super::Measured { check: &low, before: Some(&before), after: Some(&after) }.verdict()
+            let before_deploy = Some(&before);
+            super::Measured { check: &low, at_start: None, before_deploy, after: Some(&after) }
+                .verdict()
         };
         assert_eq!(read(10.0), super::Verdict::Fixed);
         assert_eq!(read(6.0), super::Verdict::NotFixed);
         assert_eq!(read(5.0), super::Verdict::Worse);
+    }
+
+    #[test]
+    fn only_a_value_from_just_before_the_deploy_can_make_a_change_worse() {
+        let gone = super::Reading::Unreadable("no answer".to_owned());
+        for (role, without) in [
+            (super::Role::Problem, super::Verdict::NotFixed),
+            (super::Role::Guard, super::Verdict::CantTell),
+        ] {
+            let mut cited = check(role, crate::config::Comparison::Above);
+            cited.before = Some(0.0);
+            let (start, after) = (found(0.0), found(99.0));
+            let read = |before_deploy: Option<&super::Reading>| {
+                let at_start = Some(&start);
+                super::Measured { check: &cited, at_start, before_deploy, after: Some(&after) }
+                    .verdict()
+            };
+            assert_eq!(read(None), without, "{role:?}");
+            assert_eq!(read(Some(&gone)), without, "{role:?}");
+            assert_eq!(read(Some(&found(11.0))), super::Verdict::Worse, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_broken_guard_is_said_before_the_last_reading() {
+        let above = crate::config::Comparison::Above;
+        let (problem, guard) =
+            (check(super::Role::Problem, above), check(super::Role::Guard, above));
+        let (low, bad, worse) = (found(1.0), found(20.0), found(99.0));
+        let read = |before_guard, after_guard| {
+            let of = |check, before, after| super::Measured {
+                check,
+                at_start: None,
+                before_deploy: Some(before),
+                after: Some(after),
+            };
+            [of(&problem, &bad, &worse), of(&guard, before_guard, after_guard)]
+        };
+        assert_eq!(super::judge_early(&read(&low, &low)), None);
+        assert_eq!(super::judge_early(&read(&bad, &bad)), None);
+        let broken = super::judge_early(&read(&low, &bad)).unwrap();
+        assert_eq!(broken.verdict, super::Verdict::Worse);
+        assert_eq!(broken.reason, "Queue length: 1 just before the deploy, 20 now.");
+        assert_eq!(super::judge(&read(&low, &low)).verdict, super::Verdict::Worse);
     }
 
     #[test]
@@ -530,13 +616,34 @@ mod tests {
         lines.threshold = 1.0;
         let read = |before: Option<f64>, after: super::Reading| {
             let before = before.map(super::Reading::Found);
-            super::Measured { check: &lines, before: before.as_ref(), after: Some(&after) }
+            let before_deploy = before.as_ref();
+            super::Measured { check: &lines, at_start: None, before_deploy, after: Some(&after) }
                 .verdict()
         };
         assert_eq!(read(Some(100.0), found(50.0)), super::Verdict::Fixed);
         assert_eq!(read(Some(100.0), found(49.0)), super::Verdict::CantTell);
         assert_eq!(read(None, found(1.0)), super::Verdict::Fixed);
         assert_eq!(read(None, super::Reading::Quiet), super::Verdict::CantTell);
+    }
+
+    #[test]
+    fn use_is_compared_with_the_day_before_the_deploy_or_else_with_the_start() {
+        let mut lines = check(super::Role::Traffic, crate::config::Comparison::AtMost);
+        lines.place = super::Place::Project { source: super::Source::Logs };
+        (lines.window_minutes, lines.threshold) = (24 * 60, 0.0);
+        let gone = super::Reading::Unreadable("no answer".to_owned());
+        let read = |start: f64, before_deploy: &super::Reading, after: f64| {
+            let (at_start, after) = (found(start), found(after));
+            let (at_start, before_deploy) = (Some(&at_start), Some(before_deploy));
+            super::Measured { check: &lines, at_start, before_deploy, after: Some(&after) }
+                .verdict()
+        };
+        assert_eq!(read(10.0, &found(100.0), 49.0), super::Verdict::CantTell);
+        assert_eq!(read(100.0, &found(10.0), 5.0), super::Verdict::Fixed);
+        assert_eq!(read(100.0, &super::Reading::Quiet, 1.0), super::Verdict::Fixed);
+        assert_eq!(read(100.0, &gone, 49.0), super::Verdict::CantTell);
+        assert_eq!(read(1e6, &gone, 1_199.0), super::Verdict::CantTell);
+        assert_eq!(read(1e6, &gone, 1_200.0), super::Verdict::Fixed, "counted without a limit");
     }
 
     #[test]
@@ -551,7 +658,12 @@ mod tests {
             let measured: Vec<_> = [&problem, &guard, &traffic]
                 .into_iter()
                 .zip(readings)
-                .map(|(check, after)| super::Measured { check, before: Some(&low), after })
+                .map(|(check, after)| super::Measured {
+                    check,
+                    at_start: None,
+                    before_deploy: Some(&low),
+                    after,
+                })
                 .collect();
             super::judge(&measured)
         };
@@ -564,11 +676,12 @@ mod tests {
         assert_eq!(short.verdict, super::Verdict::CantTell);
         assert!(short.reason.contains("Too little happened"), "{}", short.reason);
 
-        let still = super::Measured { check: &before, before: None, after: Some(&high) };
-        let unread = super::Measured { check: &guard, before: None, after: None };
+        let read =
+            |check, after| super::Measured { check, at_start: None, before_deploy: None, after };
+        let (still, unread) = (read(&before, Some(&high)), read(&guard, None));
         let judged = super::judge(&[still, unread]);
         assert_eq!(judged.verdict, super::Verdict::NotFixed);
-        assert_eq!(judged.reason, "Queue length: 11 before, 11 now.");
+        assert_eq!(judged.reason, "Queue length: 11 at the start, 11 now.");
         assert_eq!(super::judge(&[]).verdict, super::Verdict::CantTell);
     }
 

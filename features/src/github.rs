@@ -339,6 +339,7 @@ impl CheckRunStage {
 pub enum CheckRunTarget {
     Job(database::types::JobId),
     Run(database::types::RunId),
+    MachineMinutes(database::types::RunId),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -347,8 +348,12 @@ struct ReportCheckRunWire {
     job_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_minutes_run_id: Option<i64>,
     stage: CheckRunStage,
 }
+
+pub const MACHINE_MINUTES_RUN_FIELD: &str = "machine_minutes_run_id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportCheckRun {
@@ -365,6 +370,11 @@ impl ReportCheckRun {
     #[must_use]
     pub const fn for_run(run_id: database::types::RunId, stage: CheckRunStage) -> Self {
         Self { target: CheckRunTarget::Run(run_id), stage }
+    }
+
+    #[must_use]
+    pub const fn machine_minutes(run_id: database::types::RunId) -> Self {
+        Self { target: CheckRunTarget::MachineMinutes(run_id), stage: CheckRunStage::Completed }
     }
 
     #[must_use]
@@ -410,14 +420,17 @@ impl ReportCheckRun {
 
 impl serde::Serialize for ReportCheckRun {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = match self.target {
-            CheckRunTarget::Job(job_id) => {
-                ReportCheckRunWire { job_id: Some(*job_id), run_id: None, stage: self.stage }
-            },
-            CheckRunTarget::Run(run_id) => {
-                ReportCheckRunWire { job_id: None, run_id: Some(*run_id), stage: self.stage }
-            },
+        let mut wire = ReportCheckRunWire {
+            job_id: None,
+            run_id: None,
+            machine_minutes_run_id: None,
+            stage: self.stage,
         };
+        match self.target {
+            CheckRunTarget::Job(job_id) => wire.job_id = Some(*job_id),
+            CheckRunTarget::Run(run_id) => wire.run_id = Some(*run_id),
+            CheckRunTarget::MachineMinutes(run_id) => wire.machine_minutes_run_id = Some(*run_id),
+        }
         serde::Serialize::serialize(&wire, serializer)
     }
 }
@@ -425,8 +438,15 @@ impl serde::Serialize for ReportCheckRun {
 impl<'de> serde::Deserialize<'de> for ReportCheckRun {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = <ReportCheckRunWire as serde::Deserialize>::deserialize(deserializer)?;
-        let target = match (wire.job_id, wire.run_id) {
-            (Some(raw_job_id), None) => {
+        let parse_run_id = |raw_run_id: i64| {
+            database::types::RunId::try_from(raw_run_id).map_err(|error| {
+                <D::Error as serde::de::Error>::custom(format!(
+                    "invalid run_id {raw_run_id}: {error}"
+                ))
+            })
+        };
+        let target = match (wire.job_id, wire.run_id, wire.machine_minutes_run_id) {
+            (Some(raw_job_id), None, None) => {
                 let job_id = database::types::JobId::try_from(raw_job_id).map_err(|error| {
                     <D::Error as serde::de::Error>::custom(format!(
                         "invalid job_id {raw_job_id}: {error}"
@@ -434,17 +454,14 @@ impl<'de> serde::Deserialize<'de> for ReportCheckRun {
                 })?;
                 CheckRunTarget::Job(job_id)
             },
-            (None, Some(raw_run_id)) => {
-                let run_id = database::types::RunId::try_from(raw_run_id).map_err(|error| {
-                    <D::Error as serde::de::Error>::custom(format!(
-                        "invalid run_id {raw_run_id}: {error}"
-                    ))
-                })?;
-                CheckRunTarget::Run(run_id)
+            (None, Some(raw_run_id), None) => CheckRunTarget::Run(parse_run_id(raw_run_id)?),
+            (None, None, Some(raw_run_id)) if wire.stage == CheckRunStage::Completed => {
+                CheckRunTarget::MachineMinutes(parse_run_id(raw_run_id)?)
             },
             _ => {
                 return Err(<D::Error as serde::de::Error>::custom(
-                    "ReportCheckRun must specify exactly one of job_id or run_id",
+                    "ReportCheckRun must specify exactly one of job_id, run_id or, when \
+                     completed, machine_minutes_run_id",
                 ));
             },
         };
@@ -612,6 +629,21 @@ async fn load_project_trigger_config(
         return Ok(LoadedProjectConfig::Invalid);
     }
     Ok(LoadedProjectConfig::Loaded(Box::new(config)))
+}
+
+pub(crate) async fn load_project_config(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+) -> Result<Option<Box<project_config::ProjectConfig>>, database::Error> {
+    let repo_url = format!(
+        "https://github.com/{}/{}",
+        project.github_owner.as_str(),
+        project.github_repo.as_str()
+    );
+    match load_project_trigger_config(connection, project, &repo_url).await? {
+        LoadedProjectConfig::Loaded(config) => Ok(Some(config)),
+        LoadedProjectConfig::Missing | LoadedProjectConfig::Invalid => Ok(None),
+    }
 }
 
 async fn accepts_additional_push(
@@ -2201,6 +2233,7 @@ async fn apply_payload_in_tx(
         connection,
         event_name,
         evaluated.metadata.project_id,
+        evaluated.metadata.action.as_deref(),
         payload,
     )
     .await?;
@@ -2463,6 +2496,7 @@ async fn observe_pull_request_webhook_in_tx(
     connection: &mut database::WriteConnection<'_>,
     event_name: &database::queries::github_webhook_deliveries::WebhookEventName,
     project_id: Option<database::types::ProjectId>,
+    action: Option<&str>,
     payload: &[u8],
 ) -> Result<(), database::Error> {
     if event_name.as_str() != "pull_request" {
@@ -2482,7 +2516,12 @@ async fn observe_pull_request_webhook_in_tx(
             return Ok(());
         },
     };
-    database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await
+    database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await?;
+    if crate::machine_minutes::is_label_change(event_name.as_str(), action) {
+        crate::machine_minutes::enqueue_for_label_change(connection, project_id, record.number)
+            .await?;
+    }
+    Ok(())
 }
 
 fn extract_verified_payload_metadata(
@@ -2877,6 +2916,7 @@ async fn ingest_github_webhook_inner(
                 connection,
                 event_name_ref,
                 evaluated.metadata.project_id,
+                evaluated.metadata.action.as_deref(),
                 payload_bytes,
             )
             .await?;

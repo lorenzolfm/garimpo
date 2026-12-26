@@ -268,9 +268,11 @@ long builds:
   ([008-placement.md](008-placement.md#step-5-533--implemented-mutation-runs-on-the-desktop)).
 
 Deploy workers (`--label deploy`) only lease `step` jobs declaring secrets on `build` and never
-poll `nix_eval` or `cached_build`. Older workers that omit the requested lane in `LeaseJobRequest`
-continue leasing all supported CI kinds into their `max_concurrency` build slots, and new workers
-only activate dedicated lanes once the server advertises `dedicated_lanes` in `HeartbeatResponse`.
+poll `nix_eval` or `cached_build`. While they have no such job, they can run a [prepare
+command](012-prepare-commands.md), which is not a job and holds no slot. Older workers that omit the
+requested lane in `LeaseJobRequest` continue leasing all supported CI kinds into their
+`max_concurrency` build slots, and new workers only activate dedicated lanes once the server
+advertises `dedicated_lanes` in `HeartbeatResponse`.
 
 ### Nix Roots
 

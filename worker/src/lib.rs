@@ -41,6 +41,7 @@ pub mod network_fetch;
 pub mod nix_daemon;
 pub mod node;
 pub mod options;
+mod prepare;
 pub mod pressure;
 mod process;
 pub mod publish;

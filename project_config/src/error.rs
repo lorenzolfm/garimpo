@@ -86,6 +86,7 @@ pub enum ValidationError {
     TooManyPriorityPathPrefixes { count: usize, max: usize },
     InvalidPriorityPathPrefix { path: String, value: String },
     DuplicatePriorityPathPrefix { path: String, prefix: String },
+    InvalidLabel { path: String, value: String },
 }
 
 const ERROR_VALUE_PREVIEW_BYTES_MAX: usize = 64;
@@ -260,6 +261,13 @@ impl std::fmt::Display for ValidationError {
                 formatter,
                 "{path} duplicates priority path prefix {:?}",
                 preview_value(prefix),
+            ),
+            Self::InvalidLabel { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a GitHub label name of 1..={} characters, without control \
+                 characters or spaces at the ends",
+                preview_value(value),
+                crate::validate::LABEL_MAX_CHARS,
             ),
         }
     }

@@ -701,6 +701,7 @@ describe("checking a fix", () => {
       rows: [
         {
           check: item.plan.checks[0],
+          beforeDeploy: { label: "", at, outcome: { oneofKind: "value", value: 12 } },
           readings: [
             { label: "Soon after", at, outcome: { oneofKind: "value", value: 1.5 } },
             { label: "At the end", at, outcome: { oneofKind: "unreadable", unreadable: "<i>" } },
@@ -709,7 +710,7 @@ describe("checking a fix", () => {
         },
         {
           check: item.plan.checks[1],
-          before: { label: "Before", at, outcome: { oneofKind: "quiet", quiet: {} } },
+          atStart: { label: "", at, outcome: { oneofKind: "quiet", quiet: {} } },
           readings: [{ label: "Soon after", at, outcome: { oneofKind: "value", value: 7 } }],
           verdict: FixVerdict.WORSE,
         },
@@ -797,9 +798,12 @@ describe("checking a fix", () => {
           .replaceAll(/\s+/g, " ")
           .trim(),
       );
-    assert.deepEqual(cells(first).slice(0, 2), ["9", "1.5 soon after Not read: &lt;i> at the end"]);
+    assert.deepEqual(cells(first).slice(0, 2), [
+      "12 just before the deploy 9 at the start",
+      "1.5 soon after Not read: &lt;i> at the end",
+    ]);
     assert.match(cells(first)[2], /Can't tell/);
-    assert.deepEqual(cells(second).slice(0, 2), ["Nothing found", "7 soon after"]);
+    assert.deepEqual(cells(second).slice(0, 2), ["Nothing found at the start", "7 soon after"]);
     assert.match(cells(second)[2], /Worse/);
     assert.match(body, /href="https:\/\/github\.com\/acme\/ops\/pull\/8"/);
     assert.match(body, /Already tried[^]*Not fixed[^]*Way 9[^]*Still 9\./);

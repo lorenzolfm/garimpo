@@ -36,7 +36,7 @@ impl std::fmt::Display for ObservabilityValueError {
 
 impl std::error::Error for ObservabilityValueError {}
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub ProjectProbeKind
         as crate::schema::sql_types::ProjectProbeKind, "project_probe_kind"
     {
@@ -83,7 +83,7 @@ impl std::str::FromStr for ProjectProbeKind {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub ProbeThresholdComparator
         as crate::schema::sql_types::ProbeThresholdComparator, "probe_threshold_comparator"
     {
@@ -118,7 +118,7 @@ impl ProbeThresholdComparator {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub ProjectProbeSeverity
         as crate::schema::sql_types::ProjectProbeSeverity, "project_probe_severity"
     {
@@ -150,77 +150,6 @@ impl std::str::FromStr for ProjectProbeSeverity {
             )),
         }
     }
-}
-
-macro_rules! observability_text_domain {
-    ($name:ident as $sql:ty, $validate:ident) => {
-        #[derive(
-            Debug,
-            Clone,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = $sql)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn parse(raw: String) -> Result<Self, ObservabilityValueError> {
-                $validate(&raw)?;
-                Ok(Self(raw))
-            }
-
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            #[must_use]
-            pub fn into_string(self) -> String {
-                self.0
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(&self.0)
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = ObservabilityValueError;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::parse(text.to_owned())
-            }
-        }
-
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-                    self.0.as_str(),
-                    &mut out.reborrow(),
-                )
-            }
-        }
-
-        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text: String = diesel::deserialize::FromSql::<
-                    diesel::sql_types::Text,
-                    diesel::pg::Pg,
-                >::from_sql(bytes)?;
-                Self::parse(text).map_err(Into::into)
-            }
-        }
-    };
 }
 
 fn validate_kubernetes_namespace(value: &str) -> Result<(), ObservabilityValueError> {
@@ -301,21 +230,25 @@ fn validate_probe_query(value: &str) -> Result<(), ObservabilityValueError> {
     Ok(())
 }
 
-observability_text_domain!(
+crate::types::diesel_macros::parsed_text_domain!(
     KubernetesNamespace as crate::schema::sql_types::KubernetesNamespace,
-    validate_kubernetes_namespace
+    error: ObservabilityValueError,
+    validate: validate_kubernetes_namespace
 );
-observability_text_domain!(
+crate::types::diesel_macros::parsed_text_domain!(
     ObservabilityServiceName as crate::schema::sql_types::ObservabilityServiceName,
-    validate_service_name
+    error: ObservabilityValueError,
+    validate: validate_service_name
 );
-observability_text_domain!(
+crate::types::diesel_macros::parsed_text_domain!(
     ObservabilityLokiSelector as crate::schema::sql_types::ObservabilityLokiSelector,
-    validate_loki_selector
+    error: ObservabilityValueError,
+    validate: validate_loki_selector
 );
-observability_text_domain!(
+crate::types::diesel_macros::parsed_text_domain!(
     ObservabilityProbeQuery as crate::schema::sql_types::ObservabilityProbeQuery,
-    validate_probe_query
+    error: ObservabilityValueError,
+    validate: validate_probe_query
 );
 
 impl ObservabilityLokiSelector {

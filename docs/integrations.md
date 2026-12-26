@@ -89,8 +89,8 @@ Reads per day count over the last 24 hours, for the project and not for each ana
 was refused by the source or failed counts too. When garimpo verifies an insight it runs the cited
 query again. That is logged and counted, but a spent budget doesn't stop it. A
 [check of a fix](design/009-loops.md#did-the-fix-work) counts too, and does stop at a spent budget: it
-then says "not read". Grafana queries keep
-their [own bounds](observability.md#analyst-queries).
+then says "not read". Between the merge and the deploy it reads each SQL check once an hour. Grafana
+queries keep their [own bounds](observability.md#analyst-queries).
 
 An answer also has at most 32 columns, 256 characters per value and 64 KiB in total.
 

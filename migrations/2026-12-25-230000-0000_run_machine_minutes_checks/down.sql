@@ -1,0 +1,1 @@
+DROP TABLE run_machine_minutes_checks;

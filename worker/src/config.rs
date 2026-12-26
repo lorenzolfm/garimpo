@@ -78,6 +78,7 @@ pub enum ConfigError {
     InvalidSecretName { name: String, reason: &'static str },
     DuplicateSecret { step: String, secret: String },
     SecretCollidesWithEnv { step: String, name: String },
+    InvalidPrepare { step: String, reason: &'static str },
     InvalidFlakeAttr { value: String, reason: &'static str },
     InvalidInstallable { value: String, reason: &'static str },
     InvalidBranchPattern { value: String, reason: &'static str },
@@ -158,6 +159,9 @@ impl std::fmt::Display for ConfigError {
             },
             Self::SecretCollidesWithEnv { step, name } => {
                 write!(f, "step {step:?} declares {name:?} in both env and secrets")
+            },
+            Self::InvalidPrepare { step, reason } => {
+                write!(f, "step {step:?} has an invalid {PREPARE_ENV_KEY}: {reason}")
             },
             Self::InvalidFlakeAttr { value, reason } => {
                 write!(f, "invalid flake attribute {value:?}: {reason}")
@@ -1022,6 +1026,52 @@ pub enum CommandSpec {
     Argv { program: String, args: Vec<String> },
 }
 
+pub const PREPARE_ENV_KEY: &str = "GARIMPO_PREPARE";
+const NOT_IN_A_PREPARE_COMMAND: [char; 10] = ['"', '\'', '\\', '$', '`', '|', '&', ';', '<', '>'];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareCommand {
+    program: String,
+    args: Vec<String>,
+}
+
+impl std::fmt::Display for PrepareCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.program)?;
+        self.args.iter().try_for_each(|arg| write!(f, " {arg}"))
+    }
+}
+
+impl PrepareCommand {
+    fn parse(step: &StepName, raw: &str, secrets: &[SecretName]) -> Result<Self, ConfigError> {
+        let invalid =
+            |reason| ConfigError::InvalidPrepare { step: step.as_str().to_owned(), reason };
+        if secrets.is_empty() {
+            return Err(invalid("only a step with secrets runs on a worker that can prepare it"));
+        }
+        if raw.contains(NOT_IN_A_PREPARE_COMMAND) {
+            return Err(invalid(
+                "it is split at spaces and runs without a shell, so it can't have quotes, \\, $, \
+                 `, |, &, ;, < or >",
+            ));
+        }
+        let mut words = raw.split_ascii_whitespace().map(str::to_owned);
+        let Some(program) = words.next() else {
+            return Err(invalid("it must name a program"));
+        };
+        let args: Vec<String> = words.collect();
+        if args.len() >= crate::options::COMMAND_ARGS_MAX {
+            return Err(invalid("it must have at most 64 words"));
+        }
+        if program.contains(char::is_control)
+            || args.iter().any(|arg| arg.contains(char::is_control))
+        {
+            return Err(invalid("it must not contain control characters"));
+        }
+        Ok(Self { program, args })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NixRunSpec {
     pub installable: FlakeInstallable,
@@ -1450,6 +1500,7 @@ pub struct StepConfig {
     pub deploy_gate_exempt: Option<ExemptReason>,
     pub env: std::collections::BTreeMap<EnvKey, String>,
     pub secrets: Vec<SecretName>,
+    pub prepare: Option<PrepareCommand>,
     pub action: StepAction,
     pub sandbox: SandboxMode,
     pub junit_reports: Vec<JunitReportPattern>,
@@ -1458,6 +1509,20 @@ pub struct StepConfig {
 }
 
 impl StepConfig {
+    #[must_use]
+    pub(crate) fn preparing(&self) -> Option<Self> {
+        let PrepareCommand { program, args } = self.prepare.clone()?;
+        Some(Self {
+            action: StepAction::Command(CommandSpec::Argv { program, args }),
+            secrets: Vec::new(),
+            prepare: None,
+            junit_reports: Vec::new(),
+            artifacts: Vec::new(),
+            download_artifacts: Vec::new(),
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn matches_context(&self, context: &RunContext) -> bool {
         self.when.matches(context)
             && (self.when.status != StepWhenStatus::OnFailure || !self.needs.is_empty())
@@ -2328,6 +2393,12 @@ fn parse_step_config(
         secrets.push(secret);
     }
 
+    let prepare = env
+        .iter()
+        .find(|(key, _)| key.as_str() == PREPARE_ENV_KEY)
+        .map(|(_, command)| PrepareCommand::parse(&name, command, &secrets))
+        .transpose()?;
+
     let deploy_gate_exempt = match raw.deploy_gate_exempt {
         Some(reason) => Some(ExemptReason::parse(name.as_str(), &reason)?),
         None => None,
@@ -2383,6 +2454,7 @@ fn parse_step_config(
         deploy_gate_exempt,
         env,
         secrets,
+        prepare,
         action,
         sandbox,
         junit_reports,
@@ -3333,6 +3405,61 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
             crate::config::CiConfig::parse_toml(reserved),
             Err(crate::config::ConfigError::InvalidEnvKey { .. })
         ));
+    }
+
+    #[test]
+    fn a_step_with_secrets_can_name_a_prepare_command_that_runs_without_a_shell() {
+        let parse = |secrets: &str, prepare: &str| {
+            crate::config::CiConfig::parse_toml(&format!(
+                r#"
+[[steps]]
+name = "deploy"
+command = ["nix", "run", ".#deploy"]
+secrets = {secrets}
+artifacts = ["report.txt"]
+junit_reports = ["junit.xml"]
+sandbox = {{ mode = 'container', image = 'alpine:3' }}
+timeout_secs = 90
+env = {{ TARGET = "homelab", GARIMPO_PREPARE = {prepare} }}
+"#
+            ))
+        };
+        let config = parse(r#"["TOKEN"]"#, "'  nix build   --no-link .#deploy '").unwrap();
+        let step = &config.steps[0];
+        let preparing = step.preparing().unwrap();
+        assert_eq!(
+            preparing.action,
+            crate::config::StepAction::Command(crate::config::CommandSpec::Argv {
+                program: "nix".to_owned(),
+                args: ["build", "--no-link", ".#deploy"].map(str::to_owned).to_vec(),
+            })
+        );
+        assert_eq!(step.prepare.as_ref().unwrap().to_string(), "nix build --no-link .#deploy");
+        assert_eq!(preparing.secrets, Vec::new());
+        assert_eq!(preparing.artifacts, Vec::new());
+        assert_eq!(preparing.junit_reports, Vec::new());
+        assert_eq!(
+            (&preparing.env, &preparing.sandbox, preparing.timeout),
+            (&step.env, &step.sandbox, step.timeout)
+        );
+
+        let long = format!("'nix{}'", " build".repeat(crate::options::COMMAND_ARGS_MAX));
+        for (secrets, prepare, reason) in [
+            ("[]", "'nix build'", "only a step with secrets"),
+            (r#"["TOKEN"]"#, "'  '", "must name a program"),
+            (r#"["TOKEN"]"#, "'nix build && nix run'", "without a shell"),
+            (r#"["TOKEN"]"#, "'nix build $TARGET'", "without a shell"),
+            (r#"["TOKEN"]"#, r#""nix build '.#a b'""#, "without a shell"),
+            (r#"["TOKEN"]"#, r#""nix \u0007build""#, "control characters"),
+            (r#"["TOKEN"]"#, &long, "at most 64 words"),
+        ] {
+            let error = parse(secrets, prepare).unwrap_err();
+            assert!(
+                matches!(error, crate::config::ConfigError::InvalidPrepare { .. }),
+                "{prepare}: {error}"
+            );
+            assert!(error.to_string().contains(reason), "{prepare}: {error}");
+        }
     }
 
     #[test]

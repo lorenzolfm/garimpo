@@ -1596,11 +1596,15 @@ fn the_response_oneofs_match_the_service_descriptors() {
             ("/garimpo.v1.LoopsService/GetInboxItem".to_owned(), "start".to_owned()),
             (
                 "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
+                "fix.rows.before_deploy.outcome".to_owned()
+            ),
+            (
+                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
                 "fix.rows.readings.outcome".to_owned()
             ),
             (
                 "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
-                "fix.rows.before.outcome".to_owned()
+                "fix.rows.at_start.outcome".to_owned()
             ),
             ("/garimpo.v1.LoopsService/StartInboxItem".to_owned(), "outcome".to_owned()),
             ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),

@@ -61,6 +61,7 @@ command = [
 [[steps]]
 name = "deploy"
 concurrency = { group = "prod-deploy", limit = 1, cancel_in_progress = false }
+env.GARIMPO_PREPARE = "nix build --no-update-lock-file --no-link --print-build-logs .#deploy"
 when.event = ["push"]
 when.branch = ["main"]
 arch = "x86_64-linux"

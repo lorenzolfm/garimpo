@@ -608,6 +608,42 @@ pub async fn lease_job_in_lane(
     Ok(LeaseAssignmentOutcome::Assigned { leased, project, secrets })
 }
 
+pub async fn list_waiting_prepares(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+) -> Result<Vec<database::types::JobId>, database::Error> {
+    pool.read(async move |connection| {
+        database::queries::ci_runs::list_waiting_prepares(connection, worker_id).await
+    })
+    .await
+}
+
+#[must_use]
+#[derive(Debug)]
+pub enum FindPrepareOutcome {
+    Found(Box<database::queries::ci_runs::JobCheckContext>),
+    NotWaiting,
+}
+
+pub async fn find_waiting_prepare(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+) -> Result<FindPrepareOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let waiting =
+            database::queries::ci_runs::list_waiting_prepares(connection, worker_id).await?;
+        if !waiting.contains(&job_id) {
+            return Ok(FindPrepareOutcome::NotWaiting);
+        }
+        let found = database::queries::ci_runs::get_job_check_context(connection, job_id).await?;
+        Ok(found.map_or(FindPrepareOutcome::NotWaiting, |found| {
+            FindPrepareOutcome::Found(Box::new(found))
+        }))
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reaped {
     pub offline_workers: usize,
@@ -1042,6 +1078,7 @@ pub async fn complete_job_with_summary(
                         )
                         .await?;
                     }
+                    crate::machine_minutes::enqueue_for_finished_run(connection, run).await?;
                     crate::notifications::enqueue_run_notifications(
                         connection,
                         run.id,
