@@ -357,7 +357,7 @@ impl Fleet {
                 base_sha: None,
                 inputs: database::types::ci::RunInputs::empty(),
             },
-            ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+            ref_name: database::types::GitRefName::try_from(format!("refs/heads/run-{seed}"))?,
             head_sha: commit(seed)?,
             actor: database::types::GithubActor::try_from("owner")?,
             jobs,

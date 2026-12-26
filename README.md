@@ -386,10 +386,10 @@ requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high pr
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 
-Within a priority, the job with the [shortest expected
-duration](docs/design/002-slots-and-runs.md#expected-duration) goes first. After an hour in the
-queue, a job goes ahead of the shorter ones, and can move ahead of higher-priority work. Priority
-never interrupts a running job.
+Within a priority, the run with the [least expected work
+left](docs/design/002-slots-and-runs.md#expected-work-left) goes first. After 45 minutes in the
+queue, a job goes ahead of those runs, and can move ahead of higher-priority work. Priority never
+interrupts a running job.
 
 A newer commit on the same ref cancels pending webhook runs. On the default branch, a run
 that has already started finishes. On other refs, workers stop superseded jobs when they renew

@@ -4515,9 +4515,9 @@ const _: () = assert!(BATCH_CONCURRENCY_MAX > 0);
 const _: () = assert!(NIX_EVAL_CONCURRENCY_MAX > 0);
 const _: () = assert!(NIX_CACHED_BUILD_CONCURRENCY_MAX > 0);
 
-pub(super) const LEASE_AGING_AFTER_SECONDS: u64 = 3_600;
-pub(super) const LEASE_AGING_AFTER: time::Duration = time::Duration::HOUR;
-const _: () = assert!(LEASE_AGING_AFTER.whole_seconds() == 3_600);
+pub(super) const LEASE_AGING_AFTER_SECONDS: u64 = 2_700;
+pub(super) const LEASE_AGING_AFTER: time::Duration = time::Duration::minutes(45);
+const _: () = assert!(LEASE_AGING_AFTER.whole_seconds() == 2_700);
 
 pub const NIX_ROOTED_RUNS_MAX: usize = 64;
 pub const NIX_ROOTED_RUNS_NORMAL_MAX: usize = 48;
@@ -4745,14 +4745,12 @@ async fn find_eligible_jobs(
     ));
     let cache_status = crate::schema::jobs::spec_json.retrieve_as_text("cache_status");
     let rebuild = crate::schema::jobs::spec_json.retrieve_as_text("rebuild");
-    let cached_build_eligible = || {
-        crate::schema::jobs::kind
-            .eq(crate::types::JobKind::NixBuild)
-            .and(crate::schema::jobs::require_build_slot.is_null())
-            .and(cache_status.is_not_null())
-            .and(cache_status.eq("local").or(cache_status.eq("cached")))
-            .and(rebuild.is_null().or(rebuild.ne("true")))
-    };
+    let cached_build_eligible = crate::schema::jobs::kind
+        .eq(crate::types::JobKind::NixBuild)
+        .and(crate::schema::jobs::require_build_slot.is_null())
+        .and(cache_status.is_not_null())
+        .and(cache_status.eq("local").or(cache_status.eq("cached")))
+        .and(rebuild.is_null().or(rebuild.ne("true")));
     let build_slot_ci =
         crate::schema::jobs::kind.eq(crate::types::JobKind::Step).or(crate::schema::jobs::kind
             .eq(crate::types::JobKind::NixBuild)
@@ -4791,34 +4789,23 @@ async fn find_eligible_jobs(
         );
     let measured_since = connection.now().get()
         - time::Duration::days(crate::queries::job_resources::EXPECTED_SIZE_LOOKBACK_DAYS);
-    let shortest_first = |comparable_kinds: &'static [crate::types::JobKind],
-                          comparable_from_cache: Option<bool>,
-                          reserved: Option<crate::types::JobId>| {
-        let average_duration =
-            diesel::select(crate::queries::sql_functions::average_job_duration_ms(
-                comparable_kinds,
-                comparable_from_cache,
-                measured_since,
-                i32::from(AVERAGE_DURATION_WINDOW),
-            ))
-            .single_value();
-        let expected_duration = crate::queries::sql_functions::coalesce_optional_bigint(
-            crate::queries::sql_functions::expected_job_duration_ms(
-                crate::schema::runs::project_id,
-                crate::schema::jobs::name,
-                crate::schema::jobs::required_arch,
-                cached_build_eligible(),
-                measured_since,
-                i32::from(crate::queries::job_resources::EXPECTED_SIZE_WINDOW),
-            ),
-            average_duration,
+    let least_work_left_first = |reserved: Option<crate::types::JobId>| {
+        let runs_by_work_left = diesel::select(crate::queries::sql_functions::runs_by_work_left(
+            measured_since,
+            i32::from(crate::queries::job_resources::EXPECTED_SIZE_WINDOW),
+            i32::from(AVERAGE_DURATION_WINDOW),
+        ))
+        .single_value();
+        let run_position = crate::queries::sql_functions::position_in_bigints(
+            runs_by_work_left,
+            crate::schema::runs::id,
         );
         (
             shadow().asc(),
             priority().asc(),
             aged().desc(),
             crate::schema::jobs::id.nullable().eq(reserved).desc(),
-            diesel::dsl::case_when(diesel::dsl::not(aged()), expected_duration).asc(),
+            diesel::dsl::case_when(diesel::dsl::not(aged()), run_position).asc(),
             crate::schema::jobs::created_at.asc(),
             crate::schema::jobs::id.asc(),
         )
@@ -4831,7 +4818,7 @@ async fn find_eligible_jobs(
     );
     let rows = match queue {
         LeaseQueue::AnyCi => {
-            let ci = ci.order(shortest_first(&crate::types::JobKind::CI, None, None));
+            let ci = ci.order(least_work_left_first(None));
             match lock {
                 CandidateLock::ForUpdateSkipLocked => {
                     ci.select(EligibleJob::as_select())
@@ -4846,11 +4833,7 @@ async fn find_eligible_jobs(
             }
         },
         LeaseQueue::BuildOnly { reserved } => {
-            let builds = ci.filter(build_slot_ci).order(shortest_first(
-                &[crate::types::JobKind::NixBuild, crate::types::JobKind::Step],
-                Some(false),
-                reserved,
-            ));
+            let builds = ci.filter(build_slot_ci).order(least_work_left_first(reserved));
             match lock {
                 CandidateLock::ForUpdateSkipLocked => {
                     builds
@@ -4869,7 +4852,7 @@ async fn find_eligible_jobs(
             assert!(worker.cap_nix_eval_jobs);
             assert_eq!(lock, CandidateLock::Unlocked);
             ci.filter(crate::schema::jobs::kind.eq(crate::types::JobKind::NixEval))
-                .order(shortest_first(&[crate::types::JobKind::NixEval], Some(false), None))
+                .order(least_work_left_first(None))
                 .select(EligibleJob::as_select())
                 .load_up_to(connection, limit)
                 .await?
@@ -4877,8 +4860,8 @@ async fn find_eligible_jobs(
         LeaseQueue::CachedBuild => {
             assert!(worker.cap_nix);
             assert_eq!(lock, CandidateLock::Unlocked);
-            ci.filter(cached_build_eligible())
-                .order(shortest_first(&[crate::types::JobKind::NixBuild], Some(true), None))
+            ci.filter(cached_build_eligible)
+                .order(least_work_left_first(None))
                 .select(EligibleJob::as_select())
                 .load_up_to(connection, limit)
                 .await?

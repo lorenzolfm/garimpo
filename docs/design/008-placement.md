@@ -579,7 +579,7 @@ worker does not get it and is given the next job in lease order that is its own.
 - **Several jobs at once:** each offer uses up room on the better worker for the rest of that
   request, so a long queue is shared out and does not all wait for one machine.
 - **No room elsewhere:** a better worker without room makes nobody wait.
-- **Aged jobs** (ready for more than one hour) are never offered. The first able worker gets them.
+- **Aged jobs** (ready for more than 45 minutes) are never offered. The first able worker gets them.
 - **Unknown or stale headroom** (older than 30 seconds, Step 1) never makes another worker wait.
   A worker whose own headroom is unknown yields to any able worker with known headroom and room,
   for the same 15 seconds. If nobody's headroom is known, the first worker that asks gets the job.
