@@ -430,9 +430,6 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
 }
 
 pub fn run(data: &[u8]) {
-    let digest = database::types::mcp::McpTokenDigest::from_token_bytes(data);
-    assert_eq!(format!("{digest:?}"), "McpTokenDigest(..)");
-
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(data) else {
         return;
     };

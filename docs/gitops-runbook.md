@@ -176,7 +176,7 @@ pull_request_priority = "high"
   keep the priority they have, also when they run again.
 - The run page says `high priority (project setting)`. In the API and in the MCP tools,
   `priority_reason` is `project_setting`.
-- Jobs of other projects that have waited for more than an hour still get their turn. See
+- Jobs of other projects that have waited for more than 45 minutes still get their turn. See
   [Lease Order](design/002-slots-and-runs.md#lease-order).
 
 The first server version that accepts this key is the merge of
@@ -522,6 +522,13 @@ checks homelab again, so nothing is lost:
 - If it was cut off before the merge, homelab's pull request may still be open with auto-merge on,
   and can merge without the step. A rerun or the next push replaces it.
 
+Argo CD takes about 3 minutes to replace the worker, and once took 14. If the worker's pin moves, the
+step tells the old worker to [wait for the new one](worker.md#deploys-that-replace-their-own-worker),
+so other projects' deploys stay queued until the new worker runs them. If Argo CD doesn't replace it
+within 15 minutes, the old worker takes jobs again. Look at the sync of the `garimpo` app then,
+because a later replacement cuts off the deploy that runs at that moment. The worker also waits if the
+step fails before it moves the pin. To end the wait early, delete the pod of the deploy worker.
+
 The step links the images under `/nix/var/nix/gcroots/deploy` before it opens the pull request, not
 after the merge, because it may not get that far. The links keep the build, so the next deploy
 doesn't start from nothing.
@@ -576,8 +583,8 @@ either image. A failed build or smoke test marks the run as failed.
 - Its only secrets are `GHCR_USERNAME` and `GHCR_TOKEN`. It can't change homelab.
 - It runs on the deploy worker, which takes one job at a time. A scheduled run has low priority, so
   a deploy that already waits goes first, unless this step has been ready for
-  [over an hour](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs waits
-  for it to end.
+  [over 45 minutes](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs
+  waits for it to end.
 - It links its two images under `/nix/var/nix/gcroots/deploy` too, so the next run builds only what
   changed. The deploy's links and its own don't replace each other.
 - To run it by hand, start a manual run of the `main` branch: **Run…** on the Projects page, or

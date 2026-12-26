@@ -351,15 +351,14 @@ pub async fn end_one_without_login(
     connection: &mut crate::WriteConnection<'_>,
     end: End,
 ) -> Result<bool, crate::Error> {
-    let row = crate::schema::admin_sessions::table
+    let oldest: Vec<Row> = crate::schema::admin_sessions::table
         .filter(open())
         .filter(crate::schema::admin_sessions::sign_in_attempt_id.is_null())
         .order(crate::schema::admin_sessions::id)
-        .limit(1)
         .select(Row::as_select())
-        .load_at_most_one(connection)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    let Some(row) = row else {
+    let Some(row) = oldest.into_iter().next() else {
         return Ok(false);
     };
     end_row(connection, row, end).await?;

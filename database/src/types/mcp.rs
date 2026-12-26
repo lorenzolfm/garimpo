@@ -294,16 +294,19 @@ const fn is_mcp_token_name(text: &str) -> bool {
 #[diesel(sql_type = crate::schema::sql_types::McpTokenName)]
 pub struct McpTokenName(String);
 
+const INVALID_MCP_TOKEN_NAME: McpTokenValueError = McpTokenValueError(
+    "name must be lowercase alphanumeric words joined by '.', '_' or '-', at most 64 bytes",
+);
+
 impl McpTokenName {
-    pub fn parse(text: impl Into<String>) -> Result<Self, McpTokenValueError> {
+    pub fn parse<'text>(
+        text: impl Into<std::borrow::Cow<'text, str>>,
+    ) -> Result<Self, McpTokenValueError> {
         let text = text.into();
         if !is_mcp_token_name(&text) {
-            return Err(McpTokenValueError(
-                "name must be lowercase alphanumeric words joined by '.', '_' or '-', \
-                 at most 64 bytes",
-            ));
+            return Err(INVALID_MCP_TOKEN_NAME);
         }
-        Ok(Self(text))
+        Ok(Self(text.into_owned()))
     }
 
     #[must_use]
@@ -544,7 +547,10 @@ mod tests {
             assert_eq!(parsed.as_str(), good);
         }
         for bad in ["", "Claude", "-leading", "trailing-", "a--b", "has space", &"a".repeat(65)] {
-            assert!(bad.parse::<crate::types::mcp::McpTokenName>().is_err(), "{bad:?}");
+            let from_str_err = bad.parse::<crate::types::mcp::McpTokenName>().unwrap_err();
+            let parse_err = crate::types::mcp::McpTokenName::parse(bad).unwrap_err();
+            assert_eq!(from_str_err, crate::types::mcp::INVALID_MCP_TOKEN_NAME, "{bad:?}");
+            assert_eq!(parse_err, crate::types::mcp::INVALID_MCP_TOKEN_NAME, "{bad:?}");
         }
 
         for scope in crate::types::mcp::McpTokenScope::ALL {

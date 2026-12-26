@@ -5019,6 +5019,7 @@ key = "cargo-os}""#,
             "GARIMPO_REPOSITORY",
             "GARIMPO_PROJECT_SLUG",
             "GARIMPO_DEFAULT_BRANCH",
+            crate::step_summary::GARIMPO_REPLACES_WORKER_ENV,
         ];
         for key in builtin_keys {
             assert!(crate::config::is_reserved_env_key(key), "{key}");
