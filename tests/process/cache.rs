@@ -439,6 +439,9 @@ async fn run_nix_build(
         "require-sigs",
         "true",
         "--option",
+        "download-attempts",
+        "5",
+        "--option",
         "narinfo-cache-negative-ttl",
         "0",
         "--option",
@@ -545,6 +548,61 @@ async fn spawn_narinfo_tamper_proxy(
     (addr, tampered_count, task)
 }
 
+async fn spawn_nar_cutting_proxy(
+    upstream: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let nar_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&nar_requests);
+    let task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let seen = std::sync::Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    if !matches!(client.read_buf(&mut request).await, Ok(read) if read > 0) {
+                        return;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                let mut lines = request.lines();
+                let request_line = lines.next().unwrap();
+                let range = lines
+                    .filter_map(|line| line.split_once(": "))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+                    .map(|(_, value)| value.to_owned());
+                let mut forward =
+                    format!("{request_line}\r\nHost: garimpo\r\nConnection: close\r\n");
+                if let Some(range) = &range {
+                    write!(forward, "Range: {range}\r\n").unwrap();
+                }
+                forward.push_str("\r\n");
+                let mut backend = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                backend.write_all(forward.as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                backend.read_to_end(&mut response).await.unwrap();
+
+                let target = request_line.split(' ').nth(1).unwrap();
+                if target.contains("/nar/") {
+                    if range.is_none() {
+                        let head =
+                            response.windows(4).position(|end| end == b"\r\n\r\n").unwrap() + 4;
+                        response.truncate(head + (response.len() - head) / 2);
+                    }
+                    seen.lock().unwrap().push((target.to_owned(), range));
+                }
+                drop(client.write_all(&response).await);
+            });
+        }
+    });
+    (addr, nar_requests, task)
+}
+
 #[tokio::test]
 async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() {
     let test_database = database::testing::test_database().await;
@@ -642,6 +700,26 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
         .join("ref.txt");
     assert_eq!(std::fs::read_to_string(&fetched_leaf).unwrap(), "leaf payload\n");
     assert_eq!(std::fs::read_to_string(&fetched_root).unwrap(), format!("refs {LEAF_PATH}\n"));
+
+    let (cutting_addr, nar_requests, cutting_task) = spawn_nar_cutting_proxy(cache_addr).await;
+    let cutting_sub = format!("http://{cutting_addr}/cache/main");
+    let dst_cut = work.path().join("dst-cut");
+    let cut_out = run_nix_build(&dst_cut, &cutting_sub, &public_key, ROOT_PATH, &env).await;
+    let cut_stderr = String::from_utf8_lossy(&cut_out.stderr);
+    assert!(cut_out.status.success(), "nix didn't resume a NAR that was cut: {cut_stderr}");
+    let cut_root = dst_cut.join(ROOT_PATH.strip_prefix('/').unwrap()).join("ref.txt");
+    assert_eq!(std::fs::read_to_string(&cut_root).unwrap(), format!("refs {LEAF_PATH}\n"));
+    let mut nar_requests = std::mem::take(&mut *nar_requests.lock().unwrap());
+    nar_requests.sort();
+    assert_eq!(nar_requests.len(), 4, "{nar_requests:?}");
+    for pair in nar_requests.as_chunks::<2>().0 {
+        assert_eq!(pair[0].0, pair[1].0, "{nar_requests:?}");
+        assert_eq!(pair[0].1, None, "{nar_requests:?}");
+        let resumed = pair[1].1.as_deref().unwrap();
+        assert!(resumed.starts_with("bytes=") && resumed.ends_with('-'), "{nar_requests:?}");
+        assert_ne!(resumed, "bytes=0-", "{nar_requests:?}");
+    }
+    cutting_task.abort();
 
     let dst_wrong_key = work.path().join("dst-wrong-key");
     let wrong_out =
