@@ -47,6 +47,7 @@ fn defaults_apply_when_optional_sections_and_fields_are_omitted() {
     assert_eq!(config.fuzz_targets().len(), 1);
     assert_eq!(config.mutation_targets(), []);
     assert_eq!(config.mutation_diff(), None);
+    assert_eq!(config.machine_minutes(), None);
 
     let target = &config.fuzz_targets()[0];
     assert_eq!(target.nix_flake_attr(), None);
@@ -162,6 +163,7 @@ memory_mib = 256
             "{}\n[mutation_diff]\ntarget = \"mut\"\nunknown = true\n",
             minimal_mutation_config()
         ),
+        format!("{}\n[machine_minutes]\nunknown = true\n", minimal_fuzz_config()),
     ];
 
     for input in cases {
@@ -1026,6 +1028,56 @@ memory_mib = 256
             },
         ],
     );
+}
+
+#[test]
+fn validates_machine_minutes_defaults_bounds_and_label() {
+    let parse = |keys: &str| {
+        project_config::parse(&format!("{}\n[machine_minutes]\n{keys}\n", minimal_fuzz_config()))
+    };
+
+    let defaults = parse("").unwrap();
+    let defaults = defaults.machine_minutes().unwrap();
+    assert_eq!(defaults.max_increase(), 10);
+    assert_eq!(defaults.accept_label(), "ci-cost-increase");
+    assert!(defaults.accepts(["bug", "CI-Cost-Increase"]));
+    assert!(!defaults.accepts(["bug", "ci-cost"]));
+    assert!(!defaults.accepts([]));
+
+    let longest_label = "é".repeat(project_config::LABEL_MAX_CHARS);
+    for max_increase in [
+        project_config::MACHINE_MINUTES_MAX_INCREASE_MIN,
+        project_config::MACHINE_MINUTES_MAX_INCREASE_MAX,
+    ] {
+        let config =
+            parse(&format!("max_increase = {max_increase}\naccept_label = \"{longest_label}\""))
+                .unwrap();
+        let minutes = config.machine_minutes().unwrap();
+        assert_eq!(minutes.max_increase(), max_increase);
+        assert_eq!(minutes.accept_label(), longest_label);
+    }
+
+    for value in [0, project_config::MACHINE_MINUTES_MAX_INCREASE_MAX + 1] {
+        assert_eq!(
+            parse(&format!("max_increase = {value}")).unwrap_err().into_vec(),
+            vec![project_config::ValidationError::OutOfBounds {
+                path: String::from("machine_minutes.max_increase"),
+                value,
+                min: project_config::MACHINE_MINUTES_MAX_INCREASE_MIN,
+                max: project_config::MACHINE_MINUTES_MAX_INCREASE_MAX,
+            }],
+        );
+    }
+
+    for label in ["", " ", " spaced", "spaced ", "two\nlines", &format!("{longest_label}e")] {
+        assert_eq!(
+            parse(&format!("accept_label = {label:?}")).unwrap_err().into_vec(),
+            vec![project_config::ValidationError::InvalidLabel {
+                path: String::from("machine_minutes.accept_label"),
+                value: label.to_owned(),
+            }],
+        );
+    }
 }
 
 #[test]
