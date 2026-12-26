@@ -192,6 +192,7 @@ fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember 
         issue_url: item.issue_url.unwrap_or_default(),
         stopped_at: item.stopped_at.map(crate::grpc::timestamp),
         comebacks: item.comebacks,
+        recommended_fix: item.fix.unwrap_or_default(),
     }
 }
 
@@ -204,6 +205,7 @@ fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
         started_at: Some(crate::grpc::timestamp(row.started_at)),
         members: row.members.into_iter().map(proto_member).collect(),
         problems: row.problems,
+        recommended_fix: row.fix.unwrap_or_default(),
     }
 }
 

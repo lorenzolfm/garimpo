@@ -10,6 +10,7 @@ pub mod flaky;
 pub mod grade;
 pub mod learn;
 pub mod ledger;
+pub mod problem;
 pub mod redact;
 pub mod render;
 pub mod scope;

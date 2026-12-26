@@ -458,6 +458,9 @@ pub struct InsightOption {
     tradeoffs: String,
     effort: OptionEffort,
     recommended: bool,
+    impact: Option<OptionEffort>,
+    scope: Option<OptionEffort>,
+    risk: Option<OptionEffort>,
 }
 
 impl InsightOption {
@@ -467,9 +470,30 @@ impl InsightOption {
         effort: OptionEffort,
         recommended: bool,
     ) -> Result<Self, InsightValueError> {
-        let option = Self { title, tradeoffs, effort, recommended };
+        let (impact, scope, risk) = (None, None, None);
+        let option = Self { title, tradeoffs, effort, recommended, impact, scope, risk };
         option.validate()?;
         Ok(option)
+    }
+
+    #[must_use]
+    pub fn rated(self, impact: OptionEffort, scope: OptionEffort, risk: OptionEffort) -> Self {
+        Self { impact: Some(impact), scope: Some(scope), risk: Some(risk), ..self }
+    }
+
+    #[must_use]
+    pub const fn impact(&self) -> Option<OptionEffort> {
+        self.impact
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> Option<OptionEffort> {
+        self.scope
+    }
+
+    #[must_use]
+    pub const fn risk(&self) -> Option<OptionEffort> {
+        self.risk
     }
 
     #[must_use]
@@ -539,15 +563,27 @@ impl InsightOption {
             Some(serde_json::Value::Bool(flag)) => *flag,
             Some(_) => return Err(InsightValueError("insight option recommended must be a bool")),
         };
-        Self::try_new(title, tradeoffs, effort, recommended)
+        let level = |name: &str| match object.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(raw)) => OptionEffort::parse(raw).map(Some),
+            Some(_) => Err(InsightValueError("insight option ratings must be strings")),
+        };
+        let (impact, scope, risk) = (level("impact")?, level("scope")?, level("risk")?);
+        let option = Self::try_new(title, tradeoffs, effort, recommended)?;
+        Ok(Self { impact, scope, risk, ..option })
     }
 
     fn to_json(&self) -> serde_json::Value {
-        let mut map = serde_json::Map::with_capacity(4);
+        let mut map = serde_json::Map::with_capacity(7);
         map.insert("title".to_owned(), serde_json::Value::String(self.title.clone()));
         map.insert("tradeoffs".to_owned(), serde_json::Value::String(self.tradeoffs.clone()));
         map.insert("effort".to_owned(), serde_json::Value::String(self.effort.as_str().to_owned()));
         map.insert("recommended".to_owned(), serde_json::Value::Bool(self.recommended));
+        for (name, level) in [("impact", self.impact), ("scope", self.scope), ("risk", self.risk)] {
+            if let Some(level) = level {
+                map.insert(name.to_owned(), serde_json::Value::String(level.as_str().to_owned()));
+            }
+        }
         serde_json::Value::Object(map)
     }
 }
@@ -1482,6 +1518,33 @@ mod tests {
         assert!(crate::types::insights::ThresholdRatio::try_new(0.0).is_err());
         assert!(crate::types::insights::ThresholdRatio::try_new(1.1).is_err());
         assert!(crate::types::insights::ThresholdRatio::try_new(0.10).is_ok());
+    }
+
+    #[test]
+    fn an_option_keeps_its_ratings_and_an_older_one_has_none() {
+        let low = crate::types::insights::OptionEffort::Low;
+        let high = crate::types::insights::OptionEffort::High;
+        let older = crate::types::insights::InsightOption::try_new(
+            "Fix it".to_owned(),
+            "It takes an hour.".to_owned(),
+            low,
+            true,
+        )
+        .unwrap();
+        let rated = older.clone().rated(high, low, low);
+        for option in [older, rated] {
+            let options =
+                crate::types::insights::InsightOptions::try_new(vec![option.clone()]).unwrap();
+            let read = crate::types::insights::InsightOptions::from_json(&options.to_json());
+            assert_eq!(read.unwrap().as_slice(), [option]);
+        }
+        let mut raw = serde_json::json!([{
+            "title": "Fix it", "tradeoffs": "Fast", "effort": "low", "recommended": true,
+        }]);
+        let old = crate::types::insights::InsightOptions::from_json(&raw).unwrap();
+        assert_eq!(old.as_slice()[0].risk(), None);
+        raw[0]["risk"] = "huge".into();
+        assert!(crate::types::insights::InsightOptions::from_json(&raw).is_err());
     }
 
     #[test]

@@ -1,72 +1,168 @@
 pub const NODE_WINDOW: time::Duration = time::Duration::minutes(30);
-pub const PROBE_WINDOW: time::Duration = time::Duration::minutes(15);
+pub const KIND_WINDOW: time::Duration = time::Duration::minutes(15);
 pub const DEPLOY_WINDOW: time::Duration = time::Duration::minutes(30);
+pub const RUNNER_JOBS_WINDOW: time::Duration = time::Duration::days(1);
 pub const NODE_FINDINGS_MIN: usize = 2;
-pub const PROBE_SUBJECTS_MIN: usize = 3;
+pub const KIND_SUBJECTS_MIN: usize = 3;
 pub const DEPLOY_FINDINGS_MIN: usize = 2;
+pub const RUNNER_JOBS_MIN: usize = 2;
+pub const LINE_PROJECTS_MIN: usize = 2;
+pub const REPEATS_MIN: usize = 2;
+pub const NAMES_IN_TITLE_MAX: usize = 4;
+pub const NAMED_TITLE_MAX_CHARS: usize = 72;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Candidate<'f> {
     pub finding: &'f crate::finding::Finding,
     pub started_at: time::OffsetDateTime,
+    pub is_now: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Shared {
+    Kind(crate::problem::Kind),
+    Probe { probe: crate::learn::ProbeKey, alertname: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cause {
+    RunnerJobs { kind: crate::problem::Kind },
+    DeployLine,
     Node { node: String },
-    Probe { probe: crate::learn::ProbeKey, alertname: Option<String> },
+    Services { shared: Shared },
     Deploy { namespace: String, workload: String },
+    Repeats { who: String, namespace: Option<String>, kind: crate::problem::Kind },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cluster {
     pub cause: Cause,
     pub title: String,
+    pub fix: Option<String>,
     pub started_at: time::OffsetDateTime,
     pub members: Vec<usize>,
 }
 
+struct Case<'f> {
+    finding: &'f crate::finding::Finding,
+    started_at: time::OffsetDateTime,
+    is_now: bool,
+    kind: crate::problem::Kind,
+    who: String,
+    title: String,
+    fix: Option<String>,
+}
+
+impl<'f> Case<'f> {
+    fn of(candidate: &Candidate<'f>) -> Self {
+        let problem = crate::problem::of(candidate.finding);
+        Self {
+            finding: candidate.finding,
+            started_at: candidate.started_at,
+            is_now: candidate.is_now,
+            kind: problem.kind,
+            fix: problem.recommended().map(|fix| fix.title.clone()),
+            who: problem.who,
+            title: problem.title,
+        }
+    }
+
+    fn label(&self, name: &str) -> Option<String> {
+        crate::grade::label(self.finding, name).map(str::to_owned)
+    }
+
+    fn is_runner_job(&self) -> bool {
+        crate::problem::is_runner_job(&self.who)
+            || crate::problem::is_runner_job(self.finding.subject().as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Rule {
+    RunnerJobs,
+    DeployLine,
     Node,
-    Probe,
+    Services,
     Deploy,
+    Repeats,
 }
 
 impl Rule {
-    const ORDER: [Self; 3] = [Self::Node, Self::Probe, Self::Deploy];
+    const ORDER: [Self; 6] = [
+        Self::RunnerJobs,
+        Self::DeployLine,
+        Self::Node,
+        Self::Services,
+        Self::Deploy,
+        Self::Repeats,
+    ];
 
-    const fn window(self) -> time::Duration {
+    const fn window(self) -> Option<time::Duration> {
         match self {
-            Self::Node => NODE_WINDOW,
-            Self::Probe => PROBE_WINDOW,
-            Self::Deploy => DEPLOY_WINDOW,
+            Self::RunnerJobs => Some(RUNNER_JOBS_WINDOW),
+            Self::Node => Some(NODE_WINDOW),
+            Self::Services => Some(KIND_WINDOW),
+            Self::Deploy => Some(DEPLOY_WINDOW),
+            Self::DeployLine | Self::Repeats => None,
         }
     }
 
-    fn cause(self, finding: &crate::finding::Finding) -> Option<Cause> {
-        let label = |name: &str| crate::grade::label(finding, name).map(str::to_owned);
+    const fn takes_what_ended(self) -> bool {
         match self {
-            Self::Node => label("node").map(|node| Cause::Node { node }),
-            Self::Probe => Some(Cause::Probe {
-                probe: crate::learn::ProbeKey {
-                    probe: finding.probe().clone(),
-                    project: finding.project_slug().map(str::to_owned),
-                },
-                alertname: finding.alert().map(|alert| alert.alertname().to_owned()),
-            }),
+            Self::RunnerJobs | Self::DeployLine | Self::Repeats => true,
+            Self::Node | Self::Services | Self::Deploy => false,
+        }
+    }
+
+    fn cause(self, case: &Case<'_>) -> Option<Cause> {
+        if !case.is_now && !self.takes_what_ended() {
+            return None;
+        }
+        match self {
+            Self::RunnerJobs => {
+                case.is_runner_job().then_some(Cause::RunnerJobs { kind: case.kind })
+            },
+            Self::DeployLine => {
+                (case.kind == crate::problem::Kind::DeployWaiting).then_some(Cause::DeployLine)
+            },
+            Self::Node => case.label("node").map(|node| Cause::Node { node }),
+            Self::Services => {
+                let shared = if case.kind == crate::problem::Kind::Other {
+                    Shared::Probe {
+                        probe: crate::learn::ProbeKey {
+                            probe: case.finding.probe().clone(),
+                            project: case.finding.project_slug().map(str::to_owned),
+                        },
+                        alertname: case.finding.alert().map(|alert| alert.alertname().to_owned()),
+                    }
+                } else {
+                    Shared::Kind(case.kind)
+                };
+                Some(Cause::Services { shared })
+            },
             Self::Deploy => Some(Cause::Deploy {
-                namespace: label("namespace")?,
-                workload: label("workload").or_else(|| label("deployment"))?,
+                namespace: case.label("namespace")?,
+                workload: case.label("workload").or_else(|| case.label("deployment"))?,
             }),
+            Self::Repeats => {
+                let is_known = case.kind != crate::problem::Kind::Other;
+                is_known.then(|| Cause::Repeats {
+                    who: case.who.clone(),
+                    namespace: case.label("namespace"),
+                    kind: case.kind,
+                })
+            },
         }
     }
 
-    fn is_enough(self, members: &[usize], candidates: &[Candidate<'_>]) -> bool {
+    fn is_enough(self, members: &[&Case<'_>]) -> bool {
         match self {
+            Self::RunnerJobs => members.len() >= RUNNER_JOBS_MIN,
+            Self::DeployLine => names(members).len() >= LINE_PROJECTS_MIN,
             Self::Node => members.len() >= NODE_FINDINGS_MIN,
-            Self::Probe => subjects(members, candidates) >= PROBE_SUBJECTS_MIN,
+            Self::Services => names(members).len() >= KIND_SUBJECTS_MIN,
             Self::Deploy => members.len() >= DEPLOY_FINDINGS_MIN,
+            Self::Repeats => members.len() >= REPEATS_MIN,
         }
     }
 }
@@ -85,79 +181,147 @@ const fn can_share_a_cause(kind: crate::finding::ProbeKind) -> bool {
     }
 }
 
-fn subjects(members: &[usize], candidates: &[Candidate<'_>]) -> usize {
-    let distinct: std::collections::BTreeSet<&str> =
-        members.iter().map(|member| candidates[*member].finding.subject().as_str()).collect();
-    distinct.len()
+fn names(members: &[&Case<'_>]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for member in members {
+        if !names.contains(&member.who) {
+            names.push(member.who.clone());
+        }
+    }
+    names
 }
 
-fn shared<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
-    let first = values.next()?;
-    values.all(|value| value == first).then_some(first)
+fn naming(title: String, names: &[String]) -> String {
+    let full = format!("{title}: {}", crate::problem::words::list(names));
+    let is_short = full.chars().count() <= NAMED_TITLE_MAX_CHARS;
+    if names.len() <= NAMES_IN_TITLE_MAX && is_short { full } else { title }
 }
 
-fn title(cause: &Cause, members: &[usize], candidates: &[Candidate<'_>]) -> String {
-    let count = members.len();
-    let probe = match cause {
-        Cause::Node { node } => return format!("{count} problems on node {node}"),
-        Cause::Deploy { workload, .. } => return format!("{count} problems in {workload}"),
-        Cause::Probe { probe, .. } => probe,
-    };
-    let findings = || members.iter().map(|member| candidates[*member].finding);
-    let services = subjects(members, candidates);
-    let what = match shared(findings().map(crate::grade::symptom)).flatten() {
-        Some(crate::grade::Symptom::CrashLoop) => "in a crash loop",
-        Some(crate::grade::Symptom::Restarts) => "restarting",
-        Some(crate::grade::Symptom::OutOfMemory) => "running out of memory",
-        Some(crate::grade::Symptom::CannotStart) => "unable to start",
-        Some(crate::grade::Symptom::PublicSiteDown | crate::grade::Symptom::Down) => "down",
-        Some(
-            crate::grade::Symptom::Backup
-            | crate::grade::Symptom::Storage
-            | crate::grade::Symptom::Unhealthy,
-        )
-        | None => {
-            let words = probe.probe.as_str().replace(['-', '_'], " ");
-            let same = shared(findings().map(crate::finding::Finding::title));
-            return format!("{services} services: {}", same.unwrap_or(&words));
+fn several(kind: crate::problem::Kind, names: &[String]) -> Option<String> {
+    let [noun, what] = kind.plural()?;
+    Some(naming(format!("{} {noun} {what}", names.len()), names))
+}
+
+fn runner_jobs(kind: crate::problem::Kind, count: usize) -> String {
+    match kind {
+        crate::problem::Kind::StuckCreating => {
+            format!("{count} runner jobs stuck in ContainerCreating")
         },
+        _ => match kind.plural() {
+            Some([_, what]) => format!("{count} runner jobs {what}"),
+            None => format!("{count} runner jobs with the same problem"),
+        },
+    }
+}
+
+fn same_place(place: &str, members: &[&Case<'_>]) -> String {
+    let short = |case: &Case<'_>| {
+        case.kind.noun().map_or_else(
+            || crate::problem::words::spoken(case.finding.probe().as_str()),
+            str::to_owned,
+        )
     };
-    format!("{services} services {what}")
+    let first = members[0].kind;
+    let names = names(members);
+    if names.len() > 1
+        && members.iter().all(|member| member.kind == first)
+        && let Some([noun, what]) = first.plural()
+    {
+        return format!("{} {noun} {place} {what}", names.len());
+    }
+    let mut nouns: Vec<String> = Vec::new();
+    for noun in members.iter().map(|member| short(member)) {
+        if !nouns.contains(&noun) {
+            nouns.push(noun);
+        }
+    }
+    naming(format!("{} problems {place}", members.len()), &nouns)
+}
+
+fn title(cause: &Cause, members: &[&Case<'_>]) -> String {
+    let title = match cause {
+        Cause::RunnerJobs { kind } => runner_jobs(*kind, members.len()),
+        Cause::DeployLine => {
+            let names = names(members);
+            naming(format!("{} projects waiting in line to deploy", names.len()), &names)
+        },
+        Cause::Node { node } => {
+            same_place(&format!("on {}", crate::problem::words::short(node)), members)
+        },
+        Cause::Deploy { workload, .. } => {
+            same_place(&format!("in {}", crate::problem::words::short(workload)), members)
+        },
+        Cause::Services { shared } => {
+            let names = names(members);
+            let by_kind = match shared {
+                Shared::Kind(kind) => several(*kind, &names),
+                Shared::Probe { .. } => None,
+            };
+            by_kind.unwrap_or_else(|| {
+                let probe = members[0].finding.probe().as_str();
+                let what = crate::problem::words::spoken(probe);
+                naming(format!("{} services past the limit of “{what}”", names.len()), &names)
+            })
+        },
+        Cause::Repeats { .. } => members[0].title.clone(),
+    };
+    crate::problem::words::fitting(&title, crate::finding::TITLE_MAX_CHARS)
+}
+
+fn fix(cause: &Cause, members: &[&Case<'_>]) -> Option<String> {
+    let first = &members[0].fix;
+    if members.iter().all(|member| member.fix == *first) {
+        return first.clone();
+    }
+    match cause {
+        Cause::RunnerJobs { .. } | Cause::DeployLine | Cause::Repeats { .. } => first.clone(),
+        Cause::Node { node } => {
+            let node = crate::problem::words::short(node);
+            Some(format!("Look at {node} first, because all of them are on it"))
+        },
+        Cause::Services { .. } => Some(
+            "Look first at what they share: a node, a database, a setting or a deploy".to_owned(),
+        ),
+        Cause::Deploy { workload, .. } => {
+            let workload = crate::problem::words::short(workload);
+            Some(format!("Look at the last deploy of {workload} first"))
+        },
+    }
 }
 
 #[must_use]
 pub fn clusters(candidates: &[Candidate<'_>]) -> Vec<Cluster> {
-    let mut order: Vec<usize> = (0..candidates.len())
-        .filter(|index| can_share_a_cause(candidates[*index].finding.kind()))
-        .collect();
-    order.sort_by_key(|index| {
-        (candidates[*index].started_at, candidates[*index].finding.fingerprint())
-    });
+    let cases: Vec<Case<'_>> = candidates.iter().map(Case::of).collect();
+    let mut order: Vec<usize> =
+        (0..cases.len()).filter(|index| can_share_a_cause(cases[*index].finding.kind())).collect();
+    order.sort_by_key(|index| (cases[*index].started_at, cases[*index].finding.fingerprint()));
     let mut taken = std::collections::BTreeSet::new();
     let mut found = Vec::new();
     for rule in Rule::ORDER {
         let mut groups: std::collections::BTreeMap<Cause, Vec<usize>> =
             std::collections::BTreeMap::new();
         for index in order.iter().filter(|index| !taken.contains(*index)) {
-            if let Some(cause) = rule.cause(candidates[*index].finding) {
+            if let Some(cause) = rule.cause(&cases[*index]) {
                 groups.entry(cause).or_default().push(*index);
             }
         }
         for (cause, members) in groups {
             let mut rest = members.as_slice();
             while let Some(first) = rest.first() {
-                let started_at = candidates[*first].started_at;
-                let near = rest.partition_point(|member| {
-                    candidates[*member].started_at - started_at <= rule.window()
+                let started_at = cases[*first].started_at;
+                let near = rule.window().map_or(rest.len(), |window| {
+                    rest.partition_point(|member| cases[*member].started_at - started_at <= window)
                 });
                 let (together, later) = rest.split_at(near);
-                if !rule.is_enough(together, candidates) {
+                let shown: Vec<&Case<'_>> = together.iter().map(|index| &cases[*index]).collect();
+                if !rule.is_enough(&shown) {
                     rest = &rest[1..];
                     continue;
                 }
                 taken.extend(together.iter().copied());
                 found.push(Cluster {
-                    title: title(&cause, together, candidates),
+                    title: title(&cause, &shown),
+                    fix: fix(&cause, &shown),
                     cause: cause.clone(),
                     started_at,
                     members: together.to_vec(),

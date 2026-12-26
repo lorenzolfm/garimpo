@@ -223,7 +223,7 @@ fn a_flake_becomes_one_finding_for_each_test_in_its_repository() {
         .collect();
     assert_eq!(findings.len(), 2);
     assert_ne!(findings[0].fingerprint(), findings[1].fingerprint());
-    assert_eq!(findings[0].title(), "Flaky test serve shutdown");
+    assert_eq!(findings[0].title(), "Test serve shutdown of ops fails at random");
     assert_eq!(findings[0].kind(), sentinel::finding::ProbeKind::Flaky);
     assert_eq!(findings[0].project_repo(), Some(&repo));
 
@@ -240,7 +240,7 @@ fn a_flake_becomes_one_finding_for_each_test_in_its_repository() {
         now: START,
     };
     let draft = sentinel::render::issue(&findings[0], config.route_finding(&findings[0]), context);
-    assert_eq!(draft.title, "[sentinel] ops: Flaky test serve shutdown");
+    assert_eq!(draft.title, "[sentinel] Test serve shutdown of ops fails at random");
     assert!(draft.labels.contains(&"sentinel:flaky".to_owned()));
     let fresh = "It last failed at 1970-01-01 01:00 UTC, and has passed once since.";
     let run = "Run 1: failed, then passed at the same commit";

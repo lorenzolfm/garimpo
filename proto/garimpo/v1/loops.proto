@@ -435,6 +435,7 @@ message InboxMember {
   string issue_url = 15;
   google.protobuf.Timestamp stopped_at = 16;
   uint32 comebacks = 17;
+  string recommended_fix = 18;
 }
 
 message InboxRow {
@@ -445,6 +446,7 @@ message InboxRow {
   google.protobuf.Timestamp started_at = 5;
   repeated InboxMember members = 6;
   uint32 problems = 7;
+  string recommended_fix = 8;
 }
 
 message InboxGroup {
@@ -534,6 +536,7 @@ message InboxSource {
   string text = 3;
   optional string url = 4;
   google.protobuf.Timestamp at = 5;
+  string technical_detail = 6;
 }
 
 message InboxRating {
@@ -629,6 +632,9 @@ message GetInboxItemResponse {
   bool can_unmute = 20;
   repeated InboxSameProblem same_problem = 21;
   optional string covering_fingerprint = 22;
+  string what_is_wrong = 23;
+  string why_it_matters = 24;
+  string no_recommendation = 25;
 }
 
 message StartInboxItemRequest {

@@ -39,6 +39,7 @@ export interface SourceView {
   id: string;
   label: string;
   text: string;
+  technicalDetail: string | null;
   url: string | null;
   at: string | null;
 }
@@ -103,6 +104,9 @@ export interface SameProblemView extends NeighbourView {
 export interface ItemView {
   member: InboxMemberView;
   goal: string;
+  whatIsWrong: string | null;
+  whyItMatters: string | null;
+  noRecommendation: string | null;
   claims: ClaimView[];
   sources: SourceView[];
   solutions: SolutionView[];
@@ -146,9 +150,9 @@ export function tagView(tag: TagName, level: LevelName | null): TagView {
     : { tone: TONES[tag][level], label: `${TAGS[tag]}: ${LEVELS[level]}` };
 }
 
-export function solutionHeading(index: number, count: number): string {
+export function solutionHeading(index: number, count: number, isRecommended = true): string {
   if (index === 0) {
-    return "Recommended solution";
+    return isRecommended ? "Recommended solution" : "Where to start";
   }
   return count > 2 ? `Alternate approach ${index}` : "Alternate approach";
 }
@@ -179,15 +183,15 @@ export function startText(ready: ReadyView): string {
   const issue = issueText(ready);
   switch (ready.verb) {
     case "open":
-      return `Start opens an issue in ${issue} with the text you see.`;
+      return `Start opens an issue in ${issue} with the brief below.`;
     case "comment":
-      return `Start adds the text you see to ${issue} as a comment.`;
+      return `Start adds the brief below to ${issue} as a comment.`;
     case "reopen":
-      return `Start reopens ${issue} and adds the text you see.`;
+      return `Start reopens ${issue} and adds the brief below.`;
     case "note":
-      return `Start tells ${issue} that it stopped, with the text you see.`;
+      return `Start tells ${issue} that it stopped, with the brief below.`;
     case "note-and-close":
-      return `Start closes ${issue} with the text you see.`;
+      return `Start closes ${issue} with the brief below.`;
   }
 }
 
@@ -231,6 +235,185 @@ export function neighbourOfKey(
     return item.next;
   }
   return key === "k" ? item.previous : null;
+}
+
+export function solutionToShow(
+  item: Pick<ItemView, "solutions" | "chosen" | "recommended">,
+): SolutionView {
+  const wanted = item.chosen ?? item.recommended;
+  return item.solutions.find(({ option }) => option === wanted) ?? item.solutions[0];
+}
+
+export interface HeaderClaims {
+  wrongSourceIds: string[];
+  others: ClaimView[];
+}
+
+export function headerClaims(
+  item: Pick<ItemView, "claims" | "whatIsWrong" | "whyItMatters">,
+): HeaderClaims {
+  const wrong = item.whatIsWrong?.trim();
+  const matters = item.whyItMatters?.trim();
+  const repeated = item.claims.filter(({ text }) => text.trim() === wrong);
+  return {
+    wrongSourceIds: [...new Set(repeated.flatMap(({ sourceIds }) => sourceIds))],
+    others: item.claims.filter(({ text }) => ![wrong, matters].includes(text.trim())),
+  };
+}
+
+export interface TextPart {
+  isCode: boolean;
+  text: string;
+}
+
+export function textParts(text: string): TextPart[] {
+  return text
+    .split(/`([^`\n]+)`/)
+    .map((part, index) => ({ isCode: index % 2 === 1, text: part }))
+    .filter((part) => part.text !== "");
+}
+
+const EVIDENCE_LINE_MAX_LENGTH = 240;
+
+export interface EvidenceView {
+  line: string;
+  detail: string | null;
+  detailLabel: string;
+}
+
+function parsedJson(text: string): string | null {
+  if (!/^[[{]/.test(text)) {
+    return null;
+  }
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+function shortened(text: string): string {
+  const [first] = text.split("\n", 1);
+  if (first.length <= EVIDENCE_LINE_MAX_LENGTH) {
+    return first === text ? text : `${first} …`;
+  }
+  const cut = first.slice(0, EVIDENCE_LINE_MAX_LENGTH);
+  const line = cut.slice(0, cut.lastIndexOf(" ") > 0 ? cut.lastIndexOf(" ") : cut.length);
+  const isInCode = (line.match(/`/g) ?? []).length % 2 === 1;
+  return `${line}${isInCode ? "`" : ""} …`;
+}
+
+export function evidenceView({
+  text,
+  technicalDetail,
+}: Pick<SourceView, "text" | "technicalDetail">): EvidenceView {
+  const trimmed = text.trim();
+  const json = parsedJson(trimmed);
+  if (json !== null) {
+    return {
+      line: "garimpo has only the raw data of this.",
+      detail: technicalDetail === null ? json : `${json}\n\n${technicalDetail}`,
+      detailLabel: "Technical detail",
+    };
+  }
+  const line = shortened(trimmed);
+  if (line === trimmed) {
+    return { line, detail: technicalDetail, detailLabel: "Technical detail" };
+  }
+  return technicalDetail === null
+    ? { line, detail: trimmed, detailLabel: "Show all of it" }
+    : { line, detail: `${trimmed}\n\n${technicalDetail}`, detailLabel: "Technical detail" };
+}
+
+export const RUNBOOK_SOURCE = "runbook";
+
+export type RunbookStep =
+  { kind: "command"; command: string; note: string | null } | { kind: "text"; text: string };
+
+const SHELL_COMMAND = new RegExp(
+  "^(?:\\$ )?(?:(?:argocd|crictl|curl|df|dig|docker|du|helm|journalctl|kubectl|nix|podman|psql|" +
+    "ssh|sudo|systemctl)|garimpo (?:admin|worker))\\s",
+);
+const SQL_COMMAND = /^(?:SELECT|WITH|EXPLAIN|SHOW)\s/;
+const STEP_MARKER = /^(?:\d+[.)]|[-*])\s+/;
+
+export function isCommand(text: string): boolean {
+  return SHELL_COMMAND.test(text) || SQL_COMMAND.test(text);
+}
+
+function commandStep(source: string): RunbookStep {
+  const [, code, comment] = /^([\s\S]*?)(?:\s+#\s+(.*))?$/.exec(source) ?? [];
+  const [, command, then] = /^([\s\S]*?)(?:, (then .*))?$/.exec(code ?? source) ?? [];
+  const notes = [then, comment].filter((note) => note !== undefined);
+  return {
+    kind: "command",
+    command: (command ?? source).replace(/^\$ /, ""),
+    note: notes.length > 0 ? notes.join(" ") : null,
+  };
+}
+
+function commandLines(lines: readonly string[], start: number): number {
+  const first = lines[start].trim();
+  if (SQL_COMMAND.test(first)) {
+    for (let at = start; at < lines.length && lines[at].trim() !== ""; at += 1) {
+      if (/;\s*(?:#.*)?$/.test(lines[at])) {
+        return at - start + 1;
+      }
+    }
+    return 1;
+  }
+  let count = 1;
+  while (lines[start + count - 1].trimEnd().endsWith("\\") && start + count < lines.length) {
+    count += 1;
+  }
+  return count;
+}
+
+export function runbookSteps(text: string): RunbookStep[] {
+  const lines = text.split(/\r?\n/);
+  const steps: RunbookStep[] = [];
+  let prose: string[] = [];
+  let isFenced = false;
+  const flush = () => {
+    if (prose.length > 0) {
+      steps.push({ kind: "text", text: prose.join(" ") });
+      prose = [];
+    }
+  };
+  let at = 0;
+  while (at < lines.length) {
+    const raw = lines[at].trim();
+    if (raw.startsWith("```")) {
+      flush();
+      isFenced = !isFenced;
+      at += 1;
+      continue;
+    }
+    if (raw === "") {
+      flush();
+      at += 1;
+      continue;
+    }
+    const line = raw.replace(STEP_MARKER, "");
+    if (isFenced || isCommand(line)) {
+      flush();
+      const count = commandLines(lines, at);
+      const rest = lines.slice(at + 1, at + count).map((next) => next.trimEnd());
+      steps.push(commandStep([line, ...rest].join("\n")));
+      at += count;
+      continue;
+    }
+    if (line !== raw) {
+      flush();
+    }
+    prose.push(line);
+    if (/[.!?]$/.test(line)) {
+      flush();
+    }
+    at += 1;
+  }
+  flush();
+  return steps;
 }
 
 export function isInternal(url: string): boolean {

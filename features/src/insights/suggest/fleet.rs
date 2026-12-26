@@ -67,14 +67,14 @@ impl FleetQueue {
             .filter_map(|wait| Some((wait.seconds, wait.started_at?, wait.run_id)))
             .max_by(|(left, ..), (right, ..)| left.total_cmp(right));
         let Some((seconds, end, run)) = longest else {
-            return Ok("Worker lease timings are missing.".to_owned());
+            return Ok("garimpo has no record of when a worker took these jobs.".to_owned());
         };
         let start = end - time::Duration::seconds_f64(seconds);
         let occupants =
             database::queries::performance::list_slot_occupants(connection, start, end).await?;
         if occupants.is_empty() {
             return Ok(format!(
-                "No worker job overlaps were recorded during the longest wait (run #{}).",
+                "garimpo recorded no other job on the workers during the longest wait (run #{}).",
                 *run
             ));
         }
@@ -88,12 +88,12 @@ impl FleetQueue {
                     slot.project.as_str(),
                     slot.name.as_str(),
                     *slot.run_id,
-                    crate::insights::suggest::format_duration_brief(duration.as_seconds_f64())
+                    crate::insights::wording::duration(duration.as_seconds_f64())
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
-        Ok(format!("Jobs occupying slots during the longest wait (run #{}): {jobs}.", *run))
+        Ok(format!("These jobs held the workers during the longest wait (run #{}): {jobs}.", *run))
     }
 
     pub(super) fn suggestion(
@@ -135,13 +135,18 @@ impl FleetQueue {
             .filter_map(|worker| worker.blocked_ci_slots)
             .map(|count| i32::from(*count))
             .sum();
+        let longest = crate::insights::wording::duration(p95);
         let capacity = format!(
-            "{} online workers have {slots} slots configured, with {blocked} blocked for CI.",
-            online.len()
+            "The fleet has {} online with {slots} job slots, and {blocked} of those can't take \
+             CI jobs now.",
+            crate::insights::wording::plural(
+                crate::insights::suggest::fuzzing::count(online.len()),
+                "worker",
+                "workers"
+            )
         );
         let summary = format!(
-            "Jobs waited {} at p95 across {runs} runs from {}.",
-            crate::insights::suggest::format_duration_brief(p95),
+            "1 job in 20 waited {longest} or more for a worker, over {runs} runs from {}.",
             since.map_or_else(
                 || crate::insights::suggest::recheck::recent_period(end, days),
                 |since| crate::insights::suggest::recheck::period_between(since, end)
@@ -149,7 +154,7 @@ impl FleetQueue {
         );
         let metric = database::types::insights::InsightMetric::QueueWaitP95;
         let mut details: Vec<String> =
-            shift.iter().map(|shift| shift.describe("The delay per run")).collect();
+            shift.iter().map(|shift| shift.describe("The delay of a typical run")).collect();
         for worker in online.iter().take(5) {
             details.push(format!(
                 "{} has {} slots",
@@ -158,15 +163,17 @@ impl FleetQueue {
             ));
         }
         details.push(format!(
-            "Waiting made {} of {} finished runs end later, by {} in total and a median of {}.",
+            "Waiting made {} of {} finished runs end later, by {} in total and {} in a typical \
+             run.",
             delays.iter().filter(|seconds| **seconds > 0.0).count(),
             delays.len(),
-            crate::insights::suggest::format_duration_brief(total_delay),
-            crate::insights::suggest::format_duration_brief(crate::performance::percentile(
-                &delays, 0.5
-            )?)
+            crate::insights::wording::duration(total_delay),
+            crate::insights::wording::duration(crate::performance::percentile(&delays, 0.5)?)
         ));
-        details.push(format!("{} jobs sampled after dependencies completed.", waits.len()));
+        details.push(format!(
+            "garimpo measured {} jobs, each from the moment when it could start.",
+            waits.len()
+        ));
         let suggestion = crate::insights::suggest::SuggestedInsight {
             signal_kind: database::types::insights::InsightSignalKind::Ci,
             fingerprint: database::types::insights::InsightFingerprint::parse(
@@ -178,10 +185,17 @@ impl FleetQueue {
                 database::types::insights::InsightScope::Project,
             )
             .ok()?,
-            title: crate::insights::suggest::make_title("Fleet CI queue wait"),
+            title: crate::insights::suggest::make_title(
+                &crate::insights::wording::fleet_queue_title(p95),
+            ),
             summary: crate::insights::suggest::make_summary(&format!(
-                "{} projects had jobs waiting at least 1 min. {capacity}",
-                affected.len()
+                "1 CI job in 20 waits {longest} or more before a worker starts it. Jobs of {} \
+                 waited at least a minute. {capacity}",
+                crate::insights::wording::plural(
+                    crate::insights::suggest::fuzzing::count(affected.len()),
+                    "project",
+                    "projects"
+                )
             )),
             action: crate::insights::suggest::make_action(cause),
             evidence: crate::insights::suggest::make_evidence(
@@ -197,15 +211,25 @@ impl FleetQueue {
             .unwrap_or_else(|_| unreachable!("bounded by project sweep limit")),
             options: crate::insights::suggest::make_options(vec![
                 crate::insights::suggest::make_option(
-                    "Compare the longest wait with worker lease history",
-                    "Checks whether occupied slots explain the delay before changing capacity.",
-                    database::types::insights::OptionEffort::Low,
+                    "Check what held the workers during the longest wait",
+                    "If one long job held a slot, make it shorter or run it when nobody waits. \
+                     Looking costs nothing and changes nothing.",
+                    [
+                        crate::insights::suggest::HIGH,
+                        crate::insights::suggest::LOW,
+                        crate::insights::suggest::LOW,
+                    ],
                     true,
                 ),
                 crate::insights::suggest::make_option(
-                    "Record available slots and matching labels at dispatch",
-                    "Distinguishes full workers from jobs without an eligible worker.",
-                    database::types::insights::OptionEffort::Medium,
+                    "Add a job slot to a worker that has memory left",
+                    "More jobs of the fleet then run at the same time. Jobs on one machine share \
+                     its memory and CPU, so each of them can get slower.",
+                    [
+                        crate::insights::suggest::HIGH,
+                        crate::insights::suggest::MEDIUM,
+                        crate::insights::suggest::MEDIUM,
+                    ],
                     false,
                 ),
             ]),
@@ -279,7 +303,7 @@ mod tests {
         assert!((slower.rank_score.get() - 32.0 * 600.0 / 60.0).abs() < 1e-9);
         assert_eq!(*slower.baseline_sample_count, 12);
         let details = slower.evidence.details();
-        assert!(details[0].contains("from a median of 5s to 10.0m on 1970-01-03"), "{details:?}");
+        assert!(details[0].contains("from 5 s to 10 min on 1970-01-03"), "{details:?}");
     }
 
     #[test]
@@ -299,6 +323,12 @@ mod tests {
     #[test]
     fn fleet_queue_suggestion_links_to_machines() {
         let (owner, suggestion) = suggest(&fleet(&[180.0; 5])).unwrap();
+        crate::insights::suggest::reading_tests::assert_card_reads_well(
+            &suggestion,
+            "CI jobs",
+            "fleet",
+            "CI jobs of the fleet can wait 3 min for workers",
+        );
         assert_eq!(owner, database::types::ProjectId::try_from(1).unwrap());
         assert_eq!(suggestion.evidence.link(), Some("/machines"));
         assert_eq!(suggestion.evidence.link_label(), Some("View machines"));

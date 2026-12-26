@@ -5,7 +5,6 @@ import {
   BRIEFING_RUNS_LIMIT,
   BRIEFING_WORKERS_MAX,
   deriveMorningBriefing,
-  parseFindingSeverity,
   parseFindingState,
   type BriefingFindingsPayload,
   type BriefingHeldRuns,
@@ -118,7 +117,6 @@ const DEFAULT_BRIEFING_DEPS: MorningBriefingLoaderDeps = {
     return {
       findings: result.findings.map((finding) => ({
         ...finding,
-        severity: parseFindingSeverity(finding.severity),
         state: parseFindingState(finding.state),
       })),
       hasMore: result.hasMore,

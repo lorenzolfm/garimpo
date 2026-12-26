@@ -99,7 +99,7 @@ impl HoldSummary {
     }
 
     pub(super) fn describe_estimate(&self, days: crate::insights::BaselineDays) -> String {
-        let delay = crate::insights::suggest::format_duration_brief(self.total_seconds);
+        let delay = crate::insights::wording::duration(self.total_seconds);
         let days = days.days();
         if self.runs == self.all_runs {
             return format!(
@@ -114,12 +114,12 @@ impl HoldSummary {
         )
     }
 
-    pub(super) fn describe(&self) -> String {
+    pub(super) fn describe(&self, subject: &str) -> String {
         format!(
-            "Finished last in {} of {} runs and held them open for a median of {}.",
+            "{subject} finished last in {} of {} runs, and kept a typical one open {} longer.",
             self.finished_last,
             self.runs,
-            crate::insights::suggest::format_duration_brief(self.median_seconds)
+            crate::insights::wording::duration(self.median_seconds)
         )
     }
 }

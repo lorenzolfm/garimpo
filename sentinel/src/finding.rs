@@ -141,7 +141,12 @@ impl Finding {
         evidence: Evidence,
     ) -> Self {
         let title = one_line(title, TITLE_MAX_CHARS);
-        Self { fingerprint, probe, kind, subject, severity, title, runbook, evidence }
+        Self { fingerprint, probe, kind, subject, severity, title, runbook, evidence }.named()
+    }
+
+    pub(crate) fn named(mut self) -> Self {
+        self.title = crate::problem::title(&self);
+        self
     }
 
     #[must_use]

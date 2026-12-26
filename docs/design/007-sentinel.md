@@ -229,7 +229,7 @@ A **finding** is one problem in one subject:
 | `probe` / `kind` | The probe that saw it, and its kind. |
 | `subject` | The service (or other routing label value) it belongs to. |
 | `severity` | `info`, `warning` or `critical`. |
-| `title` | One line, no markup, at most 120 chars. |
+| `title` | [The subject and what is wrong with it](#plain-words), no markup, at most 120 chars. |
 | `evidence` | Bounded facts: values, label sets, log templates with counts, Grafana links. |
 
 The canonical identity is `sentinel/v1 \0 kind \0 probe \0 subject \0 k1=v1 \0 k2=v2 ...` with
@@ -344,7 +344,7 @@ repository:
 | --- | --- |
 | Private | Everything above |
 | Public, and a route or project claims the finding | Email and IP addresses, phone and CPF numbers are masked too, and the AI triage gets none of garimpo's run, job and worker data |
-| Public, and nothing claims the finding for it | Severity and probe, and a link to garimpo. No subject, value, text or AI triage |
+| Public, and nothing claims the finding for it | Priority, and a link to garimpo. No subject, check, value, text or AI triage |
 
 The last row keeps one project's numbers out of another project's public issues. For a registered
 project, its visibility decides. For another repository, `visibility` of the route or
@@ -353,12 +353,13 @@ repository, Sentinel asks GitHub whether the repository is still private, and re
 
 **Issue shape.**
 
-- **Title:** `[sentinel] <subject>: <title>`, at most 256 chars.
+- **Title:** `[sentinel] <title>`, at most 256 chars. [The title](#plain-words) names the subject.
 - **Labels:** `sentinel`, `sentinel:<severity>`, `sentinel:<kind>`, plus the route's labels.
-- **Body:** what happened, the evidence with values and thresholds (log templates inside fenced code
+- **Body:** what happened, why it matters, the likely cause, what to do ([one to three
+  options](#solutions)), the evidence with values and thresholds (log templates inside fenced code
   blocks whose fence is longer than any backtick run they contain, so nothing in a log line renders
-  as markup, @-mentions someone, or links an issue), the likely cause, a suggested fix, Grafana
-  Explore links, the probe's runbook, and how closing the issue teaches Sentinel.
+  as markup, @-mentions someone, or links an issue), Grafana Explore links, the probe's runbook, and
+  how closing the issue teaches Sentinel.
 - **Marker:** the last line of the body is
   `<!-- garimpo-sentinel:v1 fingerprint=<16 hex> probe=<name> -->`. Only issues carrying both the
   `sentinel` label and a well-formed marker are ledger entries; a marker in a body that GitHub
@@ -512,12 +513,24 @@ exists:
 1. the analyst's investigation, when it is newer than the last time the finding came back
 2. the model call that explained the suggestion
 3. an older investigation
-4. garimpo itself: the problem, the evidence and the probe's runbook
+4. garimpo's own rules: `sentinel/src/problem.rs` knows each kind of problem that the probes find, and
+   says what is wrong, why it matters and what usually fixes it
 
-So solutions add no model call and nothing to `max_model_calls_per_day`. Without a model, without
-budget, or with a refused answer, the page still has a prompt.
+So solutions add no model call and nothing to `max_model_calls_per_day`. Until
+[#652](https://github.com/lorenzolfm/garimpo/issues/652) only the first three existed. A model
+explains a finding only at the moment that Sentinel suggests it, and nothing asked again after a
+refused or failed call, so most findings that were held or already waiting had no solution. The rules
+need no call, so each finding has one from its first sweep. They are the same for each finding of a
+kind, and each names the finding's own subject.
 
-garimpo refuses the whole answer when one part of it breaks a rule:
+A rule's solutions follow the same form as a model's: a title that starts with a verb, two or three
+sentences, and the three tags. A second one is there only when it is a real alternative.
+
+garimpo doesn't make up a solution. For an alert, a log error or a metric that no rule knows, the page
+says in one sentence that garimpo can't recommend a fix, and what to look at first. The prompt with
+the evidence and the runbook is still there.
+
+garimpo refuses the whole answer of a model when one part of it breaks a rule:
 
 - there are 1 to 3 solutions, and no two have the same title
 - each text is present and within its limit
@@ -571,24 +584,32 @@ can write that.
 - **Production** is every namespace, except the ones with the words `dev`, `test`, `staging`,
   `preview` or `sandbox` in their names.
 - **Came back** means that Sentinel saw it a day or more after its issue was closed.
+- Every page shows a grade, and none shows a severity. Where only a severity exists, such as for a
+  probe or a change that Learning suggests, `critical` reads Critical, `warning` Medium and `info` Low.
 - A disk that is close to eviction is Critical through rule 7: its alert has severity `critical`.
 
 A person can change a grade. [The inbox](009-loops.md#grades) says how long the change lasts.
 
 ### One Cause, One Row
 
-Metric, log, trace and alert findings that are happening now, and are in the same tray, become one row
-when one of these rules holds. The rules run in this order, and each finding joins one row at most:
+Metric, log, trace and alert findings that are in the same tray become one row when one of these rules
+holds. The rules run in this order, and each finding joins one row at most:
 
-| Rule | Same | Starts within | At least |
-| --- | --- | --- | --- |
-| Node | `node` label | 30 minutes | 2 findings |
-| Probe | Probe, and alert name for alerts | 15 minutes | 3 subjects |
-| Deploy | `namespace` and `workload` or `deployment` labels | 30 minutes | 2 findings |
+| Rule | Same | Starts within | At least | Example |
+| --- | --- | --- | --- | --- |
+| Runner jobs | Kind of problem, on one-off pods of the CI runners | A day | 2 findings | "8 runner jobs stuck in ContainerCreating" |
+| Deploy line | Project that waits in line to deploy | Any time | 2 projects | "3 projects waiting in line to deploy: elo, lune and atlas" |
+| Node | `node` label | 30 minutes | 2 findings | "2 problems on homelab-2: cpu and disk space" |
+| Services | Kind of problem, or probe when no rule knows the problem | 15 minutes | 3 subjects | "3 services restarting: api, web and db" |
+| Deploy | `namespace` and `workload` or `deployment` labels | 30 minutes | 2 findings | "2 problems in api: restarts and memory" |
+| Repeats | Subject, namespace and kind of problem | Any time | 2 findings | "The public site of elo can't be reached", with "2 together" |
+
+The node, services and deploy rules join only what is happening now, because they guess the cause from
+the time. The others don't guess, so they also join findings that stopped.
 
 The time runs from the first member, and rows don't chain: a finding that shares a node with one row
-and a workload with another joins only the first. Two subjects of one probe aren't enough, because a
-slow probe sweeps once an hour and unrelated problems often start in the same sweep.
+and a workload with another joins only the first. Two subjects aren't enough for the services rule,
+because a slow probe sweeps once an hour and unrelated problems often start in the same sweep.
 
 A finding starts when Sentinel first saw it, or saw it again after it
 [stopped](#a-finding-that-stops) or was gone for 3 sweeps or a day. When it is muted, or its issue is
@@ -598,9 +619,24 @@ first sweep of a probe, so on a new installation they can share a row.
 
 ### Plain Words
 
+A person should understand an item in ten seconds. `sentinel/src/problem.rs` writes each text about a
+finding, one function for each kind of problem, and a title comes from nowhere else:
+
+- A title names the subject and the problem in about ten words: "garimpo-web can't download its
+  image". An error in a log is named by what failed: "loki rejects log lines that arrive too late". The
+  raw line is evidence.
+- A page never shows the name of a setting, an environment variable, a rule or a label in its texts.
+  Queries, labels, raw log lines and exact values are in **Technical detail**, one click away.
 - Counts in titles are whole: "restarted 5 times" and not "restarted 5.009 times". Other numbers keep
-  one decimal, or two digits when they are under 1. The evidence keeps the exact value.
+  one decimal, or two digits when they are under 1. The technical detail keeps the exact value.
 - **Held** says what the finding is held for, such as "this hour's suggestions are used up".
+- Text that someone else wrote, such as a log line or an alert, is quoted and says so. In a prompt it
+  stays in the evidence, which the prompt calls data.
+
+The title is worked out from the evidence each time, so a finding that was stored under an older title
+reads like a new one. `sentinel/tests/problems.rs` runs these rules over each case in
+`sentinel/tests/probes.toml`, and fails when a title or a text shows a masked value, a setting name or
+a word that was cut.
 
 ## 8. Phasing
 

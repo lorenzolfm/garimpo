@@ -23,6 +23,15 @@ impl Grade {
     }
 
     #[must_use]
+    pub const fn of_severity(severity: crate::finding::Severity) -> Self {
+        match severity {
+            crate::finding::Severity::Info => Self::Low,
+            crate::finding::Severity::Warning => Self::Medium,
+            crate::finding::Severity::Critical => Self::Critical,
+        }
+    }
+
+    #[must_use]
     pub const fn above(self) -> Self {
         match self {
             Self::Low => Self::Medium,
@@ -317,6 +326,7 @@ fn serious(course: Course, reason: &str) -> Graded {
 #[must_use]
 pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
     let traits = Traits::of(finding);
+    let matters = || crate::problem::of(finding).matters;
     match finding.kind() {
         crate::finding::ProbeKind::Crash => {
             return Graded::new(Grade::High, "Fuzzing found an input that crashes the code.");
@@ -339,7 +349,7 @@ pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
         | crate::finding::ProbeKind::Traces => {},
     }
     if finding.severity() == crate::finding::Severity::Info {
-        return Graded::new(Grade::Low, "Its probe marks it as information only.");
+        return Graded::new(Grade::Low, "It's for information, and nothing is broken.");
     }
     let found = traits.as_ref().and_then(Traits::symptom);
     let restarts = traits.as_ref().and_then(|traits| traits.value).unwrap_or(0.0).round();
@@ -370,7 +380,7 @@ pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
         }
     }
     if finding.severity() == crate::finding::Severity::Critical {
-        return at_its_worst(course, "Its probe marks it as critical");
+        return at_its_worst(course, matters().trim_end_matches('.'));
     }
     if course.came_back {
         return Graded::new(Grade::High, "It came back after its issue was closed as completed.");
@@ -383,8 +393,6 @@ pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
         Some(Symptom::Storage) => serious(course, "A disk is running low"),
         Some(Symptom::PublicSiteDown | Symptom::Down) => serious(course, "Something is down"),
         Some(Symptom::Unhealthy) => serious(course, "Something isn't ready or healthy"),
-        Some(Symptom::Backup) | None => {
-            Graded::new(Grade::Medium, "Its probe marks it as a warning.")
-        },
+        Some(Symptom::Backup) | None => Graded::new(Grade::Medium, matters()),
     }
 }
