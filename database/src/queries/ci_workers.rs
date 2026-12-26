@@ -644,6 +644,13 @@ pub struct WorkerHardware {
 }
 
 impl WorkerHardware {
+    #[must_use]
+    pub fn cores_millicores(self) -> u32 {
+        u32::try_from(*self.cpu_cores)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger is positive"))
+            .saturating_mul(1_000)
+    }
+
     fn budget_refusal(self, budget: WorkerBudget) -> Option<String> {
         (*budget.memory_mib > *self.memory_mib).then(|| {
             format!(

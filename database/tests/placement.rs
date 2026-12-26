@@ -449,6 +449,39 @@ impl Fleet {
         Ok(row.map(|row| (row.get(0), row.get(1))))
     }
 
+    async fn set_cores(&self, worker: database::types::WorkerId, cores: i32) -> TestResult {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let updated = client
+            .execute(
+                "UPDATE workers SET cpu_cores = $2::integer WHERE id = $1",
+                &[&*worker, &cores],
+            )
+            .await?;
+        assert_eq!(updated, 1);
+        Ok(())
+    }
+
+    async fn reserved_cores(
+        &self,
+        worker: database::types::WorkerId,
+    ) -> Result<Vec<(String, Option<i32>)>, Box<dyn std::error::Error>> {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let rows = client
+            .query(
+                "SELECT name::text, reserved_cores_millicores::integer
+                   FROM jobs
+                  WHERE worker_id = $1 AND state IN ('leased', 'running', 'stopping')
+                  ORDER BY id",
+                &[&*worker],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+    }
+
     async fn cancel(&self, run: database::types::RunId) -> TestResult {
         let outcome = self
             .pool
@@ -575,6 +608,7 @@ fn capabilities() -> database::types::ci::WorkerCapabilities {
         true,
         false,
     )
+    .with_fuzz(true)
 }
 
 #[tokio::test]
@@ -984,6 +1018,156 @@ async fn a_job_larger_than_the_budget_starts_only_at_the_head_of_the_queue() -> 
 }
 
 #[tokio::test]
+async fn fixed_slots_start_no_build_whose_cores_are_reserved() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    for (seed, name, cores) in [(90, "heavy", 20), (91, "medium", 16), (92, "small", 4)] {
+        fleet.succeeded_on(worker, seed, name, (1, cores)).await?;
+    }
+    let heavy = fleet.run(1, vec![build("heavy")?]).await?;
+    let medium = fleet.run(2, vec![build("medium")?]).await?;
+    fleet.run(3, vec![build("small")?]).await?;
+
+    let leased = |asked: Option<(String, String)>| asked.map(|(name, _)| name);
+    assert_eq!(leased(fleet.ask(worker).await?).as_deref(), Some("heavy"));
+    assert_eq!(leased(fleet.ask(worker).await?), None, "20 + 16 cores are more than 32");
+    assert_eq!(
+        fleet.waits(medium).await?,
+        [Some("no able worker has 16.0 cores that no other job has reserved".to_owned())]
+    );
+    assert_eq!(fleet.reserved_cores(worker).await?, [("heavy".to_owned(), Some(20_000))]);
+
+    fleet.cancel(heavy).await?;
+    assert_eq!(leased(fleet.ask(worker).await?).as_deref(), Some("medium"));
+    assert_eq!(leased(fleet.ask(worker).await?).as_deref(), Some("small"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_with_more_cores_than_the_worker_runs_without_another_build() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    fleet.succeeded_on(worker, 90, "huge", (1, 40)).await?;
+    let first = fleet.run(1, vec![build("first")?]).await?;
+    let huge = fleet.run(2, vec![build("huge")?]).await?;
+    fleet.run(3, vec![build("last")?]).await?;
+
+    let leased = |asked: Option<(String, String)>| asked.map(|(name, _)| name);
+    assert_eq!(leased(fleet.ask(worker).await?).as_deref(), Some("first"));
+    assert_eq!(leased(fleet.ask(worker).await?), None, "no smaller job passes it");
+    fleet.cancel(first).await?;
+    assert_eq!(leased(fleet.ask(worker).await?).as_deref(), Some("huge"));
+    assert_eq!(leased(fleet.ask(worker).await?), None);
+    fleet.cancel(huge).await?;
+    assert_eq!(leased(fleet.ask(worker).await?).as_deref(), Some("last"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_evaluation_reserves_cores_but_never_waits_for_them() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    for (seed, name, cores) in [(90, "wide", 16), (91, "wider", 15)] {
+        fleet.succeeded_on(worker, seed, name, (1, cores)).await?;
+    }
+    let eval_lane = database::queries::ci_runs::LeaseRequestLane::NixEval;
+    let eval = |name| job(name, database::types::JobKind::NixEval, vec!["nix".to_owned()]);
+    let first = fleet.run(1, vec![eval("nix-eval")?]).await?;
+    assert!(fleet.ask_lane(worker, eval_lane).await?.is_some());
+    fleet.run(2, vec![build("wide")?]).await?;
+    fleet.run(3, vec![build("wider")?]).await?;
+    assert_eq!(fleet.ask(worker).await?.map(|(name, _)| name).as_deref(), Some("wide"));
+    assert_eq!(fleet.ask(worker).await?, None, "2 + 16 + 15 cores are more than 32");
+
+    fleet.cancel(first).await?;
+    assert_eq!(fleet.ask(worker).await?.map(|(name, _)| name).as_deref(), Some("wider"));
+    fleet.run(4, vec![eval("nix-eval")?]).await?;
+    assert!(fleet.ask_lane(worker, eval_lane).await?.is_some(), "one core is left");
+    let mut reserved = fleet.reserved_cores(worker).await?;
+    reserved.sort();
+    let expected = [("nix-eval", 2_000), ("wide", 16_000), ("wider", 15_000)];
+    assert_eq!(reserved, expected.map(|(name, cores)| (name.to_owned(), Some(cores))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_job_reserves_its_declared_cores_but_not_those_of_a_waiting_build() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    for (seed, name, cores) in [(90, "first", 16), (91, "waits", 20), (92, "last", 15)] {
+        fleet.succeeded_on(worker, seed, name, (1, cores)).await?;
+    }
+    let mut mutants = job("mutants", database::types::JobKind::Mutation, vec!["nix".to_owned()])?;
+    mutants.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 4_000, "memory_mib": 2_048 }),
+    )?;
+    fleet.run(1, vec![build("first")?]).await?;
+    assert_eq!(fleet.ask(worker).await?.map(|(name, _)| name).as_deref(), Some("first"));
+    let waits = fleet.run(2, vec![build("waits")?]).await?;
+    fleet.run(3, vec![mutants]).await?;
+    assert_eq!(fleet.ask(worker).await?, None, "a waiting build goes before a batch job");
+
+    fleet.cancel(waits).await?;
+    assert_eq!(fleet.ask(worker).await?.map(|(name, _)| name).as_deref(), Some("mutants"));
+    fleet.run(4, vec![build("last")?]).await?;
+    assert_eq!(fleet.ask(worker).await?, None, "16 + 4 + 15 cores are more than 32");
+    let mut reserved = fleet.reserved_cores(worker).await?;
+    reserved.sort();
+    let expected = [("first", 16_000), ("mutants", 4_000)];
+    assert_eq!(reserved, expected.map(|(name, cores)| (name.to_owned(), Some(cores))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmeasured_builds_fill_every_slot_of_a_small_worker() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("small").await?;
+    fleet.set_cores(worker, 4).await?;
+    let names = ["a", "b", "c", "d", "e"];
+    fleet.run(1, names.iter().map(|name| build(name)).collect::<Result<_, _>>()?).await?;
+    for name in &names[..4] {
+        assert_eq!(fleet.ask(worker).await?.map(|(name, _)| name).as_deref(), Some(*name));
+    }
+    assert_eq!(fleet.ask(worker).await?, None, "it has four slots");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_budget_still_bounds_the_cores_while_the_headroom_is_unknown() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    fleet.succeeded_on(worker, 90, "test", (1, 5)).await?;
+    fleet.set_budget(worker, 8, 32).await?;
+    let first = fleet.run(1, vec![build("test")?]).await?;
+    fleet.run(2, vec![build("test")?]).await?;
+    assert!(fleet.ask(worker).await?.is_some());
+    assert_eq!(fleet.ask(worker).await?, None, "5 + 5 cores are more than the budget's 8");
+    fleet.cancel(first).await?;
+    assert!(fleet.ask(worker).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_better_worker_whose_cores_are_reserved_gets_no_offer() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let asks = fleet.pair_any("asks").await?;
+    let better = fleet.pair_any("better").await?;
+    fleet.succeeded_on(better, 90, "wide", (1, 30)).await?;
+    fleet.run(1, vec![build("wide")?]).await?;
+    fleet.heartbeat(better, Some(free(64, 32))).await?;
+    assert!(fleet.ask(better).await?.is_some());
+    fleet.advance(1);
+    fleet.heartbeat(asks, Some(free(8, 8))).await?;
+    fleet.heartbeat(better, Some(free(64, 32))).await?;
+
+    fleet.succeeded_on(better, 91, "test", (1, 4)).await?;
+    fleet.run(2, vec![build("test")?]).await?;
+    let (name, placement) = fleet.ask(asks).await?.ok_or("nobody else has room")?;
+    assert_eq!((name.as_str(), placement.as_str()), ("test", "only able worker with room"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_rerun_of_an_offered_job_can_be_offered_again() -> TestResult {
     let fleet = Fleet::new().await?;
     let full = fleet.pair_any("full").await?;
@@ -1000,6 +1184,29 @@ async fn a_rerun_of_an_offered_job_can_be_offered_again() -> TestResult {
 
     assert_eq!(fleet.ask(full).await?, None, "the old offer belongs to the cancelled attempt");
     assert_eq!(fleet.waits(run).await?, [Some("offered to empty for up to 15 s".to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rerun_gives_back_the_cores_that_the_last_attempt_reserved() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    assert!(fleet.ask(worker).await?.is_some());
+    assert_eq!(fleet.reserved_cores(worker).await?, [("test".to_owned(), Some(2_000))]);
+    fleet.cancel(run).await?;
+    fleet.rerun(run).await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(fleet.test_database.url(), tokio_postgres::NoTls).await?;
+    drop(tokio::spawn(connection));
+    let row = client
+        .query_one(
+            "SELECT state::text, reserved_cores_millicores::integer FROM jobs WHERE run_id = $1",
+            &[&*run],
+        )
+        .await?;
+    assert_eq!((row.get(0), row.get(1)), ("queued", None::<i32>));
     Ok(())
 }
 

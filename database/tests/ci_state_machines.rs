@@ -12461,7 +12461,10 @@ async fn send_budget_heartbeat(
     blocked: Option<&database::queries::ci_workers::BlockedCiSlots>,
     supports_budget_leasing: bool,
 ) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
-    let hw = hardware()?;
+    let hw = database::queries::ci_workers::WorkerHardware {
+        cpu_cores: database::types::PositiveInteger::try_from(18)?,
+        ..hardware()?
+    };
     let headroom = database::queries::ci_workers::WorkerHeadroom::try_from_raw(
         Some(cores_free_millicores),
         Some(memory_available_mib),

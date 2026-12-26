@@ -30,6 +30,7 @@ struct CgroupCpuSample {
 struct SamplerState {
     prev_host_cpu: Option<CpuTicksSample>,
     prev_cgroup_cpu: std::collections::BTreeMap<std::path::PathBuf, CgroupCpuSample>,
+    remote_daemon_cores: Option<std::num::NonZeroU32>,
 }
 
 pub struct HeadroomSampler {
@@ -90,6 +91,11 @@ impl HeadroomSampler {
     #[must_use]
     pub fn nix_daemon_observer(&self) -> Option<&std::path::Path> {
         self.nix_daemon_observer.as_deref()
+    }
+
+    #[must_use]
+    pub fn remote_daemon_cores(&self) -> Option<std::num::NonZeroU32> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remote_daemon_cores
     }
 
     pub async fn owner_active(&self) -> Option<bool> {
@@ -194,7 +200,14 @@ impl HeadroomSampler {
             )
             .await
             {
-                Ok(snapshot) => apply_remote_daemon_headroom(&mut report, snapshot.headroom),
+                Ok(snapshot) => {
+                    apply_remote_daemon_headroom(&mut report, snapshot.headroom);
+                    let node_cpus = read_node_cpus(std::path::Path::new("/proc"));
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remote_daemon_cores = daemon_cores(snapshot.headroom, node_cpus);
+                },
                 Err(error) => {
                     tracing::debug!(
                         socket = %observer_socket.display(),
@@ -307,6 +320,23 @@ fn min_option_u64<const N: usize>(values: [Option<u64>; N]) -> Option<u64> {
 
 fn min_option_u32<const N: usize>(values: [Option<u32>; N]) -> Option<u32> {
     values.into_iter().flatten().min()
+}
+
+fn daemon_cores(
+    daemon: crate::daemon_observer::DaemonHeadroomSnapshot,
+    node_cpus: Option<std::num::NonZeroU32>,
+) -> Option<std::num::NonZeroU32> {
+    let limit = daemon.cpu_limit_millicores?.min(CORES_MILLICORES_MAX) / 1_000;
+    let limit = std::num::NonZeroU32::new(limit).unwrap_or(std::num::NonZeroU32::MIN);
+    Some(node_cpus.map_or(limit, |cpus| cpus.min(limit)))
+}
+
+fn read_node_cpus(proc_root: &std::path::Path) -> Option<std::num::NonZeroU32> {
+    let stat = std::fs::read_to_string(proc_root.join("stat")).ok()?;
+    let is_cpu = |line: &&str| {
+        line.strip_prefix("cpu").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    u32::try_from(stat.lines().filter(is_cpu).count()).ok().and_then(std::num::NonZeroU32::new)
 }
 
 pub(crate) fn apply_remote_daemon_headroom(
@@ -1116,6 +1146,35 @@ Pages speculative:                         2768.
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_remote_daemon_builds_on_its_own_cpu_limit_but_never_on_more_than_the_node_has() {
+        let root = unique_temp_dir("node-cpus");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(super::read_node_cpus(&root), None);
+        std::fs::write(root.join("stat"), "cpu  9 0 9 9\ncpu0 1 0 1 1\ncpu1 1 0 1 1\nctxt 5\n")
+            .unwrap();
+        assert_eq!(super::read_node_cpus(&root).map(std::num::NonZeroU32::get), Some(2));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let cores = |limit: Option<u32>, node_cpus: Option<u32>| {
+            let daemon = crate::daemon_observer::DaemonHeadroomSnapshot {
+                memory_limit_mib: None,
+                memory_used_mib: None,
+                memory_available_mib: None,
+                cpu_limit_millicores: limit,
+                cpu_used_millicores: None,
+                cores_free_millicores: None,
+            };
+            super::daemon_cores(daemon, node_cpus.and_then(std::num::NonZeroU32::new))
+                .map(std::num::NonZeroU32::get)
+        };
+        assert_eq!(cores(Some(18_000), Some(24)), Some(18));
+        assert_eq!(cores(Some(18_000), Some(12)), Some(12));
+        assert_eq!(cores(Some(18_000), None), Some(18));
+        assert_eq!(cores(Some(500), Some(12)), Some(1));
+        assert_eq!(cores(None, Some(12)), None);
+    }
+
     #[tokio::test]
     async fn remote_daemon_headroom_clamps_to_tightest_of_node_worker_and_daemon() {
         use tokio::io::AsyncWriteExt as _;
@@ -1189,10 +1248,15 @@ Pages speculative:                         2768.
         });
         let sampler =
             super::HeadroomSampler::new(8, true, None, None).with_nix_daemon_observer(Some(sock));
+        assert_eq!(sampler.remote_daemon_cores(), None);
         let result = sampler.sample(None).await.unwrap();
         server.await.unwrap();
         assert!(result.memory_available_mib.unwrap() <= 384);
         assert!(result.cores_free_millicores.unwrap() <= 500);
+        let daemon_cores = sampler.remote_daemon_cores();
+        assert!(daemon_cores.is_some_and(|cores| cores.get() <= 18));
+        assert!(sampler.sample(None).await.is_some(), "the observer is gone");
+        assert_eq!(sampler.remote_daemon_cores(), daemon_cores, "a limit outlives one lost query");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
