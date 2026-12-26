@@ -417,6 +417,10 @@ impl Pool {
         begun
     }
 
+    pub(crate) const fn connections_max(&self) -> std::num::NonZeroU16 {
+        self.connections_max
+    }
+
     pub(crate) const fn checkout_max(&self) -> std::time::Duration {
         self.wait_max.checkout_max()
     }
@@ -668,6 +672,11 @@ impl Database {
             },
             closer,
         )
+    }
+
+    #[must_use]
+    pub const fn connections_max(&self) -> std::num::NonZeroU16 {
+        self.pool.connections_max()
     }
 
     #[must_use]

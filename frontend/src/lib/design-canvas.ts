@@ -232,6 +232,28 @@ export function zoomAt(camera: Camera, at: Point, factor: number): Camera {
   };
 }
 
+export function pinchCamera(
+  camera: Camera,
+  prev: readonly [Point, Point],
+  next: readonly [Point, Point],
+  origin: Point,
+): Camera {
+  const prevMid = { x: (prev[0].x + prev[1].x) / 2, y: (prev[0].y + prev[1].y) / 2 };
+  const nextMid = { x: (next[0].x + next[1].x) / 2, y: (next[0].y + next[1].y) / 2 };
+  const panned: Camera = {
+    ...camera,
+    x: camera.x + (nextMid.x - prevMid.x),
+    y: camera.y + (nextMid.y - prevMid.y),
+  };
+  const prevDistance = Math.hypot(prev[1].x - prev[0].x, prev[1].y - prev[0].y);
+  const nextDistance = Math.hypot(next[1].x - next[0].x, next[1].y - next[0].y);
+  if (prevDistance <= 0 || nextDistance <= 0) {
+    return panned;
+  }
+  const at = { x: nextMid.x - origin.x, y: nextMid.y - origin.y };
+  return zoomAt(panned, at, nextDistance / prevDistance);
+}
+
 export function moveBy(from: Point, delta: Point, scale: number): Point {
   return {
     x: clamp(Math.round(from.x + delta.x / scale), -COORDINATE_MAX, COORDINATE_MAX),
@@ -305,6 +327,19 @@ export function pickable(design: DesignView, option: number): DesignVersionView 
     (version) => version.option === option && version.accessible,
   );
   return accessible.at(-1) ?? null;
+}
+
+export type PickedVersions = Readonly<Record<number, string>>;
+
+export function versionToStart(
+  design: DesignView,
+  option: number,
+  picks: PickedVersions,
+): DesignVersionView | null {
+  const picked = design.versions.find(
+    (version) => version.option === option && version.publicId === picks[option],
+  );
+  return picked ?? pickable(design, option);
 }
 
 export function revisionBlocker(design: DesignView, version: DesignVersionView): string | null {

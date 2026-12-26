@@ -96,7 +96,10 @@ impl Ground {
                 before: None,
             });
             guards.push(sentinel::check::Check {
-                title: "Normal log lines in a day, as a sign of use".to_owned(),
+                title: format!(
+                    "Normal log lines in a day, at most {} from each hour, as a sign of use",
+                    sentinel::check::USE_LINES_PER_HOUR_MAX
+                ),
                 role: sentinel::check::Role::Traffic,
                 place: sentinel::check::Place::Project { source: sentinel::check::Source::Logs },
                 query: NORMAL_LINES.to_owned(),

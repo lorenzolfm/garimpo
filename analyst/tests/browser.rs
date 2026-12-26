@@ -45,7 +45,7 @@ impl Drop for Chrome {
     }
 }
 
-async fn site() -> String {
+async fn site() -> (String, std::net::SocketAddr) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -62,7 +62,7 @@ async fn site() -> String {
             drop(stream.write_all(answer.as_bytes()).await);
         }
     });
-    format!("http://{address}")
+    (format!("http://{address}"), address)
 }
 
 fn sizes(screens: &[garimpo_analyst::proto::RenderedScreen]) -> Vec<(u32, u32)> {
@@ -89,9 +89,10 @@ fn findings(variant: &garimpo_analyst::proto::RenderedVariant) -> Vec<(String, b
 #[tokio::test]
 #[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
 async fn a_page_gives_its_screens_and_its_design_system() {
-    let chrome = Chrome::new("capture");
+    let mut chrome = Chrome::new("capture");
     assert!(chrome.chrome.check().await.unwrap().contains("Chrome"));
-    let site = site().await;
+    let (site, address) = site().await;
+    chrome.chrome = chrome.chrome.clone().with_test_targets(&[address]);
     let started = std::time::Instant::now();
     let captured = chrome.chrome.capture(&format!("{site}/shop#buy")).await.unwrap();
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
@@ -180,7 +181,8 @@ async fn a_visit_measures_a_page_and_lists_what_is_wrong() {
     if let Some(script) = &axe {
         chrome.chrome = chrome.chrome.clone().with_axe(std::path::Path::new(script)).unwrap();
     }
-    let site = site().await;
+    let (site, address) = site().await;
+    chrome.chrome = chrome.chrome.clone().with_test_targets(&[address]);
     let seen = chrome.chrome.visit(&format!("{site}/shop#buy")).await.unwrap();
     assert_eq!(sizes(&seen.screens), [(1_280, 3_000), (390, 3_000)]);
     assert!(seen.about.contains("Shop"), "{}", seen.about);
@@ -214,4 +216,164 @@ async fn a_visit_measures_a_page_and_lists_what_is_wrong() {
 
     let gone = chrome.chrome.visit(&format!("{site}/gone")).await.unwrap_err();
     assert_eq!(gone.to_string(), "the page answered 404");
+}
+
+async fn start_internal_server(
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0_u8; 4_096];
+            drop(stream.read(&mut buf).await);
+            let body = "<html><body><h1>INTERNAL-CANARY-SECRET</h1></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            drop(stream.write_all(response.as_bytes()).await);
+        }
+    });
+    addr
+}
+
+async fn start_redirector_server(internal_url: String) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 4_096];
+            let read = stream.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..read]);
+            let response = if head.starts_with("GET /pricing ") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {internal_url}\r\ncontent-length: 0\r\n\
+                     connection: close\r\n\r\n"
+                )
+            } else if head.starts_with("GET /subresources ") {
+                let body = format!(
+                    "<!doctype html><html><head><title>Sub</title></head><body>\
+                     <main><h1>Sub</h1>\
+                     <iframe src=\"{internal_url}\"></iframe>\
+                     <img src=\"{internal_url}\" width=\"10\" height=\"10\">\
+                     </main><script>fetch(\"{internal_url}\").catch(() => {{}});</script>\
+                     </body></html>"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len(),
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_owned()
+            };
+            drop(stream.write_all(response.as_bytes()).await);
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn capture_and_visit_block_non_https_and_forbidden_urls() {
+    let chrome = Chrome::new("ssrf-direct");
+    let internal_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let internal_addr = start_internal_server(std::sync::Arc::clone(&internal_hits)).await;
+    let urls = [
+        format!("http://{internal_addr}/internal-canary"),
+        format!("https://{internal_addr}/internal-canary"),
+        format!("https://[::1]:{}/internal-canary", internal_addr.port()),
+        format!("https://localhost:{}/internal-canary", internal_addr.port()),
+        "https://169.254.169.254/latest/meta-data/".to_owned(),
+        "https://10.0.0.1/".to_owned(),
+        "file:///etc/passwd".to_owned(),
+        "chrome://version".to_owned(),
+        "ftp://example.com/".to_owned(),
+    ];
+    for url in &urls {
+        assert!(chrome.chrome.capture(url).await.is_err(), "capture should block {url}");
+        assert!(chrome.chrome.visit(url).await.is_err(), "visit should block {url}");
+    }
+    assert_eq!(internal_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn capture_and_visit_block_redirects_and_subresources_to_loopback() {
+    let strict = Chrome::new("ssrf-redirect-strict");
+    let internal_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let internal_addr = start_internal_server(std::sync::Arc::clone(&internal_hits)).await;
+    let internal_url = format!("http://{internal_addr}/internal-canary");
+    let redirector_addr = start_redirector_server(internal_url).await;
+    let entry_url = format!("http://{redirector_addr}/pricing");
+
+    assert!(strict.chrome.capture(&entry_url).await.is_err());
+    assert!(strict.chrome.visit(&entry_url).await.is_err());
+    assert_eq!(internal_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let mut proxy_test = Chrome::new("ssrf-redirect-proxy");
+    proxy_test.chrome = proxy_test.chrome.clone().with_test_targets(&[redirector_addr]);
+    assert!(proxy_test.chrome.capture(&entry_url).await.is_err());
+    assert!(proxy_test.chrome.visit(&entry_url).await.is_err());
+
+    let sub_url = format!("http://{redirector_addr}/subresources");
+    let captured = proxy_test.chrome.capture(&sub_url).await.unwrap();
+    assert!(!captured.outline.contains("INTERNAL-CANARY-SECRET"));
+    let seen = proxy_test.chrome.visit(&sub_url).await.unwrap();
+    assert!(!seen.about.contains("INTERNAL-CANARY-SECRET"));
+    assert_eq!(internal_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn a_page_never_reaches_the_network_around_the_proxy() {
+    let internal = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = internal.local_addr().unwrap().port();
+    let page = format!(
+        "<!doctype html><html><body><h1>Waits</h1><script>(async () => {{
+           const iceServers = [{{ urls: 'stun:127.0.0.1:{port}' }}];
+           const [one, other] = [new RTCPeerConnection({{ iceServers }}), new RTCPeerConnection()];
+           one.createDataChannel('leak');
+           await one.setLocalDescription(await one.createOffer());
+           await other.setRemoteDescription(one.localDescription);
+           await other.setLocalDescription(await other.createAnswer());
+           await one.setRemoteDescription(other.localDescription);
+           const candidate = 'candidate:1 1 udp 2113937151 127.0.0.1 {port} typ host';
+           await one.addIceCandidate({{ candidate, sdpMLineIndex: 0 }});
+           document.querySelector('h1').textContent = 'Asked';
+         }})();</script></body></html>"
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = [0; 4_096];
+            drop(stream.read(&mut asked).await);
+            let length = page.len();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {length}\r\n\
+                 connection: close\r\n\r\n{page}"
+            );
+            drop(stream.write_all(answer.as_bytes()).await);
+        }
+    });
+    let mut chrome = Chrome::new("webrtc");
+    chrome.chrome = chrome.chrome.clone().with_test_targets(&[address]);
+    let captured = chrome.chrome.capture(&format!("http://{address}/")).await.unwrap();
+    assert!(captured.outline.contains("h1: Asked"), "{}", captured.outline);
+    let soon = std::time::Duration::from_millis(200);
+    let mut packet = [0; 2_048];
+    let reached = tokio::time::timeout(soon, internal.recv_from(&mut packet)).await;
+    assert!(reached.is_err(), "{reached:?}");
 }

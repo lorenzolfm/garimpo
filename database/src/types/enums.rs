@@ -16,47 +16,6 @@ pub(crate) fn unknown_enum_value(enum_name: &'static str, value: &str) -> Unknow
     UnknownEnumValue { enum_name, value: value.to_owned() }
 }
 
-macro_rules! impl_pg_enum {
-    ($name:ident as $pg_name:literal over $sql:ident) => {
-        impl std::fmt::Display for $name {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(self.as_str())
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = UnknownEnumValue;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::ALL
-                    .iter()
-                    .copied()
-                    .find(|variant| variant.as_str() == text)
-                    .ok_or_else(|| UnknownEnumValue { enum_name: $pg_name, value: text.to_owned() })
-            }
-        }
-
-        impl diesel::serialize::ToSql<crate::schema::sql_types::$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                std::io::Write::write_all(out, self.as_str().as_bytes())?;
-                Ok(diesel::serialize::IsNull::No)
-            }
-        }
-
-        impl diesel::deserialize::FromSql<crate::schema::sql_types::$sql, diesel::pg::Pg>
-            for $name
-        {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text = std::str::from_utf8(bytes.as_bytes())?;
-                text.parse::<Self>().map_err(Into::into)
-            }
-        }
-    };
-}
-
 #[derive(
     Debug,
     Clone,
@@ -94,7 +53,7 @@ impl WorkerStatus {
     }
 }
 
-impl_pg_enum!(WorkerStatus as "worker_status" over WorkerStatus);
+crate::types::diesel_macros::impl_sql_enum!(WorkerStatus as "worker_status" over WorkerStatus);
 
 #[derive(
     Debug,
@@ -156,7 +115,9 @@ impl WorkerGateKind {
     }
 }
 
-impl_pg_enum!(WorkerGateKind as "worker_gate_kind" over WorkerGateKind);
+crate::types::diesel_macros::impl_sql_enum!(
+    WorkerGateKind as "worker_gate_kind" over WorkerGateKind
+);
 
 #[derive(
     Debug,
@@ -190,7 +151,9 @@ impl WorkerOwnerBudget {
     }
 }
 
-impl_pg_enum!(WorkerOwnerBudget as "worker_owner_budget" over WorkerOwnerBudget);
+crate::types::diesel_macros::impl_sql_enum!(
+    WorkerOwnerBudget as "worker_owner_budget" over WorkerOwnerBudget
+);
 
 #[derive(
     Debug,
@@ -222,7 +185,7 @@ impl WorkerOs {
     }
 }
 
-impl_pg_enum!(WorkerOs as "worker_os" over WorkerOs);
+crate::types::diesel_macros::impl_sql_enum!(WorkerOs as "worker_os" over WorkerOs);
 
 #[derive(
     Debug,
@@ -256,7 +219,7 @@ impl WorkerArch {
     }
 }
 
-impl_pg_enum!(WorkerArch as "worker_arch" over WorkerArch);
+crate::types::diesel_macros::impl_sql_enum!(WorkerArch as "worker_arch" over WorkerArch);
 
 #[derive(
     Debug,
@@ -290,7 +253,7 @@ impl CommitPusher {
     }
 }
 
-impl_pg_enum!(CommitPusher as "commit_pusher" over CommitPusher);
+crate::types::diesel_macros::impl_sql_enum!(CommitPusher as "commit_pusher" over CommitPusher);
 
 #[derive(
     Debug,
@@ -324,7 +287,9 @@ impl WorkerCodeRule {
     }
 }
 
-impl_pg_enum!(WorkerCodeRule as "worker_code_rule" over WorkerCodeRule);
+crate::types::diesel_macros::impl_sql_enum!(
+    WorkerCodeRule as "worker_code_rule" over WorkerCodeRule
+);
 
 #[derive(
     Debug,
@@ -356,7 +321,9 @@ impl ProjectVisibility {
     }
 }
 
-impl_pg_enum!(ProjectVisibility as "project_visibility" over ProjectVisibility);
+crate::types::diesel_macros::impl_sql_enum!(
+    ProjectVisibility as "project_visibility" over ProjectVisibility
+);
 
 #[derive(
     Debug,
@@ -401,7 +368,7 @@ impl ProjectMode {
     }
 }
 
-impl_pg_enum!(ProjectMode as "project_mode" over ProjectMode);
+crate::types::diesel_macros::impl_sql_enum!(ProjectMode as "project_mode" over ProjectMode);
 
 #[derive(
     Debug,
@@ -480,7 +447,9 @@ const _: () = {
     assert!(webhook_count == RunTriggerEvent::GITHUB_WEBHOOK.len());
 };
 
-impl_pg_enum!(RunTriggerEvent as "run_trigger_event" over RunTriggerEvent);
+crate::types::diesel_macros::impl_sql_enum!(
+    RunTriggerEvent as "run_trigger_event" over RunTriggerEvent
+);
 
 #[derive(
     Debug,
@@ -515,7 +484,9 @@ impl CiScheduleSkipReason {
     }
 }
 
-impl_pg_enum!(CiScheduleSkipReason as "ci_schedule_skip_reason" over CiScheduleSkipReason);
+crate::types::diesel_macros::impl_sql_enum!(
+    CiScheduleSkipReason as "ci_schedule_skip_reason" over CiScheduleSkipReason
+);
 
 #[derive(
     Debug,
@@ -545,7 +516,7 @@ impl WebhookRole {
     }
 }
 
-impl_pg_enum!(WebhookRole as "webhook_role" over WebhookRole);
+crate::types::diesel_macros::impl_sql_enum!(WebhookRole as "webhook_role" over WebhookRole);
 
 #[derive(
     Debug,
@@ -612,7 +583,7 @@ impl RunState {
     }
 }
 
-impl_pg_enum!(RunState as "run_state" over RunState);
+crate::types::diesel_macros::impl_sql_enum!(RunState as "run_state" over RunState);
 
 #[derive(
     Debug,
@@ -648,7 +619,9 @@ impl RunCancelReason {
     }
 }
 
-impl_pg_enum!(RunCancelReason as "run_cancel_reason" over RunCancelReason);
+crate::types::diesel_macros::impl_sql_enum!(
+    RunCancelReason as "run_cancel_reason" over RunCancelReason
+);
 
 #[derive(
     Debug,
@@ -694,7 +667,7 @@ impl JobKind {
     }
 }
 
-impl_pg_enum!(JobKind as "job_kind" over JobKind);
+crate::types::diesel_macros::impl_sql_enum!(JobKind as "job_kind" over JobKind);
 
 #[derive(
     Debug,
@@ -740,7 +713,7 @@ impl JobLeaseLane {
     }
 }
 
-impl_pg_enum!(JobLeaseLane as "job_lease_lane" over JobLeaseLane);
+crate::types::diesel_macros::impl_sql_enum!(JobLeaseLane as "job_lease_lane" over JobLeaseLane);
 
 #[derive(
     Debug,
@@ -874,7 +847,7 @@ impl From<TerminalJobState> for JobState {
     }
 }
 
-impl_pg_enum!(JobState as "job_state" over JobState);
+crate::types::diesel_macros::impl_sql_enum!(JobState as "job_state" over JobState);
 
 #[derive(
     Debug,
@@ -942,7 +915,9 @@ impl FailureCause {
     }
 }
 
-impl_pg_enum!(FailureCause as "job_failure_cause" over JobFailureCause);
+crate::types::diesel_macros::impl_sql_enum!(
+    FailureCause as "job_failure_cause" over JobFailureCause
+);
 
 #[derive(
     Debug,
@@ -976,7 +951,7 @@ impl RetryKind {
     }
 }
 
-impl_pg_enum!(RetryKind as "job_retry_kind" over JobRetryKind);
+crate::types::diesel_macros::impl_sql_enum!(RetryKind as "job_retry_kind" over JobRetryKind);
 
 #[derive(
     Debug,
@@ -1010,7 +985,7 @@ impl JobLogStream {
     }
 }
 
-impl_pg_enum!(JobLogStream as "job_log_stream" over JobLogStream);
+crate::types::diesel_macros::impl_sql_enum!(JobLogStream as "job_log_stream" over JobLogStream);
 
 #[derive(
     Debug,
@@ -1054,7 +1029,7 @@ impl ArtifactKind {
     }
 }
 
-impl_pg_enum!(ArtifactKind as "artifact_kind" over ArtifactKind);
+crate::types::diesel_macros::impl_sql_enum!(ArtifactKind as "artifact_kind" over ArtifactKind);
 
 #[derive(
     Debug,
@@ -1104,7 +1079,7 @@ impl WebhookDeliveryStatus {
     }
 }
 
-impl_pg_enum!(
+crate::types::diesel_macros::impl_sql_enum!(
     WebhookDeliveryStatus as "webhook_delivery_status" over WebhookDeliveryStatus
 );
 
@@ -1142,7 +1117,9 @@ impl AnnotationStyle {
     }
 }
 
-impl_pg_enum!(AnnotationStyle as "annotation_style" over AnnotationStyle);
+crate::types::diesel_macros::impl_sql_enum!(
+    AnnotationStyle as "annotation_style" over AnnotationStyle
+);
 
 #[derive(
     Debug,
@@ -1176,7 +1153,9 @@ impl PullRequestState {
     }
 }
 
-impl_pg_enum!(PullRequestState as "pull_request_state" over PullRequestState);
+crate::types::diesel_macros::impl_sql_enum!(
+    PullRequestState as "pull_request_state" over PullRequestState
+);
 
 #[cfg(test)]
 mod tests {

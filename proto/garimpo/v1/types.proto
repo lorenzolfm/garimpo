@@ -254,6 +254,11 @@ message WorkerBudget {
   optional uint32 memory_floor_mib = 4;
 }
 
+message WorkerBudgetReservation {
+  int64 job_id = 1;
+  uint32 skips = 2;
+}
+
 message WorkerBudgetLimit {
   uint32 cores_millicores = 1;
   uint32 memory_mib = 2;
@@ -324,6 +329,7 @@ message NewJobInput {
   repeated string required_labels = 5;
   string spec_json = 6;
   optional uint32 max_attempts = 7;
+  optional bytes reuse_key = 8;
 }
 
 message Worker {
@@ -351,6 +357,8 @@ message Worker {
   WorkerCodeRule code_rule = 22;
   optional WorkerOwnerBudget owner_budget = 23;
   optional WorkerBudgetLimit budget_limit = 24;
+  optional WorkerBudgetReservation budget_reservation = 25;
+  bool fallback = 26;
 }
 
 message ProjectNames {
@@ -479,6 +487,10 @@ message Job {
   FailureCause failure_cause = 29;
   optional string failure_line = 30;
   repeated JobEarlierAttempt earlier_attempts = 31;
+  optional google.protobuf.Timestamp retry_at = 32;
+  repeated string lost_on_workers = 33;
+  bool lost_lease_terminal = 34;
+  optional int64 reused_from_run_id = 35;
 }
 
 message JobEarlierAttempt {

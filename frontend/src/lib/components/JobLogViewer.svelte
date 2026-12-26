@@ -32,7 +32,12 @@
     type LogGroup,
     type LogLine,
   } from "$lib/run-log";
-  import { streamBadgeClass, type JobView, type LogStreamName } from "$lib/runs";
+  import {
+    jobPlaceholderText,
+    streamBadgeClass,
+    type JobView,
+    type LogStreamName,
+  } from "$lib/runs";
 
   interface Props {
     runId: string;
@@ -40,6 +45,7 @@
     log: JobLog | undefined;
     connection: StreamConnection;
     pinnedPage: number | null;
+    now?: Date;
     showTimes?: boolean;
     selectedLines?: JobLineSelection | null;
     pendingScrollLine?: number | null;
@@ -54,6 +60,7 @@
     log,
     connection,
     pinnedPage,
+    now = new Date(),
     showTimes = $bindable(false),
     selectedLines = null,
     pendingScrollLine = null,
@@ -597,10 +604,7 @@
   }
 
   function placeholder(shown: JobView): string {
-    if (shown.state !== "queued") {
-      return "No output yet.";
-    }
-    return shown.waitsForDeployWorker ? "Waiting for a deploy worker…" : "Waiting for a worker…";
+    return jobPlaceholderText(shown, now);
   }
 
   function assertNeverStream(stream: never): never {

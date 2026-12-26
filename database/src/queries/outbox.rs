@@ -13,6 +13,8 @@ pub const ERROR_SIZE_MAX: usize = 1024;
 
 pub const PAYLOAD_SIZE_MAX: usize = 64 * 1024;
 
+const JSONB_VERSION_SIZE: usize = 1;
+
 pub const POLICY_TRIES_MAX: u16 = 100;
 
 pub const PAUSE_MIN: std::time::Duration = std::time::Duration::from_millis(1);
@@ -96,7 +98,7 @@ impl Kind {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     StoredKind as crate::schema::sql_types::OutboxKind, "an", "outbox_kind" {
         Expiring => "expiring",
         Lasting => "lasting",
@@ -494,6 +496,10 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for 
             diesel::deserialize::FromSql::<diesel::sql_types::Jsonb, diesel::pg::Pg>::from_sql(
                 bytes,
             )?;
+        let json_size = bytes.as_bytes().len() - JSONB_VERSION_SIZE;
+        if json_size <= PAYLOAD_SIZE_MAX {
+            return Ok(Self(value));
+        }
         Self::new(value).map_err(Into::into)
     }
 }
@@ -795,6 +801,11 @@ impl Claimed {
     #[must_use]
     pub const fn payload(&self) -> &Payload {
         &self.payload
+    }
+
+    #[must_use]
+    pub fn into_payload(self) -> Payload {
+        self.payload
     }
 
     #[must_use]
@@ -2501,27 +2512,84 @@ mod tests {
         );
     }
 
+    fn payload_from_sql(
+        bytes: &[u8],
+    ) -> diesel::deserialize::Result<crate::queries::outbox::Payload> {
+        let lookup = || std::num::NonZeroU32::MIN;
+        let value = diesel::pg::PgValue::new(bytes, &lookup);
+        <crate::queries::outbox::Payload as diesel::deserialize::FromSql<
+            diesel::sql_types::Jsonb,
+            diesel::pg::Pg,
+        >>::from_sql(value)
+    }
+
     #[test]
     fn a_payload_from_sql_refuses_values_past_64_kib() {
-        let lookup = || std::num::NonZeroU32::MIN;
-        let read = |json: &str| {
-            let mut bytes = Vec::with_capacity(1 + json.len());
-            bytes.push(1);
-            bytes.extend_from_slice(json.as_bytes());
-            let value = diesel::pg::PgValue::new(&bytes, &lookup);
-            <crate::queries::outbox::Payload as diesel::deserialize::FromSql<
-                diesel::sql_types::Jsonb,
-                diesel::pg::Pg,
-            >>::from_sql(value)
-        };
+        let read = |json: &str| payload_from_sql(format!("\u{1}{json}").as_bytes());
         let most = format!("\"{}\"", "x".repeat(65_534));
+        assert_eq!(most.len(), crate::queries::outbox::PAYLOAD_SIZE_MAX);
         assert_eq!(
             read(&most).unwrap().into_value(),
             serde_json::Value::String("x".repeat(65_534))
         );
+        let pad = "x".repeat(65_520);
+        let expanded = format!(r#"{{"a": "{pad}", "b": 1}}"#);
+        assert!(expanded.len() > crate::queries::outbox::PAYLOAD_SIZE_MAX);
+        assert_eq!(read(&expanded).unwrap().into_value(), serde_json::json!({ "a": pad, "b": 1 }));
         let past = format!("\"{}\"", "x".repeat(65_535));
         let error = read(&past).unwrap_err().to_string();
         assert_eq!(error, "a payload of 65537 bytes, past the 65536 at most");
+    }
+
+    #[test]
+    fn a_payload_from_sql_of_64_kib_is_read_though_it_would_be_written_longer() {
+        let stored = |pad: usize| format!("[12345678901234567.0, \"{}\"]", "x".repeat(pad));
+        let read = |json: &str| payload_from_sql(format!("\u{1}{json}").as_bytes());
+        let most = stored(65_511);
+        assert_eq!(most.len(), crate::queries::outbox::PAYLOAD_SIZE_MAX);
+        let value = read(&most).unwrap().into_value();
+        assert_eq!(value, serde_json::from_str::<serde_json::Value>(&most).unwrap());
+        assert_eq!(
+            crate::queries::outbox::Payload::new(value),
+            Err(crate::queries::outbox::PayloadTooLarge(65_538))
+        );
+        let error = read(&stored(65_512)).unwrap_err().to_string();
+        assert_eq!(error, "a payload of 65539 bytes, past the 65536 at most");
+    }
+
+    #[test]
+    fn a_payload_from_sql_refuses_malformed_jsonb() {
+        for bytes in [b"".as_slice(), b"\x01", b"\x00{}", b"\x02{}", b"\x01boom"] {
+            assert!(payload_from_sql(bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_claimed_message_moves_its_payload_out() {
+        let id =
+            crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
+        let payload =
+            crate::queries::outbox::Payload::new(serde_json::json!({ "k": "v" })).unwrap();
+        let tries =
+            crate::queries::outbox::Try::new(1, crate::queries::outbox::Policy::DEFAULT).unwrap();
+        let token = crate::types::Uuidv7::try_from(uuid::Uuid::new_v7(
+            uuid::Timestamp::from_unix_time(1, 0, 0, 0),
+        ))
+        .unwrap();
+        let hold = crate::queries::outbox::Hold {
+            id,
+            token,
+            tries,
+            expiry: crate::queries::outbox::Expiry::Lasting,
+        };
+        let claimed = crate::queries::outbox::Claimed {
+            id,
+            address: crate::queries::outbox::Address::new("alpha"),
+            payload: payload.clone(),
+            hold,
+        };
+        assert_eq!(claimed.payload(), &payload);
+        assert_eq!(claimed.into_payload(), payload);
     }
 
     #[test]

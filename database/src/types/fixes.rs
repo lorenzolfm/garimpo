@@ -2,7 +2,7 @@ pub const RUNNING_VERSION_DIGITS_MIN: usize = 7;
 
 const _: () = assert!(RUNNING_VERSION_DIGITS_MIN <= crate::types::commit::COMMIT_DIGITS);
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub FixWatchState as crate::schema::sql_types::FixWatchState, "fix_watch_state" {
         Waiting => "waiting",
         Watching => "watching",
@@ -10,7 +10,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub FixVerdict as crate::schema::sql_types::FixVerdict, "fix_verdict" {
         Fixed => "fixed",
         NotFixed => "not_fixed",
@@ -19,9 +19,11 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub FixStage as crate::schema::sql_types::FixStage, "fix_stage" {
         Before => "before",
+        Waiting => "waiting",
+        BeforeDeploy => "before_deploy",
         Soon => "soon",
         Hour => "hour",
         Last => "last",
@@ -29,7 +31,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub FixReadOutcome as crate::schema::sql_types::FixReadOutcome, "fix_read_outcome" {
         Found => "found",
         Quiet => "quiet",
@@ -37,7 +39,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub FixEventKind as crate::schema::sql_types::FixEventKind, "fix_event_kind" {
         Merged => "merged",
         Deployed => "deployed",
@@ -52,14 +54,14 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub MetricGoal as crate::schema::sql_types::MetricGoal, "metric_goal" {
         Lower => "lower",
         Higher => "higher",
     }
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     RunningVersion as "running_version" over RunningVersion,
     check: check_running_version
 );

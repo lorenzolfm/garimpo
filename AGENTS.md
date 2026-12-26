@@ -224,6 +224,10 @@ is broken.
   check the day itself, as `scripts/weekly.sh` does.
 - `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need
   the one deploy worker, so on a push each deploy would wait for it.
+- `GARIMPO_PREPARE` in the `deploy` step is what the deploy worker builds
+  [while the checks run](docs/design/012-prepare-commands.md), without the step's secrets. It must
+  end in ` .#deploy`, which `nix/deploy-gates.nix` checks. Whatever the deploy builds outside that
+  closure, it builds after the checks.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of

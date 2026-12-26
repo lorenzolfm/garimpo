@@ -32,6 +32,7 @@ pub mod insights;
 pub mod integrations;
 pub mod junit;
 pub mod loops;
+pub mod machine_minutes;
 pub mod mcp;
 pub mod mcp_tokens;
 pub mod metrics;

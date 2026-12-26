@@ -443,6 +443,12 @@ describe("run detail master-detail SSR layout", () => {
     assert.doesNotMatch(replaced, /Skipped/);
     assert.match(replaced, /aria-label="deploy, Replaced, wait /);
 
+    const reused = page([{ ...build, workerId: null, reusedFromRunId: "4823" }]);
+    assert.match(reused, /href="\/runs\/4823"/);
+    assert.match(reused, /Reused from run #4823, which passed on the same tree/);
+    assert.match(reused, /· reused from #4823/);
+    assert.match(reused, /tracking-tight">Reused<\/span>/);
+
     const queued = page([build, { ...deploy, waitsForDeployWorker: false }]);
     assert.doesNotMatch(queued, /deploy worker/);
     assert.match(queued, /Waiting for a worker…/);

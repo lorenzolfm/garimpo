@@ -842,6 +842,7 @@ impl PushServer {
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                reuse_key: None,
             }],
         };
 
@@ -959,8 +960,17 @@ impl PushServer {
             .expect("worker did not stop after upload")
             .unwrap()
             .unwrap();
+        self.revoke("test-worker").await;
 
         job_id
+    }
+
+    async fn revoke(&mut self, stopped_worker: &str) {
+        let request = crate::proto::ListWorkersRequest { limit: None };
+        let listed = self.control.list_workers(request).await.unwrap().into_inner();
+        let worker = listed.workers.iter().find(|worker| worker.name == stopped_worker).unwrap();
+        let request = crate::proto::RevokeWorkerRequest { worker_id: worker.id };
+        self.control.revoke_worker(request).await.unwrap();
     }
 
     async fn built(&self) -> String {
@@ -1266,6 +1276,7 @@ impl PushServer {
         let state = tokio::time::timeout(crate::WAIT_MAX, ended).await.unwrap();
         shutdown.cancel();
         tokio::time::timeout(crate::WAIT_MAX, handle).await.unwrap().unwrap().unwrap();
+        self.revoke(worker).await;
         (state, job_log(&self.client, job).await)
     }
 }

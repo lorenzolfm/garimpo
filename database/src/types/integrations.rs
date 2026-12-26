@@ -1,7 +1,7 @@
 pub const INTEGRATION_REQUEST_BYTES_MAX: usize = 4_096;
 pub const DATABASE_COLUMN_NAME_BYTES_MAX: usize = 63;
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub IntegrationKind as crate::schema::sql_types::IntegrationKind, "an", "integration_kind" {
         Postgres => "postgres",
         Github => "github",
@@ -10,7 +10,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub IntegrationReadOutcome as crate::schema::sql_types::IntegrationReadOutcome,
     "an", "integration_read_outcome" {
         Answered => "answered",
@@ -19,7 +19,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     IntegrationRequest as "integration_request" over IntegrationRequest,
     check: check_integration_request
 );
@@ -34,7 +34,7 @@ fn check_integration_request(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     DatabaseColumnName as "database_column_name" over DatabaseColumnName,
     check: check_database_column_name
 );

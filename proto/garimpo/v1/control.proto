@@ -99,6 +99,7 @@ message UpdateWorkerRequest {
   optional WorkerBudget budget = 7;
   bool clear_budget = 8;
   optional WorkerCodeRule code_rule = 9;
+  optional bool fallback = 10;
 }
 
 message UpdateWorkerResponse {

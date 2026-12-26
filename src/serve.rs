@@ -298,6 +298,9 @@ mod mcp_tests;
 #[cfg(test)]
 mod one_problem_tests;
 #[cfg(test)]
+#[cfg(target_os = "linux")]
+mod prepare_tests;
+#[cfg(test)]
 mod rest_tests;
 #[cfg(test)]
 mod reviews_tests;

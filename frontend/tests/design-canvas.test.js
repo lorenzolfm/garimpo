@@ -184,6 +184,49 @@ describe("camera", () => {
   it("moves a frame as far as the pointer moved on the canvas", () => {
     assert.deepEqual(lib.moveBy({ x: 5, y: 5 }, { x: 10, y: -10 }, 0.5), { x: 25, y: -15 });
   });
+
+  it("pinches around the touch midpoint, pans with it, and stays within zoom limits", () => {
+    const camera = { x: 20, y: 40, scale: 0.5 };
+    const origin = { x: 10, y: 15 };
+    const prev = /** @type {const} */ ([
+      { x: 110, y: 115 },
+      { x: 210, y: 115 },
+    ]);
+    const spread = /** @type {const} */ ([
+      { x: 60, y: 115 },
+      { x: 260, y: 115 },
+    ]);
+    const zoomed = lib.pinchCamera(camera, prev, spread, origin);
+    assert.equal(zoomed.scale, 1);
+    const localMid = { x: 150, y: 100 };
+    assert.equal((localMid.x - camera.x) / camera.scale, (localMid.x - zoomed.x) / zoomed.scale);
+    assert.equal((localMid.y - camera.y) / camera.scale, (localMid.y - zoomed.y) / zoomed.scale);
+
+    const shifted = /** @type {const} */ ([
+      { x: 140, y: 135 },
+      { x: 240, y: 135 },
+    ]);
+    const panned = lib.pinchCamera(camera, prev, shifted, origin);
+    assert.deepEqual(panned, { x: 50, y: 60, scale: 0.5 });
+
+    const huge = /** @type {const} */ ([
+      { x: 0, y: 115 },
+      { x: 100_000, y: 115 },
+    ]);
+    assert.equal(lib.pinchCamera(camera, prev, huge, origin).scale, lib.SCALE_MAX);
+
+    const tiny = /** @type {const} */ ([
+      { x: 160, y: 115 },
+      { x: 160.01, y: 115 },
+    ]);
+    assert.equal(lib.pinchCamera(camera, prev, tiny, origin).scale, lib.SCALE_MIN);
+
+    const collapsed = /** @type {const} */ ([
+      { x: 160, y: 115 },
+      { x: 160, y: 115 },
+    ]);
+    assert.deepEqual(lib.pinchCamera(camera, collapsed, spread, origin), camera);
+  });
 });
 
 describe("marked regions", () => {
@@ -227,6 +270,20 @@ describe("versions", () => {
     assert.equal(lib.pickable(design(versions), 0)?.publicId, "a1");
     versions[1].accessible = false;
     assert.equal(lib.pickable(design(versions), 1), null);
+  });
+
+  it("starts the version picked for an option, and keeps the picks of the others", () => {
+    const { versions } = three();
+    const starts = (
+      /** @type {number} */ option,
+      /** @type {import("../src/lib/design-canvas").PickedVersions} */ picks,
+    ) => lib.versionToStart(design(versions), option, picks)?.publicId;
+    assert.equal(starts(0, {}), "a2");
+    assert.equal(starts(0, { 0: "a1" }), "a1");
+    assert.equal(starts(0, { 0: "a1", 1: "b1" }), "a1");
+    assert.equal(starts(1, { 0: "a1" }), "b1");
+    assert.equal(starts(1, { 1: "a1" }), "b1");
+    assert.equal(starts(0, { 0: "gone" }), "a2");
   });
 
   it("says why a revision can't start", () => {
