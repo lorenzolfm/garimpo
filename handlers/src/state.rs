@@ -7,6 +7,7 @@ pub struct AppState {
     pub run_watch: features::watch::Hub<features::ci_watch::RunWatch>,
     pub job_logs_watch: features::watch::Hub<features::ci_watch::JobLogsWatch>,
     pub test_timings: features::nextest::Reports,
+    pub job_logs: features::job_logs::JobLogs,
     pub clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>>,
     pub accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>>,
     pub repo_file_fetcher: Option<std::sync::Arc<dyn features::github::RepoFileFetcher>>,

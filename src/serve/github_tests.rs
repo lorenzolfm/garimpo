@@ -667,6 +667,7 @@ impl WalkingHarness {
             run_watch,
             job_logs_watch,
             test_timings: features::nextest::Reports::new(public_db.pool()),
+            job_logs: features::job_logs::new().0,
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             repo_file_fetcher: Some(fetcher),

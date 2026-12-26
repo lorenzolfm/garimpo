@@ -544,29 +544,37 @@ function postAction(path, body) {
 }
 
 describe("schedule pure logic", () => {
-  it("maps every slot status and crash flag to the six display states", () => {
+  it("maps every slot status and crash flag to a display state", () => {
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "scheduled", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "scheduled", hasCrashedJob: false, runState: null }),
       "booked",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "active", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "active", hasCrashedJob: false, runState: "running" }),
       "running",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "completed", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({
+        status: "completed",
+        hasCrashedJob: false,
+        runState: "succeeded",
+      }),
       "done",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "completed", hasCrashedJob: true }),
+      scheduleLib.slotDisplayState({
+        status: "completed",
+        hasCrashedJob: true,
+        runState: "failed",
+      }),
       "crashed",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "missed", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "missed", hasCrashedJob: false, runState: null }),
       "missed",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "cancelled", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "cancelled", hasCrashedJob: false, runState: null }),
       "cancelled",
     );
   });
@@ -630,6 +638,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -651,6 +660,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -691,6 +701,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -769,8 +780,9 @@ describe("schedule pure logic", () => {
         status: /** @type {"completed"} */ ("completed"),
         runId: "10",
         runPublicId: null,
-        runState: "succeeded",
+        runState: /** @type {"succeeded"} */ ("succeeded"),
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -792,6 +804,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -842,8 +855,9 @@ describe("schedule pure logic", () => {
         status: /** @type {"completed"} */ ("completed"),
         runId: "10",
         runPublicId: RUN_PUBLIC_ID,
-        runState: "succeeded",
+        runState: /** @type {"succeeded"} */ ("succeeded"),
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -1246,6 +1260,7 @@ describe("schedule pure logic", () => {
       runPublicId: null,
       runState: null,
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: null,
       updatedAt: null,
       shardIndex: null,
@@ -1368,6 +1383,7 @@ describe("schedule SSR and accessibility", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -1703,6 +1719,7 @@ describe("schedule SSR and accessibility", () => {
             runPublicId: null,
             runState: null,
             hasCrashedJob: false,
+            failureReason: null,
             createdAt: null,
             updatedAt: null,
           },
@@ -1740,6 +1757,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: RUN_PUBLIC_ID,
       runState: "running",
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: "2026-12-16T10:00:00.000Z",
       updatedAt: "2026-12-16T10:00:00.000Z",
       shardIndex: null,
@@ -1850,6 +1868,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: RUN_PUBLIC_ID,
       runState: "running",
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: "2026-12-16T10:00:00.000Z",
       updatedAt: "2026-12-16T10:00:00.000Z",
       shardIndex: 3,
@@ -2068,6 +2087,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: RUN_PUBLIC_ID,
       runState: "succeeded",
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: null,
       updatedAt: null,
       shardIndex: null,
@@ -2157,6 +2177,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: null,
       runState: null,
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: null,
       updatedAt: null,
       shardIndex: 1,
@@ -2300,6 +2321,7 @@ describe("schedule SSR and accessibility", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -2981,6 +3003,38 @@ describe("schedule end-to-end HTTP flow", () => {
         }),
       /failure_reason on state/,
     );
+  });
+
+  it("shows a failed slot with the reason of its own run on the schedule page", async () => {
+    const endsAt = new Date(Date.now() - 3_600_000);
+    const reason = "batch admission denied: 4 CPU exceeds the 1 CPU quota of homelab-1";
+    mockSlots = [
+      {
+        publicId: SLOT_ID,
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        kind: 1,
+        capacityUnit: "homelab-1",
+        startsAt: protoTs(new Date(endsAt.getTime() - 3_600_000)),
+        endsAt: protoTs(endsAt),
+        status: 3,
+        runId: 405n,
+        runPublicId: RUN_PUBLIC_ID,
+        runState: 4,
+        hasCrashedJob: false,
+        createdAt: protoTs(endsAt),
+        updatedAt: protoTs(endsAt),
+        failureReason: reason,
+      },
+    ];
+    const res = await fetch(`${origin}/schedule?slot=${SLOT_ID}`, {
+      headers: { cookie: COOKIE },
+    });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /role="alert"[^>]*>[^]*?Run failed/);
+    assert.ok(html.includes(`>${reason}</p>`));
+    assert.match(html, /bg-status-error-dot[^>]*><\/span>\s*failed/);
   });
 
   it("renders declarative CI schedules table, badges, filter, and run links", async () => {

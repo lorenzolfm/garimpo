@@ -127,6 +127,7 @@ function makeSlot(overrides = {}) {
     runPublicId: null,
     runState: null,
     hasCrashedJob: false,
+    failureReason: null,
     createdAt: NOW_ISO,
     updatedAt: NOW_ISO,
     shardIndex: null,

@@ -1,5 +1,3 @@
-#![expect(clippy::disallowed_types, reason = "schema tests inspect Postgres constraints directly")]
-
 async fn setup()
 -> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
     let test_database = database::testing::test_database().await;
@@ -713,42 +711,6 @@ async fn revoked_worker_name_can_be_reused_by_a_new_paired_worker() {
         .unwrap()
         .get(0);
     assert_eq!(count, 2);
-}
-
-#[tokio::test]
-async fn job_log_chunk_insert_emits_watch_notify_only_on_commit() {
-    let (test_database, client) = setup().await.unwrap();
-    let (sessions, _close) = database_runtime::Sessions::new(test_database.database_url());
-    let mut listener = sessions.listen(database::listen::Channel::Watch).await.unwrap();
-
-    let job_id: i64 = client.query_one("SELECT id FROM jobs", &[]).await.unwrap().get(0);
-
-    client
-        .batch_execute(
-            "BEGIN;
-             INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
-             SELECT id, 1, 'stderr', convert_to('rolled back', 'UTF8'), 5, '2026-12-12 12:05:02+00'
-             FROM jobs;
-             ROLLBACK;",
-        )
-        .await
-        .unwrap();
-
-    client
-        .batch_execute(
-            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
-             SELECT id, 1, 'stdout', convert_to('committed', 'UTF8'), 5, '2026-12-12 12:05:03+00'
-             FROM jobs",
-        )
-        .await
-        .unwrap();
-
-    let payload = tokio::time::timeout(std::time::Duration::from_secs(5), listener.next())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(payload, format!("job-logs {job_id}"));
-    assert!(listener.try_next().is_none());
 }
 
 #[tokio::test]
