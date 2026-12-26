@@ -119,6 +119,9 @@ The HTML comes from an agent that has seen a page which others may write to, so 
   Scripts can't run even if a check missed one, and the frame has its own origin.
 - The runner draws it under the same policy, with scripts off, in a browser that can't reach any
   address. A redirect in the page would otherwise carry data out before garimpo refuses it.
+- The runner opens the live page in a browser that reaches only
+  [public `https://` addresses](../analyst.md#pages-need-a-browser), so the page can't use the
+  runner to read a private network.
 - Screens are served as `image/webp` with `nosniff`, to signed-in users only.
 - In the issue, the HTML and CSS are in fenced blocks, and a `@name` in the agent's words or in what
   was found on the page notifies nobody.
@@ -132,12 +135,13 @@ per option, with its versions below each other.
 
 | To | Do |
 | --- | --- |
-| Pan | Drag the background, or scroll |
-| Zoom | Ctrl or ⌘ and scroll, the buttons, or `+`, `-` and `0` on a frame's title |
+| Pan | Drag the background. Scrolling moves the page |
+| Zoom | Ctrl or ⌘ and scroll, two fingers, the buttons, or `+`, `-` and `0` on a frame's title |
+| Show a frame | Its button above the canvas. Focusing an option below also shows its version |
 | Arrange | Drag a frame, or use the arrow keys on its title. Shift moves further |
 | Comment | Choose **Comment** and drag over a part of a screen. The form beside the canvas comments on a whole screen |
 | Compare | Choose another frame in **Compare with**. The two are put side by side |
-| Pick | **Pick this version**, beside the canvas |
+| Pick | **Pick this version**, beside the canvas. Each option keeps the version picked for it |
 
 The arrangement is kept in the browser, for each suggestion, because it is one person's view.
 **Tidy up** forgets it.

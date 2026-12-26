@@ -133,8 +133,11 @@ closure.
 ### Publication and cleanup
 
 An enabled project grants uploads on pushes to its default branch and any explicitly
-listed `cache_push_branches`. Tags, pull requests, batch jobs and local runs cannot
-publish. Once a command succeeds, the worker discovers Nix outputs, queries the cache
+listed `cache_push_branches`. Pull requests, tags, manual and scheduled runs, batch jobs,
+[steps with secrets](#steps-with-secrets) and local runs cannot publish. They add nothing to
+the cache, so they never fill it up. What they download counts as used and stays longer.
+
+Once a command succeeds, the worker discovers Nix outputs, queries the cache
 for missing closure paths, and streams only those NARs over gRPC while renewing its
 lease. Garimpo [checks the lease](security-policy.md#garimpo-cache-uploads) and
 publishes staged paths in the successful job completion transaction. An upload
@@ -148,6 +151,11 @@ be between zero and one byte below the maximum. Identical NARs count once across
 caches. A live download holds a shared file lock until its response body drops.
 Cleanup can stop advertising that NAR immediately. The orphan sweep unlinks the
 file once the lock is free.
+
+To see what fills the cache, look for `finished pushing trusted build outputs` in the logs of
+all workers. Each line has the `project`, the `run_id` and `bytes_uploaded`. An upload that
+fails partway logs `pushing build outputs to garimpo cache failed` instead, without a size.
+The paths it sent before that are still published if the job completes.
 
 Active uploads and each project's newest successful default-branch cache closure
 are protected, even if all paths were cache hits. Rerunning a job keeps the previous
@@ -347,7 +355,8 @@ other worker can. To send these retries to a reliable machine, mark that worker 
 garimpo admin worker update --machine homelab-2 --fallback
 ```
 
-Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
+Clear the flag with `--no-fallback`, or change it on the Machines page: Edit, then **Fallback
+worker**. A CI job requeued after a lost lease goes only to a
 fallback worker that matches its architecture, labels, capabilities, and code rule while such a
 worker is online, not paused, and accepting work. After another infrastructure failure, that holds
 for the same 5 minutes. If no matching fallback worker is online and accepting work, any matching
@@ -602,6 +611,41 @@ deploy step whatever it must be able to trust.
 Upgrade the server before you start its first deploy worker, because an older server sends that worker
 any job. Steps with secrets wait until the deploy worker is online.
 
+### Prepare a deploy while the checks run
+
+A deploy worker is idle until the checks of a push pass. Name a prepare command to use that time:
+
+```toml
+[[steps]]
+name = "deploy"
+secrets = ["DEPLOY_TOKEN"]
+command = ["nix", "run", ".#deploy"]
+env = { GARIMPO_PREPARE = "nix build --no-link --print-build-logs .#deploy" }
+```
+
+For a push to the default branch, the deploy worker runs it once the evaluation has planned the
+run's steps. The step finds the result in the worker's Nix store. The command should only build,
+because the checks may still fail.
+
+- It is split at spaces and runs without a shell, so quotes, `$`, `|` and similar characters make
+  `ci.toml` invalid. So does `GARIMPO_PREPARE` on a step without secrets.
+- It has the step's `env`, `sandbox` and `timeout_secs`, but no secrets and no artifacts.
+- A ready deploy goes first. If it is another one, the worker stops the command and starts it again
+  after that deploy. If it is the command's own deploy, the worker lets the command finish.
+- The worker stops the command if a check fails, the run is cancelled, a newer commit replaces the
+  step, or you pause or drain the worker.
+- If the command fails, the run goes on and the step builds everything itself.
+
+The step's log starts with the last 256 KiB of the command's output and a line that says how it
+went. While the command runs, only the deploy worker's own log shows it.
+
+A prepare command runs code from the default branch before its checks pass. Read [what that
+means](security-policy.md#prepare-commands) first. The design is in
+[012-prepare-commands.md](design/012-prepare-commands.md).
+
+Upgrade the server, the deploy worker and the workers that evaluate, in any order. Until all three
+are new, the command doesn't run.
+
 ### Flake inputs of a deploy
 
 A deploy doesn't need github.com for the flake inputs that CI already fetched for the same commit:
@@ -643,6 +687,8 @@ each step runs as the worker's user. The worker keeps them apart in time:
 - A step with secrets runs alone. Its job fetches the commit, then waits for the worker's other
   jobs to end. The worker leases nothing new until that job is over. A batch job in a Kubernetes
   pod doesn't count, because it runs outside the worker's container.
+- A [prepare command](#prepare-a-deploy-while-the-checks-run) also runs alone, and all of this list
+  applies to it. It ends before the job of a step with secrets fetches anything.
 - Before the step, the worker kills every process that earlier jobs left. This also ends the
   `nix-store` sessions that hold temporary GC roots. If garbage collection then removes a
   derivation, its build starts from the checkout instead.
@@ -736,12 +782,13 @@ To switch immediately back to fixed slots without a release or restart (keeping 
 garimpo admin worker update --machine homelab-2 --fixed-slots
 ```
 
-The `/machines` page also shows each worker's configured budget and provides a one-click **Fixed
-slots** rollback control. For freshly paired workers, `garimpo-worker run` accepts
-`--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs` (default `8`, max `32`),
-and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
-active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
-deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
+The `/machines` page also shows each worker's configured budget. Its **Edit** form switches between
+fixed slots and budget leasing, changes the budget, and clears it. For freshly paired workers,
+`garimpo-worker run` accepts `--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs`
+(default `8`, max `32`), and `--budget-memory-floor-mib` (default `2048`). In budget mode, the
+server adjusts the worker's active build-lane concurrency via `HeartbeatResponse` and passes
+per-build `--cores` in each lease; deploy workers, older workers, and workers with stale or unknown
+headroom stay on fixed slots.
 
 ### Size a budget for a shared node
 

@@ -239,6 +239,8 @@ before(async () => {
             finishedAt: { seconds: 1_700_086_400n, nanos: 0 },
             updatedAt: { seconds: 1_700_086_400n, nanos: 0 },
             publicId: jobPublicId,
+            lostOnWorkers: [],
+            lostLeaseTerminal: false,
           },
         ],
       };

@@ -528,6 +528,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
         required_labels: Vec::new(),
         spec_json: "{}".to_owned(),
         max_attempts: Some(max_attempts),
+        reuse_key: None,
     };
 
     control

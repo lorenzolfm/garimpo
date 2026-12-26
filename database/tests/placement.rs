@@ -48,6 +48,7 @@ fn job(
         required_labels: database::types::ci::Labels::parse(labels)?,
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({}))?,
         max_attempts: database::types::ci::MaxAttempts::try_new(1)?,
+        reuse_key: None,
     })
 }
 
@@ -507,7 +508,18 @@ impl Fleet {
         size: (u32, u32),
         seconds: u64,
     ) -> TestResult {
-        let run = self.run(seed, vec![build(name)?]).await?;
+        self.succeeded_with(worker, seed, build(name)?, size, seconds).await
+    }
+
+    async fn succeeded_with(
+        &self,
+        worker: database::types::WorkerId,
+        seed: u32,
+        job: database::queries::ci_runs::NewJobSpec,
+        size: (u32, u32),
+        seconds: u64,
+    ) -> TestResult {
+        let run = self.run(seed, vec![job]).await?;
         let found = self
             .pool
             .read(async |connection| database::queries::ci_runs::get_run(connection, run).await)
@@ -795,6 +807,40 @@ async fn a_tie_goes_to_the_fallback_worker() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_lost_lease_explains_a_wait_only_when_nothing_more_specific_does() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let only = fleet.pair_any("only").await?;
+    fleet.heartbeat(only, Some(free(60, 32))).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    assert!(fleet.ask(only).await?.is_some());
+    fleet.advance(61);
+    let batch = std::num::NonZeroU16::new(8).ok_or("eight leases")?;
+    fleet
+        .pool
+        .write(async |connection| {
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+        })
+        .await?;
+
+    fleet.heartbeat(only, Some(free(60, 32))).await?;
+    let lost = "lost lease on only — requeued 1/2, preferring fallback worker";
+    assert_eq!(fleet.waits(run).await?, [Some(lost.to_owned())]);
+
+    fleet
+        .update(
+            only,
+            database::queries::ci_workers::WorkerUpdate {
+                code_rule: Some(database::types::ci::CodeRule::PersonPushed),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let refused = "only does not accept this commit: garimpo did not see who pushed it";
+    assert_eq!(fleet.waits(run).await?, [Some(refused.to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_lost_lease_goes_to_the_fallback_unless_it_refuses_the_commit() -> TestResult {
     let fleet = Fleet::new().await?;
     let emptier = fleet.pair_any("emptier").await?;
@@ -881,6 +927,52 @@ async fn a_worker_that_just_leased_counts_as_fuller_before_its_next_heartbeat() 
 }
 
 #[tokio::test]
+async fn the_worker_that_already_built_a_derivation_gets_it_again() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let builder = fleet.pair_any("builder").await?;
+    let empty = fleet.pair_any("empty").await?;
+    let same = |seed: u8| -> Result<_, Box<dyn std::error::Error>> {
+        let reuse_key = Some(database::types::Sha256Digest::from([seed; 32]));
+        Ok(database::queries::ci_runs::NewJobSpec { reuse_key, ..build("test")? })
+    };
+    fleet.succeeded_with(builder, 90, same(1)?, (2, 2), 1).await?;
+    fleet.heartbeat(builder, Some(free(18, 18))).await?;
+    fleet.heartbeat(empty, Some(free(60, 60))).await?;
+
+    fleet.run(1, vec![same(1)?]).await?;
+    assert_eq!(fleet.ask(empty).await?, None);
+    let (_, placement) = fleet.ask(builder).await?.ok_or("the builder wins")?;
+    assert_eq!(
+        placement,
+        "already built it, with 10.0 job slots; next is empty with 29.0 job slots"
+    );
+
+    fleet.run(2, vec![same(2)?]).await?;
+    assert_eq!(fleet.ask(builder).await?, None);
+    assert!(fleet.ask(empty).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_builder_with_unknown_headroom_does_not_hide_a_better_worker() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let builder = fleet.pair_any("builder").await?;
+    let small = fleet.pair_any("small").await?;
+    let large = fleet.pair_any("large").await?;
+    let reuse_key = Some(database::types::Sha256Digest::from([1; 32]));
+    let same = database::queries::ci_runs::NewJobSpec { reuse_key, ..build("test")? };
+    fleet.succeeded_with(builder, 90, same.clone(), (2, 2), 1).await?;
+    fleet.heartbeat(builder, None).await?;
+    fleet.heartbeat(small, Some(free(18, 18))).await?;
+    fleet.heartbeat(large, Some(free(60, 60))).await?;
+
+    fleet.run(1, vec![same]).await?;
+    assert_eq!(fleet.ask(small).await?, None, "the large worker is known to have more room");
+    assert!(fleet.ask(large).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_evaluation_cannot_drop_the_labels_that_its_project_requires() -> TestResult {
     let fleet = Fleet::new().await?;
     let worker = fleet.pair_any("homelab-2").await?;
@@ -912,6 +1004,7 @@ async fn an_evaluation_cannot_drop_the_labels_that_its_project_requires() -> Tes
                 worker,
                 eval.job.id,
                 eval.lease_id,
+                None,
                 &reported,
             )
             .await

@@ -5,7 +5,6 @@
     CHECK_SOURCES,
     CHECK_TITLE_MAX_LENGTH,
     COMPARISONS,
-    beforeText,
     durationText,
     limitText,
     roleText,
@@ -13,6 +12,7 @@
     type PlanView,
     type ProposalView,
   } from "$lib/fix-check";
+  import { formatPoint } from "$lib/loops";
   import NumberField from "./NumberField.svelte";
 
   interface Props {
@@ -102,9 +102,7 @@
               <p class="text-sm text-fg-secondary">
                 {roleText(check)}
                 {limitText(current ?? check)}, over {durationText(check.windowMinutes)}. Before:
-                {check.before === null
-                  ? "read when you press Start"
-                  : beforeText({ check, before: null, readings: [], verdict: null })}.
+                {check.before === null ? "read when you press Start" : formatPoint(check.before)}.
               </p>
             </div>
             {#if isEditing}

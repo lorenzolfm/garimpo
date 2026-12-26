@@ -5,7 +5,7 @@ pub const DELIVERY_ERROR_LEN_MAX: usize = 256;
 pub const DELIVERY_HTTP_STATUS_MIN: i16 = 100;
 pub const DELIVERY_HTTP_STATUS_MAX: i16 = 999;
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub NotificationChannelKind as crate::schema::sql_types::NotificationChannelKind,
         "notification_channel_kind"
     {
@@ -14,7 +14,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub NotificationDeliveryStatus as crate::schema::sql_types::NotificationDeliveryStatus,
         "notification_delivery_status"
     {

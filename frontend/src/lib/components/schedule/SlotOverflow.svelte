@@ -1,0 +1,161 @@
+<script lang="ts">
+  import { Button, StatusBadge } from "$lib/components/ui";
+  import {
+    SLOT_STATE_VISUALS,
+    batchKindLabel,
+    formatDayHeader,
+    formatShardLabel,
+    formatSlotTimeRange,
+  } from "$lib/schedule";
+  import { segmentAriaLabel, type OverflowGroup } from "$lib/week-calendar";
+
+  interface Props {
+    group: OverflowGroup;
+    dateKey: string;
+    browserTimeZone: string;
+    selectedSlotId: string | null;
+    slotHref: (slotPublicId: string) => string;
+    onSelectSlot?: (trigger: HTMLElement) => void;
+    topPx: number;
+    opens: "up" | "down";
+    align: "left" | "right";
+  }
+
+  let {
+    group,
+    dateKey,
+    browserTimeZone,
+    selectedSlotId,
+    slotHref,
+    onSelectSlot,
+    topPx,
+    opens,
+    align,
+  }: Props = $props();
+
+  let open = $state(false);
+  let root = $state<HTMLDivElement | undefined>(undefined);
+  let trigger = $state<HTMLButtonElement | undefined>(undefined);
+
+  const header = $derived(formatDayHeader(dateKey));
+  const popoverId = $derived(`${group.id}-popover`);
+  const slotNoun = $derived(group.hiddenCount === 1 ? "slot" : "slots");
+
+  function closeAndRestoreFocus() {
+    open = false;
+    trigger?.focus();
+  }
+
+  function selectSlot() {
+    open = false;
+    if (trigger) {
+      onSelectSlot?.(trigger);
+    }
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (open && event.key === "Escape") {
+      event.preventDefault();
+      closeAndRestoreFocus();
+    }
+  }
+
+  function handleWindowClick(event: MouseEvent) {
+    const isInside = event.target instanceof Node && root?.contains(event.target);
+    if (open && !isInside) {
+      open = false;
+    }
+  }
+</script>
+
+<svelte:window onkeydown={handleWindowKeydown} onclick={handleWindowClick} />
+
+<div
+  bind:this={root}
+  class={["absolute right-1", open ? "z-40" : "z-30"]}
+  style={`top: ${topPx.toFixed(1)}px;`}
+>
+  <Button
+    bind:element={trigger}
+    variant="plain"
+    aria-expanded={open}
+    aria-controls={popoverId}
+    aria-haspopup="dialog"
+    aria-label={`+${group.hiddenCount} more overlapping ${slotNoun} on ${header.fullLabel}`}
+    onclick={() => (open = !open)}
+    class="rounded-control border border-border-default bg-surface-elevated px-2 py-0.5 font-mono
+           text-[11px] font-medium text-fg-primary shadow-sm hover:border-border-strong"
+  >
+    +{group.hiddenCount} more
+  </Button>
+
+  {#if open}
+    <div
+      id={popoverId}
+      role="dialog"
+      aria-label={`Overlapping slots on ${header.fullLabel}`}
+      class={[
+        "absolute w-72 rounded-lg border border-border-strong bg-surface-elevated p-2.5 shadow-lg",
+        opens === "up" ? "bottom-full mb-1.5" : "top-full mt-1.5",
+        align === "right" ? "right-0" : "left-0",
+      ]}
+    >
+      <div
+        class="mb-2 flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5"
+      >
+        <span class="text-xs font-semibold text-fg-primary">
+          Overlapping slots · {header.weekdayShort}
+          {header.monthDay}
+        </span>
+        <Button
+          variant="plain"
+          aria-label="Close overlapping slots"
+          onclick={closeAndRestoreFocus}
+          class="rounded px-1.5 py-0.5 text-xs text-fg-secondary hover:text-fg-primary"
+        >
+          Close
+        </Button>
+      </div>
+      <ul class="space-y-1.5">
+        {#each group.segments as segment (segment.slot.publicId)}
+          {@const slot = segment.slot}
+          {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+          {@const shardLabel = formatShardLabel(slot.shardIndex, slot.shardCount)}
+          {@const selected = selectedSlotId === slot.publicId}
+          <li>
+            <a
+              href={slotHref(slot.publicId)}
+              data-sveltekit-reset="false"
+              aria-current={selected ? "true" : undefined}
+              aria-label={segmentAriaLabel(segment, browserTimeZone)}
+              onclick={selectSlot}
+              class={[
+                "block rounded-md border border-border-default bg-surface p-2",
+                "transition-colors hover:border-border-strong",
+                selected && "ring-2 ring-accent",
+              ]}
+            >
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <span class="truncate text-xs font-semibold text-fg-primary">
+                  {slot.projectSlug}
+                </span>
+                <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+              </div>
+              <div
+                class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11px]
+                       text-fg-secondary"
+              >
+                <span>{batchKindLabel(slot.kind)}</span>
+                <span>·</span>
+                <span>{formatSlotTimeRange(slot.startsAt, slot.endsAt, browserTimeZone)}</span>
+                {#if shardLabel}
+                  <StatusBadge tone="neutral" label={shardLabel} size="sm" live={false} />
+                {/if}
+              </div>
+            </a>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+</div>

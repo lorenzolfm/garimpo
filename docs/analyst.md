@@ -201,8 +201,18 @@ garimpo-analyst run … --browser-binary google-chrome --axe-script "$axe/axe.mi
 The runner drives the browser, and the agent never does: it only sees the screenshots. Each capture
 starts the browser headless, with a new profile that is deleted after it and a `HOME` of its own, so
 it has none of your cookies, logins or extensions. The two talk over pipes, so no debugging port is
-open. The browser keeps its own sandbox. It runs with your network, so it can open what the
-machine can: give a loop only pages that you would open yourself.
+open. The browser keeps its own sandbox.
+
+It opens only public `https://` addresses. All it asks for goes through a proxy inside the runner,
+which looks each name up, refuses it if any of its addresses is private, and connects to the address
+that it checked. So a page, a redirect or a script can't reach your machine, your LAN, your tailnet
+or a cloud's metadata. This also means:
+
+- A staging site on a private address, such as a tailnet name, can't be opened.
+- A redirect through plain `http://` fails, even when it ends at an `https://` page.
+- A host of yours with a public address isn't protected, even if only your network can reach it.
+
+The log names the first private addresses that each visit was refused.
 
 `garimpo admin analyst list` shows the runners. `garimpo admin analyst revoke --name desktop` cuts one
 off.

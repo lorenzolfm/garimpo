@@ -1026,6 +1026,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) failure_cause: Option<String>,
     pub(crate) failure_line: Option<String>,
     pub(crate) earlier_attempts: Vec<McpJobEarlierAttemptOutput>,
+    pub(crate) reused_from_run_id: Option<i64>,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -2251,8 +2252,14 @@ async fn execute_json(
                                     .into_iter()
                                     .map(map_earlier_attempt)
                                     .collect(),
+                                reused_from_run_id: item.job.reused_from_run_id.map(|id| *id),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
+                                    .or_else(|| {
+                                        item.job
+                                            .reused_from_run_id
+                                            .map(database::queries::ci_runs::describe_reuse)
+                                    })
                                     .or_else(|| {
                                         item.job
                                             .summary_markdown

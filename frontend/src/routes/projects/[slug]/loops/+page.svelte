@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { tick } from "svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import LoopForm from "$lib/components/loops/LoopForm.svelte";
   import {
@@ -15,6 +16,7 @@
   } from "$lib/components/ui";
   import { analysisStateBadge } from "$lib/analyses";
   import {
+    ALL_TEMPLATES,
     CONTEXT_BODY_MAX_LENGTH,
     CONTEXT_KINDS,
     LOOP_CADENCES,
@@ -31,9 +33,28 @@
   let { data, form, params }: PageProps = $props();
   let kind = $state<WritableContextKindName>("link");
   let adding = $state(false);
+  let removal = $state<{ id: string; isSending: boolean } | null>(null);
+  let keepContextButton = $state<HTMLButtonElement | undefined>(undefined);
   const areas = $derived(templatesByArea(data.templates));
+  const templateGalleryOpen = $derived(data.loops.length === 0 || data.isChoosing);
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+
+  async function closeRemoval(itemId: string) {
+    removal = null;
+    await tick();
+    document.getElementById(`remove-context-trigger-${itemId}`)?.focus();
+  }
+
+  async function toggleRemoval(itemId: string) {
+    if (removal?.id === itemId) {
+      await closeRemoval(itemId);
+      return;
+    }
+    removal = { id: itemId, isSending: false };
+    await tick();
+    keepContextButton?.focus();
+  }
 </script>
 
 <div class="space-y-6">
@@ -95,61 +116,71 @@
     {/if}
   </section>
 
-  <section aria-labelledby="new-loop" class="space-y-4">
-    <SectionHeading id="new-loop" title="New loop" />
-    {#if data.chosen}
-      {@const { slug, template, settings } = data.chosen}
-      <SurfaceCard class="space-y-5">
-        <div class="space-y-1">
-          <h3 class="font-semibold">{template ? template.settings.name : "Your own loop"}</h3>
+  <section id="new-loop" aria-labelledby="new-loop-heading" class="space-y-4">
+    <details open={templateGalleryOpen} class="rounded-card border border-border-subtle p-5">
+      <summary class="cursor-pointer font-medium">
+        <h2 id="new-loop-heading" class="inline">New loop</h2>
+      </summary>
+      <div class="mt-4 space-y-4">
+        {#if data.chosen}
+          {@const { slug, template, settings } = data.chosen}
+          <SurfaceCard class="space-y-5">
+            <div class="space-y-1">
+              <h3 class="font-semibold">
+                {template ? template.settings.name : "Your own loop"}
+              </h3>
+              <p class="text-sm text-fg-secondary">
+                {template
+                  ? template.purpose
+                  : "Ask your own question. The agent looks for answers."}
+                <a class={link} href={`?template=${ALL_TEMPLATES}#new-loop`}>All templates</a>
+              </p>
+              {#if template && template.pages !== "unused" && template.pages !== "optional"}
+                <p class="text-sm text-fg-secondary">It needs an analyst runner with a browser.</p>
+              {/if}
+            </div>
+            {#if template}
+              <details class="text-sm text-fg-secondary">
+                <summary class="cursor-pointer py-1">What each suggestion must show</summary>
+                <p class="mt-1 max-w-3xl">{template.evidence}</p>
+              </details>
+            {/if}
+            {#key slug}
+              <LoopForm
+                action={`?/create&template=${encodeURIComponent(slug)}`}
+                {settings}
+                pages={template?.pages ?? null}
+                submitLabel="Create loop"
+              />
+            {/key}
+          </SurfaceCard>
+        {:else}
           <p class="text-sm text-fg-secondary">
-            {template ? template.purpose : "Ask your own question. The agent looks for answers."}
-            <a class={link} href={`/projects/${params.slug}/loops#new-loop`}>All templates</a>
+            Start from a template and change what you like, or
+            <a class={link} href={`?template=${OWN_LOOP}#new-loop`}>write your own loop</a>.
           </p>
-          {#if template && template.pages !== "unused" && template.pages !== "optional"}
-            <p class="text-sm text-fg-secondary">It needs an analyst runner with a browser.</p>
-          {/if}
-        </div>
-        {#if template}
-          <details class="text-sm text-fg-secondary">
-            <summary class="cursor-pointer py-1">What each suggestion must show</summary>
-            <p class="mt-1 max-w-3xl">{template.evidence}</p>
-          </details>
+          {#each areas as area (area.id)}
+            <section aria-labelledby={`area-${area.id}`} class="space-y-3">
+              <h3 id={`area-${area.id}`} class="text-sm font-semibold">{area.label}</h3>
+              <ul class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                {#each area.templates as template (template.slug)}
+                  <li>
+                    <a
+                      href={`?template=${encodeURIComponent(template.slug)}#new-loop`}
+                      class="surface-card block h-full space-y-1 rounded-control border
+                             border-border-subtle p-4 transition-colors hover:border-border-strong"
+                    >
+                      <span class="block font-medium">{template.settings.name}</span>
+                      <span class="block text-sm text-fg-secondary">{template.purpose}</span>
+                    </a>
+                  </li>
+                {/each}
+              </ul>
+            </section>
+          {/each}
         {/if}
-        {#key slug}
-          <LoopForm
-            action={`?/create&template=${encodeURIComponent(slug)}`}
-            {settings}
-            pages={template?.pages ?? null}
-            submitLabel="Create loop"
-          />
-        {/key}
-      </SurfaceCard>
-    {:else}
-      <p class="text-sm text-fg-secondary">
-        Start from a template and change what you like, or
-        <a class={link} href={`?template=${OWN_LOOP}#new-loop`}>write your own loop</a>.
-      </p>
-      {#each areas as area (area.id)}
-        <section aria-labelledby={`area-${area.id}`} class="space-y-3">
-          <h3 id={`area-${area.id}`} class="text-sm font-semibold">{area.label}</h3>
-          <ul class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {#each area.templates as template (template.slug)}
-              <li>
-                <a
-                  href={`?template=${encodeURIComponent(template.slug)}#new-loop`}
-                  class="surface-card block h-full space-y-1 rounded-control border
-                         border-border-subtle p-4 transition-colors hover:border-border-strong"
-                >
-                  <span class="block font-medium">{template.settings.name}</span>
-                  <span class="block text-sm text-fg-secondary">{template.purpose}</span>
-                </a>
-              </li>
-            {/each}
-          </ul>
-        </section>
-      {/each}
-    {/if}
+      </div>
+    </details>
   </section>
 
   <section aria-labelledby="context" class="space-y-4">
@@ -161,41 +192,91 @@
     {#if data.context.length > 0}
       <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle">
         {#each data.context as item (item.publicId)}
-          <li class="flex items-start justify-between gap-4 px-5 py-4">
-            <div class="min-w-0 space-y-1">
-              <p class="flex flex-wrap items-center gap-2">
-                <StatusBadge
-                  tone="neutral"
-                  label={labelOf(CONTEXT_KINDS, item.kind)}
-                  size="sm"
-                  live={false}
-                />
-                {#if item.url}
-                  <a class={[link, "wrap-anywhere"]} href={item.url} rel="noreferrer"
-                    >{item.title}</a
-                  >
-                {:else}
-                  <span class="font-medium wrap-anywhere">{item.title}</span>
-                {/if}
-              </p>
-              {#if item.body}
-                <p class="text-sm whitespace-pre-wrap text-fg-secondary wrap-anywhere">
-                  {item.body}
+          {@const isConfirming = removal?.id === item.publicId}
+          {@const isSending = removal?.isSending ?? false}
+          {@const confirmPanelId = `remove-context-confirm-${item.publicId}`}
+          <li class="space-y-3 px-5 py-4">
+            <div class="flex items-start justify-between gap-4">
+              <div class="min-w-0 space-y-1">
+                <p class="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    tone="neutral"
+                    label={labelOf(CONTEXT_KINDS, item.kind)}
+                    size="sm"
+                    live={false}
+                  />
+                  {#if item.url}
+                    <a class={[link, "wrap-anywhere"]} href={item.url} rel="noreferrer"
+                      >{item.title}</a
+                    >
+                  {:else}
+                    <span class="font-medium wrap-anywhere">{item.title}</span>
+                  {/if}
                 </p>
-              {/if}
-            </div>
-            <form method="POST" action="?/remove" use:enhance>
-              <HiddenInput name="id" value={item.publicId} />
+                {#if item.body}
+                  <p class="text-sm whitespace-pre-wrap text-fg-secondary wrap-anywhere">
+                    {item.body}
+                  </p>
+                {/if}
+              </div>
               <Button
-                type="submit"
-                variant="secondary"
+                id={`remove-context-trigger-${item.publicId}`}
+                type="button"
+                variant={isConfirming ? "secondary" : "danger"}
                 size="sm"
-                class="min-h-11"
-                aria-label={`Remove ${item.title}`}
+                class="min-h-11 shrink-0"
+                aria-expanded={isConfirming}
+                aria-controls={confirmPanelId}
+                aria-label={isConfirming ? `Cancel removing ${item.title}` : `Remove ${item.title}`}
+                disabled={isSending}
+                onclick={() => void toggleRemoval(item.publicId)}
               >
-                Remove
+                {isConfirming ? "Cancel" : "Remove"}
               </Button>
-            </form>
+            </div>
+            {#if isConfirming}
+              <div
+                id={confirmPanelId}
+                class="rounded-control border border-status-error-border bg-status-error-bg/40 p-3"
+              >
+                <form
+                  method="POST"
+                  action="?/remove"
+                  class="flex flex-wrap items-center justify-between gap-3"
+                  use:enhance={() => {
+                    removal = { id: item.publicId, isSending: true };
+                    return async ({ update }) => {
+                      try {
+                        await update();
+                      } finally {
+                        await closeRemoval(item.publicId);
+                      }
+                    };
+                  }}
+                >
+                  <HiddenInput name="id" value={item.publicId} />
+                  <p class="text-xs text-fg-primary wrap-anywhere">
+                    Remove <span class="font-semibold">{item.title}</span>? Loops will no longer
+                    read this context item.
+                  </p>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={isSending}
+                      bind:element={keepContextButton}
+                      onclick={() => void closeRemoval(item.publicId)}
+                    >
+                      Keep
+                    </Button>
+                    <Button type="submit" variant="danger" size="sm" disabled={isSending}>
+                      {isSending ? "Removing…" : "Confirm remove"}
+                    </Button>
+                  </div>
+                </form>
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>

@@ -162,6 +162,17 @@ checks them against the `garimpo.toml` of the commit that it runs.
 | `memory_mib` | `u32` | Required. `64..=16_384` MiB. |
 | `ci_slot_weight` | `u32` | Optional. `0..=255` CI slots held while the job runs (see below). |
 
+### `[machine_minutes]` (optional)
+
+| Field | Type | Constraints |
+| --- | --- | --- |
+| `max_increase` | `u32` | Optional, defaults to `10`. `1..=1_440` minutes. |
+| `accept_label` | `string` | Optional, defaults to `ci-cost-increase`. `1..=50` characters. |
+
+garimpo reads the table from the synced manifest of the default branch, so a pull request can't
+raise its own limit. The label is a decision on GitHub, and GitHub ignores case in label names, so
+garimpo does too. [The README](../../README.md#onboarding-a-repository) says what counts.
+
 ### CI Slot Weight
 
 A batch job holds CI slots on its worker while it runs, so the worker leases less CI work until

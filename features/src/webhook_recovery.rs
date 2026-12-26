@@ -29,11 +29,10 @@ impl HookDelivery {
     #[must_use]
     pub fn may_be_missed(&self) -> bool {
         let answered = self.status_code.is_some_and(|code| (200..500).contains(&code));
+        let (event, action) = (self.event.as_str(), self.action.as_deref());
         !answered
-            && project_config::github_event_may_start_ci(
-                self.event.as_str(),
-                self.action.as_deref(),
-            )
+            && (project_config::github_event_may_start_ci(event, action)
+                || crate::machine_minutes::is_label_change(event, action))
     }
 }
 

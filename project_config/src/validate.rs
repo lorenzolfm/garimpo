@@ -38,6 +38,11 @@ pub const TIMEOUT_SECONDS_MAX: u32 = 3_600;
 pub const MUTATION_DIFF_TIMEOUT_SECONDS_MIN: u32 = 10;
 pub const MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT: u32 = 300;
 pub const MUTATION_DIFF_TIMEOUT_SECONDS_MAX: u32 = 900;
+pub const MACHINE_MINUTES_MAX_INCREASE_MIN: u32 = 1;
+pub const MACHINE_MINUTES_MAX_INCREASE_DEFAULT: u32 = 10;
+pub const MACHINE_MINUTES_MAX_INCREASE_MAX: u32 = 1_440;
+pub const MACHINE_MINUTES_ACCEPT_LABEL_DEFAULT: &str = "ci-cost-increase";
+pub const LABEL_MAX_CHARS: usize = 50;
 
 const DNS_LABEL_MAX_LEN: usize = 63;
 const OCI_TAG_MAX_LEN: usize = 128;
@@ -82,6 +87,10 @@ const _: () = assert!(TIMEOUT_SECONDS_MIN <= TIMEOUT_SECONDS_MAX);
 const _: () = assert!(MUTATION_DIFF_TIMEOUT_SECONDS_MIN > 0);
 const _: () = assert!(MUTATION_DIFF_TIMEOUT_SECONDS_MIN <= MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT);
 const _: () = assert!(MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT <= MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
+const _: () = assert!(MACHINE_MINUTES_MAX_INCREASE_MIN > 0);
+const _: () = assert!(MACHINE_MINUTES_MAX_INCREASE_MIN <= MACHINE_MINUTES_MAX_INCREASE_DEFAULT);
+const _: () = assert!(MACHINE_MINUTES_MAX_INCREASE_DEFAULT <= MACHINE_MINUTES_MAX_INCREASE_MAX);
+const _: () = assert!(MACHINE_MINUTES_ACCEPT_LABEL_DEFAULT.len() <= LABEL_MAX_CHARS);
 const _: () = assert!(OCI_DIGEST_HEX_MIN_LEN <= SHA256_HEX_LEN);
 const _: () = assert!(SHA256_HEX_LEN < SHA512_HEX_LEN);
 
@@ -118,6 +127,9 @@ pub(crate) fn validate(
         validate_mutation_diff(diff, &mutation_names, &mut errors);
     }
     let priority_path_prefixes = validate_mutation_triage(&raw.mutation_triage, &mut errors);
+    if let Some(minutes) = &raw.machine_minutes {
+        validate_machine_minutes(minutes, &mut errors);
+    }
 
     if !errors.is_empty() {
         return Err(crate::error::ParseError::new(errors));
@@ -135,6 +147,11 @@ pub(crate) fn validate(
         assert!(mutation_names.contains(diff.target.as_str()));
         assert!(diff.timeout_seconds >= MUTATION_DIFF_TIMEOUT_SECONDS_MIN);
         assert!(diff.timeout_seconds <= MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
+    }
+    if let Some(minutes) = &raw.machine_minutes {
+        assert!(minutes.max_increase >= MACHINE_MINUTES_MAX_INCREASE_MIN);
+        assert!(minutes.max_increase <= MACHINE_MINUTES_MAX_INCREASE_MAX);
+        assert!(is_valid_label(&minutes.accept_label));
     }
 
     Ok(crate::schema::ProjectConfig {
@@ -213,6 +230,10 @@ pub(crate) fn validate(
             fail_on_survivor: diff.fail_on_survivor,
         }),
         mutation_triage: crate::schema::MutationTriageConfig { priority_path_prefixes },
+        machine_minutes: raw.machine_minutes.map(|minutes| crate::schema::MachineMinutesConfig {
+            max_increase: minutes.max_increase,
+            accept_label: minutes.accept_label,
+        }),
     })
 }
 
@@ -652,6 +673,32 @@ fn validate_mutation_triage(
     }
     assert!(normalized.len() <= PRIORITY_PATH_PREFIXES_MAX);
     normalized
+}
+
+fn validate_machine_minutes(
+    minutes: &crate::schema::RawMachineMinutesConfig,
+    errors: &mut Vec<crate::error::ValidationError>,
+) {
+    check_bounds(
+        "machine_minutes.max_increase",
+        minutes.max_increase,
+        MACHINE_MINUTES_MAX_INCREASE_MIN,
+        MACHINE_MINUTES_MAX_INCREASE_MAX,
+        errors,
+    );
+    if !is_valid_label(&minutes.accept_label) {
+        errors.push(crate::error::ValidationError::InvalidLabel {
+            path: String::from("machine_minutes.accept_label"),
+            value: minutes.accept_label.clone(),
+        });
+    }
+}
+
+fn is_valid_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= LABEL_MAX_CHARS
+        && !value.chars().any(char::is_control)
 }
 
 #[must_use]

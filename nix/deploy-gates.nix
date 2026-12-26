@@ -119,11 +119,17 @@ let
       shellSetsCores command
     else
       false;
-  stepSetsCores = step: commandSetsCores (stepCommand step);
+  prepareCommand = step: step.env.GARIMPO_PREPARE or "";
+  stepSetsCores = step: commandSetsCores (stepCommand step) || shellSetsCores (prepareCommand step);
   setsCores = map (step: step.name) (lib.filter stepSetsCores ci.steps);
   noCores = lib.assertMsg (setsCores == [ ]) (
     "ci.toml: [${lib.concatStringsSep ", " setsCores}] sets --cores:"
     + " leave build parallelism to the worker's /etc/nix/nix.conf"
+  );
+
+  preparesTheDeploy = lib.assertMsg (lib.hasSuffix " .#deploy" (prepareCommand deploy)) (
+    "ci.toml: the deploy step's GARIMPO_PREPARE must build .#deploy, the script that the step runs:"
+    + " anything else leaves the deploy to compile the images itself"
   );
 
   pushToMain = {
@@ -185,6 +191,7 @@ let
     && noneMaySkip
     && noneNeedWeekly
     && noCores
+    && preparesTheDeploy
     && onlyOnMain
     && neverOnAPush
     && noneSkippedOffPushes

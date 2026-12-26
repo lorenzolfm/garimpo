@@ -166,6 +166,12 @@ impl Recovery {
         self.runs().await.into_iter().map(|run| run.head_sha).collect()
     }
 
+    async fn machine_minutes_checks(&self) -> usize {
+        let name = crate::serve::github_tests::machine_minutes::CHECK_NAME;
+        let recorded = self.harness.mock_state.recorded().await;
+        recorded.iter().filter(|request| request.body["name"] == name).count()
+    }
+
     async fn recorded(&self, guid: &str) -> (String, String) {
         let row = self
             .client
@@ -462,6 +468,43 @@ async fn a_missed_push_that_follows_a_delivery_recorded_late_still_gets_its_run(
 }
 
 #[tokio::test]
+async fn a_missed_label_reports_the_machine_minutes_of_the_finished_run_again() {
+    let mut recovery = Recovery::start().await;
+    crate::serve::github_tests::machine_minutes::configure(
+        &mut recovery.control,
+        crate::proto::ProjectMode::Gate,
+    )
+    .await;
+    let head = "b".repeat(40);
+    let opened = own_pull_request(14, &head);
+    let status = recovery.post("opened", "pull_request", &opened).await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let run_id = recovery.runs().await[0].id;
+    for change in [
+        "state = 'running', started_at = updated_at",
+        "state = 'succeeded', finished_at = updated_at",
+    ] {
+        let step = format!("UPDATE runs SET version = version + 1, {change} WHERE id = $1");
+        assert_eq!(recovery.client.execute(&step, &[&run_id]).await.unwrap(), 1);
+    }
+    assert_eq!(recovery.machine_minutes_checks().await, 0);
+    let mut labeled = opened;
+    labeled["action"] = "labeled".into();
+    labeled["pull_request"]["state"] = "open".into();
+    labeled["pull_request"]["updated_at"] = "2026-12-26T00:00:00Z".into();
+    recovery.github_lists("labeled", "pull_request", &labeled, seconds(2), 502);
+
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    let reported = async {
+        while recovery.machine_minutes_checks().await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    };
+    tokio::time::timeout(crate::serve::github_tests::WAIT_MAX, reported).await.unwrap();
+    assert_eq!(recovery.runs().await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_sweep_recovers_a_bounded_number_and_the_next_one_continues() {
     let mut recovery = Recovery::start().await;
     recovery.harness.mock_state.hook.page_max.store(25, std::sync::atomic::Ordering::SeqCst);
@@ -476,9 +519,9 @@ async fn a_sweep_recovers_a_bounded_number_and_the_next_one_continues() {
     let answered = push(None, &"e".repeat(40));
     recovery.github_lists("answered", "push", &answered, seconds(5), 202);
     recovery.github_lists("refused", "push", &answered, seconds(5), 403);
-    let mut labeled = own_pull_request(15, &"f".repeat(40));
-    labeled["action"] = "labeled".into();
-    recovery.github_lists("labeled", "pull_request", &labeled, seconds(5), 502);
+    let mut assigned = own_pull_request(15, &"f".repeat(40));
+    assigned["action"] = "assigned".into();
+    recovery.github_lists("assigned", "pull_request", &assigned, seconds(5), 502);
 
     let first = recovery.sweep().await;
     let found = (first.scanned, first.missed, first.recovered, first.left);

@@ -11,7 +11,7 @@ pub const WATCHES_PER_ITEM_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new
 const LATEST_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 const READINGS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(4_000).unwrap();
 
-const _: () = assert!(ROUNDS_MAX == 20 && READINGS_PER_STAGE_MAX * 20 * 4 <= 4_000);
+const _: () = assert!(ROUNDS_MAX == 20 && READINGS_PER_STAGE_MAX * (1 + 20 * 6) <= 4_000);
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::fix_watches)]
@@ -160,9 +160,19 @@ impl Watch {
     }
 
     #[must_use]
+    pub fn next_round(&self) -> crate::types::NonNegativeSmallint {
+        after(self.round)
+    }
+
+    #[must_use]
     pub const fn is_open(&self) -> bool {
         !matches!(self.phase, Phase::Judged { .. })
     }
+}
+
+fn after(round: crate::types::NonNegativeSmallint) -> crate::types::NonNegativeSmallint {
+    crate::types::NonNegativeSmallint::try_from(round.saturating_add(1))
+        .unwrap_or_else(|_| unreachable!("a round only grows"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -337,12 +347,17 @@ pub async fn save_readings(
     watch_id: crate::types::FixWatchId,
     round: crate::types::NonNegativeSmallint,
     stage: crate::types::fixes::FixStage,
-    reads: &[Read],
+    at: time::OffsetDateTime,
+    reads: &[Option<Read>],
 ) -> Result<(), crate::Error> {
     assert!(reads.len() <= READINGS_PER_STAGE_MAX, "{} readings", reads.len());
     assert_eq!(stage == crate::types::fixes::FixStage::Before, *round == 0);
-    let now = connection.now();
-    if matches!(stage, crate::types::fixes::FixStage::Asked | crate::types::fixes::FixStage::Last) {
+    if matches!(
+        stage,
+        crate::types::fixes::FixStage::Waiting
+            | crate::types::fixes::FixStage::Asked
+            | crate::types::fixes::FixStage::Last
+    ) {
         diesel::delete(
             crate::schema::fix_readings::table
                 .filter(crate::schema::fix_readings::watch_id.eq(watch_id))
@@ -352,12 +367,10 @@ pub async fn save_readings(
         .execute_at_most(connection, READINGS_PER_STAGE_MAX)
         .await?;
     }
-    if reads.is_empty() {
-        return Ok(());
-    }
     let rows: Vec<_> = reads
         .iter()
         .zip(0_i16..)
+        .filter_map(|(read, position)| Some((read.as_ref()?, position)))
         .map(|(read, position)| {
             let position = crate::types::NonNegativeSmallint::try_from(position)
                 .unwrap_or_else(|_| unreachable!("a position starts at zero"));
@@ -379,10 +392,13 @@ pub async fn save_readings(
                 crate::schema::fix_readings::outcome.eq(outcome),
                 crate::schema::fix_readings::value.eq(value),
                 crate::schema::fix_readings::note.eq(note),
-                crate::schema::fix_readings::read_at.eq(now),
+                crate::schema::fix_readings::read_at.eq(at),
             )
         })
         .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
     diesel::insert_into(crate::schema::fix_readings::table)
         .values(rows)
         .on_conflict_do_nothing()
@@ -534,8 +550,7 @@ pub async fn deployed(
     round_before: crate::types::NonNegativeSmallint,
     deployed: &Deployed,
 ) -> Result<bool, crate::Error> {
-    let round = crate::types::NonNegativeSmallint::try_from(round_before.saturating_add(1))
-        .unwrap_or_else(|_| unreachable!("a round only grows"));
+    let round = after(round_before);
     diesel::update(
         crate::schema::fix_watches::table
             .filter(crate::schema::fix_watches::id.eq(id))
@@ -641,6 +656,7 @@ pub async fn count_finished_runs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
     since: time::OffsetDateTime,
+    until: time::OffsetDateTime,
 ) -> Result<u32, crate::Error> {
     let count: i64 = crate::schema::runs::table
         .filter(crate::schema::runs::project_id.eq(project_id))
@@ -649,6 +665,7 @@ pub async fn count_finished_runs(
                 .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
         )
         .filter(crate::schema::runs::created_at.ge(since))
+        .filter(crate::schema::runs::created_at.lt(until))
         .count()
         .load_one(connection)
         .await?;
