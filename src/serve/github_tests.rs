@@ -1292,6 +1292,29 @@ async fn wait_for_lease(
     .expect("timed out waiting for a lease")
 }
 
+async fn wait_until_handled<M: features::outbox::Message>(
+    pool: &database::Pool,
+    field: &str,
+    value: &str,
+) {
+    tokio::time::timeout(WAIT_MAX, async {
+        while database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                database::queries::outbox::has_live_with_field(connection, M::ADDRESS, field, value)
+                    .await
+            }),
+        )
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {:?} with {field} {value}", M::ADDRESS));
+}
+
 async fn start_push_job(worker: &mut WorkerClient, bearer: &str, job_id: i64, lease_id: i64) {
     let renewed = worker
         .renew_lease(bearer_request(
@@ -8011,27 +8034,12 @@ async fn stale_config_sync_plans_keep_newer_state_and_upsert_retries_a_failed_sy
     let file_key = ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned());
     let valid = sample_project_garimpo_toml("garimpo", &["frame"]);
 
-    tokio::time::timeout(WAIT_MAX, async {
-        while database::within(
-            database::Budget::of(1),
-            pool.read(async |connection| {
-                database::queries::outbox::has_live_with_field(
-                    connection,
-                    <features::github::SyncProjectConfig as features::outbox::Message>::ADDRESS,
-                    "project_id",
-                    &project_id.to_string(),
-                )
-                .await
-            }),
-        )
-        .await
-        .unwrap()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the sync enqueued on registration finishes");
+    wait_until_handled::<features::github::SyncProjectConfig>(
+        &pool,
+        "project_id",
+        &project_id.to_string(),
+    )
+    .await;
 
     harness
         .mock_state
