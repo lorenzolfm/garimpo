@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
+  import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import OptionCards from "$lib/components/loops/OptionCards.svelte";
   import SignalChart from "$lib/components/loops/SignalChart.svelte";
   import {
@@ -14,6 +15,7 @@
     TextInput,
     TextareaInput,
   } from "$lib/components/ui";
+  import { dueText } from "$lib/inbox";
   import {
     INSIGHT_DISMISSALS,
     authorText,
@@ -22,7 +24,6 @@
     type InsightDetailView,
   } from "$lib/analyses";
   import { ISSUE_TITLE_MAX_LENGTH, PROSE_MAX_LENGTH, formatPoint, labelOf } from "$lib/loops";
-  import { severityTone } from "$lib/observability";
   import { untrack } from "svelte";
 
   interface Props {
@@ -85,12 +86,12 @@
       </h2>
       <div class="flex flex-wrap items-center gap-2">
         <StatusBadge tone={badge.tone} label={badge.label} />
-        <StatusBadge tone={severityTone(insight.severity)} label={insight.severity} live={false} />
+        <SeverityLabel severity={insight.severity} />
       </div>
     </div>
     <p class="text-sm text-fg-secondary">{insightNextStep(insight.state)}</p>
     <p class="text-xs text-fg-secondary">
-      Written by {authorText(insight)}, <Timestamp iso={insight.createdAt} />
+      Written by {authorText(insight)}, <RelativeTime iso={insight.createdAt} />
       {#if insight.confidence}
         <span>· {insight.confidence} confidence</span>
       {/if}
@@ -129,12 +130,12 @@
       <SectionHeading id="issue" title="On GitHub" />
       <p class="text-sm">
         <a class={link} href={insight.issueUrl} rel="noreferrer">Issue #{insight.issueNumber}</a>,
-        filed <Timestamp iso={insight.filedAt} />{#if insight.issueClosedAt}, closed
-          <Timestamp iso={insight.issueClosedAt} />{/if}
+        filed <RelativeTime iso={insight.filedAt} />{#if insight.issueClosedAt}, closed
+          <RelativeTime iso={insight.issueClosedAt} />{/if}
       </p>
       {#if insight.state === "measuring"}
         <p class="text-sm text-fg-secondary">
-          garimpo measures after <Timestamp iso={insight.measureAfter} />.
+          Next measurement: <RelativeTime iso={insight.measureAfter} text={dueText} />.
         </p>
       {/if}
     </SurfaceCard>
@@ -160,8 +161,10 @@
         </div>
       </div>
       <p class="text-xs text-fg-secondary">
-        Measured <Timestamp iso={measurement.measuredAt} />, from
-        <Timestamp iso={measurement.windowStart} /> to <Timestamp iso={measurement.windowEnd} />.
+        Measured <RelativeTime iso={measurement.measuredAt} />, from
+        <RelativeTime iso={measurement.windowStart} /> to <RelativeTime
+          iso={measurement.windowEnd}
+        />.
       </p>
     </SurfaceCard>
   {/if}
@@ -175,7 +178,7 @@
       {#if insight.dismissNote}
         <p class="whitespace-pre-wrap wrap-anywhere">{insight.dismissNote}</p>
       {/if}
-      <p class="text-xs text-fg-secondary"><Timestamp iso={insight.dismissedAt} /></p>
+      <p class="text-xs text-fg-secondary"><RelativeTime iso={insight.dismissedAt} /></p>
     </SurfaceCard>
   {/if}
 
@@ -208,7 +211,7 @@
               was <strong>{formatPoint(cited.observedValue)}</strong>
               <span class="text-fg-secondary">
                 (the agent said {formatPoint(cited.citedValue)}), from
-                <Timestamp iso={cited.windowStart} /> to <Timestamp iso={cited.windowEnd} />
+                <RelativeTime iso={cited.windowStart} /> to <RelativeTime iso={cited.windowEnd} />
               </span>
             </p>
             <SignalChart label={cited.query || "every line"} points={cited.points} />
@@ -229,7 +232,7 @@
               <strong>{formatPoint(cited.observedValue)}</strong>
               <span class="text-fg-secondary">
                 (the agent said {formatPoint(cited.citedValue)}), read
-                <Timestamp iso={cited.askedAt} />{cited.savedQuery
+                <RelativeTime iso={cited.askedAt} />{cited.savedQuery
                   ? `, by the saved query ${cited.savedQuery}`
                   : ""}
               </span>

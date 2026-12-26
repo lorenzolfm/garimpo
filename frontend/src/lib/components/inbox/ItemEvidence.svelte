@@ -1,8 +1,8 @@
 <script lang="ts">
+  import InlineCode from "$lib/components/InlineCode.svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import SignalChart from "$lib/components/loops/SignalChart.svelte";
-  import { activityText } from "$lib/inbox";
-  import { isInternal, type ItemChartView, type SourceView } from "$lib/inbox-item";
+  import { evidenceView, isInternal, type ItemChartView, type SourceView } from "$lib/inbox-item";
   import { formatPoint } from "$lib/loops";
 
   interface Props {
@@ -14,6 +14,7 @@
   let { sources, chart, now }: Props = $props();
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const facts = $derived(sources.map((source) => ({ source, ...evidenceView(source) })));
 </script>
 
 <div class="space-y-6">
@@ -31,17 +32,17 @@
     </div>
   {/if}
   <ul class="divide-y divide-border-subtle">
-    {#each sources as source (source.id)}
+    {#each facts as { source, line, detail, detailLabel } (source.id)}
       <li
         id={`source-${source.id}`}
         tabindex="-1"
-        class="flex scroll-mt-20 flex-col gap-1 py-3 focus:bg-accent/10 sm:flex-row sm:gap-4"
+        class="grid scroll-mt-20 gap-x-4 gap-y-1 py-3 focus:bg-accent/10
+               sm:grid-cols-[9rem_minmax(0,1fr)_auto]"
       >
-        <span class="shrink-0 text-sm font-medium sm:w-36">{source.label}</span>
-        <span class="min-w-0 flex-1 font-mono text-xs whitespace-pre-wrap wrap-anywhere"
-          >{source.text}</span
-        >
-        <span class="flex shrink-0 gap-3 text-xs text-fg-secondary">
+        <span class="text-sm font-medium wrap-anywhere">{source.label}</span>
+        <p class="min-w-0 text-sm wrap-anywhere"><InlineCode text={line} /></p>
+        <span class="flex shrink-0 items-baseline gap-3 text-xs text-fg-secondary">
+          {#if source.at}<RelativeTime iso={source.at} {now} />{/if}
           {#if source.url}
             <a
               class={link}
@@ -50,8 +51,21 @@
               rel={isInternal(source.url) ? undefined : "noopener noreferrer"}>Open</a
             >
           {/if}
-          {#if source.at}<RelativeTime iso={source.at} {now} text={activityText} />{/if}
         </span>
+        {#if detail}
+          <details class="min-w-0 text-xs text-fg-secondary sm:col-span-2 sm:col-start-2">
+            <summary class="cursor-pointer py-3 hover:text-fg-primary sm:py-1"
+              >{detailLabel}<span class="sr-only"> of {source.label}</span></summary
+            >
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <pre
+              tabindex="0"
+              role="region"
+              aria-label={`${detailLabel}: ${source.label}`}
+              class="mt-1 max-h-80 overflow-auto rounded-control bg-canvas p-3 font-mono
+                     whitespace-pre-wrap wrap-anywhere">{detail}</pre>
+          </details>
+        {/if}
       </li>
     {:else}
       <li class="py-3 text-sm text-fg-secondary">

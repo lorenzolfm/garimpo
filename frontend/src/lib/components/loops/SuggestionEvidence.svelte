@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import PageEvidence from "$lib/components/loops/PageEvidence.svelte";
   import SignalChart from "$lib/components/loops/SignalChart.svelte";
   import { DataTable, SectionHeading } from "$lib/components/ui";
@@ -37,7 +37,7 @@
             <span>{run.state}</span>
             <span class="font-mono wrap-anywhere">{run.refName}</span>
             <span class="font-mono">{run.headSha.slice(0, 8)}</span>
-            <Timestamp iso={run.createdAt} />
+            <RelativeTime iso={run.createdAt} />
           </p>
         </li>
       {/each}
@@ -50,7 +50,7 @@
                 >{signal.series}</span
               >{/if}
             was {signal.observedValue} (the agent said {signal.citedValue}), from
-            <Timestamp iso={signal.windowStart} /> to <Timestamp iso={signal.windowEnd} />
+            <RelativeTime iso={signal.windowStart} /> to <RelativeTime iso={signal.windowEnd} />
           </p>
           <SignalChart label={signal.note} points={signal.points} />
           <pre

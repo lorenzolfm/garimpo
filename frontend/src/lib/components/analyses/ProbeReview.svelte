@@ -1,7 +1,8 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import type { SubmitFunction } from "$app/forms";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
+  import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import SignalChart from "$lib/components/loops/SignalChart.svelte";
   import {
     AlertBanner,
@@ -14,6 +15,7 @@
     TextInput,
     TextareaInput,
   } from "$lib/components/ui";
+  import { severityLabel } from "$lib/inbox";
   import {
     firingOf,
     type ProbeReviewView,
@@ -27,7 +29,6 @@
     SEVERITY_OPTIONS,
     formatProbeThreshold,
     formatWindowSeconds,
-    severityTone,
     type ProbeThresholdView,
   } from "$lib/observability";
   import { untrack } from "svelte";
@@ -102,12 +103,7 @@
       <h4 id={headingId} class="font-mono text-sm font-semibold wrap-anywhere text-fg-primary">
         {probe.name}
       </h4>
-      <StatusBadge
-        tone={severityTone(probe.severity)}
-        label={probe.severity}
-        live={false}
-        size="sm"
-      />
+      <SeverityLabel severity={probe.severity} />
       <span class="text-xs text-fg-secondary">Proposed, not running</span>
     </div>
     <p class="text-sm whitespace-pre-wrap wrap-anywhere text-fg-primary">{probe.rationale}</p>
@@ -121,7 +117,7 @@
         {formatWindowSeconds(probe.windowSeconds)}
       </span>
       <span aria-hidden="true">·</span>
-      <span>proposed <Timestamp iso={probe.createdAt} /></span>
+      <span>proposed <RelativeTime iso={probe.createdAt} /></span>
     </p>
   </div>
 
@@ -183,9 +179,9 @@
             maxlength={OBSERVABILITY_PROBE_NAME_MAX_BYTES}
             bind:value={name}
           />
-          <SelectInput name="severity" label="Severity" size="sm" bind:value={severity}>
+          <SelectInput name="severity" label="Priority" size="sm" bind:value={severity}>
             {#each SEVERITY_OPTIONS as option (option)}
-              <option value={option}>{option}</option>
+              <option value={option}>{severityLabel(option)}</option>
             {/each}
           </SelectInput>
           {#if probe.kind !== "logs"}

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import LoopForm from "$lib/components/loops/LoopForm.svelte";
   import {
     AlertBanner,
@@ -240,7 +240,7 @@
           <li class="space-y-2 px-5 py-4">
             <p class="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
               <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
-              <Timestamp iso={run.requestedAt} />
+              <RelativeTime iso={run.requestedAt} />
               <span>{run.trigger === "cadence" ? "on schedule" : "by hand"}</span>
               <span aria-hidden="true">·</span>
               <span>{formatTokens(run.tokens)} tokens</span>

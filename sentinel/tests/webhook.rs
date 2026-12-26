@@ -72,7 +72,7 @@ fn grouped_alerts_use_the_sweep_identity_matchers_and_per_alert_status() {
         observations.iter().find(|item| item.alert().unwrap().ends_at().is_none()).unwrap();
     assert_eq!(
         observations.iter().find(|item| item.alert().unwrap().ends_at().is_some()).unwrap().title(),
-        "Quiet"
+        "api: Quiet"
     );
     let mut polled = firing;
     polled["status"] = serde_json::json!({"state": "active"});

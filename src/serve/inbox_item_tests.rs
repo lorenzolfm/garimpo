@@ -109,6 +109,7 @@ fn explanation(solutions: usize) -> serde_json::Value {
         id: "e1".to_owned(),
         label: "Alert".to_owned(),
         text: "`PoolEmpty` has been firing".to_owned(),
+        detail: None,
         url: None,
     }];
     let solutions: Vec<_> = (1..=solutions)
@@ -173,17 +174,18 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
     ] {
         assert!(body.contains(section), "{section} is missing from {body}");
     }
-    assert!(body.contains("At 2026-12-01 10:05 UTC, "), "it says when it last happened: {body}");
+    let seen = "Last seen at 2026-12-01 10:05 UTC.";
+    assert!(body.contains(seen), "it says when it last happened: {body}");
+    for tag in [&solution.impact, &solution.scope, &solution.risk] {
+        let unrated = crate::proto::SuggestionLevel::Unspecified;
+        assert_eq!(tag.as_ref().unwrap().level(), unrated, "it isn't a recommendation");
+    }
+    assert!(shown.no_recommendation.starts_with("garimpo can't recommend a fix"), "{shown:?}");
     assert_eq!(
-        solution.impact.as_ref().unwrap().level(),
-        crate::proto::SuggestionLevel::High,
-        "a critical finding hurts"
+        shown.what_is_wrong,
+        "The alert “Pool empty” is firing. Its text says: PoolEmpty on payroll."
     );
-    assert_eq!(
-        solution.risk.as_ref().unwrap().level(),
-        crate::proto::SuggestionLevel::Unspecified,
-        "nobody rated the risk"
-    );
+    assert_ne!(shown.why_it_matters, "");
     let ready = ready(shown.start);
     assert_eq!(
         (ready.verb(), ready.repository.as_str()),
@@ -239,7 +241,8 @@ async fn a_public_repository_gets_no_details_and_no_model_text_in_a_prompt() {
     }
     let page = format!("https://garimpo.test/inbox/finding/{}", item.fingerprint);
     assert!(body.contains(&page), "{body}");
-    assert!(shown.sources[0].text.contains("PoolEmpty"), "the page itself is private");
+    let detail = &shown.sources[0].technical_detail;
+    assert!(detail.contains("PoolEmpty"), "the page itself is private");
     item.harness.stop().await;
 }
 

@@ -199,19 +199,32 @@ fn a_finding_is_current_for_three_sweeps_and_an_alert_until_it_ends() {
 }
 
 struct Seen {
+    is_now: bool,
     number: u8,
     probe: &'static str,
     subject: String,
     labels: Vec<(&'static str, String)>,
+    query: &'static str,
     minute: i64,
     value: f64,
 }
 
 fn seen(number: u8, probe: &'static str, subject: &str, minute: i64) -> Seen {
-    Seen { number, probe, subject: subject.to_owned(), labels: Vec::new(), minute, value: 3.0 }
+    let (subject, labels) = (subject.to_owned(), Vec::new());
+    Seen { is_now: true, number, probe, subject, labels, query: "up", minute, value: 3.0 }
 }
 
 impl Seen {
+    const fn asks(mut self, query: &'static str) -> Self {
+        self.query = query;
+        self
+    }
+
+    const fn ended(mut self) -> Self {
+        self.is_now = false;
+        self
+    }
+
     fn with(mut self, name: &'static str, value: &str) -> Self {
         self.labels.push((name, value.to_owned()));
         self
@@ -219,7 +232,7 @@ impl Seen {
 
     fn finding(&self) -> sentinel::finding::Finding {
         let evidence = serde_json::json!({
-            "kind": "metric", "datasource_uid": "mimir", "query": "up", "value": self.value,
+            "kind": "metric", "datasource_uid": "mimir", "query": self.query, "value": self.value,
             "comparison": ">", "threshold": 0.0, "labels": self.labels,
         });
         sentinel::finding::Finding::from_parts(
@@ -245,6 +258,7 @@ fn clusters(seen: &[Seen]) -> Vec<(String, Vec<usize>, i64)> {
         .map(|(seen, finding)| sentinel::cause::Candidate {
             finding,
             started_at: started() + time::Duration::minutes(seen.minute),
+            is_now: seen.is_now,
         })
         .collect();
     sentinel::cause::clusters(&candidates)
@@ -264,14 +278,16 @@ fn one_probe_on_three_subjects_in_a_quarter_of_an_hour_is_one_cause() {
         seen(3, "container-restarts", "db", 15),
         seen(4, "container-restarts", "cron", 5),
     ];
-    let title = "4 services restarting".to_owned();
+    let title = "4 services restarting: web, cron, api and db".to_owned();
     assert_eq!(clusters(&restarts), [(title, vec![1, 3, 0, 2], 0)]);
+    let ended = restarts.map(Seen::ended);
+    assert_eq!(clusters(&ended), Vec::new(), "problems that ended share no cause");
     let errors = [
         seen(1, "error-rate", "api", 0),
         seen(2, "error-rate", "web", 0),
         seen(3, "error-rate", "db", 0),
     ];
-    let title = "3 services: error rate".to_owned();
+    let title = "3 services past the limit of “error rate”: api, web and db".to_owned();
     assert_eq!(clusters(&errors), [(title, vec![0, 1, 2], 0)]);
 }
 
@@ -282,14 +298,14 @@ fn a_node_or_a_deploy_explains_two_findings_of_different_probes() {
         seen(2, "disk", "web", 30).with("node", "homelab-2"),
         seen(3, "disk", "db", 0).with("node", "homelab-1"),
     ];
-    let title = "2 problems on node homelab-2".to_owned();
+    let title = "2 problems on homelab-2: cpu and disk space".to_owned();
     assert_eq!(clusters(&node), [(title, vec![0, 1], 0)]);
     let deploy = [
         seen(1, "errors", "api", 0).with("namespace", "elo").with("workload", "elo-web"),
         seen(2, "latency", "web", 4).with("namespace", "elo").with("deployment", "elo-web"),
         seen(3, "latency", "db", 4).with("namespace", "lune").with("workload", "elo-web"),
     ];
-    let title = "2 problems in elo-web".to_owned();
+    let title = "2 problems in elo-web: errors and latency".to_owned();
     assert_eq!(clusters(&deploy), [(title, vec![0, 1], 0)]);
 }
 
@@ -297,11 +313,6 @@ fn a_node_or_a_deploy_explains_two_findings_of_different_probes() {
 fn unsure_causes_stay_apart() {
     let cases = [
         vec![seen(1, "restarts", "api", 0), seen(2, "restarts", "web", 0)],
-        vec![
-            seen(1, "restarts", "api", 0),
-            seen(2, "restarts", "api", 0),
-            seen(3, "restarts", "web", 0),
-        ],
         vec![
             seen(1, "restarts", "api", 0),
             seen(2, "restarts", "web", 10),
@@ -334,14 +345,73 @@ fn a_finding_joins_one_row_and_rows_dont_chain() {
             .with("workload", "elo-web"),
         seen(3, "errors", "db", 2).with("namespace", "elo").with("workload", "elo-web"),
     ]);
-    assert_eq!(found, [("2 problems on node homelab-2".to_owned(), vec![0, 1], 0)]);
+    let title = "2 problems on homelab-2: cpu and disk space".to_owned();
+    assert_eq!(found, [(title, vec![0, 1], 0)]);
     let late = clusters(&[
         seen(1, "restarts", "a", 0),
         seen(2, "restarts", "b", 14),
         seen(3, "restarts", "c", 20),
         seen(4, "restarts", "d", 25),
     ]);
-    assert_eq!(late, [("3 services restarting".to_owned(), vec![1, 2, 3], 14)]);
+    let title = "3 services restarting: b, c and d".to_owned();
+    assert_eq!(late, [(title, vec![1, 2, 3], 14)]);
+}
+
+const WAITING: &str = "kube_pod_container_status_waiting_reason > 0";
+const OLDEST: &str = "garimpo_job_queued_oldest_seconds{job_lane=\"deploy\"} / 60";
+
+#[test]
+fn runner_jobs_with_one_cause_are_one_problem_for_a_day() {
+    let job = |number: u8, minute: i64, reason: &str| {
+        seen(number, "stuck-containers", &format!("gh-jit-{number}"), minute)
+            .asks(WAITING)
+            .with("reason", reason)
+    };
+    let mut jobs: Vec<Seen> =
+        (1..=8).map(|number| job(number, i64::from(number) * 60, "ContainerCreating")).collect();
+    jobs[2] = job(3, 180, "ContainerCreating").ended();
+    jobs.push(job(9, 90, "ImagePullBackOff"));
+    jobs.push(job(10, 60 * 48, "ContainerCreating"));
+    let title = "8 runner jobs stuck in ContainerCreating".to_owned();
+    assert_eq!(clusters(&jobs), [(title, (0..8).collect(), 60)]);
+}
+
+#[test]
+fn deploys_that_wait_for_each_other_are_one_problem() {
+    let wait = |number: u8, project: &str, minute: i64| {
+        seen(number, "deploy-queue", project, minute).asks(OLDEST).with("project", project)
+    };
+    let line = [wait(1, "elo", 0), wait(2, "lune", 90), wait(3, "atlas", 200)];
+    let title = "3 projects waiting in line to deploy: elo, lune and atlas".to_owned();
+    assert_eq!(clusters(&line), [(title, vec![0, 1, 2], 0)]);
+    assert_eq!(clusters(&line[..1]), Vec::new());
+}
+
+#[test]
+fn a_problem_that_repeats_on_one_subject_is_one_item() {
+    let twice = [
+        seen(1, "restarts", "api", 0).ended(),
+        seen(2, "crash-loop", "api", 700),
+        seen(3, "restarts", "web", 0),
+        seen(4, "restarts", "api", 0).with("namespace", "staging"),
+        seen(5, "cpu", "api", 0),
+        seen(6, "cpu", "api", 0),
+    ];
+    let title = "api is stuck restarting".to_owned();
+    assert_eq!(clusters(&twice), [(title, vec![0, 1], 0)]);
+}
+
+#[test]
+fn a_problem_that_happens_now_names_the_row_and_not_one_that_ended() {
+    let query = "100 * node_filesystem_avail_bytes / node_filesystem_size_bytes";
+    let disk = |number: u8, mountpoint: &str, minute: i64| {
+        seen(number, "disk", "box", minute).asks(query).with("mountpoint", mountpoint)
+    };
+    let ended = "box has only 3% of its disk /backup free".to_owned();
+    let now = "box has only 3% of its disk /data free".to_owned();
+    let both = [disk(1, "/backup", 0).ended(), disk(2, "/data", 700)];
+    assert_eq!(clusters(&both), [(now, vec![0, 1], 0)]);
+    assert_eq!(clusters(&both.map(Seen::ended)), [(ended, vec![0, 1], 0)]);
 }
 
 #[test]

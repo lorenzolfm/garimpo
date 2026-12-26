@@ -4,7 +4,7 @@
 }:
 let
   inherit (pkgs) lib;
-  crateDirsOf = import ./crate-dirs.nix { inherit lib root; };
+  inherit (import ./crate-dirs.nix { inherit lib root; }) crateDirsOf;
   workerCrateDirs = crateDirsOf "worker" "garimpo-worker";
   analystCrateDirs = crateDirsOf "analyst" "garimpo-analyst";
   ghStub = pkgs.writeShellScript "gh" ''

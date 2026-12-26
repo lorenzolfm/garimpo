@@ -977,7 +977,7 @@ Every file shipped by the image lives outside `/nix/store` (`includeStorePaths =
 
 The `nix` client binary itself is not baked into the image; it comes from the shared Nix daemon's `/nix/var/nix/profiles/default/bin` mounted alongside `/nix/store` (read-only), matching the daemon's Nix protocol version.
 
-`checks.<system>.workerImage` enforces an exact allowlist of image files and required directories (including `/tmp` mode `1777`), verifies that all shipped binaries are valid statically linked ELF executables (no `PT_INTERP` or `DT_NEEDED`), checks that zero `/nix/store/...` entries or absolute/escaping symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, smoke-tests relocated `git` fetch/checkout and `git-remote-https` dispatch, and negatively tests that injecting `/nix/store/...` paths, extra binaries, non-ELF scripts, or absolute/escaping symlinks fails verification.
+`checks.<system>.server.workerImage` enforces an exact allowlist of image files and required directories (including `/tmp` mode `1777`), verifies that all shipped binaries are valid statically linked ELF executables (no `PT_INTERP` or `DT_NEEDED`), checks that zero `/nix/store/...` entries or absolute/escaping symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, smoke-tests relocated `git` fetch/checkout and `git-remote-https` dispatch, and negatively tests that injecting `/nix/store/...` paths, extra binaries, non-ELF scripts, or absolute/escaping symlinks fails verification.
 
 ## Kubernetes pod shape (`homelab-2`)
 

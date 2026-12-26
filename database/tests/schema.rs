@@ -1506,3 +1506,69 @@ async fn an_open_session_is_of_an_active_admin_and_its_succeeded_sign_in() {
         ))
     );
 }
+
+#[tokio::test]
+async fn the_plain_hold_reasons_migration_leaves_no_setting_name_in_a_reason()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_test_database, client) = setup().await?;
+    let cases = [
+        ("max_suggestions_per_hour reached", "this hour's suggestions are used up"),
+        ("max_suggestions_per_day reached", "today's suggestions are used up"),
+        (
+            "max_suggestions_per_repo_per_hour reached for acme/elo",
+            "this hour's suggestions for acme/elo are used up",
+        ),
+        (
+            "max_suggestions_per_repo_per_day reached for acme/elo",
+            "today's suggestions for acme/elo are used up",
+        ),
+        ("below min_severity", "its severity is below the lowest that Sentinel suggests"),
+        ("issue outside the project repository", "its issue is outside the project's repository"),
+        ("muted in sentinel.toml: known noise", "muted in Sentinel's settings: known noise"),
+        (
+            "muted by a change someone accepted: Mute finding 0123456789abcdef",
+            "muted by a change someone accepted: Mute a problem that people keep closing as not \
+             planned",
+        ),
+        (
+            "Sentinel has no sentinel.toml, so it can't file issues",
+            "Sentinel isn't set up here, so it can't file issues",
+        ),
+        ("the finding is too new", "the finding is too new"),
+    ];
+    for (number, (old, _)) in cases.iter().enumerate() {
+        let fingerprint = format!("{number:016x}");
+        client
+            .execute(
+                "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+                   state, hold_reason, evidence_json, first_seen, last_seen, absent_sweeps,
+                   updated_at)
+                 VALUES ($1::text, 'restarts', 'metric', 'api', 'warning', 'api restarted', 'held',
+                   $2::text, '{}', now(), now(), 0, now())",
+                &[&fingerprint, old],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO sentinel_actions (fingerprint, kind, status, reason, created_at,
+                   completed_at)
+                 VALUES ($1::text, 'hold', 'recorded', $2::text, now(), now())",
+                &[&fingerprint, old],
+            )
+            .await?;
+    }
+    let up = include_str!("../../migrations/2026-12-26-145000-0000_plain_hold_reasons/up.sql");
+    let down = include_str!("../../migrations/2026-12-26-145000-0000_plain_hold_reasons/down.sql");
+    for migration in [up, up, down, up] {
+        client.batch_execute(migration).await?;
+    }
+    for reasons in [
+        "SELECT hold_reason::text FROM sentinel_findings ORDER BY fingerprint",
+        "SELECT reason::text FROM sentinel_actions ORDER BY fingerprint",
+    ] {
+        let found: Vec<String> =
+            client.query(reasons, &[]).await?.iter().map(|row| row.get(0)).collect();
+        assert_eq!(found, cases.map(|(_, plain)| plain));
+    }
+    Ok(())
+}

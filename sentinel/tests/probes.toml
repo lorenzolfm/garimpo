@@ -18,7 +18,7 @@ labels.container = "elo"
 labels.reason = "CreateContainerConfigError"
 value = 30
 subject = "elo"
-title = 'stuck in CreateContainerConfigError for 30 of the last 30 minutes'
+title = "elo can't start because a secret or setting is missing"
 
 [[case]]
 probe = "stuck-containers"
@@ -39,7 +39,7 @@ labels.container = "litd"
 labels.reason = "CrashLoopBackOff"
 value = 25
 subject = "litd"
-title = 'stuck in CrashLoopBackOff for 25 of the last 30 minutes'
+title = "litd is stuck restarting"
 
 [[case]]
 probe = "stuck-containers"
@@ -76,7 +76,7 @@ values = "2x30 3x9 4x9 5x30"
 labels = { namespace = "default", workload = "serialmint", container = "serialmint" }
 value = 3
 subject = "serialmint"
-title = 'restarted 3 times in the last hour'
+title = "serialmint restarted 3 times in an hour"
 
 [[case]]
 probe = "container-restarts"
@@ -121,7 +121,7 @@ values = "0x30 1x10 2x40"
 labels = { namespace = "default", workload = "garimpo-worker", container = "garimpo-worker" }
 value = 2
 subject = "garimpo-worker"
-title = 'killed for running out of memory (2 times in the last hour)'
+title = "garimpo-worker ran out of memory twice in an hour"
 
 [[case]]
 probe = "container-oom"
@@ -146,7 +146,7 @@ values = "_x40 1x40"
 labels = { namespace = "default", workload = "elo", container = "elo" }
 value = 1
 subject = "elo"
-title = 'killed for running out of memory (1 times in the last hour)'
+title = "elo ran out of memory"
 
 [[case]]
 probe = "container-oom"
@@ -204,7 +204,7 @@ values = "7x10"
 labels = { message_address = "github.check_run", service = "garimpo" }
 value = 2
 subject = "garimpo"
-title = 'outbox has 2 failed messages for github.check_run'
+title = "garimpo gave up on 2 messages about a GitHub check run"
 
 [[case]]
 probe = "garimpo-outbox-failed"
@@ -252,7 +252,7 @@ values = "1x10 0x30"
 labels = { project_slug = "lune", service = "garimpo" }
 value = 2
 subject = "garimpo"
-title = '2 lune jobs stuck queued for at least 15 minutes'
+title = "2 jobs of lune wait, and no worker takes them"
 
 [[case]]
 probe = "garimpo-jobs-stuck-queued"
@@ -294,7 +294,7 @@ values = "0x19 2x20"
 labels = { service = "garimpo" }
 value = 0
 subject = "garimpo"
-title = 'no online workers for at least 15 minutes'
+title = "No worker is online, so garimpo runs no jobs"
 
 [[case]]
 probe = "garimpo-no-online-workers"
@@ -334,7 +334,7 @@ values = "20+1x160"
 labels = { project_slug = "elo", job_state = "worker_lost", service = "garimpo" }
 value = 3
 subject = "garimpo"
-title = '3 elo jobs ended in worker_lost in the last hour'
+title = "3 jobs of elo lost the worker that ran them"
 
 [[case]]
 probe = "garimpo-job-failures"
@@ -392,7 +392,7 @@ values = "_x100 1x60"
 labels = { worker_name = "homelab-2", service = "garimpo" }
 value = 3
 subject = "garimpo"
-title = '3 jobs ran out of memory on homelab-2 in the last hour'
+title = "3 jobs ran out of memory on homelab-2 in an hour"
 
 [[case]]
 probe = "garimpo-out-of-memory"
@@ -431,7 +431,7 @@ values = "1x50"
 labels = { namespace = "default", workload = "elo" }
 value = 2
 subject = "elo"
-title = '2 pods have been pending for at least 15 minutes'
+title = "2 pods of elo wait for a node with room"
 
 [[case]]
 probe = "pods-pending"
@@ -482,7 +482,7 @@ values = "4000000000000x10"
 labels = { node = "homelab-2", mountpoint = "/" }
 value = 15.6
 subject = "homelab-2"
-title = '15.6% of / is free on homelab-2'
+title = "homelab-2 has only 16% of its system disk free"
 
 [[case.answers]]
 labels = { node = "homelab-2", mountpoint = "/mnt/hdd" }
@@ -526,7 +526,7 @@ values = "3000000000000-16666666x360"
 labels = { node = "homelab-2", mountpoint = "/" }
 value = 7
 subject = "homelab-2"
-title = '/ on homelab-2 fills up in 7 hours at the pace of the last 6'
+title = "The system disk of homelab-2 fills up in 7 hours"
 
 [[case.answers]]
 labels = { node = "homelab-2", mountpoint = "/mnt/hdd" }
@@ -549,7 +549,7 @@ values = "2000000000000x360"
 labels = { node = "homelab-2", mountpoint = "/" }
 value = 0
 subject = "homelab-2"
-title = '/ on homelab-2 fills up in 0 hours at the pace of the last 6'
+title = "The system disk of homelab-2 is full"
 
 [[case]]
 probe = "node-disk-filling"
@@ -589,7 +589,7 @@ values = "0x20"
 labels = { node = "homelab-2", condition = "DiskPressure" }
 value = 1
 subject = "homelab-2"
-title = 'homelab-2 reports DiskPressure and evicts pods'
+title = "homelab-2 is short of disk space and stops pods"
 
 [[case.answers]]
 labels = { node = "homelab-2", condition = "MemoryPressure" }
@@ -629,7 +629,7 @@ values = "64000000000x20"
 labels = { node = "homelab-2" }
 value = 7.8
 subject = "homelab-2"
-title = 'homelab-2 has had at most 7.8% of its memory available for 10 minutes'
+title = "homelab-2 has only 8% of its memory free"
 
 [[case]]
 probe = "node-memory-low"
@@ -668,7 +668,7 @@ values = "1x40"
 labels = { name = "garimpo" }
 value = 20
 subject = "garimpo"
-title = 'Argo CD application garimpo has been out of sync for at least 20 minutes'
+title = "garimpo doesn't run what its repository says"
 
 [[case]]
 probe = "argocd-out-of-sync"
@@ -710,7 +710,7 @@ values = "1x40"
 labels = { name = "elo" }
 value = 15
 subject = "elo"
-title = 'Argo CD application elo has been unhealthy for at least 15 minutes'
+title = "elo isn't healthy"
 
 [[case]]
 probe = "argocd-unhealthy"
@@ -753,7 +753,7 @@ values = "200x10"
 labels = { service = "postgres" }
 value = 85
 subject = "postgres"
-title = '85% of the shared Postgres connections are in use'
+title = "Postgres has 85% of its connections in use"
 
 [[case]]
 probe = "postgres-connections"
@@ -793,7 +793,7 @@ values = "3221225472+372827x1440"
 labels = { datname = "garimpo" }
 value = 8
 subject = "garimpo"
-title = 'database garimpo grew by 8 GiB in a day'
+title = "Database garimpo grew by 8 GiB in a day"
 
 [[case.answers]]
 labels = { datname = "elo" }
@@ -849,13 +849,13 @@ error=could not serialize access due to read/write dependencies among transactio
 labels = { service_name = "garimpo" }
 value = 2
 subject = "garimpo"
-title = '2 database conflicts or lock timeouts reached clients in 15 minutes'
+title = "garimpo lost 2 requests to database conflicts"
 
 [[case.answers]]
 labels = { service_name = "elo" }
 value = 1
 subject = "elo"
-title = '1 database conflicts or lock timeouts reached clients in 15 minutes'
+title = "elo lost 1 request to database conflicts"
 
 [[case]]
 probe = "database-conflicts"
@@ -905,7 +905,7 @@ values = "0+60x60"
 labels = { service = "garimpo" }
 value = 10
 subject = "garimpo"
-title = '10% of HTTP requests failed with a 5xx in 15 minutes'
+title = "garimpo answers 10% of its requests with an error"
 
 [[case]]
 probe = "http-server-errors"
@@ -997,7 +997,7 @@ originService=http://btcpayserver.default.svc.cluster.local:80"""
 labels = { origin = "elo" }
 value = 14
 subject = "elo"
-title = "the public site can't be reached (14 failed requests in 15 minutes)"
+title = "The public site of elo can't be reached"
 
 [[case.answers]]
 labels = { origin = "lune-site" }
@@ -1040,7 +1040,7 @@ values = "0+40x30"
 labels = { service = "cloudflared" }
 value = 30
 subject = "cloudflared"
-title = 'the public sites answered 30 requests with a 5xx in 15 minutes'
+title = "The public sites answered 30 requests with an error"
 
 [[case]]
 probe = "public-sites-server-errors"
@@ -1082,7 +1082,7 @@ values = "300x10"
 labels = { project_slug = "garimpo", check_name = "runnerEntrypoint" }
 value = 26
 subject = "garimpo"
-title = 'runnerEntrypoint has run for 26 times its usual longest'
+title = "runnerEntrypoint of garimpo takes 26 times longer than usual"
 
 [[case]]
 probe = "garimpo-job-overrunning"
@@ -1137,7 +1137,7 @@ values = "300x145"
 labels = { project_slug = "lune", service = "garimpo" }
 value = 145
 subject = "garimpo"
-title = 'a job of lune has waited 145 minutes for a worker'
+title = "A job of lune has waited 2 hours for a worker"
 
 [[case.answers]]
 labels = { project_slug = "garimpo", service = "garimpo" }
@@ -1189,7 +1189,7 @@ values = "9000x13"
 labels = { project_slug = "elo", service = "garimpo" }
 value = 13
 subject = "garimpo"
-title = 'a deploy of elo has waited 13 minutes behind other deploys'
+title = "A deploy of elo has waited 13 minutes in line"
 
 [[case]]
 probe = "garimpo-deploy-waiting"
@@ -1230,7 +1230,7 @@ values = "130x10"
 labels = { project_slug = "serialmint", check_name = "deploy" }
 value = 14
 subject = "serialmint"
-title = 'the last deploy took 14 minutes'
+title = "The last deploy of serialmint took 14 minutes"
 
 [[case.answers]]
 labels = { project_slug = "elo", check_name = "deploy" }
@@ -1272,7 +1272,7 @@ values = "0x10"
 labels = { project_slug = "serialmint", check_name = "deploy" }
 value = 1
 subject = "serialmint"
-title = 'the last deploy of the default branch failed'
+title = "The last deploy of serialmint failed"
 
 [[case.answers]]
 labels = { project_slug = "elo", check_name = "deploy" }
@@ -1311,7 +1311,7 @@ values = "2x10"
 labels = { service = "garimpo" }
 value = 4
 subject = "garimpo"
-title = '4 jobs failed on the network in the last day'
+title = "4 CI jobs failed on the network in a day"
 
 [[case]]
 probe = "garimpo-network-failures"
@@ -1350,7 +1350,7 @@ values = "0x10"
 labels = { project_slug = "elo", job_kind = "mutation", service = "garimpo" }
 value = 4
 subject = "garimpo"
-title = "4 mutation slots of elo in a row failed or didn't run"
+title = "The last 4 mutation runs of elo failed"
 
 [[case.answers]]
 labels = { project_slug = "elo", job_kind = "fuzz", service = "garimpo" }
@@ -1395,13 +1395,13 @@ values = "344400+60x20"
 labels = { worker_name = "homelab-2", service = "garimpo" }
 value = 20
 subject = "garimpo"
-title = 'worker homelab-2 has been offline for 20 minutes'
+title = "Worker homelab-2 has been offline for 20 minutes"
 
 [[case.answers]]
 labels = { worker_name = "macbook", service = "garimpo" }
 value = 5760
 subject = "garimpo"
-title = 'worker macbook has been offline for 5760 minutes'
+title = "Worker macbook has been offline for 4 days"
 
 [[case]]
 probe = "garimpo-worker-offline"
@@ -1445,7 +1445,7 @@ values = "0+60x45"
 labels = { worker_name = "macbook", worker_gate = "disk", service = "garimpo" }
 value = 45
 subject = "garimpo"
-title = 'worker macbook has been held back by disk for 45 minutes'
+title = "Worker macbook takes no jobs for lack of disk space"
 
 [[case]]
 probe = "garimpo-worker-held-back"
@@ -1487,7 +1487,7 @@ values = "0x10"
 labels = { worker_name = "macbook", service = "garimpo" }
 value = 3
 subject = "garimpo"
-title = 'worker macbook has run an old build for 3 days'
+title = "Worker macbook has run an old version for 3 days"
 
 [[case.answers]]
 labels = { worker_name = "homelab-2", service = "garimpo" }

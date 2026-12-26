@@ -119,6 +119,7 @@ fn proto_source(source: features::inbox::detail::Source) -> crate::proto::InboxS
         text: source.text,
         url: source.url,
         at: source.at.map(crate::grpc::timestamp),
+        technical_detail: source.detail.unwrap_or_default(),
     }
 }
 
@@ -195,5 +196,8 @@ pub(in crate::grpc) fn proto_detail(
         covering_fingerprint: detail
             .covered_by
             .map(database::types::sentinel::SentinelFingerprint::into_string),
+        what_is_wrong: detail.wrong,
+        why_it_matters: detail.matters,
+        no_recommendation: detail.no_recommendation.unwrap_or_default(),
     }
 }

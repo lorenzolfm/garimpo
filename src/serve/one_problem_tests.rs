@@ -358,7 +358,7 @@ async fn the_last_sweep_keeps_its_plan_and_a_failing_one_is_named_with_its_reaso
     assert_eq!((report.steps_total, report.steps.len()), (2, 2));
     let suggested = &report.steps[0];
     assert_eq!(suggested.decided(), crate::proto::SentinelDecided::Suggested);
-    assert!(suggested.title.contains("PoolEmpty"), "{}", suggested.title);
+    assert_eq!(suggested.title, "payroll: Pool empty");
     let held = &report.steps[1];
     assert_eq!(held.decided(), crate::proto::SentinelDecided::Held);
     assert!(held.reason.as_ref().unwrap().contains("suggestions"), "{:?}", held.reason);

@@ -29,6 +29,10 @@ const CARGO_LOG_BUILDS_MAX: usize = 64;
 const CARGO_LOG_COMMANDS_MAX: usize = 256;
 
 const CHECK_BUDGET_SECONDS: f64 = 300.0;
+const LOW: database::types::insights::OptionEffort = database::types::insights::OptionEffort::Low;
+const MEDIUM: database::types::insights::OptionEffort =
+    database::types::insights::OptionEffort::Medium;
+const HIGH: database::types::insights::OptionEffort = database::types::insights::OptionEffort::High;
 const CI_MIN_SAMPLES: u32 = 5;
 const CI_MIN_WEEKLY_MINUTES: f64 = 10.0;
 const FLAKY_CHECK_MIN_RATE: f64 = 0.05;
@@ -367,10 +371,12 @@ fn make_rank(
     score
 }
 
+type Ratings = [database::types::insights::OptionEffort; 3];
+
 fn make_option(
     title: &str,
     tradeoffs: &str,
-    effort: database::types::insights::OptionEffort,
+    [impact, scope, risk]: Ratings,
     recommended: bool,
 ) -> database::types::insights::InsightOption {
     database::types::insights::InsightOption::try_new(
@@ -379,10 +385,11 @@ fn make_option(
             tradeoffs,
             database::types::insights::INSIGHT_OPTION_TRADEOFFS_BYTES_MAX,
         ),
-        effort,
+        scope,
         recommended,
     )
     .unwrap_or_else(|_| unreachable!("sanitized option satisfies InsightOption bounds"))
+    .rated(database::types::insights::OptionRatings { impact, scope, risk })
 }
 
 fn make_evidence(
@@ -451,10 +458,6 @@ fn check_or_project_scope(name: &str) -> database::types::insights::InsightScope
     )
 }
 
-fn format_duration_brief(seconds: f64) -> String {
-    if seconds >= 60.0 { format!("{:.1}m", seconds / 60.0) } else { format!("{seconds:.0}s") }
-}
-
 fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
     fuzzing::suggest_no_work(inputs, out);
     fuzz_trends::suggest(inputs, out);
@@ -478,21 +481,17 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
             || format!("/projects/{}/fuzzing", inputs.project_slug),
             |id| format!("/projects/{}/crashes/{}", inputs.project_slug, *id),
         );
-        let mut details = vec![
-            format!("target: {}", crash.target_name),
-            format!("kind: {}", crash.kind),
-            format!("occurrences: {}", crash.occurrence_count),
-        ];
+        let named = crate::insights::wording::name(&crash.target_name);
+        let times = crate::insights::wording::plural(crash.occurrence_count, "run", "runs");
+        let mut details = vec![format!("signature: {}", crash.signature)];
+        details.push(format!("kind: {}", crash.kind));
         if let Some(err) = crash.error_summary.as_deref() {
             details.push(sanitize_single_line(err, 220));
         }
         let query =
             format!("fuzz_target=\"{}\" signature=\"{}\"", crash.target_name, crash.signature);
         let evidence = make_evidence(
-            &format!(
-                "Unacknowledged {} crash in fuzz target {} ({} occurrence(s), signature {}).",
-                crash.kind, crash.target_name, crash.occurrence_count, crash.signature
-            ),
+            &format!("{times} of fuzz target {named} ended in the same crash."),
             Some("fuzz_unacknowledged_crashes"),
             Some(&query),
             Some(&link),
@@ -502,22 +501,18 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
         );
         let options = make_options(vec![
             make_option(
-                "Fix root cause and lock reproducer as a regression test",
-                "Eliminates the crash permanently and prevents regressions; \
-                 requires debugging and code review.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Fix the crash in {named} and keep its input as a test"),
+                "Run the saved input against the target, find the first wrong assumption, and fix \
+                 it there. The input then stays as a regression test, so the crash can't come \
+                 back unseen.",
+                [HIGH, MEDIUM, LOW],
                 true,
             ),
             make_option(
-                "Add strict input boundary guard before the panicking path",
-                "Fast mitigation with low blast radius, but may mask deeper invariant violations.",
-                database::types::insights::OptionEffort::Low,
-                false,
-            ),
-            make_option(
-                "Minimize crash input and add to checked-in seed corpus",
-                "Speeds up local reproduction and CI replay, but does not resolve the crash alone.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Reject the bad input before {named} uses it"),
+                "Check the input at the edge and return an error instead of crashing. It is \
+                 quicker, but it can hide a deeper mistake in the same code.",
+                [MEDIUM, LOW, MEDIUM],
                 false,
             ),
         ]);
@@ -525,23 +520,23 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
             signal_kind: kind,
             fingerprint: fp,
             target,
-            title: make_title(&format!(
-                "Fix {} crash in fuzz target {}",
-                crash.kind, crash.target_name
+            title: make_title(&crate::insights::wording::fuzz_crash_title(
+                &inputs.project_slug,
+                &crash.target_name,
+                &crash.kind,
             )),
             summary: make_summary(&format!(
-                "Fuzzing found {} unacknowledged {} crash occurrence(s) in {}.",
-                crash.occurrence_count, crash.kind, crash.target_name
+                "Fuzzing found an input that breaks {named}. {times} ended in this crash, and \
+                 nobody has marked it as known."
             )),
             action: make_action(&format!(
-                "Reproduce and fix crash {} in fuzz target {} and commit a regression test.",
-                crash.signature, crash.target_name
+                "Reproduce the crash of fuzz target {}, fix it, and commit a regression test.",
+                crash.target_name
             )),
             evidence,
             options,
             expected_impact: make_impact(&format!(
-                "Eliminate {} recurring fuzz crash(es) on {}",
-                crash.occurrence_count, crash.target_name
+                "Fuzzing gets past this crash and tests the code of {named} behind it"
             )),
             confidence,
             rank_score,
@@ -570,45 +565,36 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                     make_confidence(0.65 + (f64::from(target_stats.total_runs.min(10)) * 0.025));
                 let rank_score =
                     make_rank(75.0 + crash_rate * 30.0, confidence, kind, &inputs.outcome_history);
+                let named = crate::insights::wording::name(&target_stats.target_name);
                 let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
                 let link = format!("/projects/{}/fuzzing", inputs.project_slug);
                 let evidence = make_evidence(
                     &format!(
-                        "Fuzz target {} crashed in {}/{} recent runs ({:.0}% crash rate).",
-                        target_stats.target_name,
-                        target_stats.crashed_runs,
-                        target_stats.total_runs,
-                        crash_rate * 100.0
+                        "{} of the {} latest runs of fuzz target {named} crashed.",
+                        target_stats.crashed_runs, target_stats.total_runs
                     ),
                     Some("fuzz_crash_rate"),
                     Some(&query),
                     Some(&link),
                     Some("View fuzzing targets"),
                     target_stats.total_runs,
-                    vec![format!(
-                        "crashed runs: {}/{}",
-                        target_stats.crashed_runs, target_stats.total_runs
-                    )],
+                    Vec::new(),
                 );
                 let options = make_options(vec![
                     make_option(
-                        "Triage and fix the highest-frequency crash signature",
-                        "Restores productive fuzzing time and stops repeated slot failures; \
-                         requires root-cause fix.",
-                        database::types::insights::OptionEffort::Medium,
+                        &format!("Fix the crash that {named} hits most often"),
+                        &format!(
+                            "Open the newest crash of {named} and fix its cause. The runs then go \
+                             past that point and reach code that they never tested."
+                        ),
+                        [HIGH, MEDIUM, LOW],
                         true,
                     ),
                     make_option(
-                        "Split harness into smaller parser and state-machine targets",
-                        "Isolates noisy panics from deeper coverage exploration; \
-                         adds target maintenance.",
-                        database::types::insights::OptionEffort::High,
-                        false,
-                    ),
-                    make_option(
-                        "Add timeout/allocation guardrails in fuzz harness",
-                        "Prevents OOM/timeout noise quickly, though real bugs must still be fixed.",
-                        database::types::insights::OptionEffort::Low,
+                        &format!("Split {named} into smaller fuzz targets"),
+                        "Give the part that crashes a target of its own. The rest of the code \
+                         then gets its full time, but there is one more target to maintain.",
+                        [MEDIUM, HIGH, LOW],
                         false,
                     ),
                 ]);
@@ -616,28 +602,25 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                     signal_kind: kind,
                     fingerprint: fp,
                     target,
-                    title: make_title(&format!(
-                        "Reduce {:.0}% crash rate on fuzz target {}",
-                        crash_rate * 100.0,
-                        target_stats.target_name
+                    title: make_title(&crate::insights::wording::crash_rate_title(
+                        &inputs.project_slug,
+                        &target_stats.target_name,
+                        target_stats.crashed_runs,
+                        target_stats.total_runs,
                     )),
                     summary: make_summary(&format!(
-                        "{} crashed in {}/{} recent fuzz runs.",
-                        target_stats.target_name,
-                        target_stats.crashed_runs,
-                        target_stats.total_runs
+                        "{} of the runs of {named} crash, and a run that crashes stops early.",
+                        crate::insights::wording::percent(crash_rate)
                     )),
                     action: make_action(&format!(
-                        "Resolve recurring crashes in fuzz target {} \
-                         so batch slots explore new coverage.",
+                        "Fix the crashes that fuzz target {} keeps hitting, so that its runs \
+                         reach new code.",
                         target_stats.target_name
                     )),
                     evidence,
                     options,
                     expected_impact: make_impact(&format!(
-                        "Drop {} crash rate from {:.0}% to <5%",
-                        target_stats.target_name,
-                        crash_rate * 100.0
+                        "The runs of {named} use their whole time to look for new problems"
                     )),
                     confidence,
                     rank_score,
@@ -697,35 +680,28 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
             kind,
             &inputs.outcome_history,
         );
-        let cluster_label = match cluster.function_name.as_deref() {
-            Some(fn_name) if !fn_name.trim().is_empty() => {
-                format!("{}::{}", cluster.file, fn_name.trim())
-            },
-            _ => cluster.file.clone(),
-        };
-        let survivor_noun =
-            if cluster.surviving_count == 1 { "surviving mutant" } else { "surviving mutants" };
-        let kinds_summary = if cluster.mutant_kinds.is_empty() {
-            String::new()
-        } else {
-            cluster
-                .mutant_kinds
-                .iter()
-                .take(4)
-                .map(|entry| format!("{} ({})", entry.kind, entry.count))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut details = vec![
-            format!("package: {}", cluster.package),
-            format!(
-                "priority: {} (score {})",
-                cluster.priority_tier.as_str(),
-                cluster.priority_score
-            ),
-        ];
-        if !kinds_summary.is_empty() {
-            details.push(format!("kinds: {kinds_summary}"));
+        let place =
+            crate::insights::wording::code_place(&cluster.file, cluster.function_name.as_deref());
+        let changes =
+            crate::insights::wording::plural(cluster.surviving_count, "change", "changes");
+        let mut details = vec![format!("package: {}", cluster.package)];
+        details.push(match cluster.function_name.as_deref().map(str::trim) {
+            Some(function) if !function.is_empty() => format!("code: {}::{function}", cluster.file),
+            _ => format!("code: {}", cluster.file),
+        });
+        details.push(format!(
+            "priority: {} (score {})",
+            cluster.priority_tier.as_str(),
+            cluster.priority_score
+        ));
+        let kinds: Vec<_> = cluster
+            .mutant_kinds
+            .iter()
+            .take(4)
+            .map(|entry| format!("{} ({})", entry.kind, entry.count))
+            .collect();
+        if !kinds.is_empty() {
+            details.push(format!("kinds: {}", kinds.join(", ")));
         }
         if !cluster.exclude_re.is_empty() {
             details.push(format!("exclude_re: {}", cluster.exclude_re));
@@ -750,14 +726,7 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
         };
         let link = format!("/projects/{}/mutants", inputs.project_slug);
         let evidence = make_evidence(
-            &format!(
-                "{} {} clustered in {} (package {}, {} priority).",
-                cluster.surviving_count,
-                survivor_noun,
-                cluster_label,
-                cluster.package,
-                cluster.priority_tier.as_str(),
-            ),
+            &format!("garimpo made {changes} in {place}, and every test still passed."),
             Some("mutation_cluster_survivors"),
             Some(&query),
             Some(&link),
@@ -765,36 +734,29 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
             cluster.surviving_count,
             details,
         );
-        let exclude_hint = if cluster.exclude_re.is_empty() {
-            "exclude_re".to_owned()
-        } else {
-            format!("exclude_re '{}'", cluster.exclude_re)
-        };
+        let them = if cluster.surviving_count == 1 { "it" } else { "each of them" };
         let options = make_options(vec![
             make_option(
-                &format!("Add behavioral or invariant test for {cluster_label}"),
+                &format!("Add a test that checks what {place} does"),
                 &format!(
-                    "Directly kills all {} {} in this cluster with minimal production risk; \
-                     locks the contract against regressions.",
-                    cluster.surviving_count, survivor_noun
+                    "Write a test that fails for {them}. The evidence lists what garimpo changed. \
+                     Only tests change, so nothing can break in production."
                 ),
-                database::types::insights::OptionEffort::Medium,
+                [MEDIUM, MEDIUM, LOW],
                 true,
             ),
             make_option(
-                &format!("Delete dead or unreachable branch in {cluster_label}"),
-                "Removes untested code paths permanently and shrinks maintenance surface; \
-                 verify no edge-case callers rely on the branch.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Remove the code of {place} that nothing needs"),
+                "If no caller depends on the changed lines, delete them. Look at the callers \
+                 first, because a rare case may still need them.",
+                [LOW, MEDIUM, MEDIUM],
                 false,
             ),
             make_option(
-                "Exclude as equivalent in .cargo/mutants.toml",
-                &format!(
-                    "Mutes provably equivalent mutants cleanly in git via {exclude_hint}; \
-                     review carefully so real test gaps are not hidden."
-                ),
-                database::types::insights::OptionEffort::Low,
+                &format!("Exclude the changes of {place} that don't matter"),
+                "Some changes don't alter what the code does, so no test can notice them. List \
+                 those in .cargo/mutants.toml. An entry that is too wide hides real gaps.",
+                [LOW, LOW, MEDIUM],
                 false,
             ),
         ]);
@@ -802,28 +764,23 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
             signal_kind: kind,
             fingerprint: fp,
             target,
-            title: make_title(&format!(
-                "Kill {} {} in {cluster_label}",
-                cluster.surviving_count, survivor_noun
+            title: make_title(&crate::insights::wording::mutants_title(
+                &inputs.project_slug,
+                &place,
+                cluster.surviving_count,
             )),
             summary: make_summary(&format!(
-                "Offline mutation testing clustered {} actionable {} in {} ({}, {} priority).",
-                cluster.surviving_count,
-                survivor_noun,
-                cluster_label,
-                cluster.package,
-                cluster.priority_tier.as_str()
+                "garimpo changed the code of {place} in {}, and every test still passed. A real \
+                 mistake in the same lines would pass too.",
+                crate::insights::wording::plural(cluster.surviving_count, "way", "ways")
             )),
             action: make_action(&format!(
-                "Add a behavioral or invariant test covering the {} {} in {} (package {}).",
-                cluster.surviving_count, survivor_noun, cluster_label, cluster.package
+                "Add tests that fail for the changes that garimpo made in {place} (package {}).",
+                cluster.package
             )),
             evidence,
             options,
-            expected_impact: make_impact(&format!(
-                "Kill {} {} in {cluster_label}",
-                cluster.surviving_count, survivor_noun
-            )),
+            expected_impact: make_impact(&format!("The tests of {place} catch real mistakes")),
             confidence,
             rank_score,
             baseline_value,
@@ -849,22 +806,18 @@ fn weekly_rank(
 fn weekly_impact(
     rank: database::types::insights::InsightRankScore,
 ) -> database::types::insights::InsightExpectedImpact {
-    make_impact(&format!("~{:.1} min lost/week", rank.get()))
+    make_impact(&crate::insights::wording::lost_a_week(rank.get()))
 }
 
-fn duration_trend(daily: &[crate::performance::DailyDurationPoint]) -> String {
+fn duration_trend(daily: &[crate::performance::DailyDurationPoint]) -> Option<String> {
     let mut days = daily.iter().filter_map(|day| Some((day.date, day.p95_seconds?)));
-    if let Some((start, first)) = days.next()
-        && let Some((end, last)) = days.next_back()
-    {
-        format!(
-            "Daily p95 went from {} on {start} to {} on {end}.",
-            format_duration_brief(first),
-            format_duration_brief(last)
-        )
-    } else {
-        "Trend unavailable. Fewer than two days have duration data.".to_owned()
-    }
+    let (start, first) = days.next()?;
+    let (end, last) = days.next_back()?;
+    Some(format!(
+        "The slowest runs of a day went from {} on {start} to {} on {end}.",
+        crate::insights::wording::duration(first),
+        crate::insights::wording::duration(last)
+    ))
 }
 
 fn over_budget_seconds(series: &crate::performance::CheckDurationSeries) -> Option<f64> {
@@ -880,14 +833,18 @@ fn describe_durations(
 ) -> String {
     assert!(series.sample_count > 0);
     assert!(series.cached_count < series.sample_count);
-    let cached_share = f64::from(series.cached_count) / f64::from(series.sample_count);
+    let ran = series.sample_count - series.cached_count;
+    let typical = crate::insights::wording::duration(typical_seconds);
+    let runs = crate::insights::wording::plural(ran, "run", "runs");
+    let measured = format!("It takes {typical} in a typical run, measured over {runs}.");
+    if series.cached_count == 0 {
+        return measured;
+    }
+    let share = f64::from(series.cached_count) / f64::from(series.sample_count);
     format!(
-        "It takes a median of {} over {} uncached runs. {} of {} runs ({:.0}%) were cached.",
-        format_duration_brief(typical_seconds),
-        series.sample_count - series.cached_count,
-        series.cached_count,
-        series.sample_count,
-        cached_share * 100.0
+        "{measured} Another {} ({}) had nothing to build.",
+        crate::insights::wording::plural(series.cached_count, "run", "runs"),
+        crate::insights::wording::percent(share)
     )
 }
 
@@ -917,12 +874,13 @@ fn suggest_shared_derivation(
     )
     .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
     let jobs = shared.jobs_label();
-    let held_jobs = shared.held_checks.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
-    let median_build = format_duration_brief(saving.median_build);
+    let needed: Vec<_> = shared.needed_by.iter().map(String::as_str).collect();
+    let build = crate::insights::wording::name(name);
+    let median_build = crate::insights::wording::duration(saving.median_build);
     let evidence = make_evidence(
         &format!(
-            "{name} took a median of {median_build} in the sampled runs from {}. It takes most of \
-             the time of {held_jobs}.",
+            "Building {build} took {median_build} in a typical run from {}, most of the time of \
+             the checks that wait for it.",
             inputs.period_since(since)
         ),
         Some("shared_derivation_build"),
@@ -931,8 +889,8 @@ fn suggest_shared_derivation(
         Some(&format!("Inspect run #{}", *saving.latest_run)),
         hold.runs,
         std::iter::once(format!(
-            "Projected from {} sampled runs to {} uncached runs. Each counts at most the time \
-             spent on {name}.",
+            "garimpo read the logs of {} runs and projects them to all {} runs that built \
+             something. Each counts at most the time of this build.",
             saving.sampled_runs, saving.uncached_runs
         ))
         .chain(slowest.describe_shift())
@@ -949,28 +907,37 @@ fn suggest_shared_derivation(
         signal_kind: database::types::insights::InsightSignalKind::Metrics,
         fingerprint: CheckCard::SharedDerivation.fingerprint(name),
         target,
-        title: make_title(&format!("Building {name} holds up {jobs}")),
+        title: make_title(&crate::insights::wording::shared_build_title(
+            &inputs.project_slug,
+            name,
+            &needed,
+        )),
         summary: make_summary(&format!(
-            "{held_jobs}: {} The slowest takes a median of {} when uncached.",
-            hold.describe(),
-            format_duration_brief(typical)
+            "{jobs} need {build}, and one builds it while the others wait. {} The slowest of \
+             them takes {} in a typical run.",
+            hold.describe("They"),
+            crate::insights::wording::duration(typical)
         )),
         action: make_action(&format!(
-            "{jobs} need the same derivation, {name}. Jobs that share a Nix store wait while one \
-             of them builds it."
+            "{jobs} need the same build, {name}. Checks that share a Nix store wait while one of \
+             them builds it."
         )),
         evidence,
         options: make_options(vec![
             make_option(
-                &format!("Speed up the build of {name}"),
-                "Shortens every job that needs it. Compare its phases in the linked run first.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Speed up the build of {build}"),
+                &format!(
+                    "{jobs} wait for it, so a faster build shortens all of them. Compare its \
+                     phases in the linked run, and start with the longest one."
+                ),
+                [HIGH, MEDIUM, LOW],
                 true,
             ),
             make_option(
-                "Merge the jobs that need it into one check",
-                "Frees the slots of the waiting jobs but does not shorten the run by itself.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Merge the checks that need {build} into one"),
+                "One check then builds it once, and the slots of the waiting ones are free for \
+                 other work. The run itself doesn't get shorter.",
+                [LOW, MEDIUM, MEDIUM],
                 false,
             ),
         ]),
@@ -1022,13 +989,14 @@ fn suggest_metrics_and_ci(
         let Some(p95) = slowest.p95_seconds.filter(|v| v.is_finite()) else { continue };
         let step = inputs.slow_steps.get(&slowest.check_name);
         let cause = step.map_or(
-            "Step and derivation timings are missing from the sampled logs.",
+            "The logs that garimpo read don't show which step takes the time.",
             String::as_str,
         );
         let trend = duration_trend(
             inputs.daily_durations.get(&slowest.check_name).map_or(&[][..], Vec::as_slice),
         );
         let durations = describe_durations(slowest, typical);
+        let named = crate::insights::wording::name(&slowest.check_name);
         let fp = CheckCard::SlowestCheck.fingerprint(&slowest.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&slowest.check_name);
@@ -1042,10 +1010,9 @@ fn suggest_metrics_and_ci(
             format!("/performance?project={}&check={}", inputs.project_slug, slowest.check_name);
         let evidence = make_evidence(
             &format!(
-                "Check {} from {}: {durations} The p95 over all runs is {}.",
-                slowest.check_name,
+                "Check {named} from {}: {durations} 1 run in 20 takes {} or more.",
                 inputs.period_since(since),
-                format_duration_brief(p95)
+                crate::insights::wording::duration(p95)
             ),
             Some("job_duration_p95"),
             Some(&query),
@@ -1055,41 +1022,57 @@ fn suggest_metrics_and_ci(
             check
                 .describe_shift()
                 .into_iter()
-                .chain([
-                    hold.describe_estimate(inputs.recent_days),
-                    trend.clone(),
-                    cause.to_owned(),
-                    findings.describe(&slowest.check_name),
-                ])
+                .chain([cause.to_owned(), findings.describe(&slowest.check_name)])
+                .chain(trend)
+                .chain([hold.describe_estimate(inputs.recent_days)])
                 .collect(),
         );
+        let first = if step.is_some() {
+            make_option(
+                &format!("Shorten the longest step of check {named}"),
+                &format!(
+                    "{cause} Cache what it builds again, or move it to a check that runs beside \
+                     this one."
+                ),
+                [HIGH, MEDIUM, LOW],
+                true,
+            )
+        } else {
+            make_option(
+                &format!("Compare a typical run of check {named} with a slow one"),
+                &format!(
+                    "{cause} Open the logs of both runs side by side, and shorten the step that \
+                     differs most."
+                ),
+                [MEDIUM, LOW, LOW],
+                true,
+            )
+        };
         let options = make_options(vec![
+            first,
             make_option(
-                "Compare per-step timings on a median run and a slow run",
-                "Identifies the stage behind the delay when both runs have timings.",
-                database::types::insights::OptionEffort::Low,
-                step.is_some(),
-            ),
-            make_option(
-                "Record per-step timings on the next run",
-                "Adds instrumentation and makes nested builds visible.",
-                database::types::insights::OptionEffort::Medium,
-                step.is_none(),
+                &format!("Split check {named} into two that run at the same time"),
+                "The run then waits only for the longer half. It needs one more free worker slot, \
+                 and both halves build what they share.",
+                [MEDIUM, MEDIUM, LOW],
+                false,
             ),
         ]);
         out.push(SuggestedInsight {
             signal_kind: kind,
             fingerprint: fp,
             target,
-            title: make_title(&format!(
-                "{} exceeds the 5 min budget (median {} uncached)",
-                slowest.check_name,
-                format_duration_brief(typical)
+            title: make_title(&crate::insights::wording::slow_check_title(
+                &inputs.project_slug,
+                &slowest.check_name,
+                typical,
+                CHECK_BUDGET_SECONDS,
             )),
             summary: make_summary(&format!(
-                "{} {durations} {}",
-                hold.describe(),
-                check.describe_shift().as_deref().unwrap_or(&trend)
+                "Check {named} takes {} in a typical run, and garimpo expects at most {}. {}",
+                crate::insights::wording::duration(typical),
+                crate::insights::wording::duration(CHECK_BUDGET_SECONDS),
+                hold.describe("It")
             )),
             action: make_action(cause),
             evidence,
@@ -1138,16 +1121,16 @@ fn suggest_metrics_and_ci(
                 .unwrap_or_else(|_| unreachable!("flaky_rate is in 0.0..=1.0"));
         let confidence =
             make_confidence(0.65 + (f64::from(flaky.evaluated_commits.min(20)) * 0.015));
+        let named = crate::insights::wording::name(&flaky.check_name);
         let query = format!("project=\"{}\" check=\"{}\"", inputs.project_slug, flaky.check_name);
         let link =
             format!("/performance?project={}&check={}", inputs.project_slug, flaky.check_name);
         let evidence = make_evidence(
             &format!(
-                "Check {} flaked on {}/{} commits ({:.1}% flaky rate) from {period}.",
-                flaky.check_name,
+                "Check {named} failed and then passed on {} of {} commits ({}) from {period}.",
                 flaky.flaky_commits,
                 flaky.evaluated_commits,
-                flaky.flaky_rate * 100.0
+                crate::insights::wording::percent(flaky.flaky_rate)
             ),
             Some("flaky_rate"),
             Some(&query),
@@ -1155,22 +1138,25 @@ fn suggest_metrics_and_ci(
             Some("View flaky check history"),
             flaky.evaluated_commits,
             vec![format!(
-                "Estimated one {} rerun per flaky commit over {} days.",
-                format_duration_brief(duration),
+                "The estimate counts one more run of {} for each of these commits, over {} days.",
+                crate::insights::wording::duration(duration),
                 inputs.recent_days.days()
             )],
         );
         let options = make_options(vec![
             make_option(
-                "Compare the failing and passing logs for the same commit",
-                "Uses existing logs but needs both attempts to be retained.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Fix what makes check {named} fail at random"),
+                "Open a commit where it failed and then passed, and compare the two logs. Wait \
+                 for an event instead of a fixed time, and don't share ports, files or rows \
+                 between tests.",
+                [HIGH, MEDIUM, LOW],
                 true,
             ),
             make_option(
-                "Replay the failing commit on the original worker",
-                "Can reveal machine-specific failures at the cost of extra runs.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Run a failed commit of check {named} again on the same worker"),
+                "If it fails only there, the machine is the cause and not the code. It costs a \
+                 few extra runs.",
+                [MEDIUM, LOW, LOW],
                 false,
             ),
         ]);
@@ -1178,16 +1164,18 @@ fn suggest_metrics_and_ci(
             signal_kind: kind,
             fingerprint: fp,
             target,
-            title: make_title(&format!(
-                "Stabilize flaky check {} ({:.1}% flake rate)",
-                flaky.check_name,
-                flaky.flaky_rate * 100.0
+            title: make_title(&crate::insights::wording::flaky_check_title(
+                &inputs.project_slug,
+                &flaky.check_name,
             )),
             summary: make_summary(&format!(
-                "{} failed then passed on the same commit in {}/{} commits.",
-                flaky.check_name, flaky.flaky_commits, flaky.evaluated_commits
+                "Check {named} failed and then passed on the same code, on {} of {} commits.",
+                flaky.flaky_commits, flaky.evaluated_commits
             )),
-            action: make_action("Job outcomes do not identify the failing test or step."),
+            action: make_action(
+                "Compare a failed attempt with one that passed on the same commit, and fix what \
+                 differs.",
+            ),
             evidence,
             options,
             expected_impact: weekly_impact(rank_score),
@@ -1229,14 +1217,17 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
             kind,
             &inputs.outcome_history,
         );
+        let (span, service) = (
+            crate::insights::wording::name(&anomaly.span_name),
+            crate::insights::wording::name(&anomaly.service),
+        );
+        let slowest = crate::insights::wording::duration(p95_secs);
+        let failed = crate::insights::wording::percent(error_rate);
         let evidence = make_evidence(
             &format!(
-                "Span {} in {} has p95 {:.0}ms and {:.1}% error rate across {} traces.",
-                anomaly.span_name,
-                anomaly.service,
-                p95_ms,
-                error_rate * 100.0,
-                anomaly.sample_count
+                "1 call in 20 of {span} in {service} takes {slowest} or more, and {failed} of the \
+                 calls fail. garimpo looked at {}.",
+                crate::insights::wording::plural(anomaly.sample_count, "trace", "traces")
             ),
             Some("tempo_span_p95_ms"),
             anomaly.query.as_deref(),
@@ -1246,29 +1237,40 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
             vec![
                 format!("service: {}", anomaly.service),
                 format!("span: {}", anomaly.span_name),
-                format!("p95: {:.0}ms, error rate: {:.1}%", p95_ms, error_rate * 100.0),
+                format!("p95: {p95_ms:.0}ms, error rate: {:.1}%", error_rate * 100.0),
             ],
         );
-        let options = make_options(vec![
+        let first = if error_rate >= crate::insights::wording::FAILING_FROM {
             make_option(
-                &format!(
-                    "Optimize {} query/serialization inside {}",
-                    anomaly.span_name, anomaly.service
-                ),
-                "Cuts tail latency directly and reduces downstream contention; requires profiling.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Fix what makes {span} in {service} fail"),
+                "Open a failed trace and read the error of its last call. Fix that cause first, \
+                 because trying again only hides it.",
+                [HIGH, MEDIUM, LOW],
                 true,
-            ),
+            )
+        } else {
             make_option(
-                "Add short-TTL caching or batching on repeated span calls",
-                "Quick latency win for read-heavy spans; introduces cache invalidation tradeoffs.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Speed up {span} in {service}"),
+                "Open the slowest trace and find the call that takes the time. Fix that query or \
+                 call first, because the rest waits for it.",
+                [HIGH, MEDIUM, LOW],
+                true,
+            )
+        };
+        let options = make_options(vec![
+            first,
+            make_option(
+                &format!("Reuse the last answer of {span} for a few seconds"),
+                "Repeated reads then get an answer at once. People can see data that is a few \
+                 seconds old.",
+                [MEDIUM, MEDIUM, MEDIUM],
                 false,
             ),
             make_option(
-                "Enforce strict per-span deadline and fallback handling",
-                "Caps worst-case tail latency fast; requires acceptable degraded-mode behavior.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Set a time limit for {span}"),
+                "A slow call then fails fast instead of holding up everything behind it. Its \
+                 callers need a sensible answer for that case.",
+                [MEDIUM, LOW, MEDIUM],
                 false,
             ),
         ]);
@@ -1276,27 +1278,24 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
             signal_kind: kind,
             fingerprint: fp,
             target,
-            title: make_title(&format!(
-                "Fix slow/failing span {} in {} ({:.0}ms p95)",
-                anomaly.span_name, anomaly.service, p95_ms
+            title: make_title(&crate::insights::wording::slow_span_title(
+                &anomaly.service,
+                &anomaly.span_name,
+                p95_ms,
+                error_rate,
             )),
             summary: make_summary(&format!(
-                "Tempo traces show {} in {} running at {:.0}ms p95 with {:.1}% errors.",
-                anomaly.span_name,
-                anomaly.service,
-                p95_ms,
-                error_rate * 100.0
+                "Some calls of {span} in {service} take {slowest} or more, and {failed} of them \
+                 fail."
             )),
             action: make_action(&format!(
-                "Optimize or bound span {} in {} to cut p95 latency from {:.0}ms.",
-                anomaly.span_name, anomaly.service, p95_ms
+                "Find what makes {} in {} slow, and fix or bound it.",
+                anomaly.span_name, anomaly.service
             )),
             evidence,
             options,
             expected_impact: make_impact(&format!(
-                "Cut {} p95 latency below {:.0}ms",
-                anomaly.span_name,
-                (p95_ms * 0.5).max(50.0)
+                "Requests that call {span} get an answer sooner"
             )),
             confidence,
             rank_score,
@@ -1857,9 +1856,9 @@ fn build_project_inputs(
             slow_steps.insert(
                 job.check_name.clone(),
                 format!(
-                    "Slowest sampled Cargo step was {} ({}) in run #{}.",
+                    "The longest step that garimpo timed is {}, with {} in run #{}.",
                     step,
-                    format_duration_brief(seconds),
+                    crate::insights::wording::duration(seconds),
                     *job.run_id
                 ),
             );
@@ -2241,6 +2240,9 @@ async fn sweep_each_project(
 }
 
 #[cfg(test)]
+mod reading_tests;
+
+#[cfg(test)]
 mod tests {
     pub(super) fn completed_run(
         id: i64,
@@ -2348,10 +2350,14 @@ mod tests {
         assert_eq!(cards[0].fingerprint.as_str(), "metrics:slowest-check:image");
         assert!((cards[0].rank_score.get() - 20.0 * 40.0 / 60.0).abs() < 1e-9);
         let summary = cards[0].summary.as_str();
-        assert!(summary.contains("Finished last in 20 of 20 runs"), "{summary}");
-        assert!(summary.contains("a median of 40s"), "{summary}");
+        assert!(summary.contains("It finished last in 20 of 20 runs"), "{summary}");
+        assert!(summary.contains("kept a typical one open 40 s longer"), "{summary}");
         let details = cards[0].evidence.details();
-        assert!(details.iter().any(|line| line.starts_with("The sampled logs cannot show")));
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("don't show whether another check needs the build"))
+        );
     }
 
     #[test]
@@ -2365,12 +2371,15 @@ mod tests {
             .collect();
         let cards = super::synthesize_suggestions(&inputs_for(runs, Vec::new()));
         assert_eq!(cards.len(), 1);
-        assert!(cards[0].title.as_str().contains("median 10.0m uncached"));
+        let title = cards[0].title.as_str();
+        assert_eq!(title, "Check image of garimpo takes 2 times its time budget");
         assert!((cards[0].rank_score.get() - 4.0 * 540.0 / 60.0).abs() < 1e-9);
         let summary = cards[0].summary.as_str();
-        assert!(summary.contains("Finished last in 4 of 20 runs"), "{summary}");
-        assert!(summary.contains("10.0m over 4 uncached runs"), "{summary}");
-        assert!(summary.contains("16 of 20 runs (80%) were cached"), "{summary}");
+        assert!(summary.contains("It finished last in 4 of 20 runs"), "{summary}");
+        assert!(summary.contains("takes 10 min in a typical run"), "{summary}");
+        let measured = cards[0].evidence.summary();
+        assert!(measured.contains("10 min in a typical run, measured over 4 runs."), "{measured}");
+        assert!(measured.contains("Another 16 runs (80%) had nothing to build."), "{measured}");
     }
 
     #[test]
@@ -2832,8 +2841,12 @@ mod tests {
 
         let suggestions = super::synthesize_suggestions(&inputs);
         assert_eq!(suggestions.len(), 2);
-        assert!(suggestions[0].title.as_str().contains("seal/src/lib.rs::open"));
-        assert!(suggestions[1].title.as_str().contains("misc/src/helper.rs::parse_csv"));
+        assert!(
+            suggestions[0].title.as_str().ends_with("miss 4 changes in open of seal/src/lib.rs")
+        );
+        assert!(
+            suggestions[1].title.as_str().ends_with("miss 4 changes in parse_csv of helper.rs")
+        );
         assert_eq!(
             suggestions[0].target.metric(),
             database::types::insights::InsightMetric::MutationClusterSurvivors
@@ -2842,9 +2855,9 @@ mod tests {
         let opts = suggestions[0].options.as_slice();
         assert_eq!(opts.len(), 3);
         assert!(opts[0].recommended());
-        assert!(opts[0].title().contains("behavioral or invariant test"));
-        assert!(opts[1].title().contains("Delete dead or unreachable branch"));
-        assert!(opts[2].title().contains(".cargo/mutants.toml"));
+        assert!(opts[0].title().starts_with("Add a test that checks what open"));
+        assert!(opts[1].title().starts_with("Remove the code of open"));
+        assert!(opts[2].tradeoffs().contains(".cargo/mutants.toml"));
     }
 
     #[test]
@@ -2912,7 +2925,7 @@ mod tests {
         assert!(matches!(
             judge(16),
             database::queries::insights::RecheckVerdict::Expire(reason)
-                if reason.starts_with("The check passed on 16 commits since it last flaked")
+                if reason.starts_with("The check passed on 16 commits since it last failed")
         ));
     }
 

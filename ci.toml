@@ -7,17 +7,6 @@ extra_outputs = [
   "packages.{system}.runnerEntrypoint",
 ]
 
-[nix.when."checks.{system}.analystImage"]
-paths = [
-  "Cargo.lock",
-  "Cargo.toml",
-  "analyst/**",
-  "flake.lock",
-  "flake.nix",
-  "nix/analyst-image.nix",
-  "rust-toolchain.toml",
-]
-
 [nix.when."checks.{system}.clippyFuzz"]
 paths = [
   "**/Cargo.toml",
@@ -27,6 +16,8 @@ paths = [
   "flake.nix",
   "fuzz/fuzz_targets/**",
   "fuzz/src/**",
+  "nix/crate-dirs.nix",
+  "nix/files.nix",
   "rust-toolchain.toml",
 ]
 
@@ -37,6 +28,8 @@ paths = [
   "Cargo.lock",
   "flake.lock",
   "flake.nix",
+  "nix/crate-dirs.nix",
+  "nix/files.nix",
   "rust-toolchain.toml",
 ]
 
@@ -98,24 +91,6 @@ paths = [
   "worker/**",
 ]
 
-[nix.when."checks.{system}.workerImage"]
-paths = [
-  "Cargo.lock",
-  "Cargo.toml",
-  "flake.lock",
-  "flake.nix",
-  "nix/crate-dirs.nix",
-  "nix/worker-build.nix",
-  "nix/worker-image.nix",
-  "rust-toolchain.toml",
-  "worker/Cargo.toml",
-  "worker/src/agent.rs",
-  "worker/src/lib.rs",
-  "worker/src/logging.rs",
-  "worker/src/main.rs",
-  "worker/src/options.rs",
-]
-
 [inputs.proptest_cases]
 type = "number"
 description = "Base case count of the property sweep (256 to 2147483647)"
@@ -137,11 +112,37 @@ command = [
 ]
 
 [[steps]]
-name = "rust-builds-ignore-commit"
+name = "jobs-ignore-commit"
 arch = "x86_64-linux"
 command = [
   "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
-  ".#lib.rustBuildsIgnoreCommit.x86_64-linux",
+  ".#lib.jobsIgnoreCommit.x86_64-linux",
+]
+
+[[steps]]
+name = "filters"
+when.event = ["pull_request", "schedule", "workflow_dispatch"]
+when.paths = [
+  ".cargo/config.toml",
+  ".config/nextest.toml",
+  "**/Cargo.toml",
+  "**/clippy.toml",
+  "ci.toml",
+  "diesel.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/**",
+  "rust-toolchain.toml",
+  "rustfmt.toml",
+  "scripts/filters.sh",
+]
+arch = "x86_64-linux"
+labels = ["big"]
+timeout_secs = 7200
+needs = ["clippy", "jobs-ignore-commit", "lint", "server", "test", "testOnlyQueries", "webCheck"]
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "scripts/filters.sh",
 ]
 
 [[steps]]
@@ -179,23 +180,13 @@ needs = [
   "deny",
   "npm-audit",
   "lint-base",
-  "rust-builds-ignore-commit",
-  "actionlint",
-  "analystImage",
+  "jobs-ignore-commit",
   "clippy",
   "clippyFuzz",
   "clippyIsolated",
   "darwinModule",
-  "deployScript",
   "devShell",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
-  "formatter",
-  "installGitHooks",
-  "lineWidth",
   "lint",
-  "lintFrontend",
   "migrations",
   "nixosModule",
   "nixosModuleBoot",
@@ -203,9 +194,7 @@ needs = [
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
-  "preCommitHook",
   "runnerEntrypoint",
-  "selectExpressionsAreOneValue",
   "sentinelProbes",
   "server",
   "shared-ci-actionlint",
@@ -214,15 +203,11 @@ needs = [
   "shared-ci-nix-ci-publish-cli",
   "shared-ci-nix-ci-run-cli",
   "shared-ci-vulnix-whitelist-valid",
-  "shellcheck",
   "test",
   "testOnlyQueries",
   "testPostgres",
-  "vulnixWhitelist",
   "webCheck",
-  "weeklyScript",
   "workerDeploy",
-  "workerImage",
   "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
 ]
@@ -245,23 +230,13 @@ needs = [
   "deny",
   "npm-audit",
   "lint-base",
-  "rust-builds-ignore-commit",
-  "actionlint",
-  "analystImage",
+  "jobs-ignore-commit",
   "clippy",
   "clippyFuzz",
   "clippyIsolated",
   "darwinModule",
-  "deployScript",
   "devShell",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
-  "formatter",
-  "installGitHooks",
-  "lineWidth",
   "lint",
-  "lintFrontend",
   "migrations",
   "nixosModule",
   "nixosModuleBoot",
@@ -269,9 +244,7 @@ needs = [
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
-  "preCommitHook",
   "runnerEntrypoint",
-  "selectExpressionsAreOneValue",
   "sentinelProbes",
   "server",
   "shared-ci-actionlint",
@@ -280,15 +253,11 @@ needs = [
   "shared-ci-nix-ci-publish-cli",
   "shared-ci-nix-ci-run-cli",
   "shared-ci-vulnix-whitelist-valid",
-  "shellcheck",
   "test",
   "testOnlyQueries",
   "testPostgres",
-  "vulnixWhitelist",
   "webCheck",
-  "weeklyScript",
   "workerDeploy",
-  "workerImage",
   "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
 ]

@@ -341,4 +341,5 @@ message Slot {
   optional int64 run_id = 17;
   optional uint32 shard_index = 18;
   optional uint32 shard_count = 19;
+  optional string failure_reason = 20;
 }

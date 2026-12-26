@@ -194,13 +194,32 @@ fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_ma
         "| | |",
         "| --- | --- |",
         "| **Subject** | `db-1` |",
-        "| **Severity** | critical |",
-        "| **Probe** | `disk-full` (metric) |",
+        "| **Priority** | Critical |",
         "| **Seen** | 2026-12-13 00:40 UTC |",
         "",
         "#### What happened",
         "",
-        "At 2026-12-13 00:40 UTC, `db-1` measured `0.95`. The probe reports each value >= `0.9`.",
+        "The disk of db-1 has little space left. The last value was 0.95, and garimpo reports 0.9 \
+         or more. Seen at 2026-12-13 00:40 UTC.",
+        "",
+        "#### Why it matters",
+        "",
+        "When it is full, nothing more can be written to it.",
+        "",
+        "#### Likely cause",
+        "",
+        "Images, build results, logs or backups pile up on it.",
+        "",
+        "#### What to do",
+        "",
+        "1. **Delete old images and build results on db-1** (recommended). They are the usual \
+         cause, and both can be downloaded or built again. It frees the most space for the least \
+         work. Impact high, scope low, risk low.",
+        "2. **Limit how much the directory that grew may keep**. Set a shorter retention or a size \
+         limit for it. That stops the disk from filling up again. Impact high, scope medium, \
+         risk low.",
+        "3. **Move data to a larger disk**. It helps if everything on the disk is needed. Whatever \
+         uses the data stops while it moves. Impact medium, scope high, risk medium.",
         "",
         "#### Evidence",
         "",
@@ -214,16 +233,6 @@ fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_ma
         "",
         "- `host` = `db-1`",
         "- `mount` = `/var`",
-        "",
-        "#### Likely cause",
-        "",
-        "Something changed at about the time the value crossed the threshold: a deploy, a \
-         setting, or the load.",
-        "",
-        "#### Suggested fix",
-        "",
-        "Find when the value crossed the threshold and undo or fix what changed then. If the value \
-         is normal, change the threshold of the probe.",
         "",
         "#### Runbook",
         "",
@@ -245,7 +254,7 @@ fn a_metric_issue_reads_facts_evidence_labels_runbook_and_teaching_before_its_ma
     ]
     .join("\n");
     assert_eq!(draft.body, expected);
-    assert_eq!(draft.title, "[sentinel] db-1: disk /var at 0.95");
+    assert_eq!(draft.title, "[sentinel] The disk of db-1 is almost full");
     assert_eq!(draft.labels, ["sentinel", "sentinel:critical", "sentinel:metric"]);
 }
 
@@ -257,7 +266,26 @@ fn a_recurrence_comment_shows_the_alert_its_age_summary_description_labels_and_r
     let footer =
         format!("<sub>Filed by garimpo sentinel. Fingerprint `{}`.</sub>", finding.fingerprint());
     let details = [
-        "At 2026-12-13 00:40 UTC, a Grafana alert about `elo` had been firing for 4 h 40 min.",
+        "The disk of elo has little space left. Seen at 2026-12-13 00:40 UTC.",
+        "",
+        "#### Why it matters",
+        "",
+        "When it is full, nothing more can be written to it.",
+        "",
+        "#### Likely cause",
+        "",
+        "Images, build results, logs or backups pile up on it.",
+        "",
+        "#### What to do",
+        "",
+        "1. **Delete old images and build results on elo** (recommended). They are the usual \
+         cause, and both can be downloaded or built again. It frees the most space for the least \
+         work. Impact high, scope low, risk low.",
+        "2. **Limit how much the directory that grew may keep**. Set a shorter retention or a size \
+         limit for it. That stops the disk from filling up again. Impact high, scope medium, \
+         risk low.",
+        "3. **Move data to a larger disk**. It helps if everything on the disk is needed. Whatever \
+         uses the data stops while it moves. Impact medium, scope high, risk medium.",
         "",
         "#### Evidence",
         "",
@@ -275,14 +303,6 @@ fn a_recurrence_comment_shows_the_alert_its_age_summary_description_labels_and_r
         "- `alertname` = `DiskFull`",
         "- `app` = `elo`",
         "- `severity` = `critical`",
-        "",
-        "#### Likely cause",
-        "",
-        "The condition of the alert rule holds. Its summary and labels above say where.",
-        "",
-        "#### Suggested fix",
-        "",
-        "Open the alert rule, find when it started to fire, and undo or fix what changed then.",
         "",
         "#### Look closer",
         "",
@@ -310,8 +330,8 @@ fn titles_name_the_subject_only_when_the_finding_title_does_not_already() {
     let title = |probe: usize, pairs: &[(&str, &str)]| {
         sentinel::render::title(&metric_finding(&config, probe, pairs).unwrap())
     };
-    assert_eq!(title(0, &[("host", "db-1"), ("mount", "/")]), "[sentinel] db-1: disk / at 0.95");
-    assert_eq!(title(0, &[("mount", "/")]), "[sentinel] disk / at 0.95");
+    let full = "[sentinel] The disk of db-1 is almost full";
+    assert_eq!(title(0, &[("host", "db-1"), ("mount", "/")]), full);
     assert_eq!(title(1, &[("host", "db-1")]), "[sentinel] db-1 is out of disk");
     assert_eq!(title(2, &[("host", "db-1")]), "[sentinel] DB-1");
     assert_eq!(title(2, &[("host", "db-2")]), "[sentinel] db-2: DB-1");

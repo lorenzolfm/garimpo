@@ -1,4 +1,5 @@
 pub mod suggest;
+pub(crate) mod wording;
 
 pub const BASELINE_DAYS_DEFAULT: u16 = 30;
 pub const BASELINE_DAYS_MAX: u16 = 365;
@@ -664,6 +665,11 @@ pub(crate) fn audience(
 }
 
 #[must_use]
+pub fn shown_title(project: &database::types::ProjectSlug, stored: &str) -> String {
+    wording::shown_title(project.as_str(), stored)
+}
+
+#[must_use]
 pub fn render_handoff_issue(
     insight: &database::queries::insights::Insight,
     project_slug: &database::types::ProjectSlug,
@@ -673,7 +679,7 @@ pub fn render_handoff_issue(
     let fleet = is_about_the_fleet(insight);
     let action = public_action(insight);
     let scope = if fleet { "fleet".to_owned() } else { insight.target.scope().to_string() };
-    let title = insight.title.as_str().to_owned();
+    let title = wording::title(project_slug.as_str(), insight);
     assert_ne!(title, "");
     let mut lines: Vec<String> = Vec::new();
     lines.push("## Why".to_owned());

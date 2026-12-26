@@ -1,15 +1,12 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
+  import GradeLabel from "$lib/components/inbox/GradeLabel.svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { kindHref } from "$lib/inbox";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
-  import {
-    findingSeverityTone,
-    slotStatusTone,
-    type BriefingViewState,
-  } from "$lib/morning-briefing";
+  import { slotStatusTone, type BriefingViewState } from "$lib/morning-briefing";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
 
   interface Props {
@@ -368,7 +365,7 @@
                       </p>
                     </div>
                     <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                      <Timestamp iso={item.finishedAt ?? item.createdAt} />
+                      <RelativeTime iso={item.finishedAt ?? item.createdAt} />
                     </span>
                   </a>
                 </li>
@@ -385,7 +382,7 @@
                       <p class={rowTitleClass}>{item.projectSlug}</p>
                       {#if item.errorAt}
                         <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                          <Timestamp iso={item.errorAt} />
+                          <RelativeTime iso={item.errorAt} />
                         </span>
                       {/if}
                     </div>
@@ -513,12 +510,9 @@
                             {finding.subject}
                           </p>
                         </div>
-                        <StatusBadge
-                          size="sm"
-                          live={false}
-                          tone={findingSeverityTone(finding.severity)}
-                          label={finding.severity}
-                        />
+                        {#if finding.grade}
+                          <GradeLabel grade={finding.grade} />
+                        {/if}
                       </a>
                     </li>
                   {/each}
@@ -598,7 +592,7 @@
                         </span>
                       </p>
                       <p class="truncate font-mono text-xs text-fg-secondary">
-                        <Timestamp iso={slot.startsAt} />
+                        <RelativeTime iso={slot.startsAt} />
                       </p>
                     </div>
                     <StatusBadge

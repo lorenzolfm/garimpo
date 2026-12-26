@@ -260,7 +260,7 @@ fn item_of_finding(
     let pull_request = around.pasts.checked.pull_request(&id).or_else(|| around.closing.of(issue));
     let mut item = crate::inbox::item::Item {
         id: crate::inbox::item::ItemId::Finding(row.fingerprint.clone()),
-        title: row.title.as_str().to_owned(),
+        title: finding.title().to_owned(),
         subject: Some(row.subject.as_str().to_owned()),
         probe: Some(row.probe.as_str().to_owned()),
         project,
@@ -279,8 +279,18 @@ fn item_of_finding(
         comebacks: comebacks_of(row, around.now),
         issue_url: row.issue_url.as_deref().map(str::to_owned),
         pull_request_url: pull_request_url(issue_repo, pull_request),
-        signal: is_now.then_some(crate::inbox::item::Signal { finding, started_at }),
         repeats: None,
+        fix: sentinel::problem::of(&finding).recommended().map(|fix| fix.title.clone()),
+        signal: Some(crate::inbox::item::Signal {
+            finding,
+            started_at,
+            active_since: row.active_since,
+            is_now,
+            filed_in: row
+                .issue_repo
+                .as_ref()
+                .and_then(|repo| sentinel::config::Repo::parse(repo.as_str()).ok()),
+        }),
     };
     item.grade_by(ruled);
     around.pasts.checked.apply(&mut item, &id, row.last_seen);
@@ -343,30 +353,44 @@ fn grade_insight(
     let medium =
         |reason: &str| sentinel::grade::Graded::new(sentinel::grade::Grade::Medium, reason);
     let Some(found) = insight.fingerprint.as_ref() else {
-        return medium("Someone wrote it down to fix it.");
+        return medium("Someone looked at this and wrote it down to fix it.");
     };
     let fingerprint = found.as_str();
     let is_one_of =
         |prefixes: &[&str]| prefixes.iter().any(|prefix| fingerprint.starts_with(prefix));
     if is_one_of(&["fuzz:crash:"]) {
-        high("Fuzzing found an input that crashes the code.")
+        high("Fuzzing found an input that crashes the code, and real input can look the same.")
     } else if came_back {
-        high("It was fixed and came back.")
+        high("It was fixed once and came back.")
     } else if found.copied_finding().is_some() {
-        medium("Sentinel found it, and its finding is gone.")
+        medium("Sentinel saw it in a running service, and its finding is gone.")
     } else if is_one_of(&["metrics:flaky-check"]) {
-        medium("A check passes and fails on the same code.")
-    } else if is_one_of(&["fuzz:crash-rate", "fuzz:exec-rate", "fuzz:no-work", "fuzz:slower"]) {
-        medium("Fuzzing finds less than it could.")
+        medium("This check passes and fails on the same code, so nobody can trust a red result.")
+    } else if is_one_of(&["fuzz:crash-rate"]) {
+        medium("The fuzz target crashes so often that its runs test little else.")
+    } else if is_one_of(&["fuzz:no-work"]) {
+        medium("These fuzz runs end before they test anything.")
+    } else if is_one_of(&["fuzz:exec-rate", "fuzz:slower"]) {
+        medium("Fuzzing tries fewer inputs than before, so it finds problems later.")
     } else if fingerprint.starts_with("metrics:queue-wait") {
-        medium("CI jobs wait long for a worker.")
+        medium("CI jobs wait long for a worker, and each pull request waits with them.")
     } else if is_one_of(&["traces:anomaly:"]) {
-        medium("Requests are slower or fail more often than before.")
+        medium("People wait long for these requests, or get an error.")
     } else {
-        sentinel::grade::Graded::new(
-            sentinel::grade::Grade::Low,
-            "It's an improvement, and nothing is broken.",
-        )
+        let reason = if is_one_of(&["mutation:"]) {
+            "The tests have a gap here, and nothing is broken."
+        } else if is_one_of(&["fuzz:stuck", "fuzz:stagnant-corpus"]) {
+            "The fuzz targets still work, and only find nothing new."
+        } else if is_one_of(&[
+            "metrics:slowest-check",
+            "metrics:shared-derivation",
+            "metrics:cargo-cache-miss",
+        ]) {
+            "CI works, and only takes longer than it has to."
+        } else {
+            "It's an improvement, and nothing is broken."
+        };
+        sentinel::grade::Graded::new(sentinel::grade::Grade::Low, reason)
     }
 }
 
@@ -465,7 +489,10 @@ pub(super) async fn insight_items(
             let pull_request = checked.pull_request(&id).or_else(|| closing.of(issue));
             let mut item = crate::inbox::item::Item {
                 id: crate::inbox::item::ItemId::Insight(insight.id),
-                title: insight.title.as_str().to_owned(),
+                title: crate::insights::wording::title(
+                    project.as_deref().unwrap_or_default(),
+                    &insight,
+                ),
                 subject: None,
                 probe: None,
                 project,
@@ -489,6 +516,12 @@ pub(super) async fn insight_items(
                     .fingerprint
                     .as_ref()
                     .and_then(database::types::insights::InsightFingerprint::copied_finding),
+                fix: insight
+                    .options
+                    .as_slice()
+                    .iter()
+                    .find(|option| option.recommended())
+                    .map(|option| option.title().to_owned()),
             };
             item.grade_by(ruled);
             checked.apply(&mut item, &id, insight.created_at);
@@ -499,9 +532,9 @@ pub(super) async fn insight_items(
 
 pub(super) async fn copies_of(
     connection: &mut database::ReadConnection<'_>,
-    fingerprint: &Fingerprint,
+    fingerprints: &[Fingerprint],
 ) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
-    let copies = database::queries::insights::shown_copies_of(connection, fingerprint).await?;
+    let copies = database::queries::insights::shown_copies_of(connection, fingerprints).await?;
     insight_items(connection, copies).await
 }
 
@@ -634,6 +667,7 @@ pub(super) async fn suggestion_items(
                 ),
                 signal: None,
                 repeats: None,
+                fix: None,
             };
             item.grade_by(ruled);
             let answered_at =

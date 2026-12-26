@@ -3,6 +3,7 @@ pub const TITLE_MAX_CHARS: usize = 120;
 pub const EVIDENCE_LABELS_MAX: usize = 32;
 pub const EVIDENCE_TEXT_MAX_CHARS: usize = 2_048;
 pub const UNKNOWN_SUBJECT: &str = "unknown";
+pub(crate) const UNNAMED_ALERT: &str = "unnamed alert";
 
 const _: () = assert!(TITLE_MAX_CHARS < 256);
 const _: () = assert!(SUBJECT_MAX_CHARS > UNKNOWN_SUBJECT.len());
@@ -141,7 +142,12 @@ impl Finding {
         evidence: Evidence,
     ) -> Self {
         let title = one_line(title, TITLE_MAX_CHARS);
-        Self { fingerprint, probe, kind, subject, severity, title, runbook, evidence }
+        Self { fingerprint, probe, kind, subject, severity, title, runbook, evidence }.named()
+    }
+
+    pub(crate) fn named(mut self) -> Self {
+        self.title = crate::problem::title(&self);
+        self
     }
 
     #[must_use]

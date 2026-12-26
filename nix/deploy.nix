@@ -10,7 +10,7 @@
 }:
 let
   inherit (pkgs) lib;
-  crateDirsOf = import ./crate-dirs.nix { inherit lib root; };
+  inherit (import ./crate-dirs.nix { inherit lib root; }) crateDirsOf;
   inputsOf =
     crate: image:
     lib.concatStringsSep " " (

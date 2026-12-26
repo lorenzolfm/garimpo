@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { StatusBadge } from "$lib/components/ui";
   import {
     measureText,
@@ -67,7 +67,7 @@
     {/if}
     <p class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-fg-secondary">
       <span>{page.screen.viewport}, {page.screen.width} pixels wide</span>
-      <Timestamp iso={page.capturedAt} />
+      <RelativeTime iso={page.capturedAt} />
       {#if canRedesign}
         <a class={link} href={redesignHref(projectSlug, page.url, suggestion)}>
           Draw redesigns of this page

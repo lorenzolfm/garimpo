@@ -8,7 +8,7 @@
     rowKey,
     type InboxRowView,
   } from "$lib/inbox";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { EXACT_ZONE, exactTime } from "$lib/format";
   import InboxIcon from "./InboxIcon.svelte";
 
   interface Props {
@@ -26,7 +26,7 @@
 {#snippet moment(label: string, iso: string | null)}
   {#if iso}
     <span class="whitespace-nowrap">
-      {label} <time datetime={iso}>{momentText(iso, now, $viewerZone)}</time>
+      {label} <time datetime={iso} title={exactTime(iso)}>{momentText(iso, now, EXACT_ZONE)}</time>
     </span>
   {/if}
 {/snippet}

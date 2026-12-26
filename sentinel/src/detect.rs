@@ -92,7 +92,7 @@ pub fn metric(
             &identity,
         );
         let title = probe.title.render(sample.value, &subject, &sample.labels);
-        findings.push(crate::finding::Finding {
+        let finding = crate::finding::Finding {
             fingerprint,
             probe: probe.name.clone(),
             kind: crate::finding::ProbeKind::Metric,
@@ -111,7 +111,8 @@ pub fn metric(
                 project_slug: None,
                 project_repo: None,
             }),
-        });
+        };
+        findings.push(finding.named());
         if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
             break;
         }
@@ -232,30 +233,13 @@ pub fn log_finding(
         &flag.subject,
         &[],
     );
-    let what = match flag.verdict {
-        crate::finding::LogVerdict::New => "started logging errors".to_owned(),
-        crate::finding::LogVerdict::Spike => {
-            assert!(flag.baseline.is_finite());
-            assert!(flag.baseline > 0.0);
-            let ratio = (flag.current / flag.baseline).floor();
-            if ratio.is_finite() {
-                format!("error logs up {}x", crate::config::format_value(ratio))
-            } else {
-                "error logs spiked".to_owned()
-            }
-        },
-    };
-    let title = match templates.first() {
-        Some(first) => format!("{what}: {}", first.template),
-        None => what,
-    };
     crate::finding::Finding {
         fingerprint,
         probe: probe.name.clone(),
         kind: crate::finding::ProbeKind::Logs,
         subject: flag.subject.clone(),
         severity: probe.severity,
-        title: crate::finding::one_line(&title, crate::finding::TITLE_MAX_CHARS),
+        title: String::new(),
         runbook: probe.runbook.clone(),
         evidence: crate::finding::Evidence::Logs(crate::finding::LogEvidence {
             datasource_uid: probe.datasource_uid.as_str().to_owned(),
@@ -272,6 +256,7 @@ pub fn log_finding(
             project_repo: None,
         }),
     }
+    .named()
 }
 
 #[must_use]
@@ -329,7 +314,8 @@ pub(crate) fn alert_finding(
         .iter()
         .find_map(|name| alert.labels.get(name.as_str()).filter(|value| !value.is_empty()));
     let subject = crate::finding::Subject::from_label(subject_value.map(String::as_str));
-    let alertname = alert.labels.get("alertname").map_or("unnamed alert", String::as_str);
+    let alertname =
+        alert.labels.get("alertname").map_or(crate::finding::UNNAMED_ALERT, String::as_str);
     let severity = alert
         .labels
         .get("severity")
@@ -350,7 +336,7 @@ pub(crate) fn alert_finding(
         .get("runbook")
         .or_else(|| alert.annotations.get("runbook_url"))
         .map(|text| crate::finding::bounded_text(text, crate::config::RUNBOOK_MAX_CHARS));
-    Some(crate::finding::Finding {
+    let finding = crate::finding::Finding {
         fingerprint,
         probe: probe.name.clone(),
         kind: crate::finding::ProbeKind::Alert,
@@ -368,7 +354,8 @@ pub(crate) fn alert_finding(
             starts_at: alert.starts_at,
             ends_at,
         }),
-    })
+    };
+    Some(finding.named())
 }
 
 #[must_use]
@@ -465,42 +452,26 @@ fn project_signal(
 ) -> crate::finding::Finding {
     let subject = crate::finding::Subject::from_label(Some(project));
     let mut identity = vec![("repo".to_owned(), repo.key())];
-    let (kind, severity, title) = match &signal {
-        crate::finding::TestSignal::Crash { signature, target, crash_kind, .. } => {
+    let (kind, severity) = match &signal {
+        crate::finding::TestSignal::Crash { signature, .. } => {
             identity.push(("signature".to_owned(), signature.clone()));
-            (
-                crate::finding::ProbeKind::Crash,
-                crate::finding::Severity::Critical,
-                format!("Fuzz {crash_kind} in {target}"),
-            )
+            (crate::finding::ProbeKind::Crash, crate::finding::Severity::Critical)
         },
         crate::finding::TestSignal::Mutants { file, function, .. } => {
             identity.push(("file".to_owned(), file.clone()));
             identity.push(("function".to_owned(), function.clone()));
-            (
-                crate::finding::ProbeKind::Mutants,
-                crate::finding::Severity::Warning,
-                format!("Surviving mutants in {function} ({file})"),
-            )
+            (crate::finding::ProbeKind::Mutants, crate::finding::Severity::Warning)
         },
-        crate::finding::TestSignal::Failures { target, runs } => {
+        crate::finding::TestSignal::Failures { target, .. } => {
             identity.push(("target".to_owned(), target.clone()));
-            (
-                crate::finding::ProbeKind::Failures,
-                crate::finding::Severity::Warning,
-                format!("{} consecutive failures in {target}", runs.len()),
-            )
+            (crate::finding::ProbeKind::Failures, crate::finding::Severity::Warning)
         },
         crate::finding::TestSignal::Flaky { test, check, .. } => {
             let name = test
                 .clone()
                 .map_or_else(|| crate::flaky::Name::Check(check.clone()), crate::flaky::Name::Test);
             identity.push(name.identity());
-            (
-                crate::finding::ProbeKind::Flaky,
-                crate::finding::Severity::Warning,
-                format!("Flaky {name}"),
-            )
+            (crate::finding::ProbeKind::Flaky, crate::finding::Severity::Warning)
         },
     };
     let fingerprint = crate::fingerprint::Fingerprint::of(kind, probe, &subject, &identity);
@@ -510,7 +481,7 @@ fn project_signal(
         kind,
         subject,
         severity,
-        &title,
+        "",
         None,
         crate::finding::Evidence::Test { repo: repo.clone(), signal },
     )
@@ -556,7 +527,7 @@ fn project_sample_findings(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
     kind: crate::finding::ProbeKind,
-    build: impl Fn(&crate::sources::Sample) -> (String, crate::finding::Evidence),
+    build: impl Fn(&crate::sources::Sample) -> crate::finding::Evidence,
 ) -> Vec<crate::finding::Finding> {
     assert!(spec.threshold.is_finite());
     let mut findings = Vec::new();
@@ -568,16 +539,15 @@ fn project_sample_findings(
         let identity = project_sample_identity(&spec.project_slug, sample);
         let fingerprint =
             crate::fingerprint::Fingerprint::of(kind, &spec.probe_name, &subject, &identity);
-        let (title, evidence) = build(sample);
         findings.push(crate::finding::Finding::from_parts(
             fingerprint,
             spec.probe_name.clone(),
             kind,
             subject,
             spec.severity,
-            &title,
+            "",
             None,
-            evidence,
+            build(sample),
         ));
         if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
             break;
@@ -594,14 +564,7 @@ pub fn project_metric(
     samples: &[crate::sources::Sample],
 ) -> Vec<crate::finding::Finding> {
     project_sample_findings(spec, samples, crate::finding::ProbeKind::Metric, |sample| {
-        let title = format!(
-            "{} breached {} {} (observed {})",
-            spec.probe_name,
-            spec.comparison.as_str(),
-            crate::config::format_value(spec.threshold),
-            crate::config::rounded(sample.value, false),
-        );
-        let evidence = crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
+        crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
             datasource_uid: spec.datasource_uid.as_str().to_owned(),
             language: crate::config::QueryLanguage::Promql,
             query: spec.query.clone(),
@@ -611,8 +574,7 @@ pub fn project_metric(
             labels: evidence_labels(&sample.labels),
             project_slug: Some(spec.project_slug.clone()),
             project_repo: Some(spec.project_repo.clone()),
-        });
-        (title, evidence)
+        })
     })
 }
 
@@ -647,13 +609,7 @@ pub fn project_log_metric(
     assert!(spec.window_seconds >= 60);
     let window_minutes = spec.window_seconds / 60;
     project_sample_findings(spec, samples, crate::finding::ProbeKind::Logs, |sample| {
-        let title = format!(
-            "{} matched {} log events in {}m",
-            spec.probe_name,
-            crate::config::rounded(sample.value, true),
-            window_minutes,
-        );
-        let evidence = crate::finding::Evidence::Logs(crate::finding::LogEvidence {
+        crate::finding::Evidence::Logs(crate::finding::LogEvidence {
             datasource_uid: spec.datasource_uid.as_str().to_owned(),
             volume_query: spec.query.clone(),
             lines_query: spec.query.clone(),
@@ -666,8 +622,7 @@ pub fn project_log_metric(
             templates: Vec::new(),
             project_slug: Some(spec.project_slug.clone()),
             project_repo: Some(spec.project_repo.clone()),
-        });
-        (title, evidence)
+        })
     })
 }
 
@@ -709,19 +664,13 @@ pub fn project_tempo_traces(
         &subject,
         &identity,
     );
-    let title = match (span_name, p95_ms) {
-        (Some(span), Some(ms)) => format!("{count} trace(s) matched {span} (p95 {ms:.0}ms)"),
-        (Some(span), None) => format!("{count} trace(s) matched {span}"),
-        (None, Some(ms)) => format!("{count} matching trace(s) (p95 {ms:.0}ms)"),
-        (None, None) => format!("{count} matching trace(s) for {}", spec.probe_name),
-    };
     vec![crate::finding::Finding::from_parts(
         fingerprint,
         spec.probe_name.clone(),
         crate::finding::ProbeKind::Traces,
         subject,
         spec.severity,
-        &title,
+        "",
         None,
         crate::finding::Evidence::Traces(crate::finding::TraceEvidence {
             datasource_uid: spec.datasource_uid.as_str().to_owned(),
@@ -754,23 +703,7 @@ pub fn project_mimir_traces(
             .or_else(|| sample.label("service"))
             .unwrap_or(&spec.default_subject)
             .to_owned();
-        let title = match span_name.as_deref() {
-            Some(span) => format!(
-                "trace metric {} on {span} breached {} {} (observed {})",
-                spec.probe_name,
-                spec.comparison.as_str(),
-                crate::config::format_value(spec.threshold),
-                crate::config::rounded(sample.value, false),
-            ),
-            None => format!(
-                "trace metric {} breached {} {} (observed {})",
-                spec.probe_name,
-                spec.comparison.as_str(),
-                crate::config::format_value(spec.threshold),
-                crate::config::rounded(sample.value, false),
-            ),
-        };
-        let evidence = crate::finding::Evidence::Traces(crate::finding::TraceEvidence {
+        crate::finding::Evidence::Traces(crate::finding::TraceEvidence {
             datasource_uid: spec.datasource_uid.as_str().to_owned(),
             query: spec.query.clone(),
             service: Some(service),
@@ -785,8 +718,7 @@ pub fn project_mimir_traces(
             labels: evidence_labels(&sample.labels),
             project_slug: Some(spec.project_slug.clone()),
             project_repo: Some(spec.project_repo.clone()),
-        });
-        (title, evidence)
+        })
     })
 }
 
@@ -922,7 +854,7 @@ title = "down"
         let finding = &findings[0];
         assert_eq!(finding.kind(), crate::finding::ProbeKind::Metric);
         assert_eq!(finding.subject().as_str(), "api");
-        assert_eq!(finding.title(), "error-rate breached > 0.05 (observed 0.25)");
+        assert_eq!(finding.title(), "api: error rate is past its limit");
         match finding.evidence() {
             crate::finding::Evidence::Metric(metric) => {
                 assert_eq!(metric.datasource_uid, "mimir");
@@ -986,7 +918,7 @@ title = "down"
         let finding = &findings[0];
         assert_eq!(finding.kind(), crate::finding::ProbeKind::Logs);
         assert_eq!(finding.subject().as_str(), "api");
-        assert_eq!(finding.title(), "error-logs matched 12 log events in 15m");
+        assert_eq!(finding.title(), "api logged 12 error lines in 15 minutes");
         match finding.evidence() {
             crate::finding::Evidence::Logs(logs) => {
                 assert_eq!(logs.datasource_uid, "loki");
@@ -1069,10 +1001,7 @@ title = "down"
         let with_span = &findings[0];
         assert_eq!(with_span.kind(), crate::finding::ProbeKind::Traces);
         assert_eq!(with_span.subject().as_str(), "checkout");
-        assert_eq!(
-            with_span.title(),
-            "trace metric span-latency on POST /pay breached > 0.5 (observed 1.2)",
-        );
+        assert_eq!(with_span.title(), "POST /pay in checkout is slow or fails");
         match with_span.evidence() {
             crate::finding::Evidence::Traces(trace) => {
                 assert_eq!(trace.datasource_uid, "mimir");
@@ -1102,7 +1031,7 @@ title = "down"
         let without_span = &findings[1];
         assert_eq!(without_span.kind(), crate::finding::ProbeKind::Traces);
         assert_eq!(without_span.subject().as_str(), "fallback-svc");
-        assert_eq!(without_span.title(), "trace metric span-latency breached > 0.5 (observed 2.5)");
+        assert_eq!(without_span.title(), "fallback-svc is slow or fails");
         match without_span.evidence() {
             crate::finding::Evidence::Traces(trace) => {
                 assert_eq!(trace.service.as_deref(), Some("fallback-svc"));

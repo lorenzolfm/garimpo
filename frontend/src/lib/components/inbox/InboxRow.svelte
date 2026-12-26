@@ -7,6 +7,7 @@
     INBOX_GRADES,
     INBOX_KINDS,
     activityText,
+    ageText,
     comebacksText,
     itemHref,
     labelIn,
@@ -18,7 +19,7 @@
     type InboxMemberView,
     type InboxRowView,
   } from "$lib/inbox";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { EXACT_ZONE } from "$lib/format";
   import GradeLabel from "./GradeLabel.svelte";
   import InboxIcon from "./InboxIcon.svelte";
 
@@ -36,9 +37,10 @@
 
   const head = $derived(row.members[0]);
   const start = $derived(row.sharesCause ? null : startHref(head));
+  const fix = $derived(row.recommendedFix ?? (row.sharesCause ? null : head.recommendedFix));
   const place = $derived(row.sharesCause ? "" : placeText(row));
   const title =
-    "min-w-0 flex-1 py-3 text-left text-sm font-medium text-fg-primary " +
+    "block w-full py-3 text-left text-sm font-medium text-fg-primary " +
     "hover:text-accent-hover sm:py-2";
   const clamp = "line-clamp-2 sm:block sm:truncate";
   const startLink =
@@ -88,13 +90,15 @@
       {labelIn(INBOX_KINDS, item.kind)}
       {#if item.loopName}
         of the loop {item.loopName}
-      {:else if item.probe}
-        of <span class="font-mono text-xs">{item.probe}</span>
       {/if}
       {#if item.projectSlug ?? item.subject}
         on <span class="font-mono text-xs">{item.projectSlug ?? item.subject}</span>
       {/if}
     </dd>
+    {#if row.members.length > 1 && item.recommendedFix}
+      <dt class="text-fg-muted">Fix</dt>
+      <dd class="wrap-anywhere">{item.recommendedFix}</dd>
+    {/if}
   </dl>
   <form
     method="POST"
@@ -128,24 +132,36 @@
 <li class="group/row border-t border-border-subtle first:border-t-0">
   <div class="flex flex-wrap items-center gap-x-3 px-4 py-1 hover:bg-surface-subtle sm:flex-nowrap">
     {@render stateIcon(head)}
-    {#if row.sharesCause}
-      <Button
-        variant="plain"
-        data-row
-        aria-expanded={isOpen}
-        aria-controls={isOpen ? uid : undefined}
-        onclick={() => (isOpen = !isOpen)}
-        class={title}
-      >
-        <span class={clamp}>
-          {row.title}{row.startedAt ? ` ${sinceText(row.startedAt, now, $viewerZone)}` : ""}
-        </span>
-      </Button>
-    {:else}
-      <a data-row href={itemHref(head)} title={row.title} class={title}>
-        <span class={clamp}>{row.title}</span>
-      </a>
-    {/if}
+    <div class="min-w-0 flex-1">
+      {#if row.sharesCause}
+        <Button
+          variant="plain"
+          data-row
+          aria-expanded={isOpen}
+          aria-controls={isOpen ? uid : undefined}
+          onclick={() => (isOpen = !isOpen)}
+          class={title}
+        >
+          <span class={clamp}>
+            {row.title}{row.startedAt ? ` ${sinceText(row.startedAt, now, EXACT_ZONE)}` : ""}
+          </span>
+        </Button>
+      {:else}
+        <a data-row href={itemHref(head)} title={row.title} class={title}>
+          <span class={clamp}>{row.title}</span>
+        </a>
+      {/if}
+      {#if fix}
+        <p
+          title={fix}
+          class="-mt-2 line-clamp-2 pb-3 text-xs text-fg-secondary sm:-mt-1.5 sm:block sm:truncate
+               sm:pb-2"
+        >
+          <span class="font-medium">Fix:</span>
+          {fix}
+        </p>
+      {/if}
+    </div>
     <span
       class="order-last flex basis-full items-center gap-3 pb-2 pl-7 text-xs text-fg-secondary
              sm:order-none sm:basis-auto sm:pb-0 sm:pl-0"
@@ -167,7 +183,7 @@
             open for <RelativeTime iso={row.startedAt} {now} text={openForText} />
           {:else}
             <span class="sr-only">Age</span>
-            <RelativeTime iso={row.startedAt} {now} />
+            <RelativeTime iso={row.startedAt} {now} text={ageText} />
           {/if}
         </span>
       {/if}

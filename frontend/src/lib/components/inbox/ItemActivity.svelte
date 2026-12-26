@@ -1,14 +1,21 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import InlineCode from "$lib/components/InlineCode.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { isInternal, type EventView } from "$lib/inbox-item";
 
-  let { summary, events }: { summary: string; events: EventView[] } = $props();
+  interface Props {
+    summary: string;
+    events: EventView[];
+    now: number;
+  }
+
+  let { summary, events, now }: Props = $props();
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 </script>
 
 <div class="space-y-5">
-  <p class="max-w-3xl leading-relaxed wrap-anywhere">{summary}</p>
+  <p class="max-w-3xl leading-relaxed wrap-anywhere"><InlineCode text={summary} /></p>
   <ol class="space-y-5">
     {#each events as event, index}
       <li class="grid grid-cols-[2rem_1fr] gap-3">
@@ -24,14 +31,16 @@
               <span class="font-normal text-fg-secondary">by {event.email ?? "a person"}</span>
             {/if}
           </p>
-          <p class="text-xs text-fg-secondary"><Timestamp iso={event.at} /></p>
+          <p class="text-xs text-fg-secondary"><RelativeTime iso={event.at} {now} /></p>
           {#if event.text}
-            <p class="text-sm whitespace-pre-wrap wrap-anywhere">{event.text}</p>
+            <p class="text-sm whitespace-pre-wrap wrap-anywhere">
+              <InlineCode text={event.text} />
+            </p>
           {/if}
           {#if event.points.length > 0}
             <ul class="list-disc space-y-1 pl-5 text-sm text-fg-secondary">
               {#each event.points as point}
-                <li class="wrap-anywhere">{point}</li>
+                <li class="wrap-anywhere"><InlineCode text={point} /></li>
               {/each}
             </ul>
           {/if}

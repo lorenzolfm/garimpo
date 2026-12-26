@@ -119,7 +119,7 @@ fn a_spike_finding_names_the_rounded_down_ratio_and_its_top_template() {
         "result": [{"stream": {}, "values": [["2", "boom 1"], ["1", "boom 2"]]}]}});
     let lines = sentinel::sources::parse_streams(body.to_string().as_bytes()).unwrap();
     let finding = sentinel::detect::log_finding(probe, &flags[0], &lines);
-    assert_eq!(finding.title(), "error logs up 4x: boom <num>");
+    assert_eq!(finding.title(), "web logs 4 times more errors than before");
     let sentinel::finding::Evidence::Logs(logs) = finding.evidence() else {
         panic!("a log finding has log evidence");
     };
@@ -194,7 +194,7 @@ fn metric_findings_differ_by_identity_labels_within_one_subject() {
         &[stuck("web", "A"), stuck("web", "B")],
     );
     let titles: Vec<&str> = found.iter().map(sentinel::finding::Finding::title).collect();
-    assert_eq!(titles, ["stuck in A", "stuck in B"]);
+    assert_eq!(titles, ["web: stuck in A", "web: stuck in B"]);
     assert_ne!(found[0].fingerprint(), found[1].fingerprint());
 }
 
@@ -265,7 +265,7 @@ fn alerts_need_every_matcher_and_the_minimum_age() {
     .unwrap();
     let findings = sentinel::detect::alerts(probe, &found, now().unwrap());
     let titles: Vec<&str> = findings.iter().map(sentinel::finding::Finding::title).collect();
-    assert_eq!(titles, ["exact"]);
+    assert_eq!(titles, ["Exact"]);
 }
 
 #[test]

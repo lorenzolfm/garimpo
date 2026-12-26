@@ -88,11 +88,11 @@ pub fn issue_with_explanation(
     body.push_str("\n#### What happened\n\n");
     body.push_str(&what_happened(finding, context));
     body.push_str(&details(finding, context, explanation));
-    if let Some(runbook) = &finding.runbook
+    if let Some(runbook) = crate::problem::runbook(finding)
         && context.audience != Audience::PublicUnclaimed
     {
         body.push_str("\n#### Runbook\n\n");
-        body.push_str(&fenced(&context.audience.clean(runbook), "text"));
+        body.push_str(&fenced(&context.audience.clean(&runbook), "text"));
     }
     body.push_str(
         "\n#### Teaching Sentinel\n\n- Fixed it? Close this issue as **completed**. If it comes \
@@ -143,59 +143,22 @@ pub(crate) fn what_happened(finding: &crate::finding::Finding, context: Context<
     let at = when(context.now);
     if context.audience == Audience::PublicUnclaimed {
         return format!(
-            "At {at}, a probe found a {} problem. This repository is public and no Sentinel route \
-             claims the finding for it, so its subject, values and text stay in garimpo.\n",
-            finding.severity
+            "garimpo found a problem of {} priority at {at}. This repository is public and \
+             doesn't own it, so what it is about stays in garimpo.\n",
+            priority(finding).name().to_lowercase()
         );
     }
-    let subject = code(&context.audience.clean(finding.subject.as_str()));
-    let text = match &finding.evidence {
-        crate::finding::Evidence::Metric(metric) => format!(
-            "At {at}, {subject} measured {}. The probe reports each value {} {}.",
-            code(&crate::config::format_value(metric.value)),
-            metric.comparison.as_str(),
-            code(&crate::config::format_value(metric.threshold)),
-        ),
-        crate::finding::Evidence::Logs(logs) => format!(
-            "At {at}, {subject} had logged {} error lines in {} minutes, against {} in the same \
-             window {} hours earlier.",
-            crate::config::format_value(logs.current),
-            logs.window_minutes,
-            crate::config::format_value(logs.baseline),
-            logs.baseline_offset_hours,
-        ),
-        crate::finding::Evidence::Traces(traces) => format!(
-            "At {at}, the traces of {subject} measured {}. The probe reports each value {} {}.",
-            code(&crate::config::format_value(traces.value)),
-            traces.comparison.as_str(),
-            code(&crate::config::format_value(traces.threshold)),
-        ),
-        crate::finding::Evidence::Alert(alert) => format!(
-            "At {at}, a Grafana alert about {subject} had been firing for {}.",
-            span(context.now - alert.starts_at),
-        ),
-        crate::finding::Evidence::Test { signal, .. } => match signal {
-            crate::finding::TestSignal::Crash { .. } => {
-                format!("At {at}, a fuzz target of {subject} crashed.")
-            },
-            crate::finding::TestSignal::Mutants { .. } => {
-                format!("At {at}, no test of {subject} failed when this function was changed.")
-            },
-            crate::finding::TestSignal::Failures { runs, .. } => {
-                format!("At {at}, the last {} runs of {subject} had all failed.", runs.len())
-            },
-            crate::finding::TestSignal::Flaky { failures, attempts, streak, .. } => format!(
-                "At {at}, a test or check of {subject} had failed {failures} of {attempts} times \
-                 in {} days without a reason in the code.{}",
-                crate::flaky::WINDOW.whole_days(),
-                since_last_failure(*streak),
-            ),
-        },
-        crate::finding::Evidence::Digest(digest) => {
-            format!("At {at}, Sentinel measured itself for {}.", digest.week)
-        },
-    };
-    format!("{text}\n")
+    let wrong = crate::problem::of(finding).wrong;
+    let mut text = format!("{} Seen at {at}.", prose(&context.audience.clean(&wrong)));
+    if let crate::finding::Evidence::Test {
+        signal: crate::finding::TestSignal::Flaky { streak, .. },
+        ..
+    } = &finding.evidence
+    {
+        text.push_str(&since_last_failure(*streak));
+    }
+    text.push('\n');
+    text
 }
 
 pub(crate) fn since_last_failure(streak: Option<crate::flaky::Streak>) -> String {
@@ -217,13 +180,9 @@ fn details(
 ) -> String {
     let mut out = String::new();
     if context.audience != Audience::PublicUnclaimed {
+        out.push_str(&advice(&crate::problem::of(finding), context.audience));
         out.push_str("\n#### Evidence\n\n");
         out.push_str(&evidence(finding, context));
-        out.push_str("\n#### Likely cause\n\n");
-        out.push_str(likely_cause(finding));
-        out.push_str("\n\n#### Suggested fix\n\n");
-        out.push_str(suggested_fix(finding));
-        out.push('\n');
         if let Some(explanation) = explanation {
             out.push_str(&context.audience.clean(&triage_section(explanation)));
         }
@@ -232,91 +191,33 @@ fn details(
     out
 }
 
-pub(crate) const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
-    match &finding.evidence {
-        crate::finding::Evidence::Metric(_) => {
-            "Something changed at about the time the value crossed the threshold: a deploy, a \
-             setting, or the load."
-        },
-        crate::finding::Evidence::Logs(logs) => match logs.verdict {
-            crate::finding::LogVerdict::New => {
-                "The same window earlier had none of these errors, so a change since then is the \
-                 first suspect: a deploy, a setting, or a dependency."
-            },
-            crate::finding::LogVerdict::Spike => {
-                "These errors aren't new, but there are many more of them. A failing dependency or \
-                 more load usually does that."
-            },
-        },
-        crate::finding::Evidence::Traces(_) => {
-            "The spans above got slower or fail more often, usually because of a deploy or a slow \
-             dependency that they call."
-        },
-        crate::finding::Evidence::Alert(_) => {
-            "The condition of the alert rule holds. Its summary and labels above say where."
-        },
-        crate::finding::Evidence::Test { signal, .. } => match signal {
-            crate::finding::TestSignal::Crash { .. } => {
-                "The code doesn't handle the input that the reproducer runs."
-            },
-            crate::finding::TestSignal::Mutants { .. } => {
-                "The tests run this function without checking what it returns or does."
-            },
-            crate::finding::TestSignal::Failures { .. } => {
-                "Each recent run failed, so this is a broken target and not a flaky one."
-            },
-            crate::finding::TestSignal::Flaky { proof, .. } => match proof {
-                crate::flaky::Proof::SameCommit => {
-                    "The same commit failed and then passed, so the result depends on something \
-                     other than the code: timing, order, load or the network."
-                },
-                crate::flaky::Proof::UnrelatedChanges => {
-                    "It fails on branches that have nothing in common while others pass, so the \
-                     changes on those branches are probably not the cause."
-                },
-            },
-        },
-        crate::finding::Evidence::Digest(_) => {
-            "The numbers come from what people did with the findings."
-        },
+fn advice(problem: &crate::problem::Problem, audience: Audience) -> String {
+    let shown = |text: &str| prose(&audience.clean(text));
+    let mut out = format!("\n#### Why it matters\n\n{}\n", shown(&problem.matters));
+    if let Some(cause) = &problem.cause {
+        out.push_str("\n#### Likely cause\n\n");
+        out.push_str(&shown(cause));
+        out.push('\n');
     }
-}
-
-pub(crate) const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
-    match &finding.evidence {
-        crate::finding::Evidence::Metric(_) => {
-            "Find when the value crossed the threshold and undo or fix what changed then. If the \
-             value is normal, change the threshold of the probe."
-        },
-        crate::finding::Evidence::Logs(_) => {
-            "Start with the most frequent pattern above: find the code that logs it and fix what \
-             makes it fail. If the line isn't an error, log it at a lower level."
-        },
-        crate::finding::Evidence::Traces(_) => {
-            "Open a trace from the query above, find the span that takes the time or fails, and \
-             fix that call."
-        },
-        crate::finding::Evidence::Alert(_) => {
-            "Open the alert rule, find when it started to fire, and undo or fix what changed then."
-        },
-        crate::finding::Evidence::Test { signal, .. } => match signal {
-            crate::finding::TestSignal::Crash { .. } => {
-                "Run the reproducer, fix the crash, and add the regression test."
-            },
-            crate::finding::TestSignal::Mutants { .. } => {
-                "Add a test that fails for each replacement listed above."
-            },
-            crate::finding::TestSignal::Failures { .. } => {
-                "Read the log of the newest run above and fix its first error."
-            },
-            crate::finding::TestSignal::Flaky { .. } => {
-                "Compare the log of a failed run above with one that passed. Wait for the event \
-                 instead of a fixed time, and don't share ports, files or rows with other tests. A \
-                 retry only hides it."
-            },
-        },
-        crate::finding::Evidence::Digest(_) => "Decide the suggested changes in garimpo.",
+    out.push_str("\n#### What to do\n\n");
+    if let Some(unknown) = problem.no_recommendation() {
+        out.push_str(&shown(&unknown));
+        out.push('\n');
     }
+    for (index, fix) in problem.fixes.iter().enumerate() {
+        let recommended = if index == 0 { " (recommended)" } else { "" };
+        let title = shown(&fix.title);
+        let summary = shown(&fix.summary);
+        let place = index + 1;
+        let crate::solution::Ratings { impact, scope, risk } = fix.ratings;
+        let (impact, scope, risk) = (impact.label(), scope.label(), risk.label());
+        let line = format!(
+            "{place}. **{title}**{recommended}. {summary} \
+             Impact {impact}, scope {scope}, risk {risk}.\n"
+        );
+        out.push_str(&line);
+    }
+    out
 }
 
 #[must_use]
@@ -326,7 +227,8 @@ pub fn public_title(finding: &crate::finding::Finding, audience: Audience) -> St
             crate::finding::one_line(&audience.clean(&title(finding)), TITLE_MAX_CHARS)
         },
         Audience::PublicUnclaimed => {
-            format!("{TITLE_PREFIX} {} finding for another project", finding.severity)
+            let priority = priority(finding).name().to_lowercase();
+            format!("{TITLE_PREFIX} A problem of {priority} priority in another project")
         },
     }
 }
@@ -490,16 +392,7 @@ fn triage_section(explanation: &crate::explain::Explanation) -> String {
 
 #[must_use]
 pub fn title(finding: &crate::finding::Finding) -> String {
-    let subject = finding.subject.as_str();
-    let text = if subject == crate::finding::UNKNOWN_SUBJECT
-        || finding.title.starts_with(subject)
-        || finding.title.eq_ignore_ascii_case(subject)
-    {
-        format!("{TITLE_PREFIX} {}", finding.title)
-    } else {
-        format!("{TITLE_PREFIX} {subject}: {}", finding.title)
-    };
-    crate::finding::one_line(&text, TITLE_MAX_CHARS)
+    crate::finding::one_line(&format!("{TITLE_PREFIX} {}", finding.title), TITLE_MAX_CHARS)
 }
 
 #[must_use]
@@ -520,6 +413,10 @@ pub fn labels(
     labels
 }
 
+fn priority(finding: &crate::finding::Finding) -> crate::grade::Grade {
+    crate::grade::finding(finding, crate::grade::Course { now: true, came_back: false }).grade
+}
+
 fn facts(finding: &crate::finding::Finding, context: Context<'_>) -> String {
     let subject = match context.audience {
         Audience::PublicUnclaimed => String::new(),
@@ -529,11 +426,8 @@ fn facts(finding: &crate::finding::Finding, context: Context<'_>) -> String {
         },
     };
     format!(
-        "| | |\n| --- | --- |\n{subject}| **Severity** | {} |\n| **Probe** | {} ({}) |\n| \
-         **Seen** | {} |\n",
-        finding.severity,
-        table_code(finding.probe.as_str()),
-        finding.kind,
+        "| | |\n| --- | --- |\n{subject}| **Priority** | {} |\n| **Seen** | {} |\n",
+        priority(finding),
         when(context.now),
     )
 }
@@ -908,6 +802,21 @@ pub fn escape(text: &str) -> String {
             out.push('\\');
         }
         out.push(character);
+    }
+    out
+}
+
+#[must_use]
+pub fn prose(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for character in text.replace("://", ":\u{200b}//").chars() {
+        if "\\`*_[]<>|#".contains(character) {
+            out.push('\\');
+        }
+        out.push(character);
+        if character == '@' {
+            out.push('\u{200b}');
+        }
     }
     out
 }

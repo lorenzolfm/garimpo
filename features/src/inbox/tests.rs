@@ -40,6 +40,7 @@ fn plain(
         pull_request_url: None,
         signal: None,
         repeats: None,
+        fix: None,
     }
 }
 
@@ -89,6 +90,9 @@ fn restarting(number: u8, subject: &str, minutes: i64) -> crate::inbox::item::It
             serde_json::from_value(evidence).unwrap(),
         ),
         started_at: ago(minutes),
+        active_since: ago(minutes),
+        is_now: true,
+        filed_in: None,
     };
     crate::inbox::item::Item {
         title: format!("{subject} restarted 3 times"),
@@ -264,7 +268,8 @@ fn findings_with_one_cause_are_one_row_that_takes_the_highest_grade() {
     items[1].grade = sentinel::grade::Grade::Critical;
     let rows = crate::inbox::view::rows(items.clone());
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].title, "3 services restarting");
+    assert_eq!(rows[0].title, "3 services restarting: api, web and db");
+    assert!(rows[0].fix.as_ref().unwrap().starts_with("Look first at what they share"));
     assert!(rows[0].shares_cause);
     assert_eq!(rows[0].grade, sentinel::grade::Grade::Critical);
     assert_eq!(rows[0].started_at, ago(20));
@@ -272,8 +277,81 @@ fn findings_with_one_cause_are_one_row_that_takes_the_highest_grade() {
     items[2].state = crate::inbox::item::State::Snoozed;
     assert_eq!(crate::inbox::view::rows(items.clone()).len(), 3, "another tray isn't merged");
     items[2].state = crate::inbox::item::State::Suggested;
-    items[2].signal = None;
+    items[2].signal.as_mut().unwrap().is_now = false;
     assert_eq!(crate::inbox::view::rows(items).len(), 3, "a finding that stopped isn't merged");
+}
+
+fn runner_job(
+    number: u8,
+    state: crate::inbox::item::State,
+    minutes: i64,
+) -> crate::inbox::item::Item {
+    let subject = format!("gh-jit-{number}");
+    let mut job = restarting(number, &subject, minutes);
+    let signal = job.signal.as_mut().unwrap();
+    signal.is_now = state != crate::inbox::item::State::Stopped;
+    let stopped_at = (!signal.is_now).then(|| ago(minutes - 30));
+    crate::inbox::item::Item { state, stopped_at, ..job }
+}
+
+#[test]
+fn runner_jobs_that_stopped_are_one_row_with_the_time_of_the_last_one() {
+    let stopped = crate::inbox::item::State::Stopped;
+    let jobs: Vec<_> =
+        (1..=5).map(|number| runner_job(number, stopped, i64::from(number) * 100)).collect();
+    let rows = crate::inbox::view::rows(jobs.clone());
+    assert_eq!((rows.len(), rows[0].problems), (1, 5));
+    assert_eq!(rows[0].title, "5 runner jobs restarting");
+    let shown = crate::inbox::view::view(&rows, &query(crate::inbox::item::Tray::NeedsYou), NOW);
+    assert_eq!((shown.stopped.len(), shown.stopped_total), (1, 5));
+    let old: Vec<_> = jobs
+        .into_iter()
+        .map(|job| crate::inbox::item::Item {
+            state: crate::inbox::item::State::Closed,
+            stopped_at: None,
+            ..job
+        })
+        .collect();
+    assert_eq!(crate::inbox::view::rows(old).len(), 5, "what a person closed stays apart");
+}
+
+#[test]
+fn a_problem_that_repeats_on_one_service_is_one_row_that_counts_its_repeats() {
+    let held = |number: u8, subject: &str, minutes: i64| {
+        let mut item = restarting(number, subject, minutes);
+        item.signal.as_mut().unwrap().is_now = false;
+        crate::inbox::item::Item { state: crate::inbox::item::State::Held, ..item }
+    };
+    let rows = crate::inbox::view::rows(vec![
+        restarting(1, "api", 20),
+        held(2, "api", 3_000),
+        held(3, "api", 9_000),
+        held(4, "web", 3_000),
+    ]);
+    assert_eq!(rows.len(), 2);
+    let api = rows.iter().find(|row| row.problems == 3).unwrap();
+    assert!(api.shares_cause);
+    assert_eq!(api.title, "api restarted again and again");
+    assert_eq!(api.started_at, ago(9_000));
+    assert_eq!(api.fix.as_deref(), Some("Fix the error that stops api"));
+}
+
+#[test]
+fn a_row_takes_the_fix_of_its_finding_and_a_better_one_replaces_it() {
+    let waiting = crate::inbox::item::Item {
+        fix: Some("Roll back api".to_owned()),
+        ..restarting(1, "api", 20)
+    };
+    let started = crate::inbox::item::Item {
+        fix: Some("Look at the insight".to_owned()),
+        ..copy(1, 1, crate::inbox::item::State::Filed)
+    };
+    let mut rows = crate::inbox::view::rows(vec![waiting.clone(), started.clone()]);
+    assert_eq!(rows[0].head().id, started.id);
+    assert_eq!(rows[0].fix.as_deref(), Some("Roll back api"));
+    let better = [(waiting.id, "Raise the limit of api".to_owned())].into_iter().collect();
+    rows[0].recommend(&better);
+    assert_eq!(rows[0].fix.as_deref(), Some("Raise the limit of api"));
 }
 
 fn copy(number: i64, finding: u8, state: crate::inbox::item::State) -> crate::inbox::item::Item {
@@ -386,7 +464,8 @@ fn four_services_with_old_copies_count_as_four_everywhere() {
         .collect();
     let rows = crate::inbox::view::rows(items.clone());
     assert_eq!((rows.len(), rows[0].problems, rows[0].members.len()), (1, 4, 8));
-    assert_eq!(rows[0].title, "4 services restarting");
+    let names = "service-1, service-2, service-3 and service-4";
+    assert_eq!(rows[0].title, format!("4 services restarting: {names}"));
     let asked = query(crate::inbox::item::Tray::NeedsYou);
     let shown = crate::inbox::view::view(&rows, &asked, NOW);
     assert_eq!((shown.act_now.len(), shown.act_now_total), (1, 4));

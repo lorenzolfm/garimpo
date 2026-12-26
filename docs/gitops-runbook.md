@@ -542,7 +542,9 @@ build parallelism. So a deploy takes as long as what the push changed takes to b
 | The push changes | The deploy builds |
 | --- | --- |
 | Only `frontend/` | The web app, then the four image archives. It compiles no Rust |
-| Rust sources, migrations, `proto/` or `.env` | The server, the analyst, the static worker and the public cache's worker, then the image archives. Also the web app if `proto/` changed |
+| The code of a crate | Each program that includes the crate, then the image archives. `nix_cache_core` is in the server and in both workers, and `runner` only in the workers |
+| `migrations/` or `.env` | The server, then the image archives |
+| `proto/` | The server, the analyst, both workers and the web app, then the image archives |
 | `Cargo.toml` or `Cargo.lock` | The dependencies too, before the three binaries |
 | Only docs, `ci.toml` or workflows | The four image archives |
 
@@ -557,8 +559,8 @@ next to the compilers until the build ends, because the deploy worker has no Nix
 
 The image archives change with each commit, because each image names its commit in a label and in
 its environment. The binaries don't: the server reads its commit from `GARIMPO_COMMIT` when it
-starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit
-or with `frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
+starts, and the `jobs-ignore-commit` step fails if a Rust derivation changes with the commit or with
+`frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
 start. A build of no commit, like a local one, sets `none`, as `.env` does.
 
 ### The public cache

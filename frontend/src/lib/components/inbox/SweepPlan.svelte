@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { checkName } from "$lib/inbox";
   import type { SweepReportView } from "$lib/server/sentinel";
 
   let { report }: { report: SweepReportView } = $props();
@@ -10,12 +11,14 @@
   <p>
     It saw {report.observed}
     {report.observed === 1 ? "finding" : "findings"}, and {report.failures}
-    {report.failures === 1 ? "probe" : "probes"} failed.
+    {report.failures === 1 ? "check" : "checks"} failed.
   </p>
   {#if report.failedProbes.length > 0}
-    <ul aria-label="Failed probes" class="list-disc space-y-1 pl-5 text-fg-secondary">
+    <ul aria-label="Failed checks" class="list-disc space-y-1 pl-5 text-fg-secondary">
       {#each report.failedProbes as { probe, error }}
-        <li class="wrap-anywhere"><span class="font-mono">{probe}</span>: {error}</li>
+        <li class="wrap-anywhere">
+          <span title={probe} class="font-medium">{checkName(probe)}</span>: {error}
+        </li>
       {/each}
     </ul>
   {/if}

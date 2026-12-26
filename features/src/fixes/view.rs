@@ -293,7 +293,11 @@ pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -
         .iter()
         .filter(|tried| tried.has_failed())
         .map(|tried| {
-            let title = tried.solution.as_deref().unwrap_or("An earlier fix");
+            let title = tried
+                .solution
+                .as_deref()
+                .filter(|_| audience.explained())
+                .unwrap_or("An earlier fix");
             let verdict = tried.verdict.label();
             if is_private {
                 format!("- {title}: {verdict}. {}", tried.reason)

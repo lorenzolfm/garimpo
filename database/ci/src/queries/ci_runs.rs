@@ -9582,6 +9582,7 @@ pub struct LogChunkInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppendedLogChunks {
     pub chunks_accepted: u64,
+    pub chunks_stored: usize,
     pub last_seq: Option<crate::types::NonNegativeBigint>,
     pub total_bytes: crate::types::NonNegativeInteger,
     pub truncated: bool,
@@ -9805,6 +9806,7 @@ pub async fn append_log_chunks(
         .unwrap_or_else(|_| unreachable!("byte offset is non-negative"));
     Ok(AppendLogChunksOutcome::Appended(AppendedLogChunks {
         chunks_accepted,
+        chunks_stored: inserted,
         last_seq,
         total_bytes,
         truncated,
