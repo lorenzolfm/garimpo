@@ -2962,6 +2962,7 @@ describe("machines page", () => {
               },
               supportsBudgetLeasing: true,
               budgetLimit: { coresMillicores: 13000, memoryMib: 13312 },
+              nixDaemonMemory: { limitMib: 10240, roomMib: 9216 },
               os: "linux",
               arch: "x86_64",
               cpuCores: 8,
@@ -2984,6 +2985,7 @@ describe("machines page", () => {
       /Budget leasing active: up to 12\.0 cores, 12\.0 GiB memory, max 8 jobs, 2\.0 GiB floor/,
     );
     assert.match(body, /Largest budget its node can spare: 13\.0 cores, 13\.0 GiB memory/);
+    assert.match(body, /Its Nix daemon is limited to 10\.0 GiB, and builds share 9\.0 GiB of it/);
     assert.doesNotMatch(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Fallback: fixed slots \(missing headroom\)/);
   });

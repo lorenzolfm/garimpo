@@ -3,6 +3,7 @@ const CGROUP_ANCESTOR_DEPTH_MAX: usize = 32;
 const CGROUP_CPU_STATE_ENTRIES_MAX: usize = (CGROUP_ANCESTOR_DEPTH_MAX * 2) + 2;
 pub(crate) const CORES_MILLICORES_MAX: u32 = 256_000;
 pub(crate) const MEMORY_MIB_MAX: u32 = 16_777_216;
+const NIX_DAEMON_LIMIT_MIB_MIN: u32 = 512;
 const OWNER_IDLE_THRESHOLD_SECS: u64 = 300;
 const OWNER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DEFAULT_NIX_DAEMON_CGROUP: &str = "/sys/fs/cgroup/system.slice/nix-daemon.service";
@@ -38,6 +39,22 @@ pub struct HeadroomSampler {
     nix_daemon_observer: Option<std::path::PathBuf>,
     owner_active_cmd: Option<std::path::PathBuf>,
     state: std::sync::Arc<std::sync::Mutex<SamplerState>>,
+    nix_daemon_limit: std::sync::Mutex<NixDaemonLimit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NixDaemonLimit {
+    NeverRead,
+    Absent,
+    Mib(u32),
+}
+
+impl NixDaemonLimit {
+    fn from_snapshot(limit_mib: Option<u32>) -> Self {
+        limit_mib.map_or(Self::Absent, |limit| {
+            Self::Mib(limit.clamp(NIX_DAEMON_LIMIT_MIB_MIN, MEMORY_MIB_MAX))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +86,7 @@ impl HeadroomSampler {
             nix_daemon_observer: None,
             owner_active_cmd,
             state: std::sync::Arc::new(std::sync::Mutex::new(SamplerState::default())),
+            nix_daemon_limit: std::sync::Mutex::new(NixDaemonLimit::NeverRead),
         }
     }
 
@@ -90,6 +108,32 @@ impl HeadroomSampler {
     #[must_use]
     pub fn nix_daemon_observer(&self) -> Option<&std::path::Path> {
         self.nix_daemon_observer.as_deref()
+    }
+
+    #[must_use]
+    pub fn nix_daemon_limit_mib(&self) -> Option<u32> {
+        match self.last_nix_daemon_limit() {
+            NixDaemonLimit::Mib(limit) => Some(limit),
+            NixDaemonLimit::NeverRead | NixDaemonLimit::Absent => None,
+        }
+    }
+
+    #[must_use]
+    pub fn nix_daemon_memory(&self) -> Option<crate::proto::NixDaemonMemoryReport> {
+        self.nix_daemon_observer.as_ref()?;
+        match self.last_nix_daemon_limit() {
+            NixDaemonLimit::NeverRead => {
+                Some(crate::proto::NixDaemonMemoryReport { limit_mib: None })
+            },
+            NixDaemonLimit::Absent => None,
+            NixDaemonLimit::Mib(limit) => {
+                Some(crate::proto::NixDaemonMemoryReport { limit_mib: Some(limit) })
+            },
+        }
+    }
+
+    fn last_nix_daemon_limit(&self) -> NixDaemonLimit {
+        *self.nix_daemon_limit.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub async fn owner_active(&self) -> Option<bool> {
@@ -194,7 +238,14 @@ impl HeadroomSampler {
             )
             .await
             {
-                Ok(snapshot) => apply_remote_daemon_headroom(&mut report, snapshot.headroom),
+                Ok(snapshot) => {
+                    *self
+                        .nix_daemon_limit
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        NixDaemonLimit::from_snapshot(snapshot.headroom.memory_limit_mib);
+                    apply_remote_daemon_headroom(&mut report, snapshot.headroom);
+                },
                 Err(error) => {
                     tracing::debug!(
                         socket = %observer_socket.display(),
@@ -1195,6 +1246,67 @@ Pages speculative:                         2768.
         assert!(result.cores_free_millicores.unwrap() <= 500);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_sampler_reports_the_memory_limit_of_the_daemon_it_last_reached() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let own_daemon = super::HeadroomSampler::new(8, true, None, None);
+        assert_eq!(own_daemon.nix_daemon_memory(), None, "no observer, so no limit to report");
+
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let dir = std::env::temp_dir().join(format!("hr-lim-{}", &id[..10]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("obs.sock");
+        let sampler = super::HeadroomSampler::new(8, true, None, None)
+            .with_nix_daemon_observer(Some(sock.clone()));
+        let reported = |limit_mib| Some(crate::proto::NixDaemonMemoryReport { limit_mib });
+
+        sampler.sample(None).await.unwrap();
+        assert_eq!(sampler.nix_daemon_memory(), reported(None), "it can't say that there is none");
+        assert_eq!(sampler.nix_daemon_limit_mib(), None);
+
+        for (limit, expected) in [
+            (Some(10_240), reported(Some(10_240))),
+            (Some(100), reported(Some(512))),
+            (None, None),
+            (Some(10_240), reported(Some(10_240))),
+        ] {
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let payload = serde_json::to_vec(&crate::daemon_observer::ObserverSnapshot {
+                version: crate::daemon_observer::PROTOCOL_VERSION,
+                instance_id: std::num::NonZeroU64::MIN,
+                now_ms: 500,
+                headroom: crate::daemon_observer::DaemonHeadroomSnapshot {
+                    memory_limit_mib: limit,
+                    memory_used_mib: None,
+                    memory_available_mib: None,
+                    cpu_limit_millicores: None,
+                    cpu_used_millicores: None,
+                    cores_free_millicores: None,
+                },
+                handlers: Vec::new(),
+            })
+            .unwrap();
+            let server = tokio::spawn(async move {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                connection.write_all(&payload).await.unwrap();
+            });
+            sampler.sample(None).await.unwrap();
+            server.await.unwrap();
+            std::fs::remove_file(&sock).unwrap();
+            assert_eq!(sampler.nix_daemon_memory(), expected);
+        }
+
+        sampler.sample(None).await.unwrap();
+        assert_eq!(
+            sampler.nix_daemon_memory(),
+            reported(Some(10_240)),
+            "a daemon that restarts still has its limit"
+        );
+        assert_eq!(sampler.nix_daemon_limit_mib(), Some(10_240));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

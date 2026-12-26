@@ -880,6 +880,22 @@ fn parse_worker_budget(
     .map_err(|error| tonic::Status::invalid_argument(format!("budget: {error}")))
 }
 
+fn parse_nix_daemon_memory(
+    report: Option<crate::grpc::whole::public::NixDaemonMemoryReport>,
+) -> Result<database::queries::ci_workers::NixDaemonMemoryReport, tonic::Status> {
+    let Some(report) = report else {
+        return Ok(database::queries::ci_workers::NixDaemonMemoryReport::Unlimited);
+    };
+    report.limit_mib.map_or(
+        Ok(database::queries::ci_workers::NixDaemonMemoryReport::Unreadable),
+        |limit| {
+            database::queries::ci_workers::NixDaemonMemoryLimit::try_from_mib(limit)
+                .map(database::queries::ci_workers::NixDaemonMemoryReport::Limited)
+                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
+        },
+    )
+}
+
 fn parse_budget_report(
     supports_budget_leasing: bool,
     owner_budget: Option<crate::grpc::whole::public::OwnerBudgetReport>,
@@ -1141,6 +1157,10 @@ fn proto_worker(
         }),
         budget_reservation: proto_worker_budget_reservation(worker.scheduling.reservation()),
         fallback: worker.fallback,
+        nix_daemon_memory: worker.nix_daemon_memory.map(|daemon| crate::proto::NixDaemonMemory {
+            limit_mib: daemon.limit_mib(),
+            room_mib: daemon.room_mib(),
+        }),
     }
 }
 
@@ -2127,6 +2147,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             request.owner_budget,
             request.budget_limit,
         )?;
+        let nix_daemon_memory = parse_nix_daemon_memory(request.nix_daemon_memory)?;
         let build = request
             .build
             .map(database::types::WorkerBuild::try_from)
@@ -2159,6 +2180,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             gate,
             headroom,
             budget_report,
+            nix_daemon_memory,
             build,
         )
         .await
@@ -2855,6 +2877,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     |error| tonic::Status::invalid_argument(format!("summary_markdown: {error}")),
                 )
             };
+            let ran_out_of_memory = matches!(
+                &request.outcome,
+                crate::grpc::whole::public::complete_job_request::Outcome::InfraFailed(failed)
+                    if failed.out_of_memory
+            );
             let completion = match request.outcome {
                 crate::grpc::whole::public::complete_job_request::Outcome::Succeeded(succeeded) => {
                     database::queries::ci_runs::JobCompletion::Succeeded {
@@ -2959,6 +2986,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::PartialRecorded { job, run } => {
+                    if ran_out_of_memory {
+                        features::metrics::record_job_out_of_memory(&worker.name, &job.name);
+                    }
                     if job.lifecycle.is_terminal() {
                         self.timings.job_finished(job.id, job.attempt);
                     }
@@ -6627,11 +6657,11 @@ mod tests {
                 database::types::WorkerArch::X86_64,
             )
             .unwrap(),
-            hardware: database::queries::ci_workers::WorkerHardware {
+            hardware: Box::new(database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
                 memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
                 disk_free_mib: database::types::NonNegativeBigint::try_from(180_000).unwrap(),
-            },
+            }),
             headroom: None,
             capabilities: database::types::ci::WorkerCapabilities::new(
                 database::types::ci::NixCapability::Available { eval_jobs: false },
@@ -6651,6 +6681,7 @@ mod tests {
             supports_budget_leasing: true,
             owner_budget: None,
             budget_limit: None,
+            nix_daemon_memory: None,
             fallback: false,
             code_rule: Box::new(database::types::ci::CodeRule::AnyRun),
             created_at: now,
@@ -7179,11 +7210,11 @@ mod tests {
                 accepting_work: true,
             },
             target: database::types::ci::WorkerTarget::X86_64Linux,
-            hardware: database::queries::ci_workers::WorkerHardware {
+            hardware: Box::new(database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
                 memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
                 disk_free_mib: database::types::NonNegativeBigint::try_from(100_000).unwrap(),
-            },
+            }),
             capabilities: database::types::ci::WorkerCapabilities::new(
                 database::types::ci::NixCapability::Absent,
                 false,
@@ -7199,6 +7230,7 @@ mod tests {
             supports_budget_leasing: false,
             owner_budget: None,
             budget_limit: None,
+            nix_daemon_memory: None,
             fallback: true,
             code_rule: Box::new(database::types::ci::CodeRule::AnyRun),
             created_at: now,

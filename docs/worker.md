@@ -850,11 +850,24 @@ refuses a budget with more memory than the machine has.
 - **Measured use:** machine memory − p95 of what everything except builds uses − 4096 MiB. Requests
   can be lower than real use, and then the limit alone is too large.
 - **The daemon:** the memory limit of the Nix daemon − the budget's memory floor. All builds run
-  inside it, also those of other workers.
+  inside it, also those of other workers. garimpo keeps the builds of this worker within
+  [the daemon's limit](#the-memory-limit-of-the-nix-daemon) by itself.
 - **Unknown builds:** budget ÷ `--max-concurrency` is what a build without measurements counts as.
   It should be close to your largest build.
 
 Take the smallest. Watch the node for a day before you raise it.
+
+### The memory limit of the Nix daemon
+
+With `--nix-daemon-observer`, the worker reports the memory limit of the pod that runs its Nix daemon.
+garimpo keeps 1 GiB of it for the daemon, or a quarter of a limit below 4 GiB, and leases build jobs
+only while their expected memory fits in the rest. This needs no setting and also applies to fixed
+slots. A job that is larger than the rest goes to another worker or waits for one.
+`garimpo admin worker list` shows both numbers.
+
+If the kernel kills the daemon anyway, the job's summary says so with the worker and the limit.
+[The design](design/008-placement.md#step-7-723--implemented-the-memory-of-the-nix-daemon) has the
+details.
 
 ### The node's memory and pressure
 

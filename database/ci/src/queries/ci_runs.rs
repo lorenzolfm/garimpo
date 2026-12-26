@@ -4237,6 +4237,8 @@ struct WorkerLeaseEligibilityRow {
     code_rule: crate::types::WorkerCodeRule,
     code_projects: Option<crate::types::ci::CodeProjects>,
     owner_budget: Option<crate::types::WorkerOwnerBudget>,
+    nix_daemon_memory_limit_mib: Option<crate::types::PositiveInteger>,
+    nix_daemon_memory_room_mib: Option<crate::types::PositiveInteger>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -4260,6 +4262,12 @@ impl ActiveJobRow {
         }
     }
 
+    pub(super) fn leased_memory_mib(&self, default_mib: u32) -> u32 {
+        self.leased_expected_memory_mib.map_or(default_mib, |value| {
+            u32::try_from(*value).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))
+        })
+    }
+
     pub(super) const fn counts_against_budget(&self, has_owner_budget: bool) -> bool {
         match self.effective_lane() {
             crate::types::JobLeaseLane::Build => true,
@@ -4274,16 +4282,13 @@ impl ActiveJobRow {
         default_cores_millicores: u32,
         headroom_reported_at: time::OffsetDateTime,
     ) -> ActiveBuildFootprint {
-        let or_default = |leased: Option<crate::types::PositiveInteger>, default: u32| {
-            leased.map_or(default, |value| {
-                u32::try_from(*value).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))
-            })
-        };
         ActiveBuildFootprint {
-            expected_memory_mib: or_default(self.leased_expected_memory_mib, default_memory_mib),
-            expected_cores_millicores: or_default(
-                self.leased_expected_cores_millicores,
+            expected_memory_mib: self.leased_memory_mib(default_memory_mib),
+            expected_cores_millicores: self.leased_expected_cores_millicores.map_or(
                 default_cores_millicores,
+                |value| {
+                    u32::try_from(*value).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))
+                },
             ),
             observed_by_headroom: self
                 .started_at
@@ -4652,6 +4657,8 @@ async fn find_eligible_jobs(
                 ),
             )
     };
+    let measured_since = connection.now().get()
+        - time::Duration::days(crate::queries::job_resources::EXPECTED_SIZE_LOOKBACK_DAYS);
     let held_for_available = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(crate::schema::workers::id))
@@ -4688,6 +4695,12 @@ async fn find_eligible_jobs(
                 crate::schema::runs::head_sha,
             ))
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_available)))
+            .filter(diesel::dsl::not(database_schema::sql_functions::job_outgrows_nix_daemon(
+                crate::schema::jobs::id,
+                crate::schema::workers::nix_daemon_memory_room_mib,
+                measured_since,
+                i32::from(crate::queries::job_resources::EXPECTED_SIZE_WINDOW),
+            )))
     };
     let matching_fallback =
         available().filter(crate::schema::workers::fallback.is_not_null()).filter(
@@ -4731,7 +4744,7 @@ async fn find_eligible_jobs(
         .and(cache_status.is_not_null())
         .and(cache_status.eq("local").or(cache_status.eq("cached")))
         .and(rebuild.is_null().or(rebuild.ne("true")));
-    let build_slot_ci =
+    let build_slot_ci = || {
         crate::schema::jobs::kind.eq(crate::types::JobKind::Step).or(crate::schema::jobs::kind
             .eq(crate::types::JobKind::NixBuild)
             .and(
@@ -4740,7 +4753,9 @@ async fn find_eligible_jobs(
                     .or(cache_status.is_null())
                     .or(cache_status.ne("local").and(cache_status.ne("cached")))
                     .or(rebuild.eq("true")),
-            ));
+            ))
+    };
+    let daemon_room_mib = worker.nix_daemon_memory_room_mib.filter(|_| !deploys);
     let ci = eligible()
         .filter(crate::schema::jobs::kind.eq_any(supported))
         .filter(
@@ -4766,9 +4781,17 @@ async fn find_eligible_jobs(
                 .is_distinct_from(Some(worker_id))
                 .or(avoided_no_longer())
                 .or(diesel::dsl::not(diesel::dsl::exists(other_worker))),
-        );
-    let measured_since = connection.now().get()
-        - time::Duration::days(crate::queries::job_resources::EXPECTED_SIZE_LOOKBACK_DAYS);
+        )
+        .filter(daemon_room_mib.is_none().into_sql::<diesel::sql_types::Bool>().or(
+            diesel::dsl::not(build_slot_ci().and(
+                database_schema::sql_functions::job_outgrows_nix_daemon(
+                    crate::schema::jobs::id,
+                    daemon_room_mib,
+                    measured_since,
+                    i32::from(crate::queries::job_resources::EXPECTED_SIZE_WINDOW),
+                ),
+            )),
+        ));
     let least_work_left_first = |reserved: Option<crate::types::JobId>| {
         let runs_by_work_left = diesel::select(database_schema::sql_functions::runs_by_work_left(
             measured_since,
@@ -4813,7 +4836,7 @@ async fn find_eligible_jobs(
             }
         },
         LeaseQueue::BuildOnly { reserved } => {
-            let builds = ci.filter(build_slot_ci).order(least_work_left_first(reserved));
+            let builds = ci.filter(build_slot_ci()).order(least_work_left_first(reserved));
             match lock {
                 CandidateLock::ForUpdateSkipLocked => {
                     builds
@@ -4866,7 +4889,7 @@ async fn find_eligible_jobs(
                 let ready_ci = if include_dedicated_lanes {
                     ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>()
                 } else {
-                    ci.filter(build_slot_ci)
+                    ci.filter(build_slot_ci())
                         .select(crate::schema::jobs::id)
                         .into_boxed::<diesel::pg::Pg>()
                 };
@@ -5098,7 +5121,34 @@ struct ChosenLease {
     ceiling: crate::types::ci::RunPriority,
     assigned_lane: crate::types::JobLeaseLane,
     budget_footprint: Option<LeasedFootprint>,
+    daemon_share: Option<LeasedSize>,
     placement: crate::types::NonEmptyText,
+}
+
+#[derive(Clone, Copy)]
+struct LeasedSize {
+    memory_mib: crate::types::PositiveInteger,
+    cores_millicores: crate::types::PositiveInteger,
+}
+
+impl LeasedSize {
+    fn of(size: scheduler::PlacementHeadroom) -> Self {
+        let positive = |value: u32| {
+            i32::try_from(value)
+                .ok()
+                .and_then(|value| crate::types::PositiveInteger::try_from(value).ok())
+                .unwrap_or_else(|| unreachable!("an expected size is within the measured maximums"))
+        };
+        Self {
+            memory_mib: positive(size.memory_mib),
+            cores_millicores: positive(size.cores_millicores),
+        }
+    }
+}
+
+struct LanePlacement {
+    chosen: Option<ChosenLease>,
+    waits_for_memory: bool,
 }
 
 struct BudgetModeContext {
@@ -5122,15 +5172,10 @@ impl BatchRoom {
         if !self.has_free_job || !self.free.fits(size) {
             return None;
         }
-        let positive = |value: u32| {
-            i32::try_from(value)
-                .ok()
-                .and_then(|value| crate::types::PositiveInteger::try_from(value).ok())
-                .unwrap_or_else(|| unreachable!("a batch size is within the budget maximums"))
-        };
+        let leased = LeasedSize::of(size);
         Some(LeasedFootprint {
-            expected_memory_mib: positive(size.memory_mib),
-            expected_cores_millicores: positive(size.cores_millicores),
+            expected_memory_mib: leased.memory_mib,
+            expected_cores_millicores: leased.cores_millicores,
             assigned_cores: self.budget.assigned_build_cores(size.cores_millicores),
         })
     }
@@ -5188,7 +5233,7 @@ async fn place_in_lane(
     queue: LeaseQueue,
     ceiling: crate::types::ci::RunPriority,
     assigned_lane: crate::types::JobLeaseLane,
-) -> Result<Option<ChosenLease>, crate::Error> {
+) -> Result<LanePlacement, crate::Error> {
     assert!(!worker.labels.reserve_for_deploys());
     let candidates = find_eligible_jobs(
         connection,
@@ -5201,7 +5246,7 @@ async fn place_in_lane(
     )
     .await?;
     if candidates.is_empty() {
-        return Ok(None);
+        return Ok(LanePlacement { chosen: None, waits_for_memory: false });
     }
     let lane = match queue {
         LeaseQueue::AnyCi => crate::queries::placement::RequestLane::ByKind,
@@ -5215,21 +5260,26 @@ async fn place_in_lane(
         crate::queries::placement::Round::load(connection, worker_id, active, lane, false, &jobs)
             .await?;
     let mut chosen = None;
+    let mut waits_for_memory = false;
     for (index, candidate) in candidates.into_iter().enumerate() {
         let position = crate::queries::placement::QueuePosition::at(index);
         match round.judge(&candidate.placement, candidate.queued_at, position) {
-            crate::queries::placement::Verdict::Offer => {},
-            crate::queries::placement::Verdict::NoRoom
-            | crate::queries::placement::Verdict::OverOwnersBudget => {
-                unreachable!("a free slot has room for one job of any size")
+            crate::queries::placement::Verdict::Offer
+            | crate::queries::placement::Verdict::NeverFits => {},
+            crate::queries::placement::Verdict::NoRoom => {
+                assert_eq!(assigned_lane, crate::types::JobLeaseLane::Build);
+                waits_for_memory = true;
+                break;
             },
             crate::queries::placement::Verdict::Take(placement) => {
+                let daemon_share = round.daemon_share(&candidate.placement).map(LeasedSize::of);
                 if let Some(candidate) = lock_candidate(connection, &candidate).await? {
                     chosen = Some(ChosenLease {
                         candidate,
                         ceiling,
                         assigned_lane,
                         budget_footprint: None,
+                        daemon_share,
                         placement,
                     });
                     break;
@@ -5238,7 +5288,7 @@ async fn place_in_lane(
         }
     }
     round.record_offers(connection).await?;
-    Ok(chosen)
+    Ok(LanePlacement { chosen, waits_for_memory })
 }
 
 async fn lease_budget_build_candidate(
@@ -5319,7 +5369,7 @@ async fn lease_budget_build_candidate(
             let is_head = position == crate::queries::placement::QueuePosition::Head;
             match round.judge(&candidate.placement, candidate.queued_at, position) {
                 crate::queries::placement::Verdict::Offer
-                | crate::queries::placement::Verdict::OverOwnersBudget => {
+                | crate::queries::placement::Verdict::NeverFits => {
                     candidates.remove(judged);
                 },
                 crate::queries::placement::Verdict::Take(placement) => {
@@ -5489,6 +5539,7 @@ async fn lease_budget_build_candidate(
                             expected_cores_millicores: cores_pos,
                             assigned_cores,
                         }),
+                        daemon_share: None,
                         placement,
                     }),
                     ci_at_capacity: false,
@@ -5548,7 +5599,7 @@ async fn lease_job_inner(
                 &active,
                 crate::types::JobLeaseLane::NixEval,
             );
-            let chosen = place_in_lane(
+            let LanePlacement { chosen, waits_for_memory } = place_in_lane(
                 connection,
                 worker_id,
                 &worker,
@@ -5558,6 +5609,7 @@ async fn lease_job_inner(
                 crate::types::JobLeaseLane::NixEval,
             )
             .await?;
+            assert!(!waits_for_memory);
             (chosen, false)
         },
         LeaseRequestLane::CachedBuild => {
@@ -5576,7 +5628,7 @@ async fn lease_job_inner(
                 &active,
                 crate::types::JobLeaseLane::CachedBuild,
             );
-            let chosen = place_in_lane(
+            let LanePlacement { chosen, waits_for_memory } = place_in_lane(
                 connection,
                 worker_id,
                 &worker,
@@ -5586,6 +5638,7 @@ async fn lease_job_inner(
                 crate::types::JobLeaseLane::CachedBuild,
             )
             .await?;
+            assert!(!waits_for_memory);
             (chosen, false)
         },
         LeaseRequestLane::Any | LeaseRequestLane::Build => {
@@ -5667,6 +5720,11 @@ async fn lease_job_inner(
             };
 
             let has_owner_budget = worker.owner_budget.is_some();
+            let nix_daemon_memory = crate::queries::ci_workers::NixDaemonMemory::from_columns(
+                worker_id,
+                worker.nix_daemon_memory_limit_mib,
+                worker.nix_daemon_memory_room_mib,
+            )?;
             let batch_room = budget_mode.map(|(budget, live_cores, live_mem, reported_at, _)| {
                 let footprints: Vec<ActiveBuildFootprint> = active
                     .iter()
@@ -5712,7 +5770,7 @@ async fn lease_job_inner(
                     &active,
                     budgeted_leases,
                     BudgetModeContext {
-                        budget,
+                        budget: budget.within_nix_daemon(nix_daemon_memory),
                         live_cores,
                         live_mem,
                         headroom_reported_at,
@@ -5734,6 +5792,7 @@ async fn lease_job_inner(
                 } else {
                     LeaseQueue::BuildOnly { reserved: None }
                 };
+                let mut waits_for_memory = false;
                 let chosen = if !has_ci_capacity {
                     None
                 } else if worker.labels.reserve_for_deploys() {
@@ -5750,6 +5809,7 @@ async fn lease_job_inner(
                                 ceiling,
                                 assigned_lane: crate::types::JobLeaseLane::Build,
                                 budget_footprint: None,
+                                daemon_share: None,
                                 placement: crate::queries::placement::note(
                                     "deploy worker".to_owned(),
                                 ),
@@ -5768,6 +5828,7 @@ async fn lease_job_inner(
                                 ceiling,
                                 assigned_lane: crate::types::JobLeaseLane::Build,
                                 budget_footprint: None,
+                                daemon_share: None,
                                 placement: crate::queries::placement::note(
                                     "deploy worker".to_owned(),
                                 ),
@@ -5780,7 +5841,7 @@ async fn lease_job_inner(
                         }
                     }
                 } else {
-                    place_in_lane(
+                    let placement = place_in_lane(
                         connection,
                         worker_id,
                         &worker,
@@ -5789,8 +5850,11 @@ async fn lease_job_inner(
                         ceiling,
                         crate::types::JobLeaseLane::Build,
                     )
-                    .await?
+                    .await?;
+                    waits_for_memory = placement.waits_for_memory;
+                    placement.chosen
                 };
+                let has_ci_capacity = has_ci_capacity && !waits_for_memory;
                 BuildLaneOutcome {
                     chosen,
                     ci_at_capacity: !has_ci_capacity,
@@ -5852,6 +5916,7 @@ async fn lease_job_inner(
                         ceiling,
                         assigned_lane: crate::types::JobLeaseLane::Batch,
                         budget_footprint: footprint,
+                        daemon_share: None,
                         placement: crate::queries::placement::note(why.to_owned()),
                     });
                 }
@@ -5860,17 +5925,25 @@ async fn lease_job_inner(
         },
     };
 
-    let Some(ChosenLease { candidate, ceiling, assigned_lane, budget_footprint, placement }) =
-        chosen
+    let Some(ChosenLease {
+        candidate,
+        ceiling,
+        assigned_lane,
+        budget_footprint,
+        daemon_share,
+        placement,
+    }) = chosen
     else {
         if at_capacity {
             return Ok(LeaseJobOutcome::AtCapacity);
         }
         return Ok(LeaseJobOutcome::NoEligibleJob);
     };
-    let leased_expected_mem = budget_footprint.map(|footprint| footprint.expected_memory_mib);
-    let leased_expected_cores =
-        budget_footprint.map(|footprint| footprint.expected_cores_millicores);
+    assert!(budget_footprint.is_none() || daemon_share.is_none());
+    let leased_size = daemon_share.or(budget_footprint.map(|footprint| LeasedSize {
+        memory_mib: footprint.expected_memory_mib,
+        cores_millicores: footprint.expected_cores_millicores,
+    }));
 
     let run_row = candidate.run;
     assert!(crate::types::RunState::ACTIVE.contains(&run_row.state));
@@ -5971,8 +6044,10 @@ async fn lease_job_inner(
             crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
             crate::schema::jobs::worker_id.eq(Some(worker_id)),
             crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
-            crate::schema::jobs::leased_expected_memory_mib.eq(leased_expected_mem),
-            crate::schema::jobs::leased_expected_cores_millicores.eq(leased_expected_cores),
+            crate::schema::jobs::leased_expected_memory_mib
+                .eq(leased_size.map(|size| size.memory_mib)),
+            crate::schema::jobs::leased_expected_cores_millicores
+                .eq(leased_size.map(|size| size.cores_millicores)),
             crate::schema::jobs::placement.eq(Some(&placement)),
             crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
             crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),

@@ -241,6 +241,15 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    fn job_outgrows_nix_daemon(
+        target_job_id: diesel::sql_types::BigInt,
+        room_mib: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveInteger>,
+        cutoff: diesel::sql_types::Timestamptz,
+        window_limit: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
     fn runs_by_work_left(
         cutoff: diesel::sql_types::Timestamptz,
         window_limit: diesel::sql_types::Integer,

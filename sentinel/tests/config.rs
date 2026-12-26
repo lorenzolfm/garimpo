@@ -42,7 +42,7 @@ fn the_garimpo_example_scopes_probes_to_garimpo_and_templates_only() {
     assert_eq!(alert.matchers()[0].1, "garimpo");
     assert_eq!(config.log_probes().len(), 1);
     assert_eq!(config.log_probes()[0].name().as_str(), "garimpo-error-logs");
-    assert_eq!(config.metric_probes().len(), 7);
+    assert_eq!(config.metric_probes().len(), 8);
 
     let find = |name: &str| {
         config.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap()
@@ -80,7 +80,7 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
     assert_eq!(config.policy().limits().per_day, 20);
     assert_eq!(config.policy().max_model_calls_per_day(), 20);
     assert_eq!(config.routes().len(), 7);
-    assert_eq!(config.metric_probes().len(), 30);
+    assert_eq!(config.metric_probes().len(), 31);
     assert_eq!(config.log_probes().len(), 1);
     assert_eq!(config.alert_probes().len(), 1);
     assert_eq!(config.mutes().len(), 2);
@@ -110,6 +110,7 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
         "garimpo-jobs-stuck-queued",
         "garimpo-no-online-workers",
         "garimpo-job-failures",
+        "garimpo-out-of-memory",
     ] {
         let garimpo_probe =
             garimpo.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap();
@@ -503,7 +504,7 @@ fn a_file_of_exactly_the_byte_cap_is_parsed() {
 #[test]
 fn the_homelab_example_exposes_every_parsed_field() {
     let config = sentinel::config::parse(HOMELAB).unwrap();
-    assert_eq!(config.probe_count(), 32);
+    assert_eq!(config.probe_count(), 33);
     let route = &config.routes()[0];
     let subjects: Vec<&str> =
         route.subjects().iter().map(sentinel::config::SubjectPattern::as_str).collect();
