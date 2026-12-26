@@ -84,7 +84,7 @@ const KNOWN: &[Known] = &[
                 crate::problem::rated::PARTIAL,
             ),
             (
-                "Find the slow answer that visitors don't wait for",
+                "Speed up the answer that visitors don't wait for",
                 "Do it if the lines name the same address again and again. That page takes longer \
                  than people wait.",
                 crate::problem::rated::THOROUGH,
@@ -173,7 +173,7 @@ const KNOWN: &[Known] = &[
                 crate::problem::rated::QUICK,
             ),
             (
-                "Find what makes {who} use more memory",
+                "Stop {who} from keeping what it no longer needs",
                 "Compare its memory before and after the last deploy. If it rises without end, a \
                  higher limit only delays the next stop.",
                 crate::problem::rated::THOROUGH,
@@ -499,12 +499,11 @@ fn search(
     let (one, many) = if is_error { ("error line", "error lines") } else { ("line", "lines") };
     let lines = crate::problem::words::count(lines, one, many);
     let about = if is_error { String::new() } else { format!(" about {what}") };
-    crate::problem::Problem::new(
+    crate::problem::Problem::bare(
         crate::problem::Kind::LogErrors,
         who,
         format!("{who} logged {lines}{about} in {window}"),
         format!("The search for “{what}” found {lines} of {who} in {window}."),
-        "Someone set up this search to hear about these lines before they hurt.",
     )
     .look("the first of these lines, and what was deployed just before it.")
 }

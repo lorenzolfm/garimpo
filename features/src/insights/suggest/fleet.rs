@@ -211,9 +211,9 @@ impl FleetQueue {
             .unwrap_or_else(|_| unreachable!("bounded by project sweep limit")),
             options: crate::insights::suggest::make_options(vec![
                 crate::insights::suggest::make_option(
-                    "Check what held the workers during the longest wait",
-                    "If one long job held a slot, make it shorter or run it when nobody waits. \
-                     Looking costs nothing and changes nothing.",
+                    "Shorten the job that held the workers during the longest wait",
+                    "One long job often holds a slot while the others wait. Make it shorter, or \
+                     run it when nobody waits.",
                     [
                         crate::insights::suggest::HIGH,
                         crate::insights::suggest::LOW,

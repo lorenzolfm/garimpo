@@ -322,6 +322,8 @@ pub struct MetricEvidence {
     pub(crate) threshold: f64,
     pub(crate) labels: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restarts: Option<crate::restarts::Restarts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) project_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) project_repo: Option<crate::config::Repo>,

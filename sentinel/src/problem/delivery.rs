@@ -160,9 +160,9 @@ fn jobs_lost(facts: &crate::problem::Facts<'_>) -> Option<crate::problem::Proble
     } else {
         problem
             .fix(
-                "Fix what stops the worker",
-                "The worker's own log at that time says why it went away. A restart, a lack of \
-                 memory and a lost connection are the usual reasons.",
+                "Give the worker more memory or a steadier connection",
+                "The worker's own log at that time says which of the two it lacked. A planned \
+                 restart needs no change.",
                 crate::problem::rated::THOROUGH,
             )
             .fix(
@@ -423,9 +423,9 @@ fn schedule(facts: &crate::problem::Facts<'_>) -> Option<crate::problem::Problem
     .look("the end of the newest of these runs on the page of the schedules.")
     .worked("The next planned run ends with a result.")
     .fix(
-        "Fix what ended the newest run",
-        "Its log ends with the reason: a lost worker, a timeout or a missing image. The runs \
-         before it usually ended the same way.",
+        "Bring back the worker or the image that the runs need",
+        "The log of the newest run ends with the reason: a lost worker, a timeout or a missing \
+         image. The runs before it usually ended the same way.",
         crate::problem::rated::LASTING,
     )
     .fix(

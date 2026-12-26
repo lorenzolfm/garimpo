@@ -1,4 +1,5 @@
 mod learning;
+mod restarts;
 mod stopped;
 
 use tokio::io::AsyncReadExt as _;
@@ -34,6 +35,7 @@ struct MockGithubIssue {
 struct MockState {
     alerts_json: String,
     mimir_json: String,
+    mimir_answers: Vec<(&'static str, String)>,
     loki_json: String,
     tempo_json: String,
     issues: Vec<MockGithubIssue>,
@@ -65,6 +67,7 @@ impl MockServers {
             alerts_json: initial_alerts,
             mimir_json: r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
                 .to_owned(),
+            mimir_answers: Vec::new(),
             loki_json: NO_LOG_LINES.to_owned(),
             tempo_json: r#"{"traces":[]}"#.to_owned(),
             issues: Vec::new(),
@@ -92,7 +95,10 @@ impl MockServers {
                     {
                         (200_u16, state.lock().unwrap().alerts_json.clone())
                     } else if req.target.contains("/api/datasources/proxy/uid/mimir/api/v1/query") {
-                        (200_u16, state.lock().unwrap().mimir_json.clone())
+                        let state = state.lock().unwrap();
+                        let asked = |(part, _): &&(&str, String)| req.target.contains(part);
+                        let answer = state.mimir_answers.iter().find(asked);
+                        (200_u16, answer.map_or(&state.mimir_json, |(_, json)| json).clone())
                     } else if req.target.contains("/uid/loki/loki/api/v1/query?") {
                         if req.target.contains("offset") {
                             (200_u16, NO_LOG_LINES.to_owned())
@@ -148,6 +154,10 @@ impl MockServers {
 
     fn set_mimir(&self, mimir_json: String) {
         self.state.lock().unwrap().mimir_json = mimir_json;
+    }
+
+    fn set_mimir_answers(&self, answers: Vec<(&'static str, String)>) {
+        self.state.lock().unwrap().mimir_answers = answers;
     }
 
     fn set_loki(&self, loki_json: String) {
@@ -575,7 +585,7 @@ impl SentinelHarness {
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
         let trigger = features::sentinel::Trigger::Schedule;
         let sweep = self.runtime.run_sweep(&self.pool, trigger);
-        Box::pin(database::within(database::Budget::of(7), sweep)).await
+        Box::pin(database::within(database::Budget::of(8), sweep)).await
     }
 
     pub(super) async fn sql(&self) -> tokio_postgres::Client {

@@ -3,6 +3,7 @@ pub mod flaky;
 pub mod investigation;
 pub mod learning;
 pub mod observability;
+pub mod restarts;
 pub mod signals;
 pub mod suggestions;
 pub mod webhook;
@@ -253,6 +254,7 @@ pub struct CommitSweepInput {
     pub ledger: Vec<sentinel::ledger::LedgerEntry>,
     pub active_items: Vec<PlannedActiveItem>,
     pub quiet_items: Vec<PlannedQuietItem>,
+    pub over: Vec<sentinel::finding::Finding>,
     pub coverage: Coverage,
     pub study: Option<learning::Study>,
 }
@@ -1311,6 +1313,7 @@ pub async fn commit_plan(
             },
         )
         .await?;
+        restarts::end(connection, &input.over, *started_at).await?;
     }
 
     for quiet in &input.quiet_items {

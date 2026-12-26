@@ -206,6 +206,8 @@ fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
         members: row.members.into_iter().map(proto_member).collect(),
         problems: row.problems,
         recommended_fix: row.fix.unwrap_or_default(),
+        note: row.note.unwrap_or_default(),
+        is_event: row.is_event,
     }
 }
 

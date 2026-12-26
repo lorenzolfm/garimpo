@@ -318,6 +318,12 @@ finding stopped.
 The sweep keeps the answer in `sentinel_findings.stopped`. When Sentinel sees the finding again, it
 clears it, starts the finding again, and adds the time to `came_back_at`, which holds the last 7 days.
 
+A program that restarted because its machine did stops sooner: once it has run without a restart, and
+was ready, for 30 minutes. Its probe can still count the old restarts then, so the sweep marks it as
+stopped by itself, and it leaves the list however often it came back. While other programs of its
+[row](#restarts-that-began-together) aren't healthy yet, it waits for them. An issue that is already
+open for it follows the rules above.
+
 The planner is a pure function `plan(findings, ledger, policy, now) -> Plan` with no I/O and an
 explicit `now`.
 
@@ -526,9 +532,26 @@ kind, and each names the finding's own subject.
 A rule's solutions follow the same form as a model's: a title that starts with a verb, two or three
 sentences, and the three tags. A second one is there only when it is a real alternative.
 
-garimpo doesn't make up a solution. For an alert, a log error or a metric that no rule knows, the page
-says in one sentence that garimpo can't recommend a fix, and what to look at first. The prompt with
-the evidence and the runbook is still there.
+**A runbook is the recommendation.** Someone wrote the steps for an alert before it fired, so the
+runbook of an alert is its first solution, marked as coming from the runbook. The solutions of a model
+or the rules follow it, up to three in all. A probe can have a runbook too. It leads only when neither
+the rules nor a model have a fix. The steps can be edited, copied and started as any other solution,
+and they have no tags, because nobody rated them.
+
+**A solution names what to change.** `sentinel/src/solution/vague.rs` reads its title: one that only
+says to investigate, to look into something, or to fix "the error" or "the root cause" is thrown away.
+That holds for the rules, for a model's answer, for answers that are already stored, and for the
+options of a CI insight.
+
+garimpo doesn't make up a solution. When none is left, the page says in one sentence that garimpo has
+no fix, and what to look at first. The prompt with the evidence is still there.
+
+**The rules write the text.** What is wrong, why it matters and the likely cause come from
+`sentinel/src/problem.rs` each time the page is shown, so an older finding gets the current text. A
+sentence of a model is added only when it cites evidence beyond the finding's own measurement, such as
+a line of a log, and doesn't say again what the rules say. For a problem that no rule knows, all its
+sentences stay. Why such an alert matters is its own summary, and without one the page gives no
+reason.
 
 garimpo refuses the whole answer of a model when one part of it breaks a rule:
 
@@ -599,8 +622,9 @@ holds. The rules run in this order, and each finding joins one row at most:
 | --- | --- | --- | --- | --- |
 | Runner jobs | Kind of problem, on one-off pods of the CI runners | A day | 2 findings | "8 runner jobs stuck in ContainerCreating" |
 | Deploy line | Project that waits in line to deploy | Any time | 2 projects | "3 projects waiting in line to deploy: elo, lune and atlas" |
+| Restarts | Containers past a limit of restarts | 15 minutes | 3 programs | "9 programs restarted at the same time" |
 | Node | `node` label | 30 minutes | 2 findings | "2 problems on homelab-2: cpu and disk space" |
-| Services | Kind of problem, or probe when no rule knows the problem | 15 minutes | 3 subjects | "3 services restarting: api, web and db" |
+| Services | Kind of problem, or probe when no rule knows the problem | 15 minutes | 3 subjects | "3 services not ready: api, web and db" |
 | Deploy | `namespace` and `workload` or `deployment` labels | 30 minutes | 2 findings | "2 problems in api: restarts and memory" |
 | Repeats | Subject, namespace and kind of problem | Any time | 2 findings | "The public site of elo can't be reached", with "2 together" |
 
@@ -617,6 +641,24 @@ A finding starts when Sentinel first saw it, or saw it again after it
 closed as not planned, 3 hours are enough.
 An alert starts when Grafana says that it did. Garimpo can't tell apart problems that began before the
 first sweep of a probe, so on a new installation they can share a row.
+
+#### Restarts That Began Together
+
+When a sweep finds programs past a limit of restarts, it asks the cluster's metrics three things: when
+each container restarted in the last two hours, when each machine started
+(`node_boot_time_seconds`), and whether each pod was ready for the last 30 minutes. The answers are
+kept in the evidence of each finding. The row says only what they show:
+
+1. **The machines restarted**, up to 30 minutes before each of the programs: it names them, with the
+   time. There is nothing to fix, so it recommends nothing.
+2. **Something that all of them use restarted first**: it names it, with the time. garimpo knows who
+   uses what only from the [`[[shared_service]]` tables](#9-sentineltoml-reference).
+3. **Neither**, or the metrics couldn't be read: it says that they restarted together and that the
+   cause isn't known.
+
+A program that restarts again 30 minutes or more after the others began has a problem of its own. It
+leaves the row and gets one for itself, with the usual fixes. Once the machines were the cause and all
+the programs of the row are healthy, [the row leaves the list](#a-finding-that-stops).
 
 ### Plain Words
 
@@ -775,12 +817,23 @@ min_active_minutes = 15
 identity_labels = ["alertname"]
 exclude = { alertname = ["Public site is unreachable"] }  # up to 64 values per label
 
+[[shared_service]]
+name = "Postgres"                        # up to 48 characters; the inbox shows it
+namespace = "default"
+workload = "postgres"                    # its deployment, stateful set or daemon set
+used_by = ["elo", "lune", "garimpo*"]    # patterns of subjects, as in a route
+
 [[mute]]
 probe = "error-logs"
 subject = "litd"
 reason = "litd logs errors by design; tracked upstream"
 ```
 
+`[[shared_service]]` says what several programs use, up to 32. When they
+[restart together](#restarts-that-began-together) and it restarted first, the inbox names it.
+
 `cluster_datasource_uid` is where garimpo looks for the version that runs when it
-[checks a fix](009-loops.md#did-the-fix-work). Without it, garimpo uses the data source of the metric
-probes when they all have the same one. With several, it can't see a deploy and waits for a person.
+[checks a fix](009-loops.md#did-the-fix-work), and where it asks
+[why programs restarted](#restarts-that-began-together). Without it, garimpo uses the data source of
+the metric probes when they all have the same one. With several, it can't see a deploy and waits for a
+person, and a row of restarts has no known cause.

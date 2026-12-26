@@ -17,6 +17,8 @@ pub struct Row {
     pub started_at: time::OffsetDateTime,
     pub members: Vec<crate::inbox::item::Item>,
     pub fix: Option<String>,
+    pub note: Option<String>,
+    pub is_event: bool,
 }
 
 impl Row {
@@ -32,6 +34,9 @@ impl Row {
             reason: head.reason.clone(),
             started_at: cluster.map_or(head.started_at, |cluster| cluster.started_at),
             fix: cluster.map_or_else(|| first.fix(), |cluster| cluster.fix.clone()),
+            note: cluster.and_then(|cluster| cluster.note.clone()),
+            is_event: cluster
+                .is_some_and(|cluster| cluster.cause == sentinel::cause::Cause::Restarts),
             members: problems.into_iter().flat_map(|problem| problem.0).collect(),
         }
     }

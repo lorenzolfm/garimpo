@@ -8,6 +8,7 @@ pub const DEPLOY_FINDINGS_MIN: usize = 2;
 pub const RUNNER_JOBS_MIN: usize = 2;
 pub const LINE_PROJECTS_MIN: usize = 2;
 pub const REPEATS_MIN: usize = 2;
+pub const ROW_MEMBERS_MIN: usize = 2;
 pub const NAMES_IN_TITLE_MAX: usize = 4;
 pub const NAMED_TITLE_MAX_CHARS: usize = 72;
 
@@ -28,6 +29,7 @@ pub enum Shared {
 pub enum Cause {
     RunnerJobs { kind: crate::problem::Kind },
     DeployLine,
+    Restarts,
     Node { node: String },
     Services { shared: Shared },
     Deploy { namespace: String, workload: String },
@@ -39,6 +41,7 @@ pub struct Cluster {
     pub cause: Cause,
     pub title: String,
     pub fix: Option<String>,
+    pub note: Option<String>,
     pub started_at: time::OffsetDateTime,
     pub members: Vec<usize>,
 }
@@ -51,6 +54,7 @@ struct Case<'f> {
     who: String,
     title: String,
     fix: Option<String>,
+    runbook: Option<String>,
 }
 
 impl<'f> Case<'f> {
@@ -61,7 +65,9 @@ impl<'f> Case<'f> {
             started_at: candidate.started_at,
             is_now: candidate.is_now,
             kind: problem.kind,
-            fix: problem.recommended().map(|fix| fix.title.clone()),
+            fix: crate::solution::recommended(candidate.finding),
+            runbook: crate::problem::runbook(candidate.finding)
+                .filter(|_| crate::problem::leads_with_its_runbook(candidate.finding)),
             who: problem.who,
             title: problem.title,
         }
@@ -81,6 +87,7 @@ impl<'f> Case<'f> {
 enum Rule {
     RunnerJobs,
     DeployLine,
+    Restarts,
     Node,
     Services,
     Deploy,
@@ -88,9 +95,10 @@ enum Rule {
 }
 
 impl Rule {
-    const ORDER: [Self; 6] = [
+    const ORDER: [Self; 7] = [
         Self::RunnerJobs,
         Self::DeployLine,
+        Self::Restarts,
         Self::Node,
         Self::Services,
         Self::Deploy,
@@ -101,7 +109,7 @@ impl Rule {
         match self {
             Self::RunnerJobs => Some(RUNNER_JOBS_WINDOW),
             Self::Node => Some(NODE_WINDOW),
-            Self::Services => Some(KIND_WINDOW),
+            Self::Restarts | Self::Services => Some(KIND_WINDOW),
             Self::Deploy => Some(DEPLOY_WINDOW),
             Self::DeployLine | Self::Repeats => None,
         }
@@ -109,7 +117,7 @@ impl Rule {
 
     const fn takes_what_ended(self) -> bool {
         match self {
-            Self::RunnerJobs | Self::DeployLine | Self::Repeats => true,
+            Self::RunnerJobs | Self::DeployLine | Self::Restarts | Self::Repeats => true,
             Self::Node | Self::Services | Self::Deploy => false,
         }
     }
@@ -124,6 +132,9 @@ impl Rule {
             },
             Self::DeployLine => {
                 (case.kind == crate::problem::Kind::DeployWaiting).then_some(Cause::DeployLine)
+            },
+            Self::Restarts => {
+                crate::restarts::is_restarting(case.finding).then_some(Cause::Restarts)
             },
             Self::Node => case.label("node").map(|node| Cause::Node { node }),
             Self::Services => {
@@ -159,10 +170,23 @@ impl Rule {
         match self {
             Self::RunnerJobs => members.len() >= RUNNER_JOBS_MIN,
             Self::DeployLine => names(members).len() >= LINE_PROJECTS_MIN,
+            Self::Restarts => programs(members) >= crate::restarts::TOGETHER_MIN,
             Self::Node => members.len() >= NODE_FINDINGS_MIN,
             Self::Services => names(members).len() >= KIND_SUBJECTS_MIN,
             Self::Deploy => members.len() >= DEPLOY_FINDINGS_MIN,
             Self::Repeats => members.len() >= REPEATS_MIN,
+        }
+    }
+
+    fn belongs(self, members: &[&Case<'_>]) -> Vec<bool> {
+        match self {
+            Self::Restarts => crate::restarts::together(&restarts(members)),
+            Self::RunnerJobs
+            | Self::DeployLine
+            | Self::Node
+            | Self::Services
+            | Self::Deploy
+            | Self::Repeats => vec![true; members.len()],
         }
     }
 }
@@ -189,6 +213,16 @@ fn names(members: &[&Case<'_>]) -> Vec<String> {
         }
     }
     names
+}
+
+fn programs(members: &[&Case<'_>]) -> usize {
+    let programs: std::collections::BTreeSet<_> =
+        members.iter().map(|member| (member.label("namespace"), &member.who)).collect();
+    programs.len()
+}
+
+fn restarts<'f>(members: &[&Case<'f>]) -> Vec<Option<&'f crate::restarts::Restarts>> {
+    members.iter().map(|member| crate::restarts::of(member.finding)).collect()
 }
 
 fn naming(title: String, names: &[String]) -> String {
@@ -249,6 +283,11 @@ fn title(cause: &Cause, members: &[&Case<'_>]) -> String {
             let names = names(members);
             naming(format!("{} projects waiting in line to deploy", names.len()), &names)
         },
+        Cause::Restarts => {
+            let (names, programs) = (names(members), programs(members));
+            let title = format!("{programs} programs restarted at the same time");
+            if names.len() == programs { naming(title, &names) } else { title }
+        },
         Cause::Node { node } => {
             same_place(&format!("on {}", crate::problem::words::short(node)), members)
         },
@@ -273,23 +312,33 @@ fn title(cause: &Cause, members: &[&Case<'_>]) -> String {
 }
 
 fn fix(cause: &Cause, members: &[&Case<'_>]) -> Option<String> {
-    let first = &members[0].fix;
-    if members.iter().all(|member| member.fix == *first) {
-        return first.clone();
-    }
+    let Case { fix: first, runbook, .. } = members[0];
+    let is_same = members.iter().all(|member| member.fix == *first && member.runbook == *runbook);
     match cause {
+        Cause::Restarts => None,
         Cause::RunnerJobs { .. } | Cause::DeployLine => first.clone(),
         Cause::Repeats { .. } => current(members).fix.clone(),
+        Cause::Node { .. } | Cause::Services { .. } | Cause::Deploy { .. } => {
+            first.clone().filter(|_| is_same)
+        },
+    }
+}
+
+fn note(cause: &Cause, members: &[&Case<'_>]) -> Option<String> {
+    match cause {
+        Cause::Restarts => Some(crate::restarts::note(&restarts(members))),
+        Cause::RunnerJobs { .. } | Cause::DeployLine | Cause::Repeats { .. } => None,
         Cause::Node { node } => {
             let node = crate::problem::words::short(node);
-            Some(format!("Look at {node} first, because all of them are on it"))
+            Some(format!("Look first at {node}, because all of them are on it."))
         },
         Cause::Services { .. } => Some(
-            "Look first at what they share: a node, a database, a setting or a deploy".to_owned(),
+            "Look first at what they share: a machine, a database, a setting or a deploy."
+                .to_owned(),
         ),
         Cause::Deploy { workload, .. } => {
             let workload = crate::problem::words::short(workload);
-            Some(format!("Look at the last deploy of {workload} first"))
+            Some(format!("Look first at the last deploy of {workload}."))
         },
     }
 }
@@ -323,15 +372,26 @@ pub fn clusters(candidates: &[Candidate<'_>]) -> Vec<Cluster> {
                     rest = &rest[1..];
                     continue;
                 }
-                taken.extend(together.iter().copied());
+                let members: Vec<usize> = together
+                    .iter()
+                    .zip(rule.belongs(&shown))
+                    .filter_map(|(member, belongs)| belongs.then_some(*member))
+                    .collect();
+                taken.extend(members.iter().copied());
+                rest = later;
+                let shown: Vec<&Case<'_>> = members.iter().map(|index| &cases[*index]).collect();
+                if shown.len() < ROW_MEMBERS_MIN {
+                    continue;
+                }
+                let fix = fix(&cause, &shown);
                 found.push(Cluster {
                     title: title(&cause, &shown),
-                    fix: fix(&cause, &shown),
+                    note: if fix.is_some() { None } else { note(&cause, &shown) },
+                    fix,
                     cause: cause.clone(),
-                    started_at,
-                    members: together.to_vec(),
+                    started_at: shown[0].started_at,
+                    members,
                 });
-                rest = later;
             }
         }
     }

@@ -587,7 +587,7 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
     const LIST_FINDINGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_FINDING_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_FILING_STATUS_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(7);
+    const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(8);
     const FILE_ISSUE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const MUTE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SNOOZE_TRANSACTIONS: database::Budget = database::Budget::of(1);

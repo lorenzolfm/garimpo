@@ -137,8 +137,13 @@ fn is_finding_now(
     !row.stopped && is_recent && sentinel::grade::is_now(finding.evidence(), absent)
 }
 
+fn is_over(finding: &sentinel::finding::Finding) -> bool {
+    sentinel::restarts::of(finding).is_some_and(sentinel::restarts::Restarts::is_from_machines)
+}
+
 fn state_of_finding(
     row: &database::queries::sentinel::SentinelFinding,
+    finding: &sentinel::finding::Finding,
     is_waiting: bool,
     course: sentinel::grade::Course,
     now: time::OffsetDateTime,
@@ -158,7 +163,7 @@ fn state_of_finding(
     });
     let undecided = match reason_held {
         Some(crate::inbox::item::State::Muted) => Some(crate::inbox::item::State::Muted),
-        _ if row.stopped && comebacks_of(row, now) >= COMEBACKS_TO_STAY => {
+        _ if row.stopped && !is_over(finding) && comebacks_of(row, now) >= COMEBACKS_TO_STAY => {
             Some(crate::inbox::item::State::Held)
         },
         _ if row.stopped => Some(crate::inbox::item::State::Stopped),
@@ -240,7 +245,7 @@ fn item_of_finding(
     let course = sentinel::grade::Course { now: is_now, came_back };
     let ruled = sentinel::grade::finding(&finding, course);
     let waiting = around.waiting.get(&row.fingerprint);
-    let state = state_of_finding(row, waiting.is_some(), course, around.now);
+    let state = state_of_finding(row, &finding, waiting.is_some(), course, around.now);
     let started_at =
         finding.alert().map_or(row.active_since, sentinel::finding::AlertEvidence::starts_at);
     let test_repo = finding.project_repo().map(ToString::to_string);
@@ -280,7 +285,7 @@ fn item_of_finding(
         issue_url: row.issue_url.as_deref().map(str::to_owned),
         pull_request_url: pull_request_url(issue_repo, pull_request),
         repeats: None,
-        fix: sentinel::problem::of(&finding).recommended().map(|fix| fix.title.clone()),
+        fix: sentinel::solution::recommended(&finding),
         signal: Some(crate::inbox::item::Signal {
             finding,
             started_at,
@@ -516,12 +521,8 @@ pub(super) async fn insight_items(
                     .fingerprint
                     .as_ref()
                     .and_then(database::types::insights::InsightFingerprint::copied_finding),
-                fix: insight
-                    .options
-                    .as_slice()
-                    .iter()
-                    .find(|option| option.recommended())
-                    .map(|option| option.title().to_owned()),
+                fix: crate::insights::recommended_option(&insight)
+                    .map(|(_, option)| option.title().to_owned()),
             };
             item.grade_by(ruled);
             checked.apply(&mut item, &id, insight.created_at);

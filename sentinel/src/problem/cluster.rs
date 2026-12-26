@@ -18,7 +18,7 @@ pub(super) fn crash_loop(who: &str, how: &str) -> crate::problem::Problem {
         crate::problem::rated::QUICK,
     )
     .fix(
-        format!("Fix the error that stops {who}"),
+        format!("Correct the setting or the code that stops {who}"),
         "The previous container's log ends with the reason. A missing setting, a database that \
          doesn't answer and a bug in the new version are the usual ones.",
         crate::problem::rated::THOROUGH,
@@ -141,7 +141,7 @@ pub(super) fn restarts(who: &str, how_often: &str) -> crate::problem::Problem {
     .look("the last state of the container, which says if it crashed or ran out of memory.")
     .worked(format!("{who} runs for a day without a restart."))
     .fix(
-        format!("Fix the error that stops {who}"),
+        format!("Correct the setting or the code that stops {who}"),
         "The previous container's log ends with the reason. Its last state tells a crash from a \
          lack of memory.",
         crate::problem::rated::THOROUGH,
@@ -158,6 +158,68 @@ pub(super) fn restarts(who: &str, how_often: &str) -> crate::problem::Problem {
          memory free.",
         crate::problem::rated::PARTIAL,
     )
+}
+
+fn after_a_machine(
+    problem: crate::problem::Problem,
+    restarts: &crate::restarts::Restarts,
+) -> crate::problem::Problem {
+    let restarted = crate::restarts::restarted(&restarts.machines, "machines");
+    if restarts.goes_on() {
+        let who = problem.who.clone();
+        return problem.cause(format!(
+            "It began just after {restarted}, and something has stopped {who} again since then."
+        ));
+    }
+    let machines = crate::restarts::names(&restarts.machines, "the machines");
+    problem.cause(format!("It began just after {restarted}.")).passing(format!(
+        "why {machines} restarted, if nobody planned it. This leaves the list by itself after {} \
+         healthy minutes.",
+        crate::restarts::SETTLED_AFTER.whole_minutes()
+    ))
+}
+
+fn after_a_service(
+    problem: crate::problem::Problem,
+    service: &crate::restarts::Moment,
+) -> crate::problem::Problem {
+    let (who, name) = (problem.who.clone(), &service.name);
+    let at = crate::problem::words::moment(service.at);
+    crate::problem::Problem { fixes: Vec::new(), ..problem }
+        .cause(format!("It began after {name}, which {who} uses, restarted at {at}."))
+        .look(format!("why {name} restarted. Its last state and the events of its pod say it."))
+        .fix(
+            format!("Let {who} retry its connection to {name}"),
+            format!(
+                "A short outage of {name} then no longer stops {who}. The lines that it logged \
+                 before it stopped show the call that gave up."
+            ),
+            crate::problem::rated::LASTING,
+        )
+        .fix(
+            format!("Start {who} only when {name} is ready"),
+            format!(
+                "An init container that waits for {name} avoids the restarts after an outage. \
+                 It doesn't help if {who} loses the connection later."
+            ),
+            crate::problem::rated::PARTIAL,
+        )
+}
+
+fn with_origin(
+    facts: &crate::problem::Facts<'_>,
+    problem: crate::problem::Problem,
+) -> crate::problem::Problem {
+    let Some(restarts) = facts.restarts else {
+        return problem;
+    };
+    if !restarts.machines.is_empty() {
+        return after_a_machine(problem, restarts);
+    }
+    match restarts.shared.iter().find(|service| service.at < restarts.first_at) {
+        Some(service) => after_a_service(problem, service),
+        None => problem,
+    }
 }
 
 pub(super) fn out_of_memory(who: &str, how_often: &str) -> crate::problem::Problem {
@@ -178,7 +240,7 @@ pub(super) fn out_of_memory(who: &str, how_often: &str) -> crate::problem::Probl
         crate::problem::rated::QUICK,
     )
     .fix(
-        format!("Find what makes {who} use more memory"),
+        format!("Stop {who} from keeping what it no longer needs"),
         "Compare its memory before and after the last deploy. If it rises without end, a higher \
          limit only delays the next stop.",
         crate::problem::rated::THOROUGH,
@@ -389,7 +451,7 @@ pub(super) fn of(facts: &crate::problem::Facts<'_>) -> Option<crate::problem::Pr
     }
     if facts.asks(&["kube_pod_container_status_restarts_total"]) {
         let how_often = format!("{}{}", crate::problem::words::times(facts.value), window());
-        return Some(restarts(&facts.workload(), &how_often));
+        return Some(with_origin(facts, restarts(&facts.workload(), &how_often)));
     }
     waiting(facts)
         .or_else(|| pending(facts))

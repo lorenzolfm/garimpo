@@ -152,6 +152,19 @@ pub fn window(query: &str) -> Option<String> {
 }
 
 #[must_use]
+pub fn clock(at: time::OffsetDateTime) -> String {
+    let utc = at.to_offset(time::UtcOffset::UTC);
+    format!("{:02}:{:02}", utc.hour(), utc.minute())
+}
+
+#[must_use]
+pub fn moment(at: time::OffsetDateTime) -> String {
+    let utc = at.to_offset(time::UtcOffset::UTC);
+    let month = utc.month().to_string();
+    format!("{} UTC on {} {}", clock(at), &month[..3], utc.day())
+}
+
+#[must_use]
 pub fn list(names: &[String]) -> String {
     match names {
         [] => String::new(),

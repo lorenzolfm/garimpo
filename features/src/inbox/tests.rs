@@ -268,8 +268,10 @@ fn findings_with_one_cause_are_one_row_that_takes_the_highest_grade() {
     items[1].grade = sentinel::grade::Grade::Critical;
     let rows = crate::inbox::view::rows(items.clone());
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].title, "3 services restarting: api, web and db");
-    assert!(rows[0].fix.as_ref().unwrap().starts_with("Look first at what they share"));
+    assert_eq!(rows[0].title, "3 programs restarted at the same time: api, web and db");
+    assert_eq!(rows[0].fix, None);
+    assert!(rows[0].is_event);
+    assert!(rows[0].note.as_ref().unwrap().contains("Look first at what they share"));
     assert!(rows[0].shares_cause);
     assert_eq!(rows[0].grade, sentinel::grade::Grade::Critical);
     assert_eq!(rows[0].started_at, ago(20));
@@ -278,7 +280,7 @@ fn findings_with_one_cause_are_one_row_that_takes_the_highest_grade() {
     assert_eq!(crate::inbox::view::rows(items.clone()).len(), 3, "another tray isn't merged");
     items[2].state = crate::inbox::item::State::Suggested;
     items[2].signal.as_mut().unwrap().is_now = false;
-    assert_eq!(crate::inbox::view::rows(items).len(), 3, "a finding that stopped isn't merged");
+    assert_eq!(crate::inbox::view::rows(items).len(), 1, "they still restarted together");
 }
 
 fn runner_job(
@@ -333,7 +335,7 @@ fn a_problem_that_repeats_on_one_service_is_one_row_that_counts_its_repeats() {
     assert!(api.shares_cause);
     assert_eq!(api.title, "api restarted again and again");
     assert_eq!(api.started_at, ago(9_000));
-    assert_eq!(api.fix.as_deref(), Some("Fix the error that stops api"));
+    assert_eq!(api.fix.as_deref(), Some("Correct the setting or the code that stops api"));
 }
 
 #[test]
@@ -464,8 +466,7 @@ fn four_services_with_old_copies_count_as_four_everywhere() {
         .collect();
     let rows = crate::inbox::view::rows(items.clone());
     assert_eq!((rows.len(), rows[0].problems, rows[0].members.len()), (1, 4, 8));
-    let names = "service-1, service-2, service-3 and service-4";
-    assert_eq!(rows[0].title, format!("4 services restarting: {names}"));
+    assert_eq!(rows[0].title, "4 programs restarted at the same time");
     let asked = query(crate::inbox::item::Tray::NeedsYou);
     let shown = crate::inbox::view::view(&rows, &asked, NOW);
     assert_eq!((shown.act_now.len(), shown.act_now_total), (1, 4));
@@ -519,7 +520,7 @@ fn filters_look_at_every_member_and_every_word() {
         crate::inbox::view::view(&rows, &asked, NOW).counts[0].1
     };
     assert_eq!(count(&|_| {}), 4);
-    assert_eq!(count(&|filter| filter.search = "WEB services".to_owned()), 3);
+    assert_eq!(count(&|filter| filter.search = "WEB programs".to_owned()), 3);
     assert_eq!(count(&|filter| filter.search = "web missing".to_owned()), 0);
     assert_eq!(count(&|filter| filter.search = "tests".to_owned()), 1, "the loop's name");
     assert_eq!(count(&|filter| filter.project = Some("lune".to_owned())), 3);

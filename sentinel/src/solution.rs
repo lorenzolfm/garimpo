@@ -1,3 +1,6 @@
+pub mod facts;
+pub mod vague;
+
 pub const SOLUTIONS_MAX: usize = 3;
 pub const CLAIMS_MAX: usize = 3;
 pub const CITATIONS_MAX: usize = 6;
@@ -147,6 +150,7 @@ pub enum Refusal {
     TooLong { field: &'static str, max: usize },
     NoEvidence { title: String },
     UnknownEvidence { id: String },
+    SaysNothing { title: String },
 }
 
 impl std::fmt::Display for Refusal {
@@ -163,6 +167,9 @@ impl std::fmt::Display for Refusal {
             Self::NoEvidence { title } => write!(formatter, "{title:?} cites no evidence"),
             Self::UnknownEvidence { id } => {
                 write!(formatter, "it cites {id:?}, which garimpo never gave it")
+            },
+            Self::SaysNothing { title } => {
+                write!(formatter, "{title:?} doesn't name what to change, and no other one does")
             },
         }
     }
@@ -251,7 +258,15 @@ pub fn check(
         }
         checked.push(solution);
     }
-    Ok(checked)
+    let first = checked[0].title.clone();
+    let telling = telling(checked);
+    if telling.is_empty() { Err(Refusal::SaysNothing { title: first }) } else { Ok(telling) }
+}
+
+#[must_use]
+pub fn telling(mut solutions: Vec<Solution>) -> Vec<Solution> {
+    solutions.retain(|solution| !vague::says_nothing(&solution.title));
+    solutions
 }
 
 struct Sources {
@@ -380,6 +395,30 @@ fn add_logs(
     }
 }
 
+fn add_restarts(sources: &mut Sources, restarts: &crate::restarts::Restarts) {
+    let moment = crate::problem::words::moment;
+    let when = if restarts.first_at == restarts.last_at {
+        format!("It restarted at {}.", moment(restarts.first_at))
+    } else {
+        let (first, last) = (moment(restarts.first_at), moment(restarts.last_at));
+        format!("It restarted first at {first} and last at {last}.")
+    };
+    let minutes = crate::restarts::SETTLED_AFTER.whole_minutes();
+    let text = if restarts.is_healthy {
+        format!("{when} It has been ready for {minutes} minutes.")
+    } else {
+        when
+    };
+    sources.add("Restarts", &text, None, None);
+    for (label, moments) in [("Machine", &restarts.machines), ("Shared service", &restarts.shared)]
+    {
+        for found in moments {
+            let text = format!("{} restarted at {}.", found.name, moment(found.at));
+            sources.add(label, &text, None, None);
+        }
+    }
+}
+
 #[must_use]
 pub fn sources(
     finding: &crate::finding::Finding,
@@ -399,6 +438,9 @@ pub fn sources(
                 &metric.query,
             );
             sources.add("Measured", &text, Some(&detail), link(0));
+            if let Some(restarts) = &metric.restarts {
+                add_restarts(&mut sources, restarts);
+            }
         },
         crate::finding::Evidence::Traces(traces) => {
             let text = against(traces.value, traces.comparison, traces.threshold);
@@ -512,27 +554,36 @@ pub fn prompt(
     prompt_with(audience, claims, sources, plan, None)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Steps<'a> {
+    text: &'a str,
+    are_the_change: bool,
+}
+
 fn prompt_with(
     audience: crate::render::Audience,
     claims: &[Claim],
     sources: &[&Source],
     plan: &Plan,
-    runbook: Option<&str>,
+    steps: Option<Steps<'_>>,
 ) -> String {
     assert!(audience.explained(), "a repository gets the details of its own findings only");
     let clean = |text: &str| quiet(&audience.clean(text));
+    let with_steps = |text: &str, are_here: bool| {
+        let mut text = clean(text);
+        if let Some(steps) = steps.filter(|steps| steps.are_the_change == are_here) {
+            text.push_str("\n\n");
+            let steps = audience.clean(&unmarked(steps.text));
+            text.push_str(&crate::render::fenced(&steps, "text"));
+        }
+        text
+    };
     let problem: Vec<String> = claims.iter().map(|claim| clean(&claim.text)).collect();
     let mut out = String::new();
     section(&mut out, "Problem", &problem.join("\n\n"));
     section(&mut out, "Evidence", &audience.clean(&evidence_list(sources)));
-    let mut where_to_look = clean(&plan.where_to_look);
-    if let Some(runbook) = runbook {
-        where_to_look.push_str("\n\n");
-        let runbook = audience.clean(&unmarked(runbook));
-        where_to_look.push_str(&crate::render::fenced(&runbook, "text"));
-    }
-    section(&mut out, "Where to look", &where_to_look);
-    section(&mut out, "What to change", &clean(&plan.what_to_change));
+    section(&mut out, "Where to look", &with_steps(&plan.where_to_look, false));
+    section(&mut out, "What to change", &with_steps(&plan.what_to_change, true));
     section(&mut out, "How to know that it worked", &clean(&plan.how_to_know_it_worked));
     section(&mut out, "What not to touch", &clean(&plan.what_not_to_touch));
     cut(out, PROMPT_MAX_BYTES)
@@ -543,28 +594,59 @@ const WHAT_NOT_TO_TOUCH: &str = "Fix the cause and not the signal: don't hide it
                                  nobody asked for. Leave code that the evidence doesn't point to \
                                  as it is.";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Offer {
     pub title: String,
     pub summary: String,
     pub ratings: Option<Ratings>,
+    pub is_runbook: bool,
     pub prompt: String,
+    pub checks: Vec<crate::check::Proposal>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Author {
+    Model,
+    Rules,
+    Runbook,
+    Nobody,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plain {
     pub claims: Vec<Claim>,
     pub sources: Vec<Source>,
+    pub measured: usize,
     pub offers: Vec<Offer>,
+    pub author: Author,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Investigated<'a> {
     pub claims: &'a [Claim],
     pub sources: &'a [Source],
+    pub hidden: &'a [String],
+    pub solutions: &'a [Solution],
+    pub idea: Option<&'a str>,
 }
 
 const UNKNOWN_TITLE: &str = "Find the cause first";
+const PASSING_TITLE: &str = "Leave it as it is while it stays up";
+const RUNBOOK_TITLE: &str = "Follow the runbook";
+const RUNBOOK_CHANGE: &str = "Follow these steps of the runbook. If a step finds the cause in the \
+                              code or the settings, change it there, and say in the pull request \
+                              what it was.";
+const RUNBOOK_SUMMARY_MAX_CHARS: usize = 240;
+
+const _: () = assert!(RUNBOOK_SUMMARY_MAX_CHARS <= SUMMARY_MAX_CHARS);
+
+#[must_use]
+pub fn recommended(finding: &crate::finding::Finding) -> Option<String> {
+    if crate::problem::leads_with_its_runbook(finding) {
+        return Some(RUNBOOK_TITLE.to_owned());
+    }
+    crate::problem::of(finding).recommended().map(|fix| fix.title.clone())
+}
 
 fn prose(claims: &[Claim]) -> Vec<Claim> {
     let quoted = |claim: &Claim| Claim {
@@ -572,6 +654,48 @@ fn prose(claims: &[Claim]) -> Vec<Claim> {
         sources: claim.sources.clone(),
     };
     claims.iter().map(quoted).collect()
+}
+
+struct Joined {
+    sources: Vec<Source>,
+    ids: std::collections::BTreeMap<String, String>,
+}
+
+fn joined(measured: &[Source], more: &[Source]) -> Joined {
+    let mut sources = measured.to_vec();
+    let mut ids = std::collections::BTreeMap::new();
+    for source in more {
+        let is_own = facts::is_own(source);
+        let same = measured
+            .iter()
+            .find(|known| known.label == source.label && (is_own || known.text == source.text));
+        let id = match same.or_else(|| measured.first().filter(|_| is_own)) {
+            Some(known) => known.id.clone(),
+            None if sources.iter().any(|known| known.id == source.id) => {
+                let id = format!("m{}", source.id);
+                sources.push(Source { id: id.clone(), ..source.clone() });
+                id
+            },
+            None => {
+                sources.push(source.clone());
+                source.id.clone()
+            },
+        };
+        ids.insert(source.id.clone(), id);
+    }
+    Joined { sources, ids }
+}
+
+impl Joined {
+    fn cited(&self, ids: &[String]) -> Vec<String> {
+        let mut cited: Vec<String> = Vec::new();
+        for id in ids.iter().filter_map(|id| self.ids.get(id)) {
+            if !cited.contains(id) {
+                cited.push(id.clone());
+            }
+        }
+        cited
+    }
 }
 
 #[must_use]
@@ -586,63 +710,136 @@ pub fn plain(
     let clean = |text: &str| context.audience.clean(text);
     let escaped = |text: &str| crate::render::prose(&clean(text));
     let problem = crate::problem::of(finding);
-    let mut sources = sources(finding, context);
-    let first = sources[0].id.clone();
-    sources.extend(investigated.sources.iter().cloned());
-    let mut claims = vec![
-        Claim { text: clean(&problem.what_is_wrong()), sources: vec![first] },
-        Claim { text: clean(&problem.matters), sources: Vec::new() },
-    ];
-    if let Some(cause) = problem.cause.as_ref().filter(|_| investigated.claims.is_empty()) {
+    let measured = sources(finding, context);
+    let joined = joined(&measured, investigated.sources);
+    let mut found: Vec<Claim> = facts::new_ones(finding, investigated.claims, investigated.sources);
+    for claim in &mut found {
+        claim.sources = joined.cited(&claim.sources);
+    }
+    let mut claims = vec![Claim {
+        text: clean(&problem.what_is_wrong()),
+        sources: vec![measured[0].id.clone()],
+    }];
+    claims.extend(
+        problem.matters.iter().map(|text| Claim { text: clean(text), sources: Vec::new() }),
+    );
+    if let Some(cause) = problem.cause.as_ref().filter(|_| found.is_empty()) {
         let text = format!("Likely cause: {}", crate::problem::words::uncapital(&clean(cause)));
         claims.push(Claim { text, sources: Vec::new() });
     }
-    let ruled = claims.len();
-    claims.extend(investigated.claims.iter().cloned());
-    let shown: Vec<&Source> = sources.iter().collect();
-    let runbook = crate::problem::runbook(finding);
-    let mut told = prose(&claims[..ruled]);
+    let mut told = prose(&claims);
     let wrong = escaped(&problem.wrong);
     told[0].text = format!("{wrong} Last seen at {}.", crate::render::when(context.now));
-    told.extend_from_slice(&claims[ruled..]);
-    let prompt = |what_to_change: String| {
+    found
+        .extend(investigated.idea.map(|idea| Claim { text: idea.to_owned(), sources: Vec::new() }));
+    claims.extend(found.iter().cloned());
+    told.append(&mut found);
+
+    let is_shown = |source: &&Source| !investigated.hidden.contains(&source.id);
+    let shown: Vec<&Source> = joined.sources.iter().filter(is_shown).collect();
+    let runbook = crate::problem::runbook(finding);
+    let work = |plan: &Plan, evidence: &[&Source], are_the_change: bool| {
         if let crate::finding::Evidence::Digest(digest) = &finding.evidence {
             return cut(crate::render::digest_body(digest, context), PROMPT_MAX_BYTES);
         }
+        let steps = runbook.as_deref().map(|text| Steps { text, are_the_change });
+        prompt_with(context.audience, &told, evidence, plan, steps)
+    };
+    let ruled = |what_to_change: String, are_the_change: bool| {
         let plan = Plan {
             where_to_look: format!("Start with {}", escaped(&problem.look)),
             what_to_change,
             how_to_know_it_worked: escaped(&problem.worked),
             what_not_to_touch: WHAT_NOT_TO_TOUCH.to_owned(),
         };
-        prompt_with(context.audience, &told, &shown, &plan, runbook.as_deref())
+        work(&plan, &shown, are_the_change)
     };
-    let mut offers: Vec<Offer> = problem
-        .fixes
-        .iter()
-        .map(|fix| {
+    let solutions = if problem.is_passing { &[][..] } else { investigated.solutions };
+    let by_model = solutions.iter().map(|solution| {
+        let cited = joined.cited(&solution.evidence);
+        let evidence: Vec<&Source> = shown
+            .iter()
+            .copied()
+            .filter(|source| {
+                measured.iter().any(|known| known.id == source.id)
+                    || cited.contains(&source.id)
+                    || told.iter().any(|claim| claim.sources.contains(&source.id))
+            })
+            .collect();
+        Offer {
+            title: solution.title.clone(),
+            summary: solution.summary.clone(),
+            ratings: Some(Ratings {
+                impact: solution.impact,
+                scope: solution.scope,
+                risk: solution.risk,
+            }),
+            is_runbook: false,
+            prompt: work(&solution.plan, &evidence, false),
+            checks: solution.checks.clone(),
+        }
+    });
+    let mut offers: Vec<Offer> = by_model.collect();
+    let mut author = Author::Model;
+    if offers.is_empty() {
+        author = Author::Rules;
+        offers.extend(problem.fixes.iter().map(|fix| {
             let change = format!("{}. {}", fix.title, fix.summary);
             Offer {
                 title: clean(&fix.title),
                 summary: clean(&fix.summary),
                 ratings: Some(fix.ratings),
-                prompt: prompt(escaped(&change)),
+                is_runbook: false,
+                prompt: ruled(escaped(&change), false),
+                checks: Vec::new(),
             }
-        })
-        .collect();
-    if let Some(unknown) = problem.no_recommendation() {
+        }));
+    }
+    let is_unknown = offers.is_empty() && !problem.is_passing;
+    if let Some(steps) =
+        runbook.as_deref().filter(|_| is_unknown || crate::problem::is_runbook_first(finding))
+    {
+        if offers.is_empty() {
+            author = Author::Runbook;
+        }
+        let summary = crate::problem::words::fitting(&clean(steps), RUNBOOK_SUMMARY_MAX_CHARS);
+        offers.insert(
+            0,
+            Offer {
+                title: RUNBOOK_TITLE.to_owned(),
+                summary,
+                ratings: None,
+                is_runbook: true,
+                prompt: ruled(RUNBOOK_CHANGE.to_owned(), true),
+                checks: Vec::new(),
+            },
+        );
+        offers.truncate(SOLUTIONS_MAX);
+    }
+    if let Some(unknown) = problem.no_recommendation().filter(|_| offers.is_empty()) {
+        author = Author::Nobody;
+        let (title, change) = if problem.is_passing {
+            (
+                PASSING_TITLE,
+                "Nothing, unless it restarts again. Then find what stops it, and fix that.",
+            )
+        } else {
+            (
+                UNKNOWN_TITLE,
+                "Find the cause first. Then fix it, and say in the pull request what it was.",
+            )
+        };
         offers.push(Offer {
-            title: UNKNOWN_TITLE.to_owned(),
+            title: title.to_owned(),
             summary: clean(&unknown),
             ratings: None,
-            prompt: prompt(
-                "Find the cause first. Then fix it, and say in the pull request what it was."
-                    .to_owned(),
-            ),
+            is_runbook: false,
+            prompt: ruled(change.to_owned(), false),
+            checks: Vec::new(),
         });
     }
     assert!((1..=SOLUTIONS_MAX).contains(&offers.len()));
-    Plain { claims, sources, offers }
+    Plain { claims, sources: joined.sources, measured: measured.len(), offers, author }
 }
 
 fn elsewhere(finding: &crate::finding::Finding, context: crate::render::Context<'_>) -> Plain {
@@ -657,9 +854,9 @@ fn elsewhere(finding: &crate::finding::Finding, context: crate::render::Context<
     section(&mut body, "Evidence", &evidence);
     section(&mut body, "What not to touch", "Don't copy the evidence to this repository.");
     let private = crate::render::Context { audience: crate::render::Audience::Private, ..context };
-    let Plain { claims, sources, mut offers } = plain(finding, private, Investigated::default());
-    for offer in &mut offers {
+    let mut plain = plain(finding, private, Investigated::default());
+    for offer in &mut plain.offers {
         offer.prompt.clone_from(&body);
     }
-    Plain { claims, sources, offers }
+    plain
 }

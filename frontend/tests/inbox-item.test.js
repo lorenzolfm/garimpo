@@ -356,21 +356,83 @@ describe("item page", () => {
   });
 
   it("says that it recommends nothing, and still offers a way to start", async () => {
-    const start = { ...solution(0), title: "Follow the runbook", scope: undefined };
+    const start = { ...solution(0), title: "Find the cause", scope: undefined };
     Object.assign(item, {
-      noRecommendation: "garimpo can't recommend a fix yet. Look at the pool's log first.",
+      noRecommendation: "garimpo has no fix for this one. Look first at the pool's log.",
       solutions: [start],
-      origin: proto.InboxOrigin.RUNBOOK,
+      origin: proto.InboxOrigin.EVIDENCE,
     });
     const { body } = await visit(path);
     const header = body.slice(body.indexOf("<h1"), body.indexOf('role="tablist"'));
-    assert.match(header, /What to do[^]*garimpo can't recommend a fix yet\. Look at the pool/);
+    assert.match(header, /What to do[^]*garimpo has no fix for this one\. Look first at the pool/);
     assert.match(header, /href="#solution-1"[^>]*>See where to start</);
     assert.doesNotMatch(body, /[Rr]ecommended solution|not rated/);
     const card = cardOf(body);
     assert.match(card, /Where to start/);
-    assert.match(card, /aria-label="Start solution A: Follow the runbook"/);
+    assert.match(card, /aria-label="Start solution A: Find the cause"/);
     assert.doesNotMatch(card, /border-accent\/60/);
+    assert.match(body, /No model wrote this\. It is the evidence/);
+  });
+
+  it("recommends the runbook of an alert, and shows its steps once, in the solution", async () => {
+    const text = "Restart the pool.\nkubectl -n shop rollout restart deploy/pool\n";
+    item.sources.push(proto.InboxSource.create({ id: "runbook", label: "Runbook", text }));
+    const summary = "Restart the pool. kubectl -n shop rollout …";
+    const unrated = { impact: undefined, scope: undefined, risk: undefined };
+    const first = { ...solution(0), ...unrated, title: "Follow the runbook", summary };
+    Object.assign(item, {
+      solutions: [{ ...first, isRunbook: true }, solution(1)],
+      origin: proto.InboxOrigin.RUNBOOK,
+    });
+    const { body } = await visit(path);
+    const header = body.slice(body.indexOf("<h1"), body.indexOf('role="tablist"'));
+    assert.match(header, /href="#solution-1"[^>]*>Follow the runbook</);
+    assert.match(header, /Step 1 of 2: Restart the pool\./);
+    assert.doesNotMatch(header, /rollout …/);
+    assert.match(body, /No model wrote this\. These are the steps of the runbook/);
+    const [card, other] = cardsOf(body);
+    assert.match(card, /Recommended solution[^]*From the runbook/);
+    assert.match(card, /id="source-runbook"[^]*Restart the pool\./);
+    assert.match(card, /Copy the command: kubectl -n shop rollout restart deploy\/pool"/);
+    assert.match(card, /aria-label="Start solution A: Follow the runbook"/);
+    assert.match(card, /aria-label="Edit the prompt of solution A"/);
+    assert.match(card, /aria-label="Copy the prompt of solution A"/);
+    assert.doesNotMatch(card, /not rated|rollout …/);
+    assert.doesNotMatch(other, /From the runbook/);
+    assert.equal(body.match(/id="source-runbook"/g)?.length, 1);
+  });
+
+  it("links a runbook that is only an address", async () => {
+    const text = "https://wiki.example/runbooks/pool";
+    item.sources.push(proto.InboxSource.create({ id: "runbook", label: "Runbook", text }));
+    const { body } = await visit(path);
+    assert.match(body, /href="https:\/\/wiki\.example\/runbooks\/pool" rel="noopener noreferrer"/);
+    for (const [step, link] of [
+      [" <https://wiki.example/a?b=c> ", "https://wiki.example/a?b=c"],
+      ["http://wiki.example", "http://wiki.example"],
+      ["See https://wiki.example/a", null],
+      ["javascript:alert(1)", null],
+      ["https://", null],
+    ]) {
+      assert.equal(lib.stepLink(/** @type {string} */ (step)), link);
+    }
+  });
+
+  it("opens the header of a runbook with its first step", () => {
+    const opening = (/** @type {string} */ text) =>
+      lib.runbookOpening(
+        /** @type {any} */ ({
+          sources: [
+            { id: "facts", text: "No." },
+            { id: "runbook", text },
+          ],
+        }),
+      );
+    assert.equal(opening("Free the disk."), "Free the disk.");
+    assert.equal(opening("Free the disk.\nRun it again."), "Step 1 of 2: Free the disk.");
+    assert.equal(opening("kubectl get pods\nRead it."), "Step 1 of 2: `kubectl get pods`");
+    assert.equal(opening("<https://wiki.example/a>"), "Open https://wiki.example/a");
+    assert.equal(opening(""), null);
   });
 
   it("shows the runbook as numbered steps with a copy button for each command", async () => {
@@ -396,7 +458,7 @@ describe("item page", () => {
 
   it("says who wrote it when no model did, and never shows an empty tab", async () => {
     Object.assign(item, {
-      origin: proto.InboxOrigin.RUNBOOK,
+      origin: proto.InboxOrigin.EVIDENCE,
       claims: [],
       sources: [],
       chart: undefined,
