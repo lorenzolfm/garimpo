@@ -339,6 +339,16 @@ describe("learning", () => {
     assert.match(body, /3 not worth it, 1 wrong/);
   });
 
+  it("refuses a precision that is not a ratio, and still shows the rest", async () => {
+    const tallies = { raised: 1, acted: 1, dismissed: 0, ignored: 0, undecided: 0 };
+    for (const precision of [Number.NaN, -0.5, 1.5]) {
+      scorecard = { ...sentinel.SentinelScorecard.create(), total: { ...tallies, precision } };
+      const body = await read();
+      assert.doesNotMatch(body, /Is Sentinel worth your attention/);
+      assert.match(body, /Last worked/);
+    }
+  });
+
   it("offers a suggested change with its evidence and applies nothing by itself", async () => {
     const body = await read();
     assert.match(body, /Change threshold of api-errors from 5 to 9/);

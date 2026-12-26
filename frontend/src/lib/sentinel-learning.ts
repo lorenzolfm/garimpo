@@ -1,20 +1,31 @@
-export type LearningDecisionAction = "accept" | "reject" | "revert";
+import { assertNever } from "./invariant.ts";
+import type { StatusTone } from "$lib/components/ui";
+import type { SentinelDecision } from "$lib/server/sentinel";
 
-export interface LearningDecisionTarget {
+export interface DecisionTarget {
   readonly changeId: string;
-  readonly action: LearningDecisionAction;
+  readonly action: SentinelDecision;
 }
 
-export type PrecisionTone = "ok" | "warning" | "error" | "neutral";
+export type DecisionFlow =
+  | { readonly phase: "idle" }
+  | { readonly phase: "confirming"; readonly target: DecisionTarget }
+  | { readonly phase: "submitting"; readonly target: DecisionTarget };
 
-export type ProbeSortKey = "precision" | "dismissed" | "raised";
+export type DecisionEvent =
+  | { readonly kind: "request"; readonly target: DecisionTarget }
+  | { readonly kind: "dismiss" }
+  | { readonly kind: "submit" }
+  | { readonly kind: "settled" };
 
-export interface ProbeSortable {
-  readonly probe: string;
-  readonly project: string | null;
-  readonly precision: number | null;
-  readonly dismissed: number;
-  readonly raised: number;
+export interface DecisionOption {
+  readonly action: SentinelDecision;
+  readonly text: string;
+}
+
+export interface OpenDecision {
+  readonly action: SentinelDecision;
+  readonly isSubmitting: boolean;
 }
 
 export const PROBE_SORT_OPTIONS = [
@@ -23,82 +34,89 @@ export const PROBE_SORT_OPTIONS = [
   { value: "raised", label: "Most raised" },
 ] as const;
 
-export function decisionTriggerId(changeId: string, action: LearningDecisionAction): string {
+export type ProbeSortKey = (typeof PROBE_SORT_OPTIONS)[number]["value"];
+
+export interface ProbeSortable {
+  readonly precision: number | null;
+  readonly dismissed: number;
+  readonly raised: number;
+}
+
+const ASK_AGAIN_AFTER_DAYS = 90;
+
+export function decisionTriggerId({ changeId, action }: DecisionTarget): string {
   return `learning-trigger-${action}-${changeId}`;
 }
 
-export function decisionCancelId(changeId: string, action: LearningDecisionAction): string {
+export function decisionCancelId({ changeId, action }: DecisionTarget): string {
   return `learning-cancel-${action}-${changeId}`;
 }
 
-export function openDecisionConfirm(
-  current: LearningDecisionTarget | null,
-  pending: LearningDecisionTarget | null,
-  target: LearningDecisionTarget,
-): LearningDecisionTarget | null {
-  if (pending !== null) {
-    return current;
+export function transitionDecision(flow: DecisionFlow, event: DecisionEvent): DecisionFlow {
+  switch (event.kind) {
+    case "request":
+      return flow.phase === "submitting" ? flow : { phase: "confirming", target: event.target };
+    case "dismiss":
+      return flow.phase === "confirming" ? { phase: "idle" } : flow;
+    case "submit":
+      return flow.phase === "confirming" ? { phase: "submitting", target: flow.target } : flow;
+    case "settled":
+      return flow.phase === "submitting" ? { phase: "idle" } : flow;
+    default:
+      return assertNever(event, "DecisionEvent");
   }
-  return target;
 }
 
-export function cancelDecisionConfirm(
-  current: LearningDecisionTarget | null,
-  pending: LearningDecisionTarget | null,
-): LearningDecisionTarget | null {
-  if (pending !== null) {
-    return current;
+// An accepted change moves to another list, with other actions, before its submission settles.
+export function openDecision(
+  flow: DecisionFlow,
+  changeId: string,
+  offered: readonly DecisionOption[],
+): OpenDecision | null {
+  if (flow.phase === "idle" || flow.target.changeId !== changeId) {
+    return null;
   }
-  return null;
+  const { action } = flow.target;
+  if (!offered.some((option) => option.action === action)) {
+    return null;
+  }
+  return { action, isSubmitting: flow.phase === "submitting" };
 }
 
-export function isConfirmingChange(
-  confirming: LearningDecisionTarget | null,
-  changeId: string,
-): boolean {
-  return confirming !== null && confirming.changeId === changeId;
-}
-
-export function isConfirmingAction(
-  confirming: LearningDecisionTarget | null,
-  changeId: string,
-  action: LearningDecisionAction,
-): boolean {
-  return confirming !== null && confirming.changeId === changeId && confirming.action === action;
-}
-
-export function isPendingAction(
-  pending: LearningDecisionTarget | null,
-  changeId: string,
-  action: LearningDecisionAction,
-): boolean {
-  return pending !== null && pending.changeId === changeId && pending.action === action;
-}
-
-export function decisionConfirmPrompt(action: LearningDecisionAction): string {
+export function decisionConfirmPrompt(action: SentinelDecision): string {
   switch (action) {
     case "accept":
-      return "Accepting applies this rule on the next sweep and snoozes matching waiting findings.";
+      return "Accepting applies this change from the next sweep. You can revert it later.";
     case "reject":
-      return "Rejecting permanently discards this suggestion.";
+      return (
+        "Rejecting can't be undone, and Sentinel won't suggest this change again for " +
+        `${ASK_AGAIN_AFTER_DAYS} days.`
+      );
     case "revert":
-      return "Reverting permanently marks this change reverted and ends active snoozes.";
+      return (
+        "Reverting stops this change and ends any snooze it made. It can't be undone, and " +
+        `Sentinel won't suggest it again for ${ASK_AGAIN_AFTER_DAYS} days.`
+      );
+    default:
+      return assertNever(action, "SentinelDecision");
   }
 }
 
-export function decisionSubmitLabel(action: LearningDecisionAction, isPending: boolean): string {
+export function decisionSubmitLabel({ action, isSubmitting }: OpenDecision): string {
   switch (action) {
     case "accept":
-      return isPending ? "Accepting..." : "Confirm accept";
+      return isSubmitting ? "Accepting…" : "Confirm accept";
     case "reject":
-      return isPending ? "Rejecting..." : "Confirm reject";
+      return isSubmitting ? "Rejecting…" : "Confirm reject";
     case "revert":
-      return isPending ? "Reverting..." : "Confirm revert";
+      return isSubmitting ? "Reverting…" : "Confirm revert";
+    default:
+      return assertNever(action, "SentinelDecision");
   }
 }
 
-export function precisionTone(precision: number | null): PrecisionTone {
-  if (precision === null || !Number.isFinite(precision)) {
+export function precisionTone(precision: number | null): StatusTone {
+  if (precision === null) {
     return "neutral";
   }
   if (precision < 0.5) {
@@ -110,54 +128,31 @@ export function precisionTone(precision: number | null): PrecisionTone {
   return "ok";
 }
 
-function comparePrecisionAscNullLast(a: number | null, b: number | null): number {
-  const aValid = a !== null && Number.isFinite(a);
-  const bValid = b !== null && Number.isFinite(b);
-  if (!aValid && !bValid) return 0;
-  if (!aValid) return 1;
-  if (!bValid) return -1;
-  return a - b;
-}
+const PROBE_ORDERS: Record<ProbeSortKey, (a: ProbeSortable, b: ProbeSortable) => number> = {
+  precision: (a, b) => {
+    if (a.precision === null || b.precision === null) {
+      return Number(a.precision === null) - Number(b.precision === null);
+    }
+    return a.precision - b.precision;
+  },
+  dismissed: (a, b) => b.dismissed - a.dismissed,
+  raised: (a, b) => b.raised - a.raised,
+};
 
-function compareProbeIdentity(a: ProbeSortable, b: ProbeSortable): number {
-  const probeOrder = a.probe.localeCompare(b.probe);
-  if (probeOrder !== 0) return probeOrder;
-  return (a.project ?? "").localeCompare(b.project ?? "");
-}
+const TIE_BREAKERS: readonly ProbeSortKey[] = ["dismissed", "precision", "raised"];
 
 export function sortProbes<T extends ProbeSortable>(
   probes: readonly T[],
-  sortBy: ProbeSortKey = "precision",
+  sortBy: ProbeSortKey,
 ): T[] {
+  const keys = [sortBy, ...TIE_BREAKERS];
   return [...probes].sort((a, b) => {
-    switch (sortBy) {
-      case "precision": {
-        const byPrecision = comparePrecisionAscNullLast(a.precision, b.precision);
-        if (byPrecision !== 0) return byPrecision;
-        const byDismissed = b.dismissed - a.dismissed;
-        if (byDismissed !== 0) return byDismissed;
-        const byRaised = b.raised - a.raised;
-        if (byRaised !== 0) return byRaised;
-        return compareProbeIdentity(a, b);
-      }
-      case "dismissed": {
-        const byDismissed = b.dismissed - a.dismissed;
-        if (byDismissed !== 0) return byDismissed;
-        const byPrecision = comparePrecisionAscNullLast(a.precision, b.precision);
-        if (byPrecision !== 0) return byPrecision;
-        const byRaised = b.raised - a.raised;
-        if (byRaised !== 0) return byRaised;
-        return compareProbeIdentity(a, b);
-      }
-      case "raised": {
-        const byRaised = b.raised - a.raised;
-        if (byRaised !== 0) return byRaised;
-        const byDismissed = b.dismissed - a.dismissed;
-        if (byDismissed !== 0) return byDismissed;
-        const byPrecision = comparePrecisionAscNullLast(a.precision, b.precision);
-        if (byPrecision !== 0) return byPrecision;
-        return compareProbeIdentity(a, b);
+    for (const key of keys) {
+      const order = PROBE_ORDERS[key](a, b);
+      if (order !== 0) {
+        return order;
       }
     }
+    return 0;
   });
 }

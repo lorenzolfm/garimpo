@@ -3,71 +3,95 @@ import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 import {
   PROBE_SORT_OPTIONS,
-  cancelDecisionConfirm,
   decisionCancelId,
   decisionConfirmPrompt,
   decisionSubmitLabel,
   decisionTriggerId,
-  isConfirmingAction,
-  isConfirmingChange,
-  isPendingAction,
-  openDecisionConfirm,
+  openDecision,
   precisionTone,
   sortProbes,
+  transitionDecision,
 } from "../src/lib/sentinel-learning.ts";
 
-describe("sentinel-learning confirmation helpers", () => {
-  it("opens, switches, and cancels confirmation targets when idle", () => {
-    const first = openDecisionConfirm(null, null, { changeId: "5", action: "reject" });
-    assert.deepEqual(first, { changeId: "5", action: "reject" });
-    assert.equal(isConfirmingChange(first, "5"), true);
-    assert.equal(isConfirmingChange(first, "6"), false);
-    assert.equal(isConfirmingAction(first, "5", "reject"), true);
-    assert.equal(isConfirmingAction(first, "5", "accept"), false);
+/** @typedef {import("../src/lib/sentinel-learning").DecisionFlow} DecisionFlow */
 
-    const switched = openDecisionConfirm(first, null, { changeId: "6", action: "accept" });
-    assert.deepEqual(switched, { changeId: "6", action: "accept" });
+const rejectFive = { changeId: "5", action: /** @type {const} */ ("reject") };
+const acceptSix = { changeId: "6", action: /** @type {const} */ ("accept") };
+/** @type {DecisionFlow} */
+const idle = { phase: "idle" };
+/** @type {DecisionFlow} */
+const confirming = { phase: "confirming", target: rejectFive };
+/** @type {DecisionFlow} */
+const submitting = { phase: "submitting", target: rejectFive };
 
-    assert.equal(cancelDecisionConfirm(switched, null), null);
-    assert.equal(isConfirmingChange(null, "6"), false);
+describe("sentinel-learning decision flow", () => {
+  it("asks, switches, dismisses, submits and settles", () => {
+    assert.deepEqual(transitionDecision(idle, { kind: "request", target: rejectFive }), confirming);
+    assert.deepEqual(transitionDecision(confirming, { kind: "request", target: acceptSix }), {
+      phase: "confirming",
+      target: acceptSix,
+    });
+    assert.deepEqual(transitionDecision(confirming, { kind: "dismiss" }), idle);
+    assert.deepEqual(transitionDecision(confirming, { kind: "submit" }), submitting);
+    assert.deepEqual(transitionDecision(submitting, { kind: "settled" }), idle);
   });
 
-  it("ignores open and cancel transitions while a decision is pending", () => {
-    const current = { changeId: "5", action: /** @type {const} */ ("reject") };
-    const pending = { changeId: "5", action: /** @type {const} */ ("reject") };
-
-    assert.deepEqual(
-      openDecisionConfirm(current, pending, { changeId: "6", action: "accept" }),
-      current,
+  it("submits only what was asked, and keeps a submission until it settles", () => {
+    assert.equal(transitionDecision(idle, { kind: "submit" }), idle);
+    assert.equal(transitionDecision(idle, { kind: "dismiss" }), idle);
+    assert.equal(transitionDecision(confirming, { kind: "settled" }), confirming);
+    assert.equal(
+      transitionDecision(submitting, { kind: "request", target: acceptSix }),
+      submitting,
     );
-    assert.deepEqual(cancelDecisionConfirm(current, pending), current);
-    assert.equal(isPendingAction(pending, "5", "reject"), true);
-    assert.equal(isPendingAction(pending, "5", "accept"), false);
-    assert.equal(isPendingAction(null, "5", "reject"), false);
+    assert.equal(transitionDecision(submitting, { kind: "dismiss" }), submitting);
+    assert.equal(transitionDecision(submitting, { kind: "submit" }), submitting);
+  });
+
+  it("opens only on the change it is about, while that change still offers the action", () => {
+    const suggested = [
+      { action: /** @type {const} */ ("accept"), text: "Accept" },
+      { action: /** @type {const} */ ("reject"), text: "Reject" },
+    ];
+    const accepted = [{ action: /** @type {const} */ ("revert"), text: "Revert" }];
+
+    assert.equal(openDecision(idle, "5", suggested), null);
+    assert.equal(openDecision(confirming, "6", suggested), null);
+    assert.deepEqual(openDecision(confirming, "5", suggested), {
+      action: "reject",
+      isSubmitting: false,
+    });
+    assert.deepEqual(openDecision(submitting, "5", suggested), {
+      action: "reject",
+      isSubmitting: true,
+    });
+    assert.equal(openDecision({ phase: "submitting", target: acceptSix }, "6", accepted), null);
   });
 
   it("builds deterministic focus IDs, prompts, and pending labels", () => {
-    assert.equal(decisionTriggerId("42", "reject"), "learning-trigger-reject-42");
-    assert.equal(decisionCancelId("42", "reject"), "learning-cancel-reject-42");
+    assert.equal(decisionTriggerId(rejectFive), "learning-trigger-reject-5");
+    assert.equal(decisionCancelId(rejectFive), "learning-cancel-reject-5");
 
-    assert.equal(decisionSubmitLabel("accept", false), "Confirm accept");
-    assert.equal(decisionSubmitLabel("reject", false), "Confirm reject");
-    assert.equal(decisionSubmitLabel("revert", false), "Confirm revert");
+    /** @param {import("../src/lib/server/sentinel").SentinelDecision} action */
+    const labels = (action) =>
+      [false, true].map((isSubmitting) => decisionSubmitLabel({ action, isSubmitting }));
+    assert.deepEqual(labels("accept"), ["Confirm accept", "Accepting…"]);
+    assert.deepEqual(labels("reject"), ["Confirm reject", "Rejecting…"]);
+    assert.deepEqual(labels("revert"), ["Confirm revert", "Reverting…"]);
+  });
 
-    assert.equal(decisionSubmitLabel("accept", true), "Accepting...");
-    assert.equal(decisionSubmitLabel("reject", true), "Rejecting...");
-    assert.equal(decisionSubmitLabel("revert", true), "Reverting...");
-
-    assert.match(decisionConfirmPrompt("accept"), /next sweep/i);
-    assert.match(decisionConfirmPrompt("reject"), /permanently discards/i);
-    assert.match(decisionConfirmPrompt("revert"), /permanently marks/i);
+  it("says what each decision does, and which ones can't be undone", () => {
+    assert.match(decisionConfirmPrompt("accept"), /from the next sweep\. You can revert it/);
+    assert.doesNotMatch(decisionConfirmPrompt("accept"), /snooze/);
+    assert.match(decisionConfirmPrompt("reject"), /can't be undone.*again for 90 days/);
+    assert.match(decisionConfirmPrompt("revert"), /ends any snooze it made.*can't be undone/);
+    assert.match(decisionConfirmPrompt("revert"), /again for 90 days/);
   });
 });
 
 describe("sentinel-learning probe triage helpers", () => {
   it("maps probe precision ratios to semantic StatusBadge tones", () => {
     assert.equal(precisionTone(null), "neutral");
-    assert.equal(precisionTone(Number.NaN), "neutral");
     assert.equal(precisionTone(0), "error");
     assert.equal(precisionTone(0.25), "error");
     assert.equal(precisionTone(0.49), "error");
@@ -88,7 +112,7 @@ describe("sentinel-learning probe triage helpers", () => {
     ];
     const originalOrder = probes.map((p) => p.probe);
 
-    const byPrecision = sortProbes(probes);
+    const byPrecision = sortProbes(probes, "precision");
     assert.deepEqual(
       byPrecision.map((p) => p.probe),
       ["noisy-b", "noisy-a", "medium", "healthy", "no-data"],
@@ -114,6 +138,25 @@ describe("sentinel-learning probe triage helpers", () => {
       PROBE_SORT_OPTIONS.map((o) => o.value),
       ["precision", "dismissed", "raised"],
     );
+  });
+});
+
+describe("sentinel-learning probe ties", () => {
+  it("breaks ties by most dismissed, lowest precision, most raised, then the given order", () => {
+    const probes = [
+      { probe: "z-first", precision: 0.5, dismissed: 2, raised: 9 },
+      { probe: "a-second", precision: 0.5, dismissed: 2, raised: 9 },
+      { probe: "imprecise", precision: 0.25, dismissed: 2, raised: 9 },
+      { probe: "dismissed", precision: 0.5, dismissed: 3, raised: 9 },
+      { probe: "raised", precision: 0.5, dismissed: 2, raised: 10 },
+      { probe: "no-data", precision: null, dismissed: 2, raised: 9 },
+    ];
+    /** @param {import("../src/lib/sentinel-learning").ProbeSortKey} sortBy */
+    const sorted = (sortBy) => sortProbes(probes, sortBy).map((p) => p.probe);
+    const tied = ["z-first", "a-second"];
+    assert.deepEqual(sorted("precision"), ["imprecise", "dismissed", "raised", ...tied, "no-data"]);
+    assert.deepEqual(sorted("dismissed"), ["dismissed", "imprecise", "raised", ...tied, "no-data"]);
+    assert.deepEqual(sorted("raised"), ["raised", "dismissed", "imprecise", ...tied, "no-data"]);
   });
 });
 

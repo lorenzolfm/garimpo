@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import {
     Button,
@@ -15,34 +15,31 @@
   import { opinionsText, percent, timeToAction } from "$lib/sentinel";
   import {
     PROBE_SORT_OPTIONS,
-    cancelDecisionConfirm,
     decisionCancelId,
     decisionConfirmPrompt,
     decisionSubmitLabel,
     decisionTriggerId,
-    isConfirmingChange,
-    isPendingAction,
-    openDecisionConfirm,
+    openDecision,
     precisionTone,
     sortProbes,
-    type LearningDecisionAction,
-    type LearningDecisionTarget,
+    transitionDecision,
+    type DecisionFlow,
+    type DecisionOption,
+    type DecisionTarget,
     type ProbeSortKey,
   } from "$lib/sentinel-learning";
   import type { LearningView } from "$lib/server/sentinel";
 
   type Change = LearningView["suggested"][number];
-  type ActionOption = { readonly action: LearningDecisionAction; readonly text: string };
 
-  const SUGGESTED_ACTIONS: readonly ActionOption[] = [
+  const SUGGESTED_ACTIONS: readonly DecisionOption[] = [
     { action: "accept", text: "Accept" },
     { action: "reject", text: "Reject" },
   ];
-  const ACCEPTED_ACTIONS: readonly ActionOption[] = [{ action: "revert", text: "Revert" }];
+  const ACCEPTED_ACTIONS: readonly DecisionOption[] = [{ action: "revert", text: "Revert" }];
 
   let { learning }: { learning: LearningView } = $props();
-  let confirming = $state<LearningDecisionTarget | null>(null);
-  let pending = $state<LearningDecisionTarget | null>(null);
+  let flow = $state.raw<DecisionFlow>({ phase: "idle" });
   let probeSort = $state<ProbeSortKey>("precision");
 
   const scorecard = $derived(learning.scorecard);
@@ -50,44 +47,49 @@
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
   const fileText = "overflow-x-auto font-mono text-xs whitespace-pre-wrap wrap-anywhere";
 
-  $effect(() => {
-    if (confirming === null || pending !== null) {
-      return;
-    }
-    const target = confirming;
-    const pool = target.action === "revert" ? learning.accepted : learning.suggested;
-    if (!pool.some((change) => change.id === target.changeId)) {
-      confirming = null;
-    }
-  });
-
-  async function openConfirm(changeId: string, action: LearningDecisionAction) {
-    const next = openDecisionConfirm(confirming, pending, { changeId, action });
-    if (next === confirming) {
-      return;
-    }
-    confirming = next;
+  async function requestDecision(target: DecisionTarget) {
+    flow = transitionDecision(flow, { kind: "request", target });
     await tick();
-    document.getElementById(decisionCancelId(changeId, action))?.focus();
+    document.getElementById(decisionCancelId(target))?.focus();
   }
 
-  async function cancelConfirm() {
-    if (confirming === null || pending !== null) {
+  async function dismissDecision() {
+    if (flow.phase !== "confirming") {
       return;
     }
-    const { changeId, action } = confirming;
-    confirming = cancelDecisionConfirm(confirming, pending);
+    const { target } = flow;
+    flow = transitionDecision(flow, { kind: "dismiss" });
     await tick();
-    document.getElementById(decisionTriggerId(changeId, action))?.focus();
+    document.getElementById(decisionTriggerId(target))?.focus();
   }
+
+  const submitDecision: SubmitFunction = ({ cancel }) => {
+    if (flow.phase !== "confirming") {
+      cancel();
+      return;
+    }
+    const { target } = flow;
+    flow = transitionDecision(flow, { kind: "submit" });
+    return async ({ update }) => {
+      try {
+        await update();
+      } finally {
+        flow = transitionDecision(flow, { kind: "settled" });
+        await tick();
+        if (document.activeElement === document.body) {
+          document.getElementById(decisionTriggerId(target))?.focus();
+        }
+      }
+    };
+  };
 
   function handleWindowKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.key !== "Escape") {
       return;
     }
-    if (confirming !== null && pending === null) {
+    if (flow.phase === "confirming") {
       event.preventDefault();
-      void cancelConfirm();
+      void dismissDecision();
     }
   }
 </script>
@@ -157,10 +159,13 @@
   {/if}
 {/snippet}
 
-{#snippet decisionRow(change: Change, actions: readonly ActionOption[], meta?: string | null)}
-  {#if isConfirmingChange(confirming, change.id) && confirming !== null}
-    {@const activeAction = confirming.action}
-    {@const isSubmitting = isPendingAction(pending, change.id, activeAction)}
+{#snippet decisionRow(
+  change: Change,
+  actions: readonly DecisionOption[],
+  acceptedAt: string | null,
+)}
+  {@const open = openDecision(flow, change.id, actions)}
+  {#if open}
     <div
       class={[
         "flex flex-col justify-between gap-3 border-t border-border-subtle pt-3",
@@ -170,57 +175,39 @@
       <p
         class={[
           "text-xs",
-          activeAction === "accept" ? "text-fg-secondary" : "text-status-error-text",
+          open.action === "accept" ? "text-fg-secondary" : "text-status-error-text",
         ]}
       >
-        {decisionConfirmPrompt(activeAction)}
+        {decisionConfirmPrompt(open.action)}
       </p>
       <div class="flex flex-wrap items-center gap-2">
-        <form
-          method="POST"
-          action={`?/${activeAction}`}
-          use:enhance={({ cancel }) => {
-            if (pending !== null) {
-              cancel();
-              return;
-            }
-            pending = { changeId: change.id, action: activeAction };
-            return async ({ update }) => {
-              try {
-                await update();
-              } finally {
-                pending = null;
-                confirming = null;
-              }
-            };
-          }}
-        >
+        <form method="POST" action={`?/${open.action}`} use:enhance={submitDecision}>
           <HiddenInput name="id" value={change.id} />
           <HiddenInput name="digest" value={change.digest} />
           <Button
             type="submit"
             size="sm"
             class="min-h-11 sm:min-h-9"
-            variant={activeAction === "accept" ? "primary" : "danger"}
-            disabled={pending !== null}
-            aria-label={`Confirm ${activeAction}: ${change.title}`}
+            variant={open.action === "accept" ? "primary" : "danger"}
+            disabled={open.isSubmitting}
+            aria-label={`${decisionSubmitLabel(open)}: ${change.title}`}
           >
-            {decisionSubmitLabel(activeAction, isSubmitting)}
+            {decisionSubmitLabel(open)}
           </Button>
         </form>
         <Button
-          id={decisionCancelId(change.id, activeAction)}
+          id={decisionCancelId({ changeId: change.id, action: open.action })}
           type="button"
           size="sm"
           class="min-h-11 sm:min-h-9"
           variant="secondary"
-          disabled={pending !== null}
-          onclick={() => cancelConfirm()}
+          disabled={open.isSubmitting}
+          onclick={dismissDecision}
         >
           Cancel
         </Button>
         {#each actions as option (option.action)}
-          {#if option.action !== activeAction}
+          {#if option.action !== open.action}
             <Button
               type="button"
               size="sm"
@@ -238,21 +225,22 @@
   {:else}
     <div class="flex flex-wrap items-center gap-2 text-sm text-fg-secondary">
       {#each actions as option (option.action)}
+        {@const target = { changeId: change.id, action: option.action }}
         <Button
-          id={decisionTriggerId(change.id, option.action)}
+          id={decisionTriggerId(target)}
           type="button"
           size="sm"
           class="min-h-11 sm:min-h-9"
           variant={option.action === "accept" ? "primary" : "secondary"}
-          disabled={pending !== null}
+          disabled={flow.phase === "submitting"}
           aria-label={`${option.text}: ${change.title}`}
-          onclick={() => openConfirm(change.id, option.action)}
+          onclick={() => requestDecision(target)}
         >
           {option.text}
         </Button>
       {/each}
-      {#if meta}
-        <span class="ml-1">Accepted <Timestamp iso={meta} /></span>
+      {#if acceptedAt}
+        <span class="ml-1">Accepted <Timestamp iso={acceptedAt} /></span>
       {/if}
     </div>
   {/if}
@@ -374,7 +362,7 @@
     {#each learning.suggested as change (change.id)}
       <SurfaceCard padding="sm" class="space-y-3">
         {@render details(change)}
-        {@render decisionRow(change, SUGGESTED_ACTIONS)}
+        {@render decisionRow(change, SUGGESTED_ACTIONS, null)}
       </SurfaceCard>
     {:else}
       <p class="rounded-card border border-border-subtle p-6 text-fg-secondary">
