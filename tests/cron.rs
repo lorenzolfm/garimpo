@@ -1263,8 +1263,8 @@ async fn aligned_crons_claim_and_finish_concurrently() {
     let observer = observer(&test_database).await;
     let scheduler = Scheduler::on(&ALIGNED, test_database.url());
     let concurrent_claims = "SELECT count(*) >= 2 FROM pg_stat_activity
-                             WHERE datname = current_database() AND state = 'active'
-                               AND query LIKE '%INSERT INTO \"cron_runs\"%'";
+                             WHERE datname = current_database() AND pid <> pg_backend_pid()
+                               AND state = 'active' AND query LIKE '%INSERT INTO \"cron_runs\"%'";
     until_some("two concurrent cron claims", async || {
         let row = observer.query_one(concurrent_claims, &[]).await.unwrap();
         row.get::<_, bool>(0).then_some(())
@@ -1272,7 +1272,8 @@ async fn aligned_crons_claim_and_finish_concurrently() {
     .await;
 
     let concurrent_finishes = "SELECT count(*) >= 2 FROM pg_stat_activity
-                               WHERE datname = current_database() AND state = 'active'
+                               WHERE datname = current_database() AND pid <> pg_backend_pid()
+                                 AND state = 'active'
                                  AND query LIKE '%UPDATE \"cron_runs\" SET \"finished_at\"%'";
     until_some("two concurrent cron finishes", async || {
         let row = observer.query_one(concurrent_finishes, &[]).await.unwrap();

@@ -1427,7 +1427,6 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
     let database = database_on(test_database.url());
     let worker = Worker::start(&QUICKS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let sent = tokio::time::Instant::now();
     let quick = send(&database, &Quick).await;
 
     let claimed = async || {
@@ -1438,6 +1437,7 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
             .then_some(())
     };
     until("the quick message claimed", claimed).await;
+    let past_deadline = tokio::time::Instant::now() + database::queries::outbox::HANDLING_MAX;
 
     let (locker, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -1445,27 +1445,24 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
     locker.batch_execute("BEGIN").await.unwrap();
     locker.query_one("SELECT id FROM outbox WHERE id = $1 FOR UPDATE", &[&*quick]).await.unwrap();
 
-    tokio::time::sleep_until(sent + std::time::Duration::from_secs(9)).await;
+    tokio::time::sleep_until(past_deadline - std::time::Duration::from_secs(1)).await;
     QUICK_GATE.add_permits(1);
-    until("the quick handler finished", async || {
-        (QUICK_CALLS.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
-    })
-    .await;
+    let delete_waits = "SELECT count(*) = 1 FROM pg_stat_activity
+                        WHERE datname = current_database() AND wait_event_type = 'Lock'
+                          AND query LIKE 'DELETE%'";
+    let delete_waiting = async || {
+        let row = client.query_one(delete_waits, &[]).await.unwrap();
+        row.get::<_, bool>(0).then_some(())
+    };
+    until("the quick message's delete waiting", delete_waiting).await;
 
-    tokio::time::sleep_until(
-        sent + database::queries::outbox::HANDLING_MAX + std::time::Duration::from_millis(200),
-    )
-    .await;
+    tokio::time::sleep_until(past_deadline).await;
+    delete_waiting().await.expect("the delete outlives the deadline");
     locker.batch_execute("COMMIT").await.unwrap();
 
     let gone = async || rows(&client).await.iter().all(|row| row.id != quick.to_string());
     until("the quick message deleted", async || gone().await.then_some(())).await;
-    let took = sent.elapsed();
     assert_eq!(QUICK_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(
-        took >= database::queries::outbox::HANDLING_MAX,
-        "it didn't wait past deadline: {took:?}"
-    );
     worker.stop().await;
 }
 
@@ -1991,25 +1988,25 @@ async fn in_database_handlers_of_different_addresses_run_one_at_a_time_and_none_
     assert_eq!(MULTI_DB_STARTS.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
-static HOLD_TURN_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOLD_PERMIT_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static AFTER_STOP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct HoldTurn;
+struct HoldPermit;
 
-impl garimpo::outbox::Message for HoldTurn {
-    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("hold-turn");
+impl garimpo::outbox::Message for HoldPermit {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("hold-permit");
     const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
     const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
 }
 
-impl garimpo::outbox::InDatabase for HoldTurn {
+impl garimpo::outbox::InDatabase for HoldPermit {
     async fn handle(
         connection: &mut database::WriteConnection<'_>,
         _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
-        HOLD_TURN_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        HOLD_PERMIT_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
     }
 }
@@ -2037,25 +2034,25 @@ impl garimpo::outbox::Outside for AfterStop {
 }
 
 static HOLD_AND_AFTER_STOP: [garimpo::outbox::Handler; 2] = [
-    garimpo::outbox::Handler::in_database::<HoldTurn>(),
+    garimpo::outbox::Handler::in_database::<HoldPermit>(),
     garimpo::outbox::Handler::outside::<AfterStop>(),
 ];
 
 #[tokio::test]
-async fn a_stop_while_a_claim_waits_for_the_turn_claims_nothing_more() {
+async fn a_stop_while_a_claim_waits_for_a_permit_claims_nothing_more() {
     let (test_database, client) = setup().await;
     create_slept(&client).await;
     let database = database_on(test_database.url());
     let outbox = garimpo::outbox::Outbox::new(&HOLD_AND_AFTER_STOP)
         .unwrap()
         .polling_every(HOUR)
-        .with_write_permits(std::num::NonZeroUsize::MIN);
+        .with_write_permits(std::num::NonZeroU16::MIN);
     let worker = Worker::start_with_outbox(outbox, test_database.url(), database.clone());
     until_listening(&client, 1).await;
 
-    send(&database, &HoldTurn).await;
-    until("the in-database handler holding the turn", async || {
-        (HOLD_TURN_STARTED.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
+    send(&database, &HoldPermit).await;
+    until("the in-database handler holding the permit", async || {
+        (HOLD_PERMIT_STARTED.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
     })
     .await;
 

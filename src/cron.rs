@@ -272,11 +272,13 @@ fn runs_per_prune(interval: database::queries::cron_runs::Interval) -> u64 {
 const WRITE_PERMITS_MIN: usize = 2;
 
 fn write_permits(connections_max: std::num::NonZeroU16, crons: usize) -> usize {
+    assert!(crons >= BUILT_IN_COUNT, "{crons} crons, without the scheduler's own");
     let pool = usize::from(connections_max.get());
     let headroom = pool.saturating_sub(crons);
-    let permits = headroom.max(WRITE_PERMITS_MIN).min(pool).min(crons.max(1));
+    let permits = headroom.max(WRITE_PERMITS_MIN).min(pool).min(crons);
     assert!(permits >= 1);
     assert!(permits <= pool);
+    assert!(permits <= crons);
     permits
 }
 
@@ -313,7 +315,7 @@ pub async fn run(
                         })
                         .await;
                     let answered = tokio::time::Instant::now();
-                    let (woke, claim) = match claimed {
+                    let (began, claim) = match claimed {
                         Ok(claimed) => claimed,
                         Err(error) => {
                             let retry_after = RETRY_AFTER.min(cron.interval.get());
@@ -341,7 +343,7 @@ pub async fn run(
                         );
                     }
                     if let database::queries::cron_runs::SlotRun::Claimed(run) = &claim.run {
-                        let deadline = woke + cron.timeout.get();
+                        let deadline = began + cron.timeout.get();
                         if stop.is_closed() {
                             assert!(
                                 draining.has_begun(),

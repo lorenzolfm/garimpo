@@ -285,10 +285,13 @@ const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
 
+const WRITE_PERMITS: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(features::outbox::SLOTS_MAX).unwrap();
+
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
     poll_every: std::time::Duration,
-    write_permits: std::num::NonZeroUsize,
+    write_permits: std::num::NonZeroU16,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -348,9 +351,11 @@ impl Outbox {
         }
         assert!(slots_total <= features::outbox::SLOTS_MAX);
         assert!(handlers.len() <= database::queries::outbox::ADDRESSES_MAX);
-        let write_permits = std::num::NonZeroUsize::new(usize::from(features::outbox::SLOTS_MAX))
-            .unwrap_or_else(|| unreachable!());
-        Ok(Self { handlers: handlers.iter().collect(), poll_every: POLL_EVERY, write_permits })
+        Ok(Self {
+            handlers: handlers.iter().collect(),
+            poll_every: POLL_EVERY,
+            write_permits: WRITE_PERMITS,
+        })
     }
 
     #[must_use]
@@ -362,7 +367,7 @@ impl Outbox {
 
     #[cfg(feature = "testing")]
     #[must_use]
-    pub fn with_write_permits(self, write_permits: std::num::NonZeroUsize) -> Self {
+    pub fn with_write_permits(self, write_permits: std::num::NonZeroU16) -> Self {
         Self { write_permits, ..self }
     }
 
@@ -766,8 +771,9 @@ struct Writes {
 }
 
 impl Writes {
-    fn new(database: database_runtime::Database, permits: std::num::NonZeroUsize) -> Self {
-        Self { database, permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits.get())) }
+    fn new(database: database_runtime::Database, permits: std::num::NonZeroU16) -> Self {
+        let permits = tokio::sync::Semaphore::new(usize::from(permits.get()));
+        Self { database, permits: std::sync::Arc::new(permits) }
     }
 
     async fn permit(&self) -> tokio::sync::SemaphorePermit<'_> {

@@ -417,8 +417,7 @@ impl Pool {
         begun
     }
 
-    #[must_use]
-    pub const fn connections_max(&self) -> std::num::NonZeroU16 {
+    pub(crate) const fn connections_max(&self) -> std::num::NonZeroU16 {
         self.connections_max
     }
 
