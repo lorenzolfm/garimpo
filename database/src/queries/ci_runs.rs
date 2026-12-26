@@ -612,6 +612,7 @@ impl RunRecord {
 pub enum JobLifecycle {
     Queued {
         last_lease_id: Option<crate::types::LeaseId>,
+        retry_at: Option<time::OffsetDateTime>,
     },
     Leased {
         worker_id: crate::types::WorkerId,
@@ -845,6 +846,11 @@ impl JobRecord {
     }
 
     #[must_use]
+    pub const fn retry_at(&self) -> Option<time::OffsetDateTime> {
+        if let JobLifecycle::Queued { retry_at, .. } = self.lifecycle { retry_at } else { None }
+    }
+
+    #[must_use]
     pub const fn ended_by_lost_lease(&self) -> bool {
         matches!(
             self.lifecycle,
@@ -892,6 +898,7 @@ struct JobRow {
     state: crate::types::JobState,
     attempt: crate::types::NonNegativeSmallint,
     max_attempts: crate::types::ci::MaxAttempts,
+    retry_at: Option<time::OffsetDateTime>,
     automatic_retries: Option<crate::types::PositiveSmallint>,
     lost_on_workers: Option<crate::types::ci::LostWorkers>,
     lost_lease_terminal: Option<crate::types::Tautology>,
@@ -933,6 +940,7 @@ impl JobRecord {
             state,
             attempt,
             max_attempts,
+            retry_at,
             automatic_retries,
             lost_on_workers,
             lost_lease_terminal,
@@ -1011,6 +1019,9 @@ impl JobRecord {
         if failure_cause.is_some_and(|cause| !cause.fits(state)) {
             return Err(corrupt(format!("job {} has a failure cause as {state}", *id)));
         }
+        if retry_at.is_some() && state != crate::types::JobState::Queued {
+            return Err(corrupt(format!("job {} has retry_at as {state}", *id)));
+        }
         if let Some(ref lost) = lost_on_workers {
             if kind.is_batch() {
                 return Err(corrupt(format!("batch job {} has lost_on_workers", *id)));
@@ -1078,7 +1089,10 @@ impl JobRecord {
                 {
                     return Err(corrupt(format!("queued job {} has lease/result fields", *id)));
                 }
-                JobLifecycle::Queued { last_lease_id: positive_lease }
+                if retry_at.is_some() && *attempt == 0 {
+                    return Err(corrupt(format!("job {} has retry_at before an attempt", *id)));
+                }
+                JobLifecycle::Queued { last_lease_id: positive_lease, retry_at }
             },
             crate::types::JobState::Leased => {
                 let (
@@ -1578,6 +1592,28 @@ pub struct JobWaitTarget {
     pub required_arch: crate::types::WorkerArch,
     pub required_labels: crate::types::ci::Labels,
     pub is_deploy: bool,
+    pub retry_at: Option<time::OffsetDateTime>,
+    pub lost_on_workers: Option<crate::types::ci::LostWorkers>,
+}
+
+fn format_retry_backoff_duration(
+    retry_at: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+) -> String {
+    let seconds = (retry_at - now).whole_seconds().max(1);
+    let minutes = seconds / 60;
+    let rem_seconds = seconds % 60;
+    if minutes > 0 { format!("{minutes}m {rem_seconds:02}s") } else { format!("{rem_seconds}s") }
+}
+
+fn describe_lost_lease_wait(lost: &crate::types::ci::LostWorkers) -> String {
+    let names: Vec<&str> = lost.as_slice().iter().map(crate::types::WorkerName::as_str).collect();
+    let count = lost.len();
+    let max = crate::types::ci::LOST_LEASE_REQUEUES_MAX;
+    format!(
+        "lost lease on {} — requeued {count}/{max}, preferring fallback worker",
+        names.join(", "),
+    )
 }
 
 pub(super) fn worker_matches_job(
@@ -1634,6 +1670,18 @@ pub fn compute_job_wait_reasons(
     }
     for job in jobs {
         if job.state != crate::types::JobState::Queued {
+            continue;
+        }
+        if let Some(retry_at) = job.retry_at.filter(|&deadline| deadline > now) {
+            let remaining = format_retry_backoff_duration(retry_at, now);
+            let reason = match job.lost_on_workers.as_ref() {
+                Some(lost) => format!(
+                    "retry backoff — next attempt in {remaining} ({})",
+                    describe_lost_lease_wait(lost),
+                ),
+                None => format!("retry backoff — next attempt in {remaining}"),
+            };
+            result.insert(job.id, reason);
             continue;
         }
         let job_releases = releases_by_job.get(&job.id).map_or(&[][..], Vec::as_slice);
@@ -1733,6 +1781,17 @@ pub fn compute_job_wait_reasons(
     result
 }
 
+fn explain_lost_leases(reasons: &mut JobWaitReasons, jobs: &[JobWaitTarget]) {
+    for job in jobs {
+        if job.state != crate::types::JobState::Queued {
+            continue;
+        }
+        if let Some(lost) = job.lost_on_workers.as_ref() {
+            reasons.entry(job.id).or_insert_with(|| describe_lost_lease_wait(lost));
+        }
+    }
+}
+
 const JOB_GATE_RELEASES_LOAD_MAX: u16 = 4_096;
 
 const JOB_GATE_RELEASES_LOAD_MAX_NZ: std::num::NonZeroU16 =
@@ -1802,6 +1861,7 @@ pub async fn load_job_wait_reasons(
     for (job_id, reason) in waits.reasons {
         reasons.entry(job_id).or_insert(reason);
     }
+    explain_lost_leases(&mut reasons, targets);
     Ok(reasons)
 }
 
@@ -1864,6 +1924,8 @@ fn wait_targets_for_records(jobs: &[JobRecord]) -> Vec<JobWaitTarget> {
             required_arch: job.required_arch,
             required_labels: job.required_labels.clone(),
             is_deploy: job.is_deploy(),
+            retry_at: job.retry_at(),
+            lost_on_workers: job.lost_on_workers.clone(),
         })
         .collect()
 }
@@ -10454,6 +10516,91 @@ mod budget_selector_tests {
                 next_reservation: None,
             }
         );
+    }
+
+    #[test]
+    fn compute_job_wait_reasons_covers_retry_backoff_and_lost_lease() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let lost_one = crate::types::ci::LostWorkers::parse(vec!["homelab-02".to_owned()]).unwrap();
+        let lost_two = crate::types::ci::LostWorkers::parse(vec![
+            "homelab-01".to_owned(),
+            "homelab-02".to_owned(),
+        ])
+        .unwrap();
+        let targets = [
+            crate::queries::ci_runs::JobWaitTarget {
+                id: job_id(1),
+                kind: crate::types::JobKind::Step,
+                state: crate::types::JobState::Queued,
+                required_arch: crate::types::WorkerArch::X86_64,
+                required_labels: crate::types::ci::Labels::empty(),
+                is_deploy: false,
+                retry_at: Some(now + time::Duration::seconds(42)),
+                lost_on_workers: None,
+            },
+            crate::queries::ci_runs::JobWaitTarget {
+                id: job_id(2),
+                kind: crate::types::JobKind::Step,
+                state: crate::types::JobState::Queued,
+                required_arch: crate::types::WorkerArch::X86_64,
+                required_labels: crate::types::ci::Labels::empty(),
+                is_deploy: false,
+                retry_at: None,
+                lost_on_workers: Some(lost_one.clone()),
+            },
+            crate::queries::ci_runs::JobWaitTarget {
+                id: job_id(3),
+                kind: crate::types::JobKind::Step,
+                state: crate::types::JobState::Queued,
+                required_arch: crate::types::WorkerArch::X86_64,
+                required_labels: crate::types::ci::Labels::empty(),
+                is_deploy: false,
+                retry_at: Some(now + time::Duration::seconds(125)),
+                lost_on_workers: Some(lost_two),
+            },
+            crate::queries::ci_runs::JobWaitTarget {
+                id: job_id(4),
+                kind: crate::types::JobKind::Step,
+                state: crate::types::JobState::Queued,
+                required_arch: crate::types::WorkerArch::X86_64,
+                required_labels: crate::types::ci::Labels::empty(),
+                is_deploy: false,
+                retry_at: Some(now - time::Duration::seconds(5)),
+                lost_on_workers: None,
+            },
+        ];
+        let mut reasons = crate::queries::ci_runs::compute_job_wait_reasons(
+            &targets,
+            &[],
+            &[],
+            &std::collections::BTreeSet::new(),
+            now,
+        );
+        assert!(!reasons.contains_key(&job_id(2)));
+        let mut placed = reasons.clone();
+        placed.insert(job_id(2), "no free build slot on homelab-01".to_owned());
+        crate::queries::ci_runs::explain_lost_leases(&mut placed, &targets);
+        assert_eq!(
+            placed.get(&job_id(2)).map(String::as_str),
+            Some("no free build slot on homelab-01"),
+        );
+        crate::queries::ci_runs::explain_lost_leases(&mut reasons, &targets);
+        assert_eq!(
+            reasons.get(&job_id(1)).map(String::as_str),
+            Some("retry backoff — next attempt in 42s"),
+        );
+        assert_eq!(
+            reasons.get(&job_id(2)).map(String::as_str),
+            Some("lost lease on homelab-02 — requeued 1/2, preferring fallback worker"),
+        );
+        assert_eq!(
+            reasons.get(&job_id(3)).map(String::as_str),
+            Some(
+                "retry backoff — next attempt in 2m 05s \
+                 (lost lease on homelab-01, homelab-02 — requeued 2/2, preferring fallback worker)"
+            ),
+        );
+        assert!(!reasons.contains_key(&job_id(4)));
     }
 }
 

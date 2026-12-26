@@ -194,6 +194,9 @@ message DomainJob {
   optional JobResourceUsage measured_size = 21;
   optional JobExpectedSize expected_size = 22;
   optional string placement = 23;
+  optional google.protobuf.Timestamp retry_at = 24;
+  repeated string lost_on_workers = 25;
+  bool lost_lease_terminal = 26;
 }
 
 message JobArtifact {

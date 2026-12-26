@@ -57,6 +57,7 @@
     runTriggerLabel,
   } from "$lib/labels";
   import {
+    LOST_LEASE_REQUEUES_MAX,
     branchFromRefName,
     buildRunsUrl,
     formatDuration,
@@ -66,11 +67,16 @@
     formatJobMeasuredSize,
     formatJobMeasuredSummary,
     formatWorkerLabel,
+    groupWaitReasons,
+    hasCodeRuleWaitReason,
+    isRecovering,
     isRerunnableJob,
     isTerminalRun,
-    hasCodeRuleWaitReason,
+    jobLostWorkers,
     jobStatusBadge,
+    jobWait,
     jobWaitLabel,
+    lostLeaseRequeues,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
@@ -233,7 +239,8 @@
 
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
-  const waitingJobs = $derived(queuedWaitJobs(jobs));
+  const waitingJobs = $derived(queuedWaitJobs(jobs, now));
+  const hasRecoveryWaiting = $derived(waitingJobs.some((job) => isRecovering(job, now)));
   const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingSummaries = $derived(
@@ -253,6 +260,18 @@
       : selectInitialJobId(jobs, data.initialJobId ?? null, null),
   );
   const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
+  const selectedWait = $derived(selectedJobEntry ? jobWait(selectedJobEntry.job, now) : null);
+  const selectedRetryCountdown = $derived(
+    selectedWait?.kind === "backoff" ? selectedWait.countdown : null,
+  );
+  const selectedLostWorkers = $derived(
+    selectedJobEntry ? jobLostWorkers(selectedJobEntry.job) : [],
+  );
+  const showRecoveryStrip = $derived(
+    selectedRetryCountdown !== null ||
+      selectedLostWorkers.length > 0 ||
+      selectedJobEntry?.job.lostLeaseTerminal === true,
+  );
 
   const failedJob = $derived(failingJobs[0] ?? null);
   const waterfallStatic = $derived(buildWaterfallStaticModel(run, jobs, matrixFamilies));
@@ -1319,25 +1338,36 @@
   {#if waitingJobs.length > 0}
     <AlertBanner
       tone="warning"
-      title={waitBannerTitle(waitingJobs)}
+      title={waitBannerTitle(waitingJobs, now)}
       action={waitingOnCodeRule ? manageMachinesAction : undefined}
       class="wrap-anywhere"
     >
-      <p class="text-xs text-fg-secondary">
-        {#if waitingJobs.length === 1}
-          Queued job <span class="font-mono text-fg-primary">{waitingJobs[0].name}</span>.
-          {#if selectedJobEntry?.job.id === waitingJobs[0].id}
-            See the job header below for wait details.
+      {#if hasRecoveryWaiting}
+        <ul aria-live="off" class="space-y-1 font-mono text-xs tabular-nums">
+          {#each groupWaitReasons(waitingJobs, now) as group (group.names[0])}
+            <li>
+              <span class="font-semibold text-fg-primary">{group.names.join(", ")}:</span>
+              {" "}{group.reason}
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="text-xs text-fg-secondary">
+          {#if waitingJobs.length === 1}
+            Queued job <span class="font-mono text-fg-primary">{waitingJobs[0].name}</span>.
+            {#if selectedJobEntry?.job.id === waitingJobs[0].id}
+              See the job header below for wait details.
+            {:else}
+              Select it below to view wait details.
+            {/if}
           {:else}
-            Select it below to view wait details.
+            Queued jobs:
+            <span class="font-mono text-fg-primary"
+              >{waitingJobs.map((job) => job.name).join(", ")}</span
+            >. Select a queued job below to view its wait details.
           {/if}
-        {:else}
-          Queued jobs:
-          <span class="font-mono text-fg-primary"
-            >{waitingJobs.map((job) => job.name).join(", ")}</span
-          >. Select a queued job below to view its wait details.
-        {/if}
-      </p>
+        </p>
+      {/if}
     </AlertBanner>
   {/if}
   {#if cargoCacheSummary}
@@ -1625,6 +1655,8 @@
   )}
     {@const active = selectedJobEntry?.job.id === job.id}
     {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
+    {@const sidebarWait = jobWait(job, now)}
+    {@const sidebarLost = jobLostWorkers(job)}
     {@const jobBadge = jobStatusBadge(job)}
     <Button
       type="button"
@@ -1648,9 +1680,32 @@
         <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
           {displayName}
         </span>
-        <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
+        <div class="flex shrink-0 items-center gap-1.5">
+          {#if sidebarWait?.kind === "backoff"}
+            <StatusBadge
+              tone="warning"
+              label={`retry ${sidebarWait.countdown}`}
+              size="sm"
+              live={false}
+            />
+          {:else if job.lostLeaseTerminal}
+            <StatusBadge tone="error" label="lost lease" size="sm" live={false} />
+          {:else if sidebarWait?.kind === "lost_lease"}
+            <StatusBadge
+              tone="warning"
+              label={`requeued ${lostLeaseRequeues(job)}/${LOST_LEASE_REQUEUES_MAX}`}
+              size="sm"
+              live={false}
+            />
+          {:else}
+            <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
+          {/if}
+        </div>
       </div>
-      <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted">
+      <div
+        class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs
+               text-fg-muted tabular-nums"
+      >
         <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
         {#if job.replacedByRunId}
           <span>· replaced by #{job.replacedByRunId}</span>
@@ -1668,9 +1723,23 @@
           <span class="truncate">· {sidebarWorker}</span>
         {/if}
       </div>
-      {#if job.state === "queued" && job.waitReason}
+      {#if sidebarWait?.kind === "backoff"}
+        <p class="truncate font-mono text-[11px] text-status-warning-text tabular-nums">
+          Retry in {sidebarWait.countdown}
+          {#if sidebarLost.length > 0}
+            · lost lease on {sidebarLost.join(", ")}
+          {/if}
+        </p>
+      {:else if sidebarWait?.kind === "lost_lease"}
+        <p
+          class="truncate font-mono text-[11px] text-fg-secondary"
+          title={`Lost lease on ${sidebarLost.join(", ")} · fallback preferred`}
+        >
+          Lost lease on {sidebarLost.join(", ")} · fallback preferred
+        </p>
+      {:else if sidebarWait?.kind === "worker"}
         <p class="truncate text-[11px] text-status-warning-text">
-          {jobWaitLabel(job.waitReason)}
+          {jobWaitLabel(sidebarWait.reason)}
         </p>
       {/if}
     </Button>
@@ -1880,6 +1949,18 @@
                 size="sm"
                 live={false}
               />
+              {#if selectedRetryCountdown !== null}
+                <StatusBadge tone="warning" label="retry backoff" size="sm" live={false} />
+              {:else if selectedJob.lostLeaseTerminal}
+                <StatusBadge tone="error" label="lost lease" size="sm" live={false} />
+              {:else if selectedLostWorkers.length > 0}
+                <StatusBadge
+                  tone="warning"
+                  label={`requeued ${lostLeaseRequeues(selectedJob)}/${LOST_LEASE_REQUEUES_MAX}`}
+                  size="sm"
+                  live={false}
+                />
+              {/if}
               {#if selectedJob.exitCode !== null}
                 <span class="font-mono text-xs text-fg-secondary">exit {selectedJob.exitCode}</span>
               {/if}
@@ -2062,13 +2143,56 @@
               </div>
             </div>
           {/if}
-          {#if selectedJob.state === "queued" && selectedJob.waitReason}
+          {#if showRecoveryStrip}
+            <div
+              data-recovery-strip
+              class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border-subtle
+                     bg-surface-subtle/60 px-5 py-2 font-mono text-[11px] text-fg-secondary
+                     tabular-nums"
+            >
+              {#if selectedRetryCountdown !== null}
+                <span>
+                  Next retry:
+                  <strong class="font-medium text-status-warning-text">
+                    in {selectedRetryCountdown}
+                  </strong>
+                </span>
+              {/if}
+              {#if selectedLostWorkers.length > 0}
+                {#if selectedRetryCountdown !== null}
+                  <span aria-hidden="true" class="text-border-default">|</span>
+                {/if}
+                <span>
+                  Prior lost leases:
+                  <span class="text-fg-primary">
+                    {selectedLostWorkers.join(", ")}
+                    (requeued {lostLeaseRequeues(selectedJob)}/{LOST_LEASE_REQUEUES_MAX})
+                  </span>
+                </span>
+              {/if}
+              {#if selectedJob.lostLeaseTerminal}
+                {#if selectedRetryCountdown !== null || selectedLostWorkers.length > 0}
+                  <span aria-hidden="true" class="text-border-default">|</span>
+                {/if}
+                <span>
+                  Status:
+                  <span class="text-status-error-text">ended by a lost lease</span>
+                </span>
+              {:else if selectedJob.state === "queued" && selectedLostWorkers.length > 0}
+                <span aria-hidden="true" class="text-border-default">|</span>
+                <span>
+                  Routing: <span class="text-fg-primary">fallback workers preferred</span>
+                </span>
+              {/if}
+            </div>
+          {/if}
+          {#if selectedWait?.kind === "worker"}
             <div
               class="border-b border-status-warning-border bg-status-warning-bg px-5 py-2.5
                      text-xs text-status-warning-text"
             >
-              <span class="font-semibold">{jobWaitLabel(selectedJob.waitReason)}:</span>
-              {" "}{selectedJob.waitReason}
+              <span class="font-semibold">{jobWaitLabel(selectedWait.reason)}:</span>
+              {" "}{selectedWait.reason}
             </div>
           {/if}
           {#if selectedJob.replacedByRunId}
@@ -2110,6 +2234,7 @@
               job={selectedJob}
               {log}
               {connection}
+              {now}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
               bind:showTimes
               selectedLines={lineTarget?.jobId === selectedJob.id

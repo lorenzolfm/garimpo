@@ -185,6 +185,7 @@ before(async () => {
           maxConcurrency: 4,
           paused: false,
           acceptingWork: true,
+          fallback: false,
           createdAt: nowTs,
           lastHeartbeatAt: nowTs,
         },
@@ -438,6 +439,8 @@ before(async () => {
           createdAt: protoTs(now),
           startedAt: protoTs(now),
           updatedAt: protoTs(now),
+          lostOnWorkers: [],
+          lostLeaseTerminal: false,
         },
         {
           id: 502n,
@@ -455,6 +458,8 @@ before(async () => {
           summaryJson: "{}",
           createdAt: protoTs(now),
           updatedAt: protoTs(now),
+          lostOnWorkers: [],
+          lostLeaseTerminal: false,
         },
       ];
       mockSlotRuns.set(slot.publicId, { run, jobs });

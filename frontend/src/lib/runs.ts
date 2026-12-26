@@ -316,6 +316,9 @@ export type JobView = {
   failureCause?: FailureCauseName | null;
   failureLine?: string | null;
   earlierAttempts?: JobEarlierAttemptView[];
+  retryAt?: string | null;
+  lostOnWorkers?: string[];
+  lostLeaseTerminal?: boolean;
   replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;
@@ -325,6 +328,85 @@ export type JobView = {
   dependsOn: string[];
   waitsForDeployWorker?: boolean;
 };
+
+export const LOST_LEASE_REQUEUES_MAX = 2;
+
+export function formatRetryCountdown(
+  retryAt: string | null | undefined,
+  now: Date = new Date(),
+): string | null {
+  if (!retryAt) {
+    return null;
+  }
+  const deadlineMs = Date.parse(retryAt);
+  if (!Number.isFinite(deadlineMs)) {
+    return null;
+  }
+  const remainingMs = deadlineMs - now.getTime();
+  if (remainingMs <= 0) {
+    return null;
+  }
+  const totalSeconds = Math.ceil(remainingMs / 1_000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function jobLostWorkers(job: JobView): string[] {
+  return job.lostOnWorkers ?? [];
+}
+
+export function lostLeaseRequeues(job: JobView): number {
+  const lost = jobLostWorkers(job).length;
+  return job.lostLeaseTerminal === true ? Math.max(0, lost - 1) : lost;
+}
+
+export type JobWait =
+  | { readonly kind: "backoff"; readonly countdown: string }
+  | { readonly kind: "worker"; readonly reason: string }
+  | { readonly kind: "lost_lease" };
+
+const RECOVERY_REASON_PREFIXES = ["retry backoff", "lost lease on "];
+
+export function jobWait(job: JobView, now: Date = new Date()): JobWait | null {
+  if (job.state !== "queued") {
+    return null;
+  }
+  const countdown = formatRetryCountdown(job.retryAt, now);
+  if (countdown !== null) {
+    return { kind: "backoff", countdown };
+  }
+  const reason = (job.waitReason ?? "").trim();
+  if (reason.length > 0 && !RECOVERY_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix))) {
+    return { kind: "worker", reason };
+  }
+  if (jobLostWorkers(job).length > 0 && job.waitsForDeployWorker !== true) {
+    return { kind: "lost_lease" };
+  }
+  return null;
+}
+
+export function isRecovering(job: JobView, now: Date = new Date()): boolean {
+  const kind = jobWait(job, now)?.kind;
+  return kind === "backoff" || kind === "lost_lease";
+}
+
+function jobWaitLine(job: JobView, wait: JobWait): string {
+  const names = jobLostWorkers(job).join(", ");
+  const requeued = `requeued ${lostLeaseRequeues(job)}/${LOST_LEASE_REQUEUES_MAX}`;
+  switch (wait.kind) {
+    case "backoff": {
+      const next =
+        `retry backoff — next attempt in ${wait.countdown} ` +
+        `(attempt ${job.attempt + 1}/${job.maxAttempts})`;
+      return names === "" ? next : `${next}; lost lease on ${names} (${requeued})`;
+    }
+    case "worker":
+      return wait.reason;
+    case "lost_lease":
+      return `lost lease on ${names} — ${requeued}, preferring fallback worker`;
+  }
+}
 
 export function deployWaitText(jobs: readonly JobView[]): string | null {
   const names = jobs.filter((job) => job.waitsForDeployWorker === true).map((job) => job.name);
@@ -336,15 +418,11 @@ export function deployWaitText(jobs: readonly JobView[]): string | null {
     : `Steps ${names.join(", ")} wait for a deploy worker.`;
 }
 
-export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
-  return jobs.filter(
-    (job) =>
-      job.state === "queued" &&
-      job.waitReason !== undefined &&
-      job.waitReason !== null &&
-      job.waitReason.trim().length > 0,
-  );
+export function queuedWaitJobs(jobs: readonly JobView[], now: Date = new Date()): JobView[] {
+  return jobs.filter((job) => jobWait(job, now) !== null);
 }
+
+export type WaitGroup = { reason: string; names: string[] };
 
 const CODE_RULE_WAIT_MARKER = "does not accept this commit:";
 
@@ -352,6 +430,24 @@ export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
   return queuedWaitJobs(jobs).some(
     (job) => job.waitReason?.includes(CODE_RULE_WAIT_MARKER) === true,
   );
+}
+
+export function groupWaitReasons(jobs: readonly JobView[], now: Date = new Date()): WaitGroup[] {
+  const groups = new Map<string, string[]>();
+  for (const job of jobs) {
+    const wait = jobWait(job, now);
+    if (wait === null) {
+      continue;
+    }
+    const reason = jobWaitLine(job, wait);
+    const names = groups.get(reason);
+    if (names === undefined) {
+      groups.set(reason, [job.name]);
+    } else {
+      names.push(job.name);
+    }
+  }
+  return [...groups].map(([reason, names]) => ({ reason, names }));
 }
 
 export type WaitReasonKind = "held" | "released" | "gated" | "waiting";
@@ -370,8 +466,22 @@ export function classifyWaitReason(reason: string | null | undefined): WaitReaso
   return "waiting";
 }
 
-export function waitBannerTitle(jobs: readonly JobView[]): string {
+function recoveryBannerTitle(jobs: readonly JobView[], now: Date): string {
+  if (jobs.length > 1) {
+    return jobs.every((job) => isRecovering(job, now))
+      ? `${jobs.length} queued jobs waiting on recovery`
+      : `${jobs.length} queued jobs waiting on recovery or workers`;
+  }
+  return jobLostWorkers(jobs[0]).length === 0
+    ? `Job ${jobs[0].name} is waiting on retry backoff`
+    : `Job ${jobs[0].name} is waiting on recovery`;
+}
+
+export function waitBannerTitle(jobs: readonly JobView[], now: Date = new Date()): string {
   assertInvariant(jobs.length > 0, "a wait banner needs at least one waiting job");
+  if (jobs.some((job) => isRecovering(job, now))) {
+    return recoveryBannerTitle(jobs, now);
+  }
   const kinds = new Set(jobs.map((job) => classifyWaitReason(job.waitReason)));
   const singleKind = kinds.size === 1 ? [...kinds][0] : "waiting";
   if (jobs.length === 1) {
@@ -410,6 +520,30 @@ export function jobWaitLabel(reason: string | null | undefined): string {
     case "waiting":
       return "Waiting for worker";
   }
+}
+
+export function jobPlaceholderText(job: JobView, now: Date = new Date()): string {
+  if (job.state !== "queued") {
+    return "No output yet.";
+  }
+  const wait = jobWait(job, now);
+  const names = jobLostWorkers(job).join(", ");
+  if (wait?.kind === "backoff") {
+    const next =
+      `Waiting for retry backoff — eligible for lease in ${wait.countdown} ` +
+      `(attempt ${job.attempt + 1} of ${job.maxAttempts}).`;
+    return names === ""
+      ? next
+      : `${next} Previous lease lost on ${names}; preferring online fallback workers.`;
+  }
+  if (wait?.kind === "lost_lease") {
+    return (
+      `Waiting for worker after lost lease on ${names} ` +
+      `(requeued ${lostLeaseRequeues(job)} of ${LOST_LEASE_REQUEUES_MAX}); ` +
+      "preferring online fallback workers."
+    );
+  }
+  return job.waitsForDeployWorker ? "Waiting for a deploy worker…" : "Waiting for a worker…";
 }
 
 function formatSizeMib(mib: number | null | undefined): string | null {

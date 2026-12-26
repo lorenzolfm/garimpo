@@ -98,6 +98,7 @@ export type WorkerView = {
   blockedCiSlotsBy?: string | null;
   paused: boolean;
   acceptingWork: boolean;
+  fallback?: boolean;
   lastHeartbeatAt: string | null;
   revokedAt: string | null;
 };

@@ -106,6 +106,9 @@ fn sample_job(
         network_failure: false,
         measured_size: None,
         expected_size: None,
+        retry_at: None,
+        lost_on_workers: Vec::new(),
+        lost_lease_terminal: false,
     }
 }
 
