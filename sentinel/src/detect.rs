@@ -556,7 +556,7 @@ fn project_sample_findings(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
     kind: crate::finding::ProbeKind,
-    mut build: impl FnMut(&crate::sources::Sample) -> (String, crate::finding::Evidence),
+    build: impl Fn(&crate::sources::Sample) -> (String, crate::finding::Evidence),
 ) -> Vec<crate::finding::Finding> {
     assert!(spec.threshold.is_finite());
     let mut findings = Vec::new();
@@ -896,6 +896,65 @@ title = "down"
             severity: crate::finding::Severity::Warning,
             default_subject: "fallback-svc".to_owned(),
         }
+    }
+
+    #[test]
+    fn project_metric_builds_findings_and_deduplicates() {
+        let ctx = sample_context(
+            "error-rate",
+            "mimir",
+            "sum by (service_name) (rate(errors_total[5m]))",
+            0.05,
+            300,
+        );
+        let sample = |value| {
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([
+                    ("__name__".to_owned(), "errors_total".to_owned()),
+                    ("service_name".to_owned(), "api".to_owned()),
+                ]),
+                value,
+            )
+        };
+
+        let findings = super::project_metric(&ctx, &[sample(0.05), sample(0.25), sample(0.75)]);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.kind(), crate::finding::ProbeKind::Metric);
+        assert_eq!(finding.subject().as_str(), "api");
+        assert_eq!(finding.title(), "error-rate breached > 0.05 (observed 0.25)");
+        match finding.evidence() {
+            crate::finding::Evidence::Metric(metric) => {
+                assert_eq!(metric.datasource_uid, "mimir");
+                assert_eq!(metric.language, crate::config::QueryLanguage::Promql);
+                assert_eq!(metric.query, ctx.query);
+                assert_eq!(metric.value.to_bits(), 0.25_f64.to_bits());
+                assert_eq!(metric.comparison, crate::config::Comparison::Above);
+                assert_eq!(metric.threshold.to_bits(), 0.05_f64.to_bits());
+                assert_eq!(metric.labels, vec![("service_name".to_owned(), "api".to_owned())]);
+                assert_eq!(metric.project_slug.as_deref(), Some("alpha"));
+                assert_eq!(metric.project_repo.as_ref(), Some(&ctx.project_repo));
+            },
+            other => panic!("expected metric evidence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_project_probe_scans_twice_its_cap_before_it_stops() {
+        let ctx = sample_context("error-rate", "mimir", "up", 0.0, 300);
+        let sample = |service: &str| {
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([("service_name".to_owned(), service.to_owned())]),
+                1.0,
+            )
+        };
+        let cap = super::FINDINGS_PER_PROBE_MAX;
+        let mut within = vec![sample("web"); cap * 2 - 1];
+        within.push(sample("db"));
+        assert_eq!(super::project_metric(&ctx, &within).len(), 2);
+        let mut beyond = vec![sample("web"); cap * 2];
+        beyond.push(sample("db"));
+        assert_eq!(super::project_metric(&ctx, &beyond).len(), 1);
     }
 
     #[test]
