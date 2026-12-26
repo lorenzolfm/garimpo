@@ -53,15 +53,21 @@ impl<'de> serde::Deserialize<'de> for BoundedRoot {
     where
         D: serde::Deserializer<'de>,
     {
-        serde::de::DeserializeSeed::deserialize(BoundedSeed { depth: 0 }, deserializer).map(Self)
+        serde::de::DeserializeSeed::deserialize(BoundedVisitor { depth: 0 }, deserializer).map(Self)
     }
 }
 
-struct BoundedSeed {
+struct BoundedVisitor {
     depth: usize,
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for BoundedSeed {
+impl BoundedVisitor {
+    const fn child(&self) -> Self {
+        Self { depth: self.depth + 1 }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedVisitor {
     type Value = BoundedValue;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -69,12 +75,8 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedSeed {
         D: serde::Deserializer<'de>,
     {
         assert!(self.depth <= webauthn::cbor::DEPTH_MAX);
-        deserializer.deserialize_any(BoundedVisitor { depth: self.depth })
+        deserializer.deserialize_any(self)
     }
-}
-
-struct BoundedVisitor {
-    depth: usize,
 }
 
 impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
@@ -139,29 +141,12 @@ impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
     where
         A: serde::de::SeqAccess<'de>,
     {
-        let capacity = match serde::de::SeqAccess::size_hint(&seq) {
-            Some(0) => return Ok(BoundedValue::Array(Vec::new())),
-            Some(count) => {
-                if !items_within(count, self.depth) {
-                    return Err(serde::de::Error::custom("array exceeds bounds"));
-                }
-                count
-            },
-            None => {
-                if self.depth >= webauthn::cbor::DEPTH_MAX {
-                    return Err(serde::de::Error::custom("array exceeds depth"));
-                }
-                0
-            },
-        };
-        let mut items = Vec::with_capacity(capacity);
-        while let Some(item) = serde::de::SeqAccess::next_element_seed(
-            &mut seq,
-            BoundedSeed { depth: self.depth + 1 },
-        )? {
-            if !items_within(items.len() + 1, self.depth) {
-                return Err(serde::de::Error::custom("array exceeds bounds"));
-            }
+        let count = count_within::<A::Error>(seq.size_hint(), self.depth)?;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let item = seq
+                .next_element_seed(self.child())?
+                .unwrap_or_else(|| unreachable!("an array of {count} holds {count} items"));
             items.push(item);
         }
         Ok(BoundedValue::Array(items))
@@ -171,33 +156,13 @@ impl<'de> serde::de::Visitor<'de> for BoundedVisitor {
     where
         A: serde::de::MapAccess<'de>,
     {
-        let capacity = match serde::de::MapAccess::size_hint(&map) {
-            Some(0) => return Ok(BoundedValue::Map(Vec::new())),
-            Some(count) => {
-                if !items_within(count, self.depth) {
-                    return Err(serde::de::Error::custom("map exceeds bounds"));
-                }
-                count
-            },
-            None => {
-                if self.depth >= webauthn::cbor::DEPTH_MAX {
-                    return Err(serde::de::Error::custom("map exceeds depth"));
-                }
-                0
-            },
-        };
-        let mut entries = Vec::with_capacity(capacity);
-        while let Some(key) =
-            serde::de::MapAccess::next_key_seed(&mut map, BoundedSeed { depth: self.depth + 1 })?
-        {
-            if !items_within(entries.len() + 1, self.depth) {
-                return Err(serde::de::Error::custom("map exceeds bounds"));
-            }
-            let value = serde::de::MapAccess::next_value_seed(
-                &mut map,
-                BoundedSeed { depth: self.depth + 1 },
-            )?;
-            entries.push((key, value));
+        let count = count_within::<A::Error>(map.size_hint(), self.depth)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entry = map
+                .next_entry_seed(self.child(), self.child())?
+                .unwrap_or_else(|| unreachable!("a map of {count} holds {count} entries"));
+            entries.push(entry);
         }
         Ok(BoundedValue::Map(entries))
     }
@@ -228,6 +193,20 @@ fn reference(data: &[u8]) -> Option<usize> {
     })
 }
 
+fn count_within<E>(header_count: Option<usize>, depth: usize) -> Result<usize, E>
+where
+    E: serde::de::Error,
+{
+    let Some(count) = header_count else {
+        return Err(E::custom("an indefinite length is never canonical"));
+    };
+    if items_within(count, depth) {
+        Ok(count)
+    } else {
+        Err(E::custom("more items or levels than webauthn reads"))
+    }
+}
+
 fn items_within(count: usize, depth: usize) -> bool {
     assert!(depth <= webauthn::cbor::DEPTH_MAX);
     if count == 0 {
@@ -242,54 +221,59 @@ fn items_within(count: usize, depth: usize) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn bounded_reference_matches_webauthn_reader_across_edge_cases() {
-        let cases: &[&[u8]] = &[
-            &[0x00],
-            &[0x1b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-            &[0x1b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-            &[0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-            &[0x3b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-            &[0xf4],
-            &[0xf5],
-            &[0xf6],
-            &[0xf7],
-            &[0xf9, 0x3c, 0x00],
-            &[0xfa, 0x3f, 0x80, 0x00, 0x00],
-            &[0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-            &[0xc0, 0x61, 0x61],
-            &[0xc2, 0x41, 0x01],
-            &[0xc3, 0x41, 0x01],
-            &[0x9f, 0xff],
-            &[0x9f, 0x01, 0xff],
-            &[0xbf, 0xff],
-            &[0xbf, 0x01, 0x02, 0xff],
-            &[0x18, 0x00],
-            &[0x81, 0x81, 0x81, 0x81, 0x80],
-            &[0x81, 0x81, 0x81, 0x81, 0x81, 0x00],
-            &[0x81, 0x81, 0x81, 0x81, 0xa0],
-            &[0x81, 0x81, 0x81, 0x81, 0xa1, 0x00, 0x00],
-            &[
-                0x90, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-                0x0d, 0x0e, 0x0f,
-            ],
-            &[
-                0x91, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-                0x0d, 0x0e, 0x0f, 0x10,
-            ],
+    fn the_reference_accepts_only_what_webauthn_reads() {
+        let nested = |innermost: &[u8]| [&[0x81; webauthn::cbor::DEPTH_MAX], innermost].concat();
+        let zeros = |head: &[u8], count: usize| [head, &vec![0x00; count]].concat();
+        let cases: [(Vec<u8>, Option<usize>); 45] = [
+            (vec![], None),
+            (vec![0x00], Some(1)),
+            (vec![0x00, 0xff], Some(1)),
+            (vec![0x18, 0x00], None),
+            (vec![0x1b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], Some(9)),
+            (vec![0x1b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], None),
+            (vec![0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], Some(9)),
+            (vec![0x3b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], None),
+            (vec![0x41, 0xaa], Some(2)),
+            (vec![0x41], None),
+            (vec![0x58, 0x01, 0xaa], None),
+            (vec![0x5f, 0x41, 0xaa, 0xff], None),
+            (vec![0x61, 0x61], Some(2)),
+            (vec![0x61, 0xff], None),
+            (vec![0x7f, 0x61, 0x61, 0xff], None),
+            (vec![0xf4], Some(1)),
+            (vec![0xf5], Some(1)),
+            (vec![0xf6], None),
+            (vec![0xf7], None),
+            (vec![0xf9, 0x3c, 0x00], None),
+            (vec![0xfa, 0x3f, 0x80, 0x00, 0x00], None),
+            (vec![0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], None),
+            (vec![0xc0, 0x61, 0x61], None),
+            (vec![0xc2, 0x41, 0x01], None),
+            (vec![0xc3, 0x41, 0x01], None),
+            (vec![0x80], Some(1)),
+            (vec![0x82, 0x00], None),
+            (vec![0x9f, 0xff], None),
+            (vec![0x9f, 0x01, 0xff], None),
+            (vec![0xa0], Some(1)),
+            (vec![0xa1, 0x01, 0x02], Some(3)),
+            (vec![0xa1, 0x01], None),
+            (vec![0xbf, 0xff], None),
+            (vec![0xbf, 0x01, 0x02, 0xff], None),
+            (nested(&[0x00]), Some(5)),
+            (nested(&[0x80]), Some(5)),
+            (nested(&[0xa0]), Some(5)),
+            (nested(&[0x81, 0x00]), None),
+            (nested(&[0xa1, 0x00, 0x00]), None),
+            (zeros(&[0x90], 16), Some(17)),
+            (zeros(&[0x91], 17), None),
+            (zeros(&[0x98, 0x64], 100), None),
+            (zeros(&[0xb0], 32), Some(33)),
+            (zeros(&[0xb1], 34), None),
+            ([zeros(&[0x9f], 100), vec![0xff]].concat(), None),
         ];
-        for bytes in cases {
-            super::run(bytes);
+        for (bytes, expected) in cases {
+            assert_eq!(super::reference(&bytes), expected, "{bytes:02x?}");
+            super::run(&bytes);
         }
-
-        let mut big_indefinite = vec![0x9f];
-        big_indefinite.extend(std::iter::repeat_n(0x00, 100));
-        big_indefinite.push(0xff);
-        super::run(&big_indefinite);
-        assert_eq!(super::reference(&big_indefinite), None);
-
-        let mut big_definite = vec![0x98, 0x64];
-        big_definite.extend(std::iter::repeat_n(0x00, 100));
-        super::run(&big_definite);
-        assert_eq!(super::reference(&big_definite), None);
     }
 }

@@ -141,12 +141,12 @@ fn check_narinfo(text: &str) {
                     .take(database::types::nix_cache::NIX_REFERENCES_COUNT_MAX + 1)
                     .map(str::to_owned)
                     .collect();
-                if let Ok(parsed) = database::types::nix_cache::NixReferences::parse_and_sort(items)
-                {
-                    assert!(
-                        parsed.as_slice().len()
-                            <= database::types::nix_cache::NIX_REFERENCES_COUNT_MAX
-                    );
+                let items_len = items.len();
+                let parsed = database::types::nix_cache::NixReferences::parse_and_sort(items);
+                if items_len > database::types::nix_cache::NIX_REFERENCES_COUNT_MAX {
+                    assert!(parsed.is_err());
+                } else if let Ok(parsed) = parsed {
+                    assert!(parsed.as_slice().len() <= items_len);
                     assert!(parsed.as_slice().windows(2).all(|pair| pair[0] < pair[1]));
                     references = parsed;
                 }
@@ -320,23 +320,19 @@ fn route_raw(data: &[u8]) -> RawRoute<'_> {
 
 pub fn run(data: &[u8]) {
     match route_raw(data) {
-        RawRoute::PathInfoJson => {
-            check_path_info_json(data);
-            return;
-        },
-        RawRoute::HttpPath(path) => {
-            check_http_path(path);
-            return;
-        },
-        RawRoute::Narinfo(text) => {
-            check_narinfo(text);
-            return;
-        },
-        RawRoute::Arbitrary => {},
+        RawRoute::PathInfoJson => check_path_info_json(data),
+        RawRoute::HttpPath(path) => check_http_path(path),
+        RawRoute::Narinfo(text) => check_narinfo(text),
+        RawRoute::Arbitrary => check_arbitrary(data),
     }
-    let Ok(input) = <Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
-        arbitrary::Unstructured::new(data),
-    ) else {
+}
+
+fn arbitrary_input(data: &[u8]) -> arbitrary::Result<Input<'_>> {
+    <Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(arbitrary::Unstructured::new(data))
+}
+
+fn check_arbitrary(data: &[u8]) {
+    let Ok(input) = arbitrary_input(data) else {
         return;
     };
     match input {
@@ -368,7 +364,42 @@ mod tests {
         super::run(b"[]");
         super::run(b"/cache/main/nix-cache-info");
         super::run(b"StorePath: /nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key\n");
-        super::run(b"\x02garimpo:key\x00\x00\x00\x00");
-        super::run(&[0xff, 0xfe, 0x02, 0x61, 0x62]);
+    }
+
+    #[test]
+    fn the_fallback_still_reaches_the_hash_checks() {
+        let fixture = super::signing_fixture();
+        let fingerprint = "1;fingerprint";
+        let signature = features::nix_cache::sign_fingerprint(
+            &fixture.cache_name,
+            &fixture.signing_key,
+            fingerprint,
+        );
+        let raw = "sha256:0000000000000000000000000000000000000000000000000000";
+        let fields = [raw, &fixture.pub_text, fingerprint];
+        let mut data = vec![0xff; 4];
+        for field in fields {
+            data.extend_from_slice(field.as_bytes());
+        }
+        data.extend_from_slice(signature.as_bytes());
+        for field in fields.iter().rev() {
+            data.push(u8::try_from(field.len()).unwrap());
+        }
+
+        assert_eq!(super::route_raw(&data), super::RawRoute::Arbitrary);
+        let input = super::arbitrary_input(&data).unwrap();
+        let super::Input::Hashes {
+            raw: decoded_raw,
+            public_key,
+            fingerprint: text,
+            signature: sig,
+        } = input
+        else {
+            panic!("{input:?}: a selector of 0xffffffff is the last variant");
+        };
+        assert_eq!(decoded_raw, raw);
+        assert!(features::nix_cache::parse_nix_sha256(decoded_raw).is_ok());
+        assert_eq!(features::nix_cache::verify_nix_signature(public_key, text, sig), Ok(()));
+        super::run(&data);
     }
 }

@@ -299,11 +299,14 @@ const INVALID_MCP_TOKEN_NAME: McpTokenValueError = McpTokenValueError(
 );
 
 impl McpTokenName {
-    pub fn parse(text: impl AsRef<str> + Into<String>) -> Result<Self, McpTokenValueError> {
-        if !is_mcp_token_name(text.as_ref()) {
+    pub fn parse<'text>(
+        text: impl Into<std::borrow::Cow<'text, str>>,
+    ) -> Result<Self, McpTokenValueError> {
+        let text = text.into();
+        if !is_mcp_token_name(&text) {
             return Err(INVALID_MCP_TOKEN_NAME);
         }
-        Ok(Self(text.into()))
+        Ok(Self(text.into_owned()))
     }
 
     #[must_use]
