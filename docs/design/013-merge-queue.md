@@ -338,7 +338,7 @@ Five tables hold the line. Step 7 adds the work items with their leases.
 Postgres refuses whatever breaks one of these rules:
 
 - A line runs, or is paused for one of the [causes above](#when-the-line-pauses).
-- A project has at most one open batch.
+- A project has at most one open batch, and a paused line forms none.
 - A pull request has at most one entry that hasn't left.
 - An entry, its batch and the runs of that batch belong to the same project.
 - A batch has 1 to 4 entries, each at a fixed commit and a fixed place.
@@ -357,6 +357,8 @@ Some of them need a closer look:
   commit is on top of it. The ruleset and the worker's comparison of the trees do.
 - **The result of a run** is stored when it finishes, and never changes. A person can run a
   succeeded run again later, and the batch can still land.
+- **The rerun of the failed jobs** gets its row once the run runs again. Before that, Postgres refuses
+  the row, so one failure can't count twice.
 - **Whether an entry is ready** isn't stored. It follows from the runs of its commit.
 
 ## The Rules in Code

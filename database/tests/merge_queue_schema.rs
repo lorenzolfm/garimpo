@@ -132,6 +132,14 @@ mod tests {
         )
     }
 
+    fn rerun() -> String {
+        format!(
+            "UPDATE runs SET state = 'running', version = version + 1, finished_at = NULL,
+                 updated_at = now()
+              WHERE id = {LAST_RUN}"
+        )
+    }
+
     fn test(number: u32, last_place: u32) -> String {
         format!(
             "INSERT INTO merge_queue_batch_runs (batch_id, number, project_id, last_place, run_id,
@@ -221,6 +229,32 @@ mod tests {
                     None,
                 ),
                 (form("elo", 1, &[(1, 2)]), None),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_line_forms_no_batch_and_keeps_the_open_one() {
+        let (_test_database, client) = setup().await;
+        let set_lines = |columns: &str| format!("UPDATE merge_queue_lines SET {columns}");
+        let pause = set_lines("main_moves_in_a_row = NULL, pause_cause = 'work_failed'");
+        let resume = set_lines("main_moves_in_a_row = 0, pause_cause = NULL");
+        check(
+            &client,
+            &[
+                (join("elo", 1, "1"), None),
+                (pause.clone(), None),
+                (form("elo", 1, &[(1, 1)]), Some("merge_queue_batches_transitions")),
+                (resume, None),
+                (form("elo", 1, &[(1, 1)]), None),
+                (pause, None),
+                (combine(1, "1"), None),
+                (pull_request_run("elo", "a", "1"), None),
+                (test(1, 1), None),
+                (finish_run("succeeded"), None),
+                (record(1, "passed"), None),
+                (land(1), None),
             ],
         )
         .await;
@@ -455,6 +489,30 @@ mod tests {
                 (land(1), not_passed),
                 (land(3), not_passed),
                 (land(2), None),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failure_counts_again_only_once_its_run_runs_again() {
+        let (_test_database, client) = setup().await;
+        check(
+            &client,
+            &[
+                (join("elo", 1, "1"), None),
+                (form("elo", 1, &[(1, 1)]), None),
+                (combine(1, "1"), None),
+                (pull_request_run("elo", "a", "1"), None),
+                (test(1, 1), None),
+                (finish_run("failed"), None),
+                (record(1, "failed"), None),
+                (test(2, 1), RUNS_CHECK),
+                (rerun(), None),
+                (test(2, 1), None),
+                (record(2, "failed"), RUNS_CHECK),
+                (finish_run("failed"), None),
+                (record(2, "failed"), None),
             ],
         )
         .await;

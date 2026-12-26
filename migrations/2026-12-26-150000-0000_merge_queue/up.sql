@@ -114,6 +114,16 @@ CREATE UNIQUE INDEX merge_queue_batches_one_open
 
 CREATE FUNCTION merge_queue_batches_transitions() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF EXISTS (
+      SELECT FROM merge_queue_lines
+      WHERE project_id = NEW.project_id AND pause_cause IS NOT NULL
+    ) THEN
+      RAISE EXCEPTION 'a paused line forms no batch'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'merge_queue_batches_transitions';
+    END IF;
+    RETURN NEW;
+  END IF;
   IF OLD.ended_at IS NOT NULL THEN
     RAISE EXCEPTION 'a batch that has ended never changes'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'merge_queue_batches_transitions';
@@ -128,7 +138,8 @@ BEGIN
 END
 $$;
 
-CREATE TRIGGER merge_queue_batches_transitions BEFORE UPDATE ON merge_queue_batches
+CREATE TRIGGER merge_queue_batches_transitions
+  BEFORE INSERT OR UPDATE ON merge_queue_batches
   FOR EACH ROW EXECUTE FUNCTION merge_queue_batches_transitions();
 
 CREATE TABLE merge_queue_batch_entries (
@@ -249,6 +260,16 @@ BEGIN
         AND run.trigger_event = 'pull_request'
     ) THEN
       RAISE EXCEPTION 'a run of an open batch tests one of its commits, on its commit of main'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'merge_queue_batch_runs_check';
+    END IF;
+    IF EXISTS (
+      SELECT FROM merge_queue_batch_runs AS earlier
+      JOIN runs AS run ON run.id = earlier.run_id
+      WHERE earlier.batch_id = NEW.batch_id
+        AND earlier.run_id = NEW.run_id
+        AND run.state = 'failed'
+    ) THEN
+      RAISE EXCEPTION 'a failed run counts again only once it runs again'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'merge_queue_batch_runs_check';
     END IF;
   ELSIF TG_OP = 'DELETE' OR OLD.result IS NOT NULL

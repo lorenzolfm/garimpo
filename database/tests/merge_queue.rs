@@ -229,12 +229,11 @@ mod tests {
             database::types::RunId::try_from(id).unwrap()
         }
 
-        async fn start(&self, entries: usize, run: database::types::RunId) {
+        async fn start(&self, run: database::types::RunId) {
             let batch = self.batch().await;
             self.pool
                 .write(async |connection| {
-                    database::queries::merge_queue::start_run(connection, &batch, entries, run)
-                        .await
+                    database::queries::merge_queue::start_run(connection, &batch, run).await
                 })
                 .await
                 .unwrap();
@@ -506,18 +505,18 @@ mod tests {
 
         assert_eq!(bench.next_step().await, merge_queue::NextStep::Test { entries: 3 });
         let whole = bench.run_at("4").await;
-        bench.start(3, whole).await;
+        bench.start(whole).await;
         assert_eq!(bench.batch().await.finished_runs(), []);
         bench.finish(whole, merge_queue::RunResult::Failed).await;
 
         assert_eq!(bench.next_step().await, merge_queue::NextStep::RerunFailedJobs);
         bench.rerun(whole).await;
-        bench.start(3, whole).await;
+        bench.start(whole).await;
         bench.finish(whole, merge_queue::RunResult::Failed).await;
 
         assert_eq!(bench.next_step().await, merge_queue::NextStep::Test { entries: 2 });
         let part = bench.run_at("3").await;
-        bench.start(2, part).await;
+        bench.start(part).await;
         bench.finish(part, merge_queue::RunResult::Passed).await;
         assert_eq!(
             bench.batch().await.finished_runs(),
@@ -559,12 +558,25 @@ mod tests {
         bench.form(&[first, pushed]).await;
         bench.combine(&[(first, "1"), (pushed, "2")]).await;
         let run = bench.run_at("2").await;
-        bench.start(2, run).await;
+        bench.start(run).await;
         bench.finish(run, merge_queue::RunResult::Passed).await;
         assert!(bench.leave(pushed, database::types::merge_queue::LeaveReason::Changed).await);
         assert_eq!(bench.land(2).await, running(0));
         assert_eq!(bench.left().await, [(1, "landed".to_owned()), (2, "changed".to_owned())]);
         assert_eq!(bench.order().await, []);
+    }
+
+    #[tokio::test]
+    #[should_panic = "has nothing to test"]
+    async fn a_batch_that_passed_starts_no_other_run() {
+        let bench = Bench::new().await;
+        let entry = bench.joined(1).await;
+        bench.form(&[entry]).await;
+        bench.combine(&[(entry, "1")]).await;
+        let run = bench.run_at("1").await;
+        bench.start(run).await;
+        bench.finish(run, merge_queue::RunResult::Passed).await;
+        bench.start(run).await;
     }
 
     #[tokio::test]
@@ -585,6 +597,7 @@ mod tests {
             merge_queue::GiveUp::MainIsRed,
             merge_queue::GiveUp::ClientTreeDiffers,
         ] {
+            assert_eq!(bench.record(merge_queue::LineEvent::PersonResumed).await, running(0));
             bench.form(&[entry]).await;
             bench.give_up(cause).await;
         }

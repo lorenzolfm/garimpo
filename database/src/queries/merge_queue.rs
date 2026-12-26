@@ -13,12 +13,9 @@ const FIRST_PLACE: i16 = 1;
     clippy::cast_possible_truncation,
     reason = "a checked narrowing in const, where TryFrom is not const"
 )]
-const fn rows_max(limit: usize) -> std::num::NonZeroU16 {
+const fn rows_max(limit: usize) -> u16 {
     assert!(limit <= u16::MAX as usize);
-    match std::num::NonZeroU16::new(limit as u16) {
-        Some(rows) => rows,
-        None => unreachable!(),
-    }
+    limit as u16
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +222,7 @@ pub async fn list_waiting(
         .filter(crate::schema::merge_queue_entries::left_reason.is_null())
         .order(crate::schema::merge_queue_entries::place.asc())
         .select(WaitingEntry::as_select())
-        .load_at_most(connection, const { rows_max(merge_queue::LINE_ENTRIES_MAX).get() })
+        .load_at_most(connection, const { rows_max(merge_queue::LINE_ENTRIES_MAX) })
         .await
 }
 
@@ -408,6 +405,15 @@ impl OpenBatch {
             .collect()
     }
 
+    fn entries_to_test(&self) -> Option<usize> {
+        let batch = self.combined()?;
+        match batch.next_step(&self.finished_runs(), merge_queue::MainHealth::Green) {
+            merge_queue::NextStep::Test { entries } => Some(entries),
+            merge_queue::NextStep::RerunFailedJobs => Some(batch.entries().len()),
+            merge_queue::NextStep::End(_) => None,
+        }
+    }
+
     fn last_place(&self, entries: usize) -> crate::types::PositiveSmallint {
         let last = entries.checked_sub(1).and_then(|before| self.combined_entries().nth(before));
         let Some(last) = last else {
@@ -487,13 +493,13 @@ pub async fn find_open_batch(
         .filter(crate::schema::merge_queue_batch_entries::batch_id.eq(id))
         .order(crate::schema::merge_queue_batch_entries::place.asc())
         .select(BatchEntry::as_select())
-        .load_at_most(connection, const { rows_max(merge_queue::BATCH_ENTRIES_MAX).get() })
+        .load_at_most(connection, const { rows_max(merge_queue::BATCH_ENTRIES_MAX) })
         .await?;
     let runs = crate::schema::merge_queue_batch_runs::table
         .filter(crate::schema::merge_queue_batch_runs::batch_id.eq(id))
         .order(crate::schema::merge_queue_batch_runs::number.asc())
         .select(BatchRun::as_select())
-        .load_at_most(connection, const { rows_max(merge_queue::BATCH_RUNS_MAX).get() })
+        .load_at_most(connection, const { rows_max(merge_queue::BATCH_RUNS_MAX) })
         .await?;
     Ok(Some(OpenBatch { id, public_id, project_id, main_sha, formed_at, entries, runs }))
 }
@@ -519,9 +525,11 @@ pub async fn combine(
 pub async fn start_run(
     connection: &mut crate::WriteConnection<'_>,
     batch: &OpenBatch,
-    entries: usize,
     run: crate::types::RunId,
 ) -> Result<(), crate::Error> {
+    let Some(entries) = batch.entries_to_test() else {
+        unreachable!("{:?} has nothing to test", batch.id);
+    };
     let now = connection.now();
     diesel::insert_into(crate::schema::merge_queue_batch_runs::table)
         .values((
