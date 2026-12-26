@@ -2,6 +2,7 @@ pub mod corpus_merge;
 pub mod error;
 pub mod k8s_client;
 pub mod k8s_manifest;
+pub(crate) mod live_logs;
 pub mod local;
 pub(crate) mod log_cache;
 pub mod podman;

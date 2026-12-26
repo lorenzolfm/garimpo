@@ -217,241 +217,40 @@ pub fn build_podman_run_args(
     Ok(args)
 }
 
-const STREAM_READ_CHUNK_BYTES: usize = 16_384;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum StreamOutcome {
-    Running,
-    Completed,
-    Capped,
-    NotFound,
-    ParseError(String),
-    IoError { kind: std::io::ErrorKind, message: String },
+fn spawn_merged_logs(
+    binary: &std::path::Path,
+    args: &[&str],
+) -> std::io::Result<(tokio::process::Child, tokio::net::unix::pipe::Receiver)> {
+    let (reader, writer) = std::io::pipe()?;
+    let child = tokio::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(writer.try_clone()?)
+        .stdout(writer)
+        .kill_on_drop(true)
+        .spawn()?;
+    let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
+    Ok((child, reader))
 }
-
-impl StreamOutcome {
-    const fn is_finished(&self) -> bool {
-        !matches!(self, Self::Running)
-    }
-
-    fn to_error(&self, handle: &crate::spec::JobHandle) -> Option<crate::error::RunnerError> {
-        match self {
-            Self::Running | Self::Completed | Self::Capped => None,
-            Self::NotFound => {
-                Some(crate::error::RunnerError::NotFound { handle: handle.as_str().to_owned() })
-            },
-            Self::ParseError(message) => Some(crate::error::RunnerError::Parse {
-                context: "podman logs",
-                message: message.clone(),
-            }),
-            Self::IoError { kind, message } => Some(crate::error::RunnerError::Io {
-                context: "read podman job logs",
-                source: std::io::Error::new(*kind, message.clone()),
-            }),
-        }
-    }
-}
-
-struct ActiveLogStreamState {
-    buffer: Vec<u8>,
-    promoted: Option<bytes::Bytes>,
-    terminal: bool,
-    outcome: StreamOutcome,
-}
-
-impl ActiveLogStreamState {
-    fn new() -> Self {
-        Self {
-            buffer: Vec::new(),
-            promoted: None,
-            terminal: false,
-            outcome: StreamOutcome::Running,
-        }
-    }
-
-    fn current_bytes(&self) -> &[u8] {
-        self.promoted.as_deref().unwrap_or(self.buffer.as_slice())
-    }
-
-    fn promote_bytes(&mut self) -> bytes::Bytes {
-        if let Some(promoted) = self.promoted.as_ref() {
-            return promoted.clone();
-        }
-        let payload = bytes::Bytes::from(std::mem::take(&mut self.buffer));
-        self.promoted = Some(payload.clone());
-        payload
-    }
-}
-
-struct ActiveLogStream {
-    state: std::sync::Arc<std::sync::Mutex<ActiveLogStreamState>>,
-    done_rx: tokio::sync::watch::Receiver<bool>,
-    abort_handle: tokio::task::AbortHandle,
-}
-
-impl ActiveLogStream {
-    fn spawn(
-        binary: &std::path::Path,
-        handle: &crate::spec::JobHandle,
-    ) -> Result<Self, crate::error::RunnerError> {
-        let context = "read podman job logs";
-        let io = |source| crate::error::RunnerError::Io { context, source };
-        let (reader, writer) = std::io::pipe().map_err(io)?;
-        let child = tokio::process::Command::new(binary)
-            .args(["logs", "--follow", handle.as_str()])
-            .stdin(std::process::Stdio::null())
-            .stderr(writer.try_clone().map_err(io)?)
-            .stdout(writer)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(io)?;
-        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).map_err(io)?;
-        let state = std::sync::Arc::new(std::sync::Mutex::new(ActiveLogStreamState::new()));
-        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-        let task_state = std::sync::Arc::clone(&state);
-        let task = tokio::spawn(run_log_stream_reader(child, reader, task_state, done_tx));
-        Ok(Self { state, done_rx, abort_handle: task.abort_handle() })
-    }
-
-    fn mark_terminal(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.terminal = true;
-    }
-
-    fn abort(&self) {
-        self.abort_handle.abort();
-    }
-
-    async fn wait_finished(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Result<bool, crate::error::RunnerError> {
-        let mut rx = self.done_rx.clone();
-        match tokio::time::timeout(timeout, rx.wait_for(|done| *done)).await {
-            Ok(Ok(_done)) => Ok(true),
-            Ok(Err(_closed)) => Ok(false),
-            Err(_elapsed) => Err(command_timed_out("read podman job logs")),
-        }
-    }
-}
-
-impl Drop for ActiveLogStream {
-    fn drop(&mut self) {
-        self.abort_handle.abort();
-    }
-}
-
-impl std::fmt::Debug for ActiveLogStream {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        formatter
-            .debug_struct("ActiveLogStream")
-            .field("buffered_bytes", &guard.current_bytes().len())
-            .field("terminal", &guard.terminal)
-            .field("outcome", &guard.outcome)
-            .finish_non_exhaustive()
-    }
-}
-
-fn finish_stream_outcome(
-    state: &std::sync::Mutex<ActiveLogStreamState>,
-    done_tx: &tokio::sync::watch::Sender<bool>,
-    outcome: StreamOutcome,
-) {
-    {
-        let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.outcome = outcome;
-    }
-    done_tx.send_modify(|done| *done = true);
-}
-
-async fn run_log_stream_reader(
-    mut child: tokio::process::Child,
-    mut reader: tokio::net::unix::pipe::Receiver,
-    state: std::sync::Arc<std::sync::Mutex<ActiveLogStreamState>>,
-    done_tx: tokio::sync::watch::Sender<bool>,
-) {
-    use tokio::io::AsyncReadExt as _;
-
-    let mut chunk = [0_u8; STREAM_READ_CHUNK_BYTES];
-    loop {
-        let remaining = {
-            let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            MAX_LOGS_OUTPUT_BYTES.saturating_sub(guard.buffer.len())
-        };
-        if remaining == 0 {
-            drop(reader);
-            drop(child);
-            finish_stream_outcome(&state, &done_tx, StreamOutcome::Capped);
-            return;
-        }
-        let to_read = chunk.len().min(remaining);
-        match reader.read(&mut chunk[..to_read]).await {
-            Ok(0) => break,
-            Ok(read) => {
-                let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let room = MAX_LOGS_OUTPUT_BYTES.saturating_sub(guard.buffer.len());
-                let take = read.min(room);
-                guard.buffer.extend_from_slice(&chunk[..take]);
-            },
-            Err(error) => {
-                finish_stream_outcome(
-                    &state,
-                    &done_tx,
-                    StreamOutcome::IoError { kind: error.kind(), message: error.to_string() },
-                );
-                return;
-            },
-        }
-    }
-    drop(reader);
-    match child.wait().await {
-        Ok(status) if status.success() => {
-            finish_stream_outcome(&state, &done_tx, StreamOutcome::Completed);
-        },
-        Ok(status) => {
-            let text = {
-                let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                String::from_utf8_lossy(&guard.buffer).trim().to_owned()
-            };
-            let outcome = if stderr_indicates_not_found(&text) {
-                StreamOutcome::NotFound
-            } else {
-                StreamOutcome::ParseError(format!("podman logs exited with {status}: {text}"))
-            };
-            finish_stream_outcome(&state, &done_tx, outcome);
-        },
-        Err(error) => {
-            finish_stream_outcome(
-                &state,
-                &done_tx,
-                StreamOutcome::IoError { kind: error.kind(), message: error.to_string() },
-            );
-        },
-    }
-}
-
-type ActiveLogStreamMap =
-    std::collections::HashMap<crate::spec::JobHandle, std::sync::Arc<ActiveLogStream>>;
 
 #[derive(Clone, Debug)]
 pub struct PodmanRunner {
     config: PodmanRunnerConfig,
     submit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     log_cache: crate::log_cache::TerminalLogCache,
-    active_streams: std::sync::Arc<std::sync::Mutex<ActiveLogStreamMap>>,
+    live_logs: crate::live_logs::LiveLogs,
 }
 
 impl PodmanRunner {
     pub fn new(config: PodmanRunnerConfig) -> Result<Self, crate::error::RunnerError> {
         config.validate()?;
+        let streams_max =
+            usize::try_from(config.budget.max_concurrent_jobs.get()).unwrap_or(usize::MAX);
         Ok(Self {
             config,
             submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             log_cache: crate::log_cache::TerminalLogCache::new(),
-            active_streams: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            live_logs: crate::live_logs::LiveLogs::new(streams_max, MAX_LOGS_OUTPUT_BYTES),
         })
     }
 
@@ -521,16 +320,8 @@ impl PodmanRunner {
 
         let context = "read podman job logs";
         let io = |source| crate::error::RunnerError::Io { context, source };
-        let (reader, writer) = std::io::pipe().map_err(io)?;
-        let mut child = tokio::process::Command::new(&self.config.binary)
-            .args(["logs", handle.as_str()])
-            .stdin(std::process::Stdio::null())
-            .stderr(writer.try_clone().map_err(io)?)
-            .stdout(writer)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(io)?;
-        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).map_err(io)?;
+        let (mut child, reader) =
+            spawn_merged_logs(&self.config.binary, &["logs", handle.as_str()]).map_err(io)?;
         let cap = u64::try_from(MAX_LOGS_OUTPUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
         let read = async move {
             let mut output = Vec::new();
@@ -625,190 +416,6 @@ impl PodmanRunner {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let count = stdout.lines().filter(|line| !line.trim().is_empty()).count();
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
-    }
-
-    fn get_active_stream(
-        &self,
-        handle: &crate::spec::JobHandle,
-    ) -> Option<std::sync::Arc<ActiveLogStream>> {
-        let guard = self.active_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(handle).cloned()
-    }
-
-    fn get_or_spawn_active_stream(
-        &self,
-        handle: &crate::spec::JobHandle,
-    ) -> Result<std::sync::Arc<ActiveLogStream>, crate::error::RunnerError> {
-        let mut guard =
-            self.active_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(handle) {
-            return Ok(std::sync::Arc::clone(existing));
-        }
-        let stream = std::sync::Arc::new(ActiveLogStream::spawn(&self.config.binary, handle)?);
-        let previous = guard.insert(handle.clone(), std::sync::Arc::clone(&stream));
-        assert!(previous.is_none());
-        Ok(stream)
-    }
-
-    fn remove_active_stream_if_same(
-        &self,
-        handle: &crate::spec::JobHandle,
-        stream: &std::sync::Arc<ActiveLogStream>,
-    ) {
-        let mut guard =
-            self.active_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let should_remove =
-            guard.get(handle).is_some_and(|entry| std::sync::Arc::ptr_eq(entry, stream));
-        if should_remove {
-            drop(guard.remove(handle));
-        }
-    }
-
-    fn abort_active_stream(&self, handle: &crate::spec::JobHandle) {
-        let removed = {
-            let mut guard =
-                self.active_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.remove(handle)
-        };
-        if let Some(stream) = removed {
-            stream.abort();
-        }
-    }
-
-    fn mark_active_stream_terminal(&self, handle: &crate::spec::JobHandle) {
-        if let Some(stream) = self.get_active_stream(handle) {
-            stream.mark_terminal();
-        }
-    }
-
-    fn promote_stream_to_cache(
-        &self,
-        handle: &crate::spec::JobHandle,
-        stream: &std::sync::Arc<ActiveLogStream>,
-        payload: &bytes::Bytes,
-    ) {
-        self.log_cache.insert(handle.clone(), payload.clone());
-        self.remove_active_stream_if_same(handle, stream);
-    }
-
-    async fn read_from_active_stream(
-        &self,
-        handle: &crate::spec::JobHandle,
-        stream: &std::sync::Arc<ActiveLogStream>,
-        offset: u64,
-        max_bytes: usize,
-    ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
-        enum Decision {
-            Slice(crate::spec::LogChunk),
-            Promote(bytes::Bytes),
-            Error(crate::error::RunnerError),
-            WaitTerminalEof,
-            CheckEarlyEof,
-        }
-
-        let decision = {
-            let mut guard = stream.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(error) = guard.outcome.to_error(handle) {
-                Decision::Error(error)
-            } else {
-                let bytes = guard.current_bytes();
-                let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                if offset < total_len {
-                    if guard.terminal && guard.outcome.is_finished() {
-                        Decision::Promote(guard.promote_bytes())
-                    } else {
-                        Decision::Slice(crate::spec::slice_log_buffer(
-                            bytes, offset, max_bytes, false,
-                        ))
-                    }
-                } else if guard.terminal {
-                    if guard.outcome.is_finished() {
-                        Decision::Promote(guard.promote_bytes())
-                    } else {
-                        Decision::WaitTerminalEof
-                    }
-                } else if guard.outcome == StreamOutcome::Completed {
-                    Decision::CheckEarlyEof
-                } else {
-                    Decision::Slice(crate::spec::LogChunk {
-                        bytes: Vec::new(),
-                        next_offset: offset,
-                        complete: false,
-                    })
-                }
-            }
-        };
-
-        match decision {
-            Decision::Slice(chunk) => Ok(chunk),
-            Decision::Error(error) => {
-                self.remove_active_stream_if_same(handle, stream);
-                Err(error)
-            },
-            Decision::Promote(payload) => {
-                self.promote_stream_to_cache(handle, stream, &payload);
-                Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, true))
-            },
-            Decision::WaitTerminalEof => {
-                let finished = match stream.wait_finished(PODMAN_COMMAND_TIMEOUT).await {
-                    Ok(finished) => finished,
-                    Err(timeout) => {
-                        self.remove_active_stream_if_same(handle, stream);
-                        stream.abort();
-                        return Err(timeout);
-                    },
-                };
-                if !finished {
-                    let chunk = {
-                        let guard =
-                            stream.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        crate::spec::slice_log_buffer(
-                            guard.current_bytes(),
-                            offset,
-                            max_bytes,
-                            false,
-                        )
-                    };
-                    self.remove_active_stream_if_same(handle, stream);
-                    return Ok(chunk);
-                }
-                let result = {
-                    let mut guard =
-                        stream.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(error) = guard.outcome.to_error(handle) {
-                        Err(error)
-                    } else {
-                        Ok(guard.promote_bytes())
-                    }
-                };
-                match result {
-                    Ok(payload) => {
-                        self.promote_stream_to_cache(handle, stream, &payload);
-                        Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, true))
-                    },
-                    Err(error) => {
-                        self.remove_active_stream_if_same(handle, stream);
-                        Err(error)
-                    },
-                }
-            },
-            Decision::CheckEarlyEof => {
-                let state = crate::spec::Runner::poll(self, handle).await?;
-                if state.is_terminal() {
-                    let payload = {
-                        let mut guard =
-                            stream.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.terminal = true;
-                        guard.promote_bytes()
-                    };
-                    self.promote_stream_to_cache(handle, stream, &payload);
-                    return Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, true));
-                }
-                self.remove_active_stream_if_same(handle, stream);
-                let payload = self.read_merged_logs(handle).await?;
-                Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, false))
-            },
-        }
     }
 }
 
@@ -977,7 +584,7 @@ impl crate::spec::Runner for PodmanRunner {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let state = parse_inspect_state(&stdout)?;
         if state.is_terminal() {
-            self.mark_active_stream_terminal(handle);
+            self.live_logs.stop(handle);
         }
         Ok(state)
     }
@@ -986,7 +593,6 @@ impl crate::spec::Runner for PodmanRunner {
         &self,
         handle: &crate::spec::JobHandle,
     ) -> Result<(), crate::error::RunnerError> {
-        self.abort_active_stream(handle);
         self.log_cache.evict(handle);
         let stop_args = vec![
             "stop".to_owned(),
@@ -1014,6 +620,7 @@ impl crate::spec::Runner for PodmanRunner {
                 message: format!("podman stop exited with {}: {stderr}", output.status),
             });
         }
+        self.live_logs.stop(handle);
         Ok(())
     }
 
@@ -1027,23 +634,29 @@ impl crate::spec::Runner for PodmanRunner {
             return Ok(crate::spec::slice_log_buffer(&cached, offset, max_bytes, true));
         }
 
-        if let Some(stream) = self.get_active_stream(handle) {
-            return self.read_from_active_stream(handle, &stream, offset, max_bytes).await;
+        let stream_ended = match self.live_logs.read(handle, offset, max_bytes) {
+            crate::live_logs::LiveRead::Chunk(chunk) => return Ok(chunk),
+            crate::live_logs::LiveRead::Ended => true,
+            crate::live_logs::LiveRead::NotFollowed => false,
+        };
+
+        let is_terminal = self.poll(handle).await?.is_terminal();
+        if !is_terminal && !stream_ended {
+            let args = ["logs", "--follow", handle.as_str()];
+            self.live_logs
+                .follow(handle, || spawn_merged_logs(&self.config.binary, &args))
+                .map_err(|source| crate::error::RunnerError::Io {
+                    context: "follow podman job logs",
+                    source,
+                })?;
+            return Ok(crate::spec::slice_log_buffer(&[], offset, max_bytes, false));
         }
 
-        let state = self.poll(handle).await?;
-        if state.is_terminal() {
-            let payload = bytes::Bytes::from(self.read_merged_logs(handle).await?);
+        let payload = bytes::Bytes::from(self.read_merged_logs(handle).await?);
+        if is_terminal {
             self.log_cache.insert(handle.clone(), payload.clone());
-            return Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, true));
         }
-
-        if let Some(cached) = self.log_cache.get(handle) {
-            return Ok(crate::spec::slice_log_buffer(&cached, offset, max_bytes, true));
-        }
-
-        let stream = self.get_or_spawn_active_stream(handle)?;
-        self.read_from_active_stream(handle, &stream, offset, max_bytes).await
+        Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, is_terminal))
     }
 }
 
