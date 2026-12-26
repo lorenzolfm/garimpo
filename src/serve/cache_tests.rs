@@ -70,17 +70,90 @@ async fn get_path(
     method: axum::http::Method,
     path: &str,
 ) -> (axum::http::StatusCode, axum::http::HeaderMap, Result<Vec<u8>, axum::Error>) {
-    let request = axum::http::Request::builder()
-        .method(method)
-        .uri(path)
-        .body(axum::body::Body::empty())
-        .unwrap();
+    get_path_with(router, method, path, &[]).await
+}
+
+async fn get_path_with(
+    router: &axum::Router,
+    method: axum::http::Method,
+    path: &str,
+    request_headers: &[(axum::http::HeaderName, &str)],
+) -> (axum::http::StatusCode, axum::http::HeaderMap, Result<Vec<u8>, axum::Error>) {
+    let mut request = axum::http::Request::builder().method(method).uri(path);
+    for (name, value) in request_headers {
+        request = request.header(name, *value);
+    }
+    let request = request.body(axum::body::Body::empty()).unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
     let body =
         axum::body::to_bytes(response.into_body(), usize::MAX).await.map(|bytes| bytes.to_vec());
     (status, headers, body)
+}
+
+async fn assert_nar_resumes(router: &axum::Router, path: &str, file: &[u8]) {
+    let (get, head) = (axum::http::Method::GET, axum::http::Method::HEAD);
+    let range = axum::http::header::RANGE;
+    let content_range = axum::http::header::CONTENT_RANGE;
+    let size = file.len();
+
+    for offset in [1, size / 2, size - 1] {
+        let (status, headers, body) = get_path_with(
+            router,
+            get.clone(),
+            path,
+            &[(range.clone(), &format!("bytes={offset}-"))],
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::PARTIAL_CONTENT, "{offset}");
+        assert_eq!(headers[&content_range], format!("bytes {offset}-{}/{size}", size - 1));
+        assert_eq!(headers[axum::http::header::CONTENT_LENGTH], (size - offset).to_string());
+        assert_eq!(headers[axum::http::header::CONTENT_TYPE], "application/x-nix-nar");
+        assert_eq!(headers[axum::http::header::ACCEPT_RANGES], "bytes");
+        assert_eq!(body.unwrap(), &file[offset..], "{offset}");
+    }
+
+    for offset in [size, size + 1] {
+        let (status, headers, _) = get_path_with(
+            router,
+            get.clone(),
+            path,
+            &[(range.clone(), &format!("bytes={offset}-"))],
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::RANGE_NOT_SATISFIABLE, "{offset}");
+        assert_eq!(headers[&content_range], format!("bytes */{size}"));
+    }
+
+    let past_u64 = format!("bytes={}0-", u64::MAX);
+    let ignored = [
+        "bytes=0-",
+        "bytes=1-2",
+        "bytes=-1",
+        "bytes=-",
+        "bytes=+1-",
+        "bytes=1-,3-",
+        "items=1-",
+        &past_u64,
+    ];
+    let if_range = (axum::http::header::IF_RANGE, "\"etag\"");
+    let whole =
+        ignored.into_iter().map(|value| (get.clone(), vec![(range.clone(), value)])).chain([
+            (get.clone(), vec![]),
+            (get.clone(), vec![(range.clone(), "bytes=1-"), if_range]),
+            (head.clone(), vec![(range.clone(), "bytes=1-")]),
+        ]);
+    for (method, request_headers) in whole {
+        let (status, headers, body) =
+            get_path_with(router, method.clone(), path, &request_headers).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{method} {request_headers:?}");
+        assert_eq!(headers.get(&content_range), None, "{method} {request_headers:?}");
+        assert_eq!(headers[axum::http::header::CONTENT_LENGTH], size.to_string());
+        assert_eq!(headers[axum::http::header::ACCEPT_RANGES], "bytes");
+        let expected = if method == head { &[][..] } else { file };
+        assert_eq!(body.unwrap(), expected, "{method} {request_headers:?}");
+    }
 }
 
 #[tokio::test]
@@ -322,6 +395,8 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
         .unwrap();
     assert_eq!(decompressed, raw_nar);
     assert_eq!(sha256(&decompressed), nar_sha256);
+
+    assert_nar_resumes(&router, &nar_url_path, &compressed_nar).await;
 
     for missing_path in [
         "/cache/unknown/nix-cache-info",
