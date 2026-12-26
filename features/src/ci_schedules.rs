@@ -1672,6 +1672,48 @@ cron = "0 5 * * *"
     }
 
     #[tokio::test]
+    async fn a_schedule_that_ran_twice_is_listed_with_its_newer_run_as_the_last() {
+        const NIGHTLY: &str = "[[triggers.schedules]]\ncron = \"0 1 * * *\"\n";
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        let (client, connection) =
+            tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        Box::pin(database::within(database::Budget::of(32), async {
+            let project = insert_project(&pool, "cron-twice", 9651, true).await;
+            let config = sample_config("cron-twice", NIGHTLY);
+            let synced = crate::projects::sync_config(&pool, project.slug.clone(), &config).await;
+            assert!(matches!(
+                synced.unwrap(),
+                crate::projects::SyncProjectConfigOutcome::Synced { .. }
+            ));
+            backdate_schedules(&client, "2026-12-19").await;
+            let sha = "5555555555555555555555555555555555555555";
+            seed_branch_head(&pool, &client, project.id, "refs/heads/main", sha).await;
+            let (older, newer) = (utc(2026, 12, 20, 1, 0), utc(2026, 12, 21, 1, 0));
+            for at in [older, newer] {
+                let ticked = crate::ci_schedules::tick_ci_schedules_at(&pool, at).await;
+                assert_eq!(ticked.unwrap().triggered, 1, "{at}");
+            }
+
+            let outcome = pool
+                .read(async move |connection| {
+                    let at = newer + time::Duration::MINUTE;
+                    crate::ci_schedules::list_ci_schedules_at_in_tx(connection, None, at).await
+                })
+                .await
+                .unwrap();
+
+            let crate::ci_schedules::ListCiSchedulesOutcome::Listed(views) = outcome else {
+                panic!("expected listed schedules");
+            };
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].last_run.as_ref().unwrap().scheduled_at, newer);
+        }))
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_frequent_schedule_is_counted_per_hour_and_five_runs_a_day_are_listed() {
         const EVERY_FIVE_MINUTES: &str = "*/5 * * * *";
         const FIVE_A_DAY: &str = "0 0,5,10,15,20 * * *";

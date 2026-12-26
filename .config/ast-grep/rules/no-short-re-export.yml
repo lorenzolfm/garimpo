@@ -9,12 +9,12 @@ note: |
   Each name a `pub use` anywhere in a file ends in is refused where it stands alone in that file:
   not after `::`, which makes it a path, nor after `.`, which makes it a field or a method, and
   not in a `use`. A macro's arguments are tokens, so a name in them is read the same way.
-  Not checked: database/src/schema.rs, which `diesel print-schema` writes.
+  Not checked: database/schema/src/schema.rs, which `diesel print-schema` writes.
 utils:
   may-hold-re-export:
     regex: pub([^\w/]|//.*|/\*(?s:.*?)\*/)+use
 ignores:
-  - database/src/schema.rs
+  - database/schema/src/schema.rs
 rule:
   any:
     - kind: identifier

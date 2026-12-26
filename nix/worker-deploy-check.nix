@@ -250,7 +250,7 @@ pkgs.runCommand "garimpo-worker-deploy-check"
       frontend/src/App.svelte \
       src/main.rs \
       handlers/src/grpc/ci.rs \
-      database/src/queries/ci_runs.rs \
+      database/ci/src/queries/ci_runs.rs \
       docs/worker.md \
       AGENTS.md; do
       assert_case "non-worker-$non_worker" "$sha_b" "$sha_b" "$sha_b" \

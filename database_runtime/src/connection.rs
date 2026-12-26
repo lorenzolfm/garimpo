@@ -94,7 +94,7 @@ pub(crate) mod sealed {
         note = "select a `#[derive(Queryable, Selectable)]` struct with `T::as_select()` or \
                 `T::as_returning()`, or one value, as `database::queries` says",
         note = "a type of one value that `database::Run` should give rows of goes in \
-                `database/src/shape.rs`"
+                `database/schema/src/shape.rs`"
     )]
     pub trait Shape {}
 }
@@ -341,6 +341,25 @@ impl<Table: diesel::query_source::QuerySource, Where, Returning>
 {
     const OPERATION: crate::call::Operation = crate::call::Operation::Delete;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CteWrite {
+    Update,
+    Delete,
+}
+
+pub trait WritableCte {
+    const WRITE: CteWrite;
+}
+
+impl<Statement: WritableCte> sealed::Runnable<WriteConnection<'_>> for Statement {
+    const OPERATION: crate::call::Operation = match Statement::WRITE {
+        CteWrite::Update => crate::call::Operation::Update,
+        CteWrite::Delete => crate::call::Operation::Delete,
+    };
+}
+
+impl<Statement: WritableCte> sealed::Returning for Statement {}
 
 type RunResult<Value> = Result<Value, crate::Error>;
 

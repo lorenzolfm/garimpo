@@ -5538,6 +5538,8 @@ async fn execute_step(
     };
     let builtin_context_env = build_step_context_env(&run_context, run, job, project);
     let mut may_run_again = secrets.is_empty();
+    let may_replace_worker =
+        matches!(purpose, StepPurpose::Run { .. }) && context.options.is_deploy_worker();
     let (argv, step_env, command_label, artifact_rules, junit_reports) = match target {
         StepJobTarget::CiTomlStep { name: step_name, secrets: planned_secrets } => {
             let step_name = step_name.as_str();
@@ -5609,6 +5611,8 @@ async fn execute_step(
                 },
             };
             let is_container = matches!(step_cfg.sandbox, crate::config::SandboxMode::Container(_));
+            let replaces_worker =
+                may_replace_worker.then(|| summary_workspace.replaces_worker_env_var(is_container));
             if is_container {
                 let rendered = source.display().to_string();
                 if rendered.contains(':') || rendered.contains('\0') {
@@ -5648,13 +5652,17 @@ async fn execute_step(
 
             let secret_keys: std::collections::BTreeSet<String> =
                 secrets.iter().map(|(name, _)| name.as_str().to_owned()).collect();
-            let forwarded_env_keys = step_forwarded_env_keys(
+            let mut forwarded_env_keys = step_forwarded_env_keys(
                 step_cfg,
                 &resolved_inputs,
                 &secret_keys,
                 &secrets,
                 base_sha,
                 &builtin_context_env,
+            );
+            crate::step::extend_forwarded_env_keys(
+                &mut forwarded_env_keys,
+                replaces_worker.iter().map(|(key, _)| *key),
             );
             let summary_mount = if is_container {
                 match summary_workspace.container_mount_arg() {
@@ -5709,7 +5717,9 @@ async fn execute_step(
             for (key, value) in builtin_context_env {
                 scrubbed.set_worker_var(key, value);
             }
-            for (key, value) in summary_workspace.env_vars(is_container) {
+            for (key, value) in
+                summary_workspace.env_vars(is_container).into_iter().chain(replaces_worker)
+            {
                 scrubbed.set_worker_var(key, value);
             }
             let env: Vec<(String, String)> =
@@ -5807,6 +5817,11 @@ async fn execute_step(
     )
     .await;
     let build_elapsed = started.elapsed();
+    if may_replace_worker && summary_workspace.step_replaces_worker() {
+        let reason = context.gate.wait_for_replacement(&project.slug, &job.name);
+        context.request_heartbeat();
+        logs.system(&reason).await;
+    }
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
         stats.resources = measured;
@@ -9748,6 +9763,39 @@ printf 'Deployed with %s\n' "$TOKEN" > "$GARIMPO_ANNOTATIONS_DIR/success.deploy.
         assert!(!summary.contains("top-secret-deploy-token"), "{summary}");
 
         drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[tokio::test]
+    async fn only_a_step_that_replaces_its_deploy_worker_makes_that_worker_wait() {
+        let ci_toml = r#"
+            [[steps]]
+            name = "deploy"
+            command = 'echo "file=${GARIMPO_REPLACES_WORKER:-none}"'
+            secrets = ["TOKEN"]
+            [[steps]]
+            name = "replace"
+            command = 'touch "$GARIMPO_REPLACES_WORKER"; exit 3'
+            secrets = ["TOKEN"]
+        "#;
+        let ordinary = || crate::options::Role::Server(crate::node::Config::default());
+        for (role, step, waits) in [
+            (ordinary(), "deploy", false),
+            (ordinary(), "replace", false),
+            (crate::options::Role::Deploy, "deploy", false),
+            (crate::options::Role::Deploy, "replace", true),
+        ] {
+            let is_deploy_worker = role == crate::options::Role::Deploy;
+            let scratch = crate::nix::TempDirGuard::create("garimpo-replaces-worker").unwrap();
+            let (mut context, sha) = context_for_steps(scratch.path(), ci_toml);
+            std::sync::Arc::get_mut(&mut context).unwrap().options.role = role;
+            let assignment = step_assignment(1, &sha, step, &["TOKEN"], &[("TOKEN", "fake")]);
+            let (_, _, logs) = execute_assignment(&context, &assignment).await;
+            assert_eq!(context.gate.is_vetoed(), waits, "{logs}");
+            assert_eq!(logs.contains("replaces this worker"), waits, "{logs}");
+            if step == "deploy" {
+                assert_eq!(logs.contains("file=none"), !is_deploy_worker, "{logs}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 {
   name = "schema";
   usage = "";
-  help = "regenerate database/src/schema.rs from the migrations, rewriting it only if it changed";
+  help = "regenerate database/schema/src/schema.rs from the migrations, if it changed";
   tools = [
     (postgres.cluster {
       directory = ''"$THROWAWAY_POSTGRES"'';
@@ -22,7 +22,7 @@
 
     THROWAWAY_POSTGRES="$(mktemp -d)"
     export THROWAWAY_POSTGRES
-    candidate="$(mktemp database/src/.schema.rs.XXXXXX)"
+    candidate="$(mktemp database/schema/src/.schema.rs.XXXXXX)"
 
     cleanup() {
       trap "" INT TERM HUP
@@ -41,12 +41,12 @@
     diesel migration run > /dev/null
 
     diesel print-schema > "$candidate"
-    if cmp --silent "$candidate" database/src/schema.rs; then
-      echo "database/src/schema.rs is up to date"
+    if cmp --silent "$candidate" database/schema/src/schema.rs; then
+      echo "database/schema/src/schema.rs is up to date"
     else
       chmod 644 "$candidate"
-      mv "$candidate" database/src/schema.rs
-      echo "database/src/schema.rs changed"
+      mv "$candidate" database/schema/src/schema.rs
+      echo "database/schema/src/schema.rs changed"
     fi
   '';
 }
