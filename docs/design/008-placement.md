@@ -888,8 +888,8 @@ goes back to the queue. The column is set only for jobs that count against the c
   attempts on the default branch, raised by the latest one and by earlier attempts of the same job.
 - **A job without measurements** counts as 2.0 cores, or as one slot's share of the cores if that is
   less. So builds that nobody has measured still fill every slot of a small worker.
-- A deploy worker reserves nothing, and neither does a worker so old that it asks for any kind of job
-  in one request.
+- A deploy worker reserves nothing. A worker so old that it asks for any kind of job in one request
+  reserves only the cores of its batch jobs.
 
 ### 2. How Many Cores a Worker Has
 

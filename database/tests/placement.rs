@@ -1188,6 +1188,29 @@ async fn a_rerun_of_an_offered_job_can_be_offered_again() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_rerun_gives_back_the_cores_that_the_last_attempt_reserved() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    assert!(fleet.ask(worker).await?.is_some());
+    assert_eq!(fleet.reserved_cores(worker).await?, [("test".to_owned(), Some(2_000))]);
+    fleet.cancel(run).await?;
+    fleet.rerun(run).await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(fleet.test_database.url(), tokio_postgres::NoTls).await?;
+    drop(tokio::spawn(connection));
+    let row = client
+        .query_one(
+            "SELECT state::text, reserved_cores_millicores::integer FROM jobs WHERE run_id = $1",
+            &[&*run],
+        )
+        .await?;
+    assert_eq!((row.get(0), row.get(1)), ("queued", None::<i32>));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_reservation_keeps_its_count_while_its_job_is_offered() -> TestResult {
     let fleet = Fleet::new().await?;
     let solo = fleet.pair_any("solo").await?;
