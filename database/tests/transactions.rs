@@ -785,6 +785,33 @@ async fn now_is_one_time_for_each_attempt_and_a_new_one_for_the_next() {
     assert_eq!(found, 2);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_sees_no_row_that_commits_while_it_reads_its_clock() {
+    let (test_database, client) = setup().await.unwrap();
+    let clock = move || {
+        let commit = client.batch_execute("INSERT INTO numbers VALUES (3)");
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(commit)).unwrap();
+        time::OffsetDateTime::UNIX_EPOCH
+    };
+    let (database, _close) = database_runtime::Database::build_with_clock(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        std::sync::Arc::new(clock),
+        database::Budgeting::WhenScoped,
+    );
+
+    let read: i64 = database
+        .read(async |connection| numbers::table.count().load_one(connection).await)
+        .await
+        .unwrap();
+    let written: i64 = database
+        .write(async |connection| numbers::table.count().load_one(connection).await)
+        .await
+        .unwrap();
+
+    assert_eq!((read, written), (2, 3));
+}
+
 #[tokio::test]
 async fn a_write_that_miscounts_rolls_back_whatever_the_closure_returns() {
     let (test_database, client) = setup().await.unwrap();
@@ -1827,7 +1854,7 @@ async fn a_recycled_transaction_sends_begin_query_and_commit_with_no_ping() {
         vec![
             (
                 b'Q',
-                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY NOT DEFERRABLE"
+                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY NOT DEFERRABLE; SELECT 1"
                     .to_owned()
             ),
             (b'S', String::new()),
@@ -1840,7 +1867,7 @@ async fn a_recycled_transaction_sends_begin_query_and_commit_with_no_ping() {
         vec![
             (
                 b'Q',
-                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE"
+                "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE; SELECT 1"
                     .to_owned()
             ),
             (b'S', String::new()),

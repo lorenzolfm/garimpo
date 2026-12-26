@@ -37,11 +37,20 @@ let schedulePage;
 let bookingFormComponent;
 /** @type {import("svelte").Component<any>} */
 let slotDetailPanelComponent;
+/** @type {import("svelte").Component<any>} */
+let weekCalendarComponent;
+/** @type {typeof import("../src/lib/week-calendar")} */
+let weekCalendarLib;
 
 /** @type {Array<any>} */
 let mockSchedules = [];
 /** @type {Array<any>} */
 let mockCiSchedules = [];
+/** @type {any[]} */
+let mockCiScheduleRuns = [];
+let failNextListCiScheduleRuns = false;
+/** @type {any} */
+let lastCiScheduleRunsRange = null;
 /** @type {Array<any>} */
 let mockSlots = [];
 /** @type {Map<string, { run: any; jobs: any[] }>} */
@@ -134,6 +143,12 @@ before(async () => {
   slotDetailPanelComponent = (
     await vite.ssrLoadModule("/src/lib/components/schedule/SlotDetailPanel.svelte")
   ).default;
+  weekCalendarComponent = (
+    await vite.ssrLoadModule("/src/lib/components/schedule/WeekCalendar.svelte")
+  ).default;
+  weekCalendarLib = /** @type {typeof weekCalendarLib} */ (
+    await vite.ssrLoadModule("/src/lib/week-calendar.ts")
+  );
 
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
@@ -289,6 +304,14 @@ before(async () => {
         ? mockCiSchedules.filter((item) => item.projectPublicId === request.projectPublicId)
         : mockCiSchedules,
     }),
+    ListCiScheduleRuns: ({ request }) => {
+      lastCiScheduleRunsRange = request;
+      if (failNextListCiScheduleRuns) {
+        failNextListCiScheduleRuns = false;
+        throw Object.assign(new Error("backend unavailable"), { code: status.UNAVAILABLE });
+      }
+      return { schedules: mockCiScheduleRuns };
+    },
     ListSlots: () => ({ slots: mockSlots }),
     GetSlot: ({ request }) => {
       if (failNextGetSlotUnavailable) {
@@ -1742,6 +1765,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: null,
@@ -1854,6 +1879,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: null,
@@ -1962,6 +1989,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "homelab-1",
@@ -2005,9 +2034,10 @@ describe("schedule SSR and accessibility", () => {
 
     assert.match(body, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
     assert.doesNotMatch(body, /<dialog[^>]*aria-labelledby="slot-detail-heading"/);
-    assert.match(body, /tabindex="0"[^>]*data-date="2026-12-14"[^>]*data-hour="0"/);
-    assert.match(body, /tabindex="-1"[^>]*data-date="2026-12-14"[^>]*data-hour="1"/);
-    assert.match(body, /aria-label="Book slot on Monday, Dec 14 at 00:00"/);
+    assert.match(body, /00:00 – 04:00 · 4 quiet hours/);
+    assert.match(body, /tabindex="0"[^>]*data-date="2026-12-14"[^>]*data-hour="4"/);
+    assert.match(body, /tabindex="-1"[^>]*data-date="2026-12-15"[^>]*data-hour="4"/);
+    assert.match(body, /aria-label="Book slot on Monday, Dec 14 at 04:00"/);
     assert.match(
       body,
       /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*(?:<!--[^>]*-->\s*)*\+ Book/,
@@ -2172,6 +2202,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T08:00:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "m1",
@@ -2221,6 +2253,8 @@ describe("schedule SSR and accessibility", () => {
           problem: null,
           ciSchedules: [],
           ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T08:00:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "m1",
@@ -2240,6 +2274,253 @@ describe("schedule SSR and accessibility", () => {
     assert.match(emptyFiltered.body, /No slots match the current filters/);
     assert.match(emptyFiltered.body, /No recurring schedules match the current filters/);
     assert.match(emptyFiltered.body, /Clear filters/);
+  });
+
+  describe("week calendar", () => {
+    const WEEK_START = "2026-12-21";
+    const THURSDAY = "2026-12-24";
+
+    /** @param {Record<string, unknown>} overrides */
+    function weekSlot(overrides) {
+      return /** @type {import("../src/lib/schedule").SlotView} */ ({
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "garimpo",
+        schedulePublicId: null,
+        scheduleDate: null,
+        scheduleTimeZone: "UTC",
+        kind: "fuzz",
+        capacityUnit: "homelab-1",
+        status: "scheduled",
+        runId: null,
+        runPublicId: null,
+        runState: null,
+        hasCrashedJob: false,
+        createdAt: null,
+        updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
+        ...overrides,
+      });
+    }
+
+    const WEEK_SLOTS = [
+      weekSlot({
+        publicId: "slot-mon-running",
+        startsAt: "2026-12-21T09:00:00.000Z",
+        endsAt: "2026-12-21T13:00:00.000Z",
+        status: "active",
+      }),
+      weekSlot({
+        publicId: "slot-thu-1",
+        projectSlug: "lune",
+        kind: "mutation",
+        startsAt: "2026-12-24T14:00:00.000Z",
+        endsAt: "2026-12-24T18:00:00.000Z",
+        shardIndex: 2,
+        shardCount: 7,
+      }),
+      weekSlot({
+        publicId: "slot-thu-2",
+        capacityUnit: "homelab-2",
+        startsAt: "2026-12-24T14:00:00.000Z",
+        endsAt: "2026-12-24T18:00:00.000Z",
+        status: "active",
+      }),
+      weekSlot({
+        publicId: "slot-thu-3",
+        projectSlug: "hohoyou",
+        kind: "mutation",
+        capacityUnit: "homelab-3",
+        startsAt: "2026-12-24T14:00:00.000Z",
+        endsAt: "2026-12-24T17:00:00.000Z",
+        status: "completed",
+        shardIndex: 3,
+        shardCount: 7,
+      }),
+    ];
+
+    /**
+     * @param {number} nowHour
+     * @param {readonly number[]} [expandedHours]
+     */
+    function weekBands(nowHour, expandedHours = []) {
+      return weekCalendarLib.buildCalendarBands({
+        days: scheduleLib.weekDateKeys(WEEK_START),
+        segmentsByDay: scheduleLib.segmentSlotsForWeek(WEEK_SLOTS, WEEK_START, "UTC"),
+        ciEntriesByDay: scheduleLib.groupCiScheduleRunsByDay([], new Map(), WEEK_START, "UTC"),
+        now: { dateKey: THURSDAY, hour: nowHour },
+        expandedHours: new Set(expandedHours),
+      });
+    }
+
+    /** @param {number} nowHour @param {readonly number[]} [expandedHours] */
+    function bandSummary(nowHour, expandedHours) {
+      return weekBands(nowHour, expandedHours).map(
+        (band) =>
+          `${band.id} ${weekCalendarLib.bandRangeLabel(band)}` +
+          (band.kind === "idle" && band.expanded ? " expanded" : ""),
+      );
+    }
+
+    /** @param {readonly import("../src/lib/schedule").SlotView[]} slots */
+    function renderCalendar(slots) {
+      return render(weekCalendarComponent, {
+        props: {
+          slots,
+          ciSchedules: [],
+          ciScheduleRuns: [],
+          weekStart: WEEK_START,
+          browserTimeZone: "UTC",
+          now: new Date("2026-12-24T15:20:00.000Z"),
+          selectedSlotId: null,
+          slotHref: (/** @type {string} */ id) => `/schedule?slot=${id}`,
+          onSelectOpenSlot: () => {},
+        },
+      }).body;
+    }
+
+    it("collapses runs of three idle hours and keeps shorter gaps and the current hour", () => {
+      assert.deepEqual(bandSummary(15), [
+        "idle-0 00:00 – 09:00",
+        "hours-9 09:00 – 18:00",
+        "idle-18 18:00 – 24:00",
+      ]);
+      assert.deepEqual(bandSummary(3), [
+        "idle-0 00:00 – 03:00",
+        "hours-3 03:00 – 04:00",
+        "idle-4 04:00 – 09:00",
+        "hours-9 09:00 – 18:00",
+        "idle-18 18:00 – 24:00",
+      ]);
+      assert.deepEqual(bandSummary(2), [
+        "hours-0 00:00 – 03:00",
+        "idle-3 03:00 – 09:00",
+        "hours-9 09:00 – 18:00",
+        "idle-18 18:00 – 24:00",
+      ]);
+    });
+
+    it("keeps an expanded band open when the current hour moves into it", () => {
+      const evening = [18, 19, 20, 21, 22, 23];
+      assert.deepEqual(bandSummary(17, evening).slice(1), [
+        "hours-9 09:00 – 18:00",
+        "idle-18 18:00 – 24:00 expanded",
+      ]);
+      assert.deepEqual(bandSummary(18, evening).slice(1), [
+        "hours-9 09:00 – 19:00",
+        "idle-19 19:00 – 24:00 expanded",
+      ]);
+    });
+
+    it("moves keyboard focus over the visible hours only", () => {
+      const collapsed = weekCalendarLib.visibleBandHours(weekBands(15));
+      assert.deepEqual(collapsed, [9, 10, 11, 12, 13, 14, 15, 16, 17]);
+      const expanded = weekCalendarLib.visibleBandHours(weekBands(15, [0, 1, 2, 3, 4, 5, 6, 7, 8]));
+      assert.equal(expanded.length, 18);
+      assert.equal(expanded[0], 0);
+
+      assert.equal(weekCalendarLib.resolveFocusedHour(null, collapsed), 9);
+      assert.equal(weekCalendarLib.resolveFocusedHour(2, collapsed), 9);
+      assert.equal(weekCalendarLib.resolveFocusedHour(10, collapsed), 10);
+      assert.equal(weekCalendarLib.resolveFocusedHour(22, collapsed), 17);
+      assert.equal(weekCalendarLib.resolveFocusedHour(5, []), null);
+    });
+
+    it("groups the slots past the second lane by when they are hidden", () => {
+      const thursday = scheduleLib.segmentSlotsForWeek(WEEK_SLOTS, WEEK_START, "UTC")[THURSDAY];
+      const [group, ...others] = weekCalendarLib.groupHiddenSegments(thursday);
+      assert.equal(others.length, 0);
+      assert.equal(group.id, `overflow-${THURSDAY}-slot-thu-3`);
+      assert.equal(group.hiddenCount, 1);
+      assert.equal(group.segments.length, 3);
+
+      /** @param {string} publicId @param {string} from @param {string} to */
+      const mondaySlot = (publicId, from, to) =>
+        weekSlot({
+          publicId,
+          startsAt: `2026-12-21T${from}:00.000Z`,
+          endsAt: `2026-12-21T${to}:00.000Z`,
+        });
+      const monday = scheduleLib.segmentSlotsForWeek(
+        [
+          mondaySlot("all-day", "00:00", "20:00"),
+          mondaySlot("early-a", "00:00", "04:00"),
+          mondaySlot("early-b", "00:00", "04:00"),
+          mondaySlot("late-a", "10:00", "14:00"),
+          mondaySlot("late-b", "10:00", "14:00"),
+        ],
+        WEEK_START,
+        "UTC",
+      )[WEEK_START];
+      assert.deepEqual(
+        weekCalendarLib.groupHiddenSegments(monday).map(({ startMinute, endMinute, segments }) => ({
+          startMinute,
+          endMinute,
+          slots: segments.map((segment) => segment.slot.publicId),
+        })),
+        [
+          { startMinute: 0, endMinute: 240, slots: ["all-day", "early-a", "early-b"] },
+          { startMinute: 600, endMinute: 840, slots: ["all-day", "late-a", "late-b"] },
+        ],
+      );
+    });
+
+    it("renders the grid from lg with only the visible hours", () => {
+      const body = renderCalendar(WEEK_SLOTS);
+      assert.match(body, /\blg:block\b/);
+      assert.match(body, /\blg:hidden\b/);
+      assert.doesNotMatch(body, /\bmd:(?:block|hidden)\b/);
+      assert.match(body, /00:00 – 09:00 · 9 quiet hours/);
+      assert.match(body, /18:00 – 24:00 · 6 quiet hours/);
+      assert.match(body, /aria-label="Expand 00:00 – 09:00"/);
+      assert.equal(body.match(/data-hour="/g)?.length, 9 * 7);
+      assert.equal(body.match(/tabindex="0"[^>]*data-hour="/g)?.length, 1);
+      assert.match(body, /aria-label="\+1 more overlapping slot on Thursday, Dec 24"/);
+      assert.match(body, /tracking-tight">Today<\/span>/);
+      assert.match(body, /tracking-tight">shard 2\/7<\/span>/);
+      assert.match(body, /tracking-tight">running<\/span>/);
+    });
+
+    it("uses the shared badge for the slot and shard states in the detail panel", () => {
+      const { body } = render(slotDetailPanelComponent, {
+        props: {
+          detail: {
+            slot: { ...WEEK_SLOTS[1], status: "active", hasCrashedJob: true },
+            schedule: null,
+            run: null,
+            jobs: [
+              {
+                id: "1",
+                publicId: JOB_A_PUBLIC_ID,
+                name: "mutation:core",
+                targetName: "core",
+                kind: "mutation",
+                state: "running",
+                attempt: 1,
+                maxAttempts: 1,
+                exitCode: null,
+                budgetSeconds: 3600,
+                shard: { index: 2, count: 7 },
+                startedAt: "2026-12-24T14:00:00.000Z",
+                stoppingAt: null,
+                finishedAt: null,
+              },
+            ],
+          },
+          projects: [],
+          browserTimeZone: "UTC",
+          now: new Date("2026-12-24T15:20:00.000Z"),
+          closeHref: "/schedule",
+          onEditSchedule: () => {},
+          onEditSlot: () => {},
+          onActionCompleted: () => {},
+        },
+      });
+      assert.match(body, /tracking-tight">running<\/span>/);
+      assert.equal(body.match(/tracking-tight">shard 2\/7<\/span>/g)?.length, 2);
+      assert.match(body, /tracking-tight">crash found<\/span>/);
+      assert.doesNotMatch(body, /border-category-border/);
+    });
   });
 });
 
@@ -2757,6 +3038,217 @@ describe("schedule end-to-end HTTP flow", () => {
     } finally {
       mockCiSchedules = prev;
     }
+  });
+
+  const NIGHTLY_ID = "01950000-0000-7000-8000-000000000911";
+  const BLOCKED_ID = "01950000-0000-7000-8000-000000000912";
+
+  /** @param {Record<string, unknown>} overrides */
+  function ciSchedule(overrides) {
+    return {
+      publicId: NIGHTLY_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "batch-images",
+      cronExpression: "0 1 * * *",
+      refName: "refs/heads/main",
+      timeZone: "UTC",
+      readiness: 1,
+      createdAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+      updatedAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+      ...overrides,
+    };
+  }
+
+  /**
+   * @param {string} at
+   * @param {Record<string, unknown>} outcome
+   */
+  function occurrence(at, outcome) {
+    return { scheduledAt: protoTs(new Date(at)), outcome };
+  }
+
+  it("shows each CI schedule run on the week calendar and links past ones to the run", async () => {
+    const prevSchedules = mockCiSchedules;
+    const prevRuns = mockCiScheduleRuns;
+    const { name, cronExpression, refName, timeZone, projectSlug, projectPublicId } = ciSchedule(
+      {},
+    );
+    const nightly = { name, cronExpression, refName, timeZone, projectSlug, projectPublicId };
+    mockCiSchedules = [
+      ciSchedule({
+        lastRun: {
+          scheduledAt: protoTs(new Date("2026-12-15T01:00:00.000Z")),
+          runId: 4711n,
+          runPublicId: RUN_PUBLIC_ID,
+          state: 3,
+        },
+      }),
+      ciSchedule({
+        publicId: BLOCKED_ID,
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "garimpo",
+        name: "blocked-audit",
+        readiness: 3,
+      }),
+    ];
+    mockCiScheduleRuns = [
+      {
+        ...nightly,
+        ciSchedulePublicId: NIGHTLY_ID,
+        occurrences: {
+          oneofKind: "each",
+          each: {
+            occurrences: [
+              occurrence("2026-12-13T01:00:00.000Z", { oneofKind: "missed", missed: {} }),
+              occurrence("2026-12-14T01:00:00.000Z", { oneofKind: "missed", missed: {} }),
+              occurrence("2026-12-15T01:00:00.000Z", {
+                oneofKind: "started",
+                started: { runId: 4711n, runPublicId: RUN_PUBLIC_ID, state: 3 },
+              }),
+              occurrence("2026-12-16T01:00:00.000Z", { oneofKind: "skipped", skipped: 1 }),
+              occurrence("2026-12-17T01:00:00.000Z", { oneofKind: "upcoming", upcoming: {} }),
+            ],
+          },
+        },
+      },
+      {
+        ...nightly,
+        ciSchedulePublicId: BLOCKED_ID,
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "garimpo",
+        name: "blocked-audit",
+        occurrences: {
+          oneofKind: "each",
+          each: {
+            occurrences: [
+              occurrence("2026-12-18T23:30:00.000Z", { oneofKind: "upcoming", upcoming: {} }),
+            ],
+          },
+        },
+      },
+      {
+        ...nightly,
+        ciSchedulePublicId: undefined,
+        name: undefined,
+        cronExpression: "*/5 * * * *",
+        occurrences: {
+          oneofKind: "hourly",
+          hourly: {
+            hours: Array.from({ length: 9 * 24 }, (_, hour) => ({
+              startsAt: protoTs(new Date(Date.UTC(2026, 11, 13, hour))),
+              upcoming: hour < 96 ? 0 : 12,
+              started: hour < 96 ? 10 : 0,
+              skipped: hour < 96 ? 1 : 0,
+              missed: hour < 96 ? 1 : 0,
+            })),
+          },
+        },
+      },
+    ];
+    try {
+      const res = await fetch(`${origin}/schedule?week=2026-12-14`, {
+        headers: { cookie: COOKIE },
+      });
+      assert.equal(res.status, 200);
+      const markup = (await res.text()).split("<script>")[0];
+      assert.equal(lastCiScheduleRunsRange.rangeStart.seconds, 1_797_033_600n + 86_400n);
+      assert.equal(
+        lastCiScheduleRunsRange.rangeEnd.seconds - lastCiScheduleRunsRange.rangeStart.seconds,
+        9n * 86_400n,
+      );
+
+      const desktopStart = markup.indexOf('data-ci-schedules="desktop"');
+      const phoneStart = markup.indexOf('aria-label="Weekly schedule by day"');
+      assert.ok(desktopStart > 0 && phoneStart > desktopStart);
+      for (const layout of [markup.slice(desktopStart, phoneStart), markup.slice(phoneStart)]) {
+        assert.equal(layout.match(/title="batch-images · elo · 0 1 \* \* \*/g)?.length, 4);
+        assert.match(layout, />\s*01:00\s*</);
+        assert.match(layout, />Missed</);
+        assert.match(layout, />Skipped: project disabled</);
+        assert.match(layout, />Upcoming</);
+        assert.match(layout, />Won't run: missing branch head</);
+        assert.match(
+          layout,
+          /href="\/runs\/4711"[^>]*aria-label="CI schedule batch-images, elo, 01:00 on [^"]*: Succ/,
+        );
+        assert.equal(layout.match(/title="\*\/5 \* \* \* \*/g)?.length, 7);
+        assert.match(layout, />240 started · 24 skipped · 24 missed</);
+        assert.match(layout, />288 upcoming</);
+      }
+      assert.equal(markup.match(/data-ci-marker=/g)?.length, 5);
+      assert.match(markup, /CI schedule, reserves no machine/);
+      assert.match(
+        markup,
+        /href="\/runs\/4711"[^>]*>(?:\s|<!--.*?-->)*<time datetime="2026-12-15T01:00:00.000Z"/,
+      );
+
+      const filtered = await fetch(`${origin}/schedule?week=2026-12-14&project=garimpo`, {
+        headers: { cookie: COOKIE },
+      });
+      const filteredMarkup = (await filtered.text()).split("<script>")[0];
+      assert.match(filteredMarkup, /title="blocked-audit · garimpo/);
+      assert.doesNotMatch(filteredMarkup, /title="batch-images/);
+    } finally {
+      mockCiSchedules = prevSchedules;
+      mockCiScheduleRuns = prevRuns;
+    }
+  });
+
+  it("keeps the calendar and its slots when the CI schedule runs do not load", async () => {
+    failNextListCiScheduleRuns = true;
+    const res = await fetch(`${origin}/schedule`, { headers: { cookie: COOKIE } });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /Could not load CI schedules for the calendar/);
+    assert.match(html, /aria-label="Weekly schedule by day"/);
+    assert.doesNotMatch(html, /data-ci-schedules="desktop"/);
+  });
+
+  it("says that a frequent CI schedule won't run while something blocks it", () => {
+    const counts = { upcoming: 276, started: 0, skipped: 12, missed: 0 };
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(counts, "ready"), {
+      label: "12 skipped · 276 upcoming",
+      tone: "warning",
+    });
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(counts, "missing_branch_head"), {
+      label: "12 skipped · 276 won't run: missing branch head",
+      tone: "error",
+    });
+    const past = { ...counts, upcoming: 0, missed: 3 };
+    assert.deepEqual(scheduleLib.ciCalendarFrequentStatus(past, "project_disabled"), {
+      label: "12 skipped · 3 missed",
+      tone: "missed",
+    });
+  });
+
+  it("puts a CI schedule run on the viewer's local day", () => {
+    /** @type {any} */
+    const nightly = {
+      schedulePublicId: NIGHTLY_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "batch-images",
+      cronExpression: "0 1 * * *",
+      branch: "main",
+      timeZone: "UTC",
+      runs: {
+        kind: "each",
+        occurrences: [
+          { scheduledAt: "2026-12-14T01:00:00.000Z", outcome: { kind: "missed" } },
+          { scheduledAt: "2026-12-21T01:00:00.000Z", outcome: { kind: "upcoming" } },
+        ],
+      },
+    };
+    /** @param {string} timeZone */
+    const placed = (timeZone) =>
+      Object.entries(
+        scheduleLib.groupCiScheduleRunsByDay([nightly], new Map(), "2026-12-14", timeZone),
+      ).flatMap(([dateKey, entries]) =>
+        entries.map((entry) => [dateKey, entry.kind === "run" && entry.minuteOfDay]),
+      );
+    assert.deepEqual(placed("UTC"), [["2026-12-14", 60]]);
+    assert.deepEqual(placed("America/Sao_Paulo"), [["2026-12-20", 22 * 60]]);
   });
 
   it("lists a CI schedule in a zone only the server knows and flags a missing app", async () => {

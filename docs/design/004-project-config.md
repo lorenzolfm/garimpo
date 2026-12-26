@@ -78,10 +78,11 @@ CI pipeline (for example, `lorenzolfm/elo` builds `.#elo-fuzz-image` via `nix bu
    the background scheduler may dispatch `idle_eligible` targets in preemptible runs that yield
    immediately when a booked slot begins.
 3. **Optional webhook / push trigger opt-in (`[triggers]`):** Projects may optionally include a
-   `[triggers]` table (`on_push`, `on_pull_request`, `branches`) that defaults to disabled
-   (`on_push = false`, `on_pull_request = false`). Automated push or PR triggers are strictly
-   opt-in so homelab capacity stays predictable. These flags control starting runs only; pushing
-   to `default_branch` still syncs `garimpo.toml` even when `on_push = false`.
+   `[triggers]` table (`on_push`, `on_pull_request`, `on_draft_pull_request`, `branches`) that
+   defaults to disabled (`on_push = false`, `on_pull_request = false`,
+   `on_draft_pull_request = false`). Automated push or PR triggers are strictly opt-in so homelab
+   capacity stays predictable. These flags control starting runs only; pushing to `default_branch`
+   still syncs `garimpo.toml` even when `on_push = false`.
 
 The operator can also [hold bot pull requests](../gitops-runbook.md#hold-bot-pull-requests) per
 project. This setting is in `projects.toml`, so a pull request can't change it.
@@ -108,6 +109,7 @@ validated invariants cannot be broken after construction.
 | --- | --- | --- |
 | `on_push` | `bool` | Optional, defaults to `false`. |
 | `on_pull_request` | `bool` | Optional, defaults to `false`. |
+| `on_draft_pull_request` | `bool` | Optional, defaults to `false`. Runs CI on draft PRs. |
 | `branches` | `list<string>` | Optional, defaults to `[]`. Unique valid branches, max 32. |
 
 When `on_push = true` and `branches` is empty, push triggers apply only to `project.default_branch`.
@@ -122,6 +124,9 @@ When `on_push = true` and `branches` is empty, push triggers apply only to `proj
 | `time_zone` | `string` | Optional, defaults to `UTC`. IANA name that PostgreSQL knows. |
 
 No two entries may share the same `cron`, resolved `branch` and `time_zone`.
+
+A step in `ci.toml` can list names in `when.schedule` to run only on those schedules. The worker
+checks them against the `garimpo.toml` of the commit that it runs.
 
 ### `[[fuzz_targets]]` (zero or more; total targets across fuzz + mutation must be `1..=128`)
 
@@ -156,6 +161,17 @@ No two entries may share the same `cron`, resolved `branch` and `time_zone`.
 | `cpu_millicores` | `u32` | Required. `100..=16_000` millicores. |
 | `memory_mib` | `u32` | Required. `64..=16_384` MiB. |
 | `ci_slot_weight` | `u32` | Optional. `0..=255` CI slots held while the job runs (see below). |
+
+### `[machine_minutes]` (optional)
+
+| Field | Type | Constraints |
+| --- | --- | --- |
+| `max_increase` | `u32` | Optional, defaults to `10`. `1..=1_440` minutes. |
+| `accept_label` | `string` | Optional, defaults to `ci-cost-increase`. `1..=50` characters. |
+
+garimpo reads the table from the synced manifest of the default branch, so a pull request can't
+raise its own limit. The label is a decision on GitHub, and GitHub ignores case in label names, so
+garimpo does too. [The README](../../README.md#onboarding-a-repository) says what counts.
 
 ### CI Slot Weight
 

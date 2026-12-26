@@ -143,13 +143,14 @@
 
   const runId = $derived(data.run.id);
   let live = $state<RunSnapshot | null>(null);
+  let liveAnnotations = $state<RunAnnotationView[] | null>(null);
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const runInputs = $derived(
     Object.entries(run.inputs ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   );
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
-  const annotations = $derived<RunAnnotationView[]>(live?.annotations ?? data.annotations ?? []);
+  const annotations = $derived<RunAnnotationView[]>(liveAnnotations ?? data.annotations ?? []);
   const runSummaryItems = $derived(buildRunSummaryItems(jobs, annotations));
   const incomplete = $derived(
     run.state === "succeeded" && jobs.some((job) => job.state === "incomplete"),
@@ -356,6 +357,7 @@
     return () => {
       artifactRefreshThrottle.reset();
       live = null;
+      liveAnnotations = null;
       liveVersion += 1;
       logs = {};
       timings = {};
@@ -472,6 +474,16 @@
         artifactRefreshThrottle.trigger();
       }
     });
+    source.addEventListener("annotations", (event) => {
+      if (!active) {
+        return;
+      }
+      const payload = JSON.parse((event as MessageEvent<string>).data) as {
+        annotations: RunAnnotationView[];
+      };
+      liveAnnotations = payload.annotations;
+      liveVersion += 1;
+    });
     source.addEventListener("log", (event) => {
       if (!active) {
         return;
@@ -564,6 +576,7 @@
       await invalidateAll();
       if (!destroyed && runId === startedRunId && liveVersion === versionBeforeRefresh) {
         live = null;
+        liveAnnotations = null;
       }
     } catch (caught) {
       console.error("Refreshing run failed:", caught);
@@ -602,6 +615,7 @@
           if (result.type !== "success") return;
           if (liveVersion === versionBeforeRerun) {
             live = null;
+            liveAnnotations = null;
           }
           paused = false;
           streamGeneration += 1;
@@ -1002,7 +1016,10 @@
       {:else}
         {shortSha(run.headSha)}
       {/if}
-      · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
+      · {runTriggerLabel(run.trigger)}{#if run.ciSchedule}
+        {" "}<span class="font-medium text-fg-primary" title={run.ciSchedule.cronExpression}
+          >{run.ciSchedule.name ?? run.ciSchedule.cronExpression}</span
+        >{/if} by {run.actor}{#if run.priority}
         · {runPriorityLabel(run)}{/if}
     </span>
     {#if runInputs.length > 0}

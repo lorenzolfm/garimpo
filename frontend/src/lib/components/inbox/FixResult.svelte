@@ -11,7 +11,7 @@
   } from "$lib/components/ui";
   import {
     VERDICTS,
-    beforeText,
+    beforeLines,
     limitText,
     outcomeText,
     roleText,
@@ -117,7 +117,16 @@
                 {limitText(row.check)}
               </span>
             </th>
-            <td class={[cell, "wrap-anywhere"]}>{beforeText(row)}</td>
+            <td class={[cell, "wrap-anywhere"]}>
+              {#each beforeLines(row) as { text, when }}
+                <span class="block">
+                  {text}
+                  <span class="text-xs text-fg-secondary">{when}</span>
+                </span>
+              {:else}
+                Not read yet
+              {/each}
+            </td>
             <td class={[cell, "wrap-anywhere"]}>
               {#each row.readings as reading}
                 <span class="block">
@@ -137,7 +146,7 @@
                   live={false}
                 />
               {:else}
-                <span class="text-fg-secondary">Not yet</span>
+                <span class="text-fg-secondary">{decision ? "None" : "Not yet"}</span>
               {/if}
             </td>
           </tr>

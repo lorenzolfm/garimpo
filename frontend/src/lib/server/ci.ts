@@ -282,6 +282,9 @@ export function runView(run: Run): RunView {
     priority: runPriority(run.priority),
     priorityReason: runPriorityReason(run.priorityReason),
     prSenderIsBot: run.prSenderIsBot,
+    ciSchedule: run.ciSchedule
+      ? { name: run.ciSchedule.name ?? null, cronExpression: run.ciSchedule.cronExpression }
+      : null,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
@@ -1003,6 +1006,13 @@ export function workerView(worker: Worker): WorkerView {
             memoryMib: worker.budget.memoryMib,
             maxJobs: worker.budget.maxJobs ?? 0,
             memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
+          },
+    budgetReservation:
+      worker.budgetReservation === undefined
+        ? null
+        : {
+            jobId: worker.budgetReservation.jobId.toString(),
+            skips: worker.budgetReservation.skips,
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
     ownerBudget: ownerBudgetName(worker.ownerBudget),

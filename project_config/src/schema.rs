@@ -6,6 +6,7 @@ pub struct ProjectConfig {
     pub(crate) mutation_targets: Vec<MutationTarget>,
     pub(crate) mutation_diff: Option<MutationDiffConfig>,
     pub(crate) mutation_triage: MutationTriageConfig,
+    pub(crate) machine_minutes: Option<MachineMinutesConfig>,
 }
 
 impl ProjectConfig {
@@ -37,6 +38,11 @@ impl ProjectConfig {
     #[must_use]
     pub const fn mutation_triage(&self) -> &MutationTriageConfig {
         &self.mutation_triage
+    }
+
+    #[must_use]
+    pub const fn machine_minutes(&self) -> Option<&MachineMinutesConfig> {
+        self.machine_minutes.as_ref()
     }
 }
 
@@ -82,6 +88,8 @@ pub struct TriggerPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) on_push: Option<bool>,
     pub(crate) on_pull_request: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) on_draft_pull_request: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) on_tag: Option<bool>,
     pub(crate) branches: Vec<String>,
@@ -99,6 +107,11 @@ impl TriggerPolicy {
     #[must_use]
     pub const fn on_pull_request(&self) -> bool {
         self.on_pull_request
+    }
+
+    #[must_use]
+    pub const fn on_draft_pull_request(&self) -> bool {
+        self.on_draft_pull_request
     }
 
     #[must_use]
@@ -354,6 +367,30 @@ impl MutationTriageConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MachineMinutesConfig {
+    pub(crate) max_increase: u32,
+    pub(crate) accept_label: String,
+}
+
+impl MachineMinutesConfig {
+    #[must_use]
+    pub const fn max_increase(&self) -> u32 {
+        self.max_increase
+    }
+
+    #[must_use]
+    pub fn accept_label(&self) -> &str {
+        &self.accept_label
+    }
+
+    #[must_use]
+    pub fn accepts<'label>(&self, labels: impl IntoIterator<Item = &'label str>) -> bool {
+        let accept_label = self.accept_label.to_lowercase();
+        labels.into_iter().any(|label| label.to_lowercase() == accept_label)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MutationTool {
@@ -382,6 +419,8 @@ pub(crate) struct RawProjectConfig {
     pub(crate) mutation_diff: Option<RawMutationDiffConfig>,
     #[serde(default)]
     pub(crate) mutation_triage: RawMutationTriageConfig,
+    #[serde(default)]
+    pub(crate) machine_minutes: Option<RawMachineMinutesConfig>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -400,6 +439,8 @@ pub(crate) struct RawTriggerPolicy {
     pub(crate) on_push: Option<bool>,
     #[serde(default)]
     pub(crate) on_pull_request: bool,
+    #[serde(default)]
+    pub(crate) on_draft_pull_request: bool,
     #[serde(default)]
     pub(crate) on_tag: Option<bool>,
     #[serde(default)]
@@ -480,12 +521,29 @@ pub(crate) struct RawMutationTriageConfig {
     pub(crate) priority_path_prefixes: Vec<String>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawMachineMinutesConfig {
+    #[serde(default = "default_machine_minutes_max_increase")]
+    pub(crate) max_increase: u32,
+    #[serde(default = "default_machine_minutes_accept_label")]
+    pub(crate) accept_label: String,
+}
+
 const fn default_stop_on_crash() -> bool {
     true
 }
 
 const fn default_mutation_diff_timeout_seconds() -> u32 {
     crate::validate::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT
+}
+
+const fn default_machine_minutes_max_increase() -> u32 {
+    crate::validate::MACHINE_MINUTES_MAX_INCREASE_DEFAULT
+}
+
+fn default_machine_minutes_accept_label() -> String {
+    crate::validate::MACHINE_MINUTES_ACCEPT_LABEL_DEFAULT.to_owned()
 }
 
 fn default_schedule_time_zone() -> String {

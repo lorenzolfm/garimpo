@@ -7,6 +7,9 @@ description = "Pull-based runner that lets a subscription's agent analyze a proj
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
 
+[features]
+testing = []
+
 [dependencies]
 base64 = { workspace = true }
 getrandom = { workspace = true }
@@ -35,6 +38,7 @@ zeroize = { workspace = true }
 proto_build = { workspace = true }
 
 [dev-dependencies]
+garimpo-analyst = { path = ".", features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

@@ -42,8 +42,15 @@ Garimpo runs CI for trusted pushes to the project's default branch and for non-d
 they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
 target branch, push a new commit to get a check against the current target.
 
-Trusted tag pushes also start CI by default. To limit tags or enable additional branches, add a
-`[triggers]` table to the project's `garimpo.toml` on the default branch.
+A push starts no run when the message of its head commit contains `[skip ci]`, `[ci skip]`,
+`[no ci]`, `[skip actions]` or `[actions skip]`, in upper or lower case, or when its last line is
+`skip-checks: true`. A skipped push to the default branch still syncs the manifest. PRs ignore these
+markers and still get a check. A squash merge can copy the messages of its commits, so a marker in
+one of them also skips the run, and any deploy, of the merge.
+
+Trusted tag pushes also start CI by default. To limit tags, enable additional branches, or opt into
+CI runs on draft PRs, add a `[triggers]` table to the project's `garimpo.toml` on the default
+branch.
 
 ```toml
 [triggers]
@@ -51,11 +58,13 @@ on_push = true
 branches = ["release/*"]
 on_tag = true
 tags = ["v*"]
+on_draft_pull_request = true
 ```
 
 Patterns match the whole name without the Git ref prefix. A `*` matches any sequence, including
 slashes. An empty branch list adds no branches. An empty tag list allows all tags. Set
-`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs.
+`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs. Set
+`on_draft_pull_request = true` to run CI on draft PRs (draft PRs are skipped by default).
 Default-branch pushes still run CI and sync the manifest. A tag with the same name never syncs it.
 In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
 steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.
@@ -77,7 +86,64 @@ clock change skips does not run, and one that it repeats runs twice.
 The run uses the branch's last commit that garimpo accepted from a push or a same-repository PR.
 Until there is one, the schedule is skipped with a warning in the server log, so a branch other
 than the default usually needs `on_push = true` and an entry in `triggers.branches`. A minute
-missed while the server is down is not made up. Schedules come only from the synced `garimpo.toml`, not from `config_override_toml`.
+missed while the server is down is not made up. Schedules come only from the synced
+`garimpo.toml`, not from `config_override_toml`.
+
+`when.event = ["schedule"]` in `ci.toml` runs a step on every schedule. To run a step only on some
+of them, give each schedule a `name` and list the names in `when.schedule`:
+
+```toml
+[[steps]]
+name = "advisories"
+command = "cargo deny check advisories"
+when.schedule = ["weekly-audit"]
+```
+
+`when.schedule` implies `when.event = ["schedule"]`. If you also set `when.event`, it must contain
+`"schedule"`, and the names restrict only the scheduled runs. Every run of a commit fails, also on a
+push or pull request, if the `garimpo.toml` in that commit has no schedule with that name, or if
+`when.branch` excludes the schedule's branch. `garimpo-worker validate-config` finds both mistakes.
+A step can read the name of the schedule in `GARIMPO_SCHEDULE`.
+
+**Upgrade every worker, including the MacBook, before using `when.schedule` in a repository.** Older
+workers reject unknown keys in `ci.toml`, so every run that they take fails.
+
+The schedule page shows each run of these schedules in its week calendar, above the hours, because
+they reserve no machine. A past run links to its CI run, or says that it was missed or why it was
+skipped. A schedule that runs more than five times a day gets one entry per day with the counts.
+
+To see what a PR adds to the cost of each run, add a `[machine_minutes]` table to `garimpo.toml` on
+the default branch. Both keys are optional, and these are their defaults:
+
+```toml
+[machine_minutes]
+max_increase = 10
+accept_label = "ci-cost-increase"
+```
+
+After each PR run that passes, garimpo then posts the check `garimpo / machine minutes`. It says how
+many minutes the PR adds, and lists them per job:
+
+| Job | What counts |
+| --- | --- |
+| New | Its whole time |
+| Slower | The difference from the median of the last 10 merged PRs, but only if it took longer and used more CPU than in all of them |
+| Removed | The median, as saved time |
+| Cache hit, fuzzing, mutation testing | Nothing |
+
+- A job is new if none of those merged PRs had it, not even as skipped by `when.paths`, and the
+  default branch didn't build it in the last 30 days.
+- The check fails if the PR adds more than `max_increase` minutes. To accept the increase, add the
+  label to the PR. The check then passes without a new run, and fails again if you remove the label.
+- It compares with merged PRs and not with the runs of the default branch, because those get most
+  results from the cache that the PR filled. It needs at least 3 merged PRs with a passed run, and is
+  neutral until then.
+- It is also neutral when the PR adds a job whose result was already in a cache, for example because
+  you built it on a machine that is also a worker. garimpo then doesn't know how long it takes.
+- It is not a part of `garimpo / all`. To block a merge on it, make it a required check on GitHub.
+
+**Upgrade the server and every worker, including the MacBook, before adding `[machine_minutes]`.**
+Older ones reject unknown keys in `garimpo.toml`.
 
 Each step runs once by default. Set `retries` from 0 to 3 for extra attempts after a failure or
 timeout. With `retries = 2`, garimpo waits one minute before the second attempt and five minutes
@@ -163,6 +229,11 @@ only such steps. Until one is free, the step stays queued and the run says that 
 deploy worker. Asking for the label `deploy` in `ci.toml` doesn't get a job onto that worker.
 [Steps with secrets](docs/worker.md#steps-with-secrets) explains how to run one.
 
+If a deploy spends most of its time building, let that worker build while the checks run. Add
+`env = { GARIMPO_PREPARE = "nix build --no-link .#deploy" }` to the step. The command gets no
+secrets, and the step still waits for its needs. See
+[how it works](docs/worker.md#prepare-a-deploy-while-the-checks-run).
+
 A step with secrets that runs on a push to the default branch counts as a deploy, and it must need
 every other job of that run: the flake checks, the `extra_outputs` and the steps. Otherwise a check
 that somebody adds later wouldn't hold back the deploy. If a job must not hold it back, say why:
@@ -246,9 +317,9 @@ include = [{ arch = "x86_64-linux", profile = "bench" }]
 This creates `test/x86_64-linux/dev`, `test/x86_64-linux/release`, `test/aarch64-darwin/dev` and
 `test/x86_64-linux/bench`. Names list the values in alphabetical order of their keys. To choose the
 names yourself, put placeholders in `name`. Placeholders also work in `needs`, `when.branch`,
-`when.paths`, `arch`, `labels`, `env` values, commands, the container `image`, `junit_reports`,
-`artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one step, not a
-whole matrix.
+`when.paths`, `when.schedule`, `arch`, `labels`, `env` values, commands, the container `image`,
+`junit_reports`, `artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one
+step, not a whole matrix.
 
 An `include` entry adds its extra keys to every combination that matches its dimension values. If
 none match, it adds a new combination. Use `needs = ["test"]` to wait for the whole matrix or
@@ -287,6 +358,9 @@ worker. It shows as skipped on the run page and in its GitHub check, and `garimp
 pass. Steps that need it are left out of the run, as they are for a step that `when.event` or
 `when.branch` filters out.
 
+Flake checks take `event`, `branch` and `paths` too, under `[nix.when]`.
+[Conditions for flake checks](docs/worker.md#conditions-for-flake-checks) has the rules.
+
 Pushes and pull requests share one run and one set of GitHub checks per project and head commit.
 Use `garimpo / all` for the aggregate check. If a run fails, use the rerun button to retry it.
 If the only run was cancelled, the next eligible delivery starts a fresh run. Later deliveries
@@ -304,8 +378,10 @@ requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high pr
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 
-Within a priority, older jobs go first. After an hour in the queue, a job can move ahead of
-higher-priority work. Priority never interrupts a running job.
+Within a priority, the job with the [shortest expected
+duration](docs/design/002-slots-and-runs.md#expected-duration) goes first. After an hour in the
+queue, a job goes ahead of the shorter ones, and can move ahead of higher-priority work. Priority
+never interrupts a running job.
 
 A newer commit on the same ref cancels pending webhook runs. On the default branch, a run
 that has already started finishes. On other refs, workers stop superseded jobs when they renew
@@ -413,6 +489,8 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Loops](docs/design/009-loops.md) — standing questions about a project: an agent suggests changes with evidence and options, and a person starts each one from the inbox.
 - [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
 - [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
+- [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
+- [Merge queue](docs/design/013-merge-queue.md) — a proposal, not built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
 - [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
 - [Integrations](docs/integrations.md) — what an agent may read about a project: its database, GitHub repository and website, with saved queries, budgets, masking and a log, and what you must provide for each.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.

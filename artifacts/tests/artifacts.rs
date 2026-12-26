@@ -15,6 +15,29 @@ fn timestamp(
     Ok(date.with_hms(hour, 0, 0)?.assume_utc())
 }
 
+fn crash_artifact_for_payload(
+    layout: &artifacts::layout::Layout,
+    run_id: &str,
+    target: &str,
+    commit: &str,
+    kind: artifacts::libfuzzer::CrashKind,
+    bytes: &[u8],
+) -> Result<artifacts::layout::RelativePath, artifacts::layout::PathError> {
+    let digest = artifacts::layout::Sha256Hex::digest(bytes);
+    layout.crash_artifact(run_id, target, commit, kind, &digest)
+}
+
+fn log_path(
+    project: &str,
+    run_id: &str,
+) -> Result<artifacts::layout::RelativePath, artifacts::layout::PathError> {
+    artifacts::layout::RelativePath::parse(&format!("projects/{project}/logs/{run_id}.log"))
+}
+
+fn format_crash_name(parsed: &artifacts::libfuzzer::CrashArtifactName) -> String {
+    format!("{}-{}-{}-{}", parsed.target(), parsed.commit(), parsed.kind().as_str(), parsed.hash())
+}
+
 #[test]
 fn layout_builds_canonical_paths_and_hashes_crash_bytes() {
     let layout = artifacts::layout::Layout::for_project("elo").unwrap();
@@ -27,7 +50,6 @@ fn layout_builds_canonical_paths_and_hashes_crash_bytes() {
         layout.mutation_report("run-002").unwrap().as_str(),
         "projects/elo/reports/run-002/outcomes.json"
     );
-    assert_eq!(layout.run_log("run-002").unwrap().as_str(), "projects/elo/logs/run-002.log");
 
     let empty_digest = artifacts::layout::Sha256Hex::digest(b"");
     assert_eq!(
@@ -42,15 +64,15 @@ fn layout_builds_canonical_paths_and_hashes_crash_bytes() {
     assert_eq!(AsRef::<str>::as_ref(&abc_digest), abc_digest.as_str());
     assert_eq!(format!("{}", artifacts::libfuzzer::CrashKind::Panic), "panic");
 
-    let crash_path = layout
-        .crash_artifact_for_bytes(
-            "run-001",
-            "parse-pgn",
-            "A1B2C3D",
-            artifacts::libfuzzer::CrashKind::Panic,
-            b"abc",
-        )
-        .unwrap();
+    let crash_path = crash_artifact_for_payload(
+        &layout,
+        "run-001",
+        "parse-pgn",
+        "A1B2C3D",
+        artifacts::libfuzzer::CrashKind::Panic,
+        b"abc",
+    )
+    .unwrap();
     assert_eq!(
         crash_path.as_str(),
         "projects/elo/crashes/run-001/\
@@ -62,7 +84,7 @@ fn layout_builds_canonical_paths_and_hashes_crash_bytes() {
     assert_eq!(parsed.commit(), "a1b2c3d");
     assert_eq!(parsed.kind(), artifacts::libfuzzer::CrashKind::Panic);
     assert_eq!(parsed.hash(), abc_digest.as_str());
-    assert_eq!(parsed.format_file_name(), crash_path.file_name());
+    assert_eq!(format_crash_name(&parsed), crash_path.file_name());
     assert_eq!(artifacts::layout::RelativePath::parse("single").unwrap().file_name(), "single");
 }
 
@@ -169,34 +191,23 @@ fn relative_path_and_layout_reject_traversal_and_unsafe_inputs() {
     let layout = artifacts::layout::Layout::for_project("elo").unwrap();
     assert!(layout.corpus_dir("../other").is_err());
     assert!(layout.corpus_dir("-flag").is_err());
-    assert!(layout.run_log("run/1").is_err());
-    assert!(layout.run_log("-rf").is_err());
-    let max_run_id = "r".repeat(artifacts::layout::SEGMENT_BYTES_MAX - ".log".len());
-    assert!(layout.run_log(&max_run_id).is_ok());
-    let over_run_id = "r".repeat(artifacts::layout::SEGMENT_BYTES_MAX - ".log".len() + 1);
-    assert_eq!(
-        layout.run_log(&over_run_id),
-        Err(artifacts::layout::PathError::TooLong {
-            len: artifacts::layout::SEGMENT_BYTES_MAX + 1,
-            max: artifacts::layout::SEGMENT_BYTES_MAX,
-        })
-    );
     assert!(layout.mutation_report("..").is_err());
     let max_crash_target = "t".repeat(artifacts::layout::SEGMENT_BYTES_MAX - 79);
     assert!(
-        layout
-            .crash_artifact_for_bytes(
-                "run-1",
-                &max_crash_target,
-                "a1b2c3d",
-                artifacts::libfuzzer::CrashKind::Panic,
-                b"x"
-            )
-            .is_ok()
+        crash_artifact_for_payload(
+            &layout,
+            "run-1",
+            &max_crash_target,
+            "a1b2c3d",
+            artifacts::libfuzzer::CrashKind::Panic,
+            b"x"
+        )
+        .is_ok()
     );
     let over_crash_target = "t".repeat(artifacts::layout::SEGMENT_BYTES_MAX - 78);
     assert_eq!(
-        layout.crash_artifact_for_bytes(
+        crash_artifact_for_payload(
+            &layout,
             "run-1",
             &over_crash_target,
             "a1b2c3d",
@@ -209,37 +220,37 @@ fn relative_path_and_layout_reject_traversal_and_unsafe_inputs() {
         })
     );
     assert!(
-        layout
-            .crash_artifact_for_bytes(
-                "run-1",
-                "target-",
-                "a1b2c3d",
-                artifacts::libfuzzer::CrashKind::Crash,
-                b"x"
-            )
-            .is_err()
+        crash_artifact_for_payload(
+            &layout,
+            "run-1",
+            "target-",
+            "a1b2c3d",
+            artifacts::libfuzzer::CrashKind::Crash,
+            b"x"
+        )
+        .is_err()
     );
     assert!(
-        layout
-            .crash_artifact_for_bytes(
-                "run-1",
-                "target",
-                "not-hex!",
-                artifacts::libfuzzer::CrashKind::Crash,
-                b"x"
-            )
-            .is_err()
+        crash_artifact_for_payload(
+            &layout,
+            "run-1",
+            "target",
+            "not-hex!",
+            artifacts::libfuzzer::CrashKind::Crash,
+            b"x"
+        )
+        .is_err()
     );
     assert!(
-        layout
-            .crash_artifact_for_bytes(
-                "run-1",
-                "target",
-                "abc123",
-                artifacts::libfuzzer::CrashKind::Crash,
-                b"x"
-            )
-            .is_err()
+        crash_artifact_for_payload(
+            &layout,
+            "run-1",
+            "target",
+            "abc123",
+            artifacts::libfuzzer::CrashKind::Crash,
+            b"x"
+        )
+        .is_err()
     );
 
     let dir = layout.project_dir();
@@ -249,8 +260,8 @@ fn relative_path_and_layout_reject_traversal_and_unsafe_inputs() {
         artifacts::layout::RelativePath::parse("projects/elo").unwrap().into_string(),
         "projects/elo"
     );
-    let child = layout.run_log("run-1").unwrap();
-    let sibling = artifacts::layout::Layout::for_project("elo2").unwrap().run_log("run-1").unwrap();
+    let child = log_path("elo", "run-1").unwrap();
+    let sibling = log_path("elo2", "run-1").unwrap();
     assert!(child.starts_with_dir(&dir));
     assert!(dir.starts_with_dir(&dir));
     assert!(!sibling.starts_with_dir(&dir));
@@ -457,7 +468,7 @@ fn libfuzzer_parses_elo_session_crash_names_and_rejects_malformed() {
     let exact_len_name = format!("{exact_len_target}-a1b2c3d-panic-{}", "0".repeat(64));
     assert_eq!(exact_len_name.len(), artifacts::layout::SEGMENT_BYTES_MAX);
     assert_eq!(
-        artifacts::libfuzzer::parse_crash_name(&exact_len_name).unwrap().format_file_name(),
+        format_crash_name(&artifacts::libfuzzer::parse_crash_name(&exact_len_name).unwrap()),
         exact_len_name
     );
 
@@ -524,7 +535,7 @@ fn libfuzzer_parses_elo_session_crash_names_and_rejects_malformed() {
 }
 
 #[test]
-fn mutants_parses_outcomes_json_and_diffs_reports_over_time() {
+fn mutants_parses_outcomes_json_and_keys_a_survivor_the_same_in_each_report() {
     let report_v1_json = r#"{
         "outcomes": [
             {
@@ -720,14 +731,10 @@ fn mutants_parses_outcomes_json_and_diffs_reports_over_time() {
     assert_eq!(v2.total(), 3);
     assert_eq!(v2.caught, 1);
     assert_eq!(v2.missed(), 2);
-
-    let diff = artifacts::mutants::diff_reports(&v1, &v2);
-    assert_eq!(diff.newly_missed.len(), 1);
-    assert_eq!(diff.newly_missed[0].function_name.as_deref(), Some("clamp_rating"));
-    assert_eq!(diff.newly_caught.len(), 1);
-    assert_eq!(diff.newly_caught[0].function_name.as_deref(), Some("parse_move"));
-    assert_eq!(diff.still_missed.len(), 1);
-    assert_eq!(diff.still_missed[0].function_name.as_deref(), Some("k_factor"));
+    assert_eq!(v2.missed_mutants[0].function_name.as_deref(), Some("k_factor"));
+    assert_eq!(v2.missed_mutants[1].function_name.as_deref(), Some("clamp_rating"));
+    assert_ne!(v1.missed_mutants[1].diff, v2.missed_mutants[0].diff);
+    assert_eq!(v1.missed_mutants[1].key(), v2.missed_mutants[0].key());
 
     let failed_baseline = r#"{"outcomes": [{"scenario": "Baseline", "summary": "Failure"}]}"#;
     let baseline = artifacts::mutants::parse_outcomes_json(failed_baseline).unwrap();
@@ -780,29 +787,29 @@ fn retention_protects_unacknowledged_crashes_corpora_and_recent_history() {
         size_bytes: 50_000,
     };
     let unack_crash = artifacts::retention::ArtifactRecord {
-        path: layout
-            .crash_artifact_for_bytes(
-                "run-old-crash",
-                "parse_pgn",
-                "a1b2c3d",
-                artifacts::libfuzzer::CrashKind::Panic,
-                b"boom",
-            )
-            .unwrap(),
+        path: crash_artifact_for_payload(
+            &layout,
+            "run-old-crash",
+            "parse_pgn",
+            "a1b2c3d",
+            artifacts::libfuzzer::CrashKind::Panic,
+            b"boom",
+        )
+        .unwrap(),
         kind: artifacts::retention::ArtifactKind::Crash { acknowledged_at: None },
         created_at: now - time::Duration::days(500),
         size_bytes: 1_000,
     };
     let ack_crash_recent = artifacts::retention::ArtifactRecord {
-        path: layout
-            .crash_artifact_for_bytes(
-                "run-ack-recent",
-                "parse_pgn",
-                "a1b2c3d",
-                artifacts::libfuzzer::CrashKind::Oom,
-                b"oom1",
-            )
-            .unwrap(),
+        path: crash_artifact_for_payload(
+            &layout,
+            "run-ack-recent",
+            "parse_pgn",
+            "a1b2c3d",
+            artifacts::libfuzzer::CrashKind::Oom,
+            b"oom1",
+        )
+        .unwrap(),
         kind: artifacts::retention::ArtifactKind::Crash {
             acknowledged_at: Some(now - time::Duration::days(10)),
         },
@@ -810,15 +817,15 @@ fn retention_protects_unacknowledged_crashes_corpora_and_recent_history() {
         size_bytes: 2_000,
     };
     let ack_crash_old = artifacts::retention::ArtifactRecord {
-        path: layout
-            .crash_artifact_for_bytes(
-                "run-ack-old",
-                "parse_pgn",
-                "a1b2c3d",
-                artifacts::libfuzzer::CrashKind::Timeout,
-                b"slow",
-            )
-            .unwrap(),
+        path: crash_artifact_for_payload(
+            &layout,
+            "run-ack-old",
+            "parse_pgn",
+            "a1b2c3d",
+            artifacts::libfuzzer::CrashKind::Timeout,
+            b"slow",
+        )
+        .unwrap(),
         kind: artifacts::retention::ArtifactKind::Crash {
             acknowledged_at: Some(now - time::Duration::days(40)),
         },
@@ -827,13 +834,13 @@ fn retention_protects_unacknowledged_crashes_corpora_and_recent_history() {
     };
 
     let fresh_log = artifacts::retention::ArtifactRecord {
-        path: layout.run_log("run-log-fresh").unwrap(),
+        path: log_path("elo", "run-log-fresh").unwrap(),
         kind: artifacts::retention::ArtifactKind::Log,
         created_at: now - time::Duration::days(29),
         size_bytes: 4_000,
     };
     let expired_log = artifacts::retention::ArtifactRecord {
-        path: layout.run_log("run-log-old").unwrap(),
+        path: log_path("elo", "run-log-old").unwrap(),
         kind: artifacts::retention::ArtifactKind::Log,
         created_at: now - time::Duration::days(30),
         size_bytes: 5_000,
@@ -944,27 +951,27 @@ fn proptest_retention_never_prunes_unacknowledged_crashes_or_corpora() {
                         artifacts::retention::ArtifactKind::Corpus,
                     ),
                     1 => (
-                        layout
-                            .crash_artifact_for_bytes(
-                                &run_id,
-                                "target",
-                                "a1b2c3d",
-                                artifacts::libfuzzer::CrashKind::Panic,
-                                run_id.as_bytes(),
-                            )
-                            .unwrap(),
+                        crash_artifact_for_payload(
+                            &layout,
+                            &run_id,
+                            "target",
+                            "a1b2c3d",
+                            artifacts::libfuzzer::CrashKind::Panic,
+                            run_id.as_bytes(),
+                        )
+                        .unwrap(),
                         artifacts::retention::ArtifactKind::Crash { acknowledged_at: None },
                     ),
                     2 => (
-                        layout
-                            .crash_artifact_for_bytes(
-                                &run_id,
-                                "target",
-                                "a1b2c3d",
-                                artifacts::libfuzzer::CrashKind::Oom,
-                                run_id.as_bytes(),
-                            )
-                            .unwrap(),
+                        crash_artifact_for_payload(
+                            &layout,
+                            &run_id,
+                            "target",
+                            "a1b2c3d",
+                            artifacts::libfuzzer::CrashKind::Oom,
+                            run_id.as_bytes(),
+                        )
+                        .unwrap(),
                         artifacts::retention::ArtifactKind::Crash {
                             acknowledged_at: Some(created_at),
                         },
@@ -976,7 +983,7 @@ fn proptest_retention_never_prunes_unacknowledged_crashes_or_corpora() {
                         },
                     ),
                     _ => {
-                        (layout.run_log(&run_id).unwrap(), artifacts::retention::ArtifactKind::Log)
+                        (log_path("elo", &run_id).unwrap(), artifacts::retention::ArtifactKind::Log)
                     },
                 };
                 records.push(artifacts::retention::ArtifactRecord {
@@ -1036,13 +1043,14 @@ fn proptest_layout_crash_artifact_always_roundtrips_through_parse_crash_name() {
         .run(&strategy, |(target, commit, kind, payload)| {
             let layout = artifacts::layout::Layout::for_project("elo").unwrap();
             let path =
-                layout.crash_artifact_for_bytes("run-1", &target, &commit, kind, &payload).unwrap();
+                crash_artifact_for_payload(&layout, "run-1", &target, &commit, kind, &payload)
+                    .unwrap();
             let parsed = artifacts::libfuzzer::parse_crash_name(path.file_name()).unwrap();
             let expected_commit = commit.to_ascii_lowercase();
             proptest::prop_assert_eq!(parsed.target(), target.as_str());
             proptest::prop_assert_eq!(parsed.commit(), expected_commit.as_str());
             proptest::prop_assert_eq!(parsed.kind(), kind);
-            proptest::prop_assert_eq!(parsed.format_file_name(), path.file_name());
+            proptest::prop_assert_eq!(format_crash_name(&parsed), path.file_name());
             Ok(())
         })
         .unwrap();
@@ -1120,35 +1128,33 @@ Test unit written to ./crash-cccccccccccccccccccccccccccccccccccccccc
     );
 
     assert!(
-        artifacts::libfuzzer::parse_stat_line(
-            "#+1 DONE cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb"
-        )
-        .is_none()
+        artifacts::libfuzzer::parse_log("#+1 DONE cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb")
+            .stats
+            .is_none()
     );
     assert!(
-        artifacts::libfuzzer::parse_stat_line(
-            "#1 DONE cov: 1 ft: 1 corp: 1/1Tb exec/s: 1 rss: 1Mb"
-        )
-        .is_none()
+        artifacts::libfuzzer::parse_log("#1 DONE cov: 1 ft: 1 corp: 1/1Tb exec/s: 1 rss: 1Mb")
+            .stats
+            .is_none()
     );
-    let sub_mb = artifacts::libfuzzer::parse_stat_line(
-        "#1 DONE cov: 1 ft: 1 corp: 1/10b exec/s: 1 rss: 2048Kb",
-    )
-    .unwrap();
+    let sub_mb =
+        artifacts::libfuzzer::parse_log("#1 DONE cov: 1 ft: 1 corp: 1/10b exec/s: 1 rss: 2048Kb")
+            .stats
+            .unwrap();
     assert_eq!(sub_mb.rss_mb, 2);
-    let byte_rss = artifacts::libfuzzer::parse_stat_line(
-        "#1 DONE cov: 1 ft: 1 corp: 1/10b exec/s: 1 rss: 3145728b",
-    )
-    .unwrap();
+    let byte_rss =
+        artifacts::libfuzzer::parse_log("#1 DONE cov: 1 ft: 1 corp: 1/10b exec/s: 1 rss: 3145728b")
+            .stats
+            .unwrap();
     assert_eq!(byte_rss.rss_mb, 3);
 
     let exact_tokens = "x ".repeat(artifacts::libfuzzer::STAT_LINE_TOKENS_MAX - 10);
     let max_stat = format!("#1 DONE {exact_tokens}cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb");
-    assert!(artifacts::libfuzzer::parse_stat_line(&max_stat).is_some());
+    assert!(artifacts::libfuzzer::parse_log(&max_stat).stats.is_some());
 
     let extra_tokens = "x ".repeat(artifacts::libfuzzer::STAT_LINE_TOKENS_MAX - 9);
     let long_stat = format!("#1 DONE {extra_tokens}cov: 1 ft: 1 corp: 1/1b exec/s: 1 rss: 1Mb");
-    assert!(artifacts::libfuzzer::parse_stat_line(&long_stat).is_none());
+    assert!(artifacts::libfuzzer::parse_log(&long_stat).stats.is_none());
 }
 
 #[test]
@@ -1299,12 +1305,12 @@ fn mutants_rejects_traversal_paths_inverted_spans_and_separates_packages() {
     }"#;
     let r1 = artifacts::mutants::parse_outcomes_json(multi_pkg_v1).unwrap();
     let r2 = artifacts::mutants::parse_outcomes_json(multi_pkg_v2).unwrap();
-    let diff = artifacts::mutants::diff_reports(&r1, &r2);
-    assert_eq!(diff.still_missed.len(), 1);
-    assert_eq!(diff.still_missed[0].package.as_deref(), Some("crate_a"));
-    assert_eq!(diff.newly_caught.len(), 1);
-    assert_eq!(diff.newly_caught[0].package.as_deref(), Some("crate_b"));
-    assert_eq!(diff.newly_missed, Vec::new());
+    assert_eq!(r1.missed_mutants.len(), 2);
+    assert_eq!(r1.missed_mutants[0].package.as_deref(), Some("crate_a"));
+    assert_eq!(r1.missed_mutants[1].package.as_deref(), Some("crate_b"));
+    assert_ne!(r1.missed_mutants[0].key(), r1.missed_mutants[1].key());
+    assert_eq!(r2.missed_mutants.len(), 1);
+    assert_eq!(r2.missed_mutants[0].key(), r1.missed_mutants[0].key());
 
     let entry = r#"{"scenario":"Baseline","summary":"Success"}"#;
     let mut at_max =
@@ -1345,13 +1351,13 @@ fn retention_skips_zero_byte_budget_pruning_handles_large_totals_and_future_time
             size_bytes: u64::MAX,
         },
         artifacts::retention::ArtifactRecord {
-            path: layout.run_log("run-zero").unwrap(),
+            path: log_path("elo", "run-zero").unwrap(),
             kind: artifacts::retention::ArtifactKind::Log,
             created_at: now - time::Duration::days(1),
             size_bytes: 0,
         },
         artifacts::retention::ArtifactRecord {
-            path: layout.run_log("run-future").unwrap(),
+            path: log_path("elo", "run-future").unwrap(),
             kind: artifacts::retention::ArtifactKind::Log,
             created_at: now + time::Duration::days(5),
             size_bytes: 1_000,
@@ -1383,9 +1389,8 @@ fn retention_skips_zero_byte_budget_pruning_handles_large_totals_and_future_time
 #[test]
 #[should_panic(expected = "duplicate artifact path")]
 fn retention_panics_on_duplicate_paths() {
-    let layout = artifacts::layout::Layout::for_project("elo").unwrap();
     let now = timestamp(2026, time::Month::December, 12, 12).unwrap();
-    let path = layout.run_log("run-dup").unwrap();
+    let path = log_path("elo", "run-dup").unwrap();
     let records = vec![
         artifacts::retention::ArtifactRecord {
             path: path.clone(),
@@ -1413,15 +1418,15 @@ fn retention_panics_on_acknowledged_before_created() {
     let layout = artifacts::layout::Layout::for_project("elo").unwrap();
     let now = timestamp(2026, time::Month::December, 12, 12).unwrap();
     let records = vec![artifacts::retention::ArtifactRecord {
-        path: layout
-            .crash_artifact_for_bytes(
-                "run-bad-ack",
-                "target",
-                "a1b2c3d",
-                artifacts::libfuzzer::CrashKind::Panic,
-                b"x",
-            )
-            .unwrap(),
+        path: crash_artifact_for_payload(
+            &layout,
+            "run-bad-ack",
+            "target",
+            "a1b2c3d",
+            artifacts::libfuzzer::CrashKind::Panic,
+            b"x",
+        )
+        .unwrap(),
         kind: artifacts::retention::ArtifactKind::Crash {
             acknowledged_at: Some(now - time::Duration::days(10)),
         },
@@ -1459,13 +1464,13 @@ fn retention_budget_prunes_logs_then_unprotected_reports_and_stops_at_budget() {
     let now = timestamp(2026, time::Month::December, 12, 12).unwrap();
 
     let log_old = artifacts::retention::ArtifactRecord {
-        path: layout.run_log("run-log-1").unwrap(),
+        path: log_path("elo", "run-log-1").unwrap(),
         kind: artifacts::retention::ArtifactKind::Log,
         created_at: now - time::Duration::days(5),
         size_bytes: 400,
     };
     let log_new = artifacts::retention::ArtifactRecord {
-        path: layout.run_log("run-log-2").unwrap(),
+        path: log_path("elo", "run-log-2").unwrap(),
         kind: artifacts::retention::ArtifactKind::Log,
         created_at: now - time::Duration::days(4),
         size_bytes: 400,

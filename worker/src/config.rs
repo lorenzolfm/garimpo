@@ -9,6 +9,7 @@ pub const DEFAULT_STEP_MAX_ATTEMPTS: u32 = 1;
 pub const MAX_STEP_MAX_ATTEMPTS: u32 = 100;
 pub const MAX_STEPS: usize = 256;
 pub const MAX_NIX_TIMEOUTS: usize = 256;
+pub const MAX_NIX_CONDITIONS: usize = 256;
 const MAX_MATRIX_COMBINATIONS: usize = 4_096;
 const MAX_MATRIX_DIMENSIONS: usize = 16;
 const MATRIX_PLACEHOLDER_PREFIX: &str = "{matrix.";
@@ -40,6 +41,7 @@ const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
 const _: () = assert!(MAX_NIX_TIMEOUTS > 0);
+const _: () = assert!(MAX_NIX_CONDITIONS > 0);
 const _: () = assert!(MAX_WHEN_PATHS > 0);
 const _: () = assert!(MAX_EXEMPT_REASON_LEN > 0);
 const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
@@ -71,6 +73,7 @@ pub enum ConfigError {
     InvalidEvalLimit { field: &'static str, value: u32, reason: &'static str },
     TooManySteps { count: usize, max: usize },
     TooManyNixTimeouts { count: usize, max: usize },
+    TooManyNixConditions { count: usize, max: usize },
     InvalidStepName { value: String, reason: &'static str },
     DuplicateStepName(String),
     InvalidLabel { value: String, reason: &'static str },
@@ -79,11 +82,18 @@ pub enum ConfigError {
     InvalidSecretName { name: String, reason: &'static str },
     DuplicateSecret { step: String, secret: String },
     SecretCollidesWithEnv { step: String, name: String },
+    InvalidPrepare { step: String, reason: &'static str },
     InvalidFlakeAttr { value: String, reason: &'static str },
     InvalidInstallable { value: String, reason: &'static str },
     InvalidBranchPattern { value: String, reason: &'static str },
-    InvalidWhenPaths { step: String, reason: &'static str },
-    InvalidWhenPath { step: String, value: String, reason: &'static str },
+    InvalidWhenPaths { job: String, reason: &'static str },
+    InvalidWhenPath { job: String, value: String, reason: &'static str },
+    UnknownWhenOutputs { outputs: Vec<String>, system: crate::NixSystem },
+    InvalidWhenSchedule { step: String, reason: &'static str },
+    DuplicateWhenSchedule { step: String, schedule: String },
+    UnknownWhenSchedule { step: String, schedule: String, declared: Vec<String> },
+    UnreachableWhenSchedule { step: String, schedule: String, branch: String },
+    InvalidProjectConfig(String),
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
     InvalidNixTimeout { output: String, secs: u32, max_secs: u32 },
@@ -128,6 +138,9 @@ impl std::fmt::Display for ConfigError {
             Self::TooManyNixTimeouts { count, max } => {
                 write!(f, "nix.timeout_secs sets {count} limits, exceeding maximum {max}")
             },
+            Self::TooManyNixConditions { count, max } => {
+                write!(f, "nix.when sets {count} conditions, exceeding maximum {max}")
+            },
             Self::InvalidStepName { value, reason } => {
                 write!(f, "invalid step name {value:?}: {reason}")
             },
@@ -150,6 +163,9 @@ impl std::fmt::Display for ConfigError {
             Self::SecretCollidesWithEnv { step, name } => {
                 write!(f, "step {step:?} declares {name:?} in both env and secrets")
             },
+            Self::InvalidPrepare { step, reason } => {
+                write!(f, "step {step:?} has an invalid {PREPARE_ENV_KEY}: {reason}")
+            },
             Self::InvalidFlakeAttr { value, reason } => {
                 write!(f, "invalid flake attribute {value:?}: {reason}")
             },
@@ -159,11 +175,41 @@ impl std::fmt::Display for ConfigError {
             Self::InvalidBranchPattern { value, reason } => {
                 write!(f, "invalid branch pattern {value:?}: {reason}")
             },
-            Self::InvalidWhenPaths { step, reason } => {
-                write!(f, "step {step:?} has invalid when.paths: {reason}")
+            Self::InvalidWhenPaths { job, reason } => {
+                write!(f, "{job} has invalid when.paths: {reason}")
             },
-            Self::InvalidWhenPath { step, value, reason } => {
-                write!(f, "step {step:?} has invalid when.paths pattern {value:?}: {reason}")
+            Self::InvalidWhenPath { job, value, reason } => {
+                write!(f, "{job} has invalid when.paths pattern {value:?}: {reason}")
+            },
+            Self::UnknownWhenOutputs { outputs, system } => write!(
+                f,
+                "nix.when names {}, but the flake has no such check or extra output for {system}",
+                outputs.join(", ")
+            ),
+            Self::InvalidWhenSchedule { step, reason } => {
+                write!(f, "step {step:?} has invalid when.schedule: {reason}")
+            },
+            Self::DuplicateWhenSchedule { step, schedule } => {
+                write!(f, "step {step:?} repeats {schedule:?} in when.schedule")
+            },
+            Self::UnknownWhenSchedule { step, schedule, declared } => {
+                write!(
+                    f,
+                    "step {step:?} names the schedule {schedule:?} in when.schedule, but \
+                     garimpo.toml has no [[triggers.schedules]] entry with that name"
+                )?;
+                if declared.is_empty() {
+                    return Ok(());
+                }
+                write!(f, ", only {}", declared.join(", "))
+            },
+            Self::UnreachableWhenSchedule { step, schedule, branch } => write!(
+                f,
+                "step {step:?} can never run on the schedule {schedule:?}, because when.branch \
+                 doesn't match its branch {branch:?}"
+            ),
+            Self::InvalidProjectConfig(message) => {
+                write!(f, "when.schedule needs a valid garimpo.toml: {message}")
             },
             Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
             Self::InvalidTimeout { step, secs, max_secs } => {
@@ -449,6 +495,11 @@ impl FlakeAttr {
     }
 
     #[must_use]
+    pub fn names_other_system(&self, system: crate::NixSystem) -> bool {
+        self.0.split('.').filter_map(crate::NixSystem::from_nix_str).any(|named| named != system)
+    }
+
+    #[must_use]
     pub fn names_output(&self, attr: &str, system: crate::NixSystem) -> bool {
         let expanded = self.expand_for_system(system);
         expanded == attr
@@ -571,8 +622,8 @@ pub struct PathFilter {
 }
 
 impl PathFilter {
-    pub fn parse(step: &str, raw: &[String]) -> Result<Self, ConfigError> {
-        let invalid = |reason| ConfigError::InvalidWhenPaths { step: step.to_owned(), reason };
+    pub fn parse(job: &str, raw: &[String]) -> Result<Self, ConfigError> {
+        let invalid = |reason| ConfigError::InvalidWhenPaths { job: job.to_owned(), reason };
         if raw.is_empty() || raw.len() > MAX_WHEN_PATHS {
             return Err(invalid("must list 1..=64 patterns"));
         }
@@ -584,7 +635,7 @@ impl PathFilter {
                 None => (entry.as_str(), &mut include),
             };
             let invalid_pattern = |reason| ConfigError::InvalidWhenPath {
-                step: step.to_owned(),
+                job: job.to_owned(),
                 value: entry.clone(),
                 reason,
             };
@@ -667,6 +718,7 @@ pub struct RunContext {
     pub event: TriggerEvent,
     pub ref_name: String,
     pub inputs: std::collections::BTreeMap<String, String>,
+    pub schedule: Option<String>,
 }
 
 impl RunContext {
@@ -675,7 +727,7 @@ impl RunContext {
         let ref_name = ref_name.into();
         let event =
             if ref_name.starts_with("refs/tags/") { TriggerEvent::Tag } else { TriggerEvent::Push };
-        Self { event, ref_name, inputs: std::collections::BTreeMap::new() }
+        Self { event, ref_name, inputs: std::collections::BTreeMap::new(), schedule: None }
     }
 
     #[must_use]
@@ -684,6 +736,7 @@ impl RunContext {
             event: TriggerEvent::PullRequest,
             ref_name: ref_name.into(),
             inputs: std::collections::BTreeMap::new(),
+            schedule: None,
         }
     }
 
@@ -692,7 +745,12 @@ impl RunContext {
         ref_name: impl Into<String>,
         inputs: std::collections::BTreeMap<String, String>,
     ) -> Self {
-        Self { event: TriggerEvent::WorkflowDispatch, ref_name: ref_name.into(), inputs }
+        Self {
+            event: TriggerEvent::WorkflowDispatch,
+            ref_name: ref_name.into(),
+            inputs,
+            schedule: None,
+        }
     }
 
     #[must_use]
@@ -707,6 +765,11 @@ impl RunContext {
             return None;
         }
         Some(&self.ref_name)
+    }
+
+    #[must_use]
+    pub fn is_push_to(&self, branch: &str) -> bool {
+        self.event == TriggerEvent::Push && self.branch_name() == Some(branch)
     }
 
     #[must_use]
@@ -876,15 +939,84 @@ pub struct StepCondition {
     pub event: Vec<TriggerEvent>,
     pub status: StepWhenStatus,
     pub paths: Option<PathFilter>,
+    pub schedule: Vec<String>,
+}
+
+fn event_matches(events: &[TriggerEvent], context: &RunContext) -> bool {
+    events.is_empty() || events.contains(&context.event)
+}
+
+fn branch_matches(branches: &[BranchPattern], context: &RunContext) -> bool {
+    branches.is_empty() || branches.iter().any(|pattern| pattern.matches(&context.ref_name))
 }
 
 impl StepCondition {
     #[must_use]
     pub fn matches(&self, context: &RunContext) -> bool {
-        let event_ok = self.event.is_empty() || self.event.contains(&context.event);
-        let branch_ok =
-            self.branch.is_empty() || self.branch.iter().any(|p| p.matches(&context.ref_name));
-        event_ok && branch_ok
+        event_matches(&self.event, context)
+            && branch_matches(&self.branch, context)
+            && self.matches_schedule(context)
+    }
+
+    fn matches_schedule(&self, context: &RunContext) -> bool {
+        if context.event != TriggerEvent::Schedule || self.schedule.is_empty() {
+            return true;
+        }
+        context.schedule.as_ref().is_some_and(|name| self.schedule.contains(name))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputSkip {
+    Event,
+    Branch,
+    Paths,
+}
+
+impl OutputSkip {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Event => "event",
+            Self::Branch => "branch",
+            Self::Paths => "paths",
+        }
+    }
+}
+
+impl std::fmt::Display for OutputSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Event => "the run's event does not match when.event",
+            Self::Branch => "the run's branch does not match when.branch",
+            Self::Paths => "no changed file matches when.paths",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputCondition {
+    pub branch: Vec<BranchPattern>,
+    pub event: Vec<TriggerEvent>,
+    pub paths: Option<PathFilter>,
+}
+
+impl OutputCondition {
+    #[must_use]
+    pub fn skip(
+        &self,
+        context: &RunContext,
+        changed_files: &crate::changed_files::ChangedFiles,
+    ) -> Option<OutputSkip> {
+        if !event_matches(&self.event, context) {
+            Some(OutputSkip::Event)
+        } else if !branch_matches(&self.branch, context) {
+            Some(OutputSkip::Branch)
+        } else if self.paths.as_ref().is_some_and(|filter| !changed_files.select(filter)) {
+            Some(OutputSkip::Paths)
+        } else {
+            None
+        }
     }
 }
 
@@ -892,6 +1024,52 @@ impl StepCondition {
 pub enum CommandSpec {
     Shell(String),
     Argv { program: String, args: Vec<String> },
+}
+
+pub const PREPARE_ENV_KEY: &str = "GARIMPO_PREPARE";
+const NOT_IN_A_PREPARE_COMMAND: [char; 10] = ['"', '\'', '\\', '$', '`', '|', '&', ';', '<', '>'];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareCommand {
+    program: String,
+    args: Vec<String>,
+}
+
+impl std::fmt::Display for PrepareCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.program)?;
+        self.args.iter().try_for_each(|arg| write!(f, " {arg}"))
+    }
+}
+
+impl PrepareCommand {
+    fn parse(step: &StepName, raw: &str, secrets: &[SecretName]) -> Result<Self, ConfigError> {
+        let invalid =
+            |reason| ConfigError::InvalidPrepare { step: step.as_str().to_owned(), reason };
+        if secrets.is_empty() {
+            return Err(invalid("only a step with secrets runs on a worker that can prepare it"));
+        }
+        if raw.contains(NOT_IN_A_PREPARE_COMMAND) {
+            return Err(invalid(
+                "it is split at spaces and runs without a shell, so it can't have quotes, \\, $, \
+                 `, |, &, ;, < or >",
+            ));
+        }
+        let mut words = raw.split_ascii_whitespace().map(str::to_owned);
+        let Some(program) = words.next() else {
+            return Err(invalid("it must name a program"));
+        };
+        let args: Vec<String> = words.collect();
+        if args.len() >= crate::options::COMMAND_ARGS_MAX {
+            return Err(invalid("it must have at most 64 words"));
+        }
+        if program.contains(char::is_control)
+            || args.iter().any(|arg| arg.contains(char::is_control))
+        {
+            return Err(invalid("it must not contain control characters"));
+        }
+        Ok(Self { program, args })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -974,6 +1152,7 @@ pub struct NixConfig {
     pub rebuild_outputs: Vec<FlakeAttr>,
     pub timeout_secs: std::collections::BTreeMap<FlakeAttr, JobTimeout>,
     pub deploy_gate_exempt: std::collections::BTreeMap<FlakeAttr, ExemptReason>,
+    pub when: std::collections::BTreeMap<FlakeAttr, OutputCondition>,
     pub eval_workers: Option<std::num::NonZeroU16>,
     pub max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -987,6 +1166,7 @@ impl Default for NixConfig {
             rebuild_outputs: Vec::new(),
             timeout_secs: std::collections::BTreeMap::new(),
             deploy_gate_exempt: std::collections::BTreeMap::new(),
+            when: std::collections::BTreeMap::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         }
@@ -1016,6 +1196,11 @@ impl NixConfig {
         system: crate::NixSystem,
     ) -> Option<&ExemptReason> {
         most_specific(&self.deploy_gate_exempt, attr, system)
+    }
+
+    #[must_use]
+    pub fn condition_for(&self, attr: &str, system: crate::NixSystem) -> Option<&OutputCondition> {
+        most_specific(&self.when, attr, system)
     }
 }
 
@@ -1308,6 +1493,7 @@ pub struct StepConfig {
     pub deploy_gate_exempt: Option<ExemptReason>,
     pub env: std::collections::BTreeMap<EnvKey, String>,
     pub secrets: Vec<SecretName>,
+    pub prepare: Option<PrepareCommand>,
     pub action: StepAction,
     pub sandbox: SandboxMode,
     pub junit_reports: Vec<JunitReportPattern>,
@@ -1317,6 +1503,21 @@ pub struct StepConfig {
 }
 
 impl StepConfig {
+    #[must_use]
+    pub(crate) fn preparing(&self) -> Option<Self> {
+        let PrepareCommand { program, args } = self.prepare.clone()?;
+        Some(Self {
+            action: StepAction::Command(CommandSpec::Argv { program, args }),
+            secrets: Vec::new(),
+            prepare: None,
+            junit_reports: Vec::new(),
+            artifacts: Vec::new(),
+            download_artifacts: Vec::new(),
+            cache: Vec::new(),
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn matches_context(&self, context: &RunContext) -> bool {
         self.when.matches(context)
             && (self.when.status != StepWhenStatus::OnFailure || !self.needs.is_empty())
@@ -1441,6 +1642,58 @@ impl CiConfig {
         }
 
         Ok(ConfigLoadOutcome::NoConfig)
+    }
+
+    pub(crate) fn check_schedules(&self, repo_dir: &std::path::Path) -> Result<(), ConfigError> {
+        if self.steps.iter().all(|step| step.when.schedule.is_empty()) {
+            return Ok(());
+        }
+        let project = crate::mutation_diff::load_project_config(repo_dir)
+            .map_err(ConfigError::InvalidProjectConfig)?;
+        self.check_schedules_against(project.as_ref())
+    }
+
+    fn check_schedules_against(
+        &self,
+        project: Option<&project_config::ProjectConfig>,
+    ) -> Result<(), ConfigError> {
+        let schedules: std::collections::BTreeMap<&str, &str> = project
+            .iter()
+            .flat_map(|config| {
+                let default_branch = config.project().default_branch();
+                config.triggers().schedules().iter().filter_map(move |schedule| {
+                    Some((schedule.name()?, schedule.branch().unwrap_or(default_branch)))
+                })
+            })
+            .collect();
+        for step in &self.steps {
+            for name in &step.when.schedule {
+                let Some(&branch) = schedules.get(name.as_str()) else {
+                    return Err(ConfigError::UnknownWhenSchedule {
+                        step: step.name.as_str().to_owned(),
+                        schedule: name.clone(),
+                        declared: schedules
+                            .keys()
+                            .map(|declared| format!("{declared:?}"))
+                            .collect(),
+                    });
+                };
+                let context = RunContext {
+                    event: TriggerEvent::Schedule,
+                    ref_name: format!("refs/heads/{branch}"),
+                    inputs: std::collections::BTreeMap::new(),
+                    schedule: Some(name.clone()),
+                };
+                if !step.when.matches(&context) {
+                    return Err(ConfigError::UnreachableWhenSchedule {
+                        step: step.name.as_str().to_owned(),
+                        schedule: name.clone(),
+                        branch: branch.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn topological_order(&self) -> Result<Vec<usize>, ConfigError> {
@@ -1646,6 +1899,10 @@ impl CiConfig {
     }
 }
 
+fn parse_branches(raw: &[String]) -> Result<Vec<BranchPattern>, ConfigError> {
+    raw.iter().map(|pattern| BranchPattern::parse(pattern)).collect()
+}
+
 fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
     if let Some(workers) = raw.eval_workers
         && workers.get() > crate::nix::MAX_EVAL_WORKERS
@@ -1708,6 +1965,24 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         deploy_gate_exempt.insert(FlakeAttr::parse(&attr)?, reason);
     }
 
+    if raw.when.len() > MAX_NIX_CONDITIONS {
+        return Err(ConfigError::TooManyNixConditions {
+            count: raw.when.len(),
+            max: MAX_NIX_CONDITIONS,
+        });
+    }
+    let mut when = std::collections::BTreeMap::new();
+    for (attr, condition) in raw.when {
+        let RawOutputCondition { branch, event, paths } = condition;
+        let output = FlakeAttr::parse(&attr)?;
+        let paths = match paths {
+            Some(paths) => Some(PathFilter::parse(&format!("nix output {attr:?}"), &paths)?),
+            None => None,
+        };
+        let condition = OutputCondition { branch: parse_branches(&branch)?, event, paths };
+        when.insert(output, condition);
+    }
+
     Ok(NixConfig {
         enabled: raw.enabled,
         systems,
@@ -1715,6 +1990,7 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         rebuild_outputs,
         timeout_secs,
         deploy_gate_exempt,
+        when,
         eval_workers: raw.eval_workers,
         max_memory_size_mib: raw.max_memory_size_mib,
     })
@@ -1964,6 +2240,36 @@ fn expand_raw_step(
     Ok(ExpandedRawStep { group, steps })
 }
 
+fn parse_when_schedule(
+    step: &str,
+    event: Vec<TriggerEvent>,
+    schedule: Option<Vec<String>>,
+) -> Result<(Vec<TriggerEvent>, Vec<String>), ConfigError> {
+    let Some(schedule) = schedule else {
+        return Ok((event, Vec::new()));
+    };
+    let invalid = |reason| ConfigError::InvalidWhenSchedule { step: step.to_owned(), reason };
+    if schedule.is_empty() || schedule.len() > project_config::TRIGGER_SCHEDULES_MAX {
+        return Err(invalid("must list 1..=16 schedule names"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in &schedule {
+        if !seen.insert(name.as_str()) {
+            return Err(ConfigError::DuplicateWhenSchedule {
+                step: step.to_owned(),
+                schedule: name.clone(),
+            });
+        }
+    }
+    if event.is_empty() {
+        return Ok((vec![TriggerEvent::Schedule], schedule));
+    }
+    if !event.contains(&TriggerEvent::Schedule) {
+        return Err(invalid("needs \"schedule\" in when.event, or no when.event"));
+    }
+    Ok((event, schedule))
+}
+
 fn parse_step_config(
     raw: RawStepConfig,
     group: Option<StepName>,
@@ -1988,15 +2294,16 @@ fn parse_step_config(
 
     let when = match raw.when {
         Some(raw_when) => {
-            let mut branch = Vec::with_capacity(raw_when.branch.len());
-            for pattern in raw_when.branch {
-                branch.push(BranchPattern::parse(&pattern)?);
-            }
+            let branch = parse_branches(&raw_when.branch)?;
             let paths = match raw_when.paths {
-                Some(paths) => Some(PathFilter::parse(name.as_str(), &paths)?),
+                Some(paths) => {
+                    Some(PathFilter::parse(&format!("step {:?}", name.as_str()), &paths)?)
+                },
                 None => None,
             };
-            StepCondition { branch, event: raw_when.event, status: raw_when.status, paths }
+            let (event, schedule) =
+                parse_when_schedule(name.as_str(), raw_when.event, raw_when.schedule)?;
+            StepCondition { branch, event, status: raw_when.status, paths, schedule }
         },
         None => StepCondition::default(),
     };
@@ -2075,6 +2382,12 @@ fn parse_step_config(
         secrets.push(secret);
     }
 
+    let prepare = env
+        .iter()
+        .find(|(key, _)| key.as_str() == PREPARE_ENV_KEY)
+        .map(|(_, command)| PrepareCommand::parse(&name, command, &secrets))
+        .transpose()?;
+
     let deploy_gate_exempt = match raw.deploy_gate_exempt {
         Some(reason) => Some(ExemptReason::parse(name.as_str(), &reason)?),
         None => None,
@@ -2124,6 +2437,7 @@ fn parse_step_config(
         deploy_gate_exempt,
         env,
         secrets,
+        prepare,
         action,
         sandbox,
         junit_reports,
@@ -2556,6 +2870,8 @@ struct RawNixConfig {
     timeout_secs: std::collections::BTreeMap<String, u32>,
     #[serde(default)]
     deploy_gate_exempt: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    when: std::collections::BTreeMap<String, RawOutputCondition>,
     eval_workers: Option<std::num::NonZeroU16>,
     max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -2623,9 +2939,10 @@ impl RawStepConfig {
 
         let mut templates = Vec::new();
         templates.extend(needs);
-        if let Some(RawStepCondition { branch, event: _, status: _, paths }) = when {
+        if let Some(RawStepCondition { branch, event: _, status: _, paths, schedule }) = when {
             templates.extend(branch);
             templates.extend(paths.iter_mut().flatten());
+            templates.extend(schedule.iter_mut().flatten());
         }
         templates.extend(arch);
         templates.extend(labels);
@@ -2819,6 +3136,17 @@ struct RawStepCondition {
     event: Vec<TriggerEvent>,
     #[serde(default)]
     status: StepWhenStatus,
+    paths: Option<Vec<String>>,
+    schedule: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOutputCondition {
+    #[serde(default)]
+    branch: Vec<String>,
+    #[serde(default)]
+    event: Vec<TriggerEvent>,
     paths: Option<Vec<String>>,
 }
 
@@ -3190,6 +3518,61 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
             crate::config::CiConfig::parse_toml(reserved),
             Err(crate::config::ConfigError::InvalidEnvKey { .. })
         ));
+    }
+
+    #[test]
+    fn a_step_with_secrets_can_name_a_prepare_command_that_runs_without_a_shell() {
+        let parse = |secrets: &str, prepare: &str| {
+            crate::config::CiConfig::parse_toml(&format!(
+                r#"
+[[steps]]
+name = "deploy"
+command = ["nix", "run", ".#deploy"]
+secrets = {secrets}
+artifacts = ["report.txt"]
+junit_reports = ["junit.xml"]
+sandbox = {{ mode = 'container', image = 'alpine:3' }}
+timeout_secs = 90
+env = {{ TARGET = "homelab", GARIMPO_PREPARE = {prepare} }}
+"#
+            ))
+        };
+        let config = parse(r#"["TOKEN"]"#, "'  nix build   --no-link .#deploy '").unwrap();
+        let step = &config.steps[0];
+        let preparing = step.preparing().unwrap();
+        assert_eq!(
+            preparing.action,
+            crate::config::StepAction::Command(crate::config::CommandSpec::Argv {
+                program: "nix".to_owned(),
+                args: ["build", "--no-link", ".#deploy"].map(str::to_owned).to_vec(),
+            })
+        );
+        assert_eq!(step.prepare.as_ref().unwrap().to_string(), "nix build --no-link .#deploy");
+        assert_eq!(preparing.secrets, Vec::new());
+        assert_eq!(preparing.artifacts, Vec::new());
+        assert_eq!(preparing.junit_reports, Vec::new());
+        assert_eq!(
+            (&preparing.env, &preparing.sandbox, preparing.timeout),
+            (&step.env, &step.sandbox, step.timeout)
+        );
+
+        let long = format!("'nix{}'", " build".repeat(crate::options::COMMAND_ARGS_MAX));
+        for (secrets, prepare, reason) in [
+            ("[]", "'nix build'", "only a step with secrets"),
+            (r#"["TOKEN"]"#, "'  '", "must name a program"),
+            (r#"["TOKEN"]"#, "'nix build && nix run'", "without a shell"),
+            (r#"["TOKEN"]"#, "'nix build $TARGET'", "without a shell"),
+            (r#"["TOKEN"]"#, r#""nix build '.#a b'""#, "without a shell"),
+            (r#"["TOKEN"]"#, r#""nix \u0007build""#, "control characters"),
+            (r#"["TOKEN"]"#, &long, "at most 64 words"),
+        ] {
+            let error = parse(secrets, prepare).unwrap_err();
+            assert!(
+                matches!(error, crate::config::ConfigError::InvalidPrepare { .. }),
+                "{prepare}: {error}"
+            );
+            assert!(error.to_string().contains(reason), "{prepare}: {error}");
+        }
     }
 
     #[test]
@@ -4266,6 +4649,227 @@ channel = ["stable", "beta"]
     }
 
     #[test]
+    fn parses_nix_when_and_rejects_what_a_check_cannot_use() {
+        let parse = |condition: &str| {
+            crate::config::CiConfig::parse_toml(&format!(
+                "[nix.when.\"checks.{{system}}.boot\"]\n{condition}\n"
+            ))
+        };
+        let config =
+            parse("event = [\"push\"]\nbranch = [\"main\"]\npaths = [\"nix/**\"]").unwrap();
+        let system = crate::NixSystem::X86_64Linux;
+        let condition = config.nix.condition_for("checks.x86_64-linux.boot", system).unwrap();
+        assert_eq!(condition.event, [crate::config::TriggerEvent::Push]);
+        assert_eq!(condition.branch, [crate::config::BranchPattern::parse("main").unwrap()]);
+        assert!(condition.paths.as_ref().unwrap().matches_any(&["nix/a.nix".to_owned()]));
+        assert_eq!(config.nix.condition_for("checks.x86_64-linux.lint", system), None);
+
+        for (condition, message) in [
+            ("status = \"always\"", "unknown field `status`"),
+            ("schedule = [\"weekly\"]", "unknown field `schedule`"),
+            ("event = [\"merge\"]", "unknown variant `merge`"),
+            ("branch = [\"refs/pull/1/head\"]", "invalid branch pattern"),
+            (
+                "paths = []",
+                "nix output \"checks.{system}.boot\" has invalid when.paths: must list 1..=64",
+            ),
+            ("paths = [\"nix/\"]", "has invalid when.paths pattern \"nix/\""),
+        ] {
+            let error = parse(condition).unwrap_err().to_string();
+            assert!(error.contains(message), "{condition}: {error}");
+        }
+        let max = crate::config::MAX_NIX_CONDITIONS;
+        for (count, accepted) in [(max, true), (max + 1, false)] {
+            let conditions: Vec<String> = (0..count)
+                .map(|index| format!("[nix.when.output-{index}]\nevent = [\"push\"]\n"))
+                .collect();
+            let parsed = crate::config::CiConfig::parse_toml(&conditions.concat());
+            assert_eq!(parsed.is_ok(), accepted, "{count}");
+        }
+    }
+
+    fn scheduled(name: Option<&str>) -> crate::config::RunContext {
+        crate::config::RunContext {
+            event: crate::config::TriggerEvent::Schedule,
+            ref_name: "refs/heads/main".to_owned(),
+            inputs: std::collections::BTreeMap::new(),
+            schedule: name.map(str::to_owned),
+        }
+    }
+
+    fn step_when(when: &str) -> Result<crate::config::CiConfig, crate::config::ConfigError> {
+        crate::config::CiConfig::parse_toml(&format!(
+            "[[steps]]\nname = \"checks\"\ncommand = \"true\"\n{when}\n"
+        ))
+    }
+
+    #[test]
+    fn a_step_runs_only_for_the_schedules_it_names() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "weekly"
+command = "true"
+when.schedule = ["weekly-checks"]
+
+[[steps]]
+name = "nightly"
+command = "true"
+when.schedule = ["batch-images"]
+
+[[steps]]
+name = "nightly-and-push"
+command = "true"
+when.event = ["push", "schedule"]
+when.schedule = ["batch-images"]
+
+[[steps]]
+name = "every-schedule"
+command = "true"
+when.event = ["schedule"]
+
+[[steps]]
+name = "always"
+command = "true"
+"#,
+        )
+        .unwrap();
+        for (context, expected) in [
+            (scheduled(Some("weekly-checks")), vec!["always", "every-schedule", "weekly"]),
+            (
+                scheduled(Some("batch-images")),
+                vec!["always", "every-schedule", "nightly", "nightly-and-push"],
+            ),
+            (scheduled(Some("another")), vec!["always", "every-schedule"]),
+            (scheduled(None), vec!["always", "every-schedule"]),
+            (
+                crate::config::RunContext::push("refs/heads/main"),
+                vec!["always", "nightly-and-push"],
+            ),
+            (crate::config::RunContext::pull_request("refs/pull/7/head"), vec!["always"]),
+        ] {
+            let matching: Vec<&str> =
+                config.matching_steps(&context).iter().map(|step| step.name.as_str()).collect();
+            assert_eq!(matching, expected, "{context:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_schedule_filter_that_can_never_match() {
+        for when in
+            ["when.schedule = []", "when = { event = [\"push\"], schedule = [\"nightly\"] }"]
+        {
+            assert!(
+                matches!(
+                    step_when(when),
+                    Err(crate::config::ConfigError::InvalidWhenSchedule { .. })
+                ),
+                "{when}"
+            );
+        }
+        assert!(matches!(
+            step_when("when.schedule = [\"nightly\", \"nightly\"]"),
+            Err(crate::config::ConfigError::DuplicateWhenSchedule { .. })
+        ));
+        let names: Vec<String> = (0..=project_config::TRIGGER_SCHEDULES_MAX)
+            .map(|index| format!("\"schedule-{index}\""))
+            .collect();
+        assert!(matches!(
+            step_when(&format!("when.schedule = [{}]", names.join(", "))),
+            Err(crate::config::ConfigError::InvalidWhenSchedule { .. })
+        ));
+    }
+
+    #[test]
+    fn a_schedule_filter_needs_the_schedule_in_garimpo_toml() {
+        let repo = crate::nix::TempDirGuard::create("garimpo-when-schedule").unwrap();
+        let check = |when: &str| step_when(when).unwrap().check_schedules(repo.path());
+
+        let error = check("when.schedule = [\"nightly\"]").unwrap_err();
+        assert!(error.to_string().contains("garimpo.toml has no"), "{error}");
+        assert_eq!(check("when.event = [\"schedule\"]"), Ok(()));
+
+        std::fs::write(repo.path().join("garimpo.toml"), "not a manifest").unwrap();
+        assert!(matches!(
+            check("when.schedule = [\"nightly\"]"),
+            Err(crate::config::ConfigError::InvalidProjectConfig(_))
+        ));
+        assert_eq!(check("when.event = [\"schedule\"]"), Ok(()));
+
+        std::fs::write(
+            repo.path().join("garimpo.toml"),
+            r#"
+[project]
+slug = "demo"
+repo_url = "https://github.com/example/demo"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "nightly"
+cron = "0 1 * * *"
+
+[[triggers.schedules]]
+name = "release-audit"
+cron = "0 6 * * 1"
+branch = "release/1.0"
+
+[[triggers.schedules]]
+cron = "0 12 * * *"
+
+[[fuzz_targets]]
+name = "parser"
+image = "ghcr.io/example/demo-fuzz:main"
+binary = "/targets/parser"
+default_duration_seconds = 60
+cpu_millicores = 500
+memory_mib = 256
+"#,
+        )
+        .unwrap();
+        for when in [
+            "when.schedule = [\"nightly\", \"release-audit\"]",
+            "when = { schedule = [\"release-audit\"], branch = [\"release/*\"] }",
+        ] {
+            assert_eq!(check(when), Ok(()), "{when}");
+        }
+        assert_eq!(
+            check("when.schedule = [\"nigthly\"]"),
+            Err(crate::config::ConfigError::UnknownWhenSchedule {
+                step: "checks".to_owned(),
+                schedule: "nigthly".to_owned(),
+                declared: vec!["\"nightly\"".to_owned(), "\"release-audit\"".to_owned()],
+            })
+        );
+        assert_eq!(
+            check("when = { schedule = [\"release-audit\"], branch = [\"main\"] }"),
+            Err(crate::config::ConfigError::UnreachableWhenSchedule {
+                step: "checks".to_owned(),
+                schedule: "release-audit".to_owned(),
+                branch: "release/1.0".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn interpolates_matrix_when_schedule() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "audit"
+command = "true"
+when.schedule = ["{matrix.pace}"]
+[steps.matrix]
+pace = ["nightly", "weekly"]
+"#,
+        )
+        .unwrap();
+        let context = scheduled(Some("weekly"));
+        let matching: Vec<&str> =
+            config.matching_steps(&context).iter().map(|step| step.name.as_str()).collect();
+        assert_eq!(matching, ["audit/weekly"]);
+    }
+
+    #[test]
     fn interpolates_matrix_when_paths() {
         let config = crate::config::CiConfig::parse_toml(
             r#"
@@ -4402,6 +5006,7 @@ key = "cargo-os}""#,
             "GARIMPO_SHA",
             "GARIMPO_REF",
             "GARIMPO_REF_NAME",
+            "GARIMPO_SCHEDULE",
             "GARIMPO_EVENT",
             "GARIMPO_PR_NUMBER",
             "GARIMPO_RUN_ID",

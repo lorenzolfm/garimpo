@@ -1,13 +1,14 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
-import { workerArchLabel } from "$lib/labels";
+import { runStateLabel, workerArchLabel } from "$lib/labels";
 import {
   formatExactCores,
   workerStatusTone,
   type WorkerBatchLaneView,
   type WorkerStatusName,
 } from "$lib/machines";
+import { stateTone } from "$lib/runs";
 import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
@@ -50,7 +51,6 @@ export const MUTATION_SHARD_COUNT_MAX = 31;
 export const MUTATION_SHARD_COUNT_DEFAULT = 7;
 export const MUTATION_SHARD_PRESETS = [1, 4, 7, 14] as const;
 export const DURATION_PRESETS_MINUTES = [60, 120, 240, 480] as const;
-export const HOUR_MARKS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] as const;
 export const CALENDAR_HOURS = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
 ] as const;
@@ -177,6 +177,11 @@ export interface ScheduleView {
   lastRun: ScheduleLastRunView | null;
 }
 
+export interface CiScheduleLastRunView {
+  runId: string;
+  scheduledAt: string;
+}
+
 export interface CiScheduleView {
   publicId: string;
   projectPublicId: string;
@@ -188,6 +193,7 @@ export interface CiScheduleView {
   timeZone: string;
   nextRunAt: string | null;
   lastFiredAt: string | null;
+  lastRun: CiScheduleLastRunView | null;
   readiness: CiScheduleReadiness;
   createdAt: string | null;
   updatedAt: string | null;
@@ -222,14 +228,196 @@ export function ciScheduleReadinessTone(readiness: CiScheduleReadiness): StatusT
   }
 }
 
-export function filterCiSchedulesByProject(
-  schedules: readonly CiScheduleView[],
+export function filterCiSchedulesByProject<T extends { projectSlug: string }>(
+  schedules: readonly T[],
   projectSlug: string | null,
-): CiScheduleView[] {
+): T[] {
   if (!projectSlug) {
     return [...schedules];
   }
   return schedules.filter((schedule) => schedule.projectSlug === projectSlug);
+}
+
+export type CiScheduleSkipReason = Exclude<CiScheduleReadiness, "ready">;
+
+export type CiScheduleOutcomeView =
+  | { kind: "upcoming" }
+  | { kind: "started"; runId: string; state: RunStateName }
+  | { kind: "skipped"; reason: CiScheduleSkipReason }
+  | { kind: "missed" };
+
+export interface CiScheduleOccurrenceView {
+  scheduledAt: string;
+  outcome: CiScheduleOutcomeView;
+}
+
+export interface CiScheduleRunCounts {
+  upcoming: number;
+  started: number;
+  skipped: number;
+  missed: number;
+}
+
+export interface CiScheduleHourView extends CiScheduleRunCounts {
+  startsAt: string;
+}
+
+export interface CiScheduleRunsView {
+  schedulePublicId: string | null;
+  projectPublicId: string;
+  projectSlug: string;
+  name: string | null;
+  cronExpression: string;
+  branch: string;
+  timeZone: string;
+  runs:
+    | { kind: "each"; occurrences: CiScheduleOccurrenceView[] }
+    | { kind: "hourly"; hours: CiScheduleHourView[] };
+}
+
+interface CiCalendarEntryBase {
+  key: string;
+  label: string;
+  projectSlug: string;
+  cronExpression: string;
+  timeZone: string;
+  readiness: CiScheduleReadiness;
+}
+
+export interface CiCalendarRun extends CiCalendarEntryBase {
+  kind: "run";
+  minuteOfDay: number;
+  scheduledAt: string;
+  outcome: CiScheduleOutcomeView;
+}
+
+export interface CiCalendarFrequentRuns extends CiCalendarEntryBase {
+  kind: "frequent";
+  counts: CiScheduleRunCounts;
+}
+
+export type CiCalendarEntry = CiCalendarRun | CiCalendarFrequentRuns;
+
+function compareCiCalendarEntries(a: CiCalendarEntry, b: CiCalendarEntry): number {
+  if (a.kind === "run" && b.kind === "run") {
+    return Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) || a.key.localeCompare(b.key);
+  }
+  if (a.kind === b.kind) {
+    return a.key.localeCompare(b.key);
+  }
+  return a.kind === "run" ? -1 : 1;
+}
+
+export function groupCiScheduleRunsByDay(
+  schedules: readonly CiScheduleRunsView[],
+  readinessByPublicId: ReadonlyMap<string, CiScheduleReadiness>,
+  weekStartDateKey: string,
+  timeZone: string,
+): Record<string, CiCalendarEntry[]> {
+  const byDay: Record<string, CiCalendarEntry[]> = {};
+  for (const dateKey of weekDateKeys(weekStartDateKey)) {
+    byDay[dateKey] = [];
+  }
+  for (const schedule of schedules) {
+    const { projectSlug, cronExpression, branch } = schedule;
+    const base = {
+      label: schedule.name ?? cronExpression,
+      projectSlug,
+      cronExpression,
+      timeZone: schedule.timeZone,
+      readiness: readinessByPublicId.get(schedule.schedulePublicId ?? "") ?? "ready",
+    };
+    const scheduleKey = [projectSlug, cronExpression, branch, schedule.timeZone].join("|");
+    if (schedule.runs.kind === "each") {
+      for (const { scheduledAt, outcome } of schedule.runs.occurrences) {
+        const { dateKey, minuteOfDay } = getTimeZoneDateParts(new Date(scheduledAt), timeZone);
+        byDay[dateKey]?.push({
+          ...base,
+          kind: "run",
+          key: `${scheduleKey}|${scheduledAt}`,
+          minuteOfDay,
+          scheduledAt,
+          outcome,
+        });
+      }
+      continue;
+    }
+    const countsByDay = new Map<string, CiScheduleRunCounts>();
+    for (const hour of schedule.runs.hours) {
+      const dateKey = localDateKey(new Date(hour.startsAt), timeZone);
+      const counts = countsByDay.get(dateKey) ?? { upcoming: 0, started: 0, skipped: 0, missed: 0 };
+      counts.upcoming += hour.upcoming;
+      counts.started += hour.started;
+      counts.skipped += hour.skipped;
+      counts.missed += hour.missed;
+      countsByDay.set(dateKey, counts);
+    }
+    for (const [dateKey, counts] of countsByDay) {
+      byDay[dateKey]?.push({ ...base, kind: "frequent", key: scheduleKey, counts });
+    }
+  }
+  for (const entries of Object.values(byDay)) {
+    entries.sort(compareCiCalendarEntries);
+  }
+  return byDay;
+}
+
+export interface CiCalendarStatus {
+  label: string;
+  tone: StatusTone | "missed";
+}
+
+export function ciCalendarFrequentStatus(
+  counts: CiScheduleRunCounts,
+  readiness: CiScheduleReadiness,
+): CiCalendarStatus {
+  const isBlocked = readiness !== "ready" && counts.upcoming > 0;
+  const upcomingLabel = isBlocked
+    ? `won't run: ${ciScheduleReadinessLabel(readiness).toLowerCase()}`
+    : "upcoming";
+  const parts: Array<[number, string]> = [
+    [counts.started, "started"],
+    [counts.skipped, "skipped"],
+    [counts.missed, "missed"],
+    [counts.upcoming, upcomingLabel],
+  ];
+  const label = parts
+    .filter(([count]) => count > 0)
+    .map(([count, name]) => `${count} ${name}`)
+    .join(" · ");
+  if (counts.missed > 0) {
+    return { label, tone: "missed" };
+  }
+  if (isBlocked) {
+    return { label, tone: ciScheduleReadinessTone(readiness) };
+  }
+  return { label, tone: counts.skipped > 0 ? "warning" : "neutral" };
+}
+
+export function ciCalendarRunStatus(
+  outcome: CiScheduleOutcomeView,
+  readiness: CiScheduleReadiness,
+): CiCalendarStatus {
+  switch (outcome.kind) {
+    case "upcoming":
+      return readiness === "ready"
+        ? { label: "Upcoming", tone: "neutral" }
+        : {
+            label: `Won't run: ${ciScheduleReadinessLabel(readiness).toLowerCase()}`,
+            tone: ciScheduleReadinessTone(readiness),
+          };
+    case "started":
+      return { label: runStateLabel(outcome.state), tone: stateTone(outcome.state) };
+    case "skipped":
+      return {
+        label: `Skipped: ${ciScheduleReadinessLabel(outcome.reason).toLowerCase()}`,
+        tone: "warning",
+      };
+    case "missed":
+      return { label: "Missed", tone: "missed" };
+    default:
+      return assertNever(outcome);
+  }
 }
 
 export interface SlotView {
@@ -489,58 +677,58 @@ export function slotDisplayState(
 
 export interface SlotStateVisual {
   label: string;
+  tone: StatusTone;
   blockClass: string;
-  badgeClass: string;
   dotClass: string;
 }
 
 export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
   booked: {
     label: "booked",
+    tone: "warning",
     blockClass:
       "border-status-warning-border bg-status-warning-bg text-status-warning-text " +
       "hover:border-status-warning-dot/70",
-    badgeClass: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
     dotClass: "bg-status-warning-dot",
   },
   running: {
     label: "running",
+    tone: "info",
     blockClass:
       "border-status-info-border bg-status-info-bg text-status-info-text " +
       "hover:border-status-info-dot/75",
-    badgeClass: "border-status-info-border bg-status-info-bg text-status-info-text",
     dotClass: "bg-status-info-dot",
   },
   done: {
     label: "done",
+    tone: "ok",
     blockClass:
       "border-status-ok-border bg-status-ok-bg text-status-ok-text " +
       "hover:border-status-ok-dot/70",
-    badgeClass: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
     dotClass: "bg-status-ok-dot",
   },
   crashed: {
     label: "crashed",
+    tone: "error",
     blockClass:
       "border-status-error-border bg-status-error-bg text-status-error-text " +
       "hover:border-status-error-dot/75",
-    badgeClass: "border-status-error-border bg-status-error-bg text-status-error-text",
     dotClass: "bg-status-error-dot",
   },
   missed: {
     label: "missed",
+    tone: "warning",
     blockClass:
       "border-status-missed-border bg-status-missed-bg text-status-missed-text " +
       "hover:border-status-missed-dot/70",
-    badgeClass: "border-status-missed-border bg-status-missed-bg text-status-missed-text",
     dotClass: "bg-status-missed-dot",
   },
   cancelled: {
     label: "cancelled",
+    tone: "neutral",
     blockClass:
       "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text " +
       "hover:border-border-strong",
-    badgeClass: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
     dotClass: "bg-status-neutral-dot",
   },
 };
@@ -1569,7 +1757,7 @@ export function nextGridCell(
   hourIndex: number,
   key: string,
   dayCount = 7,
-  hourCount = CALENDAR_HOURS.length,
+  hourCount: number = CALENDAR_HOURS.length,
 ): GridCellCoords | null {
   if (
     !Number.isInteger(dayCount) ||

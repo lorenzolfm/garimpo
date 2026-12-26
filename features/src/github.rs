@@ -339,6 +339,7 @@ impl CheckRunStage {
 pub enum CheckRunTarget {
     Job(database::types::JobId),
     Run(database::types::RunId),
+    MachineMinutes(database::types::RunId),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -347,8 +348,12 @@ struct ReportCheckRunWire {
     job_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_minutes_run_id: Option<i64>,
     stage: CheckRunStage,
 }
+
+pub const MACHINE_MINUTES_RUN_FIELD: &str = "machine_minutes_run_id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportCheckRun {
@@ -365,6 +370,11 @@ impl ReportCheckRun {
     #[must_use]
     pub const fn for_run(run_id: database::types::RunId, stage: CheckRunStage) -> Self {
         Self { target: CheckRunTarget::Run(run_id), stage }
+    }
+
+    #[must_use]
+    pub const fn machine_minutes(run_id: database::types::RunId) -> Self {
+        Self { target: CheckRunTarget::MachineMinutes(run_id), stage: CheckRunStage::Completed }
     }
 
     #[must_use]
@@ -410,14 +420,17 @@ impl ReportCheckRun {
 
 impl serde::Serialize for ReportCheckRun {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = match self.target {
-            CheckRunTarget::Job(job_id) => {
-                ReportCheckRunWire { job_id: Some(*job_id), run_id: None, stage: self.stage }
-            },
-            CheckRunTarget::Run(run_id) => {
-                ReportCheckRunWire { job_id: None, run_id: Some(*run_id), stage: self.stage }
-            },
+        let mut wire = ReportCheckRunWire {
+            job_id: None,
+            run_id: None,
+            machine_minutes_run_id: None,
+            stage: self.stage,
         };
+        match self.target {
+            CheckRunTarget::Job(job_id) => wire.job_id = Some(*job_id),
+            CheckRunTarget::Run(run_id) => wire.run_id = Some(*run_id),
+            CheckRunTarget::MachineMinutes(run_id) => wire.machine_minutes_run_id = Some(*run_id),
+        }
         serde::Serialize::serialize(&wire, serializer)
     }
 }
@@ -425,8 +438,15 @@ impl serde::Serialize for ReportCheckRun {
 impl<'de> serde::Deserialize<'de> for ReportCheckRun {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = <ReportCheckRunWire as serde::Deserialize>::deserialize(deserializer)?;
-        let target = match (wire.job_id, wire.run_id) {
-            (Some(raw_job_id), None) => {
+        let parse_run_id = |raw_run_id: i64| {
+            database::types::RunId::try_from(raw_run_id).map_err(|error| {
+                <D::Error as serde::de::Error>::custom(format!(
+                    "invalid run_id {raw_run_id}: {error}"
+                ))
+            })
+        };
+        let target = match (wire.job_id, wire.run_id, wire.machine_minutes_run_id) {
+            (Some(raw_job_id), None, None) => {
                 let job_id = database::types::JobId::try_from(raw_job_id).map_err(|error| {
                     <D::Error as serde::de::Error>::custom(format!(
                         "invalid job_id {raw_job_id}: {error}"
@@ -434,17 +454,14 @@ impl<'de> serde::Deserialize<'de> for ReportCheckRun {
                 })?;
                 CheckRunTarget::Job(job_id)
             },
-            (None, Some(raw_run_id)) => {
-                let run_id = database::types::RunId::try_from(raw_run_id).map_err(|error| {
-                    <D::Error as serde::de::Error>::custom(format!(
-                        "invalid run_id {raw_run_id}: {error}"
-                    ))
-                })?;
-                CheckRunTarget::Run(run_id)
+            (None, Some(raw_run_id), None) => CheckRunTarget::Run(parse_run_id(raw_run_id)?),
+            (None, None, Some(raw_run_id)) if wire.stage == CheckRunStage::Completed => {
+                CheckRunTarget::MachineMinutes(parse_run_id(raw_run_id)?)
             },
             _ => {
                 return Err(<D::Error as serde::de::Error>::custom(
-                    "ReportCheckRun must specify exactly one of job_id or run_id",
+                    "ReportCheckRun must specify exactly one of job_id, run_id or, when \
+                     completed, machine_minutes_run_id",
                 ));
             },
         };
@@ -573,12 +590,17 @@ pub(crate) async fn enqueue_project_config_sync_if_absent(
     enqueue_project_config_sync(connection, project_id, ConfigSyncDedup::AnyLive).await
 }
 
-async fn accepts_additional_push(
+enum LoadedProjectConfig {
+    Loaded(Box<project_config::ProjectConfig>),
+    Missing,
+    Invalid,
+}
+
+async fn load_project_trigger_config(
     connection: &mut database::ReadConnection<'_>,
     project: &database::queries::ci_projects::Project,
-    push: &project_config::PushEvent,
-) -> Result<bool, database::Error> {
-    assert_ne!(push.branch(), Some(&*project.default_branch));
+    repo_url: &str,
+) -> Result<LoadedProjectConfig, database::Error> {
     let config = match project.config_override_toml.as_deref() {
         Some(raw) => project_config::parse_project_override(raw),
         None => Ok(None),
@@ -588,7 +610,7 @@ async fn accepts_additional_push(
             let Some(raw) =
                 database::queries::ci_projects::get_synced_config(connection, project.id).await?
             else {
-                return Ok(push.is_tag());
+                return Ok(LoadedProjectConfig::Missing);
             };
             project_config::parse(&raw)
         },
@@ -596,17 +618,57 @@ async fn accepts_additional_push(
         Err(error) => Err(error),
     };
     let Ok(config) = config else {
-        tracing::warn!(project = project.slug.as_str(), "invalid project config for push triggers");
-        return Ok(false);
+        tracing::warn!(project = project.slug.as_str(), "invalid project config for triggers");
+        return Ok(LoadedProjectConfig::Invalid);
     };
-    if !config.project().matches_github_project(project.slug.as_str(), push.repo_url()) {
+    if !config.project().matches_github_project(project.slug.as_str(), repo_url) {
         tracing::warn!(
             project = project.slug.as_str(),
-            "push trigger config belongs to another project"
+            "trigger config belongs to another project"
         );
-        return Ok(false);
+        return Ok(LoadedProjectConfig::Invalid);
     }
-    Ok(push.matches_ci_triggers(config.triggers()))
+    Ok(LoadedProjectConfig::Loaded(Box::new(config)))
+}
+
+pub(crate) async fn load_project_config(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+) -> Result<Option<Box<project_config::ProjectConfig>>, database::Error> {
+    let repo_url = format!(
+        "https://github.com/{}/{}",
+        project.github_owner.as_str(),
+        project.github_repo.as_str()
+    );
+    match load_project_trigger_config(connection, project, &repo_url).await? {
+        LoadedProjectConfig::Loaded(config) => Ok(Some(config)),
+        LoadedProjectConfig::Missing | LoadedProjectConfig::Invalid => Ok(None),
+    }
+}
+
+async fn accepts_additional_push(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    push: &project_config::PushEvent,
+) -> Result<bool, database::Error> {
+    assert_ne!(push.branch(), Some(&*project.default_branch));
+    match load_project_trigger_config(connection, project, push.repo_url()).await? {
+        LoadedProjectConfig::Loaded(config) => Ok(push.matches_ci_triggers(config.triggers())),
+        LoadedProjectConfig::Missing => Ok(push.is_tag()),
+        LoadedProjectConfig::Invalid => Ok(false),
+    }
+}
+
+async fn accepts_draft_pull_request(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    pull_request: &project_config::PullRequestEvent,
+) -> Result<bool, database::Error> {
+    assert!(pull_request.is_draft());
+    match load_project_trigger_config(connection, project, pull_request.repo_url()).await? {
+        LoadedProjectConfig::Loaded(config) => Ok(config.triggers().on_draft_pull_request()),
+        LoadedProjectConfig::Missing | LoadedProjectConfig::Invalid => Ok(false),
+    }
 }
 
 #[must_use]
@@ -2171,6 +2233,7 @@ async fn apply_payload_in_tx(
         connection,
         event_name,
         evaluated.metadata.project_id,
+        evaluated.metadata.action.as_deref(),
         payload,
     )
     .await?;
@@ -2433,6 +2496,7 @@ async fn observe_pull_request_webhook_in_tx(
     connection: &mut database::WriteConnection<'_>,
     event_name: &database::queries::github_webhook_deliveries::WebhookEventName,
     project_id: Option<database::types::ProjectId>,
+    action: Option<&str>,
     payload: &[u8],
 ) -> Result<(), database::Error> {
     if event_name.as_str() != "pull_request" {
@@ -2452,7 +2516,12 @@ async fn observe_pull_request_webhook_in_tx(
             return Ok(());
         },
     };
-    database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await
+    database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await?;
+    if crate::machine_minutes::is_label_change(event_name.as_str(), action) {
+        crate::machine_minutes::enqueue_for_label_change(connection, project_id, record.number)
+            .await?;
+    }
+    Ok(())
 }
 
 fn extract_verified_payload_metadata(
@@ -2847,6 +2916,7 @@ async fn ingest_github_webhook_inner(
                 connection,
                 event_name_ref,
                 evaluated.metadata.project_id,
+                evaluated.metadata.action.as_deref(),
                 payload_bytes,
             )
             .await?;
@@ -2910,6 +2980,27 @@ fn pushed_commit(
     Some((commit_sha.parse().ok()?, pusher))
 }
 
+async fn reset_pull_request_priority(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
+    project_id: database::types::ProjectId,
+    number: std::num::NonZeroU64,
+) -> Result<(), database::Error> {
+    let Some(pr_number) = i32::try_from(number.get())
+        .ok()
+        .and_then(|raw| database::types::PositiveInteger::try_from(raw).ok())
+    else {
+        tracing::warn!(
+            delivery_id = delivery_id.as_str(),
+            project_id = *project_id,
+            pr_number = number.get(),
+            "skipped pull request priority reset: invalid pull request number"
+        );
+        return Ok(());
+    };
+    database::queries::ci_runs::clear_pr_human_push(connection, project_id, pr_number).await
+}
+
 async fn evaluate_parsed_webhook_in_tx(
     connection: &mut database::WriteConnection<'_>,
     delivery_id_ref: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
@@ -2963,27 +3054,20 @@ async fn evaluate_parsed_webhook_in_tx(
                     );
                     let repo_matches = u64::try_from(*repo_id) == Ok(reset.repository_id.get())
                         && reset.repo_url.eq_ignore_ascii_case(&expected_repo_url);
-                    if !repo_matches {
-                        tracing::warn!(
-                            delivery_id = delivery_id_ref.as_str(),
-                            project_id = *project.id,
-                            webhook_url = reset.repo_url.as_str(),
-                            "skipped pull request priority reset: repository mismatch"
-                        );
-                    } else if let Ok(raw_number) = i32::try_from(reset.number.get())
-                        && let Ok(pr_number) =
-                            database::types::PositiveInteger::try_from(raw_number)
-                    {
-                        database::queries::ci_runs::clear_pr_human_push(
-                            connection, project.id, pr_number,
+                    if repo_matches {
+                        reset_pull_request_priority(
+                            connection,
+                            delivery_id_ref,
+                            project.id,
+                            reset.number,
                         )
                         .await?;
                     } else {
                         tracing::warn!(
                             delivery_id = delivery_id_ref.as_str(),
                             project_id = *project.id,
-                            pr_number = reset.number.get(),
-                            "skipped pull request priority reset: invalid pull request number"
+                            webhook_url = reset.repo_url.as_str(),
+                            "skipped pull request priority reset: repository mismatch"
                         );
                     }
                 }
@@ -3161,41 +3245,77 @@ async fn evaluate_parsed_webhook_in_tx(
         database::queries::ci_runs::record_commit_push(connection, project.id, &head_sha, pusher)
             .await?;
     }
-    let sync_config = if let project_config::WebhookEvent::Push(push) = event {
-        let branch = push.branch();
-        if branch.is_some()
-            && trust == project_config::TrustCheck::Trusted
-            && let Ok(input) = build_push_run_input(&project, push)
-        {
-            database::queries::mcp_actions::remember_push(connection, repo_id, &input).await?;
-        }
-        let is_default = branch == Some(&*project.default_branch);
-        if !is_default && !accepts_additional_push(connection, &project, push).await? {
-            let reason = if push.is_tag() {
-                "tag excluded by push triggers"
-            } else {
-                "push to a branch other than the default branch"
-            };
-            tracing::info!(
-                delivery_id = delivery_id_ref.as_str(),
-                project = project.slug.as_str(),
-                ref_name = push.ref_name(),
-                reason,
-                "ignored GitHub push"
-            );
-            return Ok(EvaluatedWebhook {
-                outcome: IngestWebhookOutcome::Ignored {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason: reason.to_owned(),
-                },
-                project_slug,
-                superseded_events: Vec::new(),
-                metadata,
-            });
-        }
-        is_default
-    } else {
-        false
+    let sync_config = match event {
+        project_config::WebhookEvent::Push(push) => {
+            let branch = push.branch();
+            if branch.is_some()
+                && trust == project_config::TrustCheck::Trusted
+                && let Ok(input) = build_push_run_input(&project, push)
+            {
+                database::queries::mcp_actions::remember_push(connection, repo_id, &input).await?;
+            }
+            let is_default = branch == Some(&*project.default_branch);
+            if !is_default && !accepts_additional_push(connection, &project, push).await? {
+                let reason = if push.is_tag() {
+                    "tag excluded by push triggers"
+                } else {
+                    "push to a branch other than the default branch"
+                };
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    project = project.slug.as_str(),
+                    ref_name = push.ref_name(),
+                    reason,
+                    "ignored GitHub push"
+                );
+                return Ok(EvaluatedWebhook {
+                    outcome: IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason: reason.to_owned(),
+                    },
+                    project_slug,
+                    superseded_events: Vec::new(),
+                    metadata,
+                });
+            }
+            is_default
+        },
+        project_config::WebhookEvent::PullRequest(pull_request) => {
+            if pull_request.is_draft()
+                && !accepts_draft_pull_request(connection, &project, pull_request).await?
+            {
+                if original.is_none()
+                    && pull_request.action() == project_config::PullRequestAction::Reopened
+                {
+                    reset_pull_request_priority(
+                        connection,
+                        delivery_id_ref,
+                        project.id,
+                        pull_request.number(),
+                    )
+                    .await?;
+                }
+                let reason = project_config::SkipReason::PullRequestDraft.to_string();
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    project = project.slug.as_str(),
+                    pull_request = pull_request.number().get(),
+                    %reason,
+                    "ignored GitHub pull request"
+                );
+                return Ok(EvaluatedWebhook {
+                    outcome: IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    superseded_events: Vec::new(),
+                    metadata,
+                });
+            }
+            false
+        },
+        project_config::WebhookEvent::CheckRerun(_) => false,
     };
 
     if effective_trusted.is_empty() {
@@ -3228,6 +3348,31 @@ async fn evaluate_parsed_webhook_in_tx(
         );
         return Ok(EvaluatedWebhook {
             outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+
+    if let project_config::WebhookEvent::Push(push) = event
+        && push.skips_ci()
+    {
+        if sync_config {
+            enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
+        }
+        let reason = project_config::SkipReason::SkipCiDirective.to_string();
+        tracing::info!(
+            delivery_id = delivery_id_ref.as_str(),
+            project = project.slug.as_str(),
+            ref_name = push.ref_name(),
+            %reason,
+            "ignored GitHub push"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Ignored {
                 delivery_id: delivery_id_ref.as_str().to_owned(),
                 reason,
             },
@@ -4091,6 +4236,7 @@ mod tests {
                     },
                     activity: database::queries::ci_runs::RunActivity::starting_at(now),
                     version: database::types::PositiveBigint::try_from(1).unwrap(),
+                    annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
                     root_flake_has_x86_64_linux_checks: None,
                     github_check_run_id: None,
                     created_at: now,
@@ -4480,6 +4626,7 @@ mod tests {
             },
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(2).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: None,
             github_check_run_id: None,
             created_at: now,
@@ -4924,6 +5071,103 @@ memory_mib = 512
         assert!(!sync_pending().await);
         deduplicated("default-branch", "refs/heads/main").await;
         assert!(sync_pending().await);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_push_starts_no_run_but_still_syncs_and_is_remembered() {
+        const SECRET: &str = "webhook-secret";
+        const REASON: &str = "commit message skip-ci directive";
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 100, None).await;
+        clear_outbox(test_db.url()).await;
+        let secret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+        let deliver = async |delivery: &str, git_ref: &str, sender: &str, repo_id: i64| {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ref": git_ref,
+                "after": "a".repeat(40),
+                "sender": { "login": sender, "type": "User" },
+                "repository": {
+                    "id": repo_id,
+                    "html_url": "https://github.com/lorenzolfm/garimpo",
+                },
+                "head_commit": { "message": "docs: update readme [skip ci]" },
+            }))
+            .unwrap();
+            let signature = sign_test_webhook(SECRET, &payload);
+            crate::github::ingest_github_webhook(
+                &pool,
+                &secret,
+                &trusted,
+                Some(delivery),
+                Some("push"),
+                Some(&signature),
+                &payload,
+            )
+            .await
+            .unwrap()
+        };
+        let sync_pending = async || {
+            pool.read(async |connection| {
+                database::queries::outbox::has_waiting_with_field(
+                    connection,
+                    <crate::github::SyncProjectConfig as crate::outbox::Message>::ADDRESS,
+                    "project_id",
+                    &project.id.to_string(),
+                )
+                .await
+            })
+            .await
+            .unwrap()
+        };
+        let trusted_push = async || {
+            pool.read(async |connection| {
+                database::queries::mcp_actions::has_trusted_push(
+                    connection,
+                    project.github_repo_id.unwrap(),
+                    "a".repeat(40).parse().unwrap(),
+                    Some(&"refs/heads/main".parse().unwrap()),
+                    &[&"lorenzolfm".parse().unwrap()],
+                )
+                .await
+            })
+            .await
+            .unwrap()
+        };
+        let ignored = |delivery: &str| crate::github::IngestWebhookOutcome::Ignored {
+            delivery_id: delivery.to_owned(),
+            reason: REASON.to_owned(),
+        };
+
+        for (delivery, sender, repo_id) in
+            [("skip-outsider", "outsider", 100), ("skip-unregistered", "lorenzolfm", 101)]
+        {
+            let outcome = deliver(delivery, "refs/heads/main", sender, repo_id).await;
+            assert!(
+                matches!(outcome, crate::github::IngestWebhookOutcome::Rejected { .. }),
+                "{delivery}: {outcome:?}",
+            );
+        }
+        assert!(!sync_pending().await);
+        assert!(!trusted_push().await);
+
+        assert_eq!(
+            deliver("skip-tag", "refs/tags/v1", "lorenzolfm", 100).await,
+            ignored("skip-tag"),
+        );
+        assert!(!sync_pending().await);
+        assert!(!trusted_push().await);
+
+        assert_eq!(
+            deliver("skip-default", "refs/heads/main", "lorenzolfm", 100).await,
+            ignored("skip-default"),
+        );
+        assert!(sync_pending().await);
+        assert!(trusted_push().await);
     }
 
     fn sign_test_webhook(secret: &str, payload: &[u8]) -> String {

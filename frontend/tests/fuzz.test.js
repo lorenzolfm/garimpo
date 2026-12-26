@@ -205,6 +205,7 @@ before(async () => {
           state: request.runId === 43n ? 3 : 4,
           failureCause: 0,
           version: 2n,
+          annotationsVersion: 0n,
           inputs: {},
           createdAt: { seconds: 1_700_086_000n, nanos: 0 },
           startedAt: { seconds: 1_700_086_010n, nanos: 0 },

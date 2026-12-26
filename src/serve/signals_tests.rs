@@ -720,6 +720,31 @@ async fn a_check_of_a_fix_reads_one_moment_and_nothing_from_before_its_window() 
         assert_eq!((at("start"), at("end")), (now - time::Duration::SECOND, now));
     }
 
+    let day = features::signals::Window::ending(None, Some(24 * 3_600), now).unwrap();
+    for (lines, expected) in [(3, 72.0), (100, 2_400.0), (150, 2_400.0)] {
+        let lines = vec!["served".to_owned(); lines];
+        harness.grafana.answer("/query_range", 200, &streams("elo", &lines));
+        let reading =
+            features::signals::check_use_of_logs(signals, harness.elo.id, r#"!= "x""#, day);
+        let read = Box::pin(database::within(budget, reading)).await.unwrap();
+        let expected = features::signals::Checked::Values(vec![expected]);
+        assert_eq!(read, features::signals::Outcome::Read(expected));
+        let asked = harness.asked();
+        assert_eq!(asked.len(), 24);
+        let mut end = now;
+        for request in &asked {
+            let at = |name| time::OffsetDateTime::parse(&request.query[name], format).unwrap();
+            assert_eq!((at("start"), at("end")), (end - time::Duration::HOUR, end));
+            assert_eq!(request.query["limit"], "100", "the cost doesn't grow with the volume");
+            assert!(!request.query["query"].contains("count_over_time"), "{request:?}");
+            end = at("start");
+        }
+    }
+    harness.grafana.answer("/query_range", 200, &streams("elo", &[]));
+    let reading = features::signals::check_use_of_logs(signals, harness.elo.id, "", day);
+    let silent = features::signals::Outcome::Read(features::signals::Checked::Silent);
+    assert_eq!(Box::pin(database::within(budget, reading)).await.unwrap(), silent);
+
     let loki = "SELECT f.public_id::text FROM data_source_feeds f WHERE f.uid = 'loki'";
     let feed: String = harness.client.query_one(loki, &[]).await.unwrap().get(0);
     let feed = feed.parse().unwrap();

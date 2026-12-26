@@ -133,8 +133,11 @@ closure.
 ### Publication and cleanup
 
 An enabled project grants uploads on pushes to its default branch and any explicitly
-listed `cache_push_branches`. Tags, pull requests, batch jobs and local runs cannot
-publish. Once a command succeeds, the worker discovers Nix outputs, queries the cache
+listed `cache_push_branches`. Pull requests, tags, manual and scheduled runs, batch jobs,
+[steps with secrets](#steps-with-secrets) and local runs cannot publish. They add nothing to
+the cache, so they never fill it up. What they download counts as used and stays longer.
+
+Once a command succeeds, the worker discovers Nix outputs, queries the cache
 for missing closure paths, and streams only those NARs over gRPC while renewing its
 lease. Garimpo [checks the lease](security-policy.md#garimpo-cache-uploads) and
 publishes staged paths in the successful job completion transaction. An upload
@@ -148,6 +151,11 @@ be between zero and one byte below the maximum. Identical NARs count once across
 caches. A live download holds a shared file lock until its response body drops.
 Cleanup can stop advertising that NAR immediately. The orphan sweep unlinks the
 file once the lock is free.
+
+To see what fills the cache, look for `finished pushing trusted build outputs` in the logs of
+all workers. Each line has the `project`, the `run_id` and `bytes_uploaded`. An upload that
+fails partway logs `pushing build outputs to garimpo cache failed` instead, without a size.
+The paths it sent before that are still published if the job completes.
 
 Active uploads and each project's newest successful default-branch cache closure
 are protected, even if all paths were cache hits. Rerunning a job keeps the previous
@@ -362,6 +370,49 @@ the worker keeps trying to release its leases. A shorter stop grace period
 `terminationGracePeriodSeconds` on Kubernetes) ends those attempts, and the leases then
 have to expire.
 
+## Conditions for flake checks
+
+Every flake check runs in every run, unless `ci.toml` limits it under `[nix.when]`:
+
+```toml
+[nix.when."checks.{system}.quickstart"]
+event = ["push", "schedule"]
+branch = ["main"]
+
+[nix.when."checks.{system}.nixosWorkstationBatch"]
+paths = ["nix/modules/**", "worker/**"]
+```
+
+`event`, `branch` and `paths` mean the same as [in a step's `when`](../README.md), and a check runs
+only if it meets all that are set. `branch` never matches a pull request.
+
+- **A push to the default branch runs every check**, whatever `[nix.when]` says. `main` stays the
+  full gate, and a deploy still waits for every check. The exception is a fast-forward to a commit
+  that already ran for a pull request, a tag or another branch: garimpo reuses that run, with its
+  skipped checks and without a deploy. GitHub's merge buttons make a new commit, so they always get
+  a full run.
+- **When in doubt, a check runs.** `paths` skips nothing if the worker has no base commit to compare
+  with or can't fetch it. Manual and scheduled runs have no base commit.
+- **A skipped check counts as passed** for `garimpo / all`. The run page and its own GitHub check
+  show it as skipped, with the condition that it didn't meet, and the log of the evaluation lists
+  it. A check that was cancelled for any other reason still fails `garimpo / all`.
+- **A step that needs a skipped check is left out of the run**, as when it needs a skipped step.
+- Rerunning a run doesn't run its skipped checks.
+
+A name matches like one under [`nix.timeout_secs`](../README.md), so it can also name one of the
+`extra_outputs`. At most 256 names can have a condition. The evaluation fails if a name matches no
+check and no extra output. If the name is for another system, such as `checks.aarch64-darwin.ios`
+on Linux, the log only mentions it, so write the system out for a check that only one system has.
+`garimpo-worker eval-nix` and `run-local` also fail on an unknown name. `validate-config` can't find
+one, because it doesn't evaluate the flake.
+
+Garimpo still evaluates a skipped check, so a condition saves its build and not its evaluation.
+`run-local` applies `event` and `branch`, but not `paths`. It reads the default branch from
+`garimpo.toml`, or takes `main` if there is no such file.
+
+Upgrade the server and every worker before using `[nix.when]`. Older workers reject the key, and an
+older server refuses the skipped checks that a worker reports.
+
 ## Step environment variables
 
 The worker sets these variables in every step, including steps in a container sandbox:
@@ -370,6 +421,7 @@ The worker sets these variables in every step, including steps in a container sa
 | --- | --- |
 | `CI`, `GARIMPO` | `true` |
 | `GARIMPO_EVENT` | `push`, `tag`, `pull_request`, `workflow_dispatch` or `schedule` |
+| `GARIMPO_SCHEDULE` | Name of the `[[triggers.schedules]]` entry that started the run, if it has one |
 | `GARIMPO_REF` | Full ref, such as `refs/heads/main` or `refs/pull/74/head` |
 | `GARIMPO_REF_NAME` | The ref without `refs/heads/` or `refs/tags/`; other refs stay whole |
 | `GARIMPO_SHA` | Commit that the run tests |
@@ -385,7 +437,8 @@ The worker sets these variables in every step, including steps in a container sa
 
 A variable without a value is unset, not empty. `garimpo-worker run-local` sets only `CI`,
 `GARIMPO`, `GARIMPO_EVENT`, `GARIMPO_REF` and `GARIMPO_REF_NAME`, and its `GARIMPO_REF` is the
-branch name as you pass it or as Git reports it.
+branch name as you pass it or as Git reports it. With `--event schedule --schedule <name>` it also
+sets `GARIMPO_SCHEDULE` and runs the steps of that schedule.
 
 The `GARIMPO_*` names in this table are reserved. A `ci.toml` that uses one as a step `env` key or
 a secret name is invalid. Anyone who can open a pull request or push a branch can choose some of
@@ -557,6 +610,41 @@ deploy step whatever it must be able to trust.
 Upgrade the server before you start its first deploy worker, because an older server sends that worker
 any job. Steps with secrets wait until the deploy worker is online.
 
+### Prepare a deploy while the checks run
+
+A deploy worker is idle until the checks of a push pass. Name a prepare command to use that time:
+
+```toml
+[[steps]]
+name = "deploy"
+secrets = ["DEPLOY_TOKEN"]
+command = ["nix", "run", ".#deploy"]
+env = { GARIMPO_PREPARE = "nix build --no-link --print-build-logs .#deploy" }
+```
+
+For a push to the default branch, the deploy worker runs it once the evaluation has planned the
+run's steps. The step finds the result in the worker's Nix store. The command should only build,
+because the checks may still fail.
+
+- It is split at spaces and runs without a shell, so quotes, `$`, `|` and similar characters make
+  `ci.toml` invalid. So does `GARIMPO_PREPARE` on a step without secrets.
+- It has the step's `env`, `sandbox` and `timeout_secs`, but no secrets and no artifacts.
+- A ready deploy goes first. If it is another one, the worker stops the command and starts it again
+  after that deploy. If it is the command's own deploy, the worker lets the command finish.
+- The worker stops the command if a check fails, the run is cancelled, a newer commit replaces the
+  step, or you pause or drain the worker.
+- If the command fails, the run goes on and the step builds everything itself.
+
+The step's log starts with the last 256 KiB of the command's output and a line that says how it
+went. While the command runs, only the deploy worker's own log shows it.
+
+A prepare command runs code from the default branch before its checks pass. Read [what that
+means](security-policy.md#prepare-commands) first. The design is in
+[012-prepare-commands.md](design/012-prepare-commands.md).
+
+Upgrade the server, the deploy worker and the workers that evaluate, in any order. Until all three
+are new, the command doesn't run.
+
 ### Flake inputs of a deploy
 
 A deploy doesn't need github.com for the flake inputs that CI already fetched for the same commit:
@@ -598,6 +686,8 @@ each step runs as the worker's user. The worker keeps them apart in time:
 - A step with secrets runs alone. Its job fetches the commit, then waits for the worker's other
   jobs to end. The worker leases nothing new until that job is over. A batch job in a Kubernetes
   pod doesn't count, because it runs outside the worker's container.
+- A [prepare command](#prepare-a-deploy-while-the-checks-run) also runs alone, and all of this list
+  applies to it. It ends before the job of a step with secrets fetches anything.
 - Before the step, the worker kills every process that earlier jobs left. This also ends the
   `nix-store` sessions that hold temporary GC roots. If garbage collection then removes a
   derivation, its build starts from the checkout instead.
@@ -691,12 +781,13 @@ To switch immediately back to fixed slots without a release or restart (keeping 
 garimpo admin worker update --machine homelab-2 --fixed-slots
 ```
 
-The `/machines` page also shows each worker's configured budget and provides a one-click **Fixed
-slots** rollback control. For freshly paired workers, `garimpo-worker run` accepts
-`--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs` (default `8`, max `32`),
-and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
-active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
-deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
+The `/machines` page also shows each worker's configured budget. Its **Edit** form switches between
+fixed slots and budget leasing, changes the budget, and clears it. For freshly paired workers,
+`garimpo-worker run` accepts `--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs`
+(default `8`, max `32`), and `--budget-memory-floor-mib` (default `2048`). In budget mode, the
+server adjusts the worker's active build-lane concurrency via `HeartbeatResponse` and passes
+per-build `--cores` in each lease; deploy workers, older workers, and workers with stale or unknown
+headroom stay on fixed slots.
 
 ### Size a budget for a shared node
 

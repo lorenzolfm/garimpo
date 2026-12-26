@@ -1041,6 +1041,7 @@ name = "garimpo-analyst"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "garimpo-analyst",
  "getrandom 0.4.3",
  "prost",
  "prost-types",

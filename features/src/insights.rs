@@ -327,6 +327,43 @@ async fn measurement_projects(
     }
 }
 
+async fn count_completed_runs(
+    connection: &mut database::ReadConnection<'_>,
+    owner: database::types::ProjectId,
+    fingerprint: Option<&database::types::insights::InsightFingerprint>,
+    since: time::OffsetDateTime,
+    until: time::OffsetDateTime,
+) -> Result<u64, database::Error> {
+    let mut runs = 0;
+    for id in measurement_projects(connection, owner, fingerprint).await? {
+        runs += database::queries::performance::count_completed_project_runs_in_window(
+            connection, id, since, until,
+        )
+        .await?;
+    }
+    Ok(runs)
+}
+
+pub(crate) async fn measure_until(
+    connection: &mut database::ReadConnection<'_>,
+    insight: &database::queries::insights::Insight,
+    until: time::OffsetDateTime,
+) -> Result<Option<database::types::insights::MetricValue>, database::Error> {
+    let since = until - insight.reflect_window_days.duration();
+    let (project_id, fingerprint) = (insight.project_id, insight.fingerprint.as_ref());
+    let runs = count_completed_runs(connection, project_id, fingerprint, since, until).await?;
+    if runs < u64::from(insight.reflect_min_runs.runs()) {
+        return Ok(None);
+    }
+    let target = &insight.target;
+    let measured =
+        measure_target_on_connection(connection, project_id, fingerprint, target, since, until);
+    Ok(match measured.await? {
+        crate::performance::TargetMeasurement::Measured { value, .. } => Some(value),
+        crate::performance::TargetMeasurement::NoSamples => None,
+    })
+}
+
 async fn measure_target_on_connection(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,
@@ -1022,23 +1059,14 @@ pub async fn reflect_once(
                 if now < min_end {
                     continue;
                 }
-                let mut completed_runs = 0;
-                for id in measurement_projects(
+                let completed_runs = count_completed_runs(
                     connection,
                     insight.project_id,
                     insight.fingerprint.as_ref(),
+                    insight.tracking_started_at,
+                    now,
                 )
-                .await?
-                {
-                    completed_runs +=
-                        database::queries::performance::count_completed_project_runs_in_window(
-                            connection,
-                            id,
-                            insight.tracking_started_at,
-                            now,
-                        )
-                        .await?;
-                }
+                .await?;
                 if completed_runs < u64::from(insight.reflect_min_runs.runs()) {
                     continue;
                 }

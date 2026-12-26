@@ -1622,6 +1622,7 @@ mod tests {
             lifecycle: database::queries::ci_runs::RunLifecycle::Running { started_at: now },
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(1).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: None,
             created_at: now,
             updated_at: now,
@@ -1723,7 +1724,10 @@ mod tests {
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&project, &manual));
 
         let schedule = test_run(
-            database::queries::ci_runs::RecordedRunTrigger::Schedule { base_sha: None },
+            database::queries::ci_runs::RecordedRunTrigger::Schedule {
+                base_sha: None,
+                ci_schedule: None,
+            },
             "refs/heads/main",
             "lorenzolfm",
         );

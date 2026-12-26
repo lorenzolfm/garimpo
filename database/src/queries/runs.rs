@@ -241,6 +241,8 @@ pub async fn insert_run(
     let public_id = crate::types::Uuidv7::new(now);
     let version = crate::types::PositiveBigint::try_from(1_i64)
         .unwrap_or_else(|_| unreachable!("1 is a positive bigint"));
+    let annotations_version = crate::types::NonNegativeBigint::try_from(0_i64)
+        .unwrap_or_else(|_| unreachable!("0 is a non-negative bigint"));
     diesel::insert_into(crate::schema::runs::table)
         .values((
             crate::schema::runs::public_id.eq(public_id),
@@ -255,6 +257,7 @@ pub async fn insert_run(
             crate::schema::runs::state.eq(crate::types::RunState::Pending),
             crate::schema::runs::cancel_reason.eq(Option::<crate::types::RunCancelReason>::None),
             crate::schema::runs::version.eq(version),
+            crate::schema::runs::annotations_version.eq(annotations_version),
             crate::schema::runs::github_check_run_id
                 .eq(Option::<crate::types::PositiveBigint>::None),
             crate::schema::runs::created_at.eq(now),

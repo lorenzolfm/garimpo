@@ -119,11 +119,17 @@ let
       shellSetsCores command
     else
       false;
-  stepSetsCores = step: commandSetsCores (stepCommand step);
+  prepareCommand = step: step.env.GARIMPO_PREPARE or "";
+  stepSetsCores = step: commandSetsCores (stepCommand step) || shellSetsCores (prepareCommand step);
   setsCores = map (step: step.name) (lib.filter stepSetsCores ci.steps);
   noCores = lib.assertMsg (setsCores == [ ]) (
     "ci.toml: [${lib.concatStringsSep ", " setsCores}] sets --cores:"
     + " leave build parallelism to the worker's /etc/nix/nix.conf"
+  );
+
+  preparesTheDeploy = lib.assertMsg (lib.hasSuffix " .#deploy" (prepareCommand deploy)) (
+    "ci.toml: the deploy step's GARIMPO_PREPARE must build .#deploy, the script that the step runs:"
+    + " anything else leaves the deploy to compile the images itself"
   );
 
   pushToMain = {
@@ -142,6 +148,20 @@ let
   neverOnAPush = lib.assertMsg ((publish.when or { }) == offPushes) (
     "ci.toml: the publish-batch-images step's when must be a scheduled or manual run of main and"
     + " nothing else: on a push, each deploy would wait for it on the one deploy worker"
+  );
+
+  admits = listed: needed: listed == [ ] || lib.subtractLists listed needed == [ ];
+  runsOffPushes =
+    condition:
+    admits (condition.event or [ ]) offPushes.event
+    && admits (condition.branch or [ ]) offPushes.branch;
+  skippedOffPushes = lib.attrNames (
+    lib.filterAttrs (_: condition: !(runsOffPushes condition)) (ci.nix.when or { })
+  );
+  noneSkippedOffPushes = lib.assertMsg (skippedOffPushes == [ ]) (
+    "ci.toml: garimpo skips publish-batch-images when it skips one of"
+    + " [${lib.concatStringsSep ", " skippedOffPushes}]:"
+    + " let nix.when run them on main for the events schedule and workflow_dispatch"
   );
 
   registryOnly = lib.assertMsg (
@@ -171,8 +191,10 @@ let
     && noneMaySkip
     && noneNeedWeekly
     && noCores
+    && preparesTheDeploy
     && onlyOnMain
     && neverOnAPush
+    && noneSkippedOffPushes
     && registryOnly
     && scheduled
     && knownOutputs

@@ -46,6 +46,48 @@ impl WorkerGrpc {
     ) -> Self {
         Self { state, timings }
     }
+
+    async fn mint_clone_token(
+        &self,
+        project: &mut database::queries::ci_projects::Project,
+    ) -> Result<Option<String>, tonic::Status> {
+        let Some(minter) = self.state.clone_token_minter.as_ref() else {
+            return Ok(None);
+        };
+        let answer = minter
+            .mint_clone_token(&project.github_owner, &project.github_repo, project.installation_id)
+            .await;
+        match answer {
+            Ok(clone_token) => {
+                if let Some(fresh_id) = clone_token.refreshed_installation_id {
+                    persist_project_installation_id(&self.state.database, project, Some(fresh_id))
+                        .await;
+                }
+                Ok(Some((*clone_token.token).clone()))
+            },
+            Err(features::github::CloneTokenError::AppNotInstalled { owner, repo }) => {
+                tracing::error!(
+                    project_id = *project.id,
+                    repo = format!("{owner}/{repo}"),
+                    "GitHub App is not installed on repository; cannot mint clone token"
+                );
+                if project.installation_id.is_some() {
+                    persist_project_installation_id(&self.state.database, project, None).await;
+                }
+                Err(tonic::Status::failed_precondition(format!(
+                    "GitHub App is not installed on {owner}/{repo}"
+                )))
+            },
+            Err(features::github::CloneTokenError::Unavailable(error)) => {
+                tracing::error!(
+                    project_id = *project.id,
+                    %error,
+                    "failed to mint short-lived GitHub clone token"
+                );
+                Err(tonic::Status::unavailable("failed to mint short-lived GitHub clone token"))
+            },
+        }
+    }
 }
 
 struct CachedDispatchInputs {
@@ -716,7 +758,7 @@ fn parse_new_jobs(
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
-                "invalid jobs.spec_json step policy, skip_reason or skip_if_newer_ready",
+                "invalid jobs.spec_json step policy, skip_reason, skip_if_newer_ready or prepare",
             ));
         }
         parsed.push(job);
@@ -910,6 +952,16 @@ fn proto_worker_budget(
     })
 }
 
+fn proto_worker_budget_reservation(
+    reservation: Option<database::queries::ci_workers::WorkerBudgetReservation>,
+) -> Option<crate::proto::WorkerBudgetReservation> {
+    reservation.map(|reservation| crate::proto::WorkerBudgetReservation {
+        job_id: *reservation.job_id,
+        skips: u32::try_from(*reservation.skips)
+            .unwrap_or_else(|_| unreachable!("PositiveSmallint fits in u32")),
+    })
+}
+
 fn proto_worker_headroom(
     live: database::queries::ci_workers::LiveWorkerHeadroom,
 ) -> Option<crate::proto::WorkerHeadroom> {
@@ -1082,6 +1134,7 @@ fn proto_worker(
             cores_millicores: limit.cores_millicores_u32(),
             memory_mib: limit.memory_mib_u32(),
         }),
+        budget_reservation: proto_worker_budget_reservation(worker.scheduling.reservation()),
     }
 }
 
@@ -1520,12 +1573,17 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         cancel_reason,
         superseded_by_run_id,
         version: *run.version,
+        annotations_version: *run.annotations_version,
         created_at: Some(crate::grpc::timestamp(run.created_at)),
         started_at,
         finished_at,
         updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
         public_id: Some(run.public_id.to_string()),
+        ci_schedule: run.trigger.ci_schedule().map(|schedule| crate::proto::RunCiSchedule {
+            name: schedule.name.as_deref().map(str::to_owned),
+            cron_expression: (*schedule.cron_expression).to_owned(),
+        }),
         inputs: run.trigger.inputs().map_or_default(|inputs| {
             inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
         }),
@@ -1921,6 +1979,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(6);
+    const GET_PREPARE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
@@ -2169,47 +2228,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 } => {
                     let needs_clone_token =
                         !leased.job.kind.is_batch() || leased.job.mutation_diff_spec().is_some();
-                    let clone_token = if !needs_clone_token {
-                        None
-                    } else if let Some(minter) = self.state.clone_token_minter.as_ref() {
-                        match minter
-                            .mint_clone_token(
-                                &project.github_owner,
-                                &project.github_repo,
-                                project.installation_id,
-                            )
-                            .await
-                        {
-                            Ok(minted) => {
-                                if let Some(fresh_id) = minted.refreshed_installation_id {
-                                    persist_project_installation_id(
-                                        &self.state.database,
-                                        &mut project,
-                                        Some(fresh_id),
-                                    )
-                                    .await;
-                                }
-                                Some((*minted.token).clone())
-                            },
-                            Err(features::github::CloneTokenError::AppNotInstalled {
-                                owner,
-                                repo,
-                            }) => {
-                                tracing::error!(
-                                    job_id = *leased.job.id,
-                                    project_id = *project.id,
-                                    repo = format!("{owner}/{repo}"),
-                                    "GitHub App is not installed on repository; cannot mint clone \
-                                     token"
-                                );
-                                if project.installation_id.is_some() {
-                                    persist_project_installation_id(
-                                        &self.state.database,
-                                        &mut project,
-                                        None,
-                                    )
-                                    .await;
-                                }
+                    let clone_token = if needs_clone_token {
+                        match self.mint_clone_token(&mut project).await {
+                            Ok(clone_token) => clone_token,
+                            Err(status) => {
                                 if let Err(release_error) =
                                     features::ci_runs::release_unstarted_lease(
                                         &self.state.database,
@@ -2226,36 +2248,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                         "failed to release unstarted lease after clone token error"
                                     );
                                 }
-                                return Err(tonic::Status::failed_precondition(format!(
-                                    "GitHub App is not installed on {owner}/{repo}"
-                                )));
-                            },
-                            Err(features::github::CloneTokenError::Unavailable(error)) => {
-                                tracing::error!(
-                                    job_id = *leased.job.id,
-                                    project_id = *project.id,
-                                    %error,
-                                    "failed to mint short-lived GitHub clone token"
-                                );
-                                if let Err(release_error) =
-                                    features::ci_runs::release_unstarted_lease(
-                                        &self.state.database,
-                                        worker.id,
-                                        leased.job.id,
-                                        leased.lease_id,
-                                    )
-                                    .await
-                                {
-                                    tracing::error!(
-                                        job_id = *leased.job.id,
-                                        lease_id = leased.lease_id.get(),
-                                        error = %release_error,
-                                        "failed to release unstarted lease after clone token error"
-                                    );
-                                }
-                                return Err(tonic::Status::unavailable(
-                                    "failed to mint short-lived GitHub clone token",
-                                ));
+                                return Err(status);
                             },
                         }
                     } else {
@@ -2367,13 +2360,77 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     })
                 },
                 features::ci_runs::LeaseAssignmentOutcome::NoEligibleJob
+                    if worker.labels.reserve_for_deploys() =>
+                {
+                    let job_ids =
+                        features::ci_runs::list_waiting_prepares(&self.state.database, worker.id)
+                            .await
+                            .map_err(|error| crate::grpc::retried_database_status(&error))?
+                            .into_iter()
+                            .map(|id| *id)
+                            .collect();
+                    return Ok(tonic::Response::new(crate::proto::LeaseJobResponse {
+                        assignment: None,
+                        prepares: Some(crate::proto::WaitingPrepares { job_ids }),
+                    }));
+                },
+                features::ci_runs::LeaseAssignmentOutcome::WorkerNotEligible
+                    if worker.labels.reserve_for_deploys() && worker.lifecycle.paused() =>
+                {
+                    return Ok(tonic::Response::new(crate::proto::LeaseJobResponse {
+                        assignment: None,
+                        prepares: Some(crate::proto::WaitingPrepares::default()),
+                    }));
+                },
+                features::ci_runs::LeaseAssignmentOutcome::NoEligibleJob
                 | features::ci_runs::LeaseAssignmentOutcome::WorkerNotEligible
                 | features::ci_runs::LeaseAssignmentOutcome::AtCapacity => None,
             };
-            Ok(tonic::Response::new(crate::proto::LeaseJobResponse { assignment }))
+            Ok(tonic::Response::new(crate::proto::LeaseJobResponse { assignment, prepares: None }))
         }
         .instrument(span)
         .await
+    }
+
+    async fn get_prepare(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetPrepareRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetPrepareResponse>, tonic::Status> {
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
+        let job_id = database::types::JobId::try_from(request.into_inner().job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let found =
+            features::ci_runs::find_waiting_prepare(&self.state.database, worker.id, job_id)
+                .await
+                .map_err(|error| crate::grpc::retried_database_status(&error))?;
+        let database::queries::ci_runs::JobCheckContext { mut project, run, job, .. } = match found
+        {
+            features::ci_runs::FindPrepareOutcome::Found(found) => *found,
+            features::ci_runs::FindPrepareOutcome::NotWaiting => {
+                return Err(tonic::Status::not_found(
+                    "no step waits for this worker to prepare it",
+                ));
+            },
+        };
+        let clone_token = self.mint_clone_token(&mut project).await?;
+        tracing::info!(
+            worker_id = *worker.id,
+            job_id = *job.id,
+            run_id = *run.id,
+            project = project.slug.as_str(),
+            "a deploy worker prepares a step"
+        );
+        Ok(tonic::Response::new(crate::proto::GetPrepareResponse {
+            job: Some(proto_job(&job)),
+            run: Some(proto_run(&run)),
+            project: Some(proto_project(&project, None)),
+            clone_token,
+        }))
     }
 
     async fn renew_lease(
@@ -3727,6 +3784,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_RUN_ANNOTATIONS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_DISPATCH_INPUTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -4548,6 +4606,33 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         .await
     }
 
+    async fn list_run_annotations(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListRunAnnotationsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListRunAnnotationsResponse>, tonic::Status> {
+        let run_id = database::types::RunId::try_from(request.into_inner().run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let span = tracing::info_span!("list_run_annotations", run_id = *run_id);
+        async move {
+            match features::ci_runs::list_run_annotations(&self.state.database, run_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::ci_runs::ListRunAnnotationsOutcome::Found(found) => {
+                    Ok(tonic::Response::new(crate::proto::ListRunAnnotationsResponse {
+                        annotations: found.annotations.iter().map(proto_run_annotation).collect(),
+                        annotations_version: *found.annotations_version,
+                    }))
+                },
+                features::ci_runs::ListRunAnnotationsOutcome::NotFound => {
+                    Err(tonic::Status::not_found("run not found"))
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
     async fn trigger_run(
         &self,
         request: tonic::Request<crate::grpc::whole::public::TriggerRunRequest>,
@@ -4668,6 +4753,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 crate::grpc::whole::public::trigger_run_request::Trigger::Schedule(schedule) => {
                     database::queries::ci_runs::RunTrigger::Schedule {
                         base_sha: parse_opt_sha(schedule.base_sha)?,
+                        ci_schedule: None,
                     }
                 },
             };
@@ -4975,7 +5061,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     &first.earlier_attempts,
                 ),
                 job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
-                annotations: first.annotations.iter().map(proto_run_annotation).collect(),
             };
             let watcher = watcher.into_active();
             if sender.send(Ok(first_response)).await.is_ok()
@@ -5005,11 +5090,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(
                                             &next.deploy_waits,
                                         ),
-                                        annotations: next
-                                            .annotations
-                                            .iter()
-                                            .map(proto_run_annotation)
-                                            .collect(),
                                     };
                                     if sender.send(Ok(response)).await.is_err() {
                                         break;
@@ -6486,6 +6566,70 @@ mod tests {
     }
 
     #[test]
+    fn proto_worker_maps_budget_reservation() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+            12_000,
+            24_576,
+            Some(8),
+            Some(4_096),
+        )
+        .unwrap();
+        let mut worker = database::queries::ci_workers::Worker {
+            id: database::types::WorkerId::try_from(7).unwrap(),
+            name: database::types::WorkerName::try_from("nix-builder-01".to_owned()).unwrap(),
+            lifecycle: database::queries::ci_workers::WorkerLifecycle::Online {
+                paused: false,
+                accepting_work: true,
+            },
+            target: database::types::ci::WorkerTarget::from_parts(
+                database::types::WorkerOs::Linux,
+                database::types::WorkerArch::X86_64,
+            )
+            .unwrap(),
+            hardware: database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(180_000).unwrap(),
+            },
+            headroom: None,
+            capabilities: database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: false },
+                false,
+                false,
+            ),
+            labels: database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            max_concurrency: database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            blocked_ci_slots: None,
+            scheduling: Box::new(database::queries::ci_workers::WorkerScheduling::Budget {
+                budget,
+                reservation: Some(database::queries::ci_workers::WorkerBudgetReservation {
+                    job_id: database::types::JobId::try_from(412).unwrap(),
+                    skips: database::types::PositiveSmallint::try_from(4).unwrap(),
+                }),
+            }),
+            supports_budget_leasing: true,
+            owner_budget: None,
+            budget_limit: None,
+            fallback: false,
+            code_rule: Box::new(database::types::ci::CodeRule::AnyRun),
+            created_at: now,
+            last_heartbeat_at: now,
+        };
+        let mapped = super::proto_worker(&worker, now);
+        assert_eq!(
+            mapped.budget_reservation,
+            Some(crate::proto::WorkerBudgetReservation { job_id: 412, skips: 4 }),
+        );
+
+        *worker.scheduling = database::queries::ci_workers::WorkerScheduling::FixedSlots {
+            saved_budget: Some(budget),
+        };
+        let fixed = super::proto_worker(&worker, now);
+        assert_eq!(fixed.budget_reservation, None);
+    }
+
+    #[test]
     fn parse_list_runs_filters_accepts_valid_inputs_and_normalizes_refs_and_shas() {
         let parsed = parse_list_runs_filters(crate::proto::ListRunsRequest {
             project_id: Some(42),
@@ -6593,6 +6737,7 @@ mod tests {
             lifecycle,
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(1).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: Some(true),
             github_check_run_id: None,
             created_at: now,

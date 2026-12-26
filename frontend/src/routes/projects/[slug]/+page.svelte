@@ -174,7 +174,14 @@
               <Timestamp iso={schedule.nextRunAt} />
             </td>
             <td class="px-4 py-2.5 font-mono text-xs tabular-nums text-fg-muted">
-              {#if schedule.lastFiredAt}
+              {#if schedule.lastRun}
+                <a
+                  href={`/runs/${schedule.lastRun.runId}`}
+                  class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                >
+                  <Timestamp iso={schedule.lastRun.scheduledAt} />
+                </a>
+              {:else if schedule.lastFiredAt}
                 <Timestamp iso={schedule.lastFiredAt} />
               {:else}
                 Never
