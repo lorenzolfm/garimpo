@@ -1276,6 +1276,8 @@ mod tests {
             required_labels: crate::types::ci::Labels::parse(Vec::new()).unwrap(),
             attempt: crate::types::NonNegativeSmallint::try_from(0).unwrap(),
             lost_on_workers: None,
+            avoid_worker_id: None,
+            avoid_worker_until: None,
             offered_at: None,
             offered_to_worker_id: None,
             slot_worker: None,
