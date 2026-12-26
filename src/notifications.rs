@@ -1244,6 +1244,7 @@ mod tests {
                         required_labels: database::types::ci::Labels::empty(),
                         spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                         max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+                        reuse_key: None,
                     }],
                 },
             )

@@ -287,6 +287,10 @@ describe("runs helpers", () => {
       tone: "info",
       label: "Running",
     });
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "succeeded", reusedFromRunId: "4824" }), {
+      tone: "ok",
+      label: "Reused",
+    });
   });
 });
 

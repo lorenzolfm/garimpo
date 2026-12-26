@@ -257,10 +257,13 @@ export type JobStatusBadge = {
 };
 
 export function jobStatusBadge(
-  job: Pick<JobView, "state" | "replacedByRunId" | "waitsForDeployWorker">,
+  job: Pick<JobView, "state" | "replacedByRunId" | "reusedFromRunId" | "waitsForDeployWorker">,
 ): JobStatusBadge {
   if (job.replacedByRunId !== undefined) {
     return { tone: "neutral", label: "Replaced" };
+  }
+  if (job.reusedFromRunId !== undefined) {
+    return { tone: stateTone(job.state), label: "Reused" };
   }
   if (job.waitsForDeployWorker === true) {
     return { tone: stateTone(job.state), label: "Waiting for a deploy worker" };
@@ -320,6 +323,7 @@ export type JobView = {
   lostOnWorkers?: string[];
   lostLeaseTerminal?: boolean;
   replacedByRunId?: string;
+  reusedFromRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;
   updatedAt: string | null;

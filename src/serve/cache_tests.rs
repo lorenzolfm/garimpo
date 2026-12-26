@@ -670,6 +670,7 @@ impl CacheGrpcHarness {
                         required_labels: vec!["nix".to_owned()],
                         spec_json: spec_json.to_owned(),
                         max_attempts: Some(max_attempts),
+                        reuse_key: None,
                     }],
                 },
                 &self.admin_token,
@@ -2587,6 +2588,7 @@ async fn a_deploy_worker_learns_what_to_prepare_and_never_its_secrets() {
         required_labels: vec!["nix".to_owned()],
         spec_json: spec_json.to_owned(),
         max_attempts: Some(1),
+        reuse_key: None,
     };
     let triggered = harness
         .control
@@ -2811,6 +2813,7 @@ async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secre
         required_labels: vec!["nix".to_owned()],
         spec_json: spec_json.to_owned(),
         max_attempts: Some(1),
+        reuse_key: None,
     };
     let jobs = || {
         vec![
@@ -3041,6 +3044,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
                     required_labels: Vec::new(),
                     spec_json: r#"{"ci_toml_step":"check"}"#.to_owned(),
                     max_attempts: Some(3),
+                    reuse_key: None,
                 }],
             },
             &admin_token,

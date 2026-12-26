@@ -381,6 +381,7 @@ impl DeclaredGithubRepoId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "each is one setting of projects.toml")]
 pub struct DeclaredProject {
     pub slug: crate::types::ProjectSlug,
     pub github_owner: crate::types::GithubLogin,
@@ -397,6 +398,7 @@ pub struct DeclaredProject {
     pub cache_push_branches: crate::types::ci::CachePushBranches,
     pub hold_bot_pull_requests: bool,
     pub raise_pull_requests: bool,
+    pub reuse_pull_request_results: bool,
     pub enabled: bool,
 }
 
@@ -705,6 +707,8 @@ pub async fn reconcile_git_projects(
                         .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
                     crate::schema::projects::raise_pull_requests
                         .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
+                    crate::schema::projects::ignore_pull_request_results
+                        .eq((!entry.reuse_pull_request_results).then_some(crate::types::Tautology)),
                     crate::schema::projects::updated_at.eq(now),
                 ))
                 .returning(ProjectRow::as_select())
@@ -742,6 +746,9 @@ pub async fn reconcile_git_projects(
                             .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
                         crate::schema::projects::raise_pull_requests
                             .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
+                        crate::schema::projects::ignore_pull_request_results
+                            .eq((!entry.reuse_pull_request_results)
+                                .then_some(crate::types::Tautology)),
                         crate::schema::projects::created_at.eq(now),
                         crate::schema::projects::updated_at.eq(now),
                     ))

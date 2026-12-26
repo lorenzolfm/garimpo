@@ -736,6 +736,10 @@ fn parse_new_jobs(
                     tonic::Status::invalid_argument("jobs.max_attempts must be in 1..=100")
                 })?,
         };
+        let reuse_key =
+            job.reuse_key.map(database::types::Sha256Digest::try_from).transpose().map_err(
+                |error| tonic::Status::invalid_argument(format!("jobs.reuse_key {error}")),
+            )?;
         let job = database::queries::ci_runs::NewJobSpec {
             name,
             kind: parse_job_kind(&job.kind),
@@ -744,6 +748,7 @@ fn parse_new_jobs(
             required_labels,
             spec_json,
             max_attempts,
+            reuse_key,
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
@@ -1713,6 +1718,16 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                     None,
                 )
             },
+            database::queries::ci_runs::JobLifecycle::Reused { source_run_id, finished_at } => (
+                crate::proto::JobState::Succeeded,
+                None,
+                0,
+                None,
+                None,
+                Some(crate::grpc::timestamp(*finished_at)),
+                Some(database::queries::ci_runs::describe_reuse(*source_run_id)),
+                None,
+            ),
             database::queries::ci_runs::JobLifecycle::Skipped { reason, finished_at } => (
                 crate::proto::JobState::Skipped,
                 None,
@@ -1843,6 +1858,12 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 reason: database::queries::ci_runs::SkipReason::Replaced(id),
                 ..
             } => Some(*id),
+            _ => None,
+        },
+        reused_from_run_id: match job.lifecycle {
+            database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
+                Some(*source_run_id)
+            },
             _ => None,
         },
         summary_markdown: summary,
@@ -2758,12 +2779,17 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         async move {
             let lease_id = database::types::LeaseId::try_from(request.lease_id)
                 .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+            let head_tree =
+                request.head_tree.map(database::types::GitTree::try_from).transpose().map_err(
+                    |error| tonic::Status::invalid_argument(format!("head_tree: {error}")),
+                )?;
             let new_jobs = parse_new_jobs(request.jobs)?;
             match features::ci_runs::report_eval_jobs(
                 &self.state.database,
                 worker.id,
                 eval_job_id,
                 lease_id,
+                head_tree.as_ref(),
                 &new_jobs,
             )
             .await

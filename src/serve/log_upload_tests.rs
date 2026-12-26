@@ -169,6 +169,7 @@ impl Server {
                         required_labels: Vec::new(),
                         spec_json: "{}".to_owned(),
                         max_attempts: Some(1),
+                        reuse_key: None,
                     }],
                 },
                 &self.admin_bearer,
