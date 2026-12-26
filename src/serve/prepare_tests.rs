@@ -214,6 +214,9 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
                 required_labels: Vec::new(),
                 spec_json: spec.to_string(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             };
         let deploy = serde_json::json!({

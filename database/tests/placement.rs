@@ -48,6 +48,7 @@ fn job(
         required_labels: database::types::ci::Labels::parse(labels)?,
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({}))?,
         max_attempts: database::types::ci::MaxAttempts::try_new(1)?,
+        matrix: None,
         reuse_key: None,
     })
 }

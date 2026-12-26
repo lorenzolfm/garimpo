@@ -916,6 +916,7 @@ memory_mib = 256
                 required_labels: database::types::ci::Labels::empty(),
                 spec_json,
                 max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+                matrix: None,
                 reuse_key: None,
             }],
         };

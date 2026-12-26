@@ -14,6 +14,14 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    fn job_matrix_capacity_available(
+        run_id: diesel::sql_types::BigInt,
+        matrix_group: diesel::sql_types::Nullable<crate::schema::sql_types::JobName>,
+        max_parallel: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveSmallint>,
+    ) -> diesel::sql_types::Bool;
+}
+
+diesel::define_sql_function! {
     fn ready_successor(
         candidate: diesel::sql_types::BigInt,
     ) -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>;

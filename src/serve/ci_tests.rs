@@ -221,6 +221,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 required_labels: Vec::new(),
                 spec_json: r#"{"cmd":"echo \u0000"}"#.to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -249,6 +252,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 required_labels: vec!["nix".to_owned()],
                 spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
                 max_attempts: Some(2),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -389,6 +395,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 required_labels: vec!["nix".to_owned()],
                 spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -525,6 +534,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 required_labels: Vec::new(),
                 spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -647,6 +659,9 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -800,6 +815,9 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -1162,6 +1180,9 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -1376,6 +1397,9 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
                 required_labels: vec![],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -1560,6 +1584,9 @@ async fn control_grpc_returns_project_performance_and_insights() {
                 required_labels: vec![],
                 spec_json: "{}".to_owned(),
                 max_attempts: None,
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -1912,6 +1939,9 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(2),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -2189,6 +2219,9 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
                     required_labels: Vec::new(),
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 }],
             })
@@ -2611,6 +2644,9 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
                     required_labels: Vec::new(),
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 },
                 crate::proto::NewJobInput {
@@ -2625,6 +2661,9 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
                     required_labels: Vec::new(),
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 },
             ],
@@ -3003,6 +3042,9 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 required_labels: vec!["homelab".to_owned()],
                 spec_json: r#"{"target":"garimpo-mutants","memory_mib":4096}"#.to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -3046,6 +3088,9 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             required_labels: vec!["homelab".to_owned()],
             spec_json: r#"{"run":"true"}"#.to_owned(),
             max_attempts: Some(1),
+            matrix_group: None,
+            matrix_fail_fast: None,
+            matrix_max_parallel: None,
             reuse_key: None,
         })
         .collect();
@@ -3191,6 +3236,9 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 required_labels: vec!["homelab".to_owned()],
                 spec_json: r#"{"target":"retried","memory_mib":4096}"#.to_owned(),
                 max_attempts: Some(2),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -3406,6 +3454,9 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
                 spec_json: r#"{"run":"true"}"#.to_owned(),
                 max_attempts: Some(2),
                 reuse_key: None,
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -3602,6 +3653,9 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                     required_labels: vec!["homelab-2".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 },
                 crate::proto::NewJobInput {
@@ -3616,6 +3670,9 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                     required_labels: vec!["homelab-2".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 },
             ],
@@ -3861,6 +3918,9 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
         })
         .to_string(),
         max_attempts: Some(1),
+        matrix_group: None,
+        matrix_fail_fast: None,
+        matrix_max_parallel: None,
         reuse_key: None,
     };
 
@@ -3922,6 +3982,9 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -4318,6 +4381,9 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
                 required_labels: Vec::new(),
                 spec_json: r#"{"cmd":"true"}"#.to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -4509,6 +4575,9 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                     required_labels: vec!["nix".to_owned()],
                     spec_json: r#"{"cmd":"true"}"#.to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 },
                 crate::proto::NewJobInput {
@@ -4523,6 +4592,9 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                     required_labels: vec!["nix".to_owned()],
                     spec_json: r#"{"cmd":"true"}"#.to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 },
             ],
@@ -5088,6 +5160,9 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
                 })
                 .to_string(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -5338,6 +5413,9 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
                 required_labels: Vec::new(),
                 spec_json: serde_json::json!({ "command": ["true"] }).to_string(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -5677,6 +5755,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -5804,6 +5885,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                     required_labels: Vec::new(),
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                     reuse_key: None,
                 }],
             })
@@ -5882,6 +5966,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -6244,6 +6331,9 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -6333,6 +6423,9 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -6525,6 +6618,9 @@ async fn watch_run_announces_the_annotations_version_that_list_run_annotations_s
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })

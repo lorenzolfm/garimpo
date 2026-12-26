@@ -204,6 +204,9 @@ pub fn plan_mutation_diff_job(
         required_labels: eval_job.required_labels.clone(),
         spec_json,
         max_attempts: Some(1),
+        matrix_group: None,
+        matrix_fail_fast: None,
+        matrix_max_parallel: None,
         reuse_key: None,
     }))
 }

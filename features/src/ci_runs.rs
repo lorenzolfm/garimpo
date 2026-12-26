@@ -928,7 +928,7 @@ pub async fn complete_job(
     worker_stats: Option<&crate::metrics::WorkerJobStats>,
     root_flake_has_x86_64_linux_checks: Option<bool>,
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
-    complete_job_with_summary(
+    Box::pin(complete_job_with_summary(
         pool,
         worker_id,
         job_id,
@@ -937,7 +937,7 @@ pub async fn complete_job(
         None,
         worker_stats,
         root_flake_has_x86_64_linux_checks,
-    )
+    ))
     .await
 }
 

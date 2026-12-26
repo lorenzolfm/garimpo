@@ -316,6 +316,9 @@ async fn execute_trigger(
             required_labels: default_labels,
             spec_json: "{}".to_owned(),
             max_attempts: Some(1),
+            matrix_group: None,
+            matrix_fail_fast: None,
+            matrix_max_parallel: None,
             reuse_key: None,
         }],
     };
@@ -391,6 +394,9 @@ fn parse_jobs_file(path: &std::path::Path) -> Result<Vec<crate::proto::NewJobInp
             required_labels: item.required_labels,
             spec_json: item.spec_json,
             max_attempts: item.max_attempts,
+            matrix_group: None,
+            matrix_fail_fast: None,
+            matrix_max_parallel: None,
             reuse_key: None,
         });
     }

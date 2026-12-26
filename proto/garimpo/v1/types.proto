@@ -330,6 +330,9 @@ message NewJobInput {
   string spec_json = 6;
   optional uint32 max_attempts = 7;
   optional bytes reuse_key = 8;
+  optional string matrix_group = 9;
+  optional bool matrix_fail_fast = 10;
+  optional uint32 matrix_max_parallel = 11;
 }
 
 message Worker {

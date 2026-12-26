@@ -4004,6 +4004,7 @@ pub(crate) fn ci_input(
             required_labels: project.default_labels.clone(),
             spec_json,
             max_attempts,
+            matrix: None,
             reuse_key: None,
         }],
     }
@@ -4295,6 +4296,7 @@ mod tests {
                     spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                     attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
                     max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+                    matrix: None,
                     automatic_retries: None,
                     lost_on_workers: None,
                     placement: None,
@@ -4706,6 +4708,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            matrix: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,
@@ -4898,6 +4901,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            matrix: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,
@@ -5379,6 +5383,7 @@ memory_mib = 512
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            matrix: None,
             reuse_key: None,
         }
     }

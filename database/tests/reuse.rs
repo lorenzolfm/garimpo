@@ -45,6 +45,7 @@ fn spec(
         required_labels: database::types::ci::Labels::empty(),
         spec_json: database::types::ci::JobSpecJson::try_new(json)?,
         max_attempts: database::types::ci::MaxAttempts::try_new(1)?,
+        matrix: None,
         reuse_key: Some(key(seed)),
     })
 }

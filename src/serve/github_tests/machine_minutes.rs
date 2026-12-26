@@ -150,6 +150,9 @@ impl Budget {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: build.spec(name).to_string(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             })
             .collect();

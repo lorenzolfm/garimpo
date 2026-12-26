@@ -747,6 +747,40 @@ fn parse_new_jobs(
                     tonic::Status::invalid_argument("jobs.max_attempts must be in 1..=100")
                 })?,
         };
+        let matrix = match (job.matrix_group, job.matrix_fail_fast, job.matrix_max_parallel) {
+            (None, None, None) => None,
+            (None, Some(_), _) | (None, _, Some(_)) => {
+                return Err(tonic::Status::invalid_argument(
+                    "jobs.matrix_fail_fast and jobs.matrix_max_parallel require jobs.matrix_group",
+                ));
+            },
+            (Some(raw_group), fail_fast, raw_max_parallel) => {
+                let group = database::types::JobName::try_from(raw_group).map_err(|error| {
+                    tonic::Status::invalid_argument(format!("jobs.matrix_group: {error}"))
+                })?;
+                let max_parallel = match raw_max_parallel {
+                    None => None,
+                    Some(raw) => {
+                        let parsed = i16::try_from(raw)
+                            .ok()
+                            .and_then(|value| {
+                                database::types::PositiveSmallint::try_from(value).ok()
+                            })
+                            .ok_or_else(|| {
+                                tonic::Status::invalid_argument(
+                                    "jobs.matrix_max_parallel must be in 1..=32767",
+                                )
+                            })?;
+                        Some(parsed)
+                    },
+                };
+                Some(database::queries::ci_runs::JobMatrixSpec {
+                    group,
+                    fail_fast: fail_fast.unwrap_or(true),
+                    max_parallel,
+                })
+            },
+        };
         let reuse_key =
             job.reuse_key.map(database::types::Sha256Digest::try_from).transpose().map_err(
                 |error| tonic::Status::invalid_argument(format!("jobs.reuse_key {error}")),
@@ -759,6 +793,7 @@ fn parse_new_jobs(
             required_labels,
             spec_json,
             max_attempts,
+            matrix,
             reuse_key,
         };
         if !job.valid_step_policy() {
@@ -6952,6 +6987,7 @@ mod tests {
             },
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            matrix: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,
@@ -7033,6 +7069,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
+            matrix: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,

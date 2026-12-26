@@ -2761,6 +2761,9 @@ github_repo_id = 630001
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -4042,6 +4045,9 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -4077,6 +4083,9 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
                 reuse_key: None,
             }],
         })
@@ -6056,6 +6065,9 @@ async fn report_steps(
             required_labels: vec!["homelab-2".to_owned()],
             spec_json: serde_json::json!({ "ci_toml_step": name }).to_string(),
             max_attempts: Some(1),
+            matrix_group: None,
+            matrix_fail_fast: None,
+            matrix_max_parallel: None,
             reuse_key: Some(vec![key; 32]),
         })
         .collect();
@@ -6172,6 +6184,9 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
         required_labels: vec!["homelab-2".to_owned()],
         spec_json: spec.to_string(),
         max_attempts: Some(1),
+        matrix_group: None,
+        matrix_fail_fast: None,
+        matrix_max_parallel: None,
         reuse_key: None,
     };
     let boot = "checks.x86_64-linux.boot";
@@ -6958,6 +6973,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"flake_attr":"checks.x86_64-linux.fmtRust"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                         reuse_key: None,
                     },
                     crate::proto::NewJobInput {
@@ -6972,6 +6990,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"flake_attr":"checks.x86_64-linux.clippy"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                         reuse_key: None,
                     },
                     crate::proto::NewJobInput {
@@ -6986,6 +7007,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                         reuse_key: None,
                     },
                     crate::proto::NewJobInput {
@@ -7000,6 +7024,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"ci_toml_step":"mutants"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                         reuse_key: None,
                     },
                 ],
@@ -9308,6 +9335,9 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
             required_labels: vec!["homelab-2".to_owned()],
             spec_json: "{}".to_owned(),
             max_attempts: Some(1),
+            matrix_group: None,
+            matrix_fail_fast: None,
+            matrix_max_parallel: None,
             reuse_key: None,
         }],
     };

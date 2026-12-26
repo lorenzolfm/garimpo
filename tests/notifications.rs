@@ -151,6 +151,7 @@ impl Harness {
                     required_labels: database::types::ci::Labels::empty(),
                     spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                     max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+                    matrix: None,
                     reuse_key: None,
                 }],
             },
