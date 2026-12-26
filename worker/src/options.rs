@@ -104,6 +104,7 @@ pub struct RunOptions {
     pub nix_daemon_observer: Option<std::path::PathBuf>,
     pub owner_active_cmd: Option<std::path::PathBuf>,
     pub budget: Option<BudgetConfig>,
+    pub step_cache: crate::step_cache::StepCacheConfig,
     pub role: Role,
     pub pause_file: Option<std::path::PathBuf>,
 }
@@ -176,6 +177,8 @@ struct Given {
     budget_memory_mib: Option<String>,
     budget_max_jobs: Option<String>,
     budget_memory_floor_mib: Option<String>,
+    step_cache_max_mib: Option<String>,
+    step_cache_idle_ttl_secs: Option<String>,
     budget_limit_cores_millicores: Option<String>,
     budget_limit_memory_mib: Option<String>,
     present_budget_cores_millicores: Option<String>,
@@ -267,6 +270,8 @@ impl RunOptions {
                 "--budget-memory-mib" => "--budget-memory-mib",
                 "--budget-max-jobs" => "--budget-max-jobs",
                 "--budget-memory-floor-mib" => "--budget-memory-floor-mib",
+                "--step-cache-max-mib" => "--step-cache-max-mib",
+                "--step-cache-idle-ttl-secs" => "--step-cache-idle-ttl-secs",
                 "--budget-limit-cores-millicores" => "--budget-limit-cores-millicores",
                 "--budget-limit-memory-mib" => "--budget-limit-memory-mib",
                 "--present-budget-cores-millicores" => "--present-budget-cores-millicores",
@@ -327,6 +332,12 @@ impl RunOptions {
                 "--budget-max-jobs" => set_once(&mut given.budget_max_jobs, name, value)?,
                 "--budget-memory-floor-mib" => {
                     set_once(&mut given.budget_memory_floor_mib, name, value)?;
+                },
+                "--step-cache-max-mib" => {
+                    set_once(&mut given.step_cache_max_mib, name, value)?;
+                },
+                "--step-cache-idle-ttl-secs" => {
+                    set_once(&mut given.step_cache_idle_ttl_secs, name, value)?;
                 },
                 "--budget-limit-cores-millicores" => {
                     set_once(&mut given.budget_limit_cores_millicores, name, value)?;
@@ -532,6 +543,10 @@ impl RunOptions {
             given.budget_memory_floor_mib.as_deref(),
             is_deploy,
         )?;
+        let step_cache = parse_step_cache_config(
+            given.step_cache_max_mib.as_deref(),
+            given.step_cache_idle_ttl_secs.as_deref(),
+        )?;
         let workstation = parse_workstation_config(
             budget,
             given.present_budget_cores_millicores.as_deref(),
@@ -584,10 +599,48 @@ impl RunOptions {
             nix_daemon_observer,
             owner_active_cmd,
             budget,
+            step_cache,
             role,
             pause_file,
         })
     }
+}
+
+fn parse_step_cache_config(
+    max_mib_raw: Option<&str>,
+    idle_ttl_secs_raw: Option<&str>,
+) -> Result<crate::step_cache::StepCacheConfig, OptionError> {
+    let default = crate::step_cache::StepCacheConfig::default();
+    let max_bytes = match max_mib_raw {
+        None => default.max_bytes,
+        Some(raw) => {
+            let mib: u64 = raw.parse().map_err(|_| OptionError::Invalid {
+                flag: "--step-cache-max-mib",
+                reason: "must be whole MiB in 1..=1048576",
+            })?;
+            if !(crate::step_cache::STEP_CACHE_MAX_MIB_MIN
+                ..=crate::step_cache::STEP_CACHE_MAX_MIB_MAX)
+                .contains(&mib)
+            {
+                return Err(OptionError::Invalid {
+                    flag: "--step-cache-max-mib",
+                    reason: "must be whole MiB in 1..=1048576",
+                });
+            }
+            mib * 1024 * 1024
+        },
+    };
+    let idle_ttl = match idle_ttl_secs_raw {
+        None => default.idle_ttl,
+        Some(raw) => seconds(
+            "--step-cache-idle-ttl-secs",
+            raw,
+            std::time::Duration::from_secs(crate::step_cache::STEP_CACHE_IDLE_TTL_SECS_MIN),
+            std::time::Duration::from_secs(crate::step_cache::STEP_CACHE_IDLE_TTL_SECS_MAX),
+            "must be whole seconds in 60..=31536000",
+        )?,
+    };
+    Ok(crate::step_cache::StepCacheConfig { max_bytes, idle_ttl })
 }
 
 fn parse_pressure(values: &[String]) -> Result<crate::pressure::Thresholds, OptionError> {
@@ -1437,6 +1490,32 @@ mod tests {
         match options.role {
             crate::options::Role::Workstation(config) => config,
             other => panic!("expected a workstation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_step_cache_quota_and_idle_ttl_options() {
+        let default_parsed = parse(&REQUIRED).unwrap();
+        assert_eq!(default_parsed.step_cache, crate::step_cache::StepCacheConfig::default());
+
+        let mut custom = REQUIRED.to_vec();
+        custom.extend(["--step-cache-max-mib", "512", "--step-cache-idle-ttl-secs", "3600"]);
+        let parsed = parse(&custom).unwrap();
+        assert_eq!(parsed.step_cache.max_bytes, 512 * 1024 * 1024);
+        assert_eq!(parsed.step_cache.idle_ttl, std::time::Duration::from_secs(3600));
+
+        for invalid in [
+            &["--step-cache-max-mib", "0"][..],
+            &["--step-cache-max-mib", "1048577"][..],
+            &["--step-cache-idle-ttl-secs", "59"][..],
+            &["--step-cache-idle-ttl-secs", "31536001"][..],
+        ] {
+            let mut arguments = REQUIRED.to_vec();
+            arguments.extend(invalid);
+            assert!(
+                matches!(parse(&arguments), Err(crate::options::OptionError::Invalid { .. })),
+                "{invalid:?}"
+            );
         }
     }
 

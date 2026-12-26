@@ -2888,6 +2888,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
         owner_active_cmd: None,
         nix_gc: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let worker = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
         options,

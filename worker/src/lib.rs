@@ -21,6 +21,7 @@ mod reuse_key;
 pub mod secrets;
 pub mod step;
 pub mod step_artifacts;
+pub mod step_cache;
 pub mod step_summary;
 
 #[expect(
@@ -171,6 +172,9 @@ options (run):
   --present-budget-max-jobs <n>
                               builds at once within that budget
   --pause-file <path>         stop every job while this file exists
+  --step-cache-max-mib <mib>  max worker-local step cache size in MiB (default: 10240)
+  --step-cache-idle-ttl-secs <n>
+                              idle seconds before a step cache entry expires (default: 604800)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)

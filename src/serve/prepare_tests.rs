@@ -159,6 +159,7 @@ impl Deploys {
             owner_active_cmd: None,
             nix_gc: None,
             budget: None,
+            step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
         };
         tokio::spawn(garimpo_worker::agent::serve_with_runtime(
             options,

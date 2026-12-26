@@ -150,6 +150,26 @@ pub fn build_step_invocation_with_summary(
     forwarded_env_keys: &[String],
     summary_mount: Option<&str>,
 ) -> CommandInvocation {
+    let extra_mounts: Vec<&str> = summary_mount.into_iter().collect();
+    build_step_invocation_with_mounts(
+        step,
+        repo_dir,
+        config,
+        forwarded_env_keys,
+        &extra_mounts,
+        &[],
+    )
+}
+
+#[must_use]
+pub fn build_step_invocation_with_mounts(
+    step: &crate::config::StepConfig,
+    repo_dir: &std::path::Path,
+    config: &StepExecutorConfig,
+    forwarded_env_keys: &[String],
+    extra_mounts: &[&str],
+    container_env_overrides: &[(&str, &str)],
+) -> CommandInvocation {
     let offline = matches!(step.sandbox, crate::config::SandboxMode::NetworkNone);
     let (inner_program, inner_args, include_nix_vars) = match &step.action {
         crate::config::StepAction::Command(command) => {
@@ -226,9 +246,9 @@ pub fn build_step_invocation_with_summary(
                 "--volume".to_owned(),
                 format!("{}:/workspace:{mount_mode}", repo_dir.display()),
             ];
-            if let Some(mount) = summary_mount {
+            for mount in extra_mounts {
                 args.push("--volume".to_owned());
-                args.push(mount.to_owned());
+                args.push((*mount).to_owned());
             }
             if container.network == crate::config::ContainerNetwork::None {
                 args.push("--network=none".to_owned());
@@ -236,6 +256,10 @@ pub fn build_step_invocation_with_summary(
             for key in forwarded_env_keys {
                 args.push("--env".to_owned());
                 args.push(key.clone());
+            }
+            for (key, value) in container_env_overrides {
+                args.push("--env".to_owned());
+                args.push(format!("{key}={value}"));
             }
             args.push(container.image.clone());
             args.push(inner_program);
@@ -1344,5 +1368,42 @@ image = "alpine:3.21"
         assert!(combined.contains("staging|true|[REDACTED]"), "unexpected logs: {combined}");
         assert!(!combined.contains("super_secret_token_value"));
         assert!(!combined.contains("override_attempt"));
+    }
+
+    #[test]
+    fn container_invocation_mounts_job_scoped_home_cache_without_shared_store() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+command = ["cargo", "test"]
+sandbox = { mode = "container", image = "rust:1.85" }
+
+[[steps.cache]]
+paths = ["target", "~/.cargo/registry/cache"]
+key = 'cargo-{os}-{arch}-{hash_files("Cargo.lock")}'
+"#,
+        )
+        .unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        let home_mount =
+            crate::step_cache::container_home_mount_arg(std::path::Path::new("/tmp/job-1/home"))
+                .unwrap();
+        let inv = crate::step::build_step_invocation_with_mounts(
+            &config.steps[0],
+            std::path::Path::new("/tmp/job-1/src"),
+            &exec_cfg,
+            &[],
+            &["/tmp/job-1/summary:/run/garimpo-summary:rw", &home_mount],
+            &[("HOME", crate::step_cache::CONTAINER_HOME_MOUNT_DIR)],
+        );
+        assert!(inv.args.contains(&"/tmp/job-1/home:/run/garimpo-home:rw".to_owned()));
+        assert!(inv.args.contains(&"HOME=/run/garimpo-home".to_owned()));
+        assert!(!inv.args.iter().any(|arg| arg.contains("step-caches")));
     }
 }

@@ -5543,7 +5543,7 @@ async fn execute_step(
     let mut may_run_again = secrets.is_empty();
     let may_replace_worker =
         matches!(purpose, StepPurpose::Run { .. }) && context.options.is_deploy_worker();
-    let (argv, step_env, command_label, artifact_rules, junit_reports) = match target {
+    let (argv, step_env, command_label, artifact_rules, junit_reports, step_caches) = match target {
         StepJobTarget::CiTomlStep { name: step_name, secrets: planned_secrets } => {
             let step_name = step_name.as_str();
             let host_system = context.host.nix_system();
@@ -5686,15 +5686,49 @@ async fn execute_step(
             } else {
                 None
             };
+            let home_mount = if is_container
+                && step_cfg.cache.iter().any(crate::config::StepCacheSpec::has_home_paths)
+            {
+                match crate::step_cache::container_home_mount_arg(&scratch.join("home")) {
+                    Ok(mount) => Some(mount),
+                    Err(path) => {
+                        return (
+                            failed(
+                                None,
+                                format!(
+                                    "Cache home path `{path}` cannot be mounted into \
+                                         container."
+                                ),
+                            ),
+                            stats,
+                        );
+                    },
+                }
+            } else {
+                None
+            };
+            let mut extra_mounts: Vec<&str> = Vec::new();
+            if let Some(mount) = summary_mount.as_deref() {
+                extra_mounts.push(mount);
+            }
+            if let Some(mount) = home_mount.as_deref() {
+                extra_mounts.push(mount);
+            }
+            let container_env_overrides: Vec<(&str, &str)> = if home_mount.is_some() {
+                vec![("HOME", crate::step_cache::CONTAINER_HOME_MOUNT_DIR)]
+            } else {
+                Vec::new()
+            };
             let mut step_exec =
                 crate::step::StepExecutorConfig::new(host_system, runtime_env.clone());
             step_exec.nix_binary.clone_from(&context.options.nix_binary);
-            let invocation = crate::step::build_step_invocation_with_summary(
+            let invocation = crate::step::build_step_invocation_with_mounts(
                 step_cfg,
                 &source,
                 &step_exec,
                 &forwarded_env_keys,
-                summary_mount.as_deref(),
+                &extra_mounts,
+                &container_env_overrides,
             );
             let include_nix_vars = !is_container;
             let step_secrets: Vec<_> =
@@ -5740,7 +5774,14 @@ async fn execute_step(
                         downloads: step_cfg.download_artifacts.clone(),
                     })
                 };
-            (argv, env, label, artifact_rules, step_cfg.junit_reports.clone())
+            (
+                argv,
+                env,
+                label,
+                artifact_rules,
+                step_cfg.junit_reports.clone(),
+                step_cfg.cache.clone(),
+            )
         },
         StepJobTarget::Command(argv) => {
             let mut env = base_env;
@@ -5755,7 +5796,7 @@ async fn execute_step(
                     .map(|(key, value)| (key.to_owned(), value)),
             );
             let label = argv.join(" ");
-            (argv, env, label, None, Vec::new())
+            (argv, env, label, None, Vec::new(), Vec::new())
         },
         StepJobTarget::DefaultCommand => {
             let argv = context.options.command.clone();
@@ -5771,9 +5812,36 @@ async fn execute_step(
                     .map(|(key, value)| (key.to_owned(), value)),
             );
             let label = argv.join(" ");
-            (argv, env, label, None, Vec::new())
+            (argv, env, label, None, Vec::new(), Vec::new())
         },
     };
+
+    let cache_store = crate::step_cache::StepCacheStore::new(
+        context.options.state_dir.join(crate::agent::CACHE_DIR).join(crate::agent::STEP_CACHE_DIR),
+        context.options.step_cache,
+    );
+    let cache_scope = crate::step_cache::CacheScope::from_run(
+        project.id,
+        &project.default_branch,
+        &run.ref_name,
+        run.pr_number,
+        run.trigger_event() == crate::proto::RunTriggerEvent::PullRequest,
+    );
+    let mut restored_caches = Vec::new();
+    if !step_caches.is_empty() {
+        let host_system = context.host.nix_system();
+        let home_dir = scratch.join("home");
+        restored_caches = restore_step_caches(
+            &cache_store,
+            &cache_scope,
+            host_system,
+            &source,
+            &home_dir,
+            &step_caches,
+            logs,
+        )
+        .await;
+    }
 
     if let (Some(lease_id), Some(rules)) = (lease_id, &artifact_rules)
         && !rules.downloads.is_empty()
@@ -5910,6 +5978,13 @@ async fn execute_step(
             ending = finish_step_artifacts(upload, ending, logs, stopper).await;
         }
     }
+    if matches!(ending, Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_)))
+        && !restored_caches.is_empty()
+    {
+        let home_dir = scratch.join("home");
+        save_step_caches(&cache_store, &cache_scope, &source, &home_dir, restored_caches, logs)
+            .await;
+    }
     if matches!(
         ending,
         Ending::Complete(
@@ -5923,6 +5998,112 @@ async fn execute_step(
     env.retain(|(key, _)| !secrets.iter().any(|(name, _)| name.as_str() == key));
     stats.executed = Some(ExecutedCommand { argv, cwd: source, env });
     (ending, stats)
+}
+
+async fn restore_step_caches(
+    store: &crate::step_cache::StepCacheStore,
+    scope: &crate::step_cache::CacheScope,
+    host_system: crate::NixSystem,
+    workspace_dir: &std::path::Path,
+    home_dir: &std::path::Path,
+    specs: &[crate::config::StepCacheSpec],
+    logs: &crate::upload::Sender,
+) -> Vec<(crate::step_cache::EvaluatedStepCache, crate::step_cache::RestoreOutcome)> {
+    let mut restored = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let store_clone = store.clone();
+        let scope_clone = scope.clone();
+        let workspace_clone = workspace_dir.to_path_buf();
+        let home_clone = home_dir.to_path_buf();
+        let spec_clone = spec.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let evaluated = crate::step_cache::EvaluatedStepCache::evaluate(
+                &workspace_clone,
+                host_system,
+                &spec_clone,
+            )?;
+            let outcome =
+                store_clone.restore(&scope_clone, &evaluated, &workspace_clone, &home_clone)?;
+            Ok::<_, crate::step_cache::StepCacheError>((evaluated, outcome))
+        })
+        .await;
+        match result {
+            Ok(Ok((evaluated, outcome))) => {
+                match outcome.hit {
+                    crate::step_cache::RestoreHitKind::Exact => {
+                        logs.system(&format!(
+                            "cache: exact hit for `{}` (restored {} bytes, {} files)",
+                            evaluated.key, outcome.restored_bytes, outcome.file_count
+                        ))
+                        .await;
+                    },
+                    crate::step_cache::RestoreHitKind::Fallback => {
+                        let matched = outcome.matched_key.as_deref().unwrap_or("");
+                        logs.system(&format!(
+                            "cache: fallback hit `{matched}` for `{}` (restored {} bytes, {} \
+                             files)",
+                            evaluated.key, outcome.restored_bytes, outcome.file_count
+                        ))
+                        .await;
+                    },
+                    crate::step_cache::RestoreHitKind::Miss => {
+                        logs.system(&format!("cache: miss for `{}`", evaluated.key)).await;
+                    },
+                }
+                restored.push((evaluated, outcome));
+            },
+            Ok(Err(error)) => {
+                logs.system(&format!("cache: restore warning: {error}")).await;
+            },
+            Err(error) => {
+                logs.system(&format!("cache: restore task failed: {error}")).await;
+            },
+        }
+    }
+    restored
+}
+
+async fn save_step_caches(
+    store: &crate::step_cache::StepCacheStore,
+    scope: &crate::step_cache::CacheScope,
+    workspace_dir: &std::path::Path,
+    home_dir: &std::path::Path,
+    entries: Vec<(crate::step_cache::EvaluatedStepCache, crate::step_cache::RestoreOutcome)>,
+    logs: &crate::upload::Sender,
+) {
+    for (evaluated, outcome) in entries {
+        let store_clone = store.clone();
+        let scope_clone = scope.clone();
+        let workspace_clone = workspace_dir.to_path_buf();
+        let home_clone = home_dir.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || {
+            store_clone.save(&scope_clone, &evaluated, &outcome, &workspace_clone, &home_clone)
+        })
+        .await;
+        match result {
+            Ok(Ok(crate::step_cache::SaveOutcome::Saved {
+                key,
+                compressed_bytes,
+                uncompressed_bytes,
+                file_count,
+            })) => {
+                logs.system(&format!(
+                    "cache: saved `{key}` ({compressed_bytes} bytes compressed, \
+                     {uncompressed_bytes} bytes uncompressed, {file_count} files)"
+                ))
+                .await;
+            },
+            Ok(Ok(crate::step_cache::SaveOutcome::Skipped { key, reason })) => {
+                logs.system(&format!("cache: skipped save for `{key}` ({reason})")).await;
+            },
+            Ok(Err(error)) => {
+                logs.system(&format!("cache: save warning: {error}")).await;
+            },
+            Err(error) => {
+                logs.system(&format!("cache: save task failed: {error}")).await;
+            },
+        }
+    }
 }
 
 fn whole_tail_lines(tail: &[u8]) -> &[u8] {
@@ -9044,6 +9225,7 @@ mod tests {
             nix_daemon_observer: None,
             owner_active_cmd: None,
             budget: None,
+            step_cache: crate::step_cache::StepCacheConfig::default(),
         };
         let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
         let host = crate::HostInfo::detect().unwrap();
@@ -9134,6 +9316,7 @@ mod tests {
                 nix_daemon_observer: None,
                 owner_active_cmd: None,
                 budget: None,
+                step_cache: crate::step_cache::StepCacheConfig::default(),
             },
             host: crate::HostInfo::detect().unwrap(),
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -14489,6 +14672,281 @@ image = "alpine:3.21"
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn step_cache_hits_on_repeat_run_isolates_prs_and_warns_without_failing_step() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-step-cache-e2e-{}", uuid::Uuid::new_v4()));
+        let root = scratch.join("origin");
+        let author = scratch.join("author");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        git(&author, &["config", "user.email", "test@example.com"]);
+        git(&author, &["config", "user.name", "Test"]);
+
+        let ci_toml = concat!(
+            "[nix]\nenabled = false\n\n",
+            "[[steps]]\nname = \"build\"\n",
+            "command = \"",
+            "if [ -f target/stamp.txt ]; then printf 'WS=%s\\n' \\\"$(cat target/stamp.txt)\\\"; ",
+            "else printf 'WS=EMPTY\\n'; fi; ",
+            "if [ -f \\\"$HOME/.cargo/stamp.txt\\\" ]; then ",
+            "printf 'HOME=%s\\n' \\\"$(cat \\\"$HOME/.cargo/stamp.txt\\\")\\\"; ",
+            "else printf 'HOME=EMPTY\\n'; fi; ",
+            "mkdir -p target \\\"$HOME/.cargo\\\"; ",
+            "printf '%s' \\\"$(cat Cargo.lock)\\\" > target/stamp.txt; ",
+            "printf 'home-%s' \\\"$(cat Cargo.lock)\\\" > \\\"$HOME/.cargo/stamp.txt\\\"\"\n",
+            "[[steps.cache]]\n",
+            "paths = [\"target\", \"~/.cargo\"]\n",
+            "key = \"cargo-{os}-{arch}-{hash_files(\\\"Cargo.lock\\\")}\"\n",
+            "restore_keys = [\"cargo-{os}-{arch}-\"]\n\n",
+            "[[steps]]\nname = \"symlink-warn\"\n",
+            "command = \"ln -s /etc out\"\n",
+            "[[steps.cache]]\n",
+            "paths = [\"out\"]\n",
+            "key = \"out-{os}-{arch}\"\n",
+        );
+        std::fs::write(author.join("ci.toml"), ci_toml).unwrap();
+        std::fs::write(author.join("Cargo.lock"), "main-v1").unwrap();
+        git(&author, &["add", "ci.toml", "Cargo.lock"]);
+        git(&author, &["commit", "--quiet", "-m", "main v1"]);
+        let main_sha = git(&author, &["rev-parse", "HEAD"]);
+
+        git(&author, &["checkout", "--quiet", "-b", "pr-42"]);
+        std::fs::write(author.join("Cargo.lock"), "pr-v2").unwrap();
+        git(&author, &["add", "Cargo.lock"]);
+        git(&author, &["commit", "--quiet", "-m", "pr v2"]);
+        let pr_sha = git(&author, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("lorenzolfm/garimpo.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        let context = test_context(
+            &scratch,
+            format!("file://{}", root.display()),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        let run_step = |job_id: i64,
+                        step_name: &str,
+                        trigger: crate::proto::RunTriggerEvent,
+                        ref_name: &str,
+                        head_sha: &str,
+                        pr_number: Option<u32>| {
+            let project = crate::proto::Project {
+                id: 7,
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: Some(100),
+                installation_id: Some(200),
+                visibility: i32::from(crate::proto::ProjectVisibility::Private),
+                mode: i32::from(crate::proto::ProjectMode::Gate),
+                trust_policy: None,
+                default_labels: vec!["homelab-2".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                created_at: None,
+                updated_at: None,
+                managed_in_git: true,
+                last_run_has_x86_64_linux_checks: None,
+                cache_name: None,
+                default_branch: "main".to_owned(),
+                config_sync_error: None,
+                config_sync_error_at: None,
+                hold_bot_pull_requests: false,
+            };
+            let run = crate::proto::Run {
+                id: job_id,
+                project_id: 7,
+                trigger_event: i32::from(trigger),
+                ref_name: ref_name.to_owned(),
+                head_sha: head_sha.to_owned(),
+                base_sha: None,
+                pr_number,
+                actor: "lorenzolfm".to_owned(),
+                state: i32::from(crate::proto::RunState::Running),
+                cancel_reason: None,
+                superseded_by_run_id: None,
+                version: 1,
+                annotations_version: 0,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                pr_sender_is_bot: None,
+                pr_prior_human_push: None,
+                activity: None,
+                priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
+                failure_cause: 0,
+                root_flake_has_x86_64_linux_checks: None,
+                public_id: None,
+                inputs: std::collections::HashMap::new(),
+                ci_schedule: None,
+            };
+            let job = crate::proto::Job {
+                earlier_attempts: Vec::new(),
+                retry_at: None,
+                lost_on_workers: Vec::new(),
+                lost_lease_terminal: false,
+                id: job_id,
+                run_id: job_id,
+                name: step_name.to_owned(),
+                kind: i32::from(crate::proto::JobKind::Step),
+                depends_on: Vec::new(),
+                required_arch: i32::from(crate::proto::WorkerArch::X8664),
+                required_labels: vec!["homelab-2".to_owned()],
+                spec_json: serde_json::json!({ "ci_toml_step": step_name }).to_string(),
+                state: i32::from(crate::proto::JobState::Running),
+                attempt: 1,
+                max_attempts: 1,
+                worker_id: Some(1),
+                lease_id: job_id,
+                lease_expires_at: None,
+                github_check_run_id: None,
+                replaced_by_run_id: None,
+                reused_from_run_id: None,
+                wait_reason: None,
+                placement: None,
+                network_failure: false,
+                measured_size: None,
+                expected_size: None,
+                summary_markdown: None,
+                exit_code: None,
+                failure_cause: 0,
+                failure_line: None,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                public_id: None,
+            };
+            let assignment = crate::proto::LeasedJobAssignment {
+                expected_size: None,
+                job: Some(job.clone()),
+                run: Some(run),
+                project: Some(project),
+                lease_id: job_id,
+                lease_expires_at: None,
+                secrets: Vec::new(),
+                clone_token: None,
+                cache_push_name: None,
+                cache_substituter: None,
+                cache_machines: Vec::new(),
+                assigned_cores: None,
+                cache_upstream_public_keys: Vec::new(),
+                cache_push_branches: Vec::new(),
+                log_positions: true,
+            };
+            let ctx = &context;
+            async move {
+                let job_scratch = ctx.jobs_dir.join(format!("cache-job-{job_id}"));
+                let (logs, mut receiver) = crate::upload::channel();
+                let mut stopper = crate::process::Stopper::new(
+                    tokio_util::sync::CancellationToken::new(),
+                    std::time::Duration::from_mins(1),
+                    tokio::spawn(std::future::pending()),
+                );
+                let (ending, _stats) = crate::job::execute(
+                    ctx,
+                    &assignment,
+                    None,
+                    &job,
+                    &job_scratch,
+                    &mut ctx.local_work.share().await,
+                    &logs,
+                    &mut stopper,
+                )
+                .await;
+                drop(logs);
+                let mut log_bytes = Vec::new();
+                while let Some((_, bytes, _)) = receiver.recv().await {
+                    log_bytes.extend_from_slice(&bytes);
+                }
+                let log_text = String::from_utf8(log_bytes).unwrap();
+                (ending, log_text)
+            }
+        };
+
+        let (end1, log1) = run_step(
+            101,
+            "build",
+            crate::proto::RunTriggerEvent::Push,
+            "refs/heads/main",
+            &main_sha,
+            None,
+        )
+        .await;
+        assert_eq!(summary(&end1).0, "succeeded", "{log1}");
+        assert!(log1.contains("cache: miss"), "{log1}");
+        assert!(log1.contains("WS=EMPTY"), "{log1}");
+        assert!(log1.contains("HOME=EMPTY"), "{log1}");
+        assert!(log1.contains("cache: saved"), "{log1}");
+
+        let (end2, log2) = run_step(
+            102,
+            "build",
+            crate::proto::RunTriggerEvent::Push,
+            "refs/heads/main",
+            &main_sha,
+            None,
+        )
+        .await;
+        assert_eq!(summary(&end2).0, "succeeded", "{log2}");
+        assert!(log2.contains("cache: exact hit"), "{log2}");
+        assert!(log2.contains("WS=main-v1"), "{log2}");
+        assert!(log2.contains("HOME=home-main-v1"), "{log2}");
+        assert!(log2.contains("cache: skipped save"), "{log2}");
+
+        let (end3, log3) = run_step(
+            103,
+            "build",
+            crate::proto::RunTriggerEvent::PullRequest,
+            "refs/pull/42/head",
+            &pr_sha,
+            Some(42),
+        )
+        .await;
+        assert_eq!(summary(&end3).0, "succeeded", "{log3}");
+        assert!(log3.contains("cache: fallback hit"), "{log3}");
+        assert!(log3.contains("WS=main-v1"), "{log3}");
+        assert!(log3.contains("HOME=home-main-v1"), "{log3}");
+        assert!(log3.contains("cache: saved"), "{log3}");
+
+        let (end4, log4) = run_step(
+            104,
+            "build",
+            crate::proto::RunTriggerEvent::Push,
+            "refs/heads/main",
+            &main_sha,
+            None,
+        )
+        .await;
+        assert_eq!(summary(&end4).0, "succeeded", "{log4}");
+        assert!(log4.contains("cache: exact hit"), "{log4}");
+        assert!(log4.contains("WS=main-v1"), "{log4}");
+        assert!(log4.contains("HOME=home-main-v1"), "{log4}");
+
+        let (end5, log5) = run_step(
+            105,
+            "symlink-warn",
+            crate::proto::RunTriggerEvent::Push,
+            "refs/heads/main",
+            &main_sha,
+            None,
+        )
+        .await;
+        assert_eq!(summary(&end5).0, "succeeded", "{log5}");
+        assert!(log5.contains("cache: save warning"), "{log5}");
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
     #[derive(Clone)]
     enum MockDownload {
         Serve { delay: std::time::Duration },
@@ -15004,6 +15462,249 @@ image = "alpine:3.21"
                 .unwrap_err();
         assert_eq!(error, "Required upstream artifact `missing` from step `build` was not found.");
         assert_eq!(harness.state.list_count("build"), 2);
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn container_step_restores_and_saves_workspace_and_home_caches_without_mounting_store() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = std::env::temp_dir()
+            .join(format!("garimpo-container-cache-e2e-{}", uuid::Uuid::new_v4()));
+        let root = scratch.join("origin");
+        let author = scratch.join("author");
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        git(&author, &["config", "user.email", "test@example.com"]);
+        git(&author, &["config", "user.name", "Test"]);
+
+        let ci_toml = concat!(
+            "[nix]\nenabled = false\n\n",
+            "[[steps]]\nname = \"container-build\"\n",
+            "command = \"echo inside-container\"\n",
+            "[steps.sandbox]\nmode = \"container\"\n",
+            "image = \"docker.io/library/rust:1.86-slim\"\n",
+            "[[steps.cache]]\n",
+            "paths = [\"target\", \"~/.cargo\"]\n",
+            "key = \"container-{os}-{arch}-{hash_files(\\\"Cargo.lock\\\")}\"\n",
+        );
+        std::fs::write(author.join("ci.toml"), ci_toml).unwrap();
+        std::fs::write(author.join("Cargo.lock"), "lock-1").unwrap();
+        git(&author, &["add", "ci.toml", "Cargo.lock"]);
+        git(&author, &["commit", "--quiet", "-m", "add container cache"]);
+        let head_sha = git(&author, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("lorenzolfm/garimpo.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        let argv_log = scratch.join("podman-args.log");
+        let fake_podman = bin_dir.join("podman");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             ws=\"\"\n\
+             home_mount=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = \"--volume\" ]; then\n\
+                 case \"$arg\" in\n\
+                   *:/workspace:rw) ws=\"${{arg%%:/workspace:rw}}\" ;;\n\
+                   *:/run/garimpo-home:rw) home_mount=\"${{arg%%:/run/garimpo-home:rw}}\" ;;\n\
+                 esac\n\
+               fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             if [ -f \"$ws/target/c.txt\" ]; then\n\
+               printf 'CWS=%s\\n' \"$(cat \"$ws/target/c.txt\")\"\n\
+             else\n\
+               printf 'CWS=EMPTY\\n'\n\
+             fi\n\
+             if [ -f \"$home_mount/.cargo/h.txt\" ]; then\n\
+               printf 'CHOME=%s\\n' \"$(cat \"$home_mount/.cargo/h.txt\")\"\n\
+             else\n\
+               printf 'CHOME=EMPTY\\n'\n\
+             fi\n\
+             mkdir -p \"$ws/target\" \"$home_mount/.cargo\"\n\
+             printf 'ws-cached' > \"$ws/target/c.txt\"\n\
+             printf 'home-cached' > \"$home_mount/.cargo/h.txt\"\n",
+            argv_log.display(),
+        );
+        std::fs::write(&fake_podman, script).unwrap();
+        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut context = test_context(
+            &scratch,
+            format!("file://{}", root.display()),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        context.runtime_env.path = format!("{}:{}", bin_dir.display(), context.runtime_env.path);
+
+        let run_once = |job_id: i64| {
+            let project = crate::proto::Project {
+                id: 9,
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: Some(100),
+                installation_id: Some(200),
+                visibility: i32::from(crate::proto::ProjectVisibility::Private),
+                mode: i32::from(crate::proto::ProjectMode::Gate),
+                trust_policy: None,
+                default_labels: vec!["homelab-2".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                created_at: None,
+                updated_at: None,
+                managed_in_git: true,
+                last_run_has_x86_64_linux_checks: None,
+                cache_name: None,
+                default_branch: "main".to_owned(),
+                config_sync_error: None,
+                config_sync_error_at: None,
+                hold_bot_pull_requests: false,
+            };
+            let run = crate::proto::Run {
+                id: job_id,
+                project_id: 9,
+                trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: head_sha.clone(),
+                base_sha: None,
+                pr_number: None,
+                actor: "lorenzolfm".to_owned(),
+                state: i32::from(crate::proto::RunState::Running),
+                cancel_reason: None,
+                superseded_by_run_id: None,
+                version: 1,
+                annotations_version: 0,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                pr_sender_is_bot: None,
+                pr_prior_human_push: None,
+                activity: None,
+                priority: i32::from(crate::proto::RunPriority::High),
+                priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
+                failure_cause: 0,
+                root_flake_has_x86_64_linux_checks: None,
+                public_id: None,
+                inputs: std::collections::HashMap::new(),
+                ci_schedule: None,
+            };
+            let job = crate::proto::Job {
+                earlier_attempts: Vec::new(),
+                retry_at: None,
+                lost_on_workers: Vec::new(),
+                lost_lease_terminal: false,
+                id: job_id,
+                run_id: job_id,
+                name: "container-build".to_owned(),
+                kind: i32::from(crate::proto::JobKind::Step),
+                depends_on: Vec::new(),
+                required_arch: i32::from(crate::proto::WorkerArch::X8664),
+                required_labels: vec!["homelab-2".to_owned()],
+                spec_json: serde_json::json!({ "ci_toml_step": "container-build" }).to_string(),
+                state: i32::from(crate::proto::JobState::Running),
+                attempt: 1,
+                max_attempts: 1,
+                worker_id: Some(1),
+                lease_id: job_id,
+                lease_expires_at: None,
+                github_check_run_id: None,
+                replaced_by_run_id: None,
+                reused_from_run_id: None,
+                wait_reason: None,
+                placement: None,
+                network_failure: false,
+                measured_size: None,
+                expected_size: None,
+                summary_markdown: None,
+                exit_code: None,
+                failure_cause: 0,
+                failure_line: None,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                public_id: None,
+            };
+            let assignment = crate::proto::LeasedJobAssignment {
+                expected_size: None,
+                job: Some(job.clone()),
+                run: Some(run),
+                project: Some(project),
+                lease_id: job_id,
+                lease_expires_at: None,
+                secrets: Vec::new(),
+                clone_token: None,
+                cache_push_name: None,
+                cache_substituter: None,
+                cache_machines: Vec::new(),
+                assigned_cores: None,
+                cache_upstream_public_keys: Vec::new(),
+                cache_push_branches: Vec::new(),
+                log_positions: true,
+            };
+            let ctx = &context;
+            async move {
+                let job_scratch = ctx.jobs_dir.join(format!("container-cache-{job_id}"));
+                let (logs, mut receiver) = crate::upload::channel();
+                let mut stopper = crate::process::Stopper::new(
+                    tokio_util::sync::CancellationToken::new(),
+                    std::time::Duration::from_mins(1),
+                    tokio::spawn(std::future::pending()),
+                );
+                let (ending, _stats) = crate::job::execute(
+                    ctx,
+                    &assignment,
+                    None,
+                    &job,
+                    &job_scratch,
+                    &mut ctx.local_work.share().await,
+                    &logs,
+                    &mut stopper,
+                )
+                .await;
+                drop(logs);
+                let mut log_bytes = Vec::new();
+                while let Some((_, bytes, _)) = receiver.recv().await {
+                    log_bytes.extend_from_slice(&bytes);
+                }
+                let log_text = String::from_utf8(log_bytes).unwrap();
+                (ending, log_text)
+            }
+        };
+
+        let (end1, log1) = run_once(201).await;
+        assert_eq!(summary(&end1).0, "succeeded", "{log1}");
+        assert!(log1.contains("cache: miss"), "{log1}");
+        assert!(log1.contains("CWS=EMPTY"), "{log1}");
+        assert!(log1.contains("CHOME=EMPTY"), "{log1}");
+        assert!(log1.contains("cache: saved"), "{log1}");
+
+        let (end2, log2) = run_once(202).await;
+        assert_eq!(summary(&end2).0, "succeeded", "{log2}");
+        assert!(log2.contains("cache: exact hit"), "{log2}");
+        assert!(log2.contains("CWS=ws-cached"), "{log2}");
+        assert!(log2.contains("CHOME=home-cached"), "{log2}");
+        assert!(log2.contains("cache: skipped save"), "{log2}");
+
+        let podman_args = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(podman_args.contains(":/run/garimpo-home:rw"), "{podman_args}");
+        assert!(podman_args.contains("HOME=/run/garimpo-home"), "{podman_args}");
+        assert!(!podman_args.contains(crate::agent::STEP_CACHE_DIR), "{podman_args}");
 
         std::fs::remove_dir_all(&scratch).unwrap();
     }

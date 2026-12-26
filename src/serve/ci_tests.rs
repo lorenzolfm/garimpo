@@ -5048,6 +5048,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         nix_daemon_observer: None,
         owner_active_cmd: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(

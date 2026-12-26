@@ -132,10 +132,20 @@ enabled = false
 name = \"check\"
 command = [\"cargo\", \"check\", \"--workspace\", \"--all-targets\"]
 
+[[steps.cache]]
+paths = [\"~/.cargo/registry/cache\", \"~/.cargo/registry/index\", \"~/.cargo/git/db\", \"target\"]
+key = 'cargo-{os}-{arch}-{hash_files(\"Cargo.lock\")}'
+restore_keys = [\"cargo-{os}-{arch}-\"]
+
 [[steps]]
 name = \"test\"
 needs = [\"check\"]
 command = [\"cargo\", \"test\", \"--workspace\"]
+
+[[steps.cache]]
+paths = [\"~/.cargo/registry/cache\", \"~/.cargo/registry/index\", \"~/.cargo/git/db\", \"target\"]
+key = 'cargo-{os}-{arch}-{hash_files(\"Cargo.lock\")}'
+restore_keys = [\"cargo-{os}-{arch}-\"]
 ";
 
 const NODE_CI_TOML: &str = "\
@@ -145,6 +155,11 @@ enabled = false
 [[steps]]
 name = \"test\"
 command = \"npm ci && npm test\"
+
+[[steps.cache]]
+paths = [\"~/.npm\", \"node_modules\"]
+key = 'npm-{os}-{arch}-{hash_files(\"package-lock.json\")}'
+restore_keys = [\"npm-{os}-{arch}-\"]
 ";
 
 const MINIMAL_CI_TOML: &str = "\
@@ -502,5 +517,30 @@ mod tests {
         assert_ne!(parsed_ci.steps.len(), 0);
         let parsed_project = project_config::parse(&project_text).unwrap();
         assert_ne!(parsed_project.fuzz_targets(), []);
+    }
+
+    #[test]
+    fn rust_and_node_presets_include_lockfile_keyed_caches() {
+        let rust_cfg = crate::config::CiConfig::parse_toml(crate::init::render_ci_toml(
+            crate::init::InitTemplate::Rust,
+        ))
+        .unwrap();
+        assert_eq!(rust_cfg.steps.len(), 2);
+        for step in &rust_cfg.steps {
+            assert_eq!(step.cache.len(), 1);
+            assert!(step.cache[0].key.as_str().contains("Cargo.lock"));
+            assert!(step.cache[0].has_home_paths());
+            assert_eq!(step.cache[0].restore_keys.len(), 1);
+        }
+
+        let node_cfg = crate::config::CiConfig::parse_toml(crate::init::render_ci_toml(
+            crate::init::InitTemplate::Node,
+        ))
+        .unwrap();
+        assert_eq!(node_cfg.steps.len(), 1);
+        assert_eq!(node_cfg.steps[0].cache.len(), 1);
+        assert!(node_cfg.steps[0].cache[0].key.as_str().contains("package-lock.json"));
+        assert!(node_cfg.steps[0].cache[0].has_home_paths());
+        assert_eq!(node_cfg.steps[0].cache[0].restore_keys.len(), 1);
     }
 }

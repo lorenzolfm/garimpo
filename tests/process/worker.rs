@@ -82,6 +82,7 @@ pub(super) fn spawn_named_worker(
         nix_daemon_observer: None,
         owner_active_cmd: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
         nix_remote: Some("local".to_owned()),
