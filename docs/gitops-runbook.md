@@ -522,6 +522,13 @@ checks homelab again, so nothing is lost:
 - If it was cut off before the merge, homelab's pull request may still be open with auto-merge on,
   and can merge without the step. A rerun or the next push replaces it.
 
+Argo CD takes about 3 minutes to replace the worker, and once took 14. If the worker's pin moves, the
+step tells the old worker to [wait for the new one](worker.md#deploys-that-replace-their-own-worker),
+so other projects' deploys stay queued until the new worker runs them. If Argo CD doesn't replace it
+within 15 minutes, the old worker takes jobs again. Look at the sync of the `garimpo` app then,
+because a later replacement cuts off the deploy that runs at that moment. The worker also waits if the
+step fails before it moves the pin. To end the wait early, delete the pod of the deploy worker.
+
 The step links the images under `/nix/var/nix/gcroots/deploy` before it opens the pull request, not
 after the merge, because it may not get that far. The links keep the build, so the next deploy
 doesn't start from nothing.

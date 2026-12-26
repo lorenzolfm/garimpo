@@ -3,9 +3,11 @@ use std::io::Read as _;
 pub const GARIMPO_STEP_SUMMARY_ENV: &str = "GARIMPO_STEP_SUMMARY";
 pub const GITHUB_STEP_SUMMARY_ENV: &str = "GITHUB_STEP_SUMMARY";
 pub const GARIMPO_ANNOTATIONS_DIR_ENV: &str = "GARIMPO_ANNOTATIONS_DIR";
+pub const GARIMPO_REPLACES_WORKER_ENV: &str = "GARIMPO_REPLACES_WORKER";
 pub const CONTAINER_SUMMARY_MOUNT_DIR: &str = "/run/garimpo-summary";
 pub const STEP_SUMMARY_FILE_NAME: &str = "step-summary.md";
 pub const ANNOTATIONS_SUBDIR_NAME: &str = "annotations";
+const REPLACES_WORKER_FILE_NAME: &str = "replaces-worker";
 pub const STEP_SUMMARY_ANNOTATION_CONTEXT: &str = "step-summary";
 
 pub const STEP_SUMMARY_MAX_BYTES: usize = 1_048_576;
@@ -169,6 +171,22 @@ impl StepSummaryWorkspace {
     #[must_use]
     pub const fn forwarded_env_keys() -> [&'static str; 3] {
         [GARIMPO_STEP_SUMMARY_ENV, GITHUB_STEP_SUMMARY_ENV, GARIMPO_ANNOTATIONS_DIR_ENV]
+    }
+
+    #[must_use]
+    pub fn replaces_worker_env_var(&self, is_container: bool) -> (&'static str, String) {
+        let path = if is_container {
+            format!("{CONTAINER_SUMMARY_MOUNT_DIR}/{REPLACES_WORKER_FILE_NAME}")
+        } else {
+            self.root_dir.join(REPLACES_WORKER_FILE_NAME).to_string_lossy().into_owned()
+        };
+        (GARIMPO_REPLACES_WORKER_ENV, path)
+    }
+
+    #[must_use]
+    pub fn step_replaces_worker(&self) -> bool {
+        let no_follow = rustix::fs::AtFlags::SYMLINK_NOFOLLOW;
+        rustix::fs::statat(&self.root, REPLACES_WORKER_FILE_NAME, no_follow).is_ok()
     }
 
     pub fn container_mount_arg(&self) -> Result<String, String> {

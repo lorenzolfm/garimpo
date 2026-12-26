@@ -169,6 +169,11 @@ impl Deploys {
     }
 
     fn commit(&self, prepare_script: &str) -> String {
+        let deploy = format!("[ \"$DEPLOY_TOKEN\" = {SECRET} ] || exit 9\necho the deploy ran\n");
+        self.commit_scripts(prepare_script, &deploy)
+    }
+
+    fn commit_scripts(&self, prepare_script: &str, deploy_script: &str) -> String {
         let author = self.root.join("author");
         let ran = self.root.display();
         std::fs::write(
@@ -189,11 +194,7 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
         )
         .unwrap();
         std::fs::write(author.join("prepare.sh"), prepare_script).unwrap();
-        std::fs::write(
-            author.join("deploy.sh"),
-            format!("[ \"$DEPLOY_TOKEN\" = {SECRET} ] || exit 9\necho the deploy ran\n"),
-        )
-        .unwrap();
+        std::fs::write(author.join("deploy.sh"), deploy_script).unwrap();
         git(&author, &["add", "."]);
         git(&author, &["commit", "--quiet", "-m", "push"]);
         let bare = self.root.join("git/lorenzolfm/prepared.git");
@@ -283,6 +284,26 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
                 let run = self.control.get_run(request).await.unwrap().into_inner();
                 if let Some(found) = found(run) {
                     break found;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn gate_reason(&mut self) -> String {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let listed = self
+                    .control
+                    .list_workers(crate::proto::ListWorkersRequest::default())
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let deployer = listed.workers.into_iter().find(|worker| worker.name == "deployer");
+                if let Some(gate) = deployer.unwrap().gate {
+                    break gate.reason;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
@@ -436,5 +457,50 @@ async fn a_deploy_worker_prepares_deploys_while_their_checks_run() {
 
     shutdown.cancel();
     worker.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_behind_one_that_replaces_the_worker_runs_once_on_the_new_worker() {
+    let mut deploys = Deploys::start().await;
+    let root = deploys.root.clone();
+    let files = root.display();
+    let replacing = deploys.commit_scripts(
+        "true\n",
+        &format!(
+            "touch '{files}/replacing'\nwhile [ ! -e '{files}/go' ]; do sleep 0.05; done\n\
+             touch \"$GARIMPO_REPLACES_WORKER\"\n"
+        ),
+    );
+    let waiting = deploys.commit_scripts("true\n", &format!("echo ran >>'{files}/waiting'\n"));
+
+    let stop_old = tokio_util::sync::CancellationToken::new();
+    let old_worker = deploys.deploy_worker(&stop_old).await;
+    let replacing = deploys.push(replacing).await;
+    deploys.finish_checks(&replacing, true).await;
+    wait_until("the deploy that replaces the worker", || root.join("replacing").exists()).await;
+    let waiting = deploys.push(waiting).await;
+    deploys.finish_checks(&waiting, true).await;
+    std::fs::write(root.join("go"), "").unwrap();
+    let log = deploys.deployed(&replacing).await;
+    assert!(log.contains("this step replaces this worker"), "{log}");
+    let reason = deploys.gate_reason().await;
+    assert!(reason.starts_with("step deploy of prepared replaces this worker"), "{reason}");
+
+    stop_old.cancel();
+    old_worker.await.unwrap().unwrap();
+    let state = deploys
+        .until(&waiting, |got| got.jobs.into_iter().find(|job| job.id == waiting.deploy))
+        .await
+        .state();
+    assert_eq!(state, crate::proto::JobState::Queued);
+
+    let stop_new = tokio_util::sync::CancellationToken::new();
+    let new_worker = deploys.deploy_worker(&stop_new).await;
+    deploys.deployed(&waiting).await;
+    assert_eq!(std::fs::read_to_string(root.join("waiting")).unwrap(), "ran\n");
+
+    stop_new.cancel();
+    new_worker.await.unwrap().unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 }

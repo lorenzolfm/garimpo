@@ -611,6 +611,32 @@ deploy step whatever it must be able to trust.
 Upgrade the server before you start its first deploy worker, because an older server sends that worker
 any job. Steps with secrets wait until the deploy worker is online.
 
+### Deploys that replace their own worker
+
+A deploy can install a new version of the worker that runs it. The old worker may only get its stop
+signal minutes later, and would cut off the next deploy. To prevent that, create the file that
+`$GARIMPO_REPLACES_WORKER` names, just before the change that replaces the worker:
+
+```sh
+touch "$GARIMPO_REPLACES_WORKER"
+```
+
+When the step ends, also if it fails or is cancelled, the worker takes no new job. Waiting deploys
+stay queued, and the new worker runs them.
+
+- The Machines page shows the worker as paused, with the step that replaces it. The step's log says
+  so too.
+- If nothing stops the old worker within 15 minutes, it takes jobs again and logs
+  `no new worker replaced this one; taking jobs again`.
+- If the old worker stopped and the new one doesn't start, the run page and the Check Runs say that
+  the step waits for a deploy worker, and the Machines page shows the worker as offline.
+- Only a deploy worker sets the variable, and not for a prepare command. Older workers don't set it,
+  so check that it isn't empty.
+- Give such a worker one slot (`--max-concurrency 1`). The deploys in its other slots would still be
+  cut off.
+- The worker can't know about a replacement that no step announces, such as a change to its manifest
+  by hand. Pause it on the Machines page and let its job end first.
+
 ### Prepare a deploy while the checks run
 
 A deploy worker is idle until the checks of a push pass. Name a prepare command to use that time:
