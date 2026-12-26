@@ -21,7 +21,7 @@ utils:
       - regex: ^(bool|char|f32|f64|i8|i16|i32|i64|i128|isize|str|u8|u16|u32|u64|u128|usize)$
       - regex: ^(clippy|rustfmt)$
       - regex: ^(blind_index|database_ci|database_runtime|database_schema)$
-      - regex: ^(diesel|doctest_macros|nix_cache_core|password)$
+      - regex: ^(diesel|doctest_macros|merge_queue|nix_cache_core|password)$
       - regex: ^(scheduler|seal|serde_json|sha2|time|totp|uuid|webauthn|zeroize)$
   std-forbidden-module:
     regex: ^(env|fs|os|path|process)$

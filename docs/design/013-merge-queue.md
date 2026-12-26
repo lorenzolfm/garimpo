@@ -5,7 +5,8 @@ whichever machine they come from. garimpo takes up to 4 of them, has them tested
 CI run, and they land together.
 
 This is a proposal ([#705](https://github.com/lorenzolfm/garimpo/issues/705)). Only
-[the rules](#the-rules-in-code) are built, and nothing uses them yet.
+[the rules](#the-rules-in-code) and [the tables](#what-postgres-enforces) are built, and nothing
+uses them yet.
 
 ## Decisions for the Owner
 
@@ -324,8 +325,17 @@ People can still merge outside the line. That is safe, and costs the open batch 
 
 ## What Postgres Enforces
 
-Four tables hold the line: the line of each project, its entries, its batches, and the runs of each
-batch. Step 7 adds the work items with their leases.
+Five tables hold the line. Step 7 adds the work items with their leases.
+
+| Table | One row is |
+| --- | --- |
+| `merge_queue_lines` | The line of a project |
+| `merge_queue_entries` | An entry, also after it has left |
+| `merge_queue_batches` | A batch, also after it has ended |
+| `merge_queue_batch_entries` | An entry in a batch. An entry can be in one batch after another |
+| `merge_queue_batch_runs` | A run of a batch. The rerun of the failed jobs is a row of its own |
+
+Postgres refuses whatever breaks one of these rules:
 
 - A line runs, or is paused for one of the [causes above](#when-the-line-pauses).
 - A project has at most one open batch.
@@ -336,6 +346,18 @@ batch. Step 7 adds the work items with their leases.
 - A batch can land only at a commit whose run succeeded.
 - A batch ends once, as landed or given up, and never opens again.
 - An entry that has left has one reason and never comes back. Joining again makes a new one.
+
+Some of them need a closer look:
+
+- **The commits `c1` to `c4`** are `combined_sha` in `merge_queue_batch_entries`. Each is set once,
+  before the first run. An entry that conflicted never gets one, so no run tests it and it can't
+  land with the batch.
+- **A run of a batch** is a pull request run of one of these commits. Its `base_sha` is the batch's
+  commit of `main`. GitHub sets it to the tip of `main` at the push, which doesn't prove that the
+  commit is on top of it. The ruleset and the worker's comparison of the trees do.
+- **The result of a run** is stored when it finishes, and never changes. A person can run a
+  succeeded run again later, and the batch can still land.
+- **Whether an entry is ready** isn't stored. It follows from the runs of its commit.
 
 ## The Rules in Code
 
@@ -390,7 +412,7 @@ request in homelab for that.
 | --- | --- | --- | --- |
 | 1 | None | Try the merge in a scratch repository, as listed below, and correct this document | |
 | 2 | garimpo | **Built:** [the rules](#the-rules-in-code) as pure functions without I/O, like the `scheduler` crate: form a batch, search, pause. Property tests for the limit on extra runs, and that nothing lands without a passed run | |
-| 3 | garimpo | The tables, their constraints and queries | 2 |
+| 3 | garimpo | **Built:** [the tables](#what-postgres-enforces), their constraints and queries. Only tests use the queries, so they are behind the `testing` feature until step 4 | 2 |
 | 4 | garimpo | The project setting with `"off"` and `"observe"`, the check of the ruleset, the `queue` scope, and `QueueService` to join, leave, list and watch. The `garimpo / queue` check. Metrics: length of the line, how many are ready at once, why entries leave. **Batches don't exist yet** | 3 |
 | 5 | garimpo-cli | `queue join`, `leave` and `list` | 4 |
 | 6 | lune | With `"observe"` set for the first project, a flow that is ready to land also joins the line, but still lands as today. **After a week, look at how many were ready at once, and decide whether to go on** | 4, decision 3 |

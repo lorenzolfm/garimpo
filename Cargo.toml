@@ -205,6 +205,7 @@ integrations = { path = "integrations" }
 json_logging = { path = "json_logging" }
 keytext = { path = "keytext" }
 libfuzzer-sys = { version = "0.4.13", features = ["link_libfuzzer"], default-features = false }
+merge_queue = { path = "merge_queue" }
 nix_cache_core = { path = "nix_cache_core" }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", features = [

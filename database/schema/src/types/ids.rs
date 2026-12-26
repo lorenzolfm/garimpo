@@ -113,6 +113,8 @@ diesel_ids!(
     DesignVersionId(i64) as BigInt,
     TourScreenId(i64) as BigInt,
     FixWatchId(i64) as BigInt,
+    MergeQueueEntryId(i64) as BigInt,
+    MergeQueueBatchId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -156,6 +158,8 @@ positive_ids!(
     DesignVersionId,
     TourScreenId,
     FixWatchId,
+    MergeQueueEntryId,
+    MergeQueueBatchId,
     LeaseId,
 );
 
