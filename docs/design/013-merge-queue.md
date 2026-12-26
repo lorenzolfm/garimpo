@@ -61,7 +61,7 @@ client has the git clone and the GitHub login.
 
 ### Which Projects Can Have One
 
-The project sets `merge_queue = true`, isn't a
+The project turns `merge_queue` on, isn't a
 [shadow project](../gitops-runbook.md#field-reference), and the rules of its default branch:
 
 - require a pull request, with no approvals
@@ -72,6 +72,14 @@ The project sets `merge_queue = true`, isn't a
 garimpo reads the rules from GitHub and says which one is missing. The eight repositories checked
 for this design have all of them.
 
+`merge_queue` has three values, because a line is useful before anything lands through it:
+
+| Value | What happens |
+| --- | --- |
+| `"off"`, the default | There is no line |
+| `"observe"` | Pull requests join, wait and leave. garimpo forms no batch, and they land as today |
+| `"land"` | garimpo forms batches, and clients land them |
+
 ### Joining
 
 A client asks garimpo to add a pull request at a commit. garimpo reads the pull request from GitHub
@@ -79,7 +87,7 @@ and accepts it if:
 
 - it is open, isn't a draft, targets the default branch, and isn't from a fork
 - its head is the commit that the client named
-- it isn't in the line already
+- it isn't in the line already, and the line has fewer than 100 entries
 
 An entry is **ready** once its own `garimpo / all` has passed at that commit, on any version of
 `main`. It can join earlier. It keeps its place, and batches pass it over until it is ready.
@@ -103,7 +111,7 @@ is in the next batch, never the open one.
 
 | Reason | When | To return |
 | --- | --- | --- |
-| `landed` | It is on the default branch | |
+| `landed` | It is on the default branch, through a batch or without one | |
 | `failed` | The [search](#when-the-combined-run-fails) found it | A new commit, or a person puts it back |
 | `conflict` | It doesn't merge with the default branch | A new commit |
 | `changed` | Somebody pushed to it | Join again |
@@ -118,7 +126,7 @@ request. It already may write checks. Don't make this check required.
 Clients connect to a new gRPC service, `QueueService`, with a token of a new scope, `queue`, made
 for named projects. A client asks for work and gets one item with a lease of 60 seconds, which it
 renews, as workers do for jobs. If a client goes away, the lease ends and the next one that asks
-gets the item. After three failed tries of one item, the line pauses and shows GitHub's error. A
+gets the item. After three failed tries of one item, the line [pauses](#when-the-line-pauses). A
 merge that GitHub refuses because `main` moved isn't a failed try.
 
 Each item does no harm when it is done twice:
@@ -129,6 +137,7 @@ Each item does no harm when it is done twice:
 | Move | Moves that branch to another commit of the batch | It is there already |
 | Land | Merges the batch's pull request, and names the tested commit | GitHub merges a pull request once |
 | Clean up | Closes the other pull requests with a link, and deletes the branch | They are closed already |
+| Give up | Closes the batch's pull request without a merge, and deletes the branch | It is closed already |
 
 Any client can do any item, also for pull requests of another machine, because everything it needs
 is on GitHub. It doesn't touch the checkouts or the branches of the entries.
@@ -136,8 +145,31 @@ is on GitHub. It doesn't touch the checkouts or the branches of the entries.
 garimpo doesn't take a client's word that something landed. It reads it from GitHub's webhooks, and
 from the API if one is late.
 
+**A batch of two to four ends only when GitHub shows its pull request merged or closed.** garimpo
+gives a batch up when `main` moved, when an entry left, or when nothing in it can land. A client may
+be merging it at that moment, so garimpo has it closed first. If the merge was faster, the batch
+landed, and its entries don't go into another one. A batch of one has no pull request of its own to
+close.
+
 **If no client is connected, the line stands still.** Entries keep their places, and the page says
 that the line waits for a client. People can still merge by hand.
+
+### When the Line Pauses
+
+A paused line keeps its entries, and others can join and leave. Nothing is built, tested or landed.
+The page shows the cause.
+
+| Cause | It goes on when |
+| --- | --- |
+| One work item failed three times. The page shows GitHub's error | A person resumes it |
+| The worker found another tree than the client's | A person resumes it |
+| `main` got another tree than the tested one | A person resumes it |
+| `main` moved under three batches in a row | A person resumes it |
+| The ruleset lacks a rule that the line needs | garimpo sees the rule again |
+| [`main` is red](#when-main-is-red), and a batch of one failed | `main` is green, or a person resumes it |
+
+The fourth cause is a limit. Without it, merges outside the line could cost run after run while
+nothing in the line lands.
 
 ## A Batch
 
@@ -147,8 +179,9 @@ because others gather while a run goes on.
 1. **Already up to date?** If the first ready entry contains the tip of `main`, it lands at once,
    with no run. Its own run was on top of this `main`.
 2. **Only one ready?** It needs no combining. The client updates its branch with `main` through
-   GitHub, which doesn't count as a push to it. Its next run is the batch's run, and it shows as
-   Merged in the end.
+   GitHub. That doesn't count as a push to it, if the parents of the new commit are the branch's
+   last commit and the tip of `main`. The worker checks its tree as below. Its next run is the
+   batch's run, and it shows as Merged in the end.
 3. **Two to four?** The client starts from the tip of `main` and adds one squash commit per entry,
    in order. `git merge-tree` does this without a checkout, from Git 2.38 on.
 
@@ -166,7 +199,8 @@ nothing. Its base is `main`, so `when.paths` sees the changes of all entries. Th
 - It has `high` priority, because the whole line waits for it. It keeps the
   [Nix root limit](002-slots-and-runs.md#nix-roots) of a raised pull request.
 - The worker that evaluates it does the same merges and compares the trees. A client that left out
-  or changed something fails the run. Nobody leaves, and the line pauses and names the client.
+  or changed something fails the run. Nobody leaves, and the line pauses and names the client. Both
+  set the merge options themselves, because the git configuration of a machine can change the tree.
 - Pushes to `garimpo-queue/` start no run by themselves, also if `triggers.branches` matches them.
   Otherwise the run could count as a push, with other steps.
 
@@ -197,6 +231,8 @@ already on GitHub, so it tests the first two entries and then one more commit. �
   one before it. That one has landed by then, so its author sees the failure after a rebase.
 - **A run that was cancelled or lost its worker** isn't a failure. garimpo's
   [automatic retries](../worker.md#automatic-retries) handle it.
+- **Only the first run of a batch gets the rerun.** A flaky test in a search run can thus blame the
+  wrong one. A person can put it back.
 
 ### What It Costs at Most
 
@@ -205,14 +241,15 @@ already on GitHub, so it tests the first two entries and then one more commit. �
 | Extra runs, at most | 0 | 1 | 2 | 2 |
 
 Add the one rerun of the failed jobs. For a whole line where `b` pull requests leave and `g` land,
-it is at most `3b + ⌈g / 4⌉` runs, as long as nobody pushes to `main` or to an entry meanwhile.
+it is at most `3b + ⌈g / 4⌉` runs, as long as `main` is green and nobody pushes to it or to an entry
+meanwhile.
 
 Batching pays off while most green pull requests also pass together. This is the mean for full
 batches. One at a time, it is 1 run for each.
 
 | Chance that a green pull request fails in a batch | 0% | 5% | 10% | 20% | 30% |
 | --- | --- | --- | --- | --- | --- |
-| Runs per pull request, after its own run | 0.25 | 0.37 | 0.49 | 0.74 | 1.00 |
+| Runs per pull request, after its own run | 0.25 | 0.37 | 0.49 | 0.74 | 0.99 |
 
 ### When `main` Is Red
 
@@ -246,8 +283,10 @@ requests** and **Metadata: read**.
   land.
 
 If the line must move while they are off, run one more client on the homelab, with a GitHub App of
-its own. The keys stay apart, and the design doesn't change. Ways 2 and 3 remain possible: only the
-work items move into the server.
+its own. The keys stay apart, and the design doesn't change. garimpo must then trust that App's
+login, and not [hold](../gitops-runbook.md#hold-bot-pull-requests) its batches as a bot's.
+
+Ways 2 and 3 remain possible: only the work items move into the server.
 
 Ways 1 and 2 don't work where a ruleset asks for approvals, because the batch's pull request is new
 and nobody has approved it.
@@ -259,12 +298,12 @@ as today, so a bug in garimpo's line or in a client can't break it alone.
 
 | What could go wrong | What stops it |
 | --- | --- |
-| `main` moved after the run | The ruleset requires an up-to-date branch, so GitHub refuses the merge. The batch is built again on the new `main` |
+| `main` moved after the run | The ruleset requires an up-to-date branch, so GitHub refuses the merge. The entries go into a new batch on the new `main` |
 | The batch's branch moved after the run | The merge names the tested commit, and GitHub refuses any other |
 | Someone else reports `garimpo / all` | The ruleset accepts it only from garimpo's App |
 | The check passes although nothing passed | A shadow project reports `neutral`, and GitHub counts that as passed. Shadow projects can't have a line |
 | An untested part of a batch lands | Each part lands only with a passed run of its own commit. Postgres refuses anything else |
-| A pull request gets a push while its batch is open | It leaves, and the batch is built again without it |
+| A pull request gets a push while its batch is open | It leaves, and the others go into a new batch |
 | It gets a push during the merge itself | It stays open, because garimpo closes an entry only at the commit that landed |
 | The commit on `main` differs from the tested one | A squash makes a new commit, but its tree is the same. garimpo compares them after each landing. If they differ, the line stops and garimpo alerts |
 | Somebody loosens the ruleset | garimpo reads the rules before each landing, and pauses the line if one is missing |
@@ -276,14 +315,18 @@ People can still merge outside the line. That is safe, and costs the open batch 
 
 ## What Postgres Enforces
 
-Three tables hold the line: entries, batches, and the runs of each batch.
+Four tables hold the line: the line of each project, its entries, its batches, and the runs of each
+batch. Step 7 adds the work items with their leases.
 
+- A line runs, or is paused for one of the [causes above](#when-the-line-pauses).
 - A project has at most one open batch.
 - A pull request has at most one entry that hasn't left.
+- An entry, its batch and the runs of that batch belong to the same project.
 - A batch has 1 to 4 entries, each at a fixed commit and a fixed place.
 - A batch keeps the commit of `main` that it was built on. All its runs are on top of it.
 - A batch can land only at a commit whose run succeeded.
-- An entry that has left never comes back. Joining again makes a new one.
+- A batch ends once, as landed or given up, and never opens again.
+- An entry that has left has one reason and never comes back. Joining again makes a new one.
 
 ## What It Should Save
 
@@ -311,23 +354,24 @@ works for batches too, because `main` gets the tree that was tested.
 ## Implementation Steps
 
 Each step is one pull request that can merge and deploy alone. The line is off in every project
-until `merge_queue = true` in `projects.toml`.
+until `projects.toml` sets [`merge_queue`](#which-projects-can-have-one). Step 6 also needs a pull
+request in homelab for that.
 
 | # | Where | What | Needs |
 | --- | --- | --- | --- |
 | 1 | None | Try the merge in a scratch repository, as listed below, and correct this document | |
 | 2 | garimpo | The rules as pure functions without I/O, like the `scheduler` crate: form a batch, search, pause. Property tests for the limit on extra runs, and that nothing lands without a passed run | |
 | 3 | garimpo | The tables, their constraints and queries | 2 |
-| 4 | garimpo | The project setting, the check of the ruleset, the `queue` scope, and `QueueService` to join, leave, list and watch. The `garimpo / queue` check. Metrics: length of the line, how many are ready at once, why entries leave. **Batches don't exist yet** | 3 |
+| 4 | garimpo | The project setting with `"off"` and `"observe"`, the check of the ruleset, the `queue` scope, and `QueueService` to join, leave, list and watch. The `garimpo / queue` check. Metrics: length of the line, how many are ready at once, why entries leave. **Batches don't exist yet** | 3 |
 | 5 | garimpo-cli | `queue join`, `leave` and `list` | 4 |
-| 6 | lune | A flow that is ready to land also joins the line, but still lands as today. **After a week, look at how many were ready at once, and decide whether to go on** | 4, decision 3 |
-| 7 | garimpo | Work items with leases, the build, the run of a batch, and the comparison of trees by the worker. Upgrade the workers before turning it on | 6 |
+| 6 | lune | With `"observe"` set for the first project, a flow that is ready to land also joins the line, but still lands as today. **After a week, look at how many were ready at once, and decide whether to go on** | 4, decision 3 |
+| 7 | garimpo | Work items with leases, the build, the run of a batch, giving one up, and the comparison of trees by the worker. Upgrade the workers before turning it on | 6 |
 | 8 | garimpo | The rerun, the search, and what happens when `main` is red | 7 |
-| 9 | garimpo | Landing, the comparison after it, and the clean-up. `garimpo.github.pull_requests` counts an entry that landed as merged | 8, decisions 1 and 2 |
+| 9 | garimpo | Landing, the comparison after it, the clean-up, and the value `"land"` of the setting. `garimpo.github.pull_requests` counts an entry that landed as merged | 8, decisions 1 and 2 |
 | 10 | garimpo-cli | `queue work`: a client that builds and lands, for any machine with `git` and `gh`. `queue resume` for a paused line | 9 |
 | 11 | garimpo | The page of the line, the runbook, and the security policy | 9 |
 | 12 | lune | Lands through the line where the project has one, stops rebasing while it waits, and treats a pull request that is closed as `landed` as merged | 10 |
-| 13 | homelab | Turn it on for the first project. After a week, compare the runs per landing with the week before, then turn on the others | 12 |
+| 13 | homelab | Set `"land"` for the first project. After a week, compare the runs per landing with the week before, then set it for the others | 12 |
 
 An older lune can keep landing by itself during steps 12 and 13. To garimpo, that is a merge outside
 the line.
@@ -336,6 +380,7 @@ Step 1 answers what GitHub's documentation doesn't:
 
 - What the merge API answers when `main` moves just before the call.
 - Whether a merge that changes `.github/workflows` needs more than Contents: write.
+- Whether GitHub's update of a branch gives the same tree as `git merge-tree` in the worker.
 - Whether a ruleset that requires a pull request lets a person push the head of an open one to
   `main`. If so, a client could land the tested commit itself, and garimpo would still need no
   permission.
