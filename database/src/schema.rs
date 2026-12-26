@@ -2489,6 +2489,16 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveBigint;
+
+    run_machine_minutes_checks (run_id) {
+        run_id -> Int8,
+        github_check_run_id -> PositiveBigint,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::RunTriggerEvent;
     use super::sql_types::GitRefName;
@@ -3153,6 +3163,7 @@ diesel::joinable!(project_pull_request_syncs -> projects (project_id));
 diesel::joinable!(project_pull_requests -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(run_annotations -> jobs (job_id));
+diesel::joinable!(run_machine_minutes_checks -> runs (run_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(schedules -> projects (project_id));
 diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));

@@ -36,6 +36,7 @@ pub mod job_log_reads;
 pub mod job_resources;
 pub mod key_checks;
 pub mod loops;
+pub mod machine_minutes;
 pub mod mcp_actions;
 pub mod mcp_read;
 pub mod mcp_tokens;
