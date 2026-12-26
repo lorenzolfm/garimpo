@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 pub const INSIGHT_PROJECTS_MAX: u16 = 256;
 pub const INSIGHT_TITLE_BYTES_MAX: usize = 200;
 pub const INSIGHT_ACTION_BYTES_MAX: usize = 1024;
@@ -54,79 +52,10 @@ impl std::fmt::Display for InsightValueError {
 
 impl std::error::Error for InsightValueError {}
 
-macro_rules! insight_sql_enum {
-    (
-        $name:ident as $sql:ty, $pg_name:literal {
-            $($variant:ident => $label:literal),+ $(,)?
-        }
-    ) => {
-        #[derive(
-            Debug,
-            Clone,
-            Copy,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = $sql)]
-        pub enum $name {
-            $($variant),+
-        }
-
-        impl $name {
-            pub const ALL: &[Self] = &[$(Self::$variant),+];
-
-            #[must_use]
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $label),+
-                }
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(self.as_str())
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = InsightValueError;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::ALL
-                    .iter()
-                    .copied()
-                    .find(|variant| variant.as_str() == text)
-                    .ok_or(InsightValueError(concat!("unknown ", $pg_name, " value")))
-            }
-        }
-
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                out.write_all(self.as_str().as_bytes())?;
-                Ok(diesel::serialize::IsNull::No)
-            }
-        }
-
-        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text = std::str::from_utf8(bytes.as_bytes())?;
-                text.parse::<Self>().map_err(Into::into)
-            }
-        }
-    };
-}
-
-insight_sql_enum! {
-    InsightMetric as crate::schema::sql_types::InsightMetric, "insight_metric" {
+crate::types::diesel_macros::sql_enum! {
+    pub InsightMetric as crate::schema::sql_types::InsightMetric,
+    "insight_metric",
+    error: InsightValueError {
         RunDurationP50 => "run_duration_p50",
         RunDurationP95 => "run_duration_p95",
         JobDurationP50 => "job_duration_p50",
@@ -197,16 +126,20 @@ impl InsightMetric {
     }
 }
 
-insight_sql_enum! {
-    InsightScopeKind as crate::schema::sql_types::InsightScopeKind, "insight_scope_kind" {
+crate::types::diesel_macros::sql_enum! {
+    pub InsightScopeKind as crate::schema::sql_types::InsightScopeKind,
+    "insight_scope_kind",
+    error: InsightValueError {
         Project => "project",
         Check => "check",
         Machine => "machine",
     }
 }
 
-insight_sql_enum! {
-    InsightSignalKind as crate::schema::sql_types::InsightSignalKind, "insight_signal_kind" {
+crate::types::diesel_macros::sql_enum! {
+    pub InsightSignalKind as crate::schema::sql_types::InsightSignalKind,
+    "insight_signal_kind",
+    error: InsightValueError {
         Fuzz => "fuzz",
         Mutation => "mutation",
         Logs => "logs",
@@ -216,8 +149,10 @@ insight_sql_enum! {
     }
 }
 
-insight_sql_enum! {
-    InsightState as crate::schema::sql_types::InsightState, "insight_state" {
+crate::types::diesel_macros::sql_enum! {
+    pub InsightState as crate::schema::sql_types::InsightState,
+    "insight_state",
+    error: InsightValueError {
         Open => "open",
         Tracking => "tracking",
         Improved => "improved",

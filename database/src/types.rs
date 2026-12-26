@@ -4,6 +4,7 @@ pub mod ci;
 mod commit;
 pub mod data_sources;
 pub mod design;
+pub(crate) mod diesel_macros;
 mod domain_text;
 mod enums;
 pub mod fixes;

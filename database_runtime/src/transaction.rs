@@ -3,10 +3,10 @@ use diesel_async::SimpleAsyncConnection as _;
 use diesel_async::TransactionManager as _;
 use tracing::Instrument as _;
 
-pub(crate) const READ: &str =
-    "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY NOT DEFERRABLE";
-pub(crate) const WRITE: &str =
-    "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE";
+pub(crate) const BEGIN_READ_WITH_SNAPSHOT: &str =
+    "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY NOT DEFERRABLE; SELECT 1";
+pub(crate) const BEGIN_WRITE_WITH_SNAPSHOT: &str =
+    "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE; SELECT 1";
 
 pub const ATTEMPTS_MAX: u8 = 10;
 
@@ -89,7 +89,7 @@ pub(crate) trait Mode {
 pub(crate) enum Read {}
 
 impl Mode for Read {
-    const BEGIN: &'static str = READ;
+    const BEGIN: &'static str = BEGIN_READ_WITH_SNAPSHOT;
     const NAME: &'static str = "read";
     const SPAN: &'static str = "read transaction";
     const COMMITS_AN_ERROR: bool = true;
@@ -108,7 +108,7 @@ impl Mode for Read {
 pub(crate) enum Write {}
 
 impl Mode for Write {
-    const BEGIN: &'static str = WRITE;
+    const BEGIN: &'static str = BEGIN_WRITE_WITH_SNAPSHOT;
     const NAME: &'static str = "write";
     const SPAN: &'static str = "write transaction";
     const COMMITS_AN_ERROR: bool = false;

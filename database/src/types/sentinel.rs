@@ -16,7 +16,7 @@ impl std::fmt::Display for SentinelValueError {
 
 impl std::error::Error for SentinelValueError {}
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SentinelProbeKind as crate::schema::sql_types::SentinelProbeKind, "sentinel_probe_kind" {
         Metric => "metric",
         Logs => "logs",
@@ -30,7 +30,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SentinelSeverity as crate::schema::sql_types::SentinelSeverity, "sentinel_severity" {
         Info => "info",
         Warning => "warning",
@@ -38,7 +38,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SentinelFindingState
         as crate::schema::sql_types::SentinelFindingState, "sentinel_finding_state"
     {
@@ -61,7 +61,7 @@ impl SentinelFindingState {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SentinelActionKind
         as crate::schema::sql_types::SentinelActionKind, "sentinel_action_kind"
     {
@@ -78,7 +78,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SentinelActionStatus
         as crate::schema::sql_types::SentinelActionStatus, "sentinel_action_status"
     {
@@ -91,14 +91,14 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SentinelOutcome as crate::schema::sql_types::SentinelOutcome, "sentinel_outcome" {
         Completed => "completed",
         NotPlanned => "not_planned",
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub SentinelChangeStatus
         as crate::schema::sql_types::SentinelChangeStatus, "sentinel_change_status"
     {
@@ -108,77 +108,6 @@ crate::types::ci::sql_enum! {
         Reverted => "reverted",
         Withdrawn => "withdrawn",
     }
-}
-
-macro_rules! sentinel_text_domain {
-    ($name:ident as $sql:ty, $validate:ident) => {
-        #[derive(
-            Debug,
-            Clone,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = $sql)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn parse(raw: String) -> Result<Self, SentinelValueError> {
-                $validate(&raw)?;
-                Ok(Self(raw))
-            }
-
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            #[must_use]
-            pub fn into_string(self) -> String {
-                self.0
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(&self.0)
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = SentinelValueError;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::parse(text.to_owned())
-            }
-        }
-
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-                    self.0.as_str(),
-                    &mut out.reborrow(),
-                )
-            }
-        }
-
-        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text: String = diesel::deserialize::FromSql::<
-                    diesel::sql_types::Text,
-                    diesel::pg::Pg,
-                >::from_sql(bytes)?;
-                Self::parse(text).map_err(Into::into)
-            }
-        }
-    };
 }
 
 fn validate_fingerprint(value: &str) -> Result<(), SentinelValueError> {
@@ -255,20 +184,31 @@ fn validate_repo(value: &str) -> Result<(), SentinelValueError> {
     Ok(())
 }
 
-sentinel_text_domain!(
+crate::types::diesel_macros::parsed_text_domain!(
     SentinelFingerprint as crate::schema::sql_types::SentinelFingerprint,
-    validate_fingerprint
+    error: SentinelValueError,
+    validate: validate_fingerprint
 );
-sentinel_text_domain!(
+crate::types::diesel_macros::parsed_text_domain!(
     SentinelProbeName as crate::schema::sql_types::SentinelProbeName,
-    validate_probe_name
+    error: SentinelValueError,
+    validate: validate_probe_name
 );
-sentinel_text_domain!(
+crate::types::diesel_macros::parsed_text_domain!(
     SentinelSubject as crate::schema::sql_types::SentinelSubject,
-    validate_subject
+    error: SentinelValueError,
+    validate: validate_subject
 );
-sentinel_text_domain!(SentinelTitle as crate::schema::sql_types::SentinelTitle, validate_title);
-sentinel_text_domain!(SentinelRepo as crate::schema::sql_types::SentinelRepo, validate_repo);
+crate::types::diesel_macros::parsed_text_domain!(
+    SentinelTitle as crate::schema::sql_types::SentinelTitle,
+    error: SentinelValueError,
+    validate: validate_title
+);
+crate::types::diesel_macros::parsed_text_domain!(
+    SentinelRepo as crate::schema::sql_types::SentinelRepo,
+    error: SentinelValueError,
+    validate: validate_repo
+);
 
 #[cfg(test)]
 mod tests {
