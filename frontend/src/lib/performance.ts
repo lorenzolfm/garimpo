@@ -345,7 +345,13 @@ export type AnnotationLayoutItem = {
   annotations: [ChartAnnotation, ...ChartAnnotation[]];
 };
 
-const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"] as const;
+const WORKER_COLORS = [
+  "var(--color-chart-aqua)",
+  "var(--color-chart-orange)",
+  "var(--color-chart-green)",
+  "var(--color-chart-pink)",
+  "var(--color-chart-violet)",
+] as const;
 const WORKER_DASH_PATTERNS: readonly SeriesDashPattern[] = [
   "solid",
   "dashed",
@@ -588,31 +594,31 @@ export function insightStateTone(state: InsightStateName): StatusTone {
 
 const ANNOTATION_ENCODINGS: Readonly<Record<InsightStateName, AnnotationEncoding>> = Object.freeze({
   improved: Object.freeze({
-    stroke: "#34d399",
+    stroke: "var(--color-status-ok-text)",
     dashArray: "6 2",
     prefix: "IMP",
     label: insightStateLabel("improved"),
   }),
   worse: Object.freeze({
-    stroke: "#fb7185",
+    stroke: "var(--color-status-error-text)",
     dashArray: "2 2",
     prefix: "WRS",
     label: insightStateLabel("worse"),
   }),
   tracking: Object.freeze({
-    stroke: "#38bdf8",
+    stroke: "var(--color-status-info-text)",
     dashArray: "6 2 2 2",
     prefix: "TRK",
     label: insightStateLabel("tracking"),
   }),
   no_change: Object.freeze({
-    stroke: "#a1a1aa",
+    stroke: "var(--color-status-neutral-text)",
     dashArray: "4 4",
     prefix: "EQ",
     label: insightStateLabel("no_change"),
   }),
   open: Object.freeze({
-    stroke: "#fbbf24",
+    stroke: "var(--color-status-warning-text)",
     dashArray: "1 3",
     prefix: "OPN",
     label: insightStateLabel("open"),

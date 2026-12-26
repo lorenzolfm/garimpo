@@ -48,8 +48,8 @@
         href={node.href}
         target="_blank"
         rel="noopener noreferrer"
-        class="text-accent underline decoration-accent/40 underline-offset-2
-               hover:decoration-accent"
+        class="text-fg-primary underline underline-offset-2
+               hover:decoration-2"
         >{#each node.children as child, childIdx (childIdx)}{@render renderLeaf(child)}{/each}</a
       >{:else}{@render renderLeaf(node)}{/if}
   {/each}

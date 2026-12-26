@@ -119,7 +119,7 @@
   onclick={onselect}
   class={[
     "surface-card min-w-0 scroll-mt-20 space-y-4 rounded-card border p-5 sm:p-6",
-    index === 0 && isRecommended ? "border-accent/60" : "border-border-subtle",
+    index === 0 && isRecommended ? "border-fg-primary" : "border-border-subtle",
   ]}
 >
   <div class="space-y-2">
@@ -197,8 +197,8 @@
       {/if}
       <details class="group/brief rounded-control border border-border-subtle">
         <summary
-          class="flex min-h-11 cursor-pointer items-center px-3 text-sm font-medium text-accent
-                 hover:text-accent-hover sm:min-h-9"
+          class="flex min-h-11 cursor-pointer items-center px-3 text-sm font-medium text-fg-primary
+                 underline-offset-2 hover:underline sm:min-h-9"
         >
           <InboxIcon
             name="expand"

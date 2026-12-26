@@ -589,7 +589,7 @@
           <SegmentedToggle
             label="Worker mode"
             hideLabel
-            tone="accent"
+            tone="strong"
             options={pairingModeOptions}
             value={pairingMode}
             disabled={pending?.action === "pair"}
@@ -1388,7 +1388,7 @@
                   aria-label={`${heldSlots}. View schedule for ${worker.name}`}
                   class="inline-block rounded-sm text-status-warning-text underline
                          decoration-status-warning-border underline-offset-2 transition-colors
-                         hover:text-accent hover:decoration-accent"
+                         hover:decoration-2"
                 >
                   {heldSlots} <span aria-hidden="true">→</span>
                 </a>
@@ -1784,7 +1784,7 @@
                     id={`edit-scheduling-mode-${worker.id}`}
                     label="Scheduling mode"
                     hideLabel
-                    tone="accent"
+                    tone="strong"
                     options={schedulingOptions}
                     disabled={busy}
                     bind:value={row.schedulingMode}

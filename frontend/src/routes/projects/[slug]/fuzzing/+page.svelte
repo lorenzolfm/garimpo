@@ -133,7 +133,10 @@
         >
           Scheduled fuzz runs
         </h2>
-        <a href={manageFuzzScheduleHref} class="font-mono text-xs text-accent hover:underline">
+        <a
+          href={manageFuzzScheduleHref}
+          class="font-mono text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
+        >
           Manage schedule →
         </a>
       </div>
@@ -167,7 +170,7 @@
                   <span class="font-semibold">Last scheduled run failed</span>
                   <a
                     href={`/runs/${schedule.lastRun.runId}`}
-                    class="text-accent underline underline-offset-2 hover:text-accent-hover"
+                    class="text-fg-primary underline underline-offset-2 hover:decoration-2"
                   >
                     Run #{schedule.lastRun.runId} →
                   </a>
@@ -260,8 +263,8 @@
                   />
                   <a
                     href={`/runs/${last.runId}#job-${last.jobId}`}
-                    class="font-mono text-xs font-medium text-accent hover:text-accent-hover
-                           hover:underline"
+                    class="font-mono text-xs font-medium text-fg-primary underline
+                           underline-offset-2 hover:decoration-2"
                   >
                     Run #{last.runId}
                   </a>
@@ -454,8 +457,8 @@
           {#if acked.length > 0}
             <a
               href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
-              class="ml-1 font-mono text-accent underline underline-offset-2
-                     hover:text-accent-hover"
+              class="ml-1 font-mono text-fg-primary underline underline-offset-2
+                     hover:decoration-2"
             >
               View {acked.length} acknowledged
             </a>
@@ -491,7 +494,7 @@
                 <a
                   href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
                   class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
-                         hover:text-accent hover:underline"
+                         hover:underline"
                 >
                   {crash.targetName}
                 </a>

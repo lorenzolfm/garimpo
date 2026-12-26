@@ -211,7 +211,7 @@
       "relative block h-3.5 w-full overflow-hidden rounded-xs border",
       isSkipped ? "border-dashed bg-surface-subtle" : "bg-surface-elevated",
       isCritical
-        ? "border-accent/50"
+        ? "border-fg-secondary"
         : isSkipped
           ? "border-border-default"
           : "border-border-subtle",
@@ -232,7 +232,7 @@
           class={[
             "absolute inset-y-0 min-w-[3px] rounded-xs",
             STATUS_DOT_CLASSES[tone],
-            isCritical && "ring-1 ring-accent",
+            isCritical && "ring-1 ring-fg-primary",
           ]}
           style={`left: ${exec.leftPct}%; width: ${exec.widthPct}%;`}
         ></span>
@@ -278,13 +278,13 @@
         ? [
             "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
             selected
-              ? "border-accent bg-surface-elevated ring-1 ring-accent/40"
+              ? "border-fg-primary bg-surface-elevated ring-1 ring-fg-primary"
               : isCritical
-                ? "border-accent/55 bg-surface hover:bg-surface-elevated"
+                ? "border-fg-secondary bg-surface hover:bg-surface-elevated"
                 : "border-border-subtle bg-surface/60 hover:border-border-default " +
                   "hover:bg-surface-elevated",
           ]
-        : [selected && "ring-1 ring-accent/60", isCritical && "border-accent/60"]}
+        : [selected && "ring-1 ring-fg-primary", isCritical && "border-fg-secondary"]}
     >
       <span
         class={embedded
@@ -399,11 +399,11 @@
                 ? [
                     "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
                     groupCritical
-                      ? "border-accent/55 bg-surface hover:bg-surface-elevated"
+                      ? "border-fg-secondary bg-surface hover:bg-surface-elevated"
                       : "border-border-subtle bg-surface/60 hover:border-border-default " +
                         "hover:bg-surface-elevated",
                   ]
-                : [groupCritical && "border-accent/60"]}
+                : [groupCritical && "border-fg-secondary"]}
             >
               <span
                 class={embedded

@@ -42,7 +42,10 @@
         <h2 id="shard-coverage-heading" class="text-lg font-semibold">
           Mutation shard rotation &amp; cycle coverage
         </h2>
-        <a href={manageMutationScheduleHref} class="font-mono text-xs text-accent hover:underline">
+        <a
+          href={manageMutationScheduleHref}
+          class="font-mono text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
+        >
           Manage schedule →
         </a>
       </div>
@@ -79,7 +82,7 @@
                   <span class="font-semibold">Last scheduled run failed</span>
                   <a
                     href={`/runs/${schedule.lastRun.runId}`}
-                    class="text-accent underline underline-offset-2 hover:text-accent-hover"
+                    class="text-fg-primary underline underline-offset-2 hover:decoration-2"
                   >
                     Run #{schedule.lastRun.runId} →
                   </a>
@@ -102,7 +105,7 @@
       <h2 class="text-lg font-semibold">Latest mutation results by target</h2>
       <a
         href={kindHref("insight", data.project.slug)}
-        class="font-mono text-xs text-accent hover:underline"
+        class="font-mono text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
       >
         CI insights in the inbox →
       </a>
@@ -131,7 +134,11 @@
     {:else}
       <p class="text-sm text-fg-secondary">
         No mutation results yet.
-        <a href={bookMutationSlotHref} class="text-accent">Book a mutation slot</a>
+        <a
+          href={bookMutationSlotHref}
+          class="text-fg-primary underline underline-offset-2 hover:decoration-2"
+          >Book a mutation slot</a
+        >
       </p>
     {/each}
   </div>

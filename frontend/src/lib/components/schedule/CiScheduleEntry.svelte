@@ -59,7 +59,7 @@
   const boxClass = $derived([
     "block rounded-md border border-dashed border-border-strong text-fg-primary",
     compact ? "px-1.5 py-1" : "min-h-11 px-3 py-2",
-    href !== null && "transition-colors hover:border-accent/60 hover:bg-accent/8",
+    href !== null && "transition-colors hover:border-fg-primary hover:bg-surface-elevated",
   ]);
 </script>
 

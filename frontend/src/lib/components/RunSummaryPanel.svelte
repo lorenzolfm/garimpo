@@ -191,7 +191,7 @@
               aria-current={isSelected ? "true" : undefined}
               class={[
                 "min-h-9 shrink-0 gap-1.5",
-                isSelected && "border-accent/70! hover:border-accent!",
+                isSelected && "border-fg-primary! hover:border-fg-primary!",
               ]}
             >
               <span>Jump to job</span>
@@ -268,7 +268,7 @@
                   "inline-flex min-h-9 items-center rounded-control border px-2.5 font-mono " +
                     "text-[11px] font-medium tabular-nums",
                   effectiveStyleFilter === filter
-                    ? "border-accent/60 bg-surface-elevated text-fg-primary"
+                    ? "border-fg-primary bg-surface-elevated text-fg-primary"
                     : "border-border-subtle bg-canvas/70 text-fg-secondary " +
                       "hover:border-border-default hover:text-fg-primary",
                 ]}

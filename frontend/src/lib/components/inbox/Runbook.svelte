@@ -33,7 +33,7 @@
           <p class="text-sm wrap-anywhere">
             Open
             <a
-              class="text-accent underline underline-offset-2 hover:text-accent-hover"
+              class="text-fg-primary underline underline-offset-2 hover:decoration-2"
               href={link}
               rel="noopener noreferrer">{link}</a
             >

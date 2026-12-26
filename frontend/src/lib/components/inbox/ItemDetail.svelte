@@ -76,7 +76,7 @@
   const runbook = $derived(item.sources.find(({ id }) => id === RUNBOOK_SOURCE) ?? null);
   const isRunbookASolution = $derived(item.solutions.some((solution) => solution.isRunbook));
   const facts = $derived(item.sources.filter((source) => source !== runbook));
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
   let tab = $state<ItemTabName>("solutions");
   let edits = $state<Record<string, Partial<PromptDraft>>>({});

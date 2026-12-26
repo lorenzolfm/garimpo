@@ -388,7 +388,7 @@
     durationMinutes = Math.max(0, Math.min(1440, total));
   }
 
-  const controlClass = "min-h-10 border-border-strong bg-surface-elevated";
+  const controlClass = "min-h-10 border-border-control bg-surface-elevated";
   const submitBooking: SubmitFunction<BookingSuccessInfo> = () => {
     submitting = true;
     return async ({ result, update }) => {
@@ -435,7 +435,7 @@
       No enabled projects are available to schedule. Enable a project on the
       <a
         href="/projects"
-        class="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+        class="font-medium text-fg-primary underline underline-offset-2 hover:decoration-2"
       >
         Projects
       </a>
@@ -499,7 +499,7 @@
                   }
                   customMachineMode = !customMachineMode;
                 }}
-                class="text-[11px] text-accent underline underline-offset-2 hover:text-accent-hover"
+                class="text-[11px] text-fg-primary underline underline-offset-2 hover:decoration-2"
               >
                 {customMachineMode ? "Pick paired" : "Type custom"}
               </Button>
@@ -681,9 +681,9 @@
                 class={[
                   "rounded border px-2 py-0.5 font-mono text-[11px]",
                   durationMinutes === preset
-                    ? "border-accent/60 bg-accent/15 text-accent-hover"
-                    : "border-border-default bg-surface-subtle text-fg-secondary " +
-                      "hover:border-border-strong hover:text-fg-primary",
+                    ? "border-fg-primary bg-surface-elevated text-fg-primary"
+                    : "border-border-control bg-surface-subtle text-fg-secondary " +
+                      "hover:border-fg-secondary hover:text-fg-primary",
                 ]}
               >
                 {formatSliceDuration(preset * 60)}
@@ -732,9 +732,9 @@
                   class={[
                     "rounded border px-2 py-0.5 font-mono text-[11px]",
                     shardCount === preset
-                      ? "border-accent/60 bg-accent/15 text-accent-hover"
-                      : "border-border-default bg-surface-subtle text-fg-secondary " +
-                        "hover:border-border-strong hover:text-fg-primary",
+                      ? "border-fg-primary bg-surface-elevated text-fg-primary"
+                      : "border-border-control bg-surface-subtle text-fg-secondary " +
+                        "hover:border-fg-secondary hover:text-fg-primary",
                   ]}
                 >
                   {preset}
@@ -792,7 +792,7 @@
                 <td
                   class={[
                     "px-4 py-2 font-mono text-xs",
-                    exceedsLane ? "text-status-error-text" : "text-accent-hover",
+                    exceedsLane ? "text-status-error-text" : "text-fg-primary",
                   ]}
                 >
                   {formatSliceDuration(slice.seconds)}

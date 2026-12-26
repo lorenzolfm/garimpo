@@ -285,7 +285,7 @@
     {/if}
     {#if projectPage}
       <a
-        class="text-accent hover:underline"
+        class="text-fg-primary underline underline-offset-2 hover:decoration-2"
         href={`/runs/${report.runId}?mutants=${report.jobId}#mutants-${report.jobId}`}
       >
         Run #{report.runId}
@@ -318,7 +318,10 @@
         {/if}
       </div>
       {#if details.previousRunId !== undefined}
-        <a class="text-accent hover:underline" href={`/runs/${details.previousRunId}`}>
+        <a
+          class="text-fg-primary underline underline-offset-2 hover:decoration-2"
+          href={`/runs/${details.previousRunId}`}
+        >
           {details.newlyMissed} new since run #{details.previousRunId}
         </a>
       {:else}
@@ -337,7 +340,7 @@
             <SegmentedToggle
               label="Filter clusters by priority tier"
               hideLabel
-              tone="accent"
+              tone="strong"
               layout="wrap"
               options={priorityTierOptions}
               bind:value={priorityTierFilter}
@@ -426,7 +429,10 @@
       {/if}
     {/if}
     {#if report.offset || details.nextOffset !== undefined}
-      <nav aria-label="Survivor pages" class="flex flex-wrap gap-4 text-accent">
+      <nav
+        aria-label="Survivor pages"
+        class="flex flex-wrap gap-4 text-fg-primary underline underline-offset-2"
+      >
         {#if report.offset}
           <a href={`?mutants=${report.jobId}#mutants-${report.jobId}`}>First page</a>
         {/if}
@@ -439,7 +445,7 @@
     {/if}
   {:else if details === undefined}
     <a
-      class="text-accent hover:underline"
+      class="text-fg-primary underline underline-offset-2 hover:decoration-2"
       href={`?mutants=${report.jobId}#mutants-${report.jobId}`}
     >
       Show report

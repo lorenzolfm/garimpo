@@ -38,7 +38,7 @@
   const areas = $derived(templatesByArea(data.templates));
   const templateGalleryOpen = $derived(data.loops.length === 0 || data.isChoosing);
 
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
   async function closeRemoval(itemId: string) {
     removal = null;

@@ -45,7 +45,7 @@
 
   const scorecard = $derived(learning.scorecard);
   const sortedProbes = $derived(scorecard ? sortProbes(scorecard.probes, probeSort) : []);
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const fileText = "overflow-x-auto font-mono text-xs whitespace-pre-wrap wrap-anywhere";
 
   async function requestDecision(target: DecisionTarget) {
@@ -294,7 +294,7 @@
                 label="Sort checks by"
                 hideLabel
                 layout="wrap"
-                tone="accent"
+                tone="strong"
                 options={PROBE_SORT_OPTIONS}
                 bind:value={probeSort}
               />

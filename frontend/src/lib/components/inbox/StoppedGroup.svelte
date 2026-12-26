@@ -61,7 +61,7 @@
           data-row
           href={itemHref(head)}
           class="min-w-0 flex-1 basis-60 py-2 text-sm font-medium wrap-anywhere text-fg-primary
-                 hover:text-accent-hover sm:py-0"
+                 underline-offset-2 hover:underline sm:py-0"
         >
           {row.title}
         </a>
@@ -77,7 +77,7 @@
   {#if total > shown}
     <p class="border-t border-border-subtle px-4 py-2 text-sm text-fg-secondary">
       Only the newest {shown} are here.
-      <a class="text-accent underline underline-offset-2 hover:text-accent-hover" href={allHref}>
+      <a class="text-fg-primary underline underline-offset-2 hover:decoration-2" href={allHref}>
         See everything that stopped
       </a>
     </p>

@@ -2,7 +2,7 @@
   import type { Snippet } from "svelte";
   import type { ClassValue, HTMLInputAttributes } from "svelte/elements";
 
-  export type ChoiceInputTone = "accent" | "info";
+  export type ChoiceInputTone = "strong" | "info";
 
   type LayoutProps = { layout?: "pill"; tone?: never } | { layout: "card"; tone?: ChoiceInputTone };
 
@@ -21,7 +21,7 @@
     value,
     checked = false,
     layout = "pill",
-    tone = "accent",
+    tone = "strong",
     disabled = false,
     class: className = "",
     children,
@@ -32,23 +32,23 @@
     layout === "card"
       ? [
           "flex flex-col rounded-card border p-3.5 text-left transition-colors",
-          "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent",
+          "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-fg-primary",
           disabled ? "cursor-default" : "cursor-pointer",
           checked && !disabled
             ? tone === "info"
               ? "border-status-info-border bg-status-info-bg"
-              : "border-accent/70 bg-accent/10"
+              : "border-fg-primary bg-surface-elevated"
             : "border-border-subtle bg-canvas " +
               (disabled ? "" : "hover:border-border-default hover:bg-surface-subtle"),
         ]
       : [
           "inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-control",
           "border px-3 text-xs font-medium transition-colors",
-          "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent",
+          "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-fg-primary",
           checked
-            ? "border-accent/60 bg-accent/15 text-accent-hover"
-            : "border-border-default bg-surface-elevated text-fg-secondary " +
-              "hover:border-border-strong hover:text-fg-primary",
+            ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
+            : "border-border-control bg-surface-elevated text-fg-secondary " +
+              "hover:border-fg-secondary hover:text-fg-primary",
         ],
   );
 </script>
