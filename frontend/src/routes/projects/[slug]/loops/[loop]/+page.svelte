@@ -16,6 +16,7 @@
     buildSuggestionTabs,
     defaultSuggestionTab,
     visibleSuggestionsForTab,
+    type SuggestionTab,
   } from "$lib/components/loops/loop-ui";
   import { analysisStateBadge, failureText, rejectionText } from "$lib/analyses";
   import {
@@ -38,21 +39,18 @@
   const tabUid = $props.id();
   let asking = $state(false);
   let pausing = $state(false);
-  let selectedTab = $state<string | null>(null);
+  let picked = $state<{ loopId: string; tab: SuggestionTab } | null>(null);
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
   const loop = $derived(data.loop);
   const board = $derived(boardOf(data.suggestions));
-  const suggestionTabs = $derived(buildSuggestionTabs(board, data.suggestions.length));
-  const activeTab = $derived(selectedTab ?? defaultSuggestionTab(board));
+  const suggestionTabs = $derived(buildSuggestionTabs(board));
+  const activeTab = $derived(
+    picked?.loopId === loop.publicId ? picked.tab : defaultSuggestionTab(board),
+  );
   const activeSuggestions = $derived(visibleSuggestionsForTab(board, activeTab));
   const blocker = $derived(runBlocker(loop));
   const isRunning = $derived(isRunOpen(loop.lastRun));
-
-  $effect(() => {
-    void loop.publicId;
-    selectedTab = null;
-  });
 
   $effect(() => {
     if (!isRunning) {
@@ -182,7 +180,7 @@
           items={suggestionTabs}
           value={activeTab}
           onchange={(next) => {
-            selectedTab = next;
+            picked = { loopId: loop.publicId, tab: next };
           }}
           tabIdPrefix={`${tabUid}-tab`}
           panelIdPrefix={`${tabUid}-panel`}

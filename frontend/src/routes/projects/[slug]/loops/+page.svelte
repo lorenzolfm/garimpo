@@ -16,6 +16,7 @@
   } from "$lib/components/ui";
   import { analysisStateBadge } from "$lib/analyses";
   import {
+    ALL_TEMPLATES,
     CONTEXT_BODY_MAX_LENGTH,
     CONTEXT_KINDS,
     LOOP_CADENCES,
@@ -32,29 +33,25 @@
   let { data, form, params }: PageProps = $props();
   let kind = $state<WritableContextKindName>("link");
   let adding = $state(false);
-  let confirmingRemoveId = $state<string | null>(null);
-  let removingId = $state<string | null>(null);
+  let removal = $state<{ id: string; isSending: boolean } | null>(null);
   let keepContextButton = $state<HTMLButtonElement | undefined>(undefined);
   const areas = $derived(templatesByArea(data.templates));
-  const templateGalleryOpen = $derived(data.loops.length === 0 || data.chosen !== null);
+  const templateGalleryOpen = $derived(data.loops.length === 0 || data.isChoosing);
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 
-  async function cancelRemove() {
-    const previousId = confirmingRemoveId;
-    confirmingRemoveId = null;
+  async function closeRemoval(itemId: string) {
+    removal = null;
     await tick();
-    if (previousId) {
-      document.getElementById(`remove-context-trigger-${previousId}`)?.focus();
-    }
+    document.getElementById(`remove-context-trigger-${itemId}`)?.focus();
   }
 
-  async function toggleRemove(itemId: string) {
-    if (confirmingRemoveId === itemId) {
-      await cancelRemove();
+  async function toggleRemoval(itemId: string) {
+    if (removal?.id === itemId) {
+      await closeRemoval(itemId);
       return;
     }
-    confirmingRemoveId = itemId;
+    removal = { id: itemId, isSending: false };
     await tick();
     keepContextButton?.focus();
   }
@@ -121,7 +118,9 @@
 
   <section id="new-loop" aria-labelledby="new-loop-heading" class="space-y-4">
     <details open={templateGalleryOpen} class="rounded-card border border-border-subtle p-5">
-      <summary id="new-loop-heading" class="cursor-pointer font-medium">New loop</summary>
+      <summary class="cursor-pointer font-medium">
+        <h2 id="new-loop-heading" class="inline">New loop</h2>
+      </summary>
       <div class="mt-4 space-y-4">
         {#if data.chosen}
           {@const { slug, template, settings } = data.chosen}
@@ -134,7 +133,7 @@
                 {template
                   ? template.purpose
                   : "Ask your own question. The agent looks for answers."}
-                <a class={link} href={`/projects/${params.slug}/loops#new-loop`}>All templates</a>
+                <a class={link} href={`?template=${ALL_TEMPLATES}#new-loop`}>All templates</a>
               </p>
               {#if template && template.pages !== "unused" && template.pages !== "optional"}
                 <p class="text-sm text-fg-secondary">It needs an analyst runner with a browser.</p>
@@ -193,7 +192,8 @@
     {#if data.context.length > 0}
       <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle">
         {#each data.context as item (item.publicId)}
-          {@const isConfirming = confirmingRemoveId === item.publicId}
+          {@const isConfirming = removal?.id === item.publicId}
+          {@const isSending = removal?.isSending ?? false}
           {@const confirmPanelId = `remove-context-confirm-${item.publicId}`}
           <li class="space-y-3 px-5 py-4">
             <div class="flex items-start justify-between gap-4">
@@ -228,8 +228,8 @@
                 aria-expanded={isConfirming}
                 aria-controls={confirmPanelId}
                 aria-label={isConfirming ? `Cancel removing ${item.title}` : `Remove ${item.title}`}
-                disabled={removingId !== null}
-                onclick={() => void toggleRemove(item.publicId)}
+                disabled={isSending}
+                onclick={() => void toggleRemoval(item.publicId)}
               >
                 {isConfirming ? "Cancel" : "Remove"}
               </Button>
@@ -244,15 +244,12 @@
                   action="?/remove"
                   class="flex flex-wrap items-center justify-between gap-3"
                   use:enhance={() => {
-                    removingId = item.publicId;
+                    removal = { id: item.publicId, isSending: true };
                     return async ({ update }) => {
                       try {
                         await update();
                       } finally {
-                        removingId = null;
-                        if (confirmingRemoveId === item.publicId) {
-                          confirmingRemoveId = null;
-                        }
+                        await closeRemoval(item.publicId);
                       }
                     };
                   }}
@@ -267,14 +264,14 @@
                       type="button"
                       variant="secondary"
                       size="sm"
-                      disabled={removingId !== null}
+                      disabled={isSending}
                       bind:element={keepContextButton}
-                      onclick={() => void cancelRemove()}
+                      onclick={() => void closeRemoval(item.publicId)}
                     >
                       Keep
                     </Button>
-                    <Button type="submit" variant="danger" size="sm" disabled={removingId !== null}>
-                      {removingId === item.publicId ? "Removing…" : "Confirm remove"}
+                    <Button type="submit" variant="danger" size="sm" disabled={isSending}>
+                      {isSending ? "Removing…" : "Confirm remove"}
                     </Button>
                   </div>
                 </form>

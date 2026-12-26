@@ -649,8 +649,8 @@ describe("loop templates", () => {
     const many = Array.from({ length: 9 }, (_, index) => `https://a.example/${index}`).join("\n");
     for (const [own, competitors, expected] of [
       ["http://a.example/", "", /Check "http:\/\/a\.example\/"/],
-      ["https://a.example/ Home", "", /Write each page as/],
-      ["https://", "", /Write each page as/],
+      ["https://a.example/ Home", "", /Each page needs an https:/],
+      ["https://", "", /Each page needs an https:/],
       ["https://a.example/", "https://a.example/ | Us", /twice/],
       ["", "https://rival.example/", /Add a page of this product/],
       [many, "", /at most 8 pages/],
@@ -766,7 +766,7 @@ describe("loops of a project", () => {
     assert.equal(loopUi.defaultSuggestionTab(board), "progress");
     assert.equal(loopUi.defaultSuggestionTab(lib.boardOf([])), "all");
 
-    const tabs = loopUi.buildSuggestionTabs(board, 2);
+    const tabs = loopUi.buildSuggestionTabs(board);
     assert.deepEqual(
       tabs.map((tab) => [tab.id, tab.label]),
       [
@@ -782,6 +782,7 @@ describe("loops of a project", () => {
     assert.equal(loopUi.visibleSuggestionsForTab(board, "progress").suggestions[0].publicId, "s1");
     const empty = loopUi.visibleSuggestionsForTab(board, "reflect");
     assert.deepEqual(empty, { suggestions: [], emptyMessage: "Nothing shipped yet" });
+    assert.throws(() => loopUi.visibleSuggestionsForTab([], "done"), /Invariant violation/);
 
     const activeBody = (await page(`/projects/elo/loops/${loopId}`)).body;
     assert.match(activeBody, /role="tablist"/);
@@ -809,6 +810,7 @@ describe("loops of a project", () => {
       }),
     ];
 
+    const open = /<details open[^>]*>\s*<summary[^>]*>\s*<h2 id="new-loop-heading"/;
     const withLoops = (await page("/projects/elo/loops")).body;
     assert.match(withLoops, /<details class="rounded-card border border-border-subtle p-5">/);
     assert.match(withLoops, new RegExp(`id="remove-context-trigger-${contextId}"`));
@@ -816,11 +818,16 @@ describe("loops of a project", () => {
     assert.doesNotMatch(withLoops, /action="\?\/remove"/);
 
     const chosenBody = (await page("/projects/elo/loops?template=ci-speed")).body;
-    assert.match(chosenBody, /<details open[^>]*>\s*<summary id="new-loop-heading"/);
+    assert.match(chosenBody, open);
+    const allTemplates = chosenBody.match(/href="([^"]*)#new-loop"[^>]*>All templates</);
+    assert.ok(allTemplates);
+    const galleryBody = (await page(`/projects/elo/loops${allTemplates[1]}`)).body;
+    assert.match(galleryBody, open);
+    assert.match(galleryBody, /Purpose of Parity/);
 
     loops = [];
     const emptyLoops = (await page("/projects/elo/loops")).body;
-    assert.match(emptyLoops, /<details open[^>]*>\s*<summary id="new-loop-heading"/);
+    assert.match(emptyLoops, open);
   });
 
   it("serializes structured tour rows, checks https URLs, and formats token budgets", () => {
@@ -841,7 +848,15 @@ describe("loops of a project", () => {
       ]),
       "https://shop.example/ | Home\nhttps://shop.example/pricing",
     );
-    assert.equal(loopUi.tourRowUrlError(""), null);
+    const piped = loopUi.serializeTourRows([
+      { url: "https://a.example/?tags=x|y", label: "A | B" },
+    ]);
+    assert.deepEqual(lib.readTour(piped, ""), [
+      { url: "https://a.example/?tags=x%7Cy", label: "A | B", isCompetitor: false },
+    ]);
+    for (const typed of ["", "h", "https:/", "https://"]) {
+      assert.equal(loopUi.tourRowUrlError(typed), null, typed);
+    }
     assert.equal(loopUi.tourRowUrlError("https://shop.example/"), null);
     assert.match(loopUi.tourRowUrlError("http://shop.example/") ?? "", /https:\/\//);
     assert.match(loopUi.tourRowUrlError("https://bad url") ?? "", /valid https:\/\//);
@@ -858,7 +873,9 @@ describe("loops of a project", () => {
     assert.equal(loopUi.tokenBudgetHelper(5_000_000), "5M tokens/week");
     assert.equal(loopUi.tokenBudgetHelper(1_500_000), "1.5M tokens/week");
     assert.equal(loopUi.tokenBudgetHelper(500_000), "500K tokens/week");
-    assert.equal(loopUi.tokenBudgetHelper(""), "100K–100M tokens/week");
+    for (const invalid of [null, undefined, 0, 99_999, 100_000_001]) {
+      assert.equal(loopUi.tokenBudgetHelper(invalid), "100K–100M tokens/week");
+    }
   });
 });
 

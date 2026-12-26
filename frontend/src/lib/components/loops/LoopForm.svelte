@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     Button,
     CheckboxInput,
@@ -43,6 +43,8 @@
   let { action, settings, pages, submitLabel }: Props = $props();
   const pageHelpId = $props.id();
   const tokenHelpId = $derived(`${pageHelpId}-tokens`);
+  const addOwnId = $derived(`${pageHelpId}-add-own`);
+  const addCompetitorId = $derived(`${pageHelpId}-add-competitor`);
   let saving = $state(false);
   const asked = $derived(pagesAsked(pages, settings));
   const visits = $derived(asked.own !== "no" || asked.competitors !== "no");
@@ -62,7 +64,7 @@
   let nextRowId = initialOwn.length + initialCompetitors.length + 1;
   let ownRows = $state<TourRow[]>(initialOwn);
   let competitorRows = $state<TourRow[]>(initialCompetitors);
-  let tokensPerWeekMax = $state<number>(untrack(() => settings.tokensPerWeekMax));
+  let tokensPerWeekMax = $state<number | undefined>(untrack(() => settings.tokensPerWeekMax));
 
   const configuredTourCount = $derived(countConfiguredTourRows(ownRows, competitorRows));
   const canAddMorePages = $derived(canAddTourRow(ownRows, competitorRows));
@@ -82,7 +84,7 @@
     }
   }
 
-  function removeTourRow(isCompetitor: boolean, rowId: number, required: boolean) {
+  async function removeTourRow(isCompetitor: boolean, rowId: number, required: boolean) {
     const rows = isCompetitor ? competitorRows : ownRows;
     const next =
       required && rows.length <= 1
@@ -93,6 +95,8 @@
     } else {
       ownRows = next;
     }
+    await tick();
+    document.getElementById(isCompetitor ? addCompetitorId : addOwnId)?.focus();
   }
 
   const TOUR_HELP =
@@ -165,7 +169,7 @@
                       type="url"
                       label={index === 0 ? "Page URL" : undefined}
                       aria-label={index === 0 ? undefined : `Page URL ${index + 1}`}
-                      required={ownRequired && index === 0}
+                      required={(ownRequired && index === 0) || row.label.trim() !== ""}
                       pattern="https://.*"
                       mono
                       spellcheck="false"
@@ -191,7 +195,7 @@
                         ownRows.length === 1 &&
                         row.url === "" &&
                         row.label === ""}
-                      onclick={() => removeTourRow(false, row.id, ownRequired)}
+                      onclick={() => void removeTourRow(false, row.id, ownRequired)}
                     >
                       Remove
                     </Button>
@@ -206,6 +210,7 @@
             </ul>
           {/if}
           <Button
+            id={addOwnId}
             type="button"
             variant="secondary"
             size="sm"
@@ -235,7 +240,7 @@
                       type="url"
                       label={index === 0 ? "Competitor URL" : undefined}
                       aria-label={index === 0 ? undefined : `Competitor URL ${index + 1}`}
-                      required={competitorsRequired && index === 0}
+                      required={(competitorsRequired && index === 0) || row.label.trim() !== ""}
                       pattern="https://.*"
                       mono
                       spellcheck="false"
@@ -261,7 +266,7 @@
                         competitorRows.length === 1 &&
                         row.url === "" &&
                         row.label === ""}
-                      onclick={() => removeTourRow(true, row.id, competitorsRequired)}
+                      onclick={() => void removeTourRow(true, row.id, competitorsRequired)}
                     >
                       Remove
                     </Button>
@@ -276,6 +281,7 @@
             </ul>
           {/if}
           <Button
+            id={addCompetitorId}
             type="button"
             variant="secondary"
             size="sm"
