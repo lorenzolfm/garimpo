@@ -132,12 +132,13 @@ per option, with its versions below each other.
 
 | To | Do |
 | --- | --- |
-| Pan | Drag the background, or scroll |
-| Zoom | Ctrl or ⌘ and scroll, the buttons, or `+`, `-` and `0` on a frame's title |
+| Pan | Drag the background. Scrolling moves the page |
+| Zoom | Ctrl or ⌘ and scroll, two fingers, the buttons, or `+`, `-` and `0` on a frame's title |
+| Show a frame | Its button above the canvas. Focusing an option below also shows its version |
 | Arrange | Drag a frame, or use the arrow keys on its title. Shift moves further |
 | Comment | Choose **Comment** and drag over a part of a screen. The form beside the canvas comments on a whole screen |
 | Compare | Choose another frame in **Compare with**. The two are put side by side |
-| Pick | **Pick this version**, beside the canvas |
+| Pick | **Pick this version**, beside the canvas. Each option keeps the version picked for it |
 
 The arrangement is kept in the browser, for each suggestion, because it is one person's view.
 **Tidy up** forgets it.
