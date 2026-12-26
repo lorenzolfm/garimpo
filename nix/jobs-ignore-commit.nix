@@ -63,7 +63,7 @@ let
         touch "$out"
       '';
 
-  read = removeAttrs jobs files.textChecks;
+  read = removeAttrs jobs (map (name: "lint.${name}") files.textChecks);
   isQuickstart = name: name == "server.quickstart";
   isWorkerTest = lib.hasPrefix "nixos";
   jobsThat = matches: lib.filterAttrs (name: _: matches name) read;
@@ -72,7 +72,7 @@ let
     worker = jobsThat isWorkerTest;
   };
   others = jobsThat (name: !isQuickstart name && !isWorkerTest name);
-  differences = here: report here withoutUnread.lib.jobsWithPartsOfServer.${system};
+  differences = here: report here withoutUnread.lib.jobsInParts.${system};
 in
 assert lib.assertMsg (
   builtins.attrNames withoutFrontend.checks.${system} != [ ]
