@@ -238,6 +238,7 @@ impl Problem {
         summary: impl Into<String>,
         ratings: crate::solution::Ratings,
     ) -> Self {
+        assert!(!self.is_passing, "nothing has to be fixed");
         assert!(self.fixes.len() < FIXES_MAX);
         self.fixes.push(Fix { title: title.into(), summary: summary.into(), ratings });
         self

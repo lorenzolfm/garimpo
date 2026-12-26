@@ -219,7 +219,7 @@ pub(super) async fn read(
     let from = if count == 1 { "one source".to_owned() } else { format!("{count} sources") };
     Ok(Some(crate::inbox::detail::Found {
         wrong: suggestion.problem.as_str().to_owned(),
-        matters,
+        matters: Some(matters),
         no_recommendation: None,
         claims: vec![claim],
         sources,

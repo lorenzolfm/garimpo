@@ -125,6 +125,8 @@ const MENDING: [&str; 29] = [
     "work",
 ];
 
+const ACTING: [&str; 3] = ["clear", "remove", "run"];
+
 const CHANGING: [&str; 63] = [
     "add",
     "adjust",
@@ -281,6 +283,9 @@ const PLACES: [&str; 11] =
 
 const SEPARATORS: [&str; 5] = [" and ", " or ", " then ", " & ", " so "];
 
+const SAYS_UNLESS_KNOWN: &str = "change";
+const SAYS_IF_NAMED: &str = "review";
+
 fn has(words: &[&str], word: &str) -> bool {
     words.contains(&word)
 }
@@ -291,7 +296,38 @@ fn words(clause: &str) -> Vec<&str> {
     words.filter(|word| !word.is_empty()).skip_while(|word| has(&FILLERS, word)).collect()
 }
 
-fn names_nothing(object: &[&str]) -> bool {
+fn is_gerund_of(word: &str, verb: &str) -> bool {
+    let Some(stem) = word.strip_suffix("ing") else {
+        return false;
+    };
+    let is_doubled = |rest: &str| rest.chars().count() == 1 && verb.ends_with(rest);
+    stem == verb
+        || verb.strip_suffix('e') == Some(stem)
+        || stem.strip_prefix(verb).is_some_and(is_doubled)
+}
+
+fn verb_of(gerund: &str) -> &str {
+    let known = LOOKING.iter().chain(&MAYBE_LOOKING).chain(&MENDING).chain(&CHANGING);
+    known.copied().find(|verb| is_gerund_of(gerund, verb)).unwrap_or(SAYS_UNLESS_KNOWN)
+}
+
+fn with_ways_apart(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').collect();
+    let is_way = |word: &str| word.len() > "ing".len() && word.ends_with("ing");
+    let mut apart: Vec<&str> = Vec::with_capacity(words.len());
+    for (index, word) in words.iter().copied().enumerate() {
+        let before = index.checked_sub(1).map(|index| words[index]);
+        match (word, words.get(index + 1).copied()) {
+            ("by", Some(way)) if is_way(way) => apart.push("\n"),
+            ("with", Some("a" | "an")) => apart.extend(["\n", SAYS_IF_NAMED]),
+            _ if before == Some("by") && is_way(word) => apart.push(verb_of(word)),
+            _ => apart.push(word),
+        }
+    }
+    apart.join(" ")
+}
+
+fn names_nothing(object: &[&str], hiding: &[&str]) -> bool {
     let object: Vec<&str> =
         object.iter().copied().skip_while(|word| has(&ARTICLES, word) || *word == "out").collect();
     if object.windows(2).any(|pair| pair == ["root", "cause"] || pair == ["root", "causes"])
@@ -309,7 +345,7 @@ fn names_nothing(object: &[&str]) -> bool {
         return true;
     }
     let is_located = rest.first().is_some_and(|word| has(&PLACES, word));
-    let is_unknown = has(&UNKNOWNS, head) || before.iter().any(|word| has(&BROKEN, word));
+    let is_unknown = has(&UNKNOWNS, head) || before.iter().any(|word| has(hiding, word));
     is_unknown && !is_located
 }
 
@@ -331,16 +367,22 @@ fn says(clause: &str) -> Says {
     if has(&MAYBE_LOOKING, verb) {
         let asks = object.first().is_none_or(|word| has(&QUESTIONS, word));
         let is_before = object.contains(&"before");
-        let looks = object.iter().any(|word| has(&LOOKED_AT, word)) || names_nothing(object);
+        let looks =
+            object.iter().any(|word| has(&LOOKED_AT, word)) || names_nothing(object, &BROKEN);
         return if asks || (looks && !is_before) { Says::Nothing } else { Says::Something };
     }
     if has(&MENDING, verb) {
-        return if names_nothing(object) { Says::Nothing } else { Says::Something };
+        let names_a_habit = object.first().is_some_and(|word| {
+            !has(&BROKEN, word) && CHANGING.iter().any(|verb| is_gerund_of(word, verb))
+        });
+        let hiding = if has(&ACTING, verb) { &[][..] } else { &BROKEN };
+        let is_nothing = !names_a_habit && names_nothing(object, hiding);
+        return if is_nothing { Says::Nothing } else { Says::Something };
     }
     if has(&CHANGING, verb) {
         return Says::Something;
     }
-    if names_nothing(&words) { Says::Nothing } else { Says::MoreOfTheSame }
+    if names_nothing(&words, &BROKEN) { Says::Nothing } else { Says::MoreOfTheSame }
 }
 
 #[must_use]
@@ -349,6 +391,7 @@ pub fn says_nothing(title: &str) -> bool {
     for separator in SEPARATORS {
         text = text.replace(separator, " \n ");
     }
+    let text = with_ways_apart(&text);
     let said: Vec<Says> =
         text.split('\n').filter(|clause| !clause.trim().is_empty()).map(says).collect();
     match said.first() {
@@ -396,6 +439,12 @@ mod tests {
             "Improve test stability",
             "Prevent future failures",
             "Gather more data",
+            "Fix the outage by investigating the logs",
+            "Resolve the crash by fixing the root cause",
+            "Fix the issue with a deployment",
+            "Solve the problem with a root cause analysis",
+            "Prevent recurring failures",
+            "Remove the errors",
             "",
         ] {
             assert!(super::says_nothing(title), "{title:?}");
@@ -422,6 +471,16 @@ mod tests {
             "Add a timeout to the health check",
             "Wait for the event and not for a fixed time",
             "Monitor the queue length with an alarm at 100",
+            "Prevent the crash by validating the header length",
+            "Mitigate failures by adding a retry",
+            "Fix the error by setting the missing variable",
+            "Fix the crash by sanitizing the input",
+            "Reduce the restarts of api with a longer probe delay",
+            "Improve the reliability of the queue with a dead-letter topic",
+            "Stop retrying failed requests forever",
+            "Remove the failing node from the pool",
+            "Clear the failed jobs of the queue",
+            "Run the failed migration again",
         ] {
             assert!(!super::says_nothing(title), "{title:?}");
         }

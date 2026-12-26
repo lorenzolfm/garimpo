@@ -290,7 +290,7 @@ pub(crate) struct GetInboxItemOutput {
     pub(crate) goal: String,
     pub(crate) marked_useful: bool,
     pub(crate) what_is_wrong: String,
-    pub(crate) why_it_matters: String,
+    pub(crate) why_it_matters: Option<String>,
     pub(crate) problem: Vec<InboxClaimOutput>,
     pub(crate) stopped_note: Option<String>,
     pub(crate) solutions_from: &'static str,
@@ -1022,7 +1022,9 @@ pub(crate) fn map_detail(
         goal: detail.goal,
         marked_useful: detail.is_hearted,
         what_is_wrong: cuts.text("what_is_wrong", detail.wrong, TEXT_BYTES_MAX),
-        why_it_matters: cuts.text("why_it_matters", detail.matters, TEXT_BYTES_MAX),
+        why_it_matters: detail
+            .matters
+            .map(|text| cuts.text("why_it_matters", text, TEXT_BYTES_MAX)),
         problem,
         stopped_note,
         solutions_from: origin_name(detail.origin),

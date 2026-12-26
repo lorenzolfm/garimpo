@@ -199,7 +199,7 @@ pub(in crate::grpc) fn proto_detail(
             .covered_by
             .map(database::types::sentinel::SentinelFingerprint::into_string),
         what_is_wrong: detail.wrong,
-        why_it_matters: detail.matters,
+        why_it_matters: detail.matters.unwrap_or_default(),
         no_recommendation: detail.no_recommendation.unwrap_or_default(),
     }
 }

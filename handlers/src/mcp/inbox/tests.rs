@@ -50,7 +50,7 @@ fn detail() -> features::inbox::detail::Detail {
         item: item(1, "Slow clippy"),
         goal: "Tests".to_owned(),
         wrong: "Clippy takes 9 minutes.".to_owned(),
-        matters: "Each pull request waits for it.".to_owned(),
+        matters: Some("Each pull request waits for it.".to_owned()),
         no_recommendation: None,
         claims: Vec::new(),
         sources: Vec::new(),
@@ -374,7 +374,9 @@ fn an_item_without_solutions_says_so_and_gives_the_evidence_prompt() {
     assert_eq!((shown.solutions.len(), shown.no_solutions), (1, None));
     assert!(shown.evidence_prompt.is_none());
     assert_eq!(shown.what_is_wrong, "Clippy takes 9 minutes.");
-    assert_eq!(shown.why_it_matters, "Each pull request waits for it.");
+    assert_eq!(shown.why_it_matters.as_deref(), Some("Each pull request waits for it."));
+    let unexplained = features::inbox::detail::Detail { matters: None, ..detail() };
+    assert_eq!(crate::mcp::inbox::map_detail(unexplained, BASE).why_it_matters, None);
 }
 
 #[test]

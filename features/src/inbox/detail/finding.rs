@@ -500,7 +500,7 @@ pub(super) async fn read(
     events.extend(looked_into(&known, &finding));
     Ok(Some(crate::inbox::detail::Found {
         wrong: clean(&problem.what_is_wrong()),
-        matters: problem.matters.as_deref().map_or_default(clean),
+        matters: problem.matters.as_deref().map(clean),
         no_recommendation,
         activity: activity(&row, sightings.len(), &known),
         issue: issue(connection, &row).await?,

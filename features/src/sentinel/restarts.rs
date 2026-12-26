@@ -32,7 +32,11 @@ pub async fn known(
         Ok(rows
             .iter()
             .filter_map(|row| {
-                let finding = crate::sentinel::reconstruct_finding(row).ok()?;
+                let finding = crate::sentinel::reconstruct_finding(row).inspect_err(|error| {
+                    let fingerprint = &row.fingerprint;
+                    tracing::error!(%fingerprint, %error, "the stored finding is unreadable");
+                });
+                let finding = finding.ok()?;
                 sentinel::restarts::is_restarting(&finding).then(|| sentinel::restarts::Known {
                     finding,
                     active_since: row.active_since,

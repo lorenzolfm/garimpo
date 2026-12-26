@@ -321,8 +321,9 @@ clears it, starts the finding again, and adds the time to `came_back_at`, which 
 A program that restarted because its machine did stops sooner: once it has run without a restart, and
 was ready, for 30 minutes. Its probe can still count the old restarts then, so the sweep marks it as
 stopped by itself, and it leaves the list however often it came back. While other programs of its
-[row](#restarts-that-began-together) aren't healthy yet, it waits for them. An issue that is already
-open for it follows the rules above.
+[row](#restarts-that-began-together) aren't healthy yet, it waits for them, also for longer than the
+two hours that the sweep looks back. After that only a new restart brings it back, and not a pod that
+isn't ready for a moment. An issue that is already open for it follows the rules above.
 
 The planner is a pure function `plan(findings, ledger, policy, now) -> Plan` with no I/O and an
 explicit `now`.

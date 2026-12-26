@@ -18,10 +18,14 @@ fn pod(program: &str) -> String {
 }
 
 fn finding(program: &str) -> sentinel::finding::Finding {
+    finding_of(program, program)
+}
+
+fn finding_of(program: &str, container: &str) -> sentinel::finding::Finding {
     let config = sentinel::config::parse(CONFIG).unwrap();
     let probes = config.metric_probes();
     let probe = probes.iter().find(|probe| probe.name().as_str() == "container-restarts").unwrap();
-    let labels = labels(&[("namespace", "apps"), ("workload", program), ("container", program)]);
+    let labels = labels(&[("namespace", "apps"), ("workload", program), ("container", container)]);
     sentinel::detect::metric(probe, &[sentinel::sources::Sample::new(labels, 4.0)]).remove(0)
 }
 
@@ -262,6 +266,131 @@ fn what_an_earlier_sweep_knew_stays_when_the_metrics_dont_answer() {
     let over = sentinel::restarts::settle(&mut again, known, None, &[], at(60));
     assert_eq!(over, Vec::new(), "nobody saw that they are healthy");
     assert_eq!(again, listed);
+}
+
+fn swept_again(
+    before: Vec<sentinel::finding::Finding>,
+    world: &World,
+    services: &[sentinel::config::SharedService],
+) -> Settled {
+    let mut listed = found(&PROGRAMS);
+    let known = before.into_iter().map(known).collect();
+    let facts = world.facts();
+    let over =
+        sentinel::restarts::settle(&mut listed, known, Some(&facts), services, at(world.now));
+    Settled { listed, over }
+}
+
+#[test]
+fn a_row_ends_also_when_one_program_needs_longer_than_the_metrics_reach_back() {
+    let booted = |now: i64| world(now).booted(&[("node-1", 0)]);
+    let one_is_down = World { unready: vec!["wiki"], ..booted(34) };
+    let waiting = settle(&one_is_down, &[]);
+    assert_eq!((waiting.listed.len(), waiting.over.len()), (9, 0));
+    let still_down = World { unready: vec!["wiki"], ..booted(200) };
+    let waiting = swept_again(waiting.listed, &still_down, &[]);
+    assert_eq!((waiting.listed.len(), waiting.over.len()), (9, 0));
+    let settled = swept_again(waiting.listed, &booted(230), &[]);
+    assert_eq!((settled.listed.len(), settled.over.len()), (0, 9), "wiki is ready again");
+}
+
+#[test]
+fn a_row_that_ended_stays_ended_until_something_restarts_again() {
+    let booted = |now: i64| world(now).booted(&[("node-1", 0)]);
+    let again = |world: &World| {
+        let ended = settle(&booted(34), &[])
+            .over
+            .into_iter()
+            .map(|finding| sentinel::restarts::Known { is_stopped: true, ..known(finding) });
+        let mut listed = found(&PROGRAMS);
+        let (facts, now) = (world.facts(), at(world.now));
+        let over = sentinel::restarts::settle(&mut listed, ended.collect(), Some(&facts), &[], now);
+        (listed, over.len())
+    };
+    for minute in [50, 200] {
+        let redeployed = World { unready: vec!["wiki"], ..booted(minute) };
+        assert_eq!(again(&redeployed), (Vec::new(), 9), "nothing restarted since");
+    }
+    let (listed, over) = again(&booted(50).restarted("wiki", &[1, 2, 3, 48]));
+    assert_eq!((listed.len(), over), (1, 8));
+    assert_eq!(listed[0].subject().as_str(), "wiki");
+}
+
+#[test]
+fn an_open_issue_stays_listed_when_its_program_restarts_again_after_it_stopped() {
+    let facts = world(34).booted(&[("node-1", 0)]).facts();
+    let mut listed = found(&["api"]);
+    let tracked = sentinel::restarts::Known {
+        needs_someone: false,
+        is_stopped: true,
+        last_seen: at(-600),
+        ..known(finding("api"))
+    };
+    let over = sentinel::restarts::settle(&mut listed, vec![tracked], Some(&facts), &[], at(34));
+    assert_eq!((listed.len(), over.len()), (1, 0), "an open issue ends in its own way");
+}
+
+#[test]
+fn a_restart_of_other_machines_days_later_is_told_without_the_old_one() {
+    let first = settle(&world(20).booted(&[("node-1", 0)]), &[]);
+    let day = 60 * 24 * 2;
+    let mut later = world(day + 20).booted(&[("node-1", 0), ("node-2", day)]);
+    for program in PROGRAMS {
+        later = later.restarted(program, &[day + 1, day + 2, day + 3]);
+    }
+    let second = swept_again(first.listed, &later, &[]);
+    let told = note(&second.listed);
+    assert!(told.starts_with("node-2 restarted at 10:00 UTC on Dec 28, just before"), "{told}");
+}
+
+#[test]
+fn a_service_that_restarts_twice_is_still_named_with_its_first_restart() {
+    let first = settle(&world(20).restarted("postgres", &[-1]), &services());
+    let mut later = world(130).restarted("postgres", &[-1, 19]);
+    for program in PROGRAMS {
+        later = later.restarted(program, &[1, 2, 3, 20]);
+    }
+    let second = swept_again(first.listed, &later, &services());
+    let told = note(&second.listed);
+    assert!(told.starts_with("Postgres restarted first, at 09:59 UTC on Dec 26"), "{told}");
+    let problem = sentinel::problem::of(&second.listed[0]);
+    let title = &problem.recommended().unwrap().title;
+    assert_eq!(title, "Let api retry its connection to Postgres");
+}
+
+#[test]
+fn two_containers_of_one_program_are_not_called_several_programs() {
+    let goes_on = [1, 2, 15, 31, 44];
+    let world =
+        world(45).booted(&[("node-1", 0)]).restarted("blog", &goes_on).restarted("cart", &goes_on);
+    let world = World { unready: vec!["api"], ..world };
+    let mut listed = found(&["api", "blog", "cart"]);
+    listed.push(finding_of("api", "sidecar"));
+    let facts = world.facts();
+    let over = sentinel::restarts::settle(&mut listed, Vec::new(), Some(&facts), &[], at(45));
+    assert_eq!((listed.len(), over.len()), (4, 0));
+    let rows = rows(&listed);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].members.len(), 2);
+    assert_eq!(rows[0].title, "api restarted 4 times in an hour");
+}
+
+#[test]
+fn many_machines_are_one_line_of_the_evidence() {
+    let names = ["n-1", "n-2", "n-3", "n-4", "n-5", "n-6"].map(|name| (name, 0));
+    let settled = settle(&world(20).booted(&names), &[]);
+    let config = sentinel::config::parse(CONFIG).unwrap();
+    let context = sentinel::render::Context {
+        grafana_url: config.policy().grafana_url(),
+        garimpo_url: config.policy().garimpo_url(),
+        evidence: sentinel::config::EvidencePolicy::Templates,
+        audience: sentinel::render::Audience::Private,
+        now: at(20),
+    };
+    let sources = sentinel::solution::sources(&settled.listed[0], context);
+    let machines: Vec<_> = sources.iter().filter(|source| source.label == "Machine").collect();
+    assert_eq!(machines.len(), 1, "{machines:?}");
+    assert_eq!(machines[0].text, "6 machines restarted at 10:00 UTC on Dec 26.");
 }
 
 #[test]

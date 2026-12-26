@@ -7,7 +7,7 @@ const CAUSED_WITHIN: time::Duration = time::Duration::minutes(30);
 const CLOCK_SLACK: time::Duration = time::Duration::minutes(2);
 const NEW_AFTER: time::Duration = time::Duration::minutes(5);
 const GONE_AFTER: time::Duration = time::Duration::minutes(5);
-const NAMED_MAX: usize = 4;
+pub(crate) const NAMED_MAX: usize = 4;
 const POD_HASH: &[u8] = b"bcdfghjklmnpqrstvwxz2456789";
 
 const _: () = assert!(CAUSED_WITHIN.whole_minutes() <= LOOK_BACK.whole_minutes());
@@ -48,20 +48,34 @@ impl Restarts {
         !self.machines.is_empty() && !self.goes_on()
     }
 
-    fn since(mut self, before: &Self) -> Self {
-        self.first_at = self.first_at.min(before.first_at);
-        for (known, earlier) in
-            [(&mut self.machines, &before.machines), (&mut self.shared, &before.shared)]
-        {
-            for moment in earlier {
-                if !known.iter().any(|other| other.name == moment.name) {
-                    known.push(moment.clone());
-                }
-            }
-            known.sort_by(|left, right| left.name.cmp(&right.name));
-        }
-        self
+    fn is_over(&self, now: time::OffsetDateTime) -> bool {
+        self.is_from_machines() && self.is_healthy && now - self.last_at >= SETTLED_AFTER
     }
+
+    fn since(self, before: &Self) -> Self {
+        let first_at = self.first_at.min(before.first_at);
+        assert!(first_at <= self.last_at);
+        let newest = self.machines.iter().map(|machine| machine.at).max();
+        let is_one_event =
+            |machine: &&Moment| newest.is_none_or(|newest| newest - machine.at <= CAUSED_WITHIN);
+        let earlier = before.machines.iter().filter(is_one_event).cloned();
+        let machines = one_of_each(self.machines.into_iter().chain(earlier), |known, _| known);
+        let shared = self.shared.into_iter().chain(before.shared.iter().cloned());
+        let shared = one_of_each(shared, time::OffsetDateTime::min);
+        Self { first_at, machines, shared, ..self }
+    }
+}
+
+fn one_of_each(
+    moments: impl IntoIterator<Item = Moment>,
+    which: impl Fn(time::OffsetDateTime, time::OffsetDateTime) -> time::OffsetDateTime,
+) -> Vec<Moment> {
+    let mut found: std::collections::BTreeMap<String, time::OffsetDateTime> =
+        std::collections::BTreeMap::new();
+    for Moment { name, at } in moments {
+        found.entry(name).and_modify(|known| *known = which(*known, at)).or_insert(at);
+    }
+    found.into_iter().map(|(name, at)| Moment { name, at }).collect()
 }
 
 fn goes_on(last_at: time::OffsetDateTime, origin: time::OffsetDateTime) -> bool {
@@ -288,22 +302,30 @@ impl Facts {
         }
     }
 
-    fn is_healthy(&self, containers: &[&Container]) -> bool {
+    fn containers_of(&self, program: &Program<'_>) -> Vec<&Container> {
+        self.containers.iter().filter(|container| program.has(container)).collect()
+    }
+
+    fn is_healthy(&self, finding: &crate::finding::Finding) -> Option<bool> {
+        self.are_healthy(&self.containers_of(&Program::of(finding)?))
+    }
+
+    fn are_healthy(&self, containers: &[&Container]) -> Option<bool> {
         let settled = self.now - SETTLED_AFTER;
-        let running: Vec<(&Container, bool)> = containers
+        let mut running = containers
             .iter()
             .filter(|container| self.now - container.last_seen <= GONE_AFTER)
             .filter_map(|container| {
                 let pod = (container.namespace.clone(), container.pod.clone());
                 Some((*container, *self.ready.get(&pod)?))
             })
-            .collect();
-        !running.is_empty()
-            && running.iter().all(|(container, is_ready)| {
-                *is_ready
-                    && container.born_at.is_none_or(|at| at <= settled)
-                    && container.restarted_at.iter().all(|at| *at <= settled)
-            })
+            .peekable();
+        running.peek()?;
+        Some(running.all(|(container, is_ready)| {
+            is_ready
+                && container.born_at.is_none_or(|at| at <= settled)
+                && container.restarted_at.iter().all(|at| *at <= settled)
+        }))
     }
 
     fn just_before(&self, first_at: time::OffsetDateTime) -> Vec<Moment> {
@@ -360,14 +382,13 @@ impl Facts {
         services: &[crate::config::SharedService],
     ) -> Option<Restarts> {
         let program = Program::of(finding)?;
-        let containers: Vec<&Container> =
-            self.containers.iter().filter(|container| program.has(container)).collect();
+        let containers = self.containers_of(&program);
         let times = || containers.iter().flat_map(|container| &container.restarted_at).copied();
         let (first_at, last_at) = (times().min()?, times().max()?);
         Some(Restarts {
             first_at,
             last_at,
-            is_healthy: self.is_healthy(&containers),
+            is_healthy: self.are_healthy(&containers).unwrap_or(false),
             machines: self.just_before(first_at),
             shared: self.shared(&program, services, first_at),
         })
@@ -384,9 +405,25 @@ pub struct Known {
 }
 
 impl Known {
-    fn is_same_time(&self, now: Option<&Restarts>) -> bool {
-        !self.is_stopped || now.is_none_or(|now| now.last_at <= self.last_seen)
+    fn is_same_time(&self, fresh: Option<&Restarts>) -> bool {
+        !self.is_stopped || fresh.is_none_or(|fresh| fresh.last_at <= self.last_seen)
     }
+}
+
+fn latest(
+    finding: &crate::finding::Finding,
+    fresh: Option<Restarts>,
+    stored: Option<&Restarts>,
+    facts: Option<&Facts>,
+) -> Option<Restarts> {
+    let Some(stored) = stored else {
+        return fresh;
+    };
+    if let Some(fresh) = fresh {
+        return Some(fresh.since(stored));
+    }
+    let is_healthy = facts.and_then(|facts| facts.is_healthy(finding));
+    Some(Restarts { is_healthy: is_healthy.unwrap_or(stored.is_healthy), ..stored.clone() })
 }
 
 #[must_use]
@@ -397,36 +434,41 @@ pub fn settle(
     services: &[crate::config::SharedService],
     now: time::OffsetDateTime,
 ) -> Vec<crate::finding::Finding> {
+    let ask =
+        |finding: &crate::finding::Finding| facts.and_then(|facts| facts.about(finding, services));
     let mut known: std::collections::BTreeMap<_, _> =
         known.into_iter().map(|known| (known.finding.fingerprint, known)).collect();
+    let mut settled = Vec::new();
     let mut watched = Vec::new();
     findings.retain_mut(|finding| {
         if !is_restarting(finding) {
             return true;
         }
         let before = known.remove(&finding.fingerprint);
-        let fresh = facts.and_then(|facts| facts.about(finding, services));
-        let before = before.filter(|before| before.is_same_time(fresh.as_ref()));
-        let stored = before.as_ref().and_then(|before| of(&before.finding)).cloned();
-        let restarts = match (fresh, stored) {
-            (Some(fresh), Some(stored)) => Some(fresh.since(&stored)),
-            (fresh, stored) => fresh.or(stored),
-        };
-        attach(finding, restarts);
         let needs_someone = before.as_ref().is_none_or(|before| before.needs_someone);
-        if needs_someone {
+        let fresh = ask(finding);
+        let before = before.filter(|before| before.is_same_time(fresh.as_ref()));
+        let stored = before.as_ref().and_then(|before| of(&before.finding));
+        let has_ended = before.as_ref().is_some_and(|before| before.is_stopped)
+            && stored.is_some_and(|stored| stored.is_over(now));
+        let restarts = latest(finding, fresh, stored, facts);
+        attach(finding, restarts);
+        if !needs_someone {
+            return true;
+        }
+        if has_ended {
+            settled.push(finding.clone());
+        } else {
             watched.push((finding.clone(), before.map_or(now, |before| before.active_since)));
         }
-        !needs_someone
+        false
     });
     let missed = known.into_values().filter(|known| known.needs_someone && !known.is_stopped);
     let mut absent = std::collections::BTreeSet::new();
     for mut known in missed {
-        if let Some(fresh) = facts.and_then(|facts| facts.about(&known.finding, services)) {
-            let stored = of(&known.finding).cloned();
-            let fresh = stored.map_or_else(|| fresh.clone(), |stored| fresh.clone().since(&stored));
-            attach(&mut known.finding, Some(fresh));
-        }
+        let finding = &known.finding;
+        let restarts = latest(finding, ask(finding), of(finding), facts);
+        attach(&mut known.finding, restarts);
         absent.insert(known.finding.fingerprint);
         watched.push((known.finding, known.active_since));
     }
@@ -439,7 +481,6 @@ pub fn settle(
         })
         .collect();
     let over = over(&candidates, now);
-    let mut settled = Vec::new();
     for (index, (finding, _)) in watched.into_iter().enumerate() {
         if over.contains(&index) {
             settled.push(finding);
@@ -455,11 +496,7 @@ fn over(
     now: time::OffsetDateTime,
 ) -> std::collections::BTreeSet<usize> {
     let is_over = |index: &usize| {
-        of(candidates[*index].finding).is_some_and(|restarts| {
-            restarts.is_from_machines()
-                && restarts.is_healthy
-                && now - restarts.last_at >= SETTLED_AFTER
-        })
+        of(candidates[*index].finding).is_some_and(|restarts| restarts.is_over(now))
     };
     let mut alone: std::collections::BTreeSet<usize> = (0..candidates.len()).collect();
     let mut found = std::collections::BTreeSet::new();
@@ -528,6 +565,7 @@ pub(crate) fn origin(members: &[Option<&Restarts>]) -> Origin {
 }
 
 pub(crate) fn note(members: &[Option<&Restarts>]) -> String {
+    assert!(!members.is_empty(), "a row has members");
     let minutes = SETTLED_AFTER.whole_minutes();
     match origin(members) {
         Origin::Machines(machines) => {

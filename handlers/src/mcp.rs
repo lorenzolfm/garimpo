@@ -1146,7 +1146,7 @@ mod tests {
             goal: "Reliability".to_owned(),
             marked_useful: false,
             what_is_wrong: "The pool is empty.".to_owned(),
-            why_it_matters: "Requests wait for a connection.".to_owned(),
+            why_it_matters: Some("Requests wait for a connection.".to_owned()),
             problem: vec![crate::mcp::inbox::InboxClaimOutput {
                 text: "The pool is empty.".to_owned(),
                 evidence_ids: vec!["e1".to_owned()],
@@ -2297,7 +2297,7 @@ mod tests {
                     ("title", "String"),
                     ("url", "String"),
                     ("what_is_wrong", "String"),
-                    ("why_it_matters", "String"),
+                    ("why_it_matters", "Option<String>"),
                 ],
             ),
             (

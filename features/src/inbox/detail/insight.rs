@@ -458,7 +458,7 @@ pub(super) async fn read(
     };
     Ok(Some(crate::inbox::detail::Found {
         wrong: wrong(project, insight),
-        matters: matters(insight),
+        matters: Some(matters(insight)),
         no_recommendation,
         claims: claims(project, insight, &measured(insight, None)),
         sources,

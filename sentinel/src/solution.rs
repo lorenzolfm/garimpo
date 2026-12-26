@@ -410,12 +410,18 @@ fn add_restarts(sources: &mut Sources, restarts: &crate::restarts::Restarts) {
         when
     };
     sources.add("Restarts", &text, None, None);
-    for (label, moments) in [("Machine", &restarts.machines), ("Shared service", &restarts.shared)]
-    {
+    let mut add = |label: &str, moments: &[crate::restarts::Moment]| {
         for found in moments {
             let text = format!("{} restarted at {}.", found.name, moment(found.at));
             sources.add(label, &text, None, None);
         }
+    };
+    add("Shared service", &restarts.shared);
+    if restarts.machines.len() <= crate::restarts::NAMED_MAX {
+        add("Machine", &restarts.machines);
+    } else {
+        let text = format!("{}.", crate::restarts::restarted(&restarts.machines, "machines"));
+        sources.add("Machine", &text, None, None);
     }
 }
 

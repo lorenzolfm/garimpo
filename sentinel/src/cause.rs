@@ -286,7 +286,11 @@ fn title(cause: &Cause, members: &[&Case<'_>]) -> String {
         Cause::Restarts => {
             let (names, programs) = (names(members), programs(members));
             let title = format!("{programs} programs restarted at the same time");
-            if names.len() == programs { naming(title, &names) } else { title }
+            match programs {
+                1 => current(members).title.clone(),
+                _ if names.len() == programs => naming(title, &names),
+                _ => title,
+            }
         },
         Cause::Node { node } => {
             same_place(&format!("on {}", crate::problem::words::short(node)), members)
@@ -372,9 +376,11 @@ pub fn clusters(candidates: &[Candidate<'_>]) -> Vec<Cluster> {
                     rest = &rest[1..];
                     continue;
                 }
+                let belongs = rule.belongs(&shown);
+                assert_eq!(belongs.len(), together.len());
                 let members: Vec<usize> = together
                     .iter()
-                    .zip(rule.belongs(&shown))
+                    .zip(belongs)
                     .filter_map(|(member, belongs)| belongs.then_some(*member))
                     .collect();
                 taken.extend(members.iter().copied());

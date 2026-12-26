@@ -852,10 +852,9 @@ pub async fn handoff(
             if loaded.insight.is_copy() {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             }
-            let options = loaded.insight.options.as_slice();
-            let option_index =
-                option_index.filter(|idx| *idx > 0 || !is_written || !options.is_empty());
-            if option_index.is_some_and(|idx| idx >= options.len()) {
+            let has_offers = !useful_options(&loaded.insight).is_empty();
+            let option_index = option_index.filter(|idx| *idx > 0 || !is_written || has_offers);
+            if option_index.is_some_and(|idx| idx >= loaded.insight.options.as_slice().len()) {
                 return Ok(Err(HandoffInsightOutcome::InvalidOptionIndex));
             }
             let Some(until) =
@@ -863,18 +862,16 @@ pub async fn handoff(
             else {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             };
-            Ok(Ok((loaded, until)))
+            Ok(Ok((loaded, option_index, until)))
         })
         .await?;
-    let (loaded, until) = match reservation {
-        Ok(pair) => pair,
+    let (loaded, option_index, until) = match reservation {
+        Ok(reserved) => reserved,
         Err(outcome) => return Ok(outcome),
     };
-    let options = loaded.insight.options.as_slice();
     let chosen = option_index
-        .and_then(|idx| options.get(idx))
-        .or_else(|| options.iter().find(|opt| opt.recommended()))
-        .or_else(|| options.first());
+        .and_then(|idx| loaded.insight.options.as_slice().get(idx))
+        .or_else(|| recommended_option(&loaded.insight).map(|(_, option)| option));
 
     let (title, body, labels) = match written {
         Some(draft) => (draft.title.clone(), draft.body.clone(), issue_labels(&loaded.insight)),

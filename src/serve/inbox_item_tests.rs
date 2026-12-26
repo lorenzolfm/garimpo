@@ -644,6 +644,43 @@ async fn the_option_that_was_started_stays_on_the_page_of_an_insight() {
 }
 
 #[tokio::test]
+async fn an_option_that_nobody_saw_is_not_recorded_as_the_one_that_was_started() {
+    let bench = Box::pin(crate::serve::loops_tests::Bench::start()).await;
+    let fingerprint = "metrics:slowest-check:clippy";
+    let raw = crate::serve::inbox_tests::add_insight(&bench, "Slow clippy", fingerprint).await;
+    let insight: database::types::InsightId = raw.parse::<i64>().unwrap().try_into().unwrap();
+    let empty = "Investigate and fix the root cause of the slowness";
+    let options = serde_json::json!([{
+        "title": empty,
+        "tradeoffs": "It costs an afternoon.",
+        "effort": "low",
+        "recommended": true,
+    }]);
+    let store = "UPDATE insights SET options_json = $2::text::jsonb WHERE id = $1";
+    bench.client().execute(store, &[&*insight, &options.to_string()]).await.unwrap();
+    let id = features::inbox::item::ItemId::Insight(insight);
+    let shown = read(&bench, id.clone()).await;
+    assert!(shown.no_recommendation.is_some());
+    let [offer] = &shown.offers[..] else { panic!("{:?}", shown.offers) };
+    assert_ne!(offer.title, empty);
+
+    let opener = Opener::default();
+    let draft = Some(&offer.draft);
+    let option = Some(offer.option);
+    let starting =
+        features::insights::handoff(bench.pool(), Some(&opener), insight, option, draft, None);
+    let started = database::within(database::Budget::of(2), starting).await.unwrap();
+    assert!(
+        matches!(started, features::insights::HandoffInsightOutcome::Filed { .. }),
+        "{started:?}"
+    );
+    let shown = read(&bench, id).await;
+    assert_eq!(shown.chosen, None);
+    assert!(shown.offers.iter().all(|offer| offer.title != empty), "{:?}", shown.offers);
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
 async fn github_says_if_a_version_has_the_fix_and_takes_a_comment_or_a_reopen() {
     use axum::response::IntoResponse as _;
 
