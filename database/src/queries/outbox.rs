@@ -13,6 +13,8 @@ pub const ERROR_SIZE_MAX: usize = 1024;
 
 pub const PAYLOAD_SIZE_MAX: usize = 64 * 1024;
 
+const JSONB_VERSION_SIZE: usize = 1;
+
 pub const POLICY_TRIES_MAX: u16 = 100;
 
 pub const PAUSE_MIN: std::time::Duration = std::time::Duration::from_millis(1);
@@ -490,14 +492,12 @@ impl diesel::serialize::ToSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payl
 
 impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payload {
     fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let Some((&version, json)) = bytes.as_bytes().split_first() else {
-            return Err("Received an empty response from the server".into());
-        };
-        if version != 1 {
-            return Err("Unsupported JSONB encoding version".into());
-        }
-        let value: serde_json::Value = serde_json::from_slice(json).map_err(|_| "Invalid Json")?;
-        if json.len() <= PAYLOAD_SIZE_MAX {
+        let value =
+            diesel::deserialize::FromSql::<diesel::sql_types::Jsonb, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        let json_size = bytes.as_bytes().len() - JSONB_VERSION_SIZE;
+        if json_size <= PAYLOAD_SIZE_MAX {
             return Ok(Self(value));
         }
         Self::new(value).map_err(Into::into)
@@ -2512,22 +2512,20 @@ mod tests {
         );
     }
 
+    fn payload_from_sql(
+        bytes: &[u8],
+    ) -> diesel::deserialize::Result<crate::queries::outbox::Payload> {
+        let lookup = || std::num::NonZeroU32::MIN;
+        let value = diesel::pg::PgValue::new(bytes, &lookup);
+        <crate::queries::outbox::Payload as diesel::deserialize::FromSql<
+            diesel::sql_types::Jsonb,
+            diesel::pg::Pg,
+        >>::from_sql(value)
+    }
+
     #[test]
     fn a_payload_from_sql_refuses_values_past_64_kib() {
-        let lookup = || std::num::NonZeroU32::MIN;
-        let read_raw = |bytes: &[u8]| {
-            let value = diesel::pg::PgValue::new(bytes, &lookup);
-            <crate::queries::outbox::Payload as diesel::deserialize::FromSql<
-                diesel::sql_types::Jsonb,
-                diesel::pg::Pg,
-            >>::from_sql(value)
-        };
-        let read = |json: &str| {
-            let mut bytes = Vec::with_capacity(1 + json.len());
-            bytes.push(1);
-            bytes.extend_from_slice(json.as_bytes());
-            read_raw(&bytes)
-        };
+        let read = |json: &str| payload_from_sql(format!("\u{1}{json}").as_bytes());
         let most = format!("\"{}\"", "x".repeat(65_534));
         assert_eq!(most.len(), crate::queries::outbox::PAYLOAD_SIZE_MAX);
         assert_eq!(
@@ -2541,19 +2539,29 @@ mod tests {
         let past = format!("\"{}\"", "x".repeat(65_535));
         let error = read(&past).unwrap_err().to_string();
         assert_eq!(error, "a payload of 65537 bytes, past the 65536 at most");
+    }
+
+    #[test]
+    fn a_payload_from_sql_of_64_kib_is_read_though_it_would_be_written_longer() {
+        let stored = |pad: usize| format!("[12345678901234567.0, \"{}\"]", "x".repeat(pad));
+        let read = |json: &str| payload_from_sql(format!("\u{1}{json}").as_bytes());
+        let most = stored(65_511);
+        assert_eq!(most.len(), crate::queries::outbox::PAYLOAD_SIZE_MAX);
+        let value = read(&most).unwrap().into_value();
+        assert_eq!(value, serde_json::from_str::<serde_json::Value>(&most).unwrap());
         assert_eq!(
-            read_raw(b"").unwrap_err().to_string(),
-            "Received an empty response from the server"
+            crate::queries::outbox::Payload::new(value),
+            Err(crate::queries::outbox::PayloadTooLarge(65_538))
         );
-        for version in [0_u8, 2_u8] {
-            let bytes = [version, b'{', b'}'];
-            assert_eq!(
-                read_raw(&bytes).unwrap_err().to_string(),
-                "Unsupported JSONB encoding version"
-            );
+        let error = read(&stored(65_512)).unwrap_err().to_string();
+        assert_eq!(error, "a payload of 65539 bytes, past the 65536 at most");
+    }
+
+    #[test]
+    fn a_payload_from_sql_refuses_malformed_jsonb() {
+        for bytes in [b"".as_slice(), b"\x01", b"\x00{}", b"\x02{}", b"\x01boom"] {
+            assert!(payload_from_sql(bytes).is_err(), "{bytes:?}");
         }
-        assert_eq!(read_raw(b"\x01").unwrap_err().to_string(), "Invalid Json");
-        assert_eq!(read_raw(b"\x01boom").unwrap_err().to_string(), "Invalid Json");
     }
 
     #[test]
