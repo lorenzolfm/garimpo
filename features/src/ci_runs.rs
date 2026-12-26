@@ -1467,39 +1467,6 @@ pub async fn release_unstarted_lease(
     Ok(outcome)
 }
 
-pub async fn append_log_chunks(
-    pool: &database::Pool,
-    log_wakes: &crate::log_wakes::LogWakes,
-    worker_id: database::types::WorkerId,
-    job_id: database::types::JobId,
-    lease_id: database::types::LeaseId,
-    chunks: &[database::queries::ci_runs::LogChunkInput],
-) -> Result<database::queries::ci_runs::AppendLogChunksOutcome, database::Error> {
-    let chunks = chunks.to_vec();
-    let appended = pool
-        .write(async move |connection| {
-            database::queries::ci_runs::append_log_chunks(
-                connection, worker_id, job_id, lease_id, &chunks,
-            )
-            .await
-        })
-        .await;
-    let may_have_stored = match &appended {
-        Ok(database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended)) => {
-            appended.chunks_stored > 0
-        },
-        Ok(
-            database::queries::ci_runs::AppendLogChunksOutcome::Refused(_)
-            | database::queries::ci_runs::AppendLogChunksOutcome::StaleLease,
-        ) => false,
-        Err(error) => matches!(error, database::Error::CommitUnknown(_)),
-    };
-    if may_have_stored {
-        log_wakes.stored(job_id);
-    }
-    appended
-}
-
 #[must_use]
 pub enum JobLookupOutcome {
     Exists,

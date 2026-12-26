@@ -525,9 +525,8 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         .collect();
     let appended = database::within(
         database::Budget::of(1),
-        features::ci_runs::append_log_chunks(
+        features::job_logs::new().0.append(
             &pool,
-            &features::log_wakes::new().0,
             worker.id,
             check_job.id,
             database::types::LeaseId::try_from(1).unwrap(),

@@ -1,5 +1,7 @@
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
+const CONNECTIONS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(9).unwrap();
+
 const CLOCK_SLACK: std::time::Duration = std::time::Duration::from_millis(20);
 
 const SHIM: &str = "
@@ -27,6 +29,8 @@ const SHIM: &str = "
       );
     END $$;";
 
+const JOBS: u32 = 24;
+
 const NOTIFY: &str = "";
 const LOSE: &str = "RETURN;";
 const FAIL: &str = "RAISE EXCEPTION 'no notification';";
@@ -39,8 +43,16 @@ struct Wake {
 }
 
 async fn start(action: &str, jobs_max: u32) -> Result<super::Server, Box<dyn std::error::Error>> {
-    let setup = SHIM.replace("{action}", action);
-    super::Server::on(crate::testing::Served::start_after(&setup, WAIT_MAX).await?, jobs_max).await
+    let base = crate::testing::Base {
+        sql: &SHIM.replace("{action}", action),
+        connections_max: CONNECTIONS_MAX,
+        idle_max: WAIT_MAX,
+    };
+    super::Server::on(crate::testing::Served::start_on(base).await?, jobs_max).await
+}
+
+fn took(wakes: &[Wake]) -> std::time::Duration {
+    wakes[wakes.len() - 1].at.checked_sub(wakes[0].at).unwrap() + CLOCK_SLACK
 }
 
 type Followed = tonic::Streaming<crate::proto::StreamJobLogsResponse>;
@@ -117,23 +129,23 @@ async fn a_stream_gets_the_first_chunk_after_a_quiet_time_at_once_and_the_next_w
     let stored = tokio::time::Instant::now();
     assert_eq!(next(&mut stream).await?.as_deref(), Some("a"));
     let waited = stored.elapsed();
-    assert!(waited < features::log_wakes::REST, "{waited:?}");
+    assert!(waited < features::job_logs::REST, "{waited:?}");
 
     server.store(lease.chunk("b", 1, 0)).await?;
     let stored = tokio::time::Instant::now();
     assert_eq!(next(&mut stream).await?.as_deref(), Some("b"));
     let waited = stored.elapsed();
-    assert!(waited < features::log_wakes::REST * 2, "{waited:?}");
+    assert!(waited < features::job_logs::REST * 2, "{waited:?}");
     let wakes = server.wakes().await?;
     assert_eq!(wakes.len(), 2);
-    assert!(wakes[1].at - wakes[0].at + CLOCK_SLACK >= features::log_wakes::REST);
+    assert!(took(&wakes) >= features::job_logs::REST);
 
-    tokio::time::sleep(features::log_wakes::REST).await;
+    tokio::time::sleep(features::job_logs::REST).await;
     server.store(lease.chunk("c", 2, 0)).await?;
     let stored = tokio::time::Instant::now();
     assert_eq!(next(&mut stream).await?.as_deref(), Some("c"));
     let waited = stored.elapsed();
-    assert!(waited < features::log_wakes::REST, "{waited:?}");
+    assert!(waited < features::job_logs::REST, "{waited:?}");
     Ok(())
 }
 
@@ -156,7 +168,7 @@ async fn many_uploads_of_a_job_wake_its_watchers_once_a_second_and_they_get_ever
         followed.push(next(&mut stream).await?.ok_or("the stream ended")?);
     }
     assert_eq!(followed, written);
-    tokio::time::sleep(features::log_wakes::REST).await;
+    tokio::time::sleep(features::job_logs::REST).await;
     let wakes = server.wakes().await?;
     let most = 2 + usize::try_from(uploaded.as_secs())?;
     assert!((1..=most).contains(&wakes.len()), "{} wake-ups in {uploaded:?}", wakes.len());
@@ -166,11 +178,9 @@ async fn many_uploads_of_a_job_wake_its_watchers_once_a_second_and_they_get_ever
     Ok(())
 }
 
-#[tokio::test]
-async fn many_jobs_that_upload_at_once_share_their_wake_ups()
--> Result<(), Box<dyn std::error::Error>> {
-    const JOBS: u32 = 24;
-    let mut server = start(NOTIFY, JOBS).await?;
+async fn upload_at_once(
+    server: &mut super::Server,
+) -> Result<Vec<super::Lease>, Box<dyn std::error::Error>> {
     let mut leases = Vec::new();
     for _ in 0..JOBS {
         leases.push(server.lease().await?);
@@ -190,17 +200,49 @@ async fn many_jobs_that_upload_at_once_share_their_wake_ups()
     while let Some(uploaded) = uploads.join_next().await {
         uploaded??;
     }
-    for lease in &leases {
+    Ok(leases)
+}
+
+#[tokio::test]
+async fn many_jobs_that_upload_at_once_share_their_wake_ups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut server = start(NOTIFY, JOBS).await?;
+    for lease in &upload_at_once(&mut server).await? {
         server.until_woken(lease).await?;
     }
 
     let wakes = server.wakes().await?;
     let transactions: std::collections::BTreeSet<_> =
         wakes.iter().map(|wake| wake.transaction.as_str()).collect();
-    let took = wakes[wakes.len() - 1].at - wakes[0].at + CLOCK_SLACK;
-    let most = 1 + took.as_millis() / features::log_wakes::PAUSE.as_millis();
+    let took = took(&wakes);
+    let most = 1 + took.as_millis() / features::job_logs::PAUSE.as_millis();
     assert!(u128::try_from(transactions.len())? <= most, "{} in {took:?}", transactions.len());
     assert!(transactions.len() < wakes.len(), "{} of {}", transactions.len(), wakes.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_uploads_at_most_are_saved_at_the_same_time() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut server = start(NOTIFY, JOBS).await?;
+    server
+        .look
+        .batch_execute(
+            "CREATE TABLE shim.appends (at_once bigint NOT NULL);
+             CREATE FUNCTION shim.commit_slowly() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM pg_advisory_xact_lock_shared(778), pg_sleep(0.01);
+               INSERT INTO shim.appends
+                 SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 778;
+               RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER commit_slowly AFTER INSERT ON job_log_chunks
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION shim.commit_slowly();",
+        )
+        .await?;
+    upload_at_once(&mut server).await?;
+    let most = server.look.query_one("SELECT max(at_once) FROM shim.appends", &[]).await?;
+    assert_eq!(usize::try_from(most.get::<_, i64>(0))?, features::job_logs::APPENDS_MAX);
     Ok(())
 }
 
@@ -232,7 +274,7 @@ async fn an_upload_that_repeats_stored_chunks_or_is_refused_wakes_nobody()
     let (lease, other) = (server.lease().await?, server.lease().await?);
     server.store(lease.chunk("stored", 0, 0)).await?;
     server.until_woken(&lease).await?;
-    tokio::time::sleep(features::log_wakes::REST + features::log_wakes::PAUSE).await;
+    tokio::time::sleep(features::job_logs::REST + features::job_logs::PAUSE).await;
 
     server.store(lease.chunk("stored", 0, 0)).await?;
     for refused in [lease.chunk("gap", 7, 0), lease.chunk("differs", 0, 0)] {

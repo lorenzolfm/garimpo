@@ -1,5 +1,3 @@
-#![expect(clippy::disallowed_types, reason = "schema tests inspect Postgres constraints directly")]
-
 async fn setup()
 -> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
     let test_database = database::testing::test_database().await;

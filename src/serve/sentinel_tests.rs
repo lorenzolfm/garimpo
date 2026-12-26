@@ -393,7 +393,7 @@ impl SentinelHarness {
             commit: features::admin_logs::RunningCommit::NONE,
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
-            log_wakes: features::log_wakes::new().0,
+            job_logs: features::job_logs::new().0,
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,

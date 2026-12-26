@@ -2717,16 +2717,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 });
                 chunks_received += 1;
                 if batch.len() == batch_max {
-                    let outcome = features::ci_runs::append_log_chunks(
-                        &self.state.database,
-                        &self.state.log_wakes,
-                        worker.id,
-                        job_id,
-                        lease_id,
-                        &batch,
-                    )
-                    .await
-                    .map_err(|error| crate::grpc::retried_database_status(&error))?;
+                    let outcome = self
+                        .state
+                        .job_logs
+                        .append(&self.state.database, worker.id, job_id, lease_id, &batch)
+                        .await
+                        .map_err(|error| crate::grpc::retried_database_status(&error))?;
                     batch.clear();
                     match outcome {
                         database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
@@ -2754,16 +2750,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 let Some((job_id, lease_id)) = bound_lease else {
                     unreachable!("non-empty batch always binds job_id and lease_id");
                 };
-                match features::ci_runs::append_log_chunks(
-                    &self.state.database,
-                    &self.state.log_wakes,
-                    worker.id,
-                    job_id,
-                    lease_id,
-                    &batch,
-                )
-                .await
-                .map_err(|error| crate::grpc::retried_database_status(&error))?
+                match self
+                    .state
+                    .job_logs
+                    .append(&self.state.database, worker.id, job_id, lease_id, &batch)
+                    .await
+                    .map_err(|error| crate::grpc::retried_database_status(&error))?
                 {
                     database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
                         chunks_accepted += appended.chunks_accepted;

@@ -1,3 +1,5 @@
+pub const APPENDS_MAX: usize = 2;
+
 pub const JOBS_MAX: usize = 1024;
 
 pub const REST: std::time::Duration = std::time::Duration::from_secs(1);
@@ -10,15 +12,17 @@ const _: () = assert!(!PAUSE.is_zero());
 const _: () = assert!(PAUSE.as_nanos() < REST.as_nanos());
 
 #[must_use = "run the waker, or no stored chunk wakes a watcher"]
-pub fn new() -> (LogWakes, LogWaker) {
+pub fn new() -> (JobLogs, Waker) {
     let shared = std::sync::Arc::new(Shared {
+        appends: tokio::sync::Semaphore::new(APPENDS_MAX),
         jobs: std::sync::Mutex::new(Jobs::default()),
         added: tokio::sync::Notify::new(),
     });
-    (LogWakes(std::sync::Arc::clone(&shared)), LogWaker(shared))
+    (JobLogs(std::sync::Arc::clone(&shared)), Waker(shared))
 }
 
 struct Shared {
+    appends: tokio::sync::Semaphore,
     jobs: std::sync::Mutex<Jobs>,
     added: tokio::sync::Notify,
 }
@@ -30,10 +34,46 @@ impl Shared {
 }
 
 #[derive(Clone)]
-pub struct LogWakes(std::sync::Arc<Shared>);
+pub struct JobLogs(std::sync::Arc<Shared>);
 
-impl LogWakes {
-    pub fn stored(&self, job_id: database::types::JobId) {
+impl JobLogs {
+    pub async fn append(
+        &self,
+        pool: &database::Pool,
+        worker_id: database::types::WorkerId,
+        job_id: database::types::JobId,
+        lease_id: database::types::LeaseId,
+        chunks: &[database::queries::ci_runs::LogChunkInput],
+    ) -> Result<database::queries::ci_runs::AppendLogChunksOutcome, database::Error> {
+        let turn = self.0.appends.acquire().await;
+        let turn = turn.unwrap_or_else(|_| unreachable!("nothing closes the semaphore"));
+        let chunks = chunks.to_vec();
+        let appended = pool
+            .write(async move |connection| {
+                database::queries::ci_runs::append_log_chunks(
+                    connection, worker_id, job_id, lease_id, &chunks,
+                )
+                .await
+            })
+            .await;
+        drop(turn);
+        let may_have_stored = match &appended {
+            Ok(database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended)) => {
+                appended.chunks_stored > 0
+            },
+            Ok(
+                database::queries::ci_runs::AppendLogChunksOutcome::Refused(_)
+                | database::queries::ci_runs::AppendLogChunksOutcome::StaleLease,
+            ) => false,
+            Err(error) => matches!(error, database::Error::CommitUnknown(_)),
+        };
+        if may_have_stored {
+            self.wake(job_id);
+        }
+        appended
+    }
+
+    fn wake(&self, job_id: database::types::JobId) {
         let added = self.0.lock().add(job_id, tokio::time::Instant::now());
         match added {
             Added::Waits => self.0.added.notify_one(),
@@ -46,9 +86,9 @@ impl LogWakes {
     }
 }
 
-pub struct LogWaker(std::sync::Arc<Shared>);
+pub struct Waker(std::sync::Arc<Shared>);
 
-impl LogWaker {
+impl Waker {
     pub async fn run(self, database: database::Pool, stop: stop::Stop) -> Result<(), stop::Error> {
         tokio::select! {
             biased;
@@ -162,18 +202,18 @@ impl Jobs {
 
     fn woken(&mut self, jobs: &[database::types::JobId], now: tokio::time::Instant) {
         for job_id in jobs {
-            self.taken(job_id).rests_until = now + REST;
+            self.taken(*job_id).rests_until = now + REST;
         }
     }
 
     fn failed(&mut self, jobs: &[database::types::JobId], now: tokio::time::Instant) {
         for job_id in jobs {
-            *self.taken(job_id) = Job { waits: true, rests_until: now + RETRY_AFTER };
+            *self.taken(*job_id) = Job { waits: true, rests_until: now + RETRY_AFTER };
         }
     }
 
-    fn taken(&mut self, job_id: &database::types::JobId) -> &mut Job {
-        self.0.get_mut(job_id).unwrap_or_else(|| {
+    fn taken(&mut self, job_id: database::types::JobId) -> &mut Job {
+        self.0.get_mut(&job_id).unwrap_or_else(|| {
             unreachable!("a job that was taken is held until the next: {job_id:?}")
         })
     }
@@ -187,21 +227,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_is_due_at_once_and_after_a_wake_up_once_it_has_rested() {
-        let mut jobs = crate::log_wakes::Jobs::default();
+        let mut jobs = crate::job_logs::Jobs::default();
         let start = tokio::time::Instant::now();
         assert_eq!(jobs.next_at(), None);
 
-        assert_eq!(jobs.add(job(1), start), crate::log_wakes::Added::Waits);
-        assert_eq!(jobs.add(job(1), start), crate::log_wakes::Added::WaitedAlready);
+        assert_eq!(jobs.add(job(1), start), crate::job_logs::Added::Waits);
+        assert_eq!(jobs.add(job(1), start), crate::job_logs::Added::WaitedAlready);
         assert_eq!(jobs.take_due(start), [job(1)]);
 
-        assert_eq!(jobs.add(job(1), start), crate::log_wakes::Added::Waits);
+        assert_eq!(jobs.add(job(1), start), crate::job_logs::Added::Waits);
         let woken = start + std::time::Duration::from_millis(300);
         jobs.woken(&[job(1)], woken);
-        let rested = woken + crate::log_wakes::REST;
+        let rested = woken + crate::job_logs::REST;
         assert_eq!(jobs.next_at(), Some(rested));
         let almost = rested.checked_sub(std::time::Duration::from_nanos(1)).unwrap();
-        assert_eq!(jobs.add(job(2), almost), crate::log_wakes::Added::Waits);
+        assert_eq!(jobs.add(job(2), almost), crate::job_logs::Added::Waits);
         assert_eq!(jobs.take_due(almost), [job(2)]);
         jobs.woken(&[job(2)], almost);
         assert_eq!(jobs.take_due(rested), [job(1)]);
@@ -209,36 +249,36 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_whose_wake_up_failed_waits_again() {
-        let mut jobs = crate::log_wakes::Jobs::default();
+        let mut jobs = crate::job_logs::Jobs::default();
         let start = tokio::time::Instant::now();
         jobs.add(job(1), start);
         let due = jobs.take_due(start);
         jobs.failed(&due, start);
         assert_eq!(jobs.take_due(start), []);
-        let retried = start + crate::log_wakes::RETRY_AFTER;
+        let retried = start + crate::job_logs::RETRY_AFTER;
         assert_eq!(jobs.next_at(), Some(retried));
         assert_eq!(jobs.take_due(retried), [job(1)]);
     }
 
     #[tokio::test]
     async fn the_set_refuses_a_job_past_its_most_and_forgets_the_ones_that_rested() {
-        let mut jobs = crate::log_wakes::Jobs::default();
+        let mut jobs = crate::job_logs::Jobs::default();
         let start = tokio::time::Instant::now();
-        let most = i64::try_from(crate::log_wakes::JOBS_MAX).unwrap();
+        let most = i64::try_from(crate::job_logs::JOBS_MAX).unwrap();
         for id in 1..=most {
-            assert_eq!(jobs.add(job(id), start), crate::log_wakes::Added::Waits);
+            assert_eq!(jobs.add(job(id), start), crate::job_logs::Added::Waits);
         }
-        assert_eq!(jobs.add(job(most + 1), start), crate::log_wakes::Added::Full);
-        assert_eq!(jobs.add(job(most), start), crate::log_wakes::Added::WaitedAlready);
+        assert_eq!(jobs.add(job(most + 1), start), crate::job_logs::Added::Full);
+        assert_eq!(jobs.add(job(most), start), crate::job_logs::Added::WaitedAlready);
 
         let due = jobs.take_due(start);
-        assert_eq!(due.len(), crate::log_wakes::JOBS_MAX);
+        assert_eq!(due.len(), crate::job_logs::JOBS_MAX);
         jobs.woken(&due, start);
-        assert_eq!(jobs.add(job(most + 1), start), crate::log_wakes::Added::Full);
+        assert_eq!(jobs.add(job(most + 1), start), crate::job_logs::Added::Full);
 
-        let rested = start + crate::log_wakes::REST;
+        let rested = start + crate::job_logs::REST;
         assert_eq!(jobs.take_due(rested), []);
         assert_eq!(jobs.next_at(), None);
-        assert_eq!(jobs.add(job(most + 1), rested), crate::log_wakes::Added::Waits);
+        assert_eq!(jobs.add(job(most + 1), rested), crate::job_logs::Added::Waits);
     }
 }
