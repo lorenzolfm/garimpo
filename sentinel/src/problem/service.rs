@@ -122,7 +122,7 @@ fn growth(facts: &crate::problem::Facts<'_>) -> Option<crate::problem::Problem> 
         crate::problem::rated::THOROUGH,
     )
     .fix(
-        "Stop what writes too much",
+        "Roll back the change that writes too much",
         "Compare the growth with the last deploy. If one job or endpoint writes in a loop, fix or \
          roll back that change.",
         crate::problem::rated::BOLD,

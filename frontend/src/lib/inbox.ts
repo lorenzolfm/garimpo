@@ -118,6 +118,8 @@ export interface InboxRowView {
   problems: number;
   members: InboxMemberView[];
   recommendedFix: string | null;
+  note: string | null;
+  isEvent: boolean;
 }
 
 export interface InboxGroupView {

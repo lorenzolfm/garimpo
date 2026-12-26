@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod problem;
 pub mod redact;
 pub mod render;
+pub mod restarts;
 pub mod scope;
 pub mod solution;
 pub mod sources;

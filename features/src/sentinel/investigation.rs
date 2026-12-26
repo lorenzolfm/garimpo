@@ -90,10 +90,11 @@ pub(crate) fn stored_solutions(
     let Some(json) = json else {
         return Vec::new();
     };
-    serde_json::from_value(json).unwrap_or_else(|error| {
+    let stored = serde_json::from_value(json).unwrap_or_else(|error| {
         tracing::error!(%error, "the stored solutions of an investigation are invalid");
         Vec::new()
-    })
+    });
+    sentinel::solution::telling(stored)
 }
 
 pub(crate) async fn load(
@@ -127,10 +128,10 @@ pub(crate) async fn load(
         brief: solution.plan.what_to_change.clone(),
     });
     let fix = recommended.or_else(|| {
-        analysis.fix_title.zip(analysis.fix_brief).map(|(title, brief)| sentinel::render::Fix {
-            title: title.as_str().to_owned(),
-            brief: brief.as_str().to_owned(),
-        })
+        let (title, brief) = analysis.fix_title.zip(analysis.fix_brief)?;
+        let (title, brief) = (title.as_str().to_owned(), brief.as_str().to_owned());
+        (!sentinel::solution::vague::says_nothing(&title))
+            .then_some(sentinel::render::Fix { title, brief })
     });
     let text =
         sentinel::render::Investigation { summary: summary.as_str().to_owned(), causes, fix };

@@ -70,7 +70,7 @@ fn failures(project: &str, target: &str, runs: usize) -> crate::problem::Problem
     .look("the first error in the log of the newest run.")
     .worked(format!("The next run of {target} passes."))
     .fix(
-        format!("Fix the first error of {target}"),
+        format!("Correct the code that {target} fails on first"),
         "The log of the newest run names it. Errors after the first one are usually its result.",
         crate::problem::rated::LASTING,
     )

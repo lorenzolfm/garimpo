@@ -108,6 +108,7 @@ pub fn metric(
                 comparison: probe.comparison,
                 threshold: probe.threshold,
                 labels: evidence_labels(&sample.labels),
+                restarts: None,
                 project_slug: None,
                 project_repo: None,
             }),
@@ -572,6 +573,7 @@ pub fn project_metric(
             comparison: spec.comparison,
             threshold: spec.threshold,
             labels: evidence_labels(&sample.labels),
+            restarts: None,
             project_slug: Some(spec.project_slug.clone()),
             project_repo: Some(spec.project_repo.clone()),
         })

@@ -74,6 +74,7 @@
     return planEdits?.digest === item.plan.digest ? planEdits : planEdit(item.plan);
   });
   const runbook = $derived(item.sources.find(({ id }) => id === RUNBOOK_SOURCE) ?? null);
+  const isRunbookASolution = $derived(item.solutions.some((solution) => solution.isRunbook));
   const facts = $derived(item.sources.filter((source) => source !== runbook));
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 
@@ -269,7 +270,7 @@
 <svelte:window onkeydown={handleKeydown} />
 
 {#snippet steps()}
-  {#if runbook}
+  {#if runbook && !isRunbookASolution}
     <section
       id={`source-${runbook.id}`}
       tabindex="-1"
@@ -379,6 +380,7 @@
       {#each item.solutions as solution, index (solution.option)}
         <SolutionCard
           {solution}
+          runbook={solution.isRunbook ? runbook : null}
           {index}
           count={item.solutions.length}
           isRecommended={item.noRecommendation === null}

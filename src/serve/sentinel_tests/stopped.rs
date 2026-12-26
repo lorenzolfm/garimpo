@@ -297,6 +297,7 @@ fn one_note(
             slow: false,
             unswept_probes: Vec::new(),
         },
+        over: Vec::new(),
         study: None,
     }
 }

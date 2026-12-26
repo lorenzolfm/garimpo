@@ -40,6 +40,7 @@ const fn proto_origin(origin: features::inbox::detail::Origin) -> crate::proto::
         features::inbox::detail::Origin::Runbook => crate::proto::InboxOrigin::Runbook,
         features::inbox::detail::Origin::Rules => crate::proto::InboxOrigin::Rules,
         features::inbox::detail::Origin::Loop => crate::proto::InboxOrigin::Loop,
+        features::inbox::detail::Origin::Evidence => crate::proto::InboxOrigin::Evidence,
     }
 }
 
@@ -79,6 +80,7 @@ fn proto_solution(offer: features::inbox::detail::Offer) -> crate::proto::InboxS
         risk: Some(proto_rating(offer.risk)),
         text: Some(crate::proto::InboxText { title: offer.draft.title, body: offer.draft.body }),
         checks: offer.checks.into_iter().map(crate::grpc::inbox::fix::proto_proposal).collect(),
+        is_runbook: offer.is_runbook,
     }
 }
 

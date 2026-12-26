@@ -19,12 +19,14 @@
     tagView,
     type ReadyView,
     type SolutionView,
+    type SourceView,
     type TagName,
   } from "$lib/inbox-item";
   import { CHECK_SOURCES, limitText, type PlanEdit } from "$lib/fix-check";
   import { labelIn } from "$lib/inbox";
   import { ISSUE_TITLE_MAX_LENGTH } from "$lib/loops";
   import InboxIcon from "./InboxIcon.svelte";
+  import Runbook from "./Runbook.svelte";
 
   export interface PromptDraft {
     title: string;
@@ -33,6 +35,7 @@
 
   interface Props {
     solution: SolutionView;
+    runbook: SourceView | null;
     index: number;
     count: number;
     isRecommended: boolean;
@@ -52,6 +55,7 @@
 
   let {
     solution,
+    runbook,
     index,
     count,
     isRecommended,
@@ -84,12 +88,13 @@
         }),
   );
   const letter = $derived(solutionLetter(index));
+  const isRated = $derived(isRecommended && !solution.isRunbook);
   const fixed = $derived(ready?.fixedText ?? null);
   const withTitle = $derived(fixed === null && hasTitle(ready));
   const body = $derived(fixed ?? draft.body);
   const prompt = $derived(promptText(draft.title, body, withTitle));
   const tags = $derived(
-    TAG_NAMES.filter((tag) => isRecommended || solution[tag].level !== null).map((tag) => ({
+    TAG_NAMES.filter((tag) => isRated || solution[tag].level !== null).map((tag) => ({
       tag,
       note: solution[tag].note,
       ...tagView(tag, solution[tag].level),
@@ -125,19 +130,31 @@
                border-border-strong font-mono">{letter}</span
       >
       {solutionHeading(index, count, isRecommended)}
+      {#if solution.isRunbook}
+        <StatusBadge tone="info" label="From the runbook" size="sm" live={false} />
+      {/if}
       {#if isChosen}<StatusBadge tone="ok" label="Started" size="sm" live={false} />{/if}
     </p>
     <h3 id={`${uid}-title`} class="text-lg font-semibold wrap-anywhere">{solution.title}</h3>
-    <p class="max-w-3xl text-sm whitespace-pre-wrap wrap-anywhere">
-      <InlineCode text={solution.summary} />
-    </p>
+    {#if !runbook}
+      <p class="max-w-3xl text-sm whitespace-pre-wrap wrap-anywhere">
+        <InlineCode text={solution.summary} />
+      </p>
+    {/if}
   </div>
 
-  <div class="flex flex-wrap gap-2">
-    {#each tags as { tag, tone, label } (tag)}
-      <StatusBadge {tone} {label} size="sm" live={false} />
-    {/each}
-  </div>
+  {#if runbook}
+    <section id={`source-${runbook.id}`} tabindex="-1" aria-label="Steps" class="scroll-mt-20">
+      <Runbook text={runbook.text} />
+    </section>
+  {/if}
+  {#if tags.length > 0}
+    <div class="flex flex-wrap gap-2">
+      {#each tags as { tag, tone, label } (tag)}
+        <StatusBadge {tone} {label} size="sm" live={false} />
+      {/each}
+    </div>
+  {/if}
   {#if notes.length > 0}
     <dl class="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[4rem_1fr]">
       {#each notes as { tag, note } (tag)}

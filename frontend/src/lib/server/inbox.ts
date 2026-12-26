@@ -129,6 +129,7 @@ const ORIGINS: Record<OriginName, InboxOrigin> = {
   runbook: InboxOrigin.RUNBOOK,
   rules: InboxOrigin.RULES,
   loop: InboxOrigin.LOOP,
+  evidence: InboxOrigin.EVIDENCE,
 };
 
 const VERBS: Record<VerbName, InboxVerb> = {
@@ -253,6 +254,8 @@ function rowView(row: InboxRow): InboxRowView {
     problems: row.problems,
     members: row.members.map(memberView),
     recommendedFix: textOrNull(row.recommendedFix),
+    note: textOrNull(row.note),
+    isEvent: row.isEvent,
   };
 }
 
@@ -566,6 +569,7 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
       option: solution.option,
       title: solution.title,
       summary: solution.summary,
+      isRunbook: solution.isRunbook,
       impact: ratingView(solution.impact),
       scope: ratingView(solution.scope),
       risk: ratingView(solution.risk),

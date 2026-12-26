@@ -1,7 +1,7 @@
 <script lang="ts">
   import InlineCode from "$lib/components/InlineCode.svelte";
   import { CopyButton } from "$lib/components/ui";
-  import { isCommand, runbookSteps, textParts } from "$lib/inbox-item";
+  import { isCommand, runbookSteps, stepLink, textParts } from "$lib/inbox-item";
 
   let { text }: { text: string } = $props();
 
@@ -21,6 +21,7 @@
 
 <ol class="space-y-4">
   {#each steps as { note, commands }, index}
+    {@const link = note === null ? null : stepLink(note)}
     <li class="grid grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3">
       <span
         aria-hidden="true"
@@ -28,7 +29,18 @@
                border-border-default font-mono text-xs text-fg-secondary">{index + 1}</span
       >
       <div class="min-w-0 space-y-2 pt-1">
-        {#if note}<p class="text-sm wrap-anywhere"><InlineCode text={note} /></p>{/if}
+        {#if link}
+          <p class="text-sm wrap-anywhere">
+            Open
+            <a
+              class="text-accent underline underline-offset-2 hover:text-accent-hover"
+              href={link}
+              rel="noopener noreferrer">{link}</a
+            >
+          </p>
+        {:else if note}
+          <p class="text-sm wrap-anywhere"><InlineCode text={note} /></p>
+        {/if}
         {#each commands as command}
           <div class="flex items-start gap-2 rounded-control bg-canvas p-2 pl-3">
             <code

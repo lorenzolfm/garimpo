@@ -105,9 +105,9 @@ const fn first_look(metric: database::types::insights::InsightMetric) -> &'stati
 }
 
 fn no_recommendation(insight: &database::queries::insights::Insight) -> Option<String> {
-    insight.options.as_slice().is_empty().then(|| {
+    crate::insights::useful_options(insight).is_empty().then(|| {
         let first = first_look(insight.target.metric());
-        format!("garimpo has no recommendation for this yet. Look at {first} first.")
+        format!("garimpo has no fix for this one. Look first at {first}.")
     })
 }
 
@@ -272,7 +272,8 @@ fn offers(
         }
     };
     let note = expected(insight);
-    if insight.options.as_slice().is_empty() {
+    let useful = crate::insights::useful_options(insight);
+    if useful.is_empty() {
         let title = if insight.fingerprint.is_some() {
             format!("Look for the cause in {}", first_look(insight.target.metric()))
         } else {
@@ -285,16 +286,14 @@ fn offers(
             impact: crate::inbox::detail::Rating { level: Some(impact(grade)), note },
             scope: crate::inbox::detail::Rating::UNRATED,
             risk: crate::inbox::detail::Rating::UNRATED,
+            is_runbook: false,
             draft: draft(None),
             checks: Vec::new(),
         }];
     }
     let (recommended, chosen) = (recommended(insight), chosen(insight));
-    let mut offers: Vec<_> = insight
-        .options
-        .as_slice()
-        .iter()
-        .enumerate()
+    let mut offers: Vec<_> = useful
+        .into_iter()
         .map(|(option, found)| {
             let rated = |level| crate::inbox::detail::Rating::of(self::level(level));
             let ratings = found.ratings();
@@ -308,6 +307,7 @@ fn offers(
                 },
                 scope: rated(ratings.map_or_else(|| found.effort(), |of| of.scope)),
                 risk: ratings.map_or(crate::inbox::detail::Rating::UNRATED, |of| rated(of.risk)),
+                is_runbook: false,
                 draft: draft(Some(found)),
                 checks: Vec::new(),
             }
@@ -327,12 +327,7 @@ fn chosen(insight: &database::queries::insights::Insight) -> Option<usize> {
 }
 
 fn recommended(insight: &database::queries::insights::Insight) -> usize {
-    insight
-        .options
-        .as_slice()
-        .iter()
-        .position(database::types::insights::InsightOption::recommended)
-        .unwrap_or(0)
+    crate::insights::recommended_option(insight).map_or(0, |(index, _)| index)
 }
 
 fn start(
@@ -456,16 +451,21 @@ pub(super) async fn read(
         ),
         None => format!("garimpo measured it over {}. It has no issue yet.", samples(insight)),
     };
+    let no_recommendation = no_recommendation(insight);
+    let origin = match &no_recommendation {
+        Some(_) => crate::inbox::detail::Origin::Evidence,
+        None => crate::inbox::detail::Origin::Rules,
+    };
     Ok(Some(crate::inbox::detail::Found {
         wrong: wrong(project, insight),
         matters: matters(insight),
-        no_recommendation: no_recommendation(insight),
+        no_recommendation,
         claims: claims(project, insight, &measured(insight, None)),
         sources,
         offers,
         recommended: recommended(insight),
         chosen: chosen(insight),
-        origin: crate::inbox::detail::Origin::Rules,
+        origin,
         start: start(&found, around.can_file),
         chart: None,
         activity,
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn a_page_says_what_is_wrong_and_folds_the_technical_part() {
         let title = "Check test of acme is 50% over its time budget";
-        let options = vec![option("Split check test", false, true), option("Fix it", true, true)];
+        let options = vec![option("Split check test", false, true), option("Cache it", true, true)];
         let found = insight(SLOW, title, options);
         assert_eq!(super::wrong("acme", &found), "Check test takes 7.5 min in a typical run.");
         assert_eq!(
@@ -612,7 +612,7 @@ mod tests {
 
         let offers = offers(&found);
         let titles: Vec<_> = offers.iter().map(|offer| offer.title.as_str()).collect();
-        assert_eq!(titles, ["Fix it", "Split check test"]);
+        assert_eq!(titles, ["Cache it", "Split check test"]);
         let high = Some(sentinel::solution::Level::High);
         let low = Some(sentinel::solution::Level::Low);
         for offer in &offers {
@@ -650,9 +650,7 @@ mod tests {
         assert!(super::matters(&found).starts_with("Sentinel saw this in a running service."));
         assert_eq!(
             super::no_recommendation(&found).as_deref(),
-            Some(
-                "garimpo has no recommendation for this yet. Look at the log of a slow run first."
-            )
+            Some("garimpo has no fix for this one. Look first at the log of a slow run.")
         );
         assert_eq!(offers(&found)[0].title, "Look for the cause in the log of a slow run");
 
@@ -663,5 +661,30 @@ mod tests {
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].title, "Do what its author wrote down");
         assert_eq!(offers[0].summary, "Warm the cache");
+    }
+
+    #[test]
+    fn an_option_that_only_says_to_investigate_is_not_a_recommendation() {
+        let title = "Check test of acme fails now and then";
+        let empty = || option("Investigate and fix the root cause of test flakiness", true, true);
+        let found = insight(SLOW, title, vec![empty(), option("Split check test", false, true)]);
+        assert_eq!(super::no_recommendation(&found), None);
+        assert_eq!(super::recommended(&found), 1);
+        let shown = offers(&found);
+        assert_eq!(shown.len(), 1);
+        assert_eq!((shown[0].option, shown[0].title.as_str()), (1, "Split check test"));
+
+        let mut found = insight(SLOW, title, vec![empty()]);
+        assert_eq!(
+            super::no_recommendation(&found).as_deref(),
+            Some("garimpo has no fix for this one. Look first at the log of a slow run.")
+        );
+        assert_eq!(offers(&found)[0].title, "Look for the cause in the log of a slow run");
+
+        let chosen = empty().title().to_owned();
+        found.chosen_option =
+            Some(database::types::insights::InsightTitle::parse(chosen.clone()).unwrap());
+        assert_eq!(super::no_recommendation(&found), None);
+        assert_eq!(offers(&found)[0].title, chosen);
     }
 }

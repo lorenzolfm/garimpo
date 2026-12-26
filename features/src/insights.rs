@@ -648,6 +648,26 @@ pub(crate) fn public_action(insight: &database::queries::insights::Insight) -> &
     }
 }
 
+pub(crate) fn useful_options(
+    insight: &database::queries::insights::Insight,
+) -> Vec<(usize, &database::types::insights::InsightOption)> {
+    let chosen =
+        insight.chosen_option.as_ref().map(database::types::insights::InsightTitle::as_str);
+    let is_useful = |option: &database::types::insights::InsightOption| {
+        chosen == Some(option.title()) || !sentinel::solution::vague::says_nothing(option.title())
+    };
+    let options = insight.options.as_slice().iter().enumerate();
+    options.filter(|(_, option)| is_useful(option)).collect()
+}
+
+pub(crate) fn recommended_option(
+    insight: &database::queries::insights::Insight,
+) -> Option<(usize, &database::types::insights::InsightOption)> {
+    let useful = useful_options(insight);
+    let recommended = useful.iter().find(|(_, option)| option.recommended());
+    recommended.or_else(|| useful.first()).copied()
+}
+
 pub(crate) fn issue_labels(insight: &database::queries::insights::Insight) -> Vec<String> {
     vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())]
 }

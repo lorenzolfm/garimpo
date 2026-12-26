@@ -519,7 +519,7 @@ fn slower_text(project: &str, slower: &[Slower<'_>]) -> Option<Text> {
         runs: slower.iter().map(|found| found.runs).sum(),
         options: crate::insights::suggest::make_options(vec![
             crate::insights::suggest::make_option(
-                &format!("Find what made {them} slower"),
+                &format!("Remove the new work that makes {them} slower"),
                 "Compare a profile of the harness from before and after the change. Look for new \
                  allocations and for loops that grow with the input.",
                 [
