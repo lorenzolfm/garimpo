@@ -1164,6 +1164,11 @@ impl LostWorkers {
         &self.0
     }
 
+    #[must_use]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.0.iter().map(|name| name.as_str().to_owned()).collect()
+    }
+
     #[expect(
         clippy::len_without_is_empty,
         reason = "LostWorkers always contains at least one worker name"

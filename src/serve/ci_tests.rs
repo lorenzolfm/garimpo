@@ -3762,6 +3762,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 budget: None,
                 clear_budget: false,
                 code_rule: None,
+                fallback: None,
             },
             &admin_token,
         ))
@@ -3785,6 +3786,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 budget: None,
                 clear_budget: false,
                 code_rule: None,
+                fallback: None,
             },
             &admin_token,
         ))
@@ -4953,6 +4955,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                 budget: None,
                 clear_budget: false,
                 code_rule: None,
+                fallback: None,
             },
             &admin_token,
         ))
@@ -5375,6 +5378,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                 budget: None,
                 clear_budget: false,
                 code_rule: None,
+                fallback: None,
             },
             &admin_token,
         ))
@@ -5943,6 +5947,7 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
         budget,
         clear_budget: false,
         code_rule: None,
+        fallback: None,
     };
     let too_large = crate::proto::WorkerBudget {
         cores_millicores: 2_000,
@@ -6616,6 +6621,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
                 memory_floor_mib: Some(2_048),
             }),
             clear_budget: false,
+            fallback: None,
         })
         .await
         .unwrap_err();
@@ -6637,6 +6643,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
                 memory_floor_mib: Some(0),
             }),
             clear_budget: false,
+            fallback: None,
         })
         .await
         .unwrap_err();
@@ -6658,6 +6665,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
                 memory_floor_mib: None,
             }),
             clear_budget: false,
+            fallback: None,
         })
         .await
         .unwrap()
@@ -6683,6 +6691,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
                 memory_floor_mib: Some(2_048),
             }),
             clear_budget: false,
+            fallback: None,
         })
         .await
         .unwrap()
@@ -6921,6 +6930,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
             budget: None,
             clear_budget: false,
             code_rule: None,
+            fallback: None,
         })
         .await
         .unwrap()

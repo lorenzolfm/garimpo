@@ -1497,4 +1497,280 @@ describe("run detail page", () => {
     assert.match(body, /mutation:garimpo-mutants/);
     assert.match(body, /memory limit 8Gi exceeds batch-jobs limit 4Gi/);
   });
+
+  it("formats retry countdowns, waiting banner titles, and job placeholders", () => {
+    const now = new Date("2026-12-21T03:00:00.000Z");
+    assert.equal(runsLib.formatRetryCountdown("2026-12-21T03:00:42.000Z", now), "00:42");
+    assert.equal(runsLib.formatRetryCountdown("2026-12-21T03:05:00.000Z", now), "05:00");
+    assert.equal(runsLib.formatRetryCountdown("2026-12-21T02:59:59.000Z", now), null);
+    assert.equal(runsLib.formatRetryCountdown(null, now), null);
+
+    const retryJob = {
+      id: "1",
+      name: "cargo-test",
+      kind: "step",
+      state: "queued",
+      attempt: 2,
+      maxAttempts: 3,
+      workerId: null,
+      retryAt: "2026-12-21T03:00:42.000Z",
+      lostOnWorkers: ["homelab-02"],
+      lostLeaseTerminal: false,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: "2026-12-21T02:59:00.000Z",
+      updatedAt: "2026-12-21T03:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    const lostLeaseJob = {
+      ...retryJob,
+      id: "2",
+      name: "integration-db",
+      retryAt: null,
+      lostOnWorkers: ["homelab-02"],
+    };
+    const gatedJob = {
+      ...retryJob,
+      id: "3",
+      name: "nix-build",
+      retryAt: null,
+      lostOnWorkers: [],
+      waitReason: "waiting for homelab-1: disk low",
+    };
+
+    assert.equal(
+      runsLib.waitBannerTitle([retryJob, lostLeaseJob], now),
+      "2 queued jobs waiting on recovery",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([retryJob, gatedJob], now),
+      "2 queued jobs waiting on recovery or workers",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([gatedJob], now),
+      "Job nix-build is waiting for a gated worker",
+    );
+    assert.equal(runsLib.waitBannerTitle([retryJob], now), "Job cargo-test is waiting on recovery");
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...retryJob, lostOnWorkers: [] }], now),
+      "Job cargo-test is waiting on retry backoff",
+    );
+    assert.equal(
+      runsLib.jobPlaceholderText(retryJob, now),
+      "Waiting for retry backoff — eligible for lease in 00:42 (attempt 3 of 3). " +
+        "Previous lease lost on homelab-02; preferring online fallback workers.",
+    );
+    assert.equal(
+      runsLib.jobPlaceholderText(lostLeaseJob, now),
+      "Waiting for worker after lost lease on homelab-02 (requeued 1 of 2); " +
+        "preferring online fallback workers.",
+    );
+  });
+
+  it("shows the most specific wait reason and never a stale countdown", () => {
+    const now = new Date("2026-12-21T03:00:00.000Z");
+    const job = {
+      id: "1",
+      name: "cargo-test",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 3,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    const lost = { ...job, lostOnWorkers: ["homelab-02"] };
+    const serverLost = "lost lease on homelab-02 — requeued 1/2, preferring fallback worker";
+    const refused = "homelab-02 does not accept this commit: a bot pushed it";
+    const backoff = {
+      ...job,
+      retryAt: "2026-12-21T03:00:42.000Z",
+      waitReason: "retry backoff — next attempt in 42s",
+    };
+    const later = new Date("2026-12-21T03:00:42.000Z");
+
+    assert.deepEqual(runsLib.jobWait(backoff, now), { kind: "backoff", countdown: "00:42" });
+    assert.equal(runsLib.jobWait(backoff, later), null);
+    assert.deepEqual(runsLib.queuedWaitJobs([backoff], later), []);
+    assert.equal(runsLib.jobPlaceholderText(backoff, later), "Waiting for a worker…");
+    assert.deepEqual(runsLib.jobWait({ ...lost, waitReason: serverLost }, now), {
+      kind: "lost_lease",
+    });
+    assert.deepEqual(runsLib.jobWait({ ...lost, waitReason: refused }, now), {
+      kind: "worker",
+      reason: refused,
+    });
+    assert.equal(runsLib.jobWait({ ...lost, waitsForDeployWorker: true }, now), null);
+    assert.equal(runsLib.jobWait({ ...lost, state: "running" }, now), null);
+    assert.equal(runsLib.jobWait(job, now), null);
+
+    const refusedJob = { ...lost, name: "lint", waitReason: refused };
+    assert.equal(runsLib.hasCodeRuleWaitReason([refusedJob]), true);
+    assert.deepEqual(runsLib.groupWaitReasons([backoff, lost, refusedJob], now), [
+      {
+        reason: "retry backoff — next attempt in 00:42 (attempt 2/3)",
+        names: ["cargo-test"],
+      },
+      { reason: serverLost, names: ["cargo-test"] },
+      { reason: refused, names: ["lint"] },
+    ]);
+
+    const names = ["homelab-01", "homelab-02", "homelab-03"];
+    const ended = { ...job, state: "worker_lost", lostOnWorkers: names, lostLeaseTerminal: true };
+    assert.equal(runsLib.lostLeaseRequeues(ended), runsLib.LOST_LEASE_REQUEUES_MAX);
+    assert.equal(runsLib.lostLeaseRequeues({ ...ended, lostOnWorkers: [] }), 0);
+    assert.equal(runsLib.lostLeaseRequeues(lost), 1);
+  });
+
+  it("maps retryAt, lostOnWorkers, and lostLeaseTerminal in server jobView", async () => {
+    const { jobView } = await vite.ssrLoadModule("/src/lib/server/ci.ts");
+    const { FailureCause, JobKind, JobState, WorkerArch } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const mapped = jobView({
+      id: 42n,
+      runId: 1482n,
+      name: "cargo-test",
+      kind: JobKind.STEP,
+      dependsOn: [],
+      requiredArch: WorkerArch.X86_64,
+      requiredLabels: [],
+      specJson: "{}",
+      state: JobState.QUEUED,
+      attempt: 2,
+      maxAttempts: 3,
+      leaseId: 5n,
+      networkFailure: false,
+      failureCause: FailureCause.UNSPECIFIED,
+      retryAt: { seconds: 1700000060n, nanos: 0 },
+      lostOnWorkers: ["homelab-02"],
+      lostLeaseTerminal: false,
+    });
+    assert.equal(mapped.retryAt, "2023-11-14T22:14:20.000Z");
+    assert.deepEqual(mapped.lostOnWorkers, ["homelab-02"]);
+    assert.equal(mapped.lostLeaseTerminal, false);
+  });
+
+  it("renders retry countdown, lost-lease strip, and generalized banner on /runs/[id]", () => {
+    const futureRetry = new Date(Date.now() + 45_000).toISOString();
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #1482",
+          run: {
+            ...baseRun,
+            id: "1482",
+            state: "running",
+          },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 2: "homelab-02" },
+          initialJobId: "101",
+          jobs: [
+            {
+              id: "101",
+              name: "cargo-test",
+              kind: "step",
+              state: "queued",
+              attempt: 2,
+              maxAttempts: 3,
+              workerId: null,
+              retryAt: futureRetry,
+              lostOnWorkers: ["homelab-02"],
+              lostLeaseTerminal: false,
+              exitCode: null,
+              summary: null,
+              leaseExpiresAt: null,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              updatedAt: "2026-12-21T03:00:10.000Z",
+              startedAt: null,
+              finishedAt: null,
+              dependsOn: [],
+            },
+            {
+              id: "102",
+              name: "integration-db",
+              kind: "step",
+              state: "queued",
+              attempt: 1,
+              maxAttempts: 3,
+              workerId: null,
+              retryAt: null,
+              lostOnWorkers: ["homelab-02"],
+              lostLeaseTerminal: false,
+              exitCode: null,
+              summary: null,
+              leaseExpiresAt: null,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              updatedAt: "2026-12-21T03:00:10.000Z",
+              startedAt: null,
+              finishedAt: null,
+              dependsOn: [],
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /2 queued jobs waiting on recovery/);
+    assert.match(body, /retry backoff/);
+    assert.match(body, /Next retry:/);
+    assert.match(body, /Prior lost leases:/);
+    assert.match(body, /homelab-02\s+\(requeued 1\/2\)/);
+    assert.match(body, /<ul aria-live="off"/);
+    assert.doesNotMatch(body, /schedule 1m/);
+    assert.match(body, /fallback workers preferred/);
+    assert.match(body, /Waiting for retry backoff — eligible for lease in 00:4/);
+  });
+
+  it("counts requeues, not losses, for a job that a lost lease ended", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #1483",
+          run: { ...baseRun, id: "1483", state: "failed" },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 2: "homelab-02" },
+          initialJobId: "103",
+          jobs: [
+            {
+              id: "103",
+              name: "cargo-test",
+              kind: "step",
+              state: "worker_lost",
+              attempt: 3,
+              maxAttempts: 5,
+              workerId: "2",
+              retryAt: null,
+              lostOnWorkers: ["homelab-01", "desktop", "homelab-02"],
+              lostLeaseTerminal: true,
+              exitCode: null,
+              summary: "Lost its worker lease 3 times.",
+              leaseExpiresAt: null,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              updatedAt: "2026-12-21T03:10:00.000Z",
+              startedAt: "2026-12-21T03:05:00.000Z",
+              finishedAt: "2026-12-21T03:10:00.000Z",
+              dependsOn: [],
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /homelab-01, desktop, homelab-02\s+\(requeued 2\/2\)/);
+    assert.doesNotMatch(body, /3\/2/);
+    assert.match(body, /ended by a lost lease/);
+    assert.doesNotMatch(body, /limit reached/);
+    assert.doesNotMatch(body, /fallback workers preferred/);
+  });
 });

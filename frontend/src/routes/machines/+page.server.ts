@@ -307,6 +307,8 @@ export const actions = {
     const originalBudgetMemoryMib = text(form, "originalBudgetMemoryMib");
     const originalBudgetMaxJobs = text(form, "originalBudgetMaxJobs");
     const originalBudgetMemoryFloorMib = text(form, "originalBudgetMemoryFloorMib");
+    const fallbackChecked = form.get("fallback") === "true";
+    const originalFallback = text(form, "originalFallback") === "true";
     const values = {
       maxConcurrency: rawMaxConcurrency,
       originalSlots: text(form, "originalSlots"),
@@ -326,6 +328,8 @@ export const actions = {
       originalBudgetMemoryMib,
       originalBudgetMaxJobs,
       originalBudgetMemoryFloorMib,
+      fallback: fallbackChecked,
+      originalFallback,
     };
 
     const workerId = parseId(rawWorkerId);
@@ -416,6 +420,7 @@ export const actions = {
         values.originalCodeProjects === parsedRule.value.projects.join(", ");
       const codeRule = keepsRule ? undefined : parsedRule.value;
       const modeChanged = parsedMode.value !== originalSchedulingMode;
+      const fallback = fallbackChecked === originalFallback ? undefined : fallbackChecked;
       const updated = await updateWorker(session.token, {
         workerId,
         maxConcurrency,
@@ -423,6 +428,7 @@ export const actions = {
         codeRule,
         budgetLeasing: modeChanged ? wantsBudget : undefined,
         budget,
+        fallback,
       });
       return { action: "update" as const, ok: true as const, worker: workerView(updated) };
     } catch (caught) {

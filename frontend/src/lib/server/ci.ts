@@ -404,6 +404,9 @@ export function jobView(job: Job): JobView {
     failureCause: failureCauseName(job.failureCause),
     failureLine: job.failureLine ?? null,
     earlierAttempts: (job.earlierAttempts ?? []).map(earlierAttemptView),
+    retryAt: iso(job.retryAt),
+    lostOnWorkers: [...(job.lostOnWorkers ?? [])],
+    lostLeaseTerminal: job.lostLeaseTerminal,
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),
@@ -820,6 +823,7 @@ export type UpdateWorkerInput = {
   };
   clearBudget?: boolean;
   codeRule?: CodeRuleView;
+  fallback?: boolean;
 };
 
 export async function updateWorker(
@@ -840,6 +844,7 @@ export async function updateWorker(
       budget: input.budget,
       clearBudget: input.clearBudget ?? false,
       codeRule: input.codeRule === undefined ? undefined : codeRuleInput(input.codeRule),
+      fallback: input.fallback,
     },
     { metadata: authMetadata(sessionToken) },
   );
@@ -1095,6 +1100,7 @@ export function workerView(worker: Worker): WorkerView {
     blockedCiSlotsBy: worker.blockedCiSlotsBy ?? null,
     paused: worker.paused,
     acceptingWork: worker.acceptingWork,
+    fallback: worker.fallback,
     lastHeartbeatAt: iso(worker.lastHeartbeatAt),
     revokedAt: iso(worker.revokedAt),
   };

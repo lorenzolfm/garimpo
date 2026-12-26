@@ -357,6 +357,7 @@ message Worker {
   optional WorkerOwnerBudget owner_budget = 23;
   optional WorkerBudgetLimit budget_limit = 24;
   optional WorkerBudgetReservation budget_reservation = 25;
+  bool fallback = 26;
 }
 
 message ProjectNames {
@@ -485,6 +486,9 @@ message Job {
   FailureCause failure_cause = 29;
   optional string failure_line = 30;
   repeated JobEarlierAttempt earlier_attempts = 31;
+  optional google.protobuf.Timestamp retry_at = 32;
+  repeated string lost_on_workers = 33;
+  bool lost_lease_terminal = 34;
 }
 
 message JobEarlierAttempt {
