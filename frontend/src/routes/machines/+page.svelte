@@ -457,7 +457,7 @@
               await invalidateMachines();
               nextFocusId = nextRevokeFocusTargetId(workersBefore, data.workers, operation.id);
             } else {
-              if (action === "update") {
+              if (action === "update" || action === "clearBudget") {
                 nextFocusId = `edit-btn-${operation.id}`;
                 row = null;
               } else if (action === "drain") {
@@ -1711,8 +1711,7 @@
           </tr>
         {:else if row?.kind === "edit" && isEditing}
           {@const isOwnerManaged = worker.ownerBudget != null}
-          {@const isDeployWorker =
-            hasDeployLabel(worker.labels) || pairingWorkerMode(row.labels) === "deploy"}
+          {@const isDeployWorker = pairingWorkerMode(row.labels) === "deploy"}
           {@const hasSavedBudget = worker.budget != null}
           {@const schedulingOptions: readonly SegmentedToggleOption<SchedulingMode>[] = [
             { value: "fixed", label: "Fixed slots" },
@@ -1725,6 +1724,17 @@
           ]}
           <tr data-active-worker-row class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
             <td colspan={machineColumns.length} class="px-4 py-3">
+              {#if !isOwnerManaged && hasSavedBudget}
+                <form
+                  id={`clear-budget-form-${worker.id}`}
+                  method="POST"
+                  action="?/clearBudget"
+                  hidden
+                  use:enhance={submit({ action: "clearBudget", id: worker.id })}
+                >
+                  <HiddenInput name="workerId" value={worker.id} />
+                </form>
+              {/if}
               <form
                 method="POST"
                 action="?/update"
@@ -1737,7 +1747,6 @@
                 <HiddenInput name="originalCodeProjects" value={row.originalCodeProjects} />
                 <HiddenInput name="schedulingMode" value={row.schedulingMode} />
                 <HiddenInput name="originalSchedulingMode" value={row.originalSchedulingMode} />
-                <HiddenInput name="ownerManaged" value={isOwnerManaged ? "true" : "false"} />
                 <HiddenInput
                   name="originalBudgetCoresMillicores"
                   value={row.originalBudgetCoresMillicores}
@@ -1937,14 +1946,14 @@
                       type="submit"
                       variant="secondary"
                       size="sm"
-                      name="clearBudget"
-                      value="true"
-                      formnovalidate
+                      form={`clear-budget-form-${worker.id}`}
                       disabled={busy}
                       aria-label={`Clear saved budget for ${worker.name}`}
                       class="font-mono"
                     >
-                      Clear saved budget
+                      {pending?.action === "clearBudget" && pending.id === worker.id
+                        ? "Clearing…"
+                        : "Clear saved budget"}
                     </Button>
                   {/if}
                   <Button

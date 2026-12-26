@@ -654,12 +654,13 @@ To switch immediately back to fixed slots without a release or restart (keeping 
 garimpo admin worker update --machine homelab-2 --fixed-slots
 ```
 
-The `/machines` page also shows each worker's configured budget and provides a one-click **Fixed
-slots** rollback control. For freshly paired workers, `garimpo-worker run` accepts
-`--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs` (default `8`, max `32`),
-and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
-active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
-deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
+The `/machines` page also shows each worker's configured budget. Its **Edit** form switches between
+fixed slots and budget leasing, changes the budget, and clears it. For freshly paired workers,
+`garimpo-worker run` accepts `--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs`
+(default `8`, max `32`), and `--budget-memory-floor-mib` (default `2048`). In budget mode, the
+server adjusts the worker's active build-lane concurrency via `HeartbeatResponse` and passes
+per-build `--cores` in each lease; deploy workers, older workers, and workers with stale or unknown
+headroom stay on fixed slots.
 
 ### Size a budget for a shared node
 

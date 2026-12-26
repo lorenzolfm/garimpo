@@ -2927,7 +2927,7 @@ describe("machines page", () => {
     assert.doesNotMatch(staleBody, /No disk headroom reported/);
   });
 
-  it("renders worker budget summary and Fixed slots rollback control on /machines", () => {
+  it("renders worker budget summary and scheduling badge on /machines", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
@@ -3068,6 +3068,21 @@ describe("machines page", () => {
     assert.match(serverEditBody, /name="budgetMemoryFloorMib"/);
     assert.match(serverEditBody, /Clear saved budget/);
 
+    const updateForm = /<form[^>]*action="\?\/update"[^]*?<\/form>/.exec(serverEditBody)?.[0];
+    assert.ok(updateForm);
+    const submitButtons = (updateForm.match(/<button[^>]*>/g) ?? []).filter((button) =>
+      button.includes('type="submit"'),
+    );
+    const ownedButtons = submitButtons.filter((button) => !/ form="/.test(button));
+    assert.equal(ownedButtons.length, 1, "Enter in a field must save, never clear the budget");
+    assert.match(ownedButtons[0], /aria-label="Save settings for nix-builder-01"/);
+    const clearButton = submitButtons.find((button) => button.includes("Clear saved budget for"));
+    assert.match(clearButton ?? "", / form="clear-budget-form-12"/);
+    assert.match(
+      serverEditBody,
+      /<form[^>]*id="clear-budget-form-12"[^>]*action="\?\/clearBudget"[^>]*>/,
+    );
+
     const { body: ownerEditBody } = render(machinesPage, {
       props: {
         data: {
@@ -3081,6 +3096,7 @@ describe("machines page", () => {
     });
     assert.match(ownerEditBody, /managed in this workstation's own configuration/);
     assert.doesNotMatch(ownerEditBody, /Clear saved budget/);
+    assert.doesNotMatch(ownerEditBody, /action="\?\/clearBudget"/);
     assert.doesNotMatch(ownerEditBody, /name="budgetCoresMillicores"/);
     assert.match(ownerEditBody, /Fixed slots/);
     assert.match(ownerEditBody, /Budget leasing/);
@@ -3123,7 +3139,9 @@ describe("machines page", () => {
       reportedAt: "2026-12-21T15:59:55.000Z",
       stale: false,
     };
+    /** @type {Parameters<typeof machinesLib.formatWorkerBudgetBadges>[0]} */
     const base = {
+      status: "online",
       budgetLeasing: true,
       supportsBudgetLeasing: true,
       budget,
@@ -3137,6 +3155,17 @@ describe("machines page", () => {
       machinesLib.formatWorkerBudgetBadges({ ...base, supportsBudgetLeasing: false }),
       [],
     );
+    for (const status of /** @type {const} */ (["offline", "revoked"])) {
+      assert.deepEqual(
+        machinesLib.formatWorkerBudgetBadges({
+          ...base,
+          status,
+          headroom: { ...freshHeadroom, stale: true },
+        }),
+        [],
+        `a worker that is ${status} leases nothing, so it has no fallback`,
+      );
+    }
     assert.deepEqual(machinesLib.formatWorkerBudgetBadges({ ...base, headroom: null }), [
       { tone: "warning", label: "Fallback: fixed slots (missing headroom)" },
     ]);
@@ -3195,25 +3224,41 @@ describe("machines page", () => {
       codeProjects: "",
       originalSchedulingMode: "fixed",
       schedulingMode: "budget",
-      ownerManaged: "false",
       originalBudgetCoresMillicores: "",
       originalBudgetMemoryMib: "",
       originalBudgetMaxJobs: "",
       originalBudgetMemoryFloorMib: "",
+    };
+    const newBudget = {
       budgetCoresMillicores: "12000",
       budgetMemoryMib: "24576",
       budgetMaxJobs: "8",
       budgetMemoryFloorMib: "4096",
     };
+    const savedBudget = {
+      originalBudgetCoresMillicores: "12000",
+      originalBudgetMemoryMib: "24576",
+      originalBudgetMaxJobs: "8",
+      originalBudgetMemoryFloorMib: "4096",
+    };
+    const blankBudget = {
+      budgetCoresMillicores: "",
+      budgetMemoryMib: "",
+      budgetMaxJobs: "",
+      budgetMemoryFloorMib: "",
+    };
 
-    /** @param {Record<string, string>} overrides */
-    const post = (overrides = {}) =>
-      machinesActions.update({
-        request: new Request("http://localhost/machines", {
-          method: "POST",
-          body: new URLSearchParams({ ...baseFields, ...overrides }),
-        }),
+    /** @param {Record<string, string>} fields */
+    const request = (fields) =>
+      new Request("http://localhost/machines", {
+        method: "POST",
+        body: new URLSearchParams(fields),
       });
+    /** @param {Record<string, string>} overrides */
+    const postWithoutBudgetFields = (overrides = {}) =>
+      machinesActions.update({ request: request({ ...baseFields, ...overrides }) });
+    /** @param {Record<string, string>} overrides */
+    const post = (overrides = {}) => postWithoutBudgetFields({ ...newBudget, ...overrides });
 
     const outOfRange = await post({
       budgetCoresMillicores: "500",
@@ -3249,41 +3294,68 @@ describe("machines page", () => {
     });
     assert.equal(saveReq.clearBudget, false);
 
-    const cleared = await post({ clearBudget: "true" });
+    const defaulted = await post({ budgetMaxJobs: "", budgetMemoryFloorMib: "" });
+    assert.equal(defaulted.ok, true);
+    const defaultedBudget = rpc.mock.calls.at(-1)?.arguments[0].budget;
+    assert.equal(defaultedBudget?.maxJobs, 8);
+    assert.equal(defaultedBudget?.memoryFloorMib, 2048);
+
+    const unchanged = await post({ ...savedBudget, originalSchedulingMode: "budget" });
+    assert.equal(unchanged.ok, true);
+    const unchangedReq = rpc.mock.calls.at(-1)?.arguments[0];
+    assert.equal(unchangedReq?.budget, undefined);
+    assert.equal(unchangedReq?.budgetLeasing, undefined);
+
+    const callsBeforeBlank = rpc.mock.callCount();
+    for (const schedulingMode of ["fixed", "budget"]) {
+      const blanked = await post({ ...savedBudget, ...blankBudget, schedulingMode });
+      assert.equal(
+        blanked.status,
+        400,
+        `a blanked budget is not ignored in ${schedulingMode} mode`,
+      );
+      assert.match(blanked.data.fieldErrors.budgetCoresMillicores, /1000 and 256000/);
+    }
+    const deployKeepsBudget = await postWithoutBudgetFields({
+      ...savedBudget,
+      schedulingMode: "fixed",
+      labels: "deploy",
+    });
+    assert.equal(deployKeepsBudget.status, 400);
+    assert.match(deployKeepsBudget.data.fieldErrors.schedulingMode, /Clear it first/);
+    assert.equal(deployKeepsBudget.data.values.budgetCoresMillicores, "12000");
+    assert.equal(rpc.mock.callCount(), callsBeforeBlank);
+
+    const cleared = await machinesActions.clearBudget({ request: request({ workerId: "7" }) });
     assert.equal(cleared.ok, true);
+    assert.equal(cleared.action, "clearBudget");
     const clearReq = rpc.mock.calls.at(-1)?.arguments[0];
     assert.ok(clearReq);
     assert.equal(clearReq.clearBudget, true);
     assert.equal(clearReq.budget, undefined);
     assert.equal(clearReq.budgetLeasing, undefined);
+    assert.equal(clearReq.maxConcurrency, undefined);
+    assert.equal(clearReq.labels, undefined);
 
-    const ownerClearRejected = await post({ ownerManaged: "true", clearBudget: "true" });
-    assert.equal(ownerClearRejected.status, 400);
-    assert.match(ownerClearRejected.data.problem, /owner sets its budgets/);
+    const badClear = await machinesActions.clearBudget({ request: request({ workerId: "x" }) });
+    assert.equal(badClear.status, 400);
 
-    const ownerToFixed = await post({
-      ownerManaged: "true",
-      originalSchedulingMode: "budget",
-      schedulingMode: "fixed",
-    });
-    assert.equal(ownerToFixed.ok, true);
-    const ownerFixedReq = rpc.mock.calls.at(-1)?.arguments[0];
-    assert.ok(ownerFixedReq);
-    assert.equal(ownerFixedReq.budgetLeasing, false);
-    assert.equal(ownerFixedReq.budget, undefined);
-    assert.equal(ownerFixedReq.clearBudget, false);
-
-    const ownerToBudget = await post({
-      ownerManaged: "true",
-      originalSchedulingMode: "fixed",
-      schedulingMode: "budget",
-    });
-    assert.equal(ownerToBudget.ok, true);
-    const ownerBudgetReq = rpc.mock.calls.at(-1)?.arguments[0];
-    assert.ok(ownerBudgetReq);
-    assert.equal(ownerBudgetReq.budgetLeasing, true);
-    assert.equal(ownerBudgetReq.budget, undefined);
-    assert.equal(ownerBudgetReq.clearBudget, false);
+    for (const [originalSchedulingMode, schedulingMode] of [
+      ["budget", "fixed"],
+      ["fixed", "budget"],
+    ]) {
+      const switched = await postWithoutBudgetFields({
+        ...savedBudget,
+        originalSchedulingMode,
+        schedulingMode,
+      });
+      assert.equal(switched.ok, true);
+      const switchReq = rpc.mock.calls.at(-1)?.arguments[0];
+      assert.ok(switchReq);
+      assert.equal(switchReq.budgetLeasing, schedulingMode === "budget");
+      assert.equal(switchReq.budget, undefined, "an owner's budget is never sent back");
+      assert.equal(switchReq.clearBudget, false);
+    }
 
     t.mock.method(
       control(),
@@ -3308,6 +3380,11 @@ describe("machines page", () => {
     assert.equal(grpcRejected.status, 400);
     assert.match(grpcRejected.data.problem, /deploy workers cannot use budget leasing/i);
     assert.equal(grpcRejected.data.values.budgetCoresMillicores, "12000");
+    const clearRejected = await machinesActions.clearBudget({
+      request: request({ workerId: "7" }),
+    });
+    assert.equal(clearRejected.status, 400);
+    assert.equal(clearRejected.data.action, "clearBudget");
   });
 
   it("preserves fuzz capability and batchLane in workerView and renders them on /machines", () => {

@@ -1,8 +1,6 @@
 import * as env from "$app/env/private";
 import {
   PAIRING_TTL_DEFAULT,
-  WORKER_BUDGET_MAX_JOBS_DEFAULT,
-  WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT,
   hasDeployLabel,
   parseBudgetCoresMillicores,
   parseBudgetMaxJobs,
@@ -16,6 +14,7 @@ import {
   parseSchedulingMode,
   resolveWorkerServerUrlWithStatus,
   type CacheMachinesLoadState,
+  type WorkerBudgetView,
   type WorkerView,
 } from "$lib/machines";
 import {
@@ -89,6 +88,21 @@ function text(form: FormData, name: string): string {
   const value = form.get(name);
   return typeof value === "string" ? value : "";
 }
+
+function textOr(form: FormData, name: string, absent: string): string {
+  return form.has(name) ? text(form, name) : absent;
+}
+
+type UpdateFieldErrors = {
+  maxConcurrency?: string;
+  labels?: string;
+  codeRule?: string;
+  schedulingMode?: string;
+  budgetCoresMillicores?: string;
+  budgetMemoryMib?: string;
+  budgetMaxJobs?: string;
+  budgetMemoryFloorMib?: string;
+};
 
 function errorStatus(caught: unknown): number {
   const code = grpcCode(caught);
@@ -274,42 +288,29 @@ export const actions = {
     const rawMaxConcurrency = text(form, "maxConcurrency");
     const rawLabels = form.get("labels");
     const originalSchedulingMode = text(form, "originalSchedulingMode") || "fixed";
-    const rawSchedulingMode = form.has("schedulingMode")
-      ? text(form, "schedulingMode")
-      : originalSchedulingMode;
-    const ownerManaged = text(form, "ownerManaged") === "true";
-    const clearBudgetRequested = text(form, "clearBudget") === "true";
+    const originalBudgetCoresMillicores = text(form, "originalBudgetCoresMillicores");
+    const originalBudgetMemoryMib = text(form, "originalBudgetMemoryMib");
+    const originalBudgetMaxJobs = text(form, "originalBudgetMaxJobs");
+    const originalBudgetMemoryFloorMib = text(form, "originalBudgetMemoryFloorMib");
     const values = {
       maxConcurrency: rawMaxConcurrency,
       originalSlots: text(form, "originalSlots"),
-      originalLabels: text(form, "originalLabels"),
       labels: text(form, "labels"),
+      originalLabels: text(form, "originalLabels"),
       codeRule: text(form, "codeRule"),
       codeProjects: text(form, "codeProjects"),
       originalCodeRule: text(form, "originalCodeRule"),
       originalCodeProjects: text(form, "originalCodeProjects"),
-      schedulingMode: rawSchedulingMode,
+      schedulingMode: textOr(form, "schedulingMode", originalSchedulingMode),
       originalSchedulingMode,
-      ownerManaged,
-      budgetCoresMillicores: text(form, "budgetCoresMillicores"),
-      budgetMemoryMib: text(form, "budgetMemoryMib"),
-      budgetMaxJobs: text(form, "budgetMaxJobs"),
-      budgetMemoryFloorMib: text(form, "budgetMemoryFloorMib"),
-      originalBudgetCoresMillicores: text(form, "originalBudgetCoresMillicores"),
-      originalBudgetMemoryMib: text(form, "originalBudgetMemoryMib"),
-      originalBudgetMaxJobs: text(form, "originalBudgetMaxJobs"),
-      originalBudgetMemoryFloorMib: text(form, "originalBudgetMemoryFloorMib"),
-    };
-
-    type UpdateFieldErrors = {
-      maxConcurrency?: string;
-      labels?: string;
-      codeRule?: string;
-      schedulingMode?: string;
-      budgetCoresMillicores?: string;
-      budgetMemoryMib?: string;
-      budgetMaxJobs?: string;
-      budgetMemoryFloorMib?: string;
+      budgetCoresMillicores: textOr(form, "budgetCoresMillicores", originalBudgetCoresMillicores),
+      budgetMemoryMib: textOr(form, "budgetMemoryMib", originalBudgetMemoryMib),
+      budgetMaxJobs: textOr(form, "budgetMaxJobs", originalBudgetMaxJobs),
+      budgetMemoryFloorMib: textOr(form, "budgetMemoryFloorMib", originalBudgetMemoryFloorMib),
+      originalBudgetCoresMillicores,
+      originalBudgetMemoryMib,
+      originalBudgetMaxJobs,
+      originalBudgetMemoryFloorMib,
     };
 
     const workerId = parseId(rawWorkerId);
@@ -324,38 +325,10 @@ export const actions = {
       });
     }
 
-    if (clearBudgetRequested) {
-      if (ownerManaged) {
-        return fail(400, {
-          action: "update" as const,
-          ok: false as const,
-          workerId: rawWorkerId,
-          problem: "This machine's owner sets its budgets in the worker's own configuration.",
-          fieldErrors: {} as UpdateFieldErrors,
-          values,
-        });
-      }
-      try {
-        const updated = await updateWorker({ workerId, clearBudget: true });
-        return { action: "update" as const, ok: true as const, worker: workerView(updated) };
-      } catch (caught) {
-        console.error("UpdateWorker (clearBudget) failed:", caught);
-        return fail(errorStatus(caught), {
-          action: "update" as const,
-          ok: false as const,
-          workerId: rawWorkerId,
-          problem: grpcProblem(caught),
-          fieldErrors: {} as UpdateFieldErrors,
-          values,
-        });
-      }
-    }
-
     const parsedSlots = parseMaxConcurrency(rawMaxConcurrency);
     const parsedLabels = parseLabelsInput(rawLabels);
     const parsedRule = parseCodeRule(values.codeRule, form.get("codeProjects"));
     const parsedMode = parseSchedulingMode(values.schedulingMode);
-
     const fieldErrors: UpdateFieldErrors = {
       maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,
       labels: parsedLabels.ok ? undefined : parsedLabels.problem,
@@ -363,68 +336,47 @@ export const actions = {
       schedulingMode: parsedMode.ok ? undefined : parsedMode.problem,
     };
 
-    const isDeployWorker = parsedLabels.ok && hasDeployLabel(parsedLabels.value);
-    const hasBudgetInput =
+    const wantsBudget = parsedMode.ok && parsedMode.value === "budget";
+    const hadBudget = originalBudgetCoresMillicores.trim().length > 0;
+    const hasBudget =
       values.budgetCoresMillicores.trim().length > 0 ||
       values.budgetMemoryMib.trim().length > 0 ||
       values.budgetMaxJobs.trim().length > 0 ||
       values.budgetMemoryFloorMib.trim().length > 0;
     const budgetChanged =
-      values.budgetCoresMillicores.trim() !== values.originalBudgetCoresMillicores.trim() ||
-      values.budgetMemoryMib.trim() !== values.originalBudgetMemoryMib.trim() ||
-      values.budgetMaxJobs.trim() !== values.originalBudgetMaxJobs.trim() ||
-      values.budgetMemoryFloorMib.trim() !== values.originalBudgetMemoryFloorMib.trim();
+      values.budgetCoresMillicores.trim() !== originalBudgetCoresMillicores.trim() ||
+      values.budgetMemoryMib.trim() !== originalBudgetMemoryMib.trim() ||
+      values.budgetMaxJobs.trim() !== originalBudgetMaxJobs.trim() ||
+      values.budgetMemoryFloorMib.trim() !== originalBudgetMemoryFloorMib.trim();
 
-    if (
-      isDeployWorker &&
-      ((parsedMode.ok && parsedMode.value === "budget") ||
-        (!ownerManaged && hasBudgetInput && budgetChanged))
-    ) {
-      fieldErrors.schedulingMode = "Deploy workers cannot use budget leasing.";
-    }
-
-    let parsedBudget:
-      | {
-          coresMillicores: number;
-          memoryMib: number;
-          maxJobs: number;
-          memoryFloorMib: number;
-        }
-      | undefined;
-
-    const needsBudget =
-      !ownerManaged &&
-      !isDeployWorker &&
-      ((parsedMode.ok && parsedMode.value === "budget") || (hasBudgetInput && budgetChanged));
-
-    if (needsBudget) {
-      const parsedCores = parseBudgetCoresMillicores(values.budgetCoresMillicores);
-      const parsedMemory = parseBudgetMemoryMib(values.budgetMemoryMib);
-      const maxJobsInput =
-        values.budgetMaxJobs.trim().length === 0
-          ? String(WORKER_BUDGET_MAX_JOBS_DEFAULT)
-          : values.budgetMaxJobs;
-      const floorInput =
-        values.budgetMemoryFloorMib.trim().length === 0
-          ? String(WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT)
-          : values.budgetMemoryFloorMib;
-      const parsedMaxJobs = parseBudgetMaxJobs(maxJobsInput);
-      const parsedFloor = parseBudgetMemoryFloorMib(floorInput);
-      if (!parsedCores.ok) fieldErrors.budgetCoresMillicores = parsedCores.problem;
-      if (!parsedMemory.ok) fieldErrors.budgetMemoryMib = parsedMemory.problem;
-      if (!parsedMaxJobs.ok) fieldErrors.budgetMaxJobs = parsedMaxJobs.problem;
-      if (!parsedFloor.ok) fieldErrors.budgetMemoryFloorMib = parsedFloor.problem;
-      if (parsedCores.ok && parsedMemory.ok && parsedMaxJobs.ok && parsedFloor.ok) {
-        parsedBudget = {
-          coresMillicores: parsedCores.value,
-          memoryMib: parsedMemory.value,
-          maxJobs: parsedMaxJobs.value,
-          memoryFloorMib: parsedFloor.value,
+    let budget: WorkerBudgetView | undefined;
+    if (parsedLabels.ok && hasDeployLabel(parsedLabels.value)) {
+      if (wantsBudget) {
+        fieldErrors.schedulingMode = "Deploy workers cannot use budget leasing.";
+      } else if (hasBudget) {
+        fieldErrors.schedulingMode = "Deploy workers cannot keep a saved budget. Clear it first.";
+      }
+    } else if (budgetChanged || (wantsBudget && !hadBudget)) {
+      const cores = parseBudgetCoresMillicores(values.budgetCoresMillicores);
+      const memory = parseBudgetMemoryMib(values.budgetMemoryMib);
+      const maxJobs = parseBudgetMaxJobs(values.budgetMaxJobs);
+      const memoryFloor = parseBudgetMemoryFloorMib(values.budgetMemoryFloorMib);
+      if (cores.ok && memory.ok && maxJobs.ok && memoryFloor.ok) {
+        budget = {
+          coresMillicores: cores.value,
+          memoryMib: memory.value,
+          maxJobs: maxJobs.value,
+          memoryFloorMib: memoryFloor.value,
         };
+      } else {
+        fieldErrors.budgetCoresMillicores = cores.ok ? undefined : cores.problem;
+        fieldErrors.budgetMemoryMib = memory.ok ? undefined : memory.problem;
+        fieldErrors.budgetMaxJobs = maxJobs.ok ? undefined : maxJobs.problem;
+        fieldErrors.budgetMemoryFloorMib = memoryFloor.ok ? undefined : memoryFloor.problem;
       }
     }
 
-    const hasFieldErrors = Object.values(fieldErrors).some((err) => err !== undefined);
+    const hasFieldErrors = Object.values(fieldErrors).some((problem) => problem !== undefined);
     if (!parsedSlots.ok || !parsedLabels.ok || !parsedRule.ok || !parsedMode.ok || hasFieldErrors) {
       const problem = fieldErrors.schedulingMode ?? "Check the worker settings below.";
       return fail(400, {
@@ -448,23 +400,14 @@ export const actions = {
         values.originalCodeRule === parsedRule.value.kind &&
         values.originalCodeProjects === parsedRule.value.projects.join(", ");
       const codeRule = keepsRule ? undefined : parsedRule.value;
-      const modeChanged = parsedMode.value !== values.originalSchedulingMode;
-      const budgetLeasing = modeChanged ? parsedMode.value === "budget" : undefined;
-      const sendBudget =
-        !ownerManaged &&
-        parsedBudget !== undefined &&
-        (budgetChanged ||
-          (parsedMode.value === "budget" &&
-            values.originalBudgetCoresMillicores.trim().length === 0))
-          ? parsedBudget
-          : undefined;
+      const modeChanged = parsedMode.value !== originalSchedulingMode;
       const updated = await updateWorker({
         workerId,
         maxConcurrency,
         labels,
         codeRule,
-        budgetLeasing,
-        budget: sendBudget,
+        budgetLeasing: modeChanged ? wantsBudget : undefined,
+        budget,
       });
       return { action: "update" as const, ok: true as const, worker: workerView(updated) };
     } catch (caught) {
@@ -476,6 +419,36 @@ export const actions = {
         problem: grpcProblem(caught),
         fieldErrors: {} as UpdateFieldErrors,
         values,
+      });
+    }
+  },
+
+  clearBudget: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "clearBudget" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+      });
+    }
+    try {
+      const updated = await updateWorker({ workerId, clearBudget: true });
+      return {
+        action: "clearBudget" as const,
+        ok: true as const,
+        worker: workerView(updated),
+      };
+    } catch (caught) {
+      console.error("UpdateWorker (clearBudget) failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "clearBudget" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
       });
     }
   },

@@ -282,41 +282,25 @@ export function isRefuseAllCodeRule(rule: CodeRuleView | undefined): boolean {
   return rule?.kind === "named-projects" && rule.projects.length === 0;
 }
 
-const SLOTS_RANGE_PROBLEM =
-  `Slots must be an integer between ${WORKER_MAX_CONCURRENCY_MIN} ` +
-  `and ${WORKER_MAX_CONCURRENCY_MAX}.`;
-
-export function parseMaxConcurrency(raw: string): ParseResult<number> {
-  const trimmed = raw.trim();
-  if (!/^[0-9]+$/.test(trimmed)) {
-    return { ok: false, problem: SLOTS_RANGE_PROBLEM };
-  }
-  const value = Number(trimmed);
-  if (
-    !Number.isSafeInteger(value) ||
-    value < WORKER_MAX_CONCURRENCY_MIN ||
-    value > WORKER_MAX_CONCURRENCY_MAX
-  ) {
-    return { ok: false, problem: SLOTS_RANGE_PROBLEM };
-  }
-  return { ok: true, value };
-}
-
 function parseBoundedInteger(
   raw: string,
-  min: number,
-  max: number,
-  problem: string,
+  field: { label: string; min: number; max: number },
 ): ParseResult<number> {
+  const { label, min, max } = field;
   const trimmed = raw.trim();
-  if (!/^[0-9]+$/.test(trimmed)) {
-    return { ok: false, problem };
+  const value = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (Number.isSafeInteger(value) && value >= min && value <= max) {
+    return { ok: true, value };
   }
-  const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < min || value > max) {
-    return { ok: false, problem };
-  }
-  return { ok: true, value };
+  return { ok: false, problem: `${label} must be an integer between ${min} and ${max}.` };
+}
+
+export function parseMaxConcurrency(raw: string): ParseResult<number> {
+  return parseBoundedInteger(raw, {
+    label: "Slots",
+    min: WORKER_MAX_CONCURRENCY_MIN,
+    max: WORKER_MAX_CONCURRENCY_MAX,
+  });
 }
 
 export function parseSchedulingMode(raw: string): ParseResult<SchedulingMode> {
@@ -327,39 +311,41 @@ export function parseSchedulingMode(raw: string): ParseResult<SchedulingMode> {
 }
 
 export function parseBudgetCoresMillicores(raw: string): ParseResult<number> {
-  return parseBoundedInteger(
-    raw,
-    WORKER_BUDGET_CORES_MILLICORES_MIN,
-    WORKER_BUDGET_CORES_MILLICORES_MAX,
-    "Cores (mCPU) must be an integer between 1000 and 256000.",
-  );
+  return parseBoundedInteger(raw, {
+    label: "Cores (mCPU)",
+    min: WORKER_BUDGET_CORES_MILLICORES_MIN,
+    max: WORKER_BUDGET_CORES_MILLICORES_MAX,
+  });
 }
 
 export function parseBudgetMemoryMib(raw: string): ParseResult<number> {
-  return parseBoundedInteger(
-    raw,
-    WORKER_BUDGET_MEMORY_MIB_MIN,
-    WORKER_BUDGET_MEMORY_MIB_MAX,
-    "Memory (MiB) must be an integer between 256 and 16777216.",
-  );
+  return parseBoundedInteger(raw, {
+    label: "Memory (MiB)",
+    min: WORKER_BUDGET_MEMORY_MIB_MIN,
+    max: WORKER_BUDGET_MEMORY_MIB_MAX,
+  });
 }
 
 export function parseBudgetMaxJobs(raw: string): ParseResult<number> {
-  return parseBoundedInteger(
-    raw,
-    WORKER_BUDGET_MAX_JOBS_MIN,
-    WORKER_BUDGET_MAX_JOBS_MAX,
-    "Max jobs must be an integer between 1 and 32.",
-  );
+  if (raw.trim().length === 0) {
+    return { ok: true, value: WORKER_BUDGET_MAX_JOBS_DEFAULT };
+  }
+  return parseBoundedInteger(raw, {
+    label: "Max jobs",
+    min: WORKER_BUDGET_MAX_JOBS_MIN,
+    max: WORKER_BUDGET_MAX_JOBS_MAX,
+  });
 }
 
 export function parseBudgetMemoryFloorMib(raw: string): ParseResult<number> {
-  return parseBoundedInteger(
-    raw,
-    WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN,
-    WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX,
-    "Memory floor (MiB) must be an integer between 256 and 16777216.",
-  );
+  if (raw.trim().length === 0) {
+    return { ok: true, value: WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT };
+  }
+  return parseBoundedInteger(raw, {
+    label: "Memory floor (MiB)",
+    min: WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN,
+    max: WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX,
+  });
 }
 
 export function parsePairingTtlSeconds(raw: string): ParseResult<number> {
@@ -601,10 +587,17 @@ export function formatWorkerBudget(
 export function formatWorkerBudgetBadges(
   worker: Pick<
     WorkerView,
-    "budgetLeasing" | "budget" | "supportsBudgetLeasing" | "headroom" | "budgetReservation"
+    | "status"
+    | "budgetLeasing"
+    | "budget"
+    | "supportsBudgetLeasing"
+    | "headroom"
+    | "budgetReservation"
   >,
 ): WorkerBudgetBadge[] {
   if (
+    worker.status === "offline" ||
+    worker.status === "revoked" ||
     !worker.budgetLeasing ||
     worker.budget === null ||
     worker.budget === undefined ||

@@ -183,6 +183,14 @@ enum BuildSeats {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildBlock {
+    ReservedFor(crate::types::JobId),
+    NoFreeSlot,
+    BelowMemoryFloor,
+    TooBig,
+}
+
 struct Seat {
     worker: crate::queries::ci_workers::Worker,
     builds: BuildSeats,
@@ -376,6 +384,20 @@ impl Seat {
                     jobs_free > 0 && above_floor && (free.fits(size) || can_run_alone)
                 },
             },
+        }
+    }
+
+    fn build_block(&self, job: &PlacementJob, size: scheduler::PlacementHeadroom) -> BuildBlock {
+        assert!(!self.has_open_room(job, crate::types::JobLeaseLane::Build, size));
+        match self.builds {
+            BuildSeats::Budget { hard_reserved: Some(job_id), .. } if job_id != job.id => {
+                BuildBlock::ReservedFor(job_id)
+            },
+            BuildSeats::Fixed { .. } | BuildSeats::Budget { jobs_free: 0, .. } => {
+                BuildBlock::NoFreeSlot
+            },
+            BuildSeats::Budget { above_floor: false, .. } => BuildBlock::BelowMemoryFloor,
+            BuildSeats::Budget { .. } => BuildBlock::TooBig,
         }
     }
 
@@ -1025,65 +1047,52 @@ impl WaitingJob<'_> {
         )
     }
 
-    fn no_room(&self, seats: &[&Seat], sizes: &JobSizes) -> String {
-        if self.lane == crate::types::JobLeaseLane::Build {
-            let mut too_big: Option<scheduler::PlacementHeadroom> = None;
-            let mut below_floor: Vec<&Seat> = Vec::new();
-            let mut reserved: Vec<(&Seat, crate::types::JobId)> = Vec::new();
-            for &seat in seats {
-                let size = seat.size(self.job, self.lane, sizes);
-                match seat.builds {
-                    BuildSeats::Budget { hard_reserved: Some(job_id), .. }
-                        if job_id != self.job.id =>
-                    {
-                        reserved.push((seat, job_id));
-                    },
-                    BuildSeats::Budget { jobs_free, above_floor: false, .. } if jobs_free > 0 => {
-                        below_floor.push(seat);
-                    },
-                    BuildSeats::Budget { free, jobs_free, above_floor: true, .. }
-                        if jobs_free > 0 && !free.fits(size) =>
-                    {
-                        if too_big.is_none() {
-                            too_big = Some(size);
-                        }
-                    },
-                    BuildSeats::Budget { .. } | BuildSeats::Fixed { .. } => {},
-                }
-            }
-            if let Some(size) = too_big {
-                return format!(
-                    "no able worker has {} GiB and {} cores free",
-                    tenths_rounded_up(size.memory_mib, 1_024),
-                    tenths_rounded_up(size.cores_millicores, 1_000),
-                );
-            }
-            if !below_floor.is_empty() {
-                return format!("paused below memory floor on {}", names(&below_floor));
-            }
-            if let Some(&(_, first_job_id)) = reserved.first() {
-                if reserved.iter().all(|&(_, job_id)| job_id == first_job_id) {
-                    let reserved_seats: Vec<&Seat> =
-                        reserved.iter().map(|&(seat, _)| seat).collect();
-                    return format!(
-                        "draining for job #{} on {}",
-                        *first_job_id,
-                        names(&reserved_seats),
-                    );
-                }
-                let details: Vec<String> = reserved
-                    .iter()
-                    .map(|&(seat, job_id)| {
-                        format!("{} draining for job #{}", seat.worker.name.as_str(), *job_id)
-                    })
-                    .collect();
-                return details.join("; ");
+    fn no_build_room(&self, seats: &[&Seat], sizes: &JobSizes) -> Option<String> {
+        let mut reserved: std::collections::BTreeMap<crate::types::JobId, Vec<&Seat>> =
+            std::collections::BTreeMap::new();
+        let mut below_floor: Vec<&Seat> = Vec::new();
+        let mut too_big: Option<scheduler::PlacementHeadroom> = None;
+        for &seat in seats {
+            let size = seat.size(self.job, self.lane, sizes);
+            match seat.build_block(self.job, size) {
+                BuildBlock::ReservedFor(job_id) => reserved.entry(job_id).or_default().push(seat),
+                BuildBlock::BelowMemoryFloor => below_floor.push(seat),
+                BuildBlock::TooBig => too_big = too_big.or(Some(size)),
+                BuildBlock::NoFreeSlot => {},
             }
         }
+        let mut reasons: Vec<String> = reserved
+            .iter()
+            .map(|(job_id, seats)| format!("draining for job #{} on {}", **job_id, names(seats)))
+            .collect();
+        if !below_floor.is_empty() {
+            reasons.push(format!("paused below memory floor on {}", names(&below_floor)));
+        }
+        if let Some(size) = too_big {
+            let able = if reasons.is_empty() { "able" } else { "other able" };
+            reasons.push(format!(
+                "no {able} worker has {} GiB and {} cores free",
+                tenths_rounded_up(size.memory_mib, 1_024),
+                tenths_rounded_up(size.cores_millicores, 1_000),
+            ));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    }
+
+    fn no_room(&self, seats: &[&Seat], sizes: &JobSizes) -> String {
+        assert_ne!(seats.len(), 0);
         let slot = match self.lane {
             crate::types::JobLeaseLane::NixEval => "evaluation",
             crate::types::JobLeaseLane::CachedBuild => "cached build",
-            crate::types::JobLeaseLane::Build | crate::types::JobLeaseLane::Batch => "build",
+            crate::types::JobLeaseLane::Build => {
+                if let Some(reason) = self.no_build_room(seats, sizes) {
+                    return reason;
+                }
+                "build"
+            },
+            crate::types::JobLeaseLane::Batch => {
+                unreachable!("no_batch_room explains why a batch job waits")
+            },
         };
         format!("no free {slot} slot on {}", names(seats))
     }
@@ -1345,6 +1354,37 @@ mod tests {
         };
         let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert!(reason.starts_with("no able worker has "), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn no_room_names_every_cause_when_workers_differ() {
+        let job = sample_job(503);
+        let roomy = scheduler::PlacementHeadroom { memory_mib: 16_384, cores_millicores: 8_000 };
+        let cramped = scheduler::PlacementHeadroom { memory_mib: 0, cores_millicores: 0 };
+        let first_reserved =
+            budget_seat(sample_worker(1, "nix-builder-01"), roomy, 2, true, Some(412));
+        let second_reserved =
+            budget_seat(sample_worker(2, "nix-builder-02"), roomy, 2, true, Some(413));
+        let below_floor = budget_seat(sample_worker(3, "mac-mini-ci"), cramped, 2, false, None);
+        let too_small = budget_seat(sample_worker(4, "homelab-2"), cramped, 2, true, None);
+        let full = budget_seat(sample_worker(5, "desktop"), roomy, 0, true, None);
+        let waiting = super::WaitingJob {
+            job: &job,
+            lane: crate::types::JobLeaseLane::Build,
+            batch_size: None,
+        };
+        let sizes = sample_sizes(&job);
+
+        let reason = waiting.no_room(&[&too_small, &first_reserved, &full], &sizes);
+        let (draining, headroom) = reason.split_once("; ").unwrap();
+        assert_eq!(draining, "draining for job #412 on nix-builder-01");
+        assert!(headroom.starts_with("no other able worker has "), "unexpected: {headroom}");
+
+        assert_eq!(
+            waiting.no_room(&[&second_reserved, &below_floor, &first_reserved, &full], &sizes),
+            "draining for job #412 on nix-builder-01; draining for job #413 on nix-builder-02; \
+             paused below memory floor on mac-mini-ci",
+        );
     }
 
     #[test]
