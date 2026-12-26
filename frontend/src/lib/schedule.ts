@@ -51,7 +51,6 @@ export const MUTATION_SHARD_COUNT_MAX = 31;
 export const MUTATION_SHARD_COUNT_DEFAULT = 7;
 export const MUTATION_SHARD_PRESETS = [1, 4, 7, 14] as const;
 export const DURATION_PRESETS_MINUTES = [60, 120, 240, 480] as const;
-export const HOUR_MARKS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] as const;
 export const CALENDAR_HOURS = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
 ] as const;
@@ -678,58 +677,58 @@ export function slotDisplayState(
 
 export interface SlotStateVisual {
   label: string;
+  tone: StatusTone;
   blockClass: string;
-  badgeClass: string;
   dotClass: string;
 }
 
 export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
   booked: {
     label: "booked",
+    tone: "warning",
     blockClass:
       "border-status-warning-border bg-status-warning-bg text-status-warning-text " +
       "hover:border-status-warning-dot/70",
-    badgeClass: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
     dotClass: "bg-status-warning-dot",
   },
   running: {
     label: "running",
+    tone: "info",
     blockClass:
       "border-status-info-border bg-status-info-bg text-status-info-text " +
       "hover:border-status-info-dot/75",
-    badgeClass: "border-status-info-border bg-status-info-bg text-status-info-text",
     dotClass: "bg-status-info-dot",
   },
   done: {
     label: "done",
+    tone: "ok",
     blockClass:
       "border-status-ok-border bg-status-ok-bg text-status-ok-text " +
       "hover:border-status-ok-dot/70",
-    badgeClass: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
     dotClass: "bg-status-ok-dot",
   },
   crashed: {
     label: "crashed",
+    tone: "error",
     blockClass:
       "border-status-error-border bg-status-error-bg text-status-error-text " +
       "hover:border-status-error-dot/75",
-    badgeClass: "border-status-error-border bg-status-error-bg text-status-error-text",
     dotClass: "bg-status-error-dot",
   },
   missed: {
     label: "missed",
+    tone: "warning",
     blockClass:
       "border-status-missed-border bg-status-missed-bg text-status-missed-text " +
       "hover:border-status-missed-dot/70",
-    badgeClass: "border-status-missed-border bg-status-missed-bg text-status-missed-text",
     dotClass: "bg-status-missed-dot",
   },
   cancelled: {
     label: "cancelled",
+    tone: "neutral",
     blockClass:
       "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text " +
       "hover:border-border-strong",
-    badgeClass: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
     dotClass: "bg-status-neutral-dot",
   },
 };
@@ -1758,7 +1757,7 @@ export function nextGridCell(
   hourIndex: number,
   key: string,
   dayCount = 7,
-  hourCount = CALENDAR_HOURS.length,
+  hourCount: number = CALENDAR_HOURS.length,
 ): GridCellCoords | null {
   if (
     !Number.isInteger(dayCount) ||

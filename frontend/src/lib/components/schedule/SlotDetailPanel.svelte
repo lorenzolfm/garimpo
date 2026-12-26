@@ -154,22 +154,9 @@
         >
           {slot.projectSlug} · {batchKindLabel(slot.kind)}
         </h2>
-        <span
-          class={[
-            "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-xs",
-            visual.badgeClass,
-          ]}
-        >
-          <span aria-hidden="true" class={["h-1.5 w-1.5 rounded-full", visual.dotClass]}></span>
-          {visual.label}
-        </span>
+        <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
         {#if slotShardLabel}
-          <span
-            class="rounded-full border border-category-border bg-category-bg px-2.5 py-0.5 font-mono
-                   text-xs text-category-text"
-          >
-            {slotShardLabel}
-          </span>
+          <StatusBadge tone="neutral" label={slotShardLabel} size="sm" live={false} />
         {/if}
         {#if slot.status === "active" && slot.hasCrashedJob}
           <StatusBadge tone="error" label="crash found" size="sm" live={false} />
@@ -432,12 +419,7 @@
               <div class="flex flex-wrap items-center gap-2">
                 <span>{job.targetName}</span>
                 {#if jobShardLabel}
-                  <span
-                    class="rounded-full border border-category-border bg-category-bg px-2 py-0.5
-                           text-[11px] text-category-text"
-                  >
-                    {jobShardLabel}
-                  </span>
+                  <StatusBadge tone="neutral" label={jobShardLabel} size="sm" live={false} />
                 {/if}
               </div>
               {#if job.exitCode !== null && job.exitCode !== 0}
