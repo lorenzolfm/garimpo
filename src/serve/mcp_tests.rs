@@ -523,18 +523,10 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
             position: None,
         })
         .collect();
-    let appended = database::within(
-        database::Budget::of(1),
-        features::job_logs::new().0.append(
-            &pool,
-            worker.id,
-            check_job.id,
-            database::types::LeaseId::try_from(1).unwrap(),
-            &chunks,
-        ),
-    )
-    .await
-    .unwrap();
+    let lease_id = database::types::LeaseId::try_from(1).unwrap();
+    let (job_logs, _) = features::job_logs::new();
+    let appended =
+        job_logs.append(&pool, worker.id, check_job.id, lease_id, &chunks).await.unwrap();
     assert!(matches!(appended, database::queries::ci_runs::AppendLogChunksOutcome::Appended(_)));
 
     let unacked_crash = database::within(

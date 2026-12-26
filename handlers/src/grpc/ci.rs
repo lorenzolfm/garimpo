@@ -2032,9 +2032,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const GET_PREPARE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
-        1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
-    );
+    const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);

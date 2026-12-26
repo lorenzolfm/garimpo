@@ -36,6 +36,13 @@ const LOSE: &str = "RETURN;";
 const FAIL: &str = "RAISE EXCEPTION 'no notification';";
 const HANG: &str = "PERFORM pg_sleep(4);";
 
+const UNTIL_OPENED: &str = "WHILE NOT pg_try_advisory_xact_lock_shared(779) LOOP
+    PERFORM pg_sleep(0.01);
+END LOOP;";
+
+const COMMITTING: &str = "SELECT count(*) FROM pg_locks JOIN pg_database ON oid = database
+    WHERE datname = current_database() AND locktype = 'advisory' AND objid = 778 AND granted";
+
 struct Wake {
     transaction: String,
     job_id: i64,
@@ -115,6 +122,40 @@ impl super::Server {
             Ok(())
         })
         .await?
+    }
+
+    async fn hold_commits(&self, by: &str) -> Result<(), tokio_postgres::Error> {
+        let sql = format!(
+            "CREATE TABLE shim.commits (at_once bigint NOT NULL);
+             CREATE FUNCTION shim.hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM pg_advisory_xact_lock_shared(778);
+               INSERT INTO shim.commits {COMMITTING};
+               {by}
+               RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON job_log_chunks
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION shim.hold_commit();"
+        );
+        self.look.batch_execute(&sql).await
+    }
+
+    async fn until_committing(&self, uploads: usize) -> Result<(), Box<dyn std::error::Error>> {
+        tokio::time::timeout(WAIT_MAX, async {
+            while self.count(COMMITTING).await? < uploads {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn commits_at_once_most(&self) -> Result<usize, Box<dyn std::error::Error>> {
+        self.count("SELECT max(at_once) FROM shim.commits").await
+    }
+
+    async fn count(&self, query: &str) -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(usize::try_from(self.look.query_one(query, &[]).await?.get::<_, i64>(0))?)
     }
 }
 
@@ -225,24 +266,43 @@ async fn many_jobs_that_upload_at_once_share_their_wake_ups()
 async fn two_uploads_at_most_are_saved_at_the_same_time() -> Result<(), Box<dyn std::error::Error>>
 {
     let mut server = start(NOTIFY, JOBS).await?;
-    server
-        .look
-        .batch_execute(
-            "CREATE TABLE shim.appends (at_once bigint NOT NULL);
-             CREATE FUNCTION shim.commit_slowly() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN
-               PERFORM pg_advisory_xact_lock_shared(778), pg_sleep(0.01);
-               INSERT INTO shim.appends
-                 SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 778;
-               RETURN NULL;
-             END $$;
-             CREATE CONSTRAINT TRIGGER commit_slowly AFTER INSERT ON job_log_chunks
-               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION shim.commit_slowly();",
-        )
-        .await?;
+    server.hold_commits("PERFORM pg_sleep(0.01);").await?;
     upload_at_once(&mut server).await?;
-    let most = server.look.query_one("SELECT max(at_once) FROM shim.appends", &[]).await?;
-    assert_eq!(usize::try_from(most.get::<_, i64>(0))?, features::job_logs::APPENDS_MAX);
+    assert_eq!(server.commits_at_once_most().await?, features::job_logs::APPENDS_MAX);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upload_that_is_cut_off_in_its_commit_keeps_its_turn_and_wakes_the_watchers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut server = start(NOTIFY, 3).await?;
+    let (first, second) = (server.lease().await?, server.lease().await?);
+    let last = server.lease().await?;
+    let mut streams = [server.follow(&first).await?, server.follow(&second).await?];
+    server.hold_commits(UNTIL_OPENED).await?;
+    server.look.batch_execute("SELECT pg_advisory_lock(779)").await?;
+
+    let mut uploads = tokio::task::JoinSet::new();
+    for lease in [&first, &second] {
+        let request = server.authorized(tokio_stream::iter(lease.chunk("a", 0, 0)));
+        let mut worker = server.worker.clone();
+        uploads.spawn(async move { worker.stream_logs(request).await });
+    }
+    server.until_committing(features::job_logs::APPENDS_MAX).await?;
+    uploads.shutdown().await;
+
+    let opened = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let committing = server.count(COMMITTING).await?;
+        server.look.batch_execute("SELECT pg_advisory_unlock(779)").await?;
+        Ok::<_, Box<dyn std::error::Error>>(committing)
+    };
+    let (stored, committing) = tokio::join!(server.store(last.chunk("b", 0, 0)), opened);
+    stored?;
+    assert_eq!(committing?, features::job_logs::APPENDS_MAX);
+    for stream in &mut streams {
+        assert_eq!(next(stream).await?.as_deref(), Some("a"));
+    }
     Ok(())
 }
 

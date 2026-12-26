@@ -1,6 +1,8 @@
+use tracing::Instrument as _;
+
 pub const APPENDS_MAX: usize = 2;
 
-pub const JOBS_MAX: usize = 1024;
+const JOBS_MAX: usize = 1024;
 
 pub const REST: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -10,11 +12,12 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 const _: () = assert!(!PAUSE.is_zero());
 const _: () = assert!(PAUSE.as_nanos() < REST.as_nanos());
+const _: () = assert!(!RETRY_AFTER.is_zero());
 
 #[must_use = "run the waker, or no stored chunk wakes a watcher"]
 pub fn new() -> (JobLogs, Waker) {
     let shared = std::sync::Arc::new(Shared {
-        appends: tokio::sync::Semaphore::new(APPENDS_MAX),
+        appends: std::sync::Arc::new(tokio::sync::Semaphore::new(APPENDS_MAX)),
         jobs: std::sync::Mutex::new(Jobs::default()),
         added: tokio::sync::Notify::new(),
     });
@@ -22,7 +25,7 @@ pub fn new() -> (JobLogs, Waker) {
 }
 
 struct Shared {
-    appends: tokio::sync::Semaphore,
+    appends: std::sync::Arc<tokio::sync::Semaphore>,
     jobs: std::sync::Mutex<Jobs>,
     added: tokio::sync::Notify,
 }
@@ -45,32 +48,27 @@ impl JobLogs {
         lease_id: database::types::LeaseId,
         chunks: &[database::queries::ci_runs::LogChunkInput],
     ) -> Result<database::queries::ci_runs::AppendLogChunksOutcome, database::Error> {
-        let turn = self.0.appends.acquire().await;
+        let turn = std::sync::Arc::clone(&self.0.appends).acquire_owned().await;
         let turn = turn.unwrap_or_else(|_| unreachable!("nothing closes the semaphore"));
-        let chunks = chunks.to_vec();
-        let appended = pool
-            .write(async move |connection| {
-                database::queries::ci_runs::append_log_chunks(
-                    connection, worker_id, job_id, lease_id, &chunks,
-                )
-                .await
-            })
-            .await;
-        drop(turn);
-        let may_have_stored = match &appended {
-            Ok(database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended)) => {
-                appended.chunks_stored > 0
-            },
-            Ok(
-                database::queries::ci_runs::AppendLogChunksOutcome::Refused(_)
-                | database::queries::ci_runs::AppendLogChunksOutcome::StaleLease,
-            ) => false,
-            Err(error) => matches!(error, database::Error::CommitUnknown(_)),
-        };
-        if may_have_stored {
-            self.wake(job_id);
-        }
-        appended
+        let (logs, pool, chunks) = (self.clone(), pool.clone(), chunks.to_vec());
+        let saved = tokio::spawn(
+            async move {
+                let append = pool.write(async move |connection| {
+                    database::queries::ci_runs::append_log_chunks(
+                        connection, worker_id, job_id, lease_id, &chunks,
+                    )
+                    .await
+                });
+                let appended = database::within(database::Budget::of(1), append).await;
+                drop(turn);
+                if may_have_stored(&appended) {
+                    logs.wake(job_id);
+                }
+                appended
+            }
+            .in_current_span(),
+        );
+        saved.await.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
     }
 
     fn wake(&self, job_id: database::types::JobId) {
@@ -83,6 +81,21 @@ impl JobLogs {
                 "{JOBS_MAX} jobs wait for a wake-up, so this one's watchers get its log later"
             ),
         }
+    }
+}
+
+fn may_have_stored(
+    appended: &Result<database::queries::ci_runs::AppendLogChunksOutcome, database::Error>,
+) -> bool {
+    match appended {
+        Ok(database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended)) => {
+            appended.chunks_stored > 0
+        },
+        Ok(
+            database::queries::ci_runs::AppendLogChunksOutcome::Refused(_)
+            | database::queries::ci_runs::AppendLogChunksOutcome::StaleLease,
+        ) => false,
+        Err(error) => matches!(error, database::Error::CommitUnknown(_)),
     }
 }
 
@@ -146,6 +159,7 @@ async fn wake(
     jobs: &[database::types::JobId],
 ) -> Result<(), database::Error> {
     assert!(!jobs.is_empty(), "a wake-up of no job");
+    assert!(jobs.len() <= JOBS_MAX, "a wake-up of {} jobs", jobs.len());
     let jobs = jobs.to_vec();
     let notified = database.write(async move |connection| {
         for job_id in &jobs {
