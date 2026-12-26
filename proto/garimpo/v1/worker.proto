@@ -10,6 +10,7 @@ service WorkerService {
   rpc Pair(PairRequest) returns (PairResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc LeaseJob(LeaseJobRequest) returns (LeaseJobResponse);
+  rpc GetPrepare(GetPrepareRequest) returns (GetPrepareResponse);
   rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
   rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
   rpc StreamLogs(stream StreamLogsRequest) returns (StreamLogsResponse);
@@ -131,8 +132,24 @@ message LeasedJobAssignment {
   optional LeasedJobSize expected_size = 15;
 }
 
+message WaitingPrepares {
+  repeated int64 job_ids = 1;
+}
+
 message LeaseJobResponse {
   optional LeasedJobAssignment assignment = 1;
+  optional WaitingPrepares prepares = 2;
+}
+
+message GetPrepareRequest {
+  int64 job_id = 1;
+}
+
+message GetPrepareResponse {
+  Job job = 1;
+  Run run = 2;
+  Project project = 3;
+  optional string clone_token = 4;
 }
 
 message RenewLeaseRequest {

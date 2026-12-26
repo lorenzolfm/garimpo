@@ -4032,6 +4032,58 @@ pub async fn deploy_waits_begun_by(
         .await
 }
 
+pub const WAITING_PREPARES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(8).unwrap();
+
+pub async fn list_waiting_prepares(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: crate::types::WorkerId,
+) -> Result<Vec<crate::types::JobId>, crate::Error> {
+    let deployer: Option<WorkerLeaseEligibilityRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::id.eq(worker_id))
+        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
+        .filter(crate::schema::workers::paused.eq(false))
+        .filter(crate::schema::workers::accepting_work.eq(true))
+        .filter(crate::schema::workers::labels.contains(vec![Some(crate::types::ci::DEPLOY_LABEL)]))
+        .select(WorkerLeaseEligibilityRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(deployer) = deployer else {
+        return Ok(Vec::new());
+    };
+    crate::schema::runs::table
+        .inner_join(
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::projects::id.eq(crate::schema::runs::project_id)),
+        )
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+        .filter(crate::schema::jobs::required_arch.eq(deployer.arch))
+        .filter(crate::schema::jobs::required_labels.is_contained_by(&deployer.labels))
+        .filter(crate::schema::jobs::spec_json.retrieve_as_text("prepare").eq("true"))
+        .filter(declares_secrets())
+        .filter(run_may_receive_secrets())
+        .filter(crate::schema::projects::enabled.eq(true))
+        .filter(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Push))
+        .filter(crate::schema::runs::ref_name.eq(crate::queries::sql_functions::branch_ref_name(
+            "refs/heads/",
+            crate::schema::projects::default_branch,
+        )))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
+        .filter(crate::queries::sql_functions::worker_accepts_commit(
+            deployer.code_rule,
+            deployer.code_projects.as_ref(),
+            crate::schema::runs::project_id,
+            crate::schema::runs::head_sha,
+        ))
+        .filter(crate::queries::sql_functions::ready_successor(crate::schema::jobs::id).is_null())
+        .select(crate::schema::jobs::id)
+        .order((crate::schema::runs::id.asc(), crate::schema::jobs::id.asc()))
+        .load_up_to(connection, WAITING_PREPARES_MAX)
+        .await
+}
+
 const FUZZ_LEASE_OVERHEAD_SECONDS: u32 = scheduler::DEFAULT_FUZZ_OVERHEAD_SECONDS;
 
 fn fuzz_lease_grace_period() -> scheduler::GracePeriod {
@@ -8752,8 +8804,12 @@ impl NewJobSpec {
                 return false;
             }
         }
-        if let Some(opt_in) = spec.get("skip_if_newer_ready") {
-            if !opt_in.is_boolean() {
+        let opt_ins: Vec<&serde_json::Value> = ["skip_if_newer_ready", "prepare"]
+            .into_iter()
+            .filter_map(|opt_in| spec.get(opt_in))
+            .collect();
+        if !opt_ins.is_empty() {
+            if !opt_ins.into_iter().all(serde_json::Value::is_boolean) {
                 return false;
             }
             let Some(secrets) = spec.get("secrets").and_then(serde_json::Value::as_array) else {

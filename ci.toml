@@ -60,7 +60,8 @@ command = [
 
 [[steps]]
 name = "deploy"
-env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }
+env.GARIMPO_SKIP_IF_NEWER_READY = "true"
+env.GARIMPO_PREPARE = "nix build --no-update-lock-file --no-link --print-build-logs .#deploy"
 when.event = ["push"]
 when.branch = ["main"]
 arch = "x86_64-linux"

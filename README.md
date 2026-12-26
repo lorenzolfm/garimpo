@@ -229,6 +229,11 @@ only such steps. Until one is free, the step stays queued and the run says that 
 deploy worker. Asking for the label `deploy` in `ci.toml` doesn't get a job onto that worker.
 [Steps with secrets](docs/worker.md#steps-with-secrets) explains how to run one.
 
+If a deploy spends most of its time building, let that worker build while the checks run. Add
+`env = { GARIMPO_PREPARE = "nix build --no-link .#deploy" }` to the step. The command gets no
+secrets, and the step still waits for its needs. See
+[how it works](docs/worker.md#prepare-a-deploy-while-the-checks-run).
+
 A step with secrets that runs on a push to the default branch counts as a deploy, and it must need
 every other job of that run: the flake checks, the `extra_outputs` and the steps. Otherwise a check
 that somebody adds later wouldn't hold back the deploy. If a job must not hold it back, say why:
@@ -484,6 +489,7 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Loops](docs/design/009-loops.md) — standing questions about a project: an agent suggests changes with evidence and options, and a person starts each one from the inbox.
 - [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
 - [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
+- [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
 - [Merge queue](docs/design/013-merge-queue.md) — a proposal, not built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
 - [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
 - [Integrations](docs/integrations.md) — what an agent may read about a project: its database, GitHub repository and website, with saved queries, budgets, masking and a log, and what you must provide for each.

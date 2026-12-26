@@ -469,7 +469,9 @@ release or worker restart:
 
 - CLI: `garimpo admin worker update --machine <name> --fixed-slots` (preserves saved budget so
   `--budget` can re-enable it; `--clear-budget` removes it).
-- Web UI: `/machines` "Fixed slots" button calls `ControlService.UpdateWorker(budget_leasing=false)`.
+- Web UI: on `/machines`, **Edit** switches between **Fixed slots** and **Budget leasing** and sets
+  the budget. **Clear saved budget** removes it and goes back to fixed slots. An owner's workstation
+  only gets the switch.
 - The server switches the worker's next `LeaseJob` to fixed-slot mode immediately and advertises
   the new `build_concurrency_limit` in `HeartbeatResponse` so the worker adjusts its active build
   poller permits within one 10-second heartbeat without interrupting in-flight jobs.
@@ -586,6 +588,7 @@ lease order, aging, and budget reservations.
   job slots`, `tie with desktop at 7.0 job slots, kept by the fallback worker`, or
   `offered to desktop, which did not take it within 15 s`.
 - Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
+  `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
   `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or
   `offered to desktop for up to 15 s`.
 - Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as

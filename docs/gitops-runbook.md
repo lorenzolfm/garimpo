@@ -509,6 +509,11 @@ build parallelism. So a deploy takes as long as what the push changed takes to b
 | `Cargo.toml` or `Cargo.lock` | The dependencies too, before the three binaries |
 | Only docs, `ci.toml` or workflows | The four image archives |
 
+The deploy worker builds most of this [while the checks run](design/012-prepare-commands.md): the
+step's `GARIMPO_PREPARE` in `ci.toml` builds `.#deploy`, whose closure has the four images and the
+public packages. It pushes and publishes nothing. The step's log starts with how that went. If it
+failed or was stopped, the step builds the rest itself.
+
 The image archives change with each commit, because each image names its commit in a label and in
 its environment. The binaries don't: the server reads its commit from `GARIMPO_COMMIT` when it
 starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit

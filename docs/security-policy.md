@@ -48,6 +48,7 @@ flowchart TD
 | `generate-jitconfig` queued-job race on a shared repo label | An untrusted queued job steals a JIT runner spawned for a concurrent trusted job | Layer 1 (blocks untrusted runs from queuing), Layer 3 (pre-spawn check refuses/cancels when untrusted queued runs exist) |
 | Secret theft in CI | GitHub or cluster compromise | No PAT, App key or service account token |
 | A pull request's step reads a deploy's secrets, or taints the Nix store it builds from | Deploy credential theft | [Only a deploy worker gets secrets](#project-secrets) |
+| A pushed commit runs code on the deploy worker before its checks pass | Theft of the deploy worker's credential | [Prepare commands](#prepare-commands) get no secrets and only run for the default branch. Protect that branch |
 | Runner lateral movement | Internal service access | [Layer 4 egress rules][runner-egress] |
 | Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
 | Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads), [separate machine builds](#builds-from-registered-machines) |
@@ -66,7 +67,8 @@ Who may receive a project secret, and where, is the server's decision:
 - The step lists the secret in `ci.toml`. A step whose run may not receive every secret it lists
   fails without reaching a worker.
 - The worker has the label `deploy`. It gets no other job, whatever labels the job asks for, so no
-  code from a pull request reaches its Nix store. The worker checks this again for each lease.
+  code from a pull request reaches its Nix store. The worker checks this again for each lease, and
+  for each [prepare command](#prepare-commands).
 - A deploy can't upload to a Garimpo cache, and reads only its flake inputs from one. The server
   sends just content-addressed paths without references, and the deploy worker accepts one only if it
   has the hash in the commit's `flake.lock`. See
@@ -74,6 +76,32 @@ Who may receive a project secret, and where, is the server's decision:
 
 Anyone who can push to a matching branch or tag can use its secrets, so protect those refs. See
 [how to run a deploy worker](worker.md#steps-with-secrets).
+
+### Prepare commands
+
+A step with secrets can name a [prepare command](design/012-prepare-commands.md), which the deploy
+worker runs **before the run's checks have passed**. This doesn't change whose code the deploy
+worker runs, but it changes when:
+
+- **Whose code:** only a push to the project's default branch whose run may receive every secret of
+  the step. The server checks this when it lists the command and when it hands it out, and the
+  worker checks the event, the branch and the step again. A pull request never qualifies, and
+  neither does a tag, another branch, or a manual or scheduled run.
+- **What it gets:** the step's `env` and a checkout of the commit. The server's answer has no field
+  for secrets, and the worker resolves none. As for every job, only the worker's own `git fetch`
+  uses the clone token. The command reads no Garimpo cache and can't upload to one.
+- **What it can leave behind:** only what a step with secrets could. It runs alone, in its own
+  scratch and cache directories. The worker kills its processes and deletes those directories before
+  it fetches anything for a deploy. Builds stay in the deploy worker's Nix store, where each path is
+  named after the inputs that produced it.
+
+The deploy still waits for every check, and only then receives its secrets. What a project gives up:
+code that fails the checks no longer stays off the deploy worker. It finds no secret there, but it
+can do what [any step on that worker can](worker.md#isolation-between-steps): read the worker's
+`credential` file and lease steps with it. So the people who can push to the default branch must be
+people who may deploy. That was already true, because they can also change the checks. If a
+project's checks are what keeps a careless or stolen push from deploying, leave `GARIMPO_PREPARE`
+out.
 
 ### Garimpo cache uploads
 
