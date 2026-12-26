@@ -44,7 +44,7 @@ const _: () = assert!(RUN_UPLOAD_TRACKER_CAPACITY_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NarReadMode {
-    Get,
+    Get { offset: u64 },
     Head,
 }
 
@@ -58,6 +58,7 @@ pub enum NarBody {
 
 pub struct OpenedNar {
     pub size_bytes: u64,
+    pub offset: u64,
     pub body: NarBody,
 }
 
@@ -517,6 +518,7 @@ pub enum NarinfoOutcome {
 #[must_use]
 pub enum NarDownloadOutcome {
     Found(OpenedNar),
+    RangeNotSatisfiable { size_bytes: u64 },
     NotFound,
 }
 
@@ -1012,7 +1014,7 @@ pub async fn open_cached_nar(
                 &query_hash,
             )
             .await?;
-            if mode == NarReadMode::Get
+            if matches!(mode, NarReadMode::Get { .. })
                 && let Some(nar) = &found
             {
                 database::queries::nix_cache::touch_nar(connection, nar.id).await?;
@@ -1039,6 +1041,11 @@ pub(crate) async fn open_found_nar(
             size_bytes: expected_size,
             max_bytes: nix_cache_core::CACHE_NAR_BYTES_MAX,
         }));
+    }
+    if let NarReadMode::Get { offset } = mode
+        && offset >= expected_size
+    {
+        return Ok(NarDownloadOutcome::RangeNotSatisfiable { size_bytes: expected_size });
     }
     let opened = reader
         .open_nar(&nar.nar_sha256, expected_size, nix_cache_core::CACHE_NAR_BYTES_MAX, mode)
@@ -1218,12 +1225,14 @@ pub async fn open_flake_input_for_deploy(
     };
     let nar_size = u64::try_from(*nar.nar_size)
         .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
-    match open_found_nar(reader, store_guard, Some(nar), NarReadMode::Get).await? {
+    match open_found_nar(reader, store_guard, Some(nar), NarReadMode::Get { offset: 0 }).await? {
         NarDownloadOutcome::Found(OpenedNar {
             size_bytes,
             body: NarBody::Stream { chunks, guard },
+            ..
         }) => Ok(FlakeInputOutcome::Found { nar_size, file_size: size_bytes, chunks, guard }),
         NarDownloadOutcome::Found(OpenedNar { body: NarBody::Empty, .. })
+        | NarDownloadOutcome::RangeNotSatisfiable { .. }
         | NarDownloadOutcome::NotFound => Ok(FlakeInputOutcome::NotFound),
     }
 }

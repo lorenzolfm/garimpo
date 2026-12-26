@@ -6,6 +6,7 @@ const CONTENT_TYPE_NARINFO: &str = "text/x-nix-narinfo";
 const CONTENT_TYPE_NAR: &str = "application/x-nix-nar";
 const CONTENT_TYPE_TEXT: &str = "text/plain; charset=utf-8";
 const NOT_FOUND_BODY: &str = "not found\n";
+const RANGE_NOT_SATISFIABLE_BODY: &str = "range not satisfiable\n";
 
 #[derive(Clone)]
 pub struct CacheState {
@@ -126,11 +127,26 @@ fn parse_nar_file(file: &str) -> Option<database::types::Sha256Digest> {
     database::types::nix_cache::decode_nixbase32_sha256(file.strip_suffix(".nar.zst")?).ok()
 }
 
-fn read_mode(method: &axum::http::Method) -> features::nix_cache::NarReadMode {
+fn resume_offset(headers: &axum::http::HeaderMap) -> Option<u64> {
+    if headers.contains_key(axum::http::header::IF_RANGE) {
+        return None;
+    }
+    let range = headers.get(axum::http::header::RANGE)?.to_str().ok()?;
+    let first = range.strip_prefix("bytes=")?.strip_suffix('-')?;
+    if !first.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    first.parse().ok()
+}
+
+fn read_mode(
+    method: &axum::http::Method,
+    headers: &axum::http::HeaderMap,
+) -> features::nix_cache::NarReadMode {
     if method == axum::http::Method::HEAD {
         features::nix_cache::NarReadMode::Head
     } else {
-        features::nix_cache::NarReadMode::Get
+        features::nix_cache::NarReadMode::Get { offset: resume_offset(headers).unwrap_or(0) }
     }
 }
 
@@ -153,28 +169,50 @@ fn narinfo_response(outcome: features::nix_cache::NarinfoOutcome) -> axum::respo
 }
 
 fn nar_response(outcome: features::nix_cache::NarDownloadOutcome) -> axum::response::Response {
-    let features::nix_cache::NarDownloadOutcome::Found(opened) = outcome else {
-        return not_found_response();
+    let opened = match outcome {
+        features::nix_cache::NarDownloadOutcome::Found(opened) => opened,
+        features::nix_cache::NarDownloadOutcome::RangeNotSatisfiable { size_bytes } => {
+            return range_not_satisfiable_response(size_bytes);
+        },
+        features::nix_cache::NarDownloadOutcome::NotFound => return not_found_response(),
     };
-    let length = axum::http::HeaderValue::from(opened.size_bytes);
+    let (size_bytes, offset) = (opened.size_bytes, opened.offset);
+    assert!(offset < size_bytes);
     let body = match opened.body {
         features::nix_cache::NarBody::Empty => axum::body::Body::empty(),
         features::nix_cache::NarBody::Stream { chunks, guard } => {
             axum::body::Body::from_stream(NarChunkStream { chunks, _guard: guard })
         },
     };
-    let mut response = (axum::http::StatusCode::OK, body).into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static(CONTENT_TYPE_NAR),
-    );
-    headers.insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-cache"),
-    );
-    headers.insert(axum::http::header::CONTENT_LENGTH, length);
-    response
+    let headers = [
+        (axum::http::header::CONTENT_TYPE, CONTENT_TYPE_NAR.to_owned()),
+        (axum::http::header::CACHE_CONTROL, "no-cache".to_owned()),
+        (axum::http::header::ACCEPT_RANGES, "bytes".to_owned()),
+        (axum::http::header::CONTENT_LENGTH, (size_bytes - offset).to_string()),
+    ];
+    if offset == 0 {
+        return (axum::http::StatusCode::OK, headers, body).into_response();
+    }
+    let range = format!("bytes {offset}-{}/{size_bytes}", size_bytes - 1);
+    (
+        axum::http::StatusCode::PARTIAL_CONTENT,
+        headers,
+        [(axum::http::header::CONTENT_RANGE, range)],
+        body,
+    )
+        .into_response()
+}
+
+fn range_not_satisfiable_response(size_bytes: u64) -> axum::response::Response {
+    (
+        axum::http::StatusCode::RANGE_NOT_SATISFIABLE,
+        [
+            (axum::http::header::CONTENT_TYPE, CONTENT_TYPE_TEXT.to_owned()),
+            (axum::http::header::CONTENT_RANGE, format!("bytes */{size_bytes}")),
+        ],
+        RANGE_NOT_SATISFIABLE_BODY,
+    )
+        .into_response()
 }
 
 async fn handle_machine_cache_info(
@@ -210,6 +248,7 @@ async fn handle_machine_narinfo(
 
 async fn handle_machine_nar(
     method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     axum::extract::State(state): axum::extract::State<CacheState>,
     axum::extract::Path((cache, machine, file)): axum::extract::Path<(String, String, String)>,
 ) -> axum::response::Response {
@@ -224,7 +263,7 @@ async fn handle_machine_nar(
         &cache,
         &machine,
         &nar_sha256,
-        read_mode(&method),
+        read_mode(&method, &headers),
     ))
     .await
     .map_or_else(std::convert::identity, nar_response)
@@ -280,6 +319,7 @@ impl tonic::codegen::tokio_stream::Stream for NarChunkStream {
 
 async fn handle_nar(
     method: axum::http::Method,
+    headers: axum::http::HeaderMap,
     axum::extract::State(state): axum::extract::State<CacheState>,
     axum::extract::Path((raw_name, raw_file)): axum::extract::Path<(String, String)>,
 ) -> axum::response::Response {
@@ -294,7 +334,7 @@ async fn handle_nar(
         state.nar_reader.as_ref(),
         &cache_name,
         &nar_sha256,
-        read_mode(&method),
+        read_mode(&method, &headers),
     ))
     .await
     .map_or_else(std::convert::identity, nar_response)

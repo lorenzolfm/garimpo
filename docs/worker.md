@@ -97,6 +97,9 @@ fails for a path that refers to an upstream one.
 
 Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
 
+If the connection drops partway through a download, Nix continues from where it stopped.
+Its `download-attempts` setting limits how many times it tries.
+
 ### Upstream caches
 
 Workers don't upload a path that an upstream cache already signs. By default, the only
