@@ -69,47 +69,46 @@ nix flake check
 Each flake check and each extra step in `ci.toml` maps to a local command (replace `<sys>`
 with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 
-- `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
+- `lint`: everything that only reads the source and takes seconds, in one job, because each job
+  waits for a slot of its own. The parts run side by side, and the report names each that failed.
+  Build one alone with its name, for example `nix build .#checks.<sys>.lint.fmtNix`:
+  - `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
+  - `deployScript` (x86_64 Linux): `nix/deploy.sh` and `nix/publish-batch-images.sh` against a fake
+    homelab, registry and `image_deploy.py`, each with the secrets `ci.toml` gives it, and
+    `scripts/evaluate-first.sh` against a fake `nix`
+  - `devLint`: `dev lint --without-base` (every rule of `dev lint` that needs no base commit)
+  - `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`)
+  - `fmtProto`: `dev fmt --check` (`buf format --diff --exit-code`)
+  - `fmtRust`: `dev fmt --check` (`cargo fmt --all --check`)
+  - `formatter`, `installGitHooks` and `preCommitHook`: `shellcheck` on the `garimpo-fmt` wrapper,
+    the git hook installer and the `pre-commit` hook
+  - `lineWidth`: `dev fmt --check` (100-char UTF-8 line width on tracked files)
+  - `selectExpressionsAreOneValue`: forbids tuple `select_expression = (...)` in `.rs`
+  - `shellcheck`: `dev lint` (`shellcheck` on `scripts/*.sh`)
+  - `vulnixWhitelist`: `vulnix.toml` schema and 6-month expiry
+  - `weeklyScript`: `scripts/weekly.sh` with fake `dev` and `nix`: which runs it skips, its retries,
+    and the seed and command it reports
 - `clippy`, `clippyFuzz` and `clippyIsolated`: `dev clippy` runs all three (the workspace, the fuzz
   targets, and each library crate on its own, with `-D warnings`)
-- `fmtRust`: `dev fmt --check` (`cargo fmt --all -- --check`)
-- `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`)
-- `fmtProto`: `dev fmt --check` (`buf format --diff --exit-code`)
-- `lineWidth`: `dev fmt --check` (100-char UTF-8 line width on tracked files)
 - `migrations`: `nix build .#checks.<sys>.migrations` (up/down symmetry, `dev schema`,
   SQL rules)
-- `shellcheck`: `dev lint` (`shellcheck` on `scripts/*.sh`)
 - `shared-ci-*`: `nix flake check` (all six `prototypes/shared-ci` flake checks)
 - `webCheck`: `npm --prefix frontend run check`, `npm --prefix frontend run format:check`,
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
 - `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker and analyst deploy
   change detection and transitive crate coverage)
-- `deployScript` (x86_64 Linux): `nix build .#checks.<sys>.deployScript` (`nix/deploy.sh` and
-  `nix/publish-batch-images.sh` against a fake homelab, registry and `image_deploy.py`, each with
-  the secrets `ci.toml` gives it, and `scripts/evaluate-first.sh` against a fake `nix`)
-- `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
-  (forbids tuple `select_expression = (...)` in `.rs`)
 - `sentinelProbes`: `nix build .#checks.<sys>.sentinelProbes` (each metric probe of
   `examples/sentinel-homelab.toml` gives the answers that `sentinel/tests/probes.toml` expects, in
   `promtool` and `logcli`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
   compiled without the `testing` feature)
-- `vulnixWhitelist`: `nix build .#checks.<sys>.vulnixWhitelist` (`vulnix.toml` schema and
-  6-month expiry)
-- `weeklyScript`: `nix build .#checks.<sys>.weeklyScript` (`scripts/weekly.sh` with fake `dev` and
-  `nix`: which runs it skips, its retries, and the seed and command it reports)
 - `runnerEntrypoint`: `nix build .#checks.<sys>.runnerEntrypoint` (`garimpo-job-run`
   entrypoint validation)
 - `test`: `dev test` (`cargo nextest` on ephemeral Postgres, then doctests)
 - `testPostgres`: `nix build .#checks.<sys>.testPostgres` (`nix/test-postgres.nix`
   harness self-test)
-- `devShell`: `nix build .#checks.<sys>.devShell` (`devShells.default` input derivation)
-- `formatter`: `nix build .#checks.<sys>.formatter` (`garimpo-fmt` wrapper and
-  `shellcheck`)
-- `installGitHooks`: `nix build .#checks.<sys>.installGitHooks` (git hook installer and
-  `shellcheck`)
-- `preCommitHook`: `nix build .#checks.<sys>.preCommitHook` (`pre-commit` hook and
-  `shellcheck`)
+- `devShell`: `nix build .#checks.<sys>.devShell` (`devShells.default` input derivation, with `dev`
+  and the git hooks)
 - `darwinModule`: `nix build .#checks.<sys>.darwinModule` (`darwinModules.garimpo-worker`
   assertions and gate tests)
 - `nixosModule` (Linux): `nix build .#checks.<sys>.nixosModule`
@@ -139,18 +138,17 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev npm-audit`: `dev npm-audit` (npm advisories for `frontend/package-lock.json`)
-- CI `jobs-ignore-commit`: `nix build .#lib.jobsIgnoreCommit.<sys>` (no job but the ones that read
-  text changes in another commit that changes only files that no job reads, and no Rust derivation
-  changes without `frontend/`). It is a step and not a flake check because it evaluates the flake
-  from a second tree that it writes to the store, which `nix flake check --no-build` can't do
+- CI `jobs-ignore-commit`: `nix build .#lib.jobsIgnoreCommit.<sys>` (no job, and no part of `lint`
+  or `server`, but `devLint` and `lineWidth` changes in another commit that changes only files that
+  no job reads, and no Rust derivation changes without `frontend/`). It is a step and not a flake
+  check because it evaluates the flake from a second tree that it writes to the store, which
+  `nix flake check --no-build` can't do
 - CI `filters`: `scripts/filters.sh` builds what is too slow for every run, so only pull requests
   that change how the checks are built, nightly runs and manual runs have it. It runs on the desktop
   (the label `big`), because garimpo doesn't count the memory of what a step builds:
   - `.#lib.jobsIgnoreCommit.<sys>.vmTests.{quickstart,worker}`: the same comparison for the VM tests
   - `.#lib.oneJobPerBuild.<sys>`: no two jobs compile the same derivation of the repository's code
   - `.#lib.filters.<sys>.<check>-without-<part>`: a check fails without each part of its files
-- `lint` and `lintFrontend` together run `dev lint --without-base`. Repository-wide rules
-  also check frontend files separately so web edits leave the Rust lint cached.
 - The `lint-base` step runs only the protocol and migration comparisons, with
   `dev lint --compare-only "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's
   target or the previous tip on a push. Without a base, the step exits successfully.
@@ -174,7 +172,7 @@ when somebody starts `ci.yml` by hand. No workflow may use a self-hosted runner.
 A pull request builds only the checks whose files it changes, because Nix has the others from an
 earlier run. `nix/files.nix` lists the files of each check, program and image, in named parts.
 
-- Add a new file to each list whose check reads it, or to `unread` if only `lint` and `lineWidth`
+- Add a new file to each list whose check reads it, or to `unread` if only `devLint` and `lineWidth`
   do. The evaluation stops at a file that no list has, and at a `.rs` file outside a crate's `src/`,
   `tests/` or `fuzz/fuzz_targets/`.
 - A check must fail when a part of its files is missing. If it passes with less, a mistake in the
@@ -190,6 +188,20 @@ earlier run. `nix/files.nix` lists the files of each check, program and image, i
 - Two jobs may not compile the same derivation of the repository's code, except `ciWorker`, which
   the VM tests of the worker share with `server`: moving them into `server` would run them on every
   pull request. Jobs do share the builds of the dependencies, which rarely change.
+
+### Checks that belong in `lint`
+
+Every change builds `lint`, because `devLint` and `lineWidth` read almost the whole tree. Add a
+check that only reads the source and takes seconds to its `checks` in `flake.nix`, not as a job of
+its own. Give it `tools` and `text`, and `src` or `env` if it needs them. `nix/lint.nix` runs each
+in its own process group, with its own `HOME` and only its `tools` in `PATH`.
+
+- Keep out a check that compiles, starts Postgres or depends on timing, as `runnerEntrypoint` does.
+  The checks beside it could make it fail.
+- Report a mistake when the check runs, not in an `assert` or in the build of a tool. Those stop the
+  whole `lint`, and nobody sees what the other checks found.
+- `dev lint` runs its rules with the same `nix/side-by-side.nix`. Its last line must start with
+  `dev lint: `, because `features/src/failures.rs` finds the cause of a failed job with it.
 
 ### Checks that a pull request can skip
 
@@ -248,7 +260,7 @@ is broken.
   upload. garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix`
   also rejects unknown names and covers `publish-batch-images`, which never runs on a push. In the
   `server` check, `deploy` references all four service images and `serviceClosures` references the
-  service binaries and web app. `formatter` references `dev`. The entrypoint check writes an empty
+  service binaries and web app. `devShell` references `dev`. The entrypoint check writes an empty
   file, so `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by
   derivation path and rejects duplicate jobs when evaluating `server`, `deploy` or
   `publishBatchImages`. Every run evaluates `server`, so every run checks coverage. Listing checks

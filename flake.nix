@@ -592,84 +592,67 @@
             fi
           '';
 
-          fmtRust = craneLib.cargoFmt {
-            inherit (common) pname version;
+          fmtRust = {
+            tools = [
+              toolchain
+              pkgs.coreutils
+              pkgs.diffutils
+            ];
             src = sources.fmtRust;
-            preBuild = seesEveryTest;
-            cargoExtraArgs = "--all";
-            doInstallCargoArtifacts = false;
+            text = ''
+              ${seesEveryTest}
+              cargo fmt --all --check
+            '';
           };
 
-          fmtNix =
-            pkgs.runCommand "garimpo-fmt-nix"
-              {
-                nativeBuildInputs = [ pkgs.nixfmt ];
-                src = sources.fmtNix;
-              }
-              ''
-                cd "$src"
-                ${failsWithout "*.nix"}
-                find . -name '*.nix' -exec nixfmt --check {} +
-                touch "$out"
-              '';
+          fmtNix = {
+            tools = [
+              pkgs.findutils
+              pkgs.nixfmt
+            ];
+            src = sources.fmtNix;
+            text = ''
+              ${failsWithout "*.nix"}
+              find . -name '*.nix' -exec nixfmt --check {} +
+            '';
+          };
 
-          shellcheck =
-            pkgs.runCommand "garimpo-shellcheck"
-              {
-                nativeBuildInputs = [
-                  pkgs.findutils
-                  pkgs.shellcheck
-                ];
-                src = sources.shellcheck;
-              }
-              ''
-                set -euo pipefail
-                mapfile -d "" sh_files < <(find "$src" -type f -name '*.sh' -print0)
-                wait "$!"
-                if [ "''${#sh_files[@]}" -eq 0 ]; then
-                  echo "shellcheck: no .sh files found under scripts/" >&2
-                  exit 1
-                fi
-                shellcheck -- "''${sh_files[@]}"
-                touch "$out"
-              '';
+          shellcheck = {
+            tools = [
+              pkgs.findutils
+              pkgs.shellcheck
+            ];
+            src = sources.shellcheck;
+            text = ''
+              ${failsWithout "*.sh"}
+              find . -type f -name '*.sh' -exec shellcheck -- {} +
+            '';
+          };
 
-          actionlint =
-            pkgs.runCommand "garimpo-actionlint"
-              {
-                nativeBuildInputs = [
-                  pkgs.actionlint
-                  pkgs.findutils
-                ];
-                src = sources.actionlint;
-              }
-              ''
-                set -euo pipefail
-                cd "$src"
-                mapfile -d "" workflow_files < <(
-                  find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
-                )
-                wait "$!"
-                if [ "''${#workflow_files[@]}" -eq 0 ]; then
-                  echo "actionlint: no workflow files found under .github/workflows/" >&2
-                  exit 1
-                fi
-                actionlint -- "''${workflow_files[@]}"
-                touch "$out"
-              '';
+          actionlint = {
+            tools = [
+              pkgs.actionlint
+              pkgs.findutils
+            ];
+            src = sources.actionlint;
+            text = ''
+              mapfile -d "" workflow_files < <(
+                find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+              )
+              wait "$!"
+              if [ "''${#workflow_files[@]}" -eq 0 ]; then
+                echo "there is no workflow under .github/workflows/ to check" >&2
+                exit 1
+              fi
+              actionlint -- "''${workflow_files[@]}"
+            '';
+          };
 
-          fmtProto =
-            pkgs.runCommand "garimpo-fmt-proto"
-              {
-                nativeBuildInputs = [ pkgs.buf ];
-                src = sources.fmtProto;
-              }
-              ''
-                cd "$src"
-                export BUF_CACHE_DIR="$NIX_BUILD_TOP/buf"
-                buf format --diff --exit-code
-                touch "$out"
-              '';
+          fmtProto = {
+            tools = [ pkgs.buf ];
+            src = sources.fmtProto;
+            text = "buf format --diff --exit-code";
+          };
 
           rustfmtConfig = builtins.fromTOML (builtins.readFile ./rustfmt.toml);
           width = rustfmtConfig.max_width;
@@ -777,21 +760,52 @@
 
           lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
 
-          lineWidthCheck =
-            pkgs.runCommand "garimpo-line-width"
-              {
-                nativeBuildInputs = [
-                  lineWidth
-                  pkgs.findutils
-                ];
-                src = sources.lineWidth;
-              }
-              ''
-                cd "$src"
-                ${failsWithout "*"}
-                find . -type f -print0 | xargs --null line-width
-                touch "$out"
+          lineWidthCheck = {
+            tools = [
+              lineWidth
+              pkgs.findutils
+            ];
+            src = sources.lineWidth;
+            text = ''
+              ${failsWithout "*"}
+              find . -type f -print0 | xargs --null line-width
+            '';
+          };
+
+          devLint =
+            let
+              record = import ./nix/dev/commands/lint.nix { inherit pkgs; };
+            in
+            {
+              inherit (record) tools;
+              src = sources.devLint;
+              text = ''
+                cp --recursive . "$HOME/repository"
+                chmod --recursive u+w "$HOME/repository"
+                cd "$HOME/repository"
+                git init --quiet
+                git add --force .
+                set -- --without-base
+                ${record.text}
               '';
+            };
+
+          shellProgram =
+            program:
+            let
+              text = builtins.unsafeDiscardStringContext program.text;
+            in
+            {
+              tools = [
+                pkgs.bash
+                pkgs.shellcheck
+              ];
+              text = ''
+                program=${pkgs.writeText program.name text}
+                bash -n -O extglob "$program"
+                shellcheck "$program"
+              '';
+            };
 
           vulnixWhitelist =
             let
@@ -817,54 +831,57 @@
                 && builtins.match "[0-9]{4}-[0-9]{2}-[0-9]{2}" entry.until != null;
               wrong = lib.filterAttrs (_: entry: !right entry) entries;
             in
-            assert lib.assertMsg (wrong == { }) (
-              "vulnix.toml: these need CVE ids in cve, a YYYY-MM-DD in until and lines in comment, "
-              + "and nothing else: "
-              + toString (builtins.attrNames wrong)
-            );
-            pkgs.runCommand "garimpo-vulnix-whitelist" { } ''
-              latest=$(date --utc --date 'today + 6 months' +%F)
-              check_until() {
-                if [ "$(date --utc --date "$2" +%F 2>/dev/null)" != "$2" ]; then
-                  echo "vulnix.toml: $1's until, $2, is no day of the calendar" >&2
-                  exit 1
-                fi
-                if [[ "$2" > "$latest" ]]; then
-                  echo "vulnix.toml: $1's until, $2, is past $latest, 6 months from today" >&2
-                  exit 1
-                fi
-              }
-              ${lib.concatStrings (
-                lib.mapAttrsToList (name: entry: ''
-                  check_until ${lib.escapeShellArg name} ${lib.escapeShellArg entry.until}
-                '') entries
-              )}
-              touch "$out"
-            '';
-
-          selectExpressionsAreOneValue =
-            pkgs.runCommand "garimpo-select-expressions"
-              {
-                nativeBuildInputs = [ pkgs.gnugrep ];
-                src = sources.selectExpressionsAreOneValue;
-              }
-              ''
-                cd "$src"
-                ${failsWithout "*.rs"}
-                status=0
-                found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
-                  'select_expression\s*=\s*\(' .)" || status=$?
-                case "$status" in
-                  0)
-                    printf '%s\n' "$found" >&2
-                    echo "a select_expression is one value: give each column a field of its own" >&2
+            {
+              tools = [ pkgs.coreutils ];
+              text =
+                if wrong != { } then
+                  ''
+                    echo "vulnix.toml: these need CVE ids in cve, a YYYY-MM-DD in until and" \
+                      "lines in comment, and nothing else:" \
+                      ${lib.escapeShellArg (toString (builtins.attrNames wrong))} >&2
                     exit 1
-                    ;;
-                  1) ;;
-                  *) exit "$status" ;;
-                esac
-                touch "$out"
-              '';
+                  ''
+                else
+                  ''
+                    latest="$(date --utc --date 'today + 6 months' +%F)"
+                    ${lib.toShellVar "untils" (lib.mapAttrs (_: entry: entry.until) entries)}
+                    for name in "''${!untils[@]}"; do
+                      until="''${untils[$name]}"
+                      if [ "$(date --utc --date "$until" +%F 2>/dev/null)" != "$until" ]; then
+                        echo "vulnix.toml: $name's until, $until, is no day of the calendar" >&2
+                        exit 1
+                      fi
+                      if [[ "$until" > "$latest" ]]; then
+                        echo "vulnix.toml: $name's until, $until, is past $latest," \
+                          "6 months from today" >&2
+                        exit 1
+                      fi
+                    done
+                  '';
+            };
+
+          selectExpressionsAreOneValue = {
+            tools = [
+              pkgs.findutils
+              pkgs.gnugrep
+            ];
+            src = sources.selectExpressionsAreOneValue;
+            text = ''
+              ${failsWithout "*.rs"}
+              status=0
+              found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
+                'select_expression\s*=\s*\(' .)" || status=$?
+              case "$status" in
+                0)
+                  printf '%s\n' "$found" >&2
+                  echo "a select_expression is one value: give each column a field of its own" >&2
+                  exit 1
+                  ;;
+                1) ;;
+                *) exit "$status" ;;
+              esac
+            '';
+          };
 
           attestedLastRelease =
             let
@@ -1642,12 +1659,29 @@
 
           server = pkgs.linkFarm "garimpo-server" serverBuilds // serverBuilds;
 
-          lintChecks = import ./nix/lint-checks.nix {
-            inherit pkgs sources;
+          lint = import ./nix/lint.nix {
+            inherit pkgs;
+            checks = {
+              inherit
+                actionlint
+                devLint
+                fmtNix
+                fmtProto
+                fmtRust
+                selectExpressionsAreOneValue
+                shellcheck
+                vulnixWhitelist
+                weeklyScript
+                ;
+              formatter = shellProgram formatter;
+              installGitHooks = shellProgram installGitHooks;
+              lineWidth = lineWidthCheck;
+              preCommitHook = shellProgram preCommitHook;
+            }
+            // pkgs.lib.optionalAttrs deploys { deployScript = checked.deployBundle.check; };
           };
 
           rustBuilds = {
-            inherit (lintChecks) lint;
             garimpo = ciServer;
             garimpo-analyst = ciAnalyst;
             garimpo-worker = ciWorker;
@@ -1664,11 +1698,14 @@
             // pkgs.lib.genAttrs ci.nix.extra_outputs (
               output: checked.packages.${pkgs.lib.removePrefix "packages.{system}." output}
             );
-          jobsWithPartsOfServer =
-            removeAttrs jobs [ "server" ]
-            // pkgs.lib.optionalAttrs (jobs ? server) (
-              pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "server.${name}") serverBuilds
-            );
+          partsOf = job: pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "${job}.${name}");
+          jobsInParts =
+            removeAttrs jobs [
+              "lint"
+              "server"
+            ]
+            // partsOf "lint" lint.passthru
+            // pkgs.lib.optionalAttrs (jobs ? server) (partsOf "server" serverBuilds);
 
           jobsIgnoreCommit = import ./nix/jobs-ignore-commit.nix {
             inherit
@@ -1678,13 +1715,13 @@
               files
               rustBuilds
               ;
-            jobs = jobsWithPartsOfServer;
+            jobs = jobsInParts;
             root = ./.;
           };
 
           filters = import ./nix/filters.nix {
             inherit pkgs files;
-            jobs = checks;
+            jobs = checks // lint.passthru;
             programs = {
               inherit web;
               analyst = ciAnalyst;
@@ -1739,37 +1776,24 @@
 
           checks = {
             inherit
-              actionlint
-              fmtRust
-              fmtNix
-              fmtProto
+              lint
               migrations
-              shellcheck
-              webCheck
-              workerDeploy
-              ;
-            lineWidth = lineWidthCheck;
-            inherit
-              selectExpressionsAreOneValue
               sentinelProbes
               testOnlyQueries
-              vulnixWhitelist
-              weeklyScript
+              webCheck
+              workerDeploy
               ;
             runnerEntrypoint = runnerEntrypointBundle.check;
             test = tested;
             testPostgres = testPostgresCheck;
             devShell = shell.inputDerivation;
-            inherit formatter installGitHooks preCommitHook;
           }
           // clippyChecks
-          // lintChecks
           // builtins.removeAttrs moduleChecks (builtins.attrNames serverBuilds)
           // sharedCiChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit server;
-          }
-          // pkgs.lib.optionalAttrs deploys { deployScript = checked.deployBundle.check; };
+          };
 
           deploys = system == "x86_64-linux";
           deployGates = import ./nix/deploy-gates.nix {
@@ -1791,7 +1815,7 @@
           inherit
             filters
             jobsIgnoreCommit
-            jobsWithPartsOfServer
+            jobsInParts
             oneJobPerBuild
             rustBuilds
             ;
@@ -1831,7 +1855,7 @@
         "eloMutantsImage"
         "filters"
         "jobsIgnoreCommit"
-        "jobsWithPartsOfServer"
+        "jobsInParts"
         "oneJobPerBuild"
         "rustBuilds"
       ] (name: nixpkgs.lib.mapAttrs (_: built: built.${name}) bySystem);

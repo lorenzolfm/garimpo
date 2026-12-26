@@ -64,6 +64,7 @@ let
   frontend = fileset.maybeMissing (at "frontend");
 
   text = {
+    devLint.files = root;
     lineWidth.files = fileset.difference root (present [
       "README.md"
       "docs"
@@ -74,14 +75,6 @@ let
       "scripts"
       "site"
     ]);
-    lint.files = fileset.difference root frontend;
-    lintFrontend.files = fileset.unions [
-      frontend
-      (at ".config/ast-grep/rules")
-      (at ".gitignore")
-      (at "clippy.toml")
-      (at "sgconfig.yml")
-    ];
   };
 
   reads = {
@@ -170,7 +163,9 @@ let
   ];
   unread = fileset.difference (present [
     ".config/ast-grep/rule-tests"
+    ".config/ast-grep/rules"
     ".envrc"
+    ".gitignore"
     "AGENTS.md"
     "LICENSE"
     "NOTICE"
@@ -181,6 +176,7 @@ let
     "licenses"
     "llms.txt"
     "scripts/publish.py"
+    "sgconfig.yml"
     "site"
   ]) readByNix;
 
@@ -192,7 +188,6 @@ let
         claimed
         ++ [
           readByNix
-          text.lintFrontend.files
           unread
         ]
       )
