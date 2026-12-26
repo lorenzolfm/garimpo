@@ -325,9 +325,21 @@ describe("project drill-down", () => {
     const client = control();
     t.mock.method(client, "listProjects", respond({ projects }));
     const rpc = t.mock.method(client, "listRuns", respond({ runs: [] }));
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
     /** @param {string} project */
     const visit = (project) =>
-      load({ depends() {}, url: new URL(`http://localhost/runs?project=${project}&state=failed`) });
+      load({
+        depends() {},
+        locals,
+        url: new URL(`http://localhost/runs?project=${project}&state=failed`),
+      });
     const unknown = await visit("missing");
     assert.equal(unknown.unknownProjectSlug, "missing");
     assert.equal(rpc.mock.callCount(), 0);
@@ -366,8 +378,18 @@ describe("project drill-down", () => {
     t.mock.method(client, "listProjects", respond({ projects }));
     const rpc = t.mock.method(client, "listRuns", respond({ runs: [] }));
 
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
+
     const filtered = await load({
       depends() {},
+      locals,
       url: new URL(
         "http://localhost/runs?project=garimpo&state=failed&branch=main" +
           "&trigger=pull_request&actor=alice&sha=DEADBEEF",
@@ -396,6 +418,7 @@ describe("project drill-down", () => {
 
     const badSha = await load({
       depends() {},
+      locals,
       url: new URL("http://localhost/runs?project=garimpo&sha=not-hex"),
     });
     assert.match(badSha.problem ?? "", /Invalid commit SHA filter/);
@@ -403,6 +426,7 @@ describe("project drill-down", () => {
     assert.equal(badSha.unknownProjectSlug, null);
     const unknown = await load({
       depends() {},
+      locals,
       url: new URL("http://localhost/runs?project=missing&actor=bad--login"),
     });
     assert.equal(unknown.unknownProjectSlug, "missing");
@@ -411,6 +435,7 @@ describe("project drill-down", () => {
 
     const badState = await load({
       depends() {},
+      locals,
       url: new URL("http://localhost/runs?state=bogus"),
     });
     assert.match(badState.problem ?? "", /Invalid state filter/);
@@ -422,6 +447,7 @@ describe("project drill-down", () => {
 
     const badTrigger = await load({
       depends() {},
+      locals,
       url: new URL("http://localhost/runs?trigger=bogus"),
     });
     assert.match(badTrigger.problem ?? "", /Invalid trigger filter/);
@@ -438,11 +464,19 @@ describe("project drill-down", () => {
     );
     const rpc = t.mock.method(client, "listRuns", respond({ runs: [protoRun(1n)] }));
     rpc.mock.mockImplementationOnce(respond({ runs, nextBeforeId: 2n }));
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
     const url = new URL(
       "http://localhost/runs?project=1&state=succeeded&branch=main" +
         `&trigger=push&actor=lorenzolfm&sha=AAAA&show=${RUNS_FETCH_MAX + 1}`,
     );
-    const result = await load({ depends() {}, url });
+    const result = await load({ depends() {}, locals, url });
     assert.equal(result.problem, null);
     assert.equal(result.runs.length, RUNS_FETCH_MAX + 1);
     assert.equal(result.runs.at(-1).id, "1");
@@ -464,7 +498,7 @@ describe("project drill-down", () => {
     ]) {
       const mismatch = new URL(url);
       mismatch.searchParams.set(field, value);
-      const rejected = await load({ depends() {}, url: mismatch });
+      const rejected = await load({ depends() {}, locals, url: mismatch });
       assert.ok(rejected.problem, field);
       assert.deepEqual(rejected.runs, []);
       assert.equal(rejected.paging, null);

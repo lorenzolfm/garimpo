@@ -8,6 +8,7 @@ import {
   type PerformanceProjectOption,
 } from "$lib/performance";
 import { parseFailureTrendFilter, type FailureTrendState } from "$lib/failures";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { getFailureTrend, getProjectPerformance, grpcProblem, listProjects } from "$lib/server/ci";
 import { handleCreateInsightAction } from "$lib/server/insights";
 import type { Actions, PageServerLoad } from "./$types";
@@ -20,6 +21,7 @@ function nonEmptyProblem(caught: unknown): string {
 }
 
 async function loadFailureTrend(
+  sessionToken: string,
   params: URLSearchParams,
   projectId: bigint,
   windowDays: number,
@@ -30,7 +32,7 @@ async function loadFailureTrend(
     return {
       ...filter,
       kind: "ready",
-      days: await getFailureTrend(scope, filter.runs, windowDays),
+      days: await getFailureTrend(sessionToken, scope, filter.runs, windowDays),
     };
   } catch (caught) {
     console.error("GetFailureTrend failed:", caught);
@@ -38,7 +40,8 @@ async function loadFailureTrend(
   }
 }
 
-export const load: PageServerLoad = async ({ url, depends }) => {
+export const load: PageServerLoad = async ({ locals, url, depends }) => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:performance");
   const windowDays = parseWindowDays(url.searchParams.get("days"));
   const requestedSlug = url.searchParams.get("project")?.trim() || null;
@@ -46,7 +49,7 @@ export const load: PageServerLoad = async ({ url, depends }) => {
 
   let rawProjects;
   try {
-    rawProjects = await listProjects();
+    rawProjects = await listProjects(session.token);
   } catch (caught) {
     console.error("ListProjects failed:", caught);
     const state: PerformancePageState = {
@@ -83,9 +86,9 @@ export const load: PageServerLoad = async ({ url, depends }) => {
     requestedSlug !== null && matched === undefined ? requestedSlug : null;
   const chosen = matched ?? rawProjects.find((project) => project.slug === "garimpo") ?? firstRaw;
 
-  const loadingFailures = loadFailureTrend(url.searchParams, chosen.id, windowDays);
+  const loadingFailures = loadFailureTrend(session.token, url.searchParams, chosen.id, windowDays);
   try {
-    const performance = await getProjectPerformance(chosen.id, windowDays);
+    const performance = await getProjectPerformance(session.token, chosen.id, windowDays);
     const failures = await loadingFailures;
     const state: PerformancePageState = {
       kind: "ready",
@@ -119,5 +122,8 @@ export const load: PageServerLoad = async ({ url, depends }) => {
 };
 
 export const actions: Actions = {
-  createInsight: async ({ request }) => handleCreateInsightAction(request),
+  createInsight: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
+    return handleCreateInsightAction(session.token, request);
+  },
 };

@@ -120,11 +120,7 @@ fn proto_run_activity(
 
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
-    let timings = features::nextest::Reports::new(state.database.clone());
-    let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), timings.clone());
-    let control = crate::grpc::ci::ControlGrpc::new(state.clone(), timings);
-    let projects = crate::grpc::domain::Projects { state: state.clone() };
-    let runs = crate::grpc::domain::Runs { state: state.clone() };
+    let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), state.test_timings.clone());
     let schedules = crate::grpc::schedules::Schedules { state: state.clone() };
     let sentinel = crate::grpc::sentinel::Sentinel { state: state.clone() };
     let data_sources = crate::grpc::data_sources::DataSources { state: state.clone() };
@@ -135,10 +131,7 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let machine_cache = crate::grpc::machine_cache::MachineCache::new(state);
     crate::grpc::whole::public::routes(
         Ci,
-        control,
         worker,
-        projects,
-        runs,
         schedules,
         data_sources,
         observability,

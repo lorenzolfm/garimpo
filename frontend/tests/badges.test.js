@@ -145,7 +145,18 @@ describe("project status badge", () => {
       fuzzTargetCount: 0,
       unacknowledgedCrashCount: 0,
     };
-    const data = { ...parent, ...(await load({ parent: async () => parent, url: new URL(page) })) };
+    const locals = {
+      session: {
+        status: "authenticated",
+        publicId: "018f0000-0000-7000-8000-000000000001",
+        totpEnabled: false,
+        token: "test-token",
+      },
+    };
+    const data = {
+      ...parent,
+      ...(await load({ locals, parent: async () => parent, url: new URL(page) })),
+    };
     const { body } = render(component, { props: { data } });
     assert.ok(body.includes(`src="${hooks}/badges/demo.svg"`));
     assert.ok(body.includes("No fuzz targets synced yet."));

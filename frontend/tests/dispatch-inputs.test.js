@@ -590,13 +590,23 @@ describe("dispatch inputs helpers and modal", () => {
     const runDetailActions = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts"))
       .actions;
 
+    const authLocals = {
+      session: {
+        token: "test-session-token",
+        userId: 1n,
+        email: "admin@example.com",
+        passwordMustChange: false,
+        expiresAt: new Date("2027-01-01T00:00:00Z"),
+        permissions: [],
+      },
+    };
     for (const actions of [projectsActions, projectDetailActions, runDetailActions]) {
       assert.equal(typeof actions.run, "function");
       const badForm = new FormData();
       badForm.set("projectId", "not-a-number");
       badForm.set("branch", "main");
       const req = new Request("http://localhost/projects?/run", { method: "POST", body: badForm });
-      const res = await actions.run({ request: req });
+      const res = await actions.run({ locals: authLocals, request: req });
       assert.equal(res.status, 400);
       assert.equal(res.data.action, "run");
       assert.match(res.data.problem, /Choose a project/);

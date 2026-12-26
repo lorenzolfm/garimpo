@@ -481,10 +481,23 @@ describe("run-artifacts interaction and live refresh helpers", () => {
 });
 
 describe("run-scoped artifact download route", () => {
-  it("returns 404 for invalid run IDs or non-UUID artifact IDs", async () => {
+  it("returns 401 when unauthenticated", async () => {
     await assert.rejects(
       () =>
         downloadRoute.GET({
+          locals: { session: { status: "unauthenticated" } },
+          params: { id: "42", artifactId: "01950000-0000-7000-8000-000000000001" },
+        }),
+      (caught) => /** @type {{ status?: number }} */ (caught)?.status === 401,
+    );
+  });
+
+  it("returns 404 for invalid run IDs or non-UUID artifact IDs", async () => {
+    const locals = { session: { status: "authenticated", token: "test-token" } };
+    await assert.rejects(
+      () =>
+        downloadRoute.GET({
+          locals,
           params: { id: "not-a-number", artifactId: "01950000-0000-7000-8000-000000000001" },
         }),
       (caught) => /** @type {{ status?: number }} */ (caught)?.status === 404,
@@ -493,6 +506,7 @@ describe("run-scoped artifact download route", () => {
     await assert.rejects(
       () =>
         downloadRoute.GET({
+          locals,
           params: { id: "42", artifactId: "not-a-uuid" },
         }),
       (caught) => /** @type {{ status?: number }} */ (caught)?.status === 404,

@@ -828,13 +828,23 @@ describe("MutationReport and project mutants page SSR", () => {
       });
     };
 
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
+
     const badId = await actions.createInsight({
+      locals: authLocals,
       params: { id: "not-a-number" },
       request: buildRequest(),
     });
     assert.equal(badId.status, 404);
 
     const tampered = await actions.createInsight({
+      locals: authLocals,
       params: { id: "99" },
       request: buildRequest("other-project"),
     });
@@ -842,6 +852,7 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.equal(createRpc.mock.callCount(), 0);
 
     const ok = await actions.createInsight({
+      locals: authLocals,
       params: { id: "99" },
       request: buildRequest("garimpo"),
     });
@@ -852,6 +863,7 @@ describe("MutationReport and project mutants page SSR", () => {
 
     projectMode = "missing";
     const deletedProject = await actions.createInsight({
+      locals: authLocals,
       params: { id: "99" },
       request: buildRequest("garimpo"),
     });
@@ -860,6 +872,7 @@ describe("MutationReport and project mutants page SSR", () => {
 
     projectMode = "blank_slug";
     const blankSlug = await actions.createInsight({
+      locals: authLocals,
       params: { id: "99" },
       request: buildRequest("attacker-project"),
     });
@@ -869,6 +882,7 @@ describe("MutationReport and project mutants page SSR", () => {
     projectMode = "ok";
     runMode = "wrong_run";
     const wrongRun = await actions.createInsight({
+      locals: authLocals,
       params: { id: "99" },
       request: buildRequest("garimpo"),
     });
@@ -877,6 +891,7 @@ describe("MutationReport and project mutants page SSR", () => {
 
     runMode = "missing_run";
     const missingRun = await actions.createInsight({
+      locals: authLocals,
       params: { id: "99" },
       request: buildRequest("garimpo"),
     });
@@ -885,6 +900,7 @@ describe("MutationReport and project mutants page SSR", () => {
 
     runMode = "not_found";
     const notFound = await actions.createInsight({
+      locals: authLocals,
       params: { id: "99" },
       request: buildRequest("garimpo"),
     });
@@ -994,7 +1010,11 @@ describe("mutationReports server loader", () => {
     );
 
     const url = new URL("http://localhost/projects/garimpo/mutants?mutants=102&offset=25");
-    const reportsPromise = mutationReports({ oneofKind: "projectId", projectId: 1n }, url);
+    const reportsPromise = mutationReports(
+      { oneofKind: "projectId", projectId: 1n },
+      url,
+      "test-session-token",
+    );
 
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(
@@ -1082,7 +1102,11 @@ describe("mutationReports server loader", () => {
 
     await assert.rejects(
       () =>
-        mutationReports({ oneofKind: "runId", runId: 99n }, new URL("http://localhost/runs/99")),
+        mutationReports(
+          { oneofKind: "runId", runId: 99n },
+          new URL("http://localhost/runs/99"),
+          "test-session-token",
+        ),
       (caught) => caught instanceof InvalidResponseError,
     );
     assert.equal(reportRpc.mock.callCount(), 0);
@@ -1145,6 +1169,7 @@ describe("mutationReports server loader", () => {
     const reports = await mutationReports(
       { oneofKind: "runId", runId: 99n },
       new URL("http://localhost/runs/99"),
+      "test-session-token",
     );
     assert.equal(reports.length, 3);
     assert.equal(reports[0].details?.caught, 201n);
@@ -1274,7 +1299,15 @@ describe("/runs/[id] server load concurrency", () => {
       },
     );
 
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     const loadPromise = load({
+      locals: authLocals,
       params: { id: "99" },
       url: new URL("http://localhost/runs/99"),
     });
@@ -1481,7 +1514,15 @@ describe("/runs/[id] server load concurrency", () => {
       },
     );
 
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     const skipped = await load({
+      locals: authLocals,
       params: { id: "99" },
       url: new URL("http://localhost/runs/99"),
     });
@@ -1495,6 +1536,7 @@ describe("/runs/[id] server load concurrency", () => {
     failMutations = true;
     failArtifacts = false;
     const mutationsFailed = await load({
+      locals: authLocals,
       params: { id: "99" },
       url: new URL("http://localhost/runs/99"),
     });
@@ -1504,6 +1546,7 @@ describe("/runs/[id] server load concurrency", () => {
     failMutations = false;
     failArtifacts = true;
     const artifactsFailed = await load({
+      locals: authLocals,
       params: { id: "99" },
       url: new URL("http://localhost/runs/99"),
     });

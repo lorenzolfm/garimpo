@@ -17,6 +17,7 @@ import {
   type WorkerBudgetView,
   type WorkerView,
 } from "$lib/machines";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   cacheMachineInventoryView,
   createPairingToken,
@@ -33,9 +34,11 @@ import { grpcStatusToHttp } from "$lib/server/grpc";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-async function loadWorkers(): Promise<{ workers: WorkerView[]; problem: string | null }> {
+async function loadWorkers(
+  sessionToken: string,
+): Promise<{ workers: WorkerView[]; problem: string | null }> {
   try {
-    const workers = await listWorkers();
+    const workers = await listWorkers(sessionToken);
     return { workers: workers.map(workerView), problem: null };
   } catch (caught) {
     console.error("ListWorkers failed:", caught);
@@ -43,16 +46,20 @@ async function loadWorkers(): Promise<{ workers: WorkerView[]; problem: string |
   }
 }
 
-async function loadCacheMachines(): Promise<CacheMachinesLoadState> {
+async function loadCacheMachines(sessionToken: string): Promise<CacheMachinesLoadState> {
   try {
-    return { kind: "loaded", inventory: cacheMachineInventoryView(await listCacheMachines()) };
+    return {
+      kind: "loaded",
+      inventory: cacheMachineInventoryView(await listCacheMachines(sessionToken)),
+    };
   } catch (caught) {
     console.error("ListCacheMachines failed:", caught);
     return { kind: "error", problem: grpcProblem(caught) };
   }
 }
 
-export const load: PageServerLoad = async ({ depends, url }) => {
+export const load: PageServerLoad = async ({ depends, locals, url }) => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:machines");
   const preset =
     url.searchParams.get("preset") === "deploy" ? ("deploy" as const) : ("standard" as const);
@@ -78,8 +85,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   }
   const workerServerUrl = workerServerResolution.url;
   const [workersState, cacheMachinesState] = await Promise.all([
-    loadWorkers(),
-    loadCacheMachines(),
+    loadWorkers(session.token),
+    loadCacheMachines(session.token),
   ]);
   return { controls, workerServerUrl, ...workersState, cacheMachinesState };
 };
@@ -110,7 +117,8 @@ function errorStatus(caught: unknown): number {
 }
 
 export const actions = {
-  pair: async ({ request }) => {
+  pair: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawMachineName = text(form, "machineName");
     const rawLabels = form.get("labels");
@@ -161,7 +169,7 @@ export const actions = {
     }
 
     try {
-      const pairing = await createPairingToken({
+      const pairing = await createPairingToken(session.token, {
         machineName: parsedName.value,
         labels: parsedLabels.value,
         codeRule: parsedRule.value,
@@ -183,7 +191,8 @@ export const actions = {
     }
   },
 
-  togglePause: async ({ request }) => {
+  togglePause: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const workerId = parseId(rawWorkerId);
@@ -205,7 +214,10 @@ export const actions = {
       });
     }
     try {
-      const updated = await updateWorker({ workerId, paused: rawPaused === "true" });
+      const updated = await updateWorker(session.token, {
+        workerId,
+        paused: rawPaused === "true",
+      });
       return {
         action: "togglePause" as const,
         ok: true as const,
@@ -222,7 +234,8 @@ export const actions = {
     }
   },
 
-  drain: async ({ request }) => {
+  drain: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const workerId = parseId(rawWorkerId);
@@ -235,7 +248,7 @@ export const actions = {
       });
     }
     try {
-      const updated = await updateWorker({ workerId, drain: true });
+      const updated = await updateWorker(session.token, { workerId, drain: true });
       return {
         action: "drain" as const,
         ok: true as const,
@@ -252,7 +265,8 @@ export const actions = {
     }
   },
 
-  undrain: async ({ request }) => {
+  undrain: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const workerId = parseId(rawWorkerId);
@@ -265,7 +279,7 @@ export const actions = {
       });
     }
     try {
-      const updated = await updateWorker({ workerId, drain: false });
+      const updated = await updateWorker(session.token, { workerId, drain: false });
       return {
         action: "undrain" as const,
         ok: true as const,
@@ -282,7 +296,8 @@ export const actions = {
     }
   },
 
-  update: async ({ request }) => {
+  update: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const rawMaxConcurrency = text(form, "maxConcurrency");
@@ -406,7 +421,7 @@ export const actions = {
       const codeRule = keepsRule ? undefined : parsedRule.value;
       const modeChanged = parsedMode.value !== originalSchedulingMode;
       const fallback = fallbackChecked === originalFallback ? undefined : fallbackChecked;
-      const updated = await updateWorker({
+      const updated = await updateWorker(session.token, {
         workerId,
         maxConcurrency,
         labels,
@@ -429,7 +444,8 @@ export const actions = {
     }
   },
 
-  clearBudget: async ({ request }) => {
+  clearBudget: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const workerId = parseId(rawWorkerId);
@@ -442,7 +458,7 @@ export const actions = {
       });
     }
     try {
-      const updated = await updateWorker({ workerId, clearBudget: true });
+      const updated = await updateWorker(session.token, { workerId, clearBudget: true });
       return {
         action: "clearBudget" as const,
         ok: true as const,
@@ -459,7 +475,8 @@ export const actions = {
     }
   },
 
-  revoke: async ({ request }) => {
+  revoke: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");
     const workerId = parseId(rawWorkerId);
@@ -472,7 +489,7 @@ export const actions = {
       });
     }
     try {
-      const revoked = await revokeWorker(workerId);
+      const revoked = await revokeWorker(session.token, workerId);
       return {
         action: "revoke" as const,
         ok: true as const,

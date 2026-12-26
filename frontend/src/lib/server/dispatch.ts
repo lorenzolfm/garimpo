@@ -9,7 +9,13 @@ import {
   resolveCommit,
   runActor,
 } from "$lib/server/ci";
-import { control, describeGrpcError, grpcStatusToHttp, unary } from "$lib/server/grpc";
+import {
+  authMetadata,
+  control,
+  describeGrpcError,
+  grpcStatusToHttp,
+  unary,
+} from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 
 export type RunValues = {
@@ -51,7 +57,7 @@ function runFail(status: number, submission: RunSubmission | null, problem: stri
   });
 }
 
-export async function handleManualRunAction(request: Request) {
+export async function handleManualRunAction(sessionToken: string, request: Request) {
   const form = await request.formData();
   const projectId = parseId(fieldText(form, "projectId"));
   if (projectId === null) {
@@ -78,7 +84,7 @@ export async function handleManualRunAction(request: Request) {
   const pasted = submission.values.sha.trim();
   let projects;
   try {
-    projects = await listProjects();
+    projects = await listProjects(sessionToken);
   } catch (caught) {
     console.error("ListProjects before TriggerRun failed:", caught);
     return runFail(502, submission, grpcProblem(caught));
@@ -117,14 +123,19 @@ export async function handleManualRunAction(request: Request) {
   let runId: string;
   try {
     const client = control();
-    const response = await unary(client, client.triggerRun, {
-      projectId,
-      trigger: { oneofKind: "manual", manual: { inputs } },
-      refName: `refs/heads/${branch}`,
-      headSha,
-      actor: runActor(),
-      jobs: manualRunJobs(project),
-    });
+    const response = await unary(
+      client,
+      client.triggerRun,
+      {
+        projectId,
+        trigger: { oneofKind: "manual", manual: { inputs } },
+        refName: `refs/heads/${branch}`,
+        headSha,
+        actor: runActor(),
+        jobs: manualRunJobs(project),
+      },
+      { metadata: authMetadata(sessionToken) },
+    );
     if (response.run === undefined) {
       console.error("TriggerRun returned no run in response");
       return runFail(

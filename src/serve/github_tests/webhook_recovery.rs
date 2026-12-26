@@ -98,10 +98,7 @@ struct Recovery {
 impl Recovery {
     async fn start() -> Self {
         let harness = crate::serve::github_tests::WalkingHarness::start(false).await;
-        let mut control =
-            crate::serve::github_tests::ControlClient::connect(harness.grpc_url.clone())
-                .await
-                .unwrap();
+        let mut control = harness.control_client().await;
         let project = harness.register_garimpo_project(&mut control).await;
         let github = std::sync::Arc::clone(&harness.github_client);
         let sweeper = features::webhook_recovery::Sweeper::new(

@@ -1,18 +1,20 @@
 import { isValidProjectSlug, isValidUuid } from "$lib/fuzz";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcCode, grpcProblem } from "$lib/server/ci";
 import { acknowledgeCrashGroup, getCrashReport } from "$lib/server/fuzz";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ params, parent }) => {
+export const load: PageServerLoad = async ({ locals, params, parent }) => {
+  const session = requireAuthenticatedSession(locals);
   const { project } = await parent();
   const artifactId = params.artifactId;
   if (!isValidUuid(artifactId)) {
     error(404, "No such crash.");
   }
   try {
-    const report = await getCrashReport(artifactId);
+    const report = await getCrashReport(artifactId, session.token);
     if (report.project.slug !== project.slug) {
       error(404, "No such crash.");
     }
@@ -33,7 +35,8 @@ export const load: PageServerLoad = async ({ params, parent }) => {
 };
 
 export const actions: Actions = {
-  acknowledge: async ({ params }) => {
+  acknowledge: async ({ locals, params }) => {
+    const session = requireAuthenticatedSession(locals);
     const slug = params.slug;
     if (!isValidProjectSlug(slug)) {
       return fail(404, { problem: "Project not found." });
@@ -43,11 +46,11 @@ export const actions: Actions = {
       return fail(400, { problem: "Invalid crash artifact ID." });
     }
     try {
-      const report = await getCrashReport(artifactId);
+      const report = await getCrashReport(artifactId, session.token);
       if (report.project.slug !== slug) {
         return fail(404, { problem: "Crash not found in this project." });
       }
-      await acknowledgeCrashGroup(artifactId);
+      await acknowledgeCrashGroup(artifactId, session.token);
       return { acknowledged: true };
     } catch (caught) {
       const code = grpcCode(caught);

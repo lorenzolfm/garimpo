@@ -15,6 +15,7 @@ import {
   type RunsFilters,
   type RunsPaging,
 } from "$lib/runs";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   collectRunsPages,
   grpcProblem,
@@ -25,7 +26,7 @@ import {
   runView,
   type ProjectSummary,
 } from "$lib/server/ci";
-import { control, invariant, unary } from "$lib/server/grpc";
+import { authMetadata, control, invariant, unary } from "$lib/server/grpc";
 import type { ListRunsRequest } from "$lib/proto/garimpo/v1/control";
 import { RunState, RunTriggerEvent, type Project } from "$lib/proto/garimpo/v1/types";
 import { fail } from "@sveltejs/kit";
@@ -83,7 +84,8 @@ function projectMetadata(listed: readonly Project[]): {
   return { projects, projectSummaries };
 }
 
-export const load: PageServerLoad = async ({ depends, url }) => {
+export const load: PageServerLoad = async ({ depends, locals, url }) => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:runs");
   const show = parseRunsShow(url.searchParams.get("show"));
   const rawProject = url.searchParams.get("project")?.trim() ?? "";
@@ -123,7 +125,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
 
   try {
     const client = control();
-    const listing = listProjects();
+    const metadata = authMetadata(session.token);
+    const listing = listProjects(session.token);
     let projectId = numericProjectId;
     if (requestedProjectSlug !== null || validationProblem !== null) {
       const listed = await listing;
@@ -176,7 +179,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     }
     const [{ runs, hasOlder }, listed] = await Promise.all([
       collectRunsPages(show, (request, timeoutMs) =>
-        unary(client, client.listRuns, { ...request, ...baseFilter }, { timeoutMs }),
+        unary(client, client.listRuns, { ...request, ...baseFilter }, { metadata, timeoutMs }),
       ),
       listing,
     ]);
@@ -222,7 +225,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
 };
 
 export const actions: Actions = {
-  release: async ({ request }) => {
+  release: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const formData = await request.formData();
     const rawRunId = formData.get("runId");
     const runId = typeof rawRunId === "string" ? parseId(rawRunId) : null;
@@ -230,7 +234,7 @@ export const actions: Actions = {
       return fail(400, { problem: "Invalid run ID." });
     }
     try {
-      const outcome = await releaseHeldRun(runId);
+      const outcome = await releaseHeldRun(session.token, runId);
       switch (outcome.kind) {
         case "released":
           return { release: { kind: "released" as const, runId: runId.toString() } };

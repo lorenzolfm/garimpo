@@ -19,6 +19,7 @@ enum Fault {
 struct Server {
     served: crate::testing::Served,
     control: ControlClient,
+    admin_bearer: String,
     worker: WorkerClient,
     bearer: String,
     project_id: i64,
@@ -37,22 +38,39 @@ struct StoredChunk {
     data: Vec<u8>,
 }
 
+fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
 impl Server {
     async fn start() -> Result<Self, Box<dyn std::error::Error>> {
         let served = crate::testing::Served::start().await?;
+        let admin_channel =
+            tonic::transport::Endpoint::from_shared(served.admin_url.clone())?.connect().await?;
+        let admin_bearer = crate::testing::control_admin_token(
+            served.test_database.database_url(),
+            &served.admin_url,
+            &features::admin_permissions::Permission::CONTROL_PLANE,
+        )
+        .await;
         let channel =
             tonic::transport::Endpoint::from_shared(served.grpc_url.clone())?.connect().await?;
-        let mut control = ControlClient::new(channel.clone());
+        let mut control = ControlClient::new(admin_channel);
         let mut worker = WorkerClient::new(channel);
         let issued = control
-            .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-                labels: Vec::new(),
-                ttl: None,
-                machine_name: None,
-                code_rule: Some(crate::proto::WorkerCodeRule {
-                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-                }),
-            })
+            .create_pairing_token(bearer_request(
+                crate::proto::CreatePairingTokenRequest {
+                    labels: Vec::new(),
+                    ttl: None,
+                    machine_name: None,
+                    code_rule: Some(crate::proto::WorkerCodeRule {
+                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                    }),
+                },
+                &admin_bearer,
+            ))
             .await?
             .into_inner();
         let paired = worker
@@ -86,74 +104,76 @@ impl Server {
             .await?
             .into_inner();
         let project = control
-            .upsert_project(crate::proto::UpsertProjectRequest {
-                slug: "garimpo".to_owned(),
-                github_owner: "lorenzolfm".to_owned(),
-                github_repo: "garimpo".to_owned(),
-                github_repo_id: 1001,
-                installation_id: 2002,
-                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-                trust_policy: Some(
-                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                        crate::proto::TrustedAuthorsPolicyInput {
-                            trusted_authors: vec!["lorenzolfm".to_owned()],
-                            allow_forks: false,
-                        },
+            .upsert_project(bearer_request(
+                crate::proto::UpsertProjectRequest {
+                    slug: "garimpo".to_owned(),
+                    github_owner: "lorenzolfm".to_owned(),
+                    github_repo: "garimpo".to_owned(),
+                    github_repo_id: 1001,
+                    installation_id: 2002,
+                    visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                    trust_policy: Some(
+                        crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                            crate::proto::TrustedAuthorsPolicyInput {
+                                trusted_authors: vec!["lorenzolfm".to_owned()],
+                                allow_forks: false,
+                            },
+                        ),
                     ),
-                ),
-                default_labels: Vec::new(),
-                config_override_toml: None,
-                enabled: true,
-                cache_name: None,
-                create_only: false,
-                mode: None,
-                default_branch: None,
-            })
+                    default_labels: Vec::new(),
+                    config_override_toml: None,
+                    enabled: true,
+                    cache_name: None,
+                    create_only: false,
+                    mode: None,
+                    default_branch: None,
+                },
+                &admin_bearer,
+            ))
             .await?
             .into_inner()
             .project
             .ok_or("no project")?;
         let look = served.look().await?;
         let (bearer, project_id) = (paired.bearer_token, project.id);
-        Ok(Self { served, control, worker, bearer, project_id, look })
+        Ok(Self { served, control, admin_bearer, worker, bearer, project_id, look })
     }
 
     fn authorized<T>(&self, message: T) -> tonic::Request<T> {
-        let mut request = tonic::Request::new(message);
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {}", self.bearer).parse().unwrap());
-        request
+        bearer_request(message, &self.bearer)
     }
 
     async fn lease(&mut self) -> Result<Lease, Box<dyn std::error::Error>> {
         self.control
-            .trigger_run(crate::proto::TriggerRunRequest {
-                project_id: self.project_id,
-                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                    crate::proto::ManualTriggerInput {
-                        base_sha: None,
-                        inputs: std::collections::HashMap::new(),
-                    },
-                )),
-                ref_name: "refs/heads/main".to_owned(),
-                head_sha: "a".repeat(40),
-                actor: "lorenzolfm".to_owned(),
-                jobs: vec![crate::proto::NewJobInput {
-                    name: "logs".to_owned(),
-                    kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                    }),
-                    depends_on: Vec::new(),
-                    required_arch: Some(crate::proto::WorkerArchInput {
-                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                    }),
-                    required_labels: Vec::new(),
-                    spec_json: "{}".to_owned(),
-                    max_attempts: Some(1),
-                    reuse_key: None,
-                }],
-            })
+            .trigger_run(bearer_request(
+                crate::proto::TriggerRunRequest {
+                    project_id: self.project_id,
+                    trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                        crate::proto::ManualTriggerInput {
+                            base_sha: None,
+                            inputs: std::collections::HashMap::new(),
+                        },
+                    )),
+                    ref_name: "refs/heads/main".to_owned(),
+                    head_sha: "a".repeat(40),
+                    actor: "lorenzolfm".to_owned(),
+                    jobs: vec![crate::proto::NewJobInput {
+                        name: "logs".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: Vec::new(),
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                    }],
+                },
+                &self.admin_bearer,
+            ))
             .await?;
         let request = self.authorized(garimpo_worker::proto::LeaseJobRequest {
             lease_ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
@@ -275,11 +295,14 @@ async fn log_receipt_times_survive_queueing_and_retry_in_the_stream_and_mcp()
 
     let mut logs = server
         .control
-        .stream_job_logs(crate::proto::StreamJobLogsRequest {
-            job_id: lease.job_id,
-            after_seq: None,
-            follow: false,
-        })
+        .stream_job_logs(bearer_request(
+            crate::proto::StreamJobLogsRequest {
+                job_id: lease.job_id,
+                after_seq: None,
+                follow: false,
+            },
+            &server.admin_bearer,
+        ))
         .await?
         .into_inner();
     let mut times = Vec::new();

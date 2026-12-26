@@ -384,6 +384,7 @@ async fn serve(
         commit,
         run_watch,
         job_logs_watch,
+        test_timings: features::nextest::Reports::new(databases.public.pool()),
         clone_token_minter,
         accessible_repo_lister,
         repo_file_fetcher,

@@ -329,11 +329,17 @@ export function dispatchInputSpecView(spec: DispatchInputSpec): DispatchInputSpe
 }
 
 export async function getDispatchInputs(
+  sessionToken: string,
   projectId: bigint,
   branch: string,
 ): Promise<DispatchInputSpecView[]> {
   const client = control();
-  const response = await unary(client, client.getDispatchInputs, { projectId, branch });
+  const response = await unary(
+    client,
+    client.getDispatchInputs,
+    { projectId, branch },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (response.inputs.length > DISPATCH_INPUTS_MAX) {
     throw new InvalidResponseError(
       `GetDispatchInputs returned ${response.inputs.length} inputs, max ${DISPATCH_INPUTS_MAX}.`,
@@ -701,26 +707,43 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
   }
 }
 
-export async function listProjects(): Promise<Project[]> {
+export async function listProjects(sessionToken: string): Promise<Project[]> {
   const client = control();
-  const response = await unary(client, client.listProjects, { limit: PROJECTS_LIMIT });
+  const response = await unary(
+    client,
+    client.listProjects,
+    { limit: PROJECTS_LIMIT },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.projects;
 }
 
-export async function listUndeclaredRepos(): Promise<ListUndeclaredReposResponse> {
+export async function listUndeclaredRepos(
+  sessionToken: string,
+): Promise<ListUndeclaredReposResponse> {
   const client = control();
-  return unary(client, client.listUndeclaredRepos, {}, { timeoutMs: 10_000 });
+  return unary(
+    client,
+    client.listUndeclaredRepos,
+    {},
+    { metadata: authMetadata(sessionToken), timeoutMs: 10_000 },
+  );
 }
 
-export async function listWorkers(): Promise<Worker[]> {
+export async function listWorkers(sessionToken: string): Promise<Worker[]> {
   const client = control();
-  const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
+  const response = await unary(
+    client,
+    client.listWorkers,
+    { limit: WORKERS_LIMIT },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.workers;
 }
 
-export async function listCacheMachines(): Promise<ListCacheMachinesResponse> {
+export async function listCacheMachines(sessionToken: string): Promise<ListCacheMachinesResponse> {
   const client = control();
-  return unary(client, client.listCacheMachines, {});
+  return unary(client, client.listCacheMachines, {}, { metadata: authMetadata(sessionToken) });
 }
 
 function codeRuleInput(rule: CodeRuleView) {
@@ -758,15 +781,21 @@ export type CreatePairingTokenInput = {
 };
 
 export async function createPairingToken(
+  sessionToken: string,
   input: CreatePairingTokenInput,
 ): Promise<PairingTokenView> {
   const client = control();
-  const response = await unary(client, client.createPairingToken, {
-    labels: input.labels,
-    machineName: input.machineName,
-    codeRule: codeRuleInput(input.codeRule),
-    ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
-  });
+  const response = await unary(
+    client,
+    client.createPairingToken,
+    {
+      labels: input.labels,
+      machineName: input.machineName,
+      codeRule: codeRuleInput(input.codeRule),
+      ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   const expiresAt = iso(response.expiresAt);
   if (response.tokenId <= 0n || response.token.length === 0 || expiresAt === null) {
     throw new Error("CreatePairingToken returned an incomplete token.");
@@ -798,29 +827,42 @@ export type UpdateWorkerInput = {
   fallback?: boolean;
 };
 
-export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
+export async function updateWorker(
+  sessionToken: string,
+  input: UpdateWorkerInput,
+): Promise<Worker> {
   const client = control();
-  const response = await unary(client, client.updateWorker, {
-    workerId: input.workerId,
-    paused: input.paused,
-    maxConcurrency: input.maxConcurrency,
-    labels: input.labels === undefined ? undefined : { labels: input.labels },
-    drain: input.drain,
-    budgetLeasing: input.budgetLeasing,
-    budget: input.budget,
-    clearBudget: input.clearBudget ?? false,
-    codeRule: input.codeRule === undefined ? undefined : codeRuleInput(input.codeRule),
-    fallback: input.fallback,
-  });
+  const response = await unary(
+    client,
+    client.updateWorker,
+    {
+      workerId: input.workerId,
+      paused: input.paused,
+      maxConcurrency: input.maxConcurrency,
+      labels: input.labels === undefined ? undefined : { labels: input.labels },
+      drain: input.drain,
+      budgetLeasing: input.budgetLeasing,
+      budget: input.budget,
+      clearBudget: input.clearBudget ?? false,
+      codeRule: input.codeRule === undefined ? undefined : codeRuleInput(input.codeRule),
+      fallback: input.fallback,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (response.worker === undefined) {
     throw new Error("UpdateWorker returned no worker.");
   }
   return response.worker;
 }
 
-export async function revokeWorker(workerId: bigint): Promise<Worker> {
+export async function revokeWorker(sessionToken: string, workerId: bigint): Promise<Worker> {
   const client = control();
-  const response = await unary(client, client.revokeWorker, { workerId });
+  const response = await unary(
+    client,
+    client.revokeWorker,
+    { workerId },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (response.worker === undefined) {
     throw new Error("RevokeWorker returned no worker.");
   }
@@ -889,12 +931,19 @@ export async function collectRunsPages(
 }
 
 export async function listHeldRuns(
+  sessionToken: string,
   projectId: bigint | null,
 ): Promise<{ runs: Run[]; hasMore: boolean }> {
   const client = control();
+  const metadata = authMetadata(sessionToken);
   const filter = projectId === null ? {} : { projectId };
   const { runs, hasOlder } = await collectRunsPages(RUNS_FETCH_MAX, (request, timeoutMs) =>
-    unary(client, client.listRuns, { ...request, ...filter, state: RunState.HELD }, { timeoutMs }),
+    unary(
+      client,
+      client.listRuns,
+      { ...request, ...filter, state: RunState.HELD },
+      { metadata, timeoutMs },
+    ),
   );
   for (const run of runs) {
     invariant(run.state === RunState.HELD, "ListRuns state mismatch");
@@ -909,11 +958,15 @@ export type ReleaseHeldRunOutcome =
   | { kind: "not_held" }
   | { kind: "project_missing" };
 
-export async function releaseHeldRun(runId: bigint): Promise<ReleaseHeldRunOutcome> {
+export async function releaseHeldRun(
+  sessionToken: string,
+  runId: bigint,
+): Promise<ReleaseHeldRunOutcome> {
   const client = control();
+  const metadata = authMetadata(sessionToken);
   const [current, projects] = await Promise.all([
-    unary(client, client.getRun, { runId }),
-    listProjects(),
+    unary(client, client.getRun, { runId }, { metadata }),
+    listProjects(sessionToken),
   ]);
   const run = current.run;
   invariant(run !== undefined, `GetRun returned no run for #${runId}`);
@@ -925,14 +978,19 @@ export async function releaseHeldRun(runId: bigint): Promise<ReleaseHeldRunOutco
   if (project === undefined) {
     return { kind: "project_missing" };
   }
-  const response = await unary(client, client.triggerRun, {
-    projectId: run.projectId,
-    trigger: { oneofKind: "manual", manual: { inputs: {} } },
-    refName: run.refName,
-    headSha: run.headSha,
-    actor: runActor(),
-    jobs: manualRunJobs(project),
-  });
+  const response = await unary(
+    client,
+    client.triggerRun,
+    {
+      projectId: run.projectId,
+      trigger: { oneofKind: "manual", manual: { inputs: {} } },
+      refName: run.refName,
+      headSha: run.headSha,
+      actor: runActor(),
+      jobs: manualRunJobs(project),
+    },
+    { metadata },
+  );
   invariant(response.run !== undefined, `TriggerRun returned no run for #${runId}`);
   return response.run.id === runId
     ? { kind: "released" }
@@ -1380,14 +1438,20 @@ export function projectPerformanceView(
 }
 
 export async function getProjectPerformance(
+  sessionToken: string,
   projectId: bigint,
   windowDays: number,
 ): Promise<ProjectPerformanceView> {
   const client = control();
-  const response = await unary(client, client.getProjectPerformance, {
-    projectId,
-    windowDays,
-  });
+  const response = await unary(
+    client,
+    client.getProjectPerformance,
+    {
+      projectId,
+      windowDays,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   return projectPerformanceView(response);
 }
 
@@ -1415,16 +1479,22 @@ function failureTrendDay(day: FailureTrendDay): FailureTrendDayView {
 }
 
 export async function getFailureTrend(
+  sessionToken: string,
   projectId: bigint | undefined,
   runs: FailureTrendRunsName,
   windowDays: number,
 ): Promise<FailureTrendDayView[]> {
   const client = control();
-  const response = await unary(client, client.getFailureTrend, {
-    projectId,
-    runs: failureTrendRuns(runs),
-    windowDays,
-  });
+  const response = await unary(
+    client,
+    client.getFailureTrend,
+    {
+      projectId,
+      runs: failureTrendRuns(runs),
+      windowDays,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.days.map(failureTrendDay);
 }
 
@@ -1479,39 +1549,57 @@ export type CreateInsightParams = InsightTarget & {
   reflectMinRuns?: number;
 };
 
-export async function createInsight(params: CreateInsightParams): Promise<InsightView> {
+export async function createInsight(
+  sessionToken: string,
+  params: CreateInsightParams,
+): Promise<InsightView> {
   const client = control();
-  const response = await unary(client, client.createInsight, {
-    projectSlug: params.projectSlug,
-    metric: insightMetricInput(params.metric),
-    scope: insightScopeInput(params.scope),
-    title: params.title,
-    action: params.action,
-    githubIssueNumber: params.githubIssueNumber,
-    baselineDays: params.baselineDays,
-    thresholdRatio: params.thresholdRatio,
-    reflectWindowDays: params.reflectWindowDays,
-    reflectMinRuns: params.reflectMinRuns,
-  });
+  const response = await unary(
+    client,
+    client.createInsight,
+    {
+      projectSlug: params.projectSlug,
+      metric: insightMetricInput(params.metric),
+      scope: insightScopeInput(params.scope),
+      title: params.title,
+      action: params.action,
+      githubIssueNumber: params.githubIssueNumber,
+      baselineDays: params.baselineDays,
+      thresholdRatio: params.thresholdRatio,
+      reflectWindowDays: params.reflectWindowDays,
+      reflectMinRuns: params.reflectMinRuns,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (!response.insight) {
     throw new Error("CreateInsight response missing insight payload");
   }
   return insightView(response.insight);
 }
 
-export async function listInsights(limit: number): Promise<ListedInsightView[]> {
+export async function listInsights(
+  sessionToken: string,
+  limit: number,
+): Promise<ListedInsightView[]> {
   const client = control();
-  const response = await unary(client, client.listInsights, { limit });
+  const response = await unary(
+    client,
+    client.listInsights,
+    { limit },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.insights.map(listedInsightView);
 }
 
-export async function sweepInsights(): Promise<{ created: number; updated: number }> {
+export async function sweepInsights(
+  sessionToken: string,
+): Promise<{ created: number; updated: number }> {
   const client = control();
   const { created, updated } = await unary(
     client,
     client.sweepInsights,
     {},
-    { timeoutMs: SWEEP_TIMEOUT_MS },
+    { metadata: authMetadata(sessionToken), timeoutMs: SWEEP_TIMEOUT_MS },
   );
   return { created, updated };
 }
@@ -1558,12 +1646,17 @@ function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView
   };
 }
 
-export async function getProjectIdBySlug(slug: string): Promise<bigint> {
+export async function getProjectIdBySlug(token: string, slug: string): Promise<bigint> {
   invariant(slug.trim().length > 0, "getProjectIdBySlug requires a non-empty slug");
   const client = projects();
-  const response = await unary(client, client.getProject, {
-    lookup: { oneofKind: "slug", slug },
-  });
+  const response = await unary(
+    client,
+    client.getProject,
+    {
+      lookup: { oneofKind: "slug", slug },
+    },
+    { metadata: authMetadata(token) },
+  );
   if (!response.project) {
     throw new InvalidResponseError("GetProject response missing project");
   }
@@ -1988,13 +2081,19 @@ function artifactSizeToNumber(sizeBytes: bigint): number {
 export async function listRunStepArtifacts(
   runPublicId: string,
   jobs: readonly JobView[],
+  sessionToken: string,
 ): Promise<StepArtifactView[]> {
   const client = runs();
-  const response = await unary(client, client.listArtifacts, {
-    runPublicId,
-    kind: { kind: { oneofKind: "stepArtifact", stepArtifact: {} } },
-    unacknowledgedOnly: false,
-  });
+  const response = await unary(
+    client,
+    client.listArtifacts,
+    {
+      runPublicId,
+      kind: { kind: { oneofKind: "stepArtifact", stepArtifact: {} } },
+      unacknowledgedOnly: false,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   const jobsByPublicId = new Map<string, JobView>();
   for (const job of jobs) {
     if (job.publicId) {

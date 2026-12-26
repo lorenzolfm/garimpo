@@ -200,7 +200,7 @@ async function loadSelectedSlotState(selectedSlotId: string | null): Promise<Sel
 }
 
 export const load: PageServerLoad = async ({ url, locals, depends }) => {
-  requireAuthenticatedSession(locals);
+  const session = requireAuthenticatedSession(locals);
   depends("app:schedule");
 
   const now = new Date();
@@ -223,8 +223,8 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
     let ciScheduleRunsProblem: string | null = null;
     const [projects, workers, schedules, ciSchedules, ciScheduleRuns, slots, selectedSlotState] =
       await Promise.all([
-        listProjectOptions(),
-        listWorkerOptions().catch((caught) => {
+        listProjectOptions(session.token),
+        listWorkerOptions(session.token).catch((caught) => {
           console.error("ListWorkers failed on schedule page:", caught);
           return [];
         }),

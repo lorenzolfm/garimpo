@@ -1,9 +1,11 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { getDispatchInputs, parseBranch, parseId } from "$lib/server/ci";
 import { describeGrpcError, grpcStatusToHttp } from "$lib/server/grpc";
 import { json } from "@sveltejs/kit";
 import type { RequestHandler } from "./$types";
 
-export const GET: RequestHandler = async ({ params, url }) => {
+export const GET: RequestHandler = async ({ locals, params, url }) => {
+  const session = requireAuthenticatedSession(locals);
   const projectId = parseId(params.id);
   if (projectId === null) {
     return json({ problem: "Invalid project ID." }, { status: 400 });
@@ -18,7 +20,7 @@ export const GET: RequestHandler = async ({ params, url }) => {
     branch = parsed;
   }
   try {
-    const inputs = await getDispatchInputs(projectId, branch);
+    const inputs = await getDispatchInputs(session.token, projectId, branch);
     return json({ inputs });
   } catch (caught) {
     const error = describeGrpcError(caught, { service: "control" });

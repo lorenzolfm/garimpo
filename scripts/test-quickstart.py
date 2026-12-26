@@ -145,9 +145,12 @@ with subtest("3. the server, Postgres and the web app"):
         {"https://garimpo-host.your-tailnet.ts.net:8443": "http://127.0.0.1:8081"},
     )
     assert unsigned.strip() == "401", unsigned
-    created = follow("garimpo admin create")
-    print(created)
-    admin_id = re.findall(r"^public id: (\S+)$", created, re.M)[0]
+    admin_output = follow("garimpo admin create")
+    print(admin_output)
+    admin_info = dict(
+        line.split(": ", 1) for line in admin_output.splitlines() if ": " in line
+    )
+    admin_id = admin_info["public id"]
     assert web_status("/runs") == "303"
 
 with subtest("4. the first worker"):
@@ -222,12 +225,54 @@ with subtest("5. a deploy step with a secret"):
     missing = " ".join(quoted.split())
     assert says(missing)(failed), failed
 
-    projects = json.dumps({"project_id": 1, "name": "DEPLOY_TOKEN", "branch_pattern": "refs/heads/main",
-                           "plaintext_value": "c2VjcmV0LW9mLXRoZS10ZXN0"})
-    server.succeed(
-        f"grpcurl -plaintext -import-path {PROTO} -proto garimpo/v1/control.proto "
-        f"-d {shlex.quote(projects)} 127.0.0.1:50051 "
-        "garimpo.v1.ControlService/UpsertProjectSecret >&2"
+    def admin_grpc(proto, method, body, bearer=None):
+        header = f"-H {shlex.quote(f'authorization: Bearer {bearer}')} " if bearer else ""
+        return server.succeed(
+            f"grpcurl -plaintext -import-path {PROTO} -proto {proto} "
+            f"{header}-d {shlex.quote(json.dumps(body))} 127.0.0.1:50052 {method}"
+        )
+
+    initial_password = admin_info["password"]
+    admin_password = "correct horse battery staple"
+    signed_in = json.loads(
+        admin_grpc(
+            "garimpo/admin/v1/admin.proto",
+            "garimpo.admin.v1.AdminService/SignIn",
+            {"email": "you@example.com", "password": initial_password, "none": {}},
+        )
+    )
+    session_token = signed_in["sessionToken"]
+    admin_grpc(
+        "garimpo/admin/v1/admin.proto",
+        "garimpo.admin.v1.AdminService/ChangePassword",
+        {
+            "current_password": initial_password,
+            "new_password": admin_password,
+            "none": {},
+        },
+        session_token,
+    )
+    admin_grpc(
+        "garimpo/admin/v1/admin.proto",
+        "garimpo.admin.v1.AdminService/GrantPermission",
+        {
+            "public_id": admin_info["public id"],
+            "method": "/garimpo.v1.ControlService/UpsertProjectSecret",
+            "never": {},
+            "proof": {"password": {"password": admin_password, "none": {}}},
+        },
+        session_token,
+    )
+    admin_grpc(
+        "garimpo/v1/control.proto",
+        "garimpo.v1.ControlService/UpsertProjectSecret",
+        {
+            "project_id": 1,
+            "name": "DEPLOY_TOKEN",
+            "branch_pattern": "refs/heads/main",
+            "plaintext_value": "c2VjcmV0LW9mLXRoZS10ZXN0",
+        },
+        session_token,
     )
     server.succeed("echo more >> /root/demo/README.md")
     third = commit("Deploy again")

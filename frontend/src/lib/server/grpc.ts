@@ -155,7 +155,11 @@ export function ci(): GarimpoServiceClient {
 export function control(): ControlServiceClient {
   if (!controlClient) {
     controlClient = new ControlServiceClient(
-      parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+      parseEndpoint(
+        "GARIMPO_ADMIN_GRPC_URL",
+        env.GARIMPO_ADMIN_GRPC_URL,
+        DEV_GARIMPO_ADMIN_GRPC_TARGET,
+      ),
       credentials.createInsecure(),
       CHANNEL_OPTIONS,
     );
@@ -173,7 +177,11 @@ export function sentinel(): SentinelServiceClient {
 
 export function projects(): ProjectsServiceClient {
   return (projectsClient ??= new ProjectsServiceClient(
-    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    parseEndpoint(
+      "GARIMPO_ADMIN_GRPC_URL",
+      env.GARIMPO_ADMIN_GRPC_URL,
+      DEV_GARIMPO_ADMIN_GRPC_TARGET,
+    ),
     credentials.createInsecure(),
     CHANNEL_OPTIONS,
   ));
@@ -181,7 +189,11 @@ export function projects(): ProjectsServiceClient {
 
 export function runs(): RunsServiceClient {
   return (runsClient ??= new RunsServiceClient(
-    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    parseEndpoint(
+      "GARIMPO_ADMIN_GRPC_URL",
+      env.GARIMPO_ADMIN_GRPC_URL,
+      DEV_GARIMPO_ADMIN_GRPC_TARGET,
+    ),
     credentials.createInsecure(),
     CHANNEL_OPTIONS,
   ));

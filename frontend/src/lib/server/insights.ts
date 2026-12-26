@@ -175,6 +175,7 @@ export function parseCreateInsightForm(
 }
 
 export async function handleCreateInsightAction(
+  sessionToken: string,
   request: Request,
   options?: ParseCreateInsightOptions,
 ) {
@@ -189,7 +190,7 @@ export async function handleCreateInsightAction(
   }
 
   try {
-    const created = await createInsight({
+    const created = await createInsight(sessionToken, {
       projectSlug: parsed.input.projectSlug,
       ...parsed.input.target,
       title: parsed.input.title,

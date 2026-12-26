@@ -102,14 +102,15 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
 }
 
 pub(super) async fn upsert_badge_project(
-    grpc_url: &str,
+    admin_url: &str,
+    token: &str,
     slug: &str,
     repo_id: i64,
     private: bool,
     default_branch: &str,
 ) -> crate::proto::DomainProject {
     let mut projects =
-        crate::proto::projects_service_client::ProjectsServiceClient::connect(grpc_url.to_owned())
+        crate::proto::projects_service_client::ProjectsServiceClient::connect(admin_url.to_owned())
             .await
             .unwrap();
     let visibility = if private {
@@ -117,29 +118,24 @@ pub(super) async fn upsert_badge_project(
     } else {
         crate::proto::project_visibility_choice::Visibility::Public(())
     };
-    projects
-        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
-            slug: slug.to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: slug.to_owned(),
-            github_repo_id: repo_id,
-            installation_id: 42,
-            default_branch: default_branch.to_owned(),
-            visibility: Some(crate::proto::ProjectVisibilityChoice {
-                visibility: Some(visibility),
-            }),
-            trust_policy: Some(crate::proto::TrustPolicyChoice {
-                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
-            }),
-            default_labels: vec!["homelab".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-        })
-        .await
-        .unwrap()
-        .into_inner()
-        .project
-        .unwrap()
+    let mut request = tonic::Request::new(crate::proto::UpsertDomainProjectRequest {
+        slug: slug.to_owned(),
+        github_owner: "lorenzolfm".to_owned(),
+        github_repo: slug.to_owned(),
+        github_repo_id: repo_id,
+        installation_id: 42,
+        default_branch: default_branch.to_owned(),
+        visibility: Some(crate::proto::ProjectVisibilityChoice { visibility: Some(visibility) }),
+        trust_policy: Some(crate::proto::TrustPolicyChoice {
+            policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+        }),
+        default_labels: vec!["homelab".to_owned()],
+        config_override_toml: None,
+        enabled: true,
+    });
+    let auth = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
+    request.metadata_mut().insert("authorization", auth);
+    projects.upsert_domain_project(request).await.unwrap().into_inner().project.unwrap()
 }
 
 pub(super) async fn insert_run(
@@ -180,9 +176,21 @@ pub(super) async fn insert_run(
 #[tokio::test]
 async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project =
-        upsert_badge_project(&served.grpc_url, "public-demo", 91_001, false, "refs/heads/main")
-            .await;
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &[features::admin_permissions::Permission::PROJECTS_UPSERT_DOMAIN_PROJECT],
+    )
+    .await;
+    let project = upsert_badge_project(
+        &served.admin_url,
+        &token,
+        "public-demo",
+        91_001,
+        false,
+        "refs/heads/main",
+    )
+    .await;
     assert_eq!(project.badge_token, None);
 
     let missing_suffix =
@@ -271,8 +279,15 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
 #[tokio::test]
 async fn private_badge_requires_valid_scoped_token_and_hides_unauthorized_projects() {
     let served = crate::testing::Served::start().await.unwrap();
+    let admin_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &[features::admin_permissions::Permission::PROJECTS_UPSERT_DOMAIN_PROJECT],
+    )
+    .await;
     let project =
-        upsert_badge_project(&served.grpc_url, "private-demo", 91_002, true, "main").await;
+        upsert_badge_project(&served.admin_url, &admin_token, "private-demo", 91_002, true, "main")
+            .await;
     let token = project.badge_token.expect("private project exposes scoped badge token");
     let db = served.look().await.unwrap();
     insert_run(

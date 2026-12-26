@@ -30,6 +30,7 @@ import {
 } from "$lib/server/ci";
 import {
   InvalidResponseError,
+  authMetadata,
   checkBackendStatus,
   control,
   invariant,
@@ -50,79 +51,82 @@ export interface MorningBriefingLoaderDeps {
   readonly listOpenFindings: () => Promise<BriefingFindingsPayload>;
 }
 
-const DEFAULT_BRIEFING_DEPS: MorningBriefingLoaderDeps = {
-  now: () => new Date(),
-  listWorkers: async () => {
-    const workers = await listWorkers();
-    if (workers.length > BRIEFING_WORKERS_MAX) {
-      throw new InvalidResponseError(
-        `ListWorkers returned ${workers.length} workers for limit ${BRIEFING_WORKERS_MAX}`,
-      );
-    }
-    return workers.map(workerView);
-  },
-  listProjects: async () => {
-    const projects = await listProjects();
-    if (projects.length > BRIEFING_PROJECTS_MAX) {
-      throw new InvalidResponseError(
-        `ListProjects returned ${projects.length} projects for limit ${BRIEFING_PROJECTS_MAX}`,
-      );
-    }
-    const seen = new Set<string>();
-    return projects.map((project) => {
-      const id = project.id.toString();
-      if (seen.has(id)) {
-        throw new InvalidResponseError(`ListProjects repeated project #${id}`);
+function defaultBriefingDeps(sessionToken: string): MorningBriefingLoaderDeps {
+  return {
+    now: () => new Date(),
+    listWorkers: async () => {
+      const workers = await listWorkers(sessionToken);
+      if (workers.length > BRIEFING_WORKERS_MAX) {
+        throw new InvalidResponseError(
+          `ListWorkers returned ${workers.length} workers for limit ${BRIEFING_WORKERS_MAX}`,
+        );
       }
-      seen.add(id);
+      return workers.map(workerView);
+    },
+    listProjects: async () => {
+      const projects = await listProjects(sessionToken);
+      if (projects.length > BRIEFING_PROJECTS_MAX) {
+        throw new InvalidResponseError(
+          `ListProjects returned ${projects.length} projects for limit ${BRIEFING_PROJECTS_MAX}`,
+        );
+      }
+      const seen = new Set<string>();
+      return projects.map((project) => {
+        const id = project.id.toString();
+        if (seen.has(id)) {
+          throw new InvalidResponseError(`ListProjects repeated project #${id}`);
+        }
+        seen.add(id);
+        return {
+          id,
+          slug: project.slug,
+          defaultBranch: project.defaultBranch,
+          enabled: project.enabled,
+          configSyncError: project.configSyncError ?? null,
+          configSyncErrorAt: iso(project.configSyncErrorAt),
+        };
+      });
+    },
+    listRecentRuns: async () => {
+      const client = control();
+      const metadata = authMetadata(sessionToken);
+      const { runs } = await collectRunsPages(BRIEFING_RUNS_LIMIT, (request, timeoutMs) =>
+        unary(client, client.listRuns, request, { timeoutMs, metadata }),
+      );
+      return runs.map(runView);
+    },
+    listHeldRuns: async () => {
+      const { runs, hasMore } = await listHeldRuns(sessionToken, null);
+      return { runs: runs.map(runView), hasMore };
+    },
+    listInsights: async () => {
+      const insights = await listInsights(sessionToken, BRIEFING_INSIGHTS_LIMIT);
+      if (insights.length > BRIEFING_INSIGHTS_LIMIT) {
+        throw new InvalidResponseError(
+          `ListInsights returned ${insights.length} insights for limit ${BRIEFING_INSIGHTS_LIMIT}`,
+        );
+      }
+      return insights;
+    },
+    listSlots: (now) => listUpcomingSlots(now),
+    listOpenFindings: async () => {
+      const result = await listOpenFindings();
+      if (result.findings.length > BRIEFING_FINDINGS_MAX_INPUT) {
+        throw new InvalidResponseError(
+          `ListFindings returned ${result.findings.length} findings for limit ` +
+            `${BRIEFING_FINDINGS_MAX_INPUT}`,
+        );
+      }
       return {
-        id,
-        slug: project.slug,
-        defaultBranch: project.defaultBranch,
-        enabled: project.enabled,
-        configSyncError: project.configSyncError ?? null,
-        configSyncErrorAt: iso(project.configSyncErrorAt),
+        findings: result.findings.map((finding) => ({
+          ...finding,
+          state: parseFindingState(finding.state),
+        })),
+        hasMore: result.hasMore,
       };
-    });
-  },
-  listRecentRuns: async () => {
-    const client = control();
-    const { runs } = await collectRunsPages(BRIEFING_RUNS_LIMIT, (request, timeoutMs) =>
-      unary(client, client.listRuns, request, { timeoutMs }),
-    );
-    return runs.map(runView);
-  },
-  listHeldRuns: async () => {
-    const { runs, hasMore } = await listHeldRuns(null);
-    return { runs: runs.map(runView), hasMore };
-  },
-  listInsights: async () => {
-    const insights = await listInsights(BRIEFING_INSIGHTS_LIMIT);
-    if (insights.length > BRIEFING_INSIGHTS_LIMIT) {
-      throw new InvalidResponseError(
-        `ListInsights returned ${insights.length} insights for limit ${BRIEFING_INSIGHTS_LIMIT}`,
-      );
-    }
-    return insights;
-  },
-  listSlots: (now) => listUpcomingSlots(now),
-  listOpenFindings: async () => {
-    const result = await listOpenFindings();
-    if (result.findings.length > BRIEFING_FINDINGS_MAX_INPUT) {
-      throw new InvalidResponseError(
-        `ListFindings returned ${result.findings.length} findings for limit ` +
-          `${BRIEFING_FINDINGS_MAX_INPUT}`,
-      );
-    }
-    return {
-      findings: result.findings.map((finding) => ({
-        ...finding,
-        state: parseFindingState(finding.state),
-      })),
-      hasMore: result.hasMore,
-    };
-  },
-};
+    },
+  };
+}
 
 function settleSource<T>(
   result: PromiseSettledResult<T>,
@@ -137,7 +141,7 @@ function settleSource<T>(
 }
 
 export async function _loadMorningBriefing(
-  deps: MorningBriefingLoaderDeps = DEFAULT_BRIEFING_DEPS,
+  deps: MorningBriefingLoaderDeps,
 ): Promise<MorningBriefing> {
   const now = deps.now();
   invariant(Number.isFinite(now.getTime()), "Morning briefing loader clock returned invalid Date");
@@ -167,11 +171,11 @@ export async function _loadMorningBriefing(
 }
 
 export const load: PageServerLoad = ({ depends, locals }) => {
-  requireAuthenticatedSession(locals);
+  const session = requireAuthenticatedSession(locals);
   depends("ci:backend-status");
   depends("garimpo:briefing");
   return {
     backend: checkBackendStatus(),
-    briefing: _loadMorningBriefing(),
+    briefing: _loadMorningBriefing(defaultBriefingDeps(session.token)),
   };
 };

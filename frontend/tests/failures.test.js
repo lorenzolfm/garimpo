@@ -137,8 +137,9 @@ describe("performance page load", () => {
       asked.push(request);
       return trend;
     });
+    const locals = { session: { status: "authenticated", token: "test-token" } };
     const open = (/** @type {string} */ query) =>
-      load({ url: new URL(`http://localhost/performance?${query}`), depends: () => {} });
+      load({ locals, url: new URL(`http://localhost/performance?${query}`), depends: () => {} });
 
     const one = await open("project=elo&days=14&runs=main");
     assert.deepEqual(one.failures, {

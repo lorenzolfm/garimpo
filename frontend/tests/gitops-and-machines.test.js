@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
+import { Metadata, Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
 const NO_PUBLISHERS = {
@@ -479,7 +479,7 @@ describe("projects loader", () => {
   /** @type {import("vite").ViteDevServer} */
   let loaderVite;
   /** @type {string | undefined} */
-  let previousGrpcUrl;
+  let previousAdminGrpcUrl;
   /** @type {any} */
   let loadProjectsPage;
   /** @typedef {import("@grpc/grpc-js").sendUnaryData<Buffer>} DiscoveryCallback */
@@ -488,6 +488,13 @@ describe("projects loader", () => {
   /** @type {Buffer} */
   let listedRepos;
   const projectsUrl = new URL("http://localhost/projects");
+  const authLocals = {
+    session: {
+      status: "authenticated",
+      token: "test-session-token",
+      publicId: "admin-1",
+    },
+  };
 
   before(async () => {
     const { ListProjectsResponse, ListRunsResponse, ListUndeclaredReposResponse } =
@@ -555,9 +562,10 @@ describe("projects loader", () => {
       },
       {
         listProjects: (
-          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ call,
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
+          assert.deepEqual(call.metadata.get("authorization"), ["Bearer test-session-token"]);
           const payload = ListProjectsResponse.toBinary({
             projects: [
               {
@@ -578,9 +586,10 @@ describe("projects loader", () => {
           callback(null, Buffer.from(payload));
         },
         listUndeclaredRepos: (
-          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ call,
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
+          assert.deepEqual(call.metadata.get("authorization"), ["Bearer test-session-token"]);
           respondToDiscovery(callback);
         },
         listRuns: (
@@ -597,8 +606,8 @@ describe("projects loader", () => {
         error ? reject(error) : resolve(port),
       ),
     );
-    previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
-    process.env.GARIMPO_GRPC_URL = `127.0.0.1:${controlPort}`;
+    previousAdminGrpcUrl = process.env.GARIMPO_ADMIN_GRPC_URL;
+    process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${controlPort}`;
 
     loaderVite = await createServer({
       logLevel: "error",
@@ -611,10 +620,10 @@ describe("projects loader", () => {
   });
 
   after(async () => {
-    if (previousGrpcUrl === undefined) {
-      delete process.env.GARIMPO_GRPC_URL;
+    if (previousAdminGrpcUrl === undefined) {
+      delete process.env.GARIMPO_ADMIN_GRPC_URL;
     } else {
-      process.env.GARIMPO_GRPC_URL = previousGrpcUrl;
+      process.env.GARIMPO_ADMIN_GRPC_URL = previousAdminGrpcUrl;
     }
     await loaderVite.close();
     controlService.forceShutdown();
@@ -625,7 +634,11 @@ describe("projects loader", () => {
     const request = Promise.withResolvers();
     respondToDiscovery = request.resolve;
 
-    const data = await loadProjectsPage({ depends: () => {}, url: projectsUrl });
+    const data = await loadProjectsPage({
+      depends: () => {},
+      locals: authLocals,
+      url: projectsUrl,
+    });
     assert.equal(data.projects.length, 1);
     assert.equal(data.projects[0].slug, "garimpo");
     assert.ok(data.undeclaredState instanceof Promise);
@@ -640,14 +653,18 @@ describe("projects loader", () => {
 
   it("serves the repository snippet as HTML when following the no-script link", async () => {
     respondToDiscovery = (reply) => reply(null, listedRepos);
-    const data = await loadProjectsPage({ depends: () => {}, url: projectsUrl });
+    const data = await loadProjectsPage({
+      depends: () => {},
+      locals: authLocals,
+      url: projectsUrl,
+    });
     const pending = render(projectsPage, { props: { data, form: null } });
     const link = pending.body.match(/<noscript>\s*<a[^>]*href="([^"]+)"/);
     assert.ok(link, "the loading section must offer a no-script link");
     await data.undeclaredState;
 
     const url = new URL(link[1], projectsUrl);
-    const loaded = await loadProjectsPage({ depends: () => {}, url });
+    const loaded = await loadProjectsPage({ depends: () => {}, locals: authLocals, url });
     const { body } = render(projectsPage, { props: { data: loaded, form: null } });
     assert.match(body, /<code>\[\[projects\]\][\s\S]*lorenzolfm\/serialmint/);
     assert.doesNotMatch(body, /Loading undeclared repositories/);
@@ -657,7 +674,11 @@ describe("projects loader", () => {
     respondToDiscovery = (reply) =>
       reply({ code: grpcStatus.DEADLINE_EXCEEDED, details: "github timeout" });
 
-    const data = await loadProjectsPage({ depends: () => {}, url: projectsUrl });
+    const data = await loadProjectsPage({
+      depends: () => {},
+      locals: authLocals,
+      url: projectsUrl,
+    });
     const undeclared = await data.undeclaredState;
     assert.equal(undeclared.kind, "error");
     assert.equal(undeclared.problem, "Control plane request timed out. Please try again.");
@@ -1215,9 +1236,17 @@ describe("machines page", () => {
     }
     const rpc = t.mock.method(control(), "updateWorker", update);
 
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     const formData = new FormData();
     formData.set("workerId", "9");
     const result = await machinesActions.undrain({
+      locals: authLocals,
       request: new Request("http://localhost/machines", { method: "POST", body: formData }),
     });
     assert.equal(result.ok, true);
@@ -1229,6 +1258,7 @@ describe("machines page", () => {
     const invalid = new FormData();
     invalid.set("workerId", "not-an-id");
     const badResult = await machinesActions.undrain({
+      locals: authLocals,
       request: new Request("http://localhost/machines", { method: "POST", body: invalid }),
     });
     assert.equal(badResult.status, 400);
@@ -1238,10 +1268,17 @@ describe("machines page", () => {
 
   it("patches only edited worker settings and distinguishes clearing from omission", async (t) => {
     const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     /** @import * as Control from "../src/lib/proto/garimpo/v1/control" */
     /**
      * @param {Control.UpdateWorkerRequest} request
-     * @param {unknown} _metadata
+     * @param {import("@grpc/grpc-js").Metadata} _metadata
      * @param {unknown} _options
      * @param {import("@grpc/grpc-js").requestCallback<Control.UpdateWorkerResponse>} reply
      */
@@ -1264,12 +1301,15 @@ describe("machines page", () => {
     const save = async () => {
       const callsBefore = rpc.mock.callCount();
       const result = await machinesActions.update({
+        locals: authLocals,
         request: new Request("http://localhost/machines", { method: "POST", body: fields }),
       });
       assert.equal(result.ok, true);
       assert.equal(rpc.mock.callCount(), callsBefore + 1);
       const call = rpc.mock.calls.at(-1);
       assert.ok(call);
+      assert.ok(call.arguments[1] instanceof Metadata);
+      assert.deepEqual(call.arguments[1].get("authorization"), ["Bearer test-session-token"]);
       return call.arguments[0];
     };
     const slotsOnly = await save();
@@ -1308,6 +1348,7 @@ describe("machines page", () => {
 
     fields.set("codeProjects", "garimpo");
     const contradictory = await machinesActions.update({
+      locals: authLocals,
       request: new Request("http://localhost/machines", { method: "POST", body: fields }),
     });
     assert.equal(contradictory.status, 400);
@@ -1320,6 +1361,7 @@ describe("machines page", () => {
     fields.set("codeRule", "named-projects");
     const callsBefore = rpc.mock.callCount();
     const unnamed = await machinesActions.update({
+      locals: authLocals,
       request: new Request("http://localhost/machines", { method: "POST", body: fields }),
     });
     assert.equal(unnamed.status, 400);
@@ -1333,6 +1375,16 @@ describe("machines page", () => {
       assert.fail("An incomplete code rule must not reach CreatePairingToken.");
     });
     const result = await machinesActions.pair({
+      locals: {
+        session: {
+          token: "test-session-token",
+          userId: 1n,
+          email: "admin@example.com",
+          passwordMustChange: false,
+          expiresAt: new Date("2027-01-01T00:00:00Z"),
+          permissions: [],
+        },
+      },
       request: new Request("http://localhost/machines", {
         method: "POST",
         body: new URLSearchParams({
@@ -1766,6 +1818,13 @@ describe("machines page", () => {
   });
 
   it("rejects invalid inputs in machines form actions with 400 and field errors", async () => {
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     /** @param {Record<string, string>} entries */
     const makeEvent = (entries) => {
       const formData = new FormData();
@@ -1773,6 +1832,7 @@ describe("machines page", () => {
         formData.set(k, v);
       }
       return {
+        locals: authLocals,
         request: new Request("http://localhost/machines", { method: "POST", body: formData }),
       };
     };
@@ -1799,6 +1859,7 @@ describe("machines page", () => {
       payload.set("maxConcurrency", "4");
       if (labels !== undefined) payload.set("labels", labels);
       const rejected = await machinesActions.update({
+        locals: authLocals,
         request: new Request("http://localhost/machines", { method: "POST", body: payload }),
       });
       assert.equal(rejected.status, 400);
@@ -1919,7 +1980,17 @@ describe("machines page", () => {
         }
         t.mock.method(serverControl(), "listWorkers", listWorkers);
         const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
-        return await load({ depends: () => {}, url: new URL(requestHref) });
+        return await load({
+          depends: () => {},
+          locals: {
+            session: {
+              status: "authenticated",
+              token: "test-session-token",
+              publicId: "admin-1",
+            },
+          },
+          url: new URL(requestHref),
+        });
       } finally {
         await server.close();
       }
@@ -2250,6 +2321,13 @@ describe("machines page", () => {
       const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
       const loaded = await load({
         depends: () => {},
+        locals: {
+          session: {
+            status: "authenticated",
+            token: "test-session-token",
+            publicId: "admin-1",
+          },
+        },
         url: new URL("http://localhost/machines?pair=1&preset=deploy"),
       });
       assert.equal(loaded.controls.pair, true);
@@ -2631,8 +2709,16 @@ describe("machines page", () => {
       },
     );
 
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     const okResult = await load({
       depends: () => {},
+      locals: authLocals,
       url: new URL("https://garimpo.tail174781.ts.net/machines"),
     });
     assert.equal(okResult.problem, null);
@@ -2681,6 +2767,7 @@ describe("machines page", () => {
 
     const degraded = await load({
       depends: () => {},
+      locals: authLocals,
       url: new URL("https://garimpo.tail174781.ts.net/machines"),
     });
     assert.equal(degraded.problem, null);
@@ -2712,6 +2799,7 @@ describe("machines page", () => {
       );
       const malformed = await load({
         depends: () => {},
+        locals: authLocals,
         url: new URL("https://garimpo.tail174781.ts.net/machines"),
       });
       assert.equal(malformed.problem, null);
@@ -2733,6 +2821,7 @@ describe("machines page", () => {
     );
     const unreadableWorker = await load({
       depends: () => {},
+      locals: authLocals,
       url: new URL("https://garimpo.tail174781.ts.net/machines"),
     });
     assert.deepEqual(unreadableWorker.workers, []);
@@ -3216,6 +3305,13 @@ describe("machines page", () => {
 
   it("validates, saves, clears, and protects worker budgets in the update action", async (t) => {
     const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     /**
      * @param {Control.UpdateWorkerRequest} request
      * @param {unknown} _metadata
@@ -3271,7 +3367,10 @@ describe("machines page", () => {
       });
     /** @param {Record<string, string>} overrides */
     const postWithoutBudgetFields = (overrides = {}) =>
-      machinesActions.update({ request: request({ ...baseFields, ...overrides }) });
+      machinesActions.update({
+        locals: authLocals,
+        request: request({ ...baseFields, ...overrides }),
+      });
     /** @param {Record<string, string>} overrides */
     const post = (overrides = {}) => postWithoutBudgetFields({ ...newBudget, ...overrides });
 
@@ -3341,7 +3440,10 @@ describe("machines page", () => {
     assert.equal(deployKeepsBudget.data.values.budgetCoresMillicores, "12000");
     assert.equal(rpc.mock.callCount(), callsBeforeBlank);
 
-    const cleared = await machinesActions.clearBudget({ request: request({ workerId: "7" }) });
+    const cleared = await machinesActions.clearBudget({
+      locals: authLocals,
+      request: request({ workerId: "7" }),
+    });
     assert.equal(cleared.ok, true);
     assert.equal(cleared.action, "clearBudget");
     const clearReq = rpc.mock.calls.at(-1)?.arguments[0];
@@ -3352,7 +3454,10 @@ describe("machines page", () => {
     assert.equal(clearReq.maxConcurrency, undefined);
     assert.equal(clearReq.labels, undefined);
 
-    const badClear = await machinesActions.clearBudget({ request: request({ workerId: "x" }) });
+    const badClear = await machinesActions.clearBudget({
+      locals: authLocals,
+      request: request({ workerId: "x" }),
+    });
     assert.equal(badClear.status, 400);
 
     for (const [originalSchedulingMode, schedulingMode] of [
@@ -3396,6 +3501,7 @@ describe("machines page", () => {
     assert.match(grpcRejected.data.problem, /deploy workers cannot use budget leasing/i);
     assert.equal(grpcRejected.data.values.budgetCoresMillicores, "12000");
     const clearRejected = await machinesActions.clearBudget({
+      locals: authLocals,
       request: request({ workerId: "7" }),
     });
     assert.equal(clearRejected.status, 400);

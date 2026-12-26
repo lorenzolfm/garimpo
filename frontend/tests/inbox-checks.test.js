@@ -88,7 +88,6 @@ before(async () => {
   register(
     control.ControlService,
     noted((method) => (method === "SweepInsights" ? { created: 3, updated: 4 } : {})),
-    false,
   );
 });
 

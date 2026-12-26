@@ -457,12 +457,28 @@ async fn until_job_states(
     }
 }
 
+fn bearer_rpc<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() {
     let test_database = database::testing::test_database().await;
     let look = look(test_database.url()).await;
-    let mut leader =
-        crate::booted::Booted::start("worker_restart_reap", test_database.url(), &[]).await;
+    let name = "worker_restart_reap";
+    let granter =
+        crate::admin::run(name, test_database.url(), crate::admin::KEYS, "granter@example.com\n")
+            .await;
+    let operator =
+        crate::admin::run(name, test_database.url(), crate::admin::KEYS, "operator@example.com\n")
+            .await;
+    assert!(granter.status.success(), "{granter:?}");
+    assert!(operator.status.success(), "{operator:?}");
+    let granter = String::from_utf8(granter.stdout).unwrap();
+    let operator = String::from_utf8(operator.stdout).unwrap();
+    let leader = crate::booted::Booted::start(name, test_database.url(), &[]).await;
     leader.line(LEADING).await;
 
     let crons_before: i64 = look.query_one("SELECT count(*) FROM crons", &[]).await.unwrap().get(0);
@@ -477,39 +493,82 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     std::fs::create_dir_all(&state_dir).unwrap();
     let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "reap-restart");
 
-    let channel = leader.channel().await;
-    let mut control = crate::proto::control_service_client::ControlServiceClient::new(channel);
+    let admin_channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", leader.admin_address))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut admin =
+        crate::admin_proto::admin_service_client::AdminServiceClient::new(admin_channel.clone());
+    let granter_token =
+        crate::admin::token_after_password_change(&mut admin, "granter@example.com", &granter)
+            .await;
+    let admin_token =
+        crate::admin::token_after_password_change(&mut admin, "operator@example.com", &operator)
+            .await;
+    let operator_public_id = crate::admin::shown(&operator, "public id").to_owned();
+    for method in [
+        "/garimpo.v1.ControlService/UpsertProject",
+        "/garimpo.v1.ControlService/CreatePairingToken",
+        "/garimpo.v1.ControlService/TriggerRun",
+    ] {
+        let proof = crate::admin_proto::PasswordProof {
+            password: crate::admin::CHANGED_PASSWORD.to_owned(),
+            second_factor: Some(crate::admin_proto::password_proof::SecondFactor::None(())),
+        };
+        let grant = crate::admin_proto::GrantPermissionRequest {
+            public_id: operator_public_id.clone(),
+            method: method.to_owned(),
+            expiry: Some(crate::admin_proto::grant_permission_request::Expiry::Never(())),
+            proof: Some(crate::admin_proto::StepUpProof {
+                by: Some(crate::admin_proto::step_up_proof::By::Password(proof)),
+            }),
+        };
+        admin.grant_permission(bearer_rpc(grant, &granter_token)).await.unwrap();
+    }
+
+    let mut control =
+        crate::proto::control_service_client::ControlServiceClient::new(admin_channel);
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "reap-restart".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "reap-restart".to_owned(),
-            github_repo_id: 246_001,
-            installation_id: 246_002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_rpc(
+            crate::proto::UpsertProjectRequest {
+                slug: "reap-restart".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "reap-restart".to_owned(),
+                github_repo_id: 246_001,
+                installation_id: 246_002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .project
         .unwrap();
     let pairing = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_rpc(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -531,19 +590,22 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     };
 
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: head_sha.clone(),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![make_job("lost-requeue", 2), make_job("lost-default", 1)],
-        })
+        .trigger_run(bearer_rpc(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: head_sha.clone(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![make_job("lost-requeue", 2), make_job("lost-default", 1)],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 
@@ -572,19 +634,22 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     .await;
 
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha,
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![make_job("after-restart", 1)],
-        })
+        .trigger_run(bearer_rpc(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha,
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![make_job("after-restart", 1)],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 

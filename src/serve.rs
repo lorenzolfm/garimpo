@@ -57,9 +57,9 @@ pub(crate) fn spawn_drained(
     let (draining, drain) = stop::Draining::within(tasks);
     let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
     tasks.spawn("gRPC", |stop| crate::serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
-    let admin_draining = draining.clone();
+    let (admin_app_state, admin_draining) = (state.clone(), draining.clone());
     tasks.spawn("admin gRPC", |stop| {
-        crate::serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
+        crate::serve::admin_grpc(admin_grpc, admin, admin_app_state, admin_draining, stop.closed())
     });
     let rest_draining = draining.clone();
     tasks.spawn("REST", |stop| crate::serve::rest(rest, state, rest_draining, stop.closed()));
@@ -73,35 +73,43 @@ async fn grpc(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let routes = handlers::grpc::routes(state);
-    serve_routes(listener, handlers::proto::FILE_DESCRIPTOR_SET, routes, None, draining, shutdown)
-        .await
+    let descriptors = [handlers::proto::FILE_DESCRIPTOR_SET];
+    serve_routes(listener, &descriptors, routes, None, draining, shutdown).await
 }
 
 pub(crate) async fn admin_grpc(
     listener: tokio::net::TcpListener,
     state: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
+    app_state: handlers::state::AppState,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let descriptors = handlers::proto::admin::FILE_DESCRIPTOR_SET;
+    let descriptors =
+        [handlers::proto::admin::FILE_DESCRIPTOR_SET, handlers::proto::CONTROL_FILE_DESCRIPTOR_SET];
     let streams = Some(handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX);
-    handlers::grpc::admin::routes(state)
+    handlers::grpc::admin::routes(state, app_state)
         .serve_with(|routes| {
-            serve_routes(listener, descriptors, routes, streams, draining, shutdown)
+            serve_routes(listener, &descriptors, routes, streams, draining, shutdown)
         })
         .await
 }
 
 async fn serve_routes(
     listener: tokio::net::TcpListener,
-    descriptors: &'static [u8],
+    descriptors: &[&'static [u8]],
     routes: tonic::service::Routes,
     streams_per_connection_max: Option<std::num::NonZeroU32>,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let reflected = [descriptors, tonic_health::pb::FILE_DESCRIPTOR_SET];
-    let service_names: Vec<_> = services(descriptors).into_iter().map(|(name, _)| name).collect();
+    let mut reflected = Vec::with_capacity(descriptors.len() + 1);
+    reflected.extend_from_slice(descriptors);
+    reflected.push(tonic_health::pb::FILE_DESCRIPTOR_SET);
+    let service_names: Vec<_> = descriptors
+        .iter()
+        .flat_map(|descriptors| services(descriptors))
+        .map(|(name, _)| name)
+        .collect();
     assert!(!service_names.is_empty(), "the protos define this project's services");
     let mut reporter = tonic_health::server::HealthReporter::new();
     for name in &service_names {
@@ -122,7 +130,7 @@ async fn serve_routes(
     };
 
     let mut reflection = tonic_reflection::server::Builder::configure();
-    for descriptors in reflected {
+    for descriptors in &reflected {
         reflection = reflection.register_encoded_file_descriptor_set(descriptors);
     }
     let reflection = reflection.build_v1()?;

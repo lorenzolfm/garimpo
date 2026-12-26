@@ -58,7 +58,7 @@ before(async () => {
     updatedAt: at,
     mode: 1,
   };
-  register(RunsService, () => ({ project }), false);
+  register(RunsService, () => ({ project }));
   register(proto.ProjectAnalysisService, (method, request) => {
     calls.push({ method, request });
     if (refusal && method !== "GetAnalystInsight") {

@@ -19,8 +19,8 @@ async function checkSentinel(): Promise<Checked> {
   return { outcome: "worked", text: failures > 0 ? `${seen} ${failed}` : seen };
 }
 
-async function checkInsights(): Promise<Checked> {
-  const { created, updated } = await sweepInsights();
+async function checkInsights(sessionToken: string): Promise<Checked> {
+  const { created, updated } = await sweepInsights(sessionToken);
   return { outcome: "worked", text: `${created} new, ${updated} updated.` };
 }
 
@@ -36,8 +36,11 @@ function resultOf(
   return { source, outcome: "failed", text: problemOf(settled.reason) };
 }
 
-export async function checkSources(): Promise<CheckResultView[]> {
-  const [sentinel, insights] = await Promise.allSettled([checkSentinel(), checkInsights()]);
+export async function checkSources(sessionToken: string): Promise<CheckResultView[]> {
+  const [sentinel, insights] = await Promise.allSettled([
+    checkSentinel(),
+    checkInsights(sessionToken),
+  ]);
   return [
     resultOf("sentinel", sentinel, (caught) => sentinelProblem(caught).message),
     resultOf("insights", insights, grpcProblem),

@@ -5,20 +5,24 @@ import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error } from "@sveltejs/kit";
 import type { RequestHandler } from "./$types";
 
-export const GET: RequestHandler = async ({ params }) => {
+export const GET: RequestHandler = async ({ locals, params }) => {
+  if (locals.session?.status !== "authenticated") {
+    error(401, "Authentication required.");
+  }
+  const sessionToken = locals.session.token;
   const { slug, artifactId } = params;
   if (!isValidProjectSlug(slug) || !isValidUuid(artifactId)) {
     error(404, "No such crash artifact.");
   }
   try {
-    const report = await getCrashReport(artifactId);
+    const report = await getCrashReport(artifactId, sessionToken);
     if (report.project.slug !== slug) {
       error(404, "No such crash artifact.");
     }
     if (report.payloadPreview === null) {
       error(404, "Crash artifact payload not found.");
     }
-    const { filename, content } = await fetchArtifactPayload(artifactId);
+    const { filename, content } = await fetchArtifactPayload(artifactId, sessionToken);
     const safeName = sanitizeDownloadFilename(report.filename || filename);
     return new Response(content, {
       status: 200,

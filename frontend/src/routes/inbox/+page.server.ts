@@ -31,8 +31,8 @@ export const load: PageServerLoad = async ({ locals, url, cookies }) => {
 
 export const actions: Actions = {
   check: async ({ locals }) => {
-    requireAuthenticatedSession(locals);
-    return { checked: await checkSources() };
+    const { token } = requireAuthenticatedSession(locals);
+    return { checked: await checkSources(token) };
   },
   group: async ({ locals, request, url, cookies }) => {
     requireAuthenticatedSession(locals);

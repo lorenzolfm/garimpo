@@ -1,3 +1,4 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   PROJECTS_LIMIT,
   RUNS_FETCH_MAX,
@@ -24,7 +25,14 @@ import {
 } from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { type DispatchInputSpecView, type HeldRunCount, type RunView } from "$lib/runs";
-import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
+import {
+  authMetadata,
+  control,
+  describeGrpcError,
+  grpcStatusToHttp,
+  invariant,
+  unary,
+} from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -59,9 +67,9 @@ type UndeclaredState =
   | { kind: "listed"; repos: UndeclaredRepoView[] }
   | { kind: "error"; problem: string };
 
-async function loadUndeclaredState(): Promise<UndeclaredState> {
+async function loadUndeclaredState(sessionToken: string): Promise<UndeclaredState> {
   try {
-    const response = await listUndeclaredRepos();
+    const response = await listUndeclaredRepos(sessionToken);
     const outcome = response.outcome;
     switch (outcome.oneofKind) {
       case "notConfigured":
@@ -100,10 +108,15 @@ type RecentRunsResult =
   | { readonly ok: true; readonly runs: readonly RunView[] }
   | { readonly ok: false; readonly problem: string };
 
-async function loadRecentRuns(): Promise<RecentRunsResult> {
+async function loadRecentRuns(sessionToken: string): Promise<RecentRunsResult> {
   try {
     const client = control();
-    const response = await unary(client, client.listRuns, { limit: RUNS_FETCH_MAX });
+    const response = await unary(
+      client,
+      client.listRuns,
+      { limit: RUNS_FETCH_MAX },
+      { metadata: authMetadata(sessionToken) },
+    );
     invariant(
       response.runs.length <= RUNS_FETCH_MAX,
       `ListRuns returned ${response.runs.length} runs for limit ${RUNS_FETCH_MAX}`,
@@ -130,9 +143,9 @@ type HeldRunCountsResult =
   | { readonly ok: true; readonly counts: ReadonlyMap<string, number>; readonly hasMore: boolean }
   | { readonly ok: false; readonly problem: string };
 
-async function loadHeldRunCounts(): Promise<HeldRunCountsResult> {
+async function loadHeldRunCounts(sessionToken: string): Promise<HeldRunCountsResult> {
   try {
-    const { runs, hasMore } = await listHeldRuns(null);
+    const { runs, hasMore } = await listHeldRuns(sessionToken, null);
     const counts = new Map<string, number>();
     for (const run of runs) {
       const projectId = run.projectId.toString();
@@ -145,11 +158,12 @@ async function loadHeldRunCounts(): Promise<HeldRunCountsResult> {
   }
 }
 
-export const load: PageServerLoad = async ({ depends, url }) => {
+export const load: PageServerLoad = async ({ depends, locals, url }) => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:projects");
-  const undeclaredState = loadUndeclaredState();
-  const recentRunsPromise = loadRecentRuns();
-  const heldRunCountsPromise = loadHeldRunCounts();
+  const undeclaredState = loadUndeclaredState(session.token);
+  const recentRunsPromise = loadRecentRuns(session.token);
+  const heldRunCountsPromise = loadHeldRunCounts(session.token);
 
   let projects: {
     id: string;
@@ -176,7 +190,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   }[] = [];
   let problem: string | null = null;
   try {
-    const listed = await listProjects();
+    const listed = await listProjects(session.token);
     invariant(
       listed.length <= PROJECTS_LIMIT,
       `ListProjects returned ${listed.length} projects for limit ${PROJECTS_LIMIT}`,
@@ -236,7 +250,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
           continue;
         }
         try {
-          results[index] = await getDispatchInputs(parsedId, project.defaultBranch);
+          results[index] = await getDispatchInputs(session.token, parsedId, project.defaultBranch);
         } catch (caught) {
           console.warn(`GetDispatchInputs failed for project #${project.id}:`, caught);
         }
@@ -306,9 +320,13 @@ function text(form: FormData, name: string): string {
 }
 
 export const actions: Actions = {
-  run: async ({ request }) => handleManualRunAction(request),
+  run: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
+    return handleManualRunAction(session.token, request);
+  },
 
-  upsert: async ({ request }) => {
+  upsert: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const slug = text(form, "slug").trim();
     const owner = text(form, "owner").trim();
@@ -401,7 +419,7 @@ export const actions: Actions = {
       }
     } else {
       try {
-        const existing = await listProjects();
+        const existing = await listProjects(session.token);
         const ownerLower = owner.toLowerCase();
         const repoLower = repo.toLowerCase();
         const match = existing.find(
@@ -426,29 +444,34 @@ export const actions: Actions = {
     }
     try {
       const client = control();
-      await unary(client, client.upsertProject, {
-        slug,
-        githubOwner: owner,
-        githubRepo: repo,
-        githubRepoId: repoId,
-        installationId,
-        visibility: isPrivate
-          ? { oneofKind: "private", private: {} }
-          : { oneofKind: "public", public: {} },
-        trustPolicy: {
-          oneofKind: "trustedAuthorsOnly",
-          trustedAuthorsOnly: { trustedAuthors: [owner], allowForks: false },
+      await unary(
+        client,
+        client.upsertProject,
+        {
+          slug,
+          githubOwner: owner,
+          githubRepo: repo,
+          githubRepoId: repoId,
+          installationId,
+          visibility: isPrivate
+            ? { oneofKind: "private", private: {} }
+            : { oneofKind: "public", public: {} },
+          trustPolicy: {
+            oneofKind: "trustedAuthorsOnly",
+            trustedAuthorsOnly: { trustedAuthors: [owner], allowForks: false },
+          },
+          defaultLabels: [],
+          enabled: true,
+          createOnly: values.createOnly,
+          mode: form.has("mode")
+            ? mode === "shadow"
+              ? ProjectMode.SHADOW
+              : ProjectMode.GATE
+            : undefined,
+          defaultBranch,
         },
-        defaultLabels: [],
-        enabled: true,
-        createOnly: values.createOnly,
-        mode: form.has("mode")
-          ? mode === "shadow"
-            ? ProjectMode.SHADOW
-            : ProjectMode.GATE
-          : undefined,
-        defaultBranch,
-      });
+        { metadata: authMetadata(session.token) },
+      );
     } catch (caught) {
       const error = describeGrpcError(caught, { service: "control" });
       return upsertFail(grpcStatusToHttp(error.code), values, error.message);

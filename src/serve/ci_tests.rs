@@ -1,5 +1,10 @@
 type ControlClient =
     crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+type ProjectsClient =
+    crate::proto::projects_service_client::ProjectsServiceClient<tonic::transport::Channel>;
+type RunsClient = crate::proto::runs_service_client::RunsServiceClient<tonic::transport::Channel>;
+type GarimpoClient =
+    crate::proto::garimpo_service_client::GarimpoServiceClient<tonic::transport::Channel>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
@@ -9,26 +14,44 @@ fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
     request
 }
 
+async fn connect_control(served: &crate::testing::Served) -> (ControlClient, String) {
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    (ControlClient::new(admin_channel), token)
+}
+
 #[tokio::test]
 async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab-2".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -145,29 +168,32 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     assert_eq!(stored.get::<_, Option<String>>(0).as_deref(), Some("siqjsnab0mxz"));
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "garimpo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "garimpo".to_owned(),
-            github_repo_id: 1001,
-            installation_id: 2002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(
-                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                    crate::proto::TrustedAuthorsPolicyInput {
-                        trusted_authors: vec!["lorenzolfm".to_owned()],
-                        allow_forks: false,
-                    },
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: 1001,
+                installation_id: 2002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                        crate::proto::TrustedAuthorsPolicyInput {
+                            trusted_authors: vec!["lorenzolfm".to_owned()],
+                            allow_forks: false,
+                        },
+                    ),
                 ),
-            ),
-            default_labels: vec!["nix".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+                default_labels: vec!["nix".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -175,22 +201,28 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .unwrap();
 
     control
-        .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
-            project_id: project.id,
-            name: "DEPLOY_TOKEN".to_owned(),
-            branch_pattern: "refs/heads/main".to_owned(),
-            plaintext_value: b"secret-deploy-value".to_vec(),
-        })
+        .upsert_project_secret(bearer_request(
+            crate::proto::UpsertProjectSecretRequest {
+                project_id: project.id,
+                name: "DEPLOY_TOKEN".to_owned(),
+                branch_pattern: "refs/heads/main".to_owned(),
+                plaintext_value: b"secret-deploy-value".to_vec(),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 
     let Err(pr_secret_err) = control
-        .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
-            project_id: project.id,
-            name: "BAD_PR_SECRET".to_owned(),
-            branch_pattern: "refs/pull/1/head".to_owned(),
-            plaintext_value: b"nope".to_vec(),
-        })
+        .upsert_project_secret(bearer_request(
+            crate::proto::UpsertProjectSecretRequest {
+                project_id: project.id,
+                name: "BAD_PR_SECRET".to_owned(),
+                branch_pattern: "refs/pull/1/head".to_owned(),
+                plaintext_value: b"nope".to_vec(),
+            },
+            &admin_token,
+        ))
         .await
     else {
         panic!("expected PR-scoped secret to be rejected");
@@ -198,60 +230,66 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     assert_eq!(pr_secret_err.code(), tonic::Code::InvalidArgument);
 
     let nul_spec_err = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "a".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "bad-spec".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: r#"{"cmd":"echo \u0000"}"#.to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "a".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "bad-spec".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: r#"{"cmd":"echo \u0000"}"#.to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(nul_spec_err.code(), tonic::Code::InvalidArgument);
 
     let main_run = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
-                crate::proto::PushTriggerInput { base_sha: None },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "a".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "nix-eval".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec!["nix".to_owned()],
-                spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
-                max_attempts: Some(2),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                    crate::proto::PushTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "a".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "nix-eval".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["nix".to_owned()],
+                    spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
+                    max_attempts: Some(2),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -351,11 +389,14 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     assert_eq!(eval_completed.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
 
     let mut read_logs = control
-        .stream_job_logs(crate::proto::StreamJobLogsRequest {
-            job_id: eval_job.id,
-            after_seq: None,
-            follow: false,
-        })
+        .stream_job_logs(bearer_request(
+            crate::proto::StreamJobLogsRequest {
+                job_id: eval_job.id,
+                after_seq: None,
+                follow: false,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -369,29 +410,35 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     );
 
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::PullRequest(
-                crate::proto::PullRequestTriggerInput { pr_number: 7, base_sha: "b".repeat(40) },
-            )),
-            ref_name: "refs/pull/7/head".to_owned(),
-            head_sha: "c".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "nix-eval".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec!["nix".to_owned()],
-                spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::PullRequest(
+                    crate::proto::PullRequestTriggerInput {
+                        pr_number: 7,
+                        base_sha: "b".repeat(40),
+                    },
+                )),
+                ref_name: "refs/pull/7/head".to_owned(),
+                head_sha: "c".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "nix-eval".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["nix".to_owned()],
+                    spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 
@@ -424,7 +471,15 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .unwrap()
         .into_inner();
     assert!(!running.cancel_requested);
-    assert!(control.get_job_test_timings(timings).await.unwrap().into_inner().report.is_none());
+    assert!(
+        control
+            .get_job_test_timings(bearer_request(timings, &admin_token))
+            .await
+            .unwrap()
+            .into_inner()
+            .report
+            .is_none()
+    );
     let output = concat!(
         "PASS [4.321s] (1/2) lib slow_on_pr\n",
         "PASS [0.010s] (2/2) lib other\n",
@@ -491,7 +546,13 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .unwrap()
         .into_inner();
     assert_eq!(finished.job.unwrap().state, i32::from(crate::proto::JobState::Succeeded));
-    let report = control.get_job_test_timings(timings).await.unwrap().into_inner().report.unwrap();
+    let report = control
+        .get_job_test_timings(bearer_request(timings, &admin_token))
+        .await
+        .unwrap()
+        .into_inner()
+        .report
+        .unwrap();
     assert_eq!(report.attempt, 1);
     assert_eq!(report.suites.len(), 1);
     let suite = &report.suites[0];
@@ -505,29 +566,32 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     assert_eq!(report.junit.unwrap().passed, 1);
 
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
-                crate::proto::PushTriggerInput { base_sha: None },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "d".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "lint".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                    crate::proto::PushTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "d".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "lint".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
     let lint_assignment = worker_client
@@ -544,7 +608,10 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     assert!(lint_assignment.secrets.is_empty(), "a step that lists no secrets gets none");
 
     control
-        .revoke_worker(crate::proto::RevokeWorkerRequest { worker_id: worker.id })
+        .revoke_worker(bearer_request(
+            crate::proto::RevokeWorkerRequest { worker_id: worker.id },
+            &admin_token,
+        ))
         .await
         .unwrap();
     let revoked_hb = worker_client
@@ -586,37 +653,35 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 #[tokio::test]
 async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watch_cap() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let (mut control, admin_token) = connect_control(&served).await;
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "watch-ci".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "watch-ci".to_owned(),
-            github_repo_id: 7777,
-            installation_id: 8888,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(
-                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                    crate::proto::TrustedAuthorsPolicyInput {
-                        trusted_authors: vec!["lorenzolfm".to_owned()],
-                        allow_forks: false,
-                    },
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "watch-ci".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "watch-ci".to_owned(),
+                github_repo_id: 7777,
+                installation_id: 8888,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                        crate::proto::TrustedAuthorsPolicyInput {
+                            trusted_authors: vec!["lorenzolfm".to_owned()],
+                            allow_forks: false,
+                        },
+                    ),
                 ),
-            ),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -624,32 +689,35 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
         .unwrap();
 
     let triggered = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "e".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "step-a".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: "{}".to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "e".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "step-a".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -658,21 +726,26 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
 
     let mut held = Vec::with_capacity(crate::testing::STREAMS_MAX.get());
     for _ in 0..crate::testing::STREAMS_MAX.get() {
-        let mut stream =
-            control.watch_run(crate::proto::WatchRunRequest { run_id }).await.unwrap().into_inner();
+        let mut stream = control
+            .watch_run(bearer_request(crate::proto::WatchRunRequest { run_id }, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
         assert!(stream.message().await.unwrap().is_some());
         held.push(stream);
     }
 
-    let saturated = control.watch_run(crate::proto::WatchRunRequest { run_id }).await.unwrap_err();
+    let saturated = control
+        .watch_run(bearer_request(crate::proto::WatchRunRequest { run_id }, &admin_token))
+        .await
+        .unwrap_err();
     assert_eq!(saturated.code(), tonic::Code::ResourceExhausted);
 
     let mut non_follow = control
-        .stream_job_logs(crate::proto::StreamJobLogsRequest {
-            job_id,
-            after_seq: None,
-            follow: false,
-        })
+        .stream_job_logs(bearer_request(
+            crate::proto::StreamJobLogsRequest { job_id, after_seq: None, follow: false },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -682,7 +755,10 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
     drop(held);
     let mut reopened = None;
     for _ in 0..40 {
-        match control.watch_run(crate::proto::WatchRunRequest { run_id }).await {
+        match control
+            .watch_run(bearer_request(crate::proto::WatchRunRequest { run_id }, &admin_token))
+            .await
+        {
             Ok(response) => {
                 reopened = Some(response.into_inner());
                 break;
@@ -704,23 +780,26 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
 #[tokio::test]
 async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_its_ttl() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: None,
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: None,
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -755,54 +834,62 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         .into_inner();
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "tiny".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "tiny".to_owned(),
-            github_repo_id: 3003,
-            installation_id: 4004,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "tiny".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "tiny".to_owned(),
+                github_repo_id: 3003,
+                installation_id: 4004,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .project
         .unwrap();
     let triggered = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "b".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "flake-check".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: "{}".to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "b".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "flake-check".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -840,8 +927,11 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
         let reaped = features::ci_runs::reap_stale(&pool).await.unwrap();
         assert_eq!(reaped.expired_leases, 1);
-        let got =
-            control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+        let got = control
+            .get_run(bearer_request(crate::proto::GetRunRequest { run_id }, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
         assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::Queued));
 
@@ -868,7 +958,11 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
     let again = features::ci_runs::reap_stale(&pool).await.unwrap();
     assert_eq!(again.expired_leases, 0);
 
-    let got = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let got = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
     assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
     assert!(
@@ -901,12 +995,12 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
 #[tokio::test]
 async fn git_managed_projects_are_read_only_over_grpc_and_machine_bound_tokens_enforce_name() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let (database, close_pool) = database_runtime::Database::build(
@@ -940,7 +1034,10 @@ default_labels = [\"nix\"]
     ));
 
     let listed = control
-        .list_projects(crate::proto::ListProjectsRequest { limit: None })
+        .list_projects(bearer_request(
+            crate::proto::ListProjectsRequest { limit: None },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -948,42 +1045,48 @@ default_labels = [\"nix\"]
     assert!(listed.projects[0].managed_in_git);
 
     let denied = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "garimpo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "garimpo".to_owned(),
-            github_repo_id: 4242,
-            installation_id: 9001,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(
-                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                    crate::proto::TrustedAuthorsPolicyInput {
-                        trusted_authors: vec!["lorenzolfm".to_owned()],
-                        allow_forks: false,
-                    },
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: 4242,
+                installation_id: 9001,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                        crate::proto::TrustedAuthorsPolicyInput {
+                            trusted_authors: vec!["lorenzolfm".to_owned()],
+                            allow_forks: false,
+                        },
+                    ),
                 ),
-            ),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(denied.code(), tonic::Code::FailedPrecondition);
 
     let bound = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["nix".to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
-            machine_name: Some("homelab-2".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["nix".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+                machine_name: Some("homelab-2".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1057,23 +1160,26 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
     use prost::Message as _;
 
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1109,29 +1215,32 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
     let bearer = paired.bearer_token;
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "stats-check".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "stats-check".to_owned(),
-            github_repo_id: 99_107,
-            installation_id: 42_107,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(
-                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                    crate::proto::TrustedAuthorsPolicyInput {
-                        trusted_authors: vec!["lorenzolfm".to_owned()],
-                        allow_forks: false,
-                    },
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "stats-check".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "stats-check".to_owned(),
+                github_repo_id: 99_107,
+                installation_id: 42_107,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                        crate::proto::TrustedAuthorsPolicyInput {
+                            trusted_authors: vec!["lorenzolfm".to_owned()],
+                            allow_forks: false,
+                        },
+                    ),
                 ),
-            ),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1139,32 +1248,35 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
         .unwrap();
 
     let triggered = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "legacy-job".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: "{}".to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "legacy-job".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1276,25 +1388,431 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
 }
 
 #[tokio::test]
+async fn control_plane_services_require_admin_listener_session_and_rbac_grants() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let public_channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    let mut public_garimpo = GarimpoClient::new(public_channel.clone());
+    let ping = public_garimpo.ping(crate::proto::PingRequest {}).await.unwrap().into_inner();
+    assert_ne!(ping.message, "");
+
+    let mut public_worker = WorkerClient::new(public_channel.clone());
+    let unauth_hb = public_worker
+        .heartbeat(crate::proto::HeartbeatRequest {
+            budget_limit: None,
+            nix_daemon_memory: None,
+            build: None,
+            owner_budget: None,
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 10_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                fuzz: false,
+                batch_lane: None,
+            }),
+            accepting_work: true,
+            active_jobs: 0,
+            blocked_ci_slots: 0,
+            blocked_ci_slots_by: None,
+            rooted_run_ids: Vec::new(),
+            gate: None,
+            headroom: None,
+            supports_budget_leasing: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unauth_hb.code(), tonic::Code::Unauthenticated);
+
+    let mut public_control = ControlClient::new(public_channel.clone());
+    let mut public_projects = ProjectsClient::new(public_channel.clone());
+    let mut public_runs = RunsClient::new(public_channel);
+    assert_eq!(
+        public_control
+            .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: None,
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            })
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unimplemented,
+    );
+    assert_eq!(
+        public_control
+            .revoke_worker(crate::proto::RevokeWorkerRequest { worker_id: 1 })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented,
+    );
+    assert_eq!(
+        public_projects
+            .list_domain_projects(crate::proto::ListDomainProjectsRequest {
+                limit: None,
+                after: None,
+                include_disabled: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented,
+    );
+    assert_eq!(
+        public_runs
+            .cancel_run(crate::proto::RunsServiceCancelRunRequest {
+                public_id: "not-a-uuid".to_owned(),
+                reason: None,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented,
+    );
+
+    let mut admin_control = ControlClient::new(admin_channel.clone());
+    let mut admin_projects = ProjectsClient::new(admin_channel.clone());
+    let mut admin_runs = RunsClient::new(admin_channel.clone());
+
+    assert_eq!(
+        admin_control
+            .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: None,
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            })
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unauthenticated,
+    );
+    assert_eq!(
+        admin_control
+            .revoke_worker(crate::proto::RevokeWorkerRequest { worker_id: 1 })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated,
+    );
+    assert_eq!(
+        admin_control
+            .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
+                project_id: 0,
+                name: String::new(),
+                branch_pattern: String::new(),
+                plaintext_value: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated,
+    );
+    assert_eq!(
+        admin_projects
+            .list_domain_projects(crate::proto::ListDomainProjectsRequest {
+                limit: None,
+                after: None,
+                include_disabled: false,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated,
+    );
+    assert_eq!(
+        admin_runs
+            .cancel_run(crate::proto::RunsServiceCancelRunRequest {
+                public_id: "not-a-uuid".to_owned(),
+                reason: None,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated,
+    );
+
+    let (_, granter_initial) =
+        crate::testing::create_admin_account(served.test_database.database_url(), "a@example.com")
+            .await;
+    let (operator_public_id, operator_initial) =
+        crate::testing::create_admin_account(served.test_database.database_url(), "b@example.com")
+            .await;
+
+    let mut admin_svc =
+        crate::proto::admin::admin_service_client::AdminServiceClient::new(admin_channel);
+    let granter_token = admin_svc
+        .sign_in(crate::proto::admin::SignInRequest {
+            email: "a@example.com".to_owned(),
+            password: granter_initial.clone(),
+            second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::None(())),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .session_token;
+    let granter_password = "correct horse battery staple";
+    admin_svc
+        .change_password(bearer_request(
+            crate::proto::admin::ChangePasswordRequest {
+                current_password: granter_initial,
+                new_password: granter_password.to_owned(),
+                second_factor: Some(
+                    crate::proto::admin::change_password_request::SecondFactor::None(()),
+                ),
+            },
+            &granter_token,
+        ))
+        .await
+        .unwrap();
+
+    let operator_token = admin_svc
+        .sign_in(crate::proto::admin::SignInRequest {
+            email: "b@example.com".to_owned(),
+            password: operator_initial.clone(),
+            second_factor: Some(crate::proto::admin::sign_in_request::SecondFactor::None(())),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .session_token;
+
+    let must_change_err = admin_projects
+        .list_domain_projects(bearer_request(
+            crate::proto::ListDomainProjectsRequest {
+                limit: None,
+                after: None,
+                include_disabled: false,
+            },
+            &operator_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(must_change_err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(must_change_err.message(), handlers::grpc::admin::MUST_CHANGE);
+
+    admin_svc
+        .change_password(bearer_request(
+            crate::proto::admin::ChangePasswordRequest {
+                current_password: operator_initial,
+                new_password: "another correct horse battery".to_owned(),
+                second_factor: Some(
+                    crate::proto::admin::change_password_request::SecondFactor::None(()),
+                ),
+            },
+            &operator_token,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        admin_control
+            .create_pairing_token(bearer_request(
+                crate::proto::CreatePairingTokenRequest {
+                    labels: Vec::new(),
+                    ttl: None,
+                    machine_name: None,
+                    code_rule: Some(crate::proto::WorkerCodeRule {
+                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                    }),
+                },
+                &operator_token,
+            ))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    assert_eq!(
+        admin_control
+            .revoke_worker(bearer_request(
+                crate::proto::RevokeWorkerRequest { worker_id: 1 },
+                &operator_token,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    assert_eq!(
+        admin_control
+            .upsert_project_secret(bearer_request(
+                crate::proto::UpsertProjectSecretRequest {
+                    project_id: 1,
+                    name: "SECRET".to_owned(),
+                    branch_pattern: "refs/heads/main".to_owned(),
+                    plaintext_value: b"val".to_vec(),
+                },
+                &operator_token,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    assert_eq!(
+        admin_projects
+            .list_domain_projects(bearer_request(
+                crate::proto::ListDomainProjectsRequest {
+                    limit: None,
+                    after: None,
+                    include_disabled: false,
+                },
+                &operator_token,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    assert_eq!(
+        admin_runs
+            .cancel_run(bearer_request(
+                crate::proto::RunsServiceCancelRunRequest {
+                    public_id: "not-a-uuid".to_owned(),
+                    reason: None,
+                },
+                &operator_token,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+
+    for permission in [
+        features::admin_permissions::Permission::CONTROL_CREATE_PAIRING_TOKEN,
+        features::admin_permissions::Permission::PROJECTS_LIST_DOMAIN_PROJECTS,
+    ] {
+        admin_svc
+            .grant_permission(bearer_request(
+                crate::proto::admin::GrantPermissionRequest {
+                    public_id: operator_public_id.to_string(),
+                    method: permission.path(),
+                    expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(())),
+                    proof: Some(crate::proto::admin::StepUpProof {
+                        by: Some(crate::proto::admin::step_up_proof::By::Password(
+                            crate::proto::admin::PasswordProof {
+                                password: granter_password.to_owned(),
+                                second_factor: Some(
+                                    crate::proto::admin::password_proof::SecondFactor::None(()),
+                                ),
+                            },
+                        )),
+                    }),
+                },
+                &granter_token,
+            ))
+            .await
+            .unwrap();
+    }
+
+    let issued = admin_control
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(issued.token, "");
+
+    let projects = admin_projects
+        .list_domain_projects(bearer_request(
+            crate::proto::ListDomainProjectsRequest {
+                limit: None,
+                after: None,
+                include_disabled: false,
+            },
+            &operator_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(projects.projects.len(), 0);
+
+    assert_eq!(
+        admin_control
+            .revoke_worker(bearer_request(
+                crate::proto::RevokeWorkerRequest { worker_id: 1 },
+                &operator_token,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+    assert_eq!(
+        admin_control
+            .upsert_project_secret(bearer_request(
+                crate::proto::UpsertProjectSecretRequest {
+                    project_id: 1,
+                    name: "SECRET".to_owned(),
+                    branch_pattern: "refs/heads/main".to_owned(),
+                    plaintext_value: b"val".to_vec(),
+                },
+                &operator_token,
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied,
+    );
+}
+
+#[tokio::test]
 async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec![],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: Some("homelab-2".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec![],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some("homelab-2".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1330,22 +1848,27 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
     let bearer = paired.bearer_token;
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "garimpo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "garimpo".to_owned(),
-            github_repo_id: 9001,
-            installation_id: 8001,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec![],
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: 9001,
+                installation_id: 8001,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec![],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1353,32 +1876,35 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
         .unwrap();
 
     let triggered = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "nix-flake-check".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: vec![],
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec![],
-                spec_json: "{}".to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "nix-flake-check".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: vec![],
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec![],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1419,12 +1945,19 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
     let cause = i32::from(crate::proto::FailureCause::Code);
     assert_eq!(completed.job.unwrap().failure_cause, cause);
 
-    let got = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let got = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(got.run.unwrap().failure_cause, cause);
     assert_eq!(got.jobs[0].failure_cause, cause);
     assert_eq!(got.jobs[0].failure_line.as_deref(), Some(line));
-    let listed =
-        control.list_runs(crate::proto::ListRunsRequest::default()).await.unwrap().into_inner();
+    let listed = control
+        .list_runs(bearer_request(crate::proto::ListRunsRequest::default(), &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
         listed.runs.iter().map(|run| (run.id, run.failure_cause)).collect::<Vec<_>>(),
         [(run_id, cause)]
@@ -1435,7 +1968,10 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
     };
     let default_branch = crate::proto::FailureTrendRuns::DefaultBranch;
     let mut trend = async |request| {
-        control.get_failure_trend(request).await.map(|response| response.into_inner().days)
+        control
+            .get_failure_trend(bearer_request(request, &admin_token))
+            .await
+            .map(|response| response.into_inner().days)
     };
     let days = trend(request(Some(project.id), default_branch, Some(14))).await.unwrap();
     assert_eq!(days.len(), 14);
@@ -1462,23 +1998,26 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
 #[tokio::test]
 async fn control_grpc_returns_project_performance_and_insights() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec![],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: Some("homelab-2".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec![],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some("homelab-2".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1514,22 +2053,27 @@ async fn control_grpc_returns_project_performance_and_insights() {
     let bearer = paired.bearer_token;
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "garimpo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "garimpo".to_owned(),
-            github_repo_id: 9001,
-            installation_id: 8001,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec![],
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: 9001,
+                installation_id: 8001,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec![],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1537,32 +2081,35 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .unwrap();
 
     let triggered = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "nix-flake-check".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: vec![],
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec![],
-                spec_json: "{}".to_owned(),
-                max_attempts: None,
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "nix-flake-check".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: vec![],
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec![],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: None,
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1613,10 +2160,13 @@ async fn control_grpc_returns_project_performance_and_insights() {
     assert_eq!(completed.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
 
     let perf = control
-        .get_project_performance(crate::proto::GetProjectPerformanceRequest {
-            project_id: project.id,
-            window_days: Some(7),
-        })
+        .get_project_performance(bearer_request(
+            crate::proto::GetProjectPerformanceRequest {
+                project_id: project.id,
+                window_days: Some(7),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1628,37 +2178,43 @@ async fn control_grpc_returns_project_performance_and_insights() {
     assert_eq!(perf.worker_utilisation[0].worker_name, "homelab-2");
 
     let listed = control
-        .list_insights(crate::proto::ListInsightsRequest {
-            focus_id: None,
-            project_id: Some(project.id),
-            limit: Some(50),
-            signal_kind: None,
-            include_dismissed: None,
-        })
+        .list_insights(bearer_request(
+            crate::proto::ListInsightsRequest {
+                focus_id: None,
+                project_id: Some(project.id),
+                limit: Some(50),
+                signal_kind: None,
+                include_dismissed: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(listed.insights.len(), 0);
 
     let created = control
-        .create_insight(crate::proto::CreateInsightRequest {
-            project_slug: "garimpo".to_owned(),
-            metric: Some(crate::proto::InsightMetricInput {
-                metric: Some(crate::proto::insight_metric_input::Metric::JobDurationP95(())),
-            }),
-            scope: Some(crate::proto::InsightScope {
-                scope: Some(crate::proto::insight_scope::Scope::CheckName(
-                    "nix-flake-check".to_owned(),
-                )),
-            }),
-            title: "Reduce nix-flake-check duration".to_owned(),
-            action: "Split flake checks into parallel jobs".to_owned(),
-            github_issue_number: Some(142),
-            baseline_days: Some(30),
-            threshold_ratio: Some(0.15),
-            reflect_window_days: Some(7),
-            reflect_min_runs: Some(25),
-        })
+        .create_insight(bearer_request(
+            crate::proto::CreateInsightRequest {
+                project_slug: "garimpo".to_owned(),
+                metric: Some(crate::proto::InsightMetricInput {
+                    metric: Some(crate::proto::insight_metric_input::Metric::JobDurationP95(())),
+                }),
+                scope: Some(crate::proto::InsightScope {
+                    scope: Some(crate::proto::insight_scope::Scope::CheckName(
+                        "nix-flake-check".to_owned(),
+                    )),
+                }),
+                title: "Reduce nix-flake-check duration".to_owned(),
+                action: "Split flake checks into parallel jobs".to_owned(),
+                github_issue_number: Some(142),
+                baseline_days: Some(30),
+                threshold_ratio: Some(0.15),
+                reflect_window_days: Some(7),
+                reflect_min_runs: Some(25),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1672,13 +2228,16 @@ async fn control_grpc_returns_project_performance_and_insights() {
     assert_eq!(created.reflect_min_runs, 25);
 
     let listed_after = control
-        .list_insights(crate::proto::ListInsightsRequest {
-            focus_id: None,
-            project_id: Some(project.id),
-            limit: Some(50),
-            signal_kind: None,
-            include_dismissed: None,
-        })
+        .list_insights(bearer_request(
+            crate::proto::ListInsightsRequest {
+                focus_id: None,
+                project_id: Some(project.id),
+                limit: Some(50),
+                signal_kind: None,
+                include_dismissed: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1686,88 +2245,106 @@ async fn control_grpc_returns_project_performance_and_insights() {
     assert_eq!(listed_after.insights[0].id, created.id);
 
     let incompatible = control
-        .create_insight(crate::proto::CreateInsightRequest {
-            project_slug: "garimpo".to_owned(),
-            metric: Some(crate::proto::InsightMetricInput {
-                metric: Some(crate::proto::insight_metric_input::Metric::WorkerUtilisation(())),
-            }),
-            scope: Some(crate::proto::InsightScope {
-                scope: Some(crate::proto::insight_scope::Scope::CheckName(
-                    "nix-flake-check".to_owned(),
-                )),
-            }),
-            title: "Invalid metric scope pair".to_owned(),
-            action: "Should fail validation".to_owned(),
-            github_issue_number: None,
-            baseline_days: None,
-            threshold_ratio: None,
-            reflect_window_days: None,
-            reflect_min_runs: None,
-        })
+        .create_insight(bearer_request(
+            crate::proto::CreateInsightRequest {
+                project_slug: "garimpo".to_owned(),
+                metric: Some(crate::proto::InsightMetricInput {
+                    metric: Some(crate::proto::insight_metric_input::Metric::WorkerUtilisation(())),
+                }),
+                scope: Some(crate::proto::InsightScope {
+                    scope: Some(crate::proto::insight_scope::Scope::CheckName(
+                        "nix-flake-check".to_owned(),
+                    )),
+                }),
+                title: "Invalid metric scope pair".to_owned(),
+                action: "Should fail validation".to_owned(),
+                github_issue_number: None,
+                baseline_days: None,
+                threshold_ratio: None,
+                reflect_window_days: None,
+                reflect_min_runs: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(incompatible.code(), tonic::Code::InvalidArgument);
 
     let unknown_project = control
-        .create_insight(crate::proto::CreateInsightRequest {
-            project_slug: "nonexistent".to_owned(),
-            metric: Some(crate::proto::InsightMetricInput {
-                metric: Some(crate::proto::insight_metric_input::Metric::RunDurationP95(())),
-            }),
-            scope: Some(crate::proto::InsightScope {
-                scope: Some(crate::proto::insight_scope::Scope::Project(())),
-            }),
-            title: "Missing project".to_owned(),
-            action: "Should return not found".to_owned(),
-            github_issue_number: None,
-            baseline_days: None,
-            threshold_ratio: None,
-            reflect_window_days: None,
-            reflect_min_runs: None,
-        })
+        .create_insight(bearer_request(
+            crate::proto::CreateInsightRequest {
+                project_slug: "nonexistent".to_owned(),
+                metric: Some(crate::proto::InsightMetricInput {
+                    metric: Some(crate::proto::insight_metric_input::Metric::RunDurationP95(())),
+                }),
+                scope: Some(crate::proto::InsightScope {
+                    scope: Some(crate::proto::insight_scope::Scope::Project(())),
+                }),
+                title: "Missing project".to_owned(),
+                action: "Should return not found".to_owned(),
+                github_issue_number: None,
+                baseline_days: None,
+                threshold_ratio: None,
+                reflect_window_days: None,
+                reflect_min_runs: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(unknown_project.code(), tonic::Code::NotFound);
 
     let missing = control
-        .get_project_performance(crate::proto::GetProjectPerformanceRequest {
-            project_id: 999_999,
-            window_days: Some(7),
-        })
+        .get_project_performance(bearer_request(
+            crate::proto::GetProjectPerformanceRequest {
+                project_id: 999_999,
+                window_days: Some(7),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(missing.code(), tonic::Code::NotFound);
 
     let bad_window = control
-        .get_project_performance(crate::proto::GetProjectPerformanceRequest {
-            project_id: project.id,
-            window_days: Some(365),
-        })
+        .get_project_performance(bearer_request(
+            crate::proto::GetProjectPerformanceRequest {
+                project_id: project.id,
+                window_days: Some(365),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(bad_window.code(), tonic::Code::InvalidArgument);
 
     let swept = control
-        .sweep_insights(crate::proto::SweepInsightsRequest {
-            project_id: Some(project.id),
-            window_days: Some(30),
-        })
+        .sweep_insights(bearer_request(
+            crate::proto::SweepInsightsRequest {
+                project_id: Some(project.id),
+                window_days: Some(30),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(swept.projects_scanned, 1);
 
     let handoff_unconfigured = control
-        .handoff_insight(crate::proto::HandoffInsightRequest {
-            insight_id: created.id,
-            option_index: None,
-        })
+        .handoff_insight(bearer_request(
+            crate::proto::HandoffInsightRequest { insight_id: created.id, option_index: None },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(handoff_unconfigured.code(), tonic::Code::FailedPrecondition);
 
     let dismissed = control
-        .dismiss_insight(crate::proto::DismissInsightRequest { insight_id: created.id })
+        .dismiss_insight(bearer_request(
+            crate::proto::DismissInsightRequest { insight_id: created.id },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1776,63 +2353,76 @@ async fn control_grpc_returns_project_performance_and_insights() {
     assert!(matches!(dismissed.lifecycle, Some(crate::proto::insight::Lifecycle::Dismissed(_))));
 
     let listed_default = control
-        .list_insights(crate::proto::ListInsightsRequest {
-            focus_id: None,
-            project_id: Some(project.id),
-            limit: Some(50),
-            signal_kind: None,
-            include_dismissed: Some(false),
-        })
+        .list_insights(bearer_request(
+            crate::proto::ListInsightsRequest {
+                focus_id: None,
+                project_id: Some(project.id),
+                limit: Some(50),
+                signal_kind: None,
+                include_dismissed: Some(false),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
     assert!(listed_default.insights.iter().all(|item| item.id != created.id));
 
     let listed_with_dismissed = control
-        .list_insights(crate::proto::ListInsightsRequest {
-            focus_id: Some(created.id),
-            project_id: Some(project.id),
-            limit: Some(50),
-            signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Ci)),
-            include_dismissed: Some(true),
-        })
+        .list_insights(bearer_request(
+            crate::proto::ListInsightsRequest {
+                focus_id: Some(created.id),
+                project_id: Some(project.id),
+                limit: Some(50),
+                signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Ci)),
+                include_dismissed: Some(true),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
     assert!(listed_with_dismissed.insights.iter().any(|item| item.id == created.id));
 
     let bad_signal = control
-        .list_insights(crate::proto::ListInsightsRequest {
-            focus_id: None,
-            project_id: Some(project.id),
-            limit: Some(50),
-            signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Unspecified)),
-            include_dismissed: Some(false),
-        })
+        .list_insights(bearer_request(
+            crate::proto::ListInsightsRequest {
+                focus_id: None,
+                project_id: Some(project.id),
+                limit: Some(50),
+                signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Unspecified)),
+                include_dismissed: Some(false),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(bad_signal.code(), tonic::Code::InvalidArgument);
 }
+
 #[tokio::test]
 async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: None,
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: None,
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1867,54 +2457,62 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .into_inner();
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "isolated".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "isolated".to_owned(),
-            github_repo_id: 7007,
-            installation_id: 8008,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "isolated".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "isolated".to_owned(),
+                github_repo_id: 7007,
+                installation_id: 8008,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .project
         .unwrap();
     let triggered = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "c".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "flake-check".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: "{}".to_owned(),
-                max_attempts: Some(2),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "c".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "flake-check".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(2),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1950,8 +2548,11 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .into_inner();
     assert!(idle_response.assignment.is_none());
 
-    let before_reap =
-        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let before_reap = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(before_reap.jobs[0].state, i32::from(crate::proto::JobState::Leased));
 
     let (database, _close) = database_runtime::Database::build_with_budgeting(
@@ -1963,8 +2564,11 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
     let reaped = features::ci_runs::reap_stale(&pool).await.unwrap();
     assert_eq!(reaped.expired_leases, 1);
 
-    let after_reap =
-        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let after_reap = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(after_reap.jobs[0].state, i32::from(crate::proto::JobState::Queued));
 
     let second = worker_client
@@ -1986,30 +2590,30 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
 #[tokio::test]
 async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitted() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let (mut control, admin_token) = connect_control(&served).await;
 
     let defaulted = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "legacy-client".to_owned(),
-            github_owner: "acme".to_owned(),
-            github_repo: "legacy-client".to_owned(),
-            github_repo_id: 50_001,
-            installation_id: 60_001,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "legacy-client".to_owned(),
+                github_owner: "acme".to_owned(),
+                github_repo: "legacy-client".to_owned(),
+                github_repo_id: 50_001,
+                installation_id: 60_001,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2030,12 +2634,15 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
         ..Default::default()
     };
     let shadow = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            create_only: true,
-            mode: Some(i32::from(crate::proto::ProjectMode::Shadow)),
-            default_branch: Some("trunk".to_owned()),
-            ..request.clone()
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                create_only: true,
+                mode: Some(i32::from(crate::proto::ProjectMode::Shadow)),
+                default_branch: Some("trunk".to_owned()),
+                ..request.clone()
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2045,24 +2652,35 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
     assert_eq!(shadow.default_branch, "trunk");
 
     let collision = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            create_only: true,
-            github_owner: "other".to_owned(),
-            github_repo_id: 50_003,
-            ..request.clone()
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                create_only: true,
+                github_owner: "other".to_owned(),
+                github_repo_id: 50_003,
+                ..request.clone()
+            },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(collision.code(), tonic::Code::AlreadyExists);
 
-    let legacy =
-        control.upsert_project(request.clone()).await.unwrap().into_inner().project.unwrap();
+    let legacy = control
+        .upsert_project(bearer_request(request.clone(), &admin_token))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
     assert_eq!(legacy.id, shadow.id);
     assert_eq!(legacy.mode, shadow.mode);
     assert_eq!(legacy.default_branch, shadow.default_branch);
 
     let listed = control
-        .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
+        .list_projects(bearer_request(
+            crate::proto::ListProjectsRequest { limit: Some(10) },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2072,10 +2690,13 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
     assert_eq!(listed_shadow.default_branch, "trunk");
 
     let promoted = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            mode: Some(i32::from(crate::proto::ProjectMode::Gate)),
-            ..request.clone()
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                mode: Some(i32::from(crate::proto::ProjectMode::Gate)),
+                ..request.clone()
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2085,10 +2706,13 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
     assert_eq!(promoted.default_branch, "trunk");
 
     let renamed = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            default_branch: Some("release/v2".to_owned()),
-            ..request.clone()
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                default_branch: Some("release/v2".to_owned()),
+                ..request.clone()
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2099,17 +2723,23 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
 
     for branch in ["   ", "a..b", "a//b", ".hidden", "a/b.lock", "bad name", "-a", "a."] {
         let error = control
-            .upsert_project(crate::proto::UpsertProjectRequest {
-                default_branch: Some(branch.to_owned()),
-                ..request.clone()
-            })
+            .upsert_project(bearer_request(
+                crate::proto::UpsertProjectRequest {
+                    default_branch: Some(branch.to_owned()),
+                    ..request.clone()
+                },
+                &admin_token,
+            ))
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{branch}");
         assert!(error.message().contains("default_branch"));
     }
     let unknown = control
-        .upsert_project(crate::proto::UpsertProjectRequest { mode: Some(999), ..request })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest { mode: Some(999), ..request },
+            &admin_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(unknown.code(), tonic::Code::InvalidArgument);
@@ -2119,21 +2749,19 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
 #[tokio::test]
 async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let (mut control, admin_token) = connect_control(&served).await;
 
     for invalid_before_id in [0, -1] {
         let rejected = control
-            .list_runs(crate::proto::ListRunsRequest {
-                project_id: None,
-                limit: Some(10),
-                before_id: Some(invalid_before_id),
-                ..Default::default()
-            })
+            .list_runs(bearer_request(
+                crate::proto::ListRunsRequest {
+                    project_id: None,
+                    limit: Some(10),
+                    before_id: Some(invalid_before_id),
+                    ..Default::default()
+                },
+                &admin_token,
+            ))
             .await
             .unwrap_err();
         assert_eq!(rejected.code(), tonic::Code::InvalidArgument);
@@ -2141,22 +2769,27 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     }
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "paging".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "paging".to_owned(),
-            github_repo_id: 7009,
-            installation_id: 8009,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "paging".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "paging".to_owned(),
+                github_repo_id: 7009,
+                installation_id: 8009,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2166,32 +2799,35 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     let mut created_ids = Vec::new();
     for ch in ["a", "b", "c"] {
         let triggered = control
-            .trigger_run(crate::proto::TriggerRunRequest {
-                project_id: project.id,
-                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                    crate::proto::ManualTriggerInput {
-                        base_sha: None,
-                        inputs: std::collections::HashMap::new(),
-                    },
-                )),
-                ref_name: "refs/heads/main".to_owned(),
-                head_sha: ch.repeat(40),
-                actor: "lorenzolfm".to_owned(),
-                jobs: vec![crate::proto::NewJobInput {
-                    name: "flake-check".to_owned(),
-                    kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                    }),
-                    depends_on: Vec::new(),
-                    required_arch: Some(crate::proto::WorkerArchInput {
-                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                    }),
-                    required_labels: Vec::new(),
-                    spec_json: "{}".to_owned(),
-                    max_attempts: Some(1),
-                    reuse_key: None,
-                }],
-            })
+            .trigger_run(bearer_request(
+                crate::proto::TriggerRunRequest {
+                    project_id: project.id,
+                    trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                        crate::proto::ManualTriggerInput {
+                            base_sha: None,
+                            inputs: std::collections::HashMap::new(),
+                        },
+                    )),
+                    ref_name: "refs/heads/main".to_owned(),
+                    head_sha: ch.repeat(40),
+                    actor: "lorenzolfm".to_owned(),
+                    jobs: vec![crate::proto::NewJobInput {
+                        name: "flake-check".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: Vec::new(),
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                    }],
+                },
+                &admin_token,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -2199,12 +2835,15 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     }
 
     let first = control
-        .list_runs(crate::proto::ListRunsRequest {
-            project_id: Some(project.id),
-            limit: Some(2),
-            before_id: None,
-            ..Default::default()
-        })
+        .list_runs(bearer_request(
+            crate::proto::ListRunsRequest {
+                project_id: Some(project.id),
+                limit: Some(2),
+                before_id: None,
+                ..Default::default()
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -2213,12 +2852,15 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     assert_eq!(first.next_before_id, Some(created_ids[1]));
 
     let second = control
-        .list_runs(crate::proto::ListRunsRequest {
-            project_id: Some(project.id),
-            limit: Some(2),
-            before_id: first.next_before_id,
-            ..Default::default()
-        })
+        .list_runs(bearer_request(
+            crate::proto::ListRunsRequest {
+                project_id: Some(project.id),
+                limit: Some(2),
+                before_id: first.next_before_id,
+                ..Default::default()
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -2236,7 +2878,11 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
         limit: Some(1),
         before_id: None,
     };
-    let filtered = control.list_runs(matching.clone()).await.unwrap().into_inner();
+    let filtered = control
+        .list_runs(bearer_request(matching.clone(), &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(filtered.runs.len(), 1);
     assert_eq!(filtered.runs[0].id, created_ids[0]);
     assert_eq!(filtered.next_before_id, None);
@@ -2257,7 +2903,8 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
         crate::proto::ListRunsRequest { actor: Some("other".to_owned()), ..matching.clone() },
         crate::proto::ListRunsRequest { head_sha: Some("dddd".to_owned()), ..matching },
     ] {
-        let empty = control.list_runs(request).await.unwrap().into_inner();
+        let empty =
+            control.list_runs(bearer_request(request, &admin_token)).await.unwrap().into_inner();
         assert_eq!(empty.runs, []);
         assert_eq!(empty.next_before_id, None);
     }
@@ -2266,13 +2913,19 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
 #[tokio::test]
 async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let (revoked, token) = super::schedules_tests::create_admin_session(&served).await;
-    let mut anonymous = ControlClient::new(channel.clone());
+    let (revoked, _) = super::schedules_tests::create_admin_session(&served).await;
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut anonymous = ControlClient::new(admin_channel.clone());
     let list = crate::proto::ListProjectSecretsRequest { project_id: 1 };
     let denied = anonymous.list_project_secrets(list).await.unwrap_err();
     assert_eq!(denied.code(), tonic::Code::Unauthenticated);
@@ -2287,7 +2940,7 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
         .unwrap_err();
     assert_eq!(denied.code(), tonic::Code::Unauthenticated);
     let mut control =
-        ControlClient::with_interceptor(channel, move |mut request: tonic::Request<()>| {
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
             request
                 .metadata_mut()
                 .insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -2515,12 +3168,29 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
 #[tokio::test]
 async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     let served = crate::testing::Served::start().await.unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut control =
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -2867,20 +3537,23 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
 #[tokio::test]
 async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_clears_on_release() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel =
         tonic::transport::Endpoint::from_shared(served.grpc_url).unwrap().connect().await.unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let pairing = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab".to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -2957,22 +3630,27 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     assert_eq!(bad_missing_by.code(), tonic::Code::InvalidArgument);
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "garimpo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "garimpo".to_owned(),
-            github_repo_id: 42_356,
-            installation_id: 7,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["homelab".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            mode: None,
-            default_branch: None,
-            create_only: false,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: 42_356,
+                installation_id: 7,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec!["homelab".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                mode: None,
+                default_branch: None,
+                create_only: false,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2980,32 +3658,35 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         .unwrap();
 
     let batch_run = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "b".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "mutation:garimpo-mutants".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Mutation(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec!["homelab".to_owned()],
-                spec_json: r#"{"target":"garimpo-mutants","memory_mib":4096}"#.to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "b".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "mutation:garimpo-mutants".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Mutation(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab".to_owned()],
+                    spec_json: r#"{"target":"garimpo-mutants","memory_mib":4096}"#.to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -3050,19 +3731,22 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         })
         .collect();
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "c".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: ci_jobs,
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "c".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: ci_jobs,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 
@@ -3088,18 +3772,21 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     assert!(second_ci.is_none(), "blocked CI slots must prevent leasing a 2nd CI job");
 
     let shrunk = control
-        .update_worker(crate::proto::UpdateWorkerRequest {
-            worker_id,
-            paused: None,
-            max_concurrency: Some(2),
-            labels: None,
-            drain: None,
-            budget_leasing: None,
-            budget: None,
-            clear_budget: false,
-            code_rule: None,
-            fallback: None,
-        })
+        .update_worker(bearer_request(
+            crate::proto::UpdateWorkerRequest {
+                worker_id,
+                paused: None,
+                max_concurrency: Some(2),
+                labels: None,
+                drain: None,
+                budget_leasing: None,
+                budget: None,
+                clear_budget: false,
+                code_rule: None,
+                fallback: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3109,18 +3796,21 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     assert_eq!(shrunk.blocked_ci_slots_by.as_deref(), Some("mutation:garimpo-mutants"));
 
     let restored = control
-        .update_worker(crate::proto::UpdateWorkerRequest {
-            worker_id,
-            paused: None,
-            max_concurrency: Some(4),
-            labels: None,
-            drain: None,
-            budget_leasing: None,
-            budget: None,
-            clear_budget: false,
-            code_rule: None,
-            fallback: None,
-        })
+        .update_worker(bearer_request(
+            crate::proto::UpdateWorkerRequest {
+                worker_id,
+                paused: None,
+                max_concurrency: Some(4),
+                labels: None,
+                drain: None,
+                budget_leasing: None,
+                budget: None,
+                clear_budget: false,
+                code_rule: None,
+                fallback: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3145,7 +3835,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         .unwrap();
 
     let listed = control
-        .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+        .list_workers(bearer_request(
+            crate::proto::ListWorkersRequest { limit: Some(10) },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3168,32 +3861,35 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     }
 
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "d".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "mutation:retried".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Mutation(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec!["homelab".to_owned()],
-                spec_json: r#"{"target":"retried","memory_mib":4096}"#.to_owned(),
-                max_attempts: Some(2),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "d".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "mutation:retried".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Mutation(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab".to_owned()],
+                    spec_json: r#"{"target":"retried","memory_mib":4096}"#.to_owned(),
+                    max_attempts: Some(2),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 
@@ -3249,7 +3945,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             "a job that runs again has not failed on the network"
         );
         let listed = control
-            .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+            .list_workers(bearer_request(
+                crate::proto::ListWorkersRequest { limit: Some(10) },
+                &admin_token,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -3268,20 +3967,23 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
         opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
     opentelemetry::global::set_meter_provider(meters.clone());
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel =
         tonic::transport::Endpoint::from_shared(served.grpc_url).unwrap().connect().await.unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let pairing = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: None,
-            machine_name: Some("homelab-2".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: None,
+                machine_name: Some("homelab-2".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -3352,7 +4054,10 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{report:?}");
     }
     let listed = control
-        .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+        .list_workers(bearer_request(
+            crate::proto::ListWorkersRequest { limit: Some(10) },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3360,54 +4065,62 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
     assert_eq!(listed[0].nix_daemon_memory, ten_gib);
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "garimpo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "garimpo".to_owned(),
-            github_repo_id: 42_723,
-            installation_id: 7,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            mode: None,
-            default_branch: None,
-            create_only: false,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: 42_723,
+                installation_id: 7,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                mode: None,
+                default_branch: None,
+                create_only: false,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .project
         .unwrap();
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "a".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "test".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: r#"{"run":"true"}"#.to_owned(),
-                max_attempts: Some(2),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "a".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "test".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: r#"{"run":"true"}"#.to_owned(),
+                    max_attempts: Some(2),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
     for out_of_memory in [true, false] {
@@ -3503,23 +4216,26 @@ const _: () = assert!(
 #[tokio::test]
 async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab-2".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -3555,22 +4271,27 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let bearer = paired.bearer_token;
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "root-requeue".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "root-requeue".to_owned(),
-            github_repo_id: 9001,
-            installation_id: 9002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["homelab-2".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-            create_only: false,
-            mode: None,
-            cache_name: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "root-requeue".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "root-requeue".to_owned(),
+                github_repo_id: 9001,
+                installation_id: 9002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec!["homelab-2".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                create_only: false,
+                mode: None,
+                cache_name: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3578,48 +4299,51 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
         .unwrap();
 
     let created = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "c".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![
-                crate::proto::NewJobInput {
-                    name: "nix-eval".to_owned(),
-                    kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
-                    }),
-                    depends_on: Vec::new(),
-                    required_arch: Some(crate::proto::WorkerArchInput {
-                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                    }),
-                    required_labels: vec!["homelab-2".to_owned()],
-                    spec_json: "{}".to_owned(),
-                    max_attempts: Some(1),
-                    reuse_key: None,
-                },
-                crate::proto::NewJobInput {
-                    name: "step".to_owned(),
-                    kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                    }),
-                    depends_on: Vec::new(),
-                    required_arch: Some(crate::proto::WorkerArchInput {
-                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                    }),
-                    required_labels: vec!["homelab-2".to_owned()],
-                    spec_json: "{}".to_owned(),
-                    max_attempts: Some(1),
-                    reuse_key: None,
-                },
-            ],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "c".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![
+                    crate::proto::NewJobInput {
+                        name: "nix-eval".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab-2".to_owned()],
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                    },
+                    crate::proto::NewJobInput {
+                        name: "step".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["homelab-2".to_owned()],
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                    },
+                ],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -3719,31 +4443,37 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
         .unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::InvalidArgument);
 
-    let fetched =
-        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    let fetched = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(fetched.run.unwrap().state, i32::from(crate::proto::RunState::Running));
 }
 
 #[tokio::test]
 async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab-2".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -3779,22 +4509,27 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let bearer = paired.bearer_token;
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "dedicated-lanes".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "dedicated-lanes".to_owned(),
-            github_repo_id: 9524,
-            installation_id: 9525,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["homelab-2".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-            create_only: false,
-            mode: None,
-            cache_name: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "dedicated-lanes".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "dedicated-lanes".to_owned(),
+                github_repo_id: 9524,
+                installation_id: 9525,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec!["homelab-2".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                create_only: false,
+                mode: None,
+                cache_name: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3865,21 +4600,24 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     };
 
     control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
-                crate::proto::PushTriggerInput { base_sha: None },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "1".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![
-                build_job_input("slow-1", "not_built"),
-                build_job_input("slow-2", "not_built"),
-                build_job_input("slow-3", "not_built"),
-                build_job_input("slow-4", "not_built"),
-            ],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                    crate::proto::PushTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "1".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![
+                    build_job_input("slow-1", "not_built"),
+                    build_job_input("slow-2", "not_built"),
+                    build_job_input("slow-3", "not_built"),
+                    build_job_input("slow-4", "not_built"),
+                ],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 
@@ -3902,29 +4640,32 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     }
 
     let cached_run = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
-                crate::proto::PushTriggerInput { base_sha: None },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "2".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "nix-eval".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec!["homelab-2".to_owned()],
-                spec_json: "{}".to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                    crate::proto::PushTriggerInput { base_sha: None },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "2".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "nix-eval".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab-2".to_owned()],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -4116,7 +4857,10 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
         .unwrap();
 
     let fetched = control
-        .get_run(crate::proto::GetRunRequest { run_id: cached_run_id })
+        .get_run(bearer_request(
+            crate::proto::GetRunRequest { run_id: cached_run_id },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -4129,23 +4873,26 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
 #[tokio::test]
 async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let pairing = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["macbook".to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: Some("macbook".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["macbook".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some("macbook".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -4258,7 +5005,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .unwrap();
 
     let listed = control
-        .list_workers(crate::proto::ListWorkersRequest::default())
+        .list_workers(bearer_request(crate::proto::ListWorkersRequest::default(), &admin_token))
         .await
         .unwrap()
         .into_inner();
@@ -4272,22 +5019,27 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     assert!(gate.since.is_some());
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "ios-app".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ios-app".to_owned(),
-            github_repo_id: 4242,
-            installation_id: 2002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "ios-app".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "ios-app".to_owned(),
+                github_repo_id: 4242,
+                installation_id: 2002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -4295,40 +5047,46 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .unwrap();
 
     let run = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "c".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "ios-build".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::Aarch64(())),
-                }),
-                required_labels: Vec::new(),
-                spec_json: r#"{"cmd":"true"}"#.to_owned(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "c".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "ios-build".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::Aarch64(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: r#"{"cmd":"true"}"#.to_owned(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .run
         .unwrap();
 
-    let fetched =
-        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    let fetched = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id: run.id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
         fetched.jobs[0].wait_reason.as_deref(),
         Some("waiting for macbook: root disk at 85%, limit 85%")
@@ -4369,43 +5127,50 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .unwrap();
 
     let listed_online = control
-        .list_workers(crate::proto::ListWorkersRequest::default())
+        .list_workers(bearer_request(crate::proto::ListWorkersRequest::default(), &admin_token))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(listed_online.workers[0].status, i32::from(crate::proto::WorkerStatus::Online));
     assert!(listed_online.workers[0].gate.is_none());
 
-    let fetched_ready =
-        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    let fetched_ready = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id: run.id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(fetched_ready.jobs[0].wait_reason, None);
 }
 
 #[tokio::test]
 async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let pair_worker = |name: &str, labels: Vec<String>| {
         let mut control = control.clone();
         let mut worker_client = worker_client.clone();
+        let admin_token = admin_token.clone();
         let name = name.to_owned();
         async move {
             let pairing = control
-                .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-                    labels,
-                    ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-                    machine_name: Some(name.clone()),
-                    code_rule: Some(crate::proto::WorkerCodeRule {
-                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-                    }),
-                })
+                .create_pairing_token(bearer_request(
+                    crate::proto::CreatePairingTokenRequest {
+                        labels,
+                        ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                        machine_name: Some(name.clone()),
+                        code_rule: Some(crate::proto::WorkerCodeRule {
+                            rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                        }),
+                    },
+                    &admin_token,
+                ))
                 .await
                 .unwrap()
                 .into_inner();
@@ -4446,38 +5211,46 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let (homelab, homelab_bearer) = pair_worker("homelab", vec!["nix".to_owned()]).await;
 
     control
-        .update_worker(crate::proto::UpdateWorkerRequest {
-            worker_id: homelab.id,
-            max_concurrency: None,
-            labels: None,
-            paused: Some(true),
-            drain: None,
-            budget_leasing: None,
-            budget: None,
-            clear_budget: false,
-            code_rule: None,
-            fallback: None,
-        })
+        .update_worker(bearer_request(
+            crate::proto::UpdateWorkerRequest {
+                worker_id: homelab.id,
+                max_concurrency: None,
+                labels: None,
+                paused: Some(true),
+                drain: None,
+                budget_leasing: None,
+                budget: None,
+                clear_budget: false,
+                code_rule: None,
+                fallback: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "loop-guard".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "loop-guard".to_owned(),
-            github_repo_id: 5151,
-            installation_id: 2002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["nix".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "loop-guard".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "loop-guard".to_owned(),
+                github_repo_id: 5151,
+                installation_id: 2002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec!["nix".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -4485,48 +5258,51 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
         .unwrap();
 
     let run = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "d".repeat(40),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![
-                crate::proto::NewJobInput {
-                    name: "job-big".to_owned(),
-                    kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                    }),
-                    depends_on: Vec::new(),
-                    required_arch: Some(crate::proto::WorkerArchInput {
-                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                    }),
-                    required_labels: vec!["nix".to_owned()],
-                    spec_json: r#"{"cmd":"true"}"#.to_owned(),
-                    max_attempts: Some(1),
-                    reuse_key: None,
-                },
-                crate::proto::NewJobInput {
-                    name: "job-small".to_owned(),
-                    kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                    }),
-                    depends_on: Vec::new(),
-                    required_arch: Some(crate::proto::WorkerArchInput {
-                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                    }),
-                    required_labels: vec!["nix".to_owned()],
-                    spec_json: r#"{"cmd":"true"}"#.to_owned(),
-                    max_attempts: Some(1),
-                    reuse_key: None,
-                },
-            ],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "d".repeat(40),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![
+                    crate::proto::NewJobInput {
+                        name: "job-big".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["nix".to_owned()],
+                        spec_json: r#"{"cmd":"true"}"#.to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                    },
+                    crate::proto::NewJobInput {
+                        name: "job-small".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["nix".to_owned()],
+                        spec_json: r#"{"cmd":"true"}"#.to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                    },
+                ],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -4581,8 +5357,11 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
         assert_eq!(released.job.unwrap().state, i32::from(crate::proto::JobState::Queued));
     }
 
-    let fetched_held =
-        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    let fetched_held = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id: run.id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     let big_job = fetched_held.jobs.iter().find(|j| j.name == "job-big").unwrap();
     assert_eq!(
         big_job.wait_reason.as_deref(),
@@ -4858,18 +5637,21 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     pg_task.abort();
 
     control
-        .update_worker(crate::proto::UpdateWorkerRequest {
-            worker_id: homelab.id,
-            max_concurrency: None,
-            labels: None,
-            paused: Some(false),
-            drain: None,
-            budget_leasing: None,
-            budget: None,
-            clear_budget: false,
-            code_rule: None,
-            fallback: None,
-        })
+        .update_worker(bearer_request(
+            crate::proto::UpdateWorkerRequest {
+                worker_id: homelab.id,
+                max_concurrency: None,
+                labels: None,
+                paused: Some(false),
+                drain: None,
+                budget_leasing: None,
+                budget: None,
+                clear_budget: false,
+                code_rule: None,
+                fallback: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap();
     let other_worker_leased = worker_client
@@ -4890,12 +5672,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     use std::os::unix::fs::PermissionsExt as _;
 
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let (mut control, admin_token) = connect_control(&served).await;
 
     let temp_root = std::env::temp_dir().join(format!(
         "garimpo-gate-e2e-{}-{}",
@@ -4934,22 +5711,27 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     run_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
 
     let project_one = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "gatedemo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "gatedemo".to_owned(),
-            github_repo_id: 6262,
-            installation_id: 2002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["gate-test".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "gatedemo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "gatedemo".to_owned(),
+                github_repo_id: 6262,
+                installation_id: 2002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec!["gate-test".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -4957,22 +5739,27 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         .unwrap();
 
     let project_two = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "gatedemo-two".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "gatedemo-two".to_owned(),
-            github_repo_id: 6263,
-            installation_id: 2002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["gate-test".to_owned()],
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "gatedemo-two".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "gatedemo-two".to_owned(),
+                github_repo_id: 6263,
+                installation_id: 2002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: vec!["gate-test".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -5005,14 +5792,17 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     let state_dir = temp_root.join("worker-state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let pairing = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["gate-test".to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: Some("gate-worker".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["gate-test".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some("gate-worker".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -5058,39 +5848,42 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     ));
 
     let run = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project_one.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha,
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "slow-build".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput {
-                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                }),
-                required_labels: vec!["gate-test".to_owned()],
-                spec_json: serde_json::json!({
-                    "command": [
-                        "sh",
-                        "-c",
-                        format!("echo started >> '{}' && sleep 30", starts_log.display()),
-                    ],
-                })
-                .to_string(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project_one.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha,
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "slow-build".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["gate-test".to_owned()],
+                    spec_json: serde_json::json!({
+                        "command": [
+                            "sh",
+                            "-c",
+                            format!("echo started >> '{}' && sleep 30", starts_log.display()),
+                        ],
+                    })
+                    .to_string(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -5135,8 +5928,11 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     let starts = std::fs::read_to_string(&starts_log).unwrap_or_default();
     assert!(starts.lines().count() <= 2, "must not start job more than twice: {starts:?}");
 
-    let fetched =
-        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    let fetched = control
+        .get_run(bearer_request(crate::proto::GetRunRequest { run_id: run.id }, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(fetched.jobs[0].state, i32::from(crate::proto::JobState::Queued));
     assert_eq!(
         fetched.jobs[0].wait_reason.as_deref(),
@@ -5147,7 +5943,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     let gate_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let workers = control
-            .list_workers(crate::proto::ListWorkersRequest::default())
+            .list_workers(bearer_request(crate::proto::ListWorkersRequest::default(), &admin_token))
             .await
             .unwrap()
             .into_inner()
@@ -5260,13 +6056,14 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
 
 async fn wait_for_worker(
     control: &mut ControlClient,
+    admin_token: &str,
     description: &str,
     is_ready: impl Fn(&crate::proto::Worker) -> bool,
 ) -> crate::proto::Worker {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let workers = control
-            .list_workers(crate::proto::ListWorkersRequest::default())
+            .list_workers(bearer_request(crate::proto::ListWorkersRequest::default(), admin_token))
             .await
             .unwrap()
             .into_inner()
@@ -5283,29 +6080,29 @@ async fn wait_for_worker(
 #[tokio::test]
 async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spare() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let (mut control, admin_token) = connect_control(&served).await;
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "nodedemo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "nodedemo".to_owned(),
-            github_repo_id: 6263,
-            installation_id: 2003,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "nodedemo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "nodedemo".to_owned(),
+                github_repo_id: 6263,
+                installation_id: 2003,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -5317,30 +6114,33 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
         _ => crate::proto::worker_arch_input::Arch::X8664(()),
     };
     let run = control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: "1111111111111111111111111111111111111111".to_owned(),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![crate::proto::NewJobInput {
-                name: "build".to_owned(),
-                kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                }),
-                depends_on: Vec::new(),
-                required_arch: Some(crate::proto::WorkerArchInput { arch: Some(arch) }),
-                required_labels: Vec::new(),
-                spec_json: serde_json::json!({ "command": ["true"] }).to_string(),
-                max_attempts: Some(1),
-                reuse_key: None,
-            }],
-        })
+        .trigger_run(bearer_request(
+            crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "1111111111111111111111111111111111111111".to_owned(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "build".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput { arch: Some(arch) }),
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({ "command": ["true"] }).to_string(),
+                    max_attempts: Some(1),
+                    reuse_key: None,
+                }],
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -5350,14 +6150,17 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
     let state_dir = std::env::temp_dir().join(format!("garimpo-node-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&state_dir).unwrap();
     let pairing = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: None,
-            machine_name: Some("full-node".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: None,
+                machine_name: Some("full-node".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -5386,7 +6189,7 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
         shutdown.clone(),
     ));
 
-    let gated = wait_for_worker(&mut control, "that is gated", |worker| {
+    let gated = wait_for_worker(&mut control, &admin_token, "that is gated", |worker| {
         worker.status == i32::from(crate::proto::WorkerStatus::Gated)
     })
     .await;
@@ -5400,7 +6203,7 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
     assert!(gate.reason.ends_with("MiB of memory available, limit 16777216 MiB"), "{gate:?}");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let state = async |control: &mut ControlClient| {
-        let request = crate::proto::GetRunRequest { run_id: run.id };
+        let request = bearer_request(crate::proto::GetRunRequest { run_id: run.id }, &admin_token);
         control.get_run(request).await.unwrap().into_inner().jobs[0].state
     };
     let queued = i32::from(crate::proto::JobState::Queued);
@@ -5424,12 +6227,15 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
         max_jobs: None,
         memory_floor_mib: None,
     };
-    let refused = control.update_worker(update(true, Some(too_large))).await.unwrap_err();
+    let refused = control
+        .update_worker(bearer_request(update(true, Some(too_large)), &admin_token))
+        .await
+        .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     assert!(refused.message().contains("2000m and 512 MiB"), "{refused:?}");
 
-    control.update_worker(update(false, None)).await.unwrap();
-    wait_for_worker(&mut control, "that is online", |worker| {
+    control.update_worker(bearer_request(update(false, None), &admin_token)).await.unwrap();
+    wait_for_worker(&mut control, &admin_token, "that is online", |worker| {
         worker.status == i32::from(crate::proto::WorkerStatus::Online)
     })
     .await;
@@ -5447,12 +6253,29 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
 #[tokio::test]
 async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     let served = crate::testing::Served::start().await.unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut control =
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
     let project = control
         .upsert_project(crate::proto::UpsertProjectRequest {
@@ -5959,12 +6782,29 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
 #[tokio::test]
 async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fixed_slots() {
     let served = crate::testing::Served::start().await.unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut control =
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let project = control
@@ -6427,12 +7267,29 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 #[tokio::test]
 async fn watch_run_announces_the_annotations_version_that_list_run_annotations_serves() {
     let served = crate::testing::Served::start().await.unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut control =
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control

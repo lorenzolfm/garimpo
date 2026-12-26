@@ -10,6 +10,9 @@ tonic::include_proto!("garimpo.v1");
 
 pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("garimpo.v1");
 
+pub const CONTROL_FILE_DESCRIPTOR_SET: &[u8] =
+    tonic::include_file_descriptor_set!("garimpo.v1.control");
+
 pub mod admin {
     tonic::include_proto!("garimpo.admin.v1");
 

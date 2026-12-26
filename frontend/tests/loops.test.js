@@ -65,7 +65,7 @@ before(async () => {
     updatedAt: at,
     mode: 1,
   };
-  register(RunsService, () => ({ project }), false);
+  register(RunsService, () => ({ project }));
   register(proto.LoopsService, (method, request) => {
     if (method === "CountActNow") return {};
     calls.push({ method, request });

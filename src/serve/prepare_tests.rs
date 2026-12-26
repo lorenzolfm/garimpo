@@ -40,6 +40,7 @@ fn host_arch() -> crate::proto::WorkerArchInput {
 struct Deploys {
     served: crate::testing::Served,
     control: ControlClient,
+    admin_token: String,
     worker: WorkerClient,
     checker: String,
     project: i64,
@@ -49,7 +50,13 @@ struct Deploys {
 impl Deploys {
     async fn start() -> Self {
         let served = crate::testing::Served::start().await.unwrap();
-        let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+        let mut control = ControlClient::connect(served.admin_url.clone()).await.unwrap();
+        let admin_token = crate::testing::control_admin_token(
+            served.test_database.database_url(),
+            &served.admin_url,
+            &features::admin_permissions::Permission::CONTROL_PLANE,
+        )
+        .await;
         let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
         let root = std::env::temp_dir().join(format!("garimpo-prepare-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("author")).unwrap();
@@ -59,39 +66,45 @@ impl Deploys {
         git(&root, &["init", "--quiet", "--bare", &bare.to_string_lossy()]);
         git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
         let project = control
-            .upsert_project(crate::proto::UpsertProjectRequest {
-                slug: "prepared".to_owned(),
-                github_owner: "lorenzolfm".to_owned(),
-                github_repo: "prepared".to_owned(),
-                github_repo_id: 7_703,
-                installation_id: 2_002,
-                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-                trust_policy: Some(
-                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
-                ),
-                default_labels: Vec::new(),
-                config_override_toml: None,
-                enabled: true,
-                cache_name: None,
-                create_only: false,
-                mode: None,
-                default_branch: None,
-            })
+            .upsert_project(bearer_request(
+                crate::proto::UpsertProjectRequest {
+                    slug: "prepared".to_owned(),
+                    github_owner: "lorenzolfm".to_owned(),
+                    github_repo: "prepared".to_owned(),
+                    github_repo_id: 7_703,
+                    installation_id: 2_002,
+                    visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                    trust_policy: Some(
+                        crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                    ),
+                    default_labels: Vec::new(),
+                    config_override_toml: None,
+                    enabled: true,
+                    cache_name: None,
+                    create_only: false,
+                    mode: None,
+                    default_branch: None,
+                },
+                &admin_token,
+            ))
             .await
             .unwrap()
             .into_inner()
             .project
             .unwrap();
         control
-            .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
-                project_id: project.id,
-                name: "DEPLOY_TOKEN".to_owned(),
-                branch_pattern: "refs/heads/main".to_owned(),
-                plaintext_value: SECRET.as_bytes().to_vec(),
-            })
+            .upsert_project_secret(bearer_request(
+                crate::proto::UpsertProjectSecretRequest {
+                    project_id: project.id,
+                    name: "DEPLOY_TOKEN".to_owned(),
+                    branch_pattern: "refs/heads/main".to_owned(),
+                    plaintext_value: SECRET.as_bytes().to_vec(),
+                },
+                &admin_token,
+            ))
             .await
             .unwrap();
-        let pairing_token = pairing_token(&mut control).await;
+        let pairing_token = pairing_token(&mut control, &admin_token).await;
         let target = if cfg!(target_arch = "x86_64") {
             crate::proto::worker_target_input::Target::X8664Linux(())
         } else {
@@ -125,7 +138,7 @@ impl Deploys {
             .unwrap()
             .into_inner()
             .bearer_token;
-        Self { served, control, worker, checker, project: project.id, root }
+        Self { served, control, admin_token, worker, checker, project: project.id, root }
     }
 
     async fn deploy_worker(
@@ -133,7 +146,8 @@ impl Deploys {
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>> {
         let token_file = self.root.join("pairing-token");
-        std::fs::write(&token_file, pairing_token(&mut self.control).await).unwrap();
+        let token = pairing_token(&mut self.control, &self.admin_token).await;
+        std::fs::write(&token_file, token).unwrap();
         let options = garimpo_worker::options::RunOptions {
             role: garimpo_worker::options::Role::Deploy,
             pause_file: None,
@@ -221,19 +235,22 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
         });
         let triggered = self
             .control
-            .trigger_run(crate::proto::TriggerRunRequest {
-                project_id: self.project,
-                trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
-                    crate::proto::PushTriggerInput { base_sha: None },
-                )),
-                ref_name: "refs/heads/main".to_owned(),
-                head_sha,
-                actor: "lorenzolfm".to_owned(),
-                jobs: vec![
-                    step("build", &[], serde_json::json!({"ci_toml_step": "build"})),
-                    step("deploy", &["build"], deploy),
-                ],
-            })
+            .trigger_run(bearer_request(
+                crate::proto::TriggerRunRequest {
+                    project_id: self.project,
+                    trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                        crate::proto::PushTriggerInput { base_sha: None },
+                    )),
+                    ref_name: "refs/heads/main".to_owned(),
+                    head_sha,
+                    actor: "lorenzolfm".to_owned(),
+                    jobs: vec![
+                        step("build", &[], serde_json::json!({"ci_toml_step": "build"})),
+                        step("deploy", &["build"], deploy),
+                    ],
+                },
+                &self.admin_token,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -280,7 +297,10 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
     ) -> Found {
         tokio::time::timeout(PATIENCE, async {
             loop {
-                let request = crate::proto::GetRunRequest { run_id: push.run };
+                let request = bearer_request(
+                    crate::proto::GetRunRequest { run_id: push.run },
+                    &self.admin_token,
+                );
                 let run = self.control.get_run(request).await.unwrap().into_inner();
                 if let Some(found) = found(run) {
                     break found;
@@ -297,7 +317,10 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
             loop {
                 let listed = self
                     .control
-                    .list_workers(crate::proto::ListWorkersRequest::default())
+                    .list_workers(bearer_request(
+                        crate::proto::ListWorkersRequest::default(),
+                        &self.admin_token,
+                    ))
                     .await
                     .unwrap()
                     .into_inner();
@@ -316,11 +339,14 @@ env = {{ GARIMPO_PREPARE = "bash prepare.sh {ran}" }}
         let run = self.until(push, |got| got.run.filter(|run| run.finished_at.is_some())).await;
         let mut stream = self
             .control
-            .stream_job_logs(crate::proto::StreamJobLogsRequest {
-                job_id: push.deploy,
-                after_seq: None,
-                follow: false,
-            })
+            .stream_job_logs(bearer_request(
+                crate::proto::StreamJobLogsRequest {
+                    job_id: push.deploy,
+                    after_seq: None,
+                    follow: false,
+                },
+                &self.admin_token,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -357,16 +383,19 @@ struct Push {
     deploy: i64,
 }
 
-async fn pairing_token(control: &mut ControlClient) -> String {
+async fn pairing_token(control: &mut ControlClient, admin_token: &str) -> String {
     control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: None,
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: None,
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()

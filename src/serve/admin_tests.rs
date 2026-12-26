@@ -1513,6 +1513,7 @@ fn oneofs_of_each_method(descriptors: &[u8]) -> (Oneofs, Oneofs) {
 fn the_response_oneofs_match_the_service_descriptors() {
     let (_, answered) = oneofs_of_each_method(handlers::proto::admin::FILE_DESCRIPTOR_SET);
     let (_, public) = oneofs_of_each_method(handlers::proto::FILE_DESCRIPTOR_SET);
+    let (_, control) = oneofs_of_each_method(handlers::proto::CONTROL_FILE_DESCRIPTOR_SET);
 
     assert_eq!(
         answered,
@@ -1525,17 +1526,57 @@ fn the_response_oneofs_match_the_service_descriptors() {
     assert_eq!(
         public,
         [
+            ("/garimpo.v1.WorkerService/Pair".to_owned(), "worker.code_rule.rule".to_owned()),
+            ("/garimpo.v1.WorkerService/Heartbeat".to_owned(), "worker.code_rule.rule".to_owned()),
+            (
+                "/garimpo.v1.WorkerService/LeaseJob".to_owned(),
+                "assignment.cache_machines.access".to_owned(),
+            ),
+            ("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned()),
+            ("/garimpo.v1.WorkerService/UploadJobArtifact".to_owned(), "outcome".to_owned()),
+            ("/garimpo.v1.WorkerService/GetUpstreamArtifact".to_owned(), "payload".to_owned()),
+            ("/garimpo.v1.WorkerService/GetFlakeInput".to_owned(), "payload".to_owned()),
+            (
+                "/garimpo.v1.SchedulesService/ListCiScheduleRuns".to_owned(),
+                "schedules.occurrences".to_owned(),
+            ),
+            (
+                "/garimpo.v1.SchedulesService/ListCiScheduleRuns".to_owned(),
+                "schedules.each.occurrences.outcome".to_owned(),
+            ),
+            ("/garimpo.v1.AnalystService/Lease".to_owned(), "assignment.design.subject".to_owned()),
+            ("/garimpo.v1.LoopsService/GetInboxItem".to_owned(), "start".to_owned()),
+            (
+                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
+                "fix.rows.before_deploy.outcome".to_owned(),
+            ),
+            (
+                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
+                "fix.rows.readings.outcome".to_owned(),
+            ),
+            (
+                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
+                "fix.rows.at_start.outcome".to_owned(),
+            ),
+            ("/garimpo.v1.LoopsService/StartInboxItem".to_owned(), "outcome".to_owned()),
+            ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
+            ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),
+        ]
+    );
+    assert_eq!(
+        control,
+        [
             (
                 "/garimpo.v1.ControlService/ListWorkers".to_owned(),
-                "workers.code_rule.rule".to_owned()
+                "workers.code_rule.rule".to_owned(),
             ),
             (
                 "/garimpo.v1.ControlService/UpdateWorker".to_owned(),
-                "worker.code_rule.rule".to_owned()
+                "worker.code_rule.rule".to_owned(),
             ),
             (
                 "/garimpo.v1.ControlService/RevokeWorker".to_owned(),
-                "worker.code_rule.rule".to_owned()
+                "worker.code_rule.rule".to_owned(),
             ),
             ("/garimpo.v1.ControlService/ListUndeclaredRepos".to_owned(), "outcome".to_owned()),
             (
@@ -1572,42 +1613,7 @@ fn the_response_oneofs_match_the_service_descriptors() {
                 "/garimpo.v1.ControlService/DismissInsight".to_owned(),
                 "insight.scope.scope".to_owned(),
             ),
-            ("/garimpo.v1.WorkerService/Pair".to_owned(), "worker.code_rule.rule".to_owned()),
-            ("/garimpo.v1.WorkerService/Heartbeat".to_owned(), "worker.code_rule.rule".to_owned()),
-            (
-                "/garimpo.v1.WorkerService/LeaseJob".to_owned(),
-                "assignment.cache_machines.access".to_owned(),
-            ),
-            ("/garimpo.v1.WorkerService/UploadNar".to_owned(), "outcome".to_owned()),
-            ("/garimpo.v1.WorkerService/UploadJobArtifact".to_owned(), "outcome".to_owned()),
-            ("/garimpo.v1.WorkerService/GetUpstreamArtifact".to_owned(), "payload".to_owned()),
-            ("/garimpo.v1.WorkerService/GetFlakeInput".to_owned(), "payload".to_owned()),
             ("/garimpo.v1.RunsService/GetArtifactPayload".to_owned(), "payload".to_owned()),
-            (
-                "/garimpo.v1.SchedulesService/ListCiScheduleRuns".to_owned(),
-                "schedules.occurrences".to_owned(),
-            ),
-            (
-                "/garimpo.v1.SchedulesService/ListCiScheduleRuns".to_owned(),
-                "schedules.each.occurrences.outcome".to_owned(),
-            ),
-            ("/garimpo.v1.AnalystService/Lease".to_owned(), "assignment.design.subject".to_owned()),
-            ("/garimpo.v1.LoopsService/GetInboxItem".to_owned(), "start".to_owned()),
-            (
-                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
-                "fix.rows.before_deploy.outcome".to_owned()
-            ),
-            (
-                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
-                "fix.rows.readings.outcome".to_owned()
-            ),
-            (
-                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
-                "fix.rows.at_start.outcome".to_owned()
-            ),
-            ("/garimpo.v1.LoopsService/StartInboxItem".to_owned(), "outcome".to_owned()),
-            ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
-            ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),
         ]
     );
 }

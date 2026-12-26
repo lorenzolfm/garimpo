@@ -94,7 +94,7 @@ pub(crate) async fn sign_in(
     client.sign_in(request).await.map(tonic::Response::into_inner)
 }
 
-fn shown<'text>(stdout: &'text str, label: &str) -> &'text str {
+pub(crate) fn shown<'text>(stdout: &'text str, label: &str) -> &'text str {
     let prefix = format!("{label}: ");
     let mut lines = stdout.lines().filter_map(|line| line.strip_prefix(&prefix));
     let value = lines.next().unwrap_or_else(|| panic!("no {label} in {stdout:?}"));
@@ -372,7 +372,7 @@ async fn admin_remove_passkeys_clears_the_admin_s_live_passkeys_on_this_host() {
     }
 }
 
-const CHANGED_PASSWORD: &str = "the-changed-password-of-an-admin";
+pub(crate) const CHANGED_PASSWORD: &str = "the-changed-password-of-an-admin";
 
 const SET_CRON_ENABLED: &str = "/garimpo.admin.v1.AdminService/SetCronEnabled";
 

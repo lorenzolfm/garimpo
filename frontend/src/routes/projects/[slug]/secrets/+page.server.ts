@@ -91,7 +91,7 @@ export const actions: Actions = {
     if (!valueCheck.ok) {
       return fail(400, { ...draft, problem: valueCheck.error });
     }
-    const resolved = await resolveProjectIdBySlug(params.slug, projectId);
+    const resolved = await resolveProjectIdBySlug(session.token, params.slug, projectId);
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
     }
@@ -148,7 +148,11 @@ export const actions: Actions = {
       });
     }
 
-    const resolved = await resolveProjectIdBySlug(params.slug, readFormString(form, "projectId"));
+    const resolved = await resolveProjectIdBySlug(
+      session.token,
+      params.slug,
+      readFormString(form, "projectId"),
+    );
     if (!resolved.ok) {
       return fail(resolved.status, {
         intent: "error" as const,

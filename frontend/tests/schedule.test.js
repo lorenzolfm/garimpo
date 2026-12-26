@@ -2531,7 +2531,7 @@ describe("schedule SSR and accessibility", () => {
 
 describe("schedule end-to-end HTTP flow", () => {
   it("books elo nightly fuzzing, rejects conflicts, starts, watches, and cancels", async () => {
-    const projectOptions = await serverScheduleLib.listProjectOptions();
+    const projectOptions = await serverScheduleLib.listProjectOptions(TOKEN);
     const eloOption = projectOptions.find((project) => project.slug === "elo");
     const garimpoOption = projectOptions.find((project) => project.slug === "garimpo");
     assert.equal(eloOption?.config.status, "synced");

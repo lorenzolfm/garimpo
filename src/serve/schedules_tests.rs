@@ -139,36 +139,47 @@ pub(super) async fn create_admin_session(served: &crate::testing::Served) -> (St
     (must_change_token, full.session_token)
 }
 
-async fn setup_project(grpc_url: &str) -> crate::proto::DomainProject {
-    let mut projects = ProjectsClient::connect(grpc_url.to_owned()).await.unwrap();
+async fn setup_project(
+    served: &crate::testing::Served,
+    control_token: &str,
+) -> crate::proto::DomainProject {
+    let mut projects = ProjectsClient::connect(served.admin_url.clone()).await.unwrap();
     let upserted = projects
-        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
-            slug: "sched-e2e".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "sched-e2e".to_owned(),
-            github_repo_id: 90_254,
-            installation_id: 42,
-            default_branch: "main".to_owned(),
-            visibility: Some(crate::proto::ProjectVisibilityChoice {
-                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
-            }),
-            trust_policy: Some(crate::proto::TrustPolicyChoice {
-                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
-            }),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-        })
+        .upsert_domain_project(with_bearer(
+            crate::proto::UpsertDomainProjectRequest {
+                slug: "sched-e2e".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "sched-e2e".to_owned(),
+                github_repo_id: 90_254,
+                installation_id: 42,
+                default_branch: "main".to_owned(),
+                visibility: Some(crate::proto::ProjectVisibilityChoice {
+                    visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(
+                        (),
+                    )),
+                }),
+                trust_policy: Some(crate::proto::TrustPolicyChoice {
+                    policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+                }),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+            control_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .project
         .unwrap();
     projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: upserted.slug.clone(),
-            config_toml: PROJECT_TOML.to_owned(),
-        })
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: upserted.slug.clone(),
+                config_toml: PROJECT_TOML.to_owned(),
+            },
+            control_token,
+        ))
         .await
         .unwrap();
     upserted
@@ -177,10 +188,16 @@ async fn setup_project(grpc_url: &str) -> crate::proto::DomainProject {
 #[tokio::test]
 async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let project = setup_project(&served, &control_token).await;
     let (ended_token, admin_token) = create_admin_session(&served).await;
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut runs = RunsClient::connect(served.admin_url.clone()).await.unwrap();
 
     let create_req = crate::proto::CreateScheduleRequest {
         project_public_id: project.public_id.clone(),
@@ -301,7 +318,10 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     assert_eq!(slot_detail.schedule.as_ref().unwrap().public_id, schedule.public_id);
 
     let run_detail = runs
-        .get_run(crate::proto::RunsServiceGetRunRequest { public_id: run.public_id.clone() })
+        .get_run(with_bearer(
+            crate::proto::RunsServiceGetRunRequest { public_id: run.public_id.clone() },
+            &control_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -358,7 +378,13 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
 #[tokio::test]
 async fn concurrent_overlapping_book_slot_rpcs_refuse_the_loser() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let project = setup_project(&served, &control_token).await;
     let (_ended, admin_token) = create_admin_session(&served).await;
 
     let mut client_a = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
@@ -407,7 +433,13 @@ async fn concurrent_overlapping_book_slot_rpcs_refuse_the_loser() {
 #[tokio::test]
 async fn sub_microsecond_window_and_out_of_range_timestamps_return_invalid_argument() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let project = setup_project(&served, &control_token).await;
     let (_ended, admin_token) = create_admin_session(&served).await;
     let mut client = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
 
@@ -447,7 +479,13 @@ async fn sub_microsecond_window_and_out_of_range_timestamps_return_invalid_argum
 #[tokio::test]
 async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_coverage() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let project = setup_project(&served, &control_token).await;
     let (_ended, admin_token) = create_admin_session(&served).await;
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
 
@@ -592,22 +630,30 @@ type ControlClient =
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
-async fn pair_batch_worker(grpc_url: &str, name: &str, batch_lane: Option<(u32, u32)>) -> String {
-    let mut control = ControlClient::connect(grpc_url.to_owned()).await.unwrap();
+async fn pair_batch_worker(
+    served: &crate::testing::Served,
+    control_token: &str,
+    name: &str,
+    batch_lane: Option<(u32, u32)>,
+) -> String {
+    let mut control = ControlClient::connect(served.admin_url.clone()).await.unwrap();
     let token = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec![name.to_owned()],
-            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
-            machine_name: Some(name.to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(with_bearer(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec![name.to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+                machine_name: Some(name.to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            control_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .token;
-    let mut worker = WorkerClient::connect(grpc_url.to_owned()).await.unwrap();
+    let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
     worker
         .pair(crate::proto::PairRequest {
             pairing_token: token,
@@ -653,9 +699,16 @@ fn with_worker_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
 #[tokio::test]
 async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let project = setup_project(&served, &control_token).await;
     let (_, admin_token) = create_admin_session(&served).await;
-    let worker_token = pair_batch_worker(&served.grpc_url, "homelab-2", Some((4_000, 4_096))).await;
+    let worker_token =
+        pair_batch_worker(&served, &control_token, "homelab-2", Some((4_000, 4_096))).await;
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
     let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
 
@@ -826,21 +879,30 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
 #[tokio::test]
 async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedule_save() {
     let served = crate::testing::Served::start().await.unwrap();
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
     let (_, admin_token) = create_admin_session(&served).await;
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::connect(served.admin_url.clone()).await.unwrap();
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::connect(served.admin_url.clone()).await.unwrap();
     let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let invalid_token = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
-            machine_name: Some("no-fuzz-worker".to_owned()),
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
+        .create_pairing_token(with_bearer(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+                machine_name: Some("no-fuzz-worker".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            },
+            &control_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -880,9 +942,13 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
     };
     assert_eq!(invalid_pair.code(), tonic::Code::InvalidArgument);
 
-    let worker_token = pair_batch_worker(&served.grpc_url, "homelab-2", Some((2_000, 2_048))).await;
+    let worker_token =
+        pair_batch_worker(&served, &control_token, "homelab-2", Some((2_000, 2_048))).await;
     let listed_workers = control
-        .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+        .list_workers(with_bearer(
+            crate::proto::ListWorkersRequest { limit: Some(10) },
+            &control_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -892,23 +958,28 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
     assert_eq!(lane.max_memory_mib, 2_048);
 
     let project = projects
-        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
-            slug: "elo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "elo".to_owned(),
-            github_repo_id: 90_999,
-            installation_id: 42,
-            default_branch: "main".to_owned(),
-            visibility: Some(crate::proto::ProjectVisibilityChoice {
-                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
-            }),
-            trust_policy: Some(crate::proto::TrustPolicyChoice {
-                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
-            }),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-        })
+        .upsert_domain_project(with_bearer(
+            crate::proto::UpsertDomainProjectRequest {
+                slug: "elo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "elo".to_owned(),
+                github_repo_id: 90_999,
+                installation_id: 42,
+                default_branch: "main".to_owned(),
+                visibility: Some(crate::proto::ProjectVisibilityChoice {
+                    visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(
+                        (),
+                    )),
+                }),
+                trust_policy: Some(crate::proto::TrustPolicyChoice {
+                    policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+                }),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+            &control_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -931,10 +1002,13 @@ cpu_millicores = 4000
 memory_mib = 4096
 "#;
     let sync_err = projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: "elo".to_owned(),
-            config_toml: oversized_toml.to_owned(),
-        })
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: "elo".to_owned(),
+                config_toml: oversized_toml.to_owned(),
+            },
+            &control_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(sync_err.code(), tonic::Code::InvalidArgument);
@@ -985,10 +1059,13 @@ cpu_millicores = 2000
 memory_mib = 1536
 "#;
     projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: "elo".to_owned(),
-            config_toml: fitting_toml.to_owned(),
-        })
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: "elo".to_owned(),
+                config_toml: fitting_toml.to_owned(),
+            },
+            &control_token,
+        ))
         .await
         .unwrap();
 
@@ -1168,13 +1245,16 @@ memory_mib = 1536
         Some("workers_batch_lane_requires_fuzz"),
     );
 
-    let legacy_token = pair_batch_worker(&served.grpc_url, "homelab-legacy", None).await;
+    let legacy_token = pair_batch_worker(&served, &control_token, "homelab-legacy", None).await;
     assert_ne!(legacy_token, "");
     projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: "elo".to_owned(),
-            config_toml: oversized_toml.to_owned(),
-        })
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: "elo".to_owned(),
+                config_toml: oversized_toml.to_owned(),
+            },
+            &control_token,
+        ))
         .await
         .unwrap();
 
@@ -1194,10 +1274,13 @@ cpu_millicores = 500
 memory_mib = 512
 "#;
     projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: "elo".to_owned(),
-            config_toml: tiny_toml.to_owned(),
-        })
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: "elo".to_owned(),
+                config_toml: tiny_toml.to_owned(),
+            },
+            &control_token,
+        ))
         .await
         .unwrap();
     schedules
@@ -1218,10 +1301,13 @@ memory_mib = 512
         .await
         .unwrap();
     let pinned_sync_err = projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: "elo".to_owned(),
-            config_toml: oversized_toml.to_owned(),
-        })
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: "elo".to_owned(),
+                config_toml: oversized_toml.to_owned(),
+            },
+            &control_token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(pinned_sync_err.code(), tonic::Code::InvalidArgument);
@@ -1231,27 +1317,38 @@ memory_mib = 512
 #[tokio::test]
 async fn list_ci_schedules_returns_synced_entries_with_readiness_and_next_run() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut projects = ProjectsClient::connect(served.admin_url.clone()).await.unwrap();
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let project = projects
-        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
-            slug: "ci-sched-e2e".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci-sched-e2e".to_owned(),
-            github_repo_id: 94_001,
-            installation_id: 77_001,
-            default_branch: "main".to_owned(),
-            visibility: Some(crate::proto::ProjectVisibilityChoice {
-                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
-            }),
-            trust_policy: Some(crate::proto::TrustPolicyChoice {
-                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
-            }),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-        })
+        .upsert_domain_project(with_bearer(
+            crate::proto::UpsertDomainProjectRequest {
+                slug: "ci-sched-e2e".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "ci-sched-e2e".to_owned(),
+                github_repo_id: 94_001,
+                installation_id: 77_001,
+                default_branch: "main".to_owned(),
+                visibility: Some(crate::proto::ProjectVisibilityChoice {
+                    visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(
+                        (),
+                    )),
+                }),
+                trust_policy: Some(crate::proto::TrustPolicyChoice {
+                    policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+                }),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+            &control_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1280,10 +1377,13 @@ cpu_millicores = 1000
 memory_mib = 1024
 "#;
     projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: "ci-sched-e2e".to_owned(),
-            config_toml: config_toml.to_owned(),
-        })
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: "ci-sched-e2e".to_owned(),
+                config_toml: config_toml.to_owned(),
+            },
+            &control_token,
+        ))
         .await
         .unwrap();
 
@@ -1325,35 +1425,47 @@ memory_mib = 1024
 #[tokio::test]
 async fn list_ci_schedule_runs_covers_the_range_and_refuses_bad_ones() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let control_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut projects = ProjectsClient::connect(served.admin_url.clone()).await.unwrap();
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
     let project = projects
-        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
-            slug: "ci-calendar".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci-calendar".to_owned(),
-            github_repo_id: 94_002,
-            installation_id: 77_001,
-            default_branch: "main".to_owned(),
-            visibility: Some(crate::proto::ProjectVisibilityChoice {
-                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
-            }),
-            trust_policy: Some(crate::proto::TrustPolicyChoice {
-                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
-            }),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-        })
+        .upsert_domain_project(with_bearer(
+            crate::proto::UpsertDomainProjectRequest {
+                slug: "ci-calendar".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "ci-calendar".to_owned(),
+                github_repo_id: 94_002,
+                installation_id: 77_001,
+                default_branch: "main".to_owned(),
+                visibility: Some(crate::proto::ProjectVisibilityChoice {
+                    visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(
+                        (),
+                    )),
+                }),
+                trust_policy: Some(crate::proto::TrustPolicyChoice {
+                    policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+                }),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+            &control_token,
+        ))
         .await
         .unwrap()
         .into_inner()
         .project
         .unwrap();
     projects
-        .sync_project_config(crate::proto::SyncProjectConfigRequest {
-            slug: "ci-calendar".to_owned(),
-            config_toml: r#"
+        .sync_project_config(with_bearer(
+            crate::proto::SyncProjectConfigRequest {
+                slug: "ci-calendar".to_owned(),
+                config_toml: r#"
 [project]
 slug = "ci-calendar"
 repo_url = "https://github.com/lorenzolfm/ci-calendar"
@@ -1375,8 +1487,10 @@ default_duration_seconds = 60
 cpu_millicores = 1000
 memory_mib = 1024
 "#
-            .to_owned(),
-        })
+                .to_owned(),
+            },
+            &control_token,
+        ))
         .await
         .unwrap();
 

@@ -1,4 +1,5 @@
 import { isValidProjectSlug, isValidUuid, parseCrashFilterTab } from "$lib/fuzz";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcCode, grpcProblem } from "$lib/server/ci";
 import { acknowledgeCrashGroup, getCrashReport, getProjectFuzzingBySlug } from "$lib/server/fuzz";
 import { listProjectSchedulesByKind } from "$lib/server/schedule";
@@ -6,12 +7,13 @@ import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ parent, url }) => {
+export const load: PageServerLoad = async ({ locals, parent, url }) => {
+  const session = requireAuthenticatedSession(locals);
   const { project } = await parent();
   const crashesTab = parseCrashFilterTab(url.searchParams.get("crashes"));
   try {
     const [fuzzing, schedules] = await Promise.all([
-      getProjectFuzzingBySlug(project.slug),
+      getProjectFuzzingBySlug(project.slug, session.token),
       listProjectSchedulesByKind(project.publicId, "fuzz").catch((caught) => {
         console.error("ListSchedules failed on project fuzzing page:", caught);
         return [];
@@ -36,7 +38,8 @@ export const load: PageServerLoad = async ({ parent, url }) => {
 };
 
 export const actions: Actions = {
-  acknowledge: async ({ params, request }) => {
+  acknowledge: async ({ locals, params, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const slug = params.slug;
     if (!isValidProjectSlug(slug)) {
       return fail(404, { problem: "Project not found." });
@@ -48,11 +51,11 @@ export const actions: Actions = {
       return fail(400, { problem: "Invalid crash artifact ID." });
     }
     try {
-      const report = await getCrashReport(artifactPublicId);
+      const report = await getCrashReport(artifactPublicId, session.token);
       if (report.project.slug !== slug) {
         return fail(404, { problem: "Crash not found in this project." });
       }
-      await acknowledgeCrashGroup(artifactPublicId);
+      await acknowledgeCrashGroup(artifactPublicId, session.token);
       return { acknowledged: true, artifactPublicId };
     } catch (caught) {
       const code = grpcCode(caught);

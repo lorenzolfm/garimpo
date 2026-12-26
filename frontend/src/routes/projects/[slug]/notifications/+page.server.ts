@@ -185,7 +185,7 @@ export const actions: Actions = {
       target = { kind: "webhook", url: urlCheck.value, signingSecret: secretCheck.value };
     }
 
-    const resolved = await resolveProjectIdBySlug(params.slug, projectId);
+    const resolved = await resolveProjectIdBySlug(session.token, params.slug, projectId);
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
     }
@@ -262,7 +262,7 @@ export const actions: Actions = {
       }
     }
 
-    const resolved = await resolveProjectIdBySlug(params.slug, projectId);
+    const resolved = await resolveProjectIdBySlug(session.token, params.slug, projectId);
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
     }
@@ -292,7 +292,7 @@ export const actions: Actions = {
     if (channelId === null) {
       return fail(400, { intent: "error" as const, problem: "Invalid channel identifier." });
     }
-    const resolved = await resolveProjectIdBySlug(params.slug, projectId);
+    const resolved = await resolveProjectIdBySlug(session.token, params.slug, projectId);
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
     }
@@ -324,7 +324,11 @@ export const actions: Actions = {
     if (channelId === null) {
       return fail(400, { intent: "error" as const, problem: "Invalid channel identifier." });
     }
-    const resolved = await resolveProjectIdBySlug(params.slug, readFormString(form, "projectId"));
+    const resolved = await resolveProjectIdBySlug(
+      session.token,
+      params.slug,
+      readFormString(form, "projectId"),
+    );
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
     }

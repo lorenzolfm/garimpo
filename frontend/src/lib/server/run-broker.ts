@@ -816,19 +816,28 @@ export class RunBrokerRegistry {
     return this.brokers.size;
   }
 
-  activeCallCount(runId: bigint): number {
-    return this.brokers.get(runId.toString())?.activeCallCount ?? 0;
+  private brokerKey(runId: bigint, scopeKey?: string): string {
+    return scopeKey === undefined ? runId.toString() : `${scopeKey}:${runId.toString()}`;
   }
 
-  subscriberCount(runId: bigint): number {
-    return this.brokers.get(runId.toString())?.subscriberCount ?? 0;
+  activeCallCount(runId: bigint, scopeKey?: string): number {
+    return this.brokers.get(this.brokerKey(runId, scopeKey))?.activeCallCount ?? 0;
   }
 
-  openEventStream(runId: bigint, request: Request, client: RunStreamClient): Response {
+  subscriberCount(runId: bigint, scopeKey?: string): number {
+    return this.brokers.get(this.brokerKey(runId, scopeKey))?.subscriberCount ?? 0;
+  }
+
+  openEventStream(
+    runId: bigint,
+    request: Request,
+    client: RunStreamClient,
+    scopeKey?: string,
+  ): Response {
     if (this.subscribers >= SUBSCRIBERS_MAX) {
       return new Response(": busy\n\n", { headers: EVENT_HEADERS });
     }
-    const key = runId.toString();
+    const key = this.brokerKey(runId, scopeKey);
     const headerLastEventId = request.headers.get("last-event-id");
     const resumeCursors = parseLastEventId(
       headerLastEventId?.trim() || new URL(request.url).searchParams.get("lastEventId"),

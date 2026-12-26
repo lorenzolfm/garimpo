@@ -59,7 +59,7 @@ async fn watches_of_the_serving(channel: tonic::transport::Channel) -> Watches {
         );
         watches.push((service, watch));
     }
-    assert_eq!(watches.len(), 14);
+    assert_eq!(watches.len(), 11);
     watches
 }
 

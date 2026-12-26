@@ -293,7 +293,8 @@ before(async () => {
   });
 
   register(RunsService, {
-    ListMutationJobs: ({ request }) => {
+    ListMutationJobs: ({ metadata, request }) => {
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
       assert.ok(request.scope.projectId === 7n || request.scope.runId === 43n);
       return {
         jobs: Array.from({ length: mutationJobs }, (_, index) => ({
@@ -306,7 +307,8 @@ before(async () => {
         })),
       };
     },
-    GetMutationReport: ({ request }) => {
+    GetMutationReport: ({ metadata, request }) => {
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
       reportRequests.push(request.jobId);
       const isFirstPage = request.offset === 0;
       const primarySurvivor = {

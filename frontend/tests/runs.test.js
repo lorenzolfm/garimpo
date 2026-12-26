@@ -592,6 +592,7 @@ describe("runs list page", () => {
     );
     const submit = (/** @type {string} */ body) =>
       actions.release({
+        locals: { session: { token: "session-token", publicId: "admin", totpEnabled: false } },
         request: new Request("http://localhost/runs?/release", {
           method: "POST",
           body: new URLSearchParams(body),
@@ -648,6 +649,7 @@ describe("runs list page", () => {
     });
     const visit = () =>
       load({
+        locals: { session: { token: "session-token", publicId: "admin", totpEnabled: false } },
         parent: async () => ({ project: { id: "7", publicId: "", slug: "garimpo" } }),
         url: new URL("http://localhost/projects/garimpo"),
       });
@@ -1148,6 +1150,7 @@ describe("run detail page", () => {
     /** @param {string} body */
     const submit = (body) =>
       actions.rerunRun({
+        locals: { session: { token: "session-token", publicId: "admin", totpEnabled: false } },
         params: { id: "142" },
         request: new Request("http://localhost/runs/142?/rerunRun", {
           method: "POST",
@@ -1164,7 +1167,9 @@ describe("run detail page", () => {
       runId: 142n,
       mode: RerunRunMode.FAILED_ONLY,
     });
+    assert.deepEqual(rpc.mock.calls[0].arguments[1].get("authorization"), ["Bearer session-token"]);
     assert.deepEqual(rpc.mock.calls[1].arguments[0], { runId: 142n, mode: RerunRunMode.ALL });
+    assert.deepEqual(rpc.mock.calls[1].arguments[1].get("authorization"), ["Bearer session-token"]);
     t.mock.method(console, "error", () => {});
     omitRun = true;
     assert.equal((await submit("mode=all")).status, 502);
@@ -1204,9 +1209,16 @@ describe("run detail page", () => {
       "triggerRun",
       respond(() => ({ run: { ...run, id: startedRunId } })),
     );
-    const release = () => actions.release({ params: { id: "142" } });
+    const release = () =>
+      actions.release({
+        locals: { session: { token: "session-token", publicId: "admin", totpEnabled: false } },
+        params: { id: "142" },
+      });
     assert.deepEqual(await release(), { released: true });
     const request = trigger.mock.calls[0].arguments[0];
+    assert.deepEqual(trigger.mock.calls[0].arguments[1].get("authorization"), [
+      "Bearer session-token",
+    ]);
     assert.equal(request.headSha, run.headSha);
     assert.deepEqual(request.trigger, { oneofKind: "manual", manual: { inputs: {} } });
     assert.deepEqual(request.jobs[0].requiredLabels, ["nix"]);
@@ -1263,6 +1275,7 @@ describe("run detail page", () => {
     /** @param {string} body */
     const submit = (body) =>
       actions.rerun({
+        locals: { session: { token: "session-token", publicId: "admin", totpEnabled: false } },
         params: { id: "142" },
         request: new Request("http://localhost/runs/142?/rerun", {
           method: "POST",
@@ -1280,7 +1293,9 @@ describe("run detail page", () => {
     assert.equal((await submit("jobId=10&includeDownstream=false")).includeDownstream, false);
     assert.equal((await submit("jobId=10&includeDownstream=true")).includeDownstream, true);
     assert.deepEqual(rpc.mock.calls[0].arguments[0], { jobId: 10n, includeDownstream: false });
+    assert.deepEqual(rpc.mock.calls[0].arguments[1].get("authorization"), ["Bearer session-token"]);
     assert.deepEqual(rpc.mock.calls[1].arguments[0], { jobId: 10n, includeDownstream: true });
+    assert.deepEqual(rpc.mock.calls[1].arguments[1].get("authorization"), ["Bearer session-token"]);
   });
 
   it("renders Rerun failed jobs and Rerun all jobs for cancelled runs", () => {
