@@ -228,15 +228,18 @@ async fn upload_at_once(
     }
     let mut uploads = tokio::task::JoinSet::new();
     for lease in &leases {
-        for (chunk, offset) in (0..5_u32).zip((0..).step_by(4)) {
-            let request = server.authorized(tokio_stream::iter(lease.chunk("line", offset, 0)));
-            let mut worker = server.worker.clone();
-            let at = tokio::time::Instant::now() + garimpo_worker::upload::FLUSH_EVERY * chunk;
-            uploads.spawn(async move {
-                tokio::time::sleep_until(at).await;
-                worker.stream_logs(request).await
-            });
-        }
+        let requests = [0, 4, 8, 12, 16]
+            .map(|offset| server.authorized(tokio_stream::iter(lease.chunk("line", offset, 0))));
+        let mut worker = server.worker.clone();
+        uploads.spawn(async move {
+            let mut tick = tokio::time::interval(garimpo_worker::upload::FLUSH_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            for request in requests {
+                tick.tick().await;
+                worker.stream_logs(request).await?;
+            }
+            Ok::<_, tonic::Status>(())
+        });
     }
     while let Some(uploaded) = uploads.join_next().await {
         uploaded??;
