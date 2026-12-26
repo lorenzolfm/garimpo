@@ -17,6 +17,7 @@ const _: () = assert!(GATE_INTERVAL_DEFAULT.as_secs() <= GATE_INTERVAL_MAX.as_se
 const _: () = assert!(GATE_HYSTERESIS_DEFAULT.as_secs() <= GATE_HYSTERESIS_MAX.as_secs());
 const _: () = assert!(!GATE_CMD_TIMEOUT.is_zero());
 const _: () = assert!(!REPLACEMENT_WAIT_MAX.is_zero());
+const _: () = assert!(REPLACEMENT_WAIT_MAX.as_secs().is_multiple_of(60));
 const _: () = assert!(GATE_DRAIN_BYTES_MAX >= GATE_OUTPUT_BYTES_MAX);
 const _: () = assert!(GATE_OUTPUT_BYTES_MAX >= GATE_REASON_BYTES_MAX);
 const _: () = assert!(GATE_REASON_BYTES_MAX > 0);
@@ -237,17 +238,22 @@ impl GateController {
         guard.checked_veto().is_some()
     }
 
-    pub(crate) fn wait_for_replacement(&self, project: &str, step: &str) {
+    #[must_use]
+    pub(crate) fn wait_for_replacement(&self, project: &str, step: &str) -> String {
         let minutes = REPLACEMENT_WAIT_MAX.as_secs() / 60;
         let reason = sanitize_reason(&format!(
             "step {step} of {project} replaces this worker, which takes no job until then, for \
              {minutes} minutes at most"
         ));
         tracing::info!(reason, "waiting for a new worker to replace this one");
-        let veto = GateVeto { kind: crate::proto::WorkerGateKind::Custom, reason };
+        let veto = GateVeto { kind: crate::proto::WorkerGateKind::Custom, reason: reason.clone() };
         let until = tokio::time::Instant::now() + REPLACEMENT_WAIT_MAX;
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
         guard.replacement = Some(Replacement { veto, until });
+        assert!(guard.veto().is_some());
+        drop(guard);
+        reason
     }
 
     pub(crate) fn set_hold(&self, hold: Option<GateVeto>) -> bool {
@@ -717,11 +723,12 @@ mod tests {
         let wake = tokio::sync::Notify::new();
         assert!(gate.check_before_lease(&wake).await);
 
-        gate.wait_for_replacement("garimpo", "deploy");
+        let reason = gate.wait_for_replacement("garimpo", "deploy");
         let waiting = gate.current_veto().unwrap();
         assert_eq!(waiting.kind, crate::proto::WorkerGateKind::Custom);
+        assert_eq!(waiting.reason, reason);
         assert_eq!(
-            waiting.reason,
+            reason,
             "step deploy of garimpo replaces this worker, which takes no job until then, for 15 \
              minutes at most"
         );

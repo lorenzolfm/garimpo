@@ -5801,14 +5801,9 @@ async fn execute_step(
     .await;
     let build_elapsed = started.elapsed();
     if may_replace_worker && summary_workspace.step_replaces_worker() {
-        context.gate.wait_for_replacement(&project.slug, &job.name);
+        let reason = context.gate.wait_for_replacement(&project.slug, &job.name);
         context.request_heartbeat();
-        let limit = elapsed_text(crate::gate::REPLACEMENT_WAIT_MAX);
-        logs.system(&format!(
-            "this step replaces this worker, which takes no other job until then, for {limit} at \
-             most"
-        ))
-        .await;
+        logs.system(&reason).await;
     }
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
@@ -9779,7 +9774,7 @@ printf 'Deployed with %s\n' "$TOKEN" > "$GARIMPO_ANNOTATIONS_DIR/success.deploy.
             let assignment = step_assignment(1, &sha, step, &["TOKEN"], &[("TOKEN", "fake")]);
             let (_, _, logs) = execute_assignment(&context, &assignment).await;
             assert_eq!(context.gate.is_vetoed(), waits, "{logs}");
-            assert_eq!(logs.contains("this step replaces this worker"), waits, "{logs}");
+            assert_eq!(logs.contains("replaces this worker"), waits, "{logs}");
             if step == "deploy" {
                 assert_eq!(logs.contains("file=none"), !is_deploy_worker, "{logs}");
             }

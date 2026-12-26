@@ -186,7 +186,8 @@ impl StepSummaryWorkspace {
     #[must_use]
     pub fn step_replaces_worker(&self) -> bool {
         let no_follow = rustix::fs::AtFlags::SYMLINK_NOFOLLOW;
-        rustix::fs::statat(&self.root, REPLACES_WORKER_FILE_NAME, no_follow).is_ok()
+        let found = rustix::fs::statat(&self.root, REPLACES_WORKER_FILE_NAME, no_follow);
+        !matches!(found, Err(rustix::io::Errno::NOENT))
     }
 
     pub fn container_mount_arg(&self) -> Result<String, String> {
@@ -539,6 +540,28 @@ mod tests {
         let deploy = collected.annotations.iter().find(|item| item.context == "deploy").unwrap();
         assert_eq!(deploy.style, super::AnnotationStyle::Success);
         assert!(deploy.markdown.contains("https://pr-418.preview.garimpo.dev"));
+    }
+
+    #[test]
+    fn only_a_missing_file_says_that_the_step_leaves_its_worker_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-replaces-worker-file").unwrap();
+        let workspace = super::StepSummaryWorkspace::prepare(temp.path()).unwrap();
+        assert!(!workspace.step_replaces_worker());
+
+        let allow = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(workspace.root_dir(), permissions).unwrap();
+        };
+        allow(0o000);
+        let unreadable = workspace.step_replaces_worker();
+        allow(0o700);
+        assert!(unreadable || rustix::process::geteuid().is_root());
+
+        let (_, file) = workspace.replaces_worker_env_var(false);
+        std::fs::write(file, "").unwrap();
+        assert!(workspace.step_replaces_worker());
     }
 
     #[cfg(unix)]

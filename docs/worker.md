@@ -631,7 +631,8 @@ stay queued, and the new worker runs them.
 - If the old worker stopped and the new one doesn't start, the run page and the Check Runs say that
   the step waits for a deploy worker, and the Machines page shows the worker as offline.
 - Only a deploy worker sets the variable, and not for a prepare command. Older workers don't set it,
-  so check that it isn't empty.
+  so check that it isn't empty. The name is reserved, so `ci.toml` can't use it as a step `env` key or
+  a secret name.
 - Give such a worker one slot (`--max-concurrency 1`). The deploys in its other slots would still be
   cut off.
 - The worker can't know about a replacement that no step announces, such as a change to its manifest

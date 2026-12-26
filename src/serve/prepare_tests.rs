@@ -483,7 +483,7 @@ async fn a_deploy_behind_one_that_replaces_the_worker_runs_once_on_the_new_worke
     deploys.finish_checks(&waiting, true).await;
     std::fs::write(root.join("go"), "").unwrap();
     let log = deploys.deployed(&replacing).await;
-    assert!(log.contains("this step replaces this worker"), "{log}");
+    assert!(log.contains("step deploy of prepared replaces this worker"), "{log}");
     let reason = deploys.gate_reason().await;
     assert!(reason.starts_with("step deploy of prepared replaces this worker"), "{reason}");
 
