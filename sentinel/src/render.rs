@@ -209,8 +209,8 @@ fn advice(problem: &crate::problem::Problem, audience: Audience) -> String {
         let title = shown(&fix.title);
         let summary = shown(&fix.summary);
         let place = index + 1;
-        let [impact, scope, risk] =
-            [fix.impact, fix.scope, fix.risk].map(crate::solution::Level::label);
+        let crate::solution::Ratings { impact, scope, risk } = fix.ratings;
+        let (impact, scope, risk) = (impact.label(), scope.label(), risk.label());
         let line = format!(
             "{place}. **{title}**{recommended}. {summary} \
              Impact {impact}, scope {scope}, risk {risk}.\n"

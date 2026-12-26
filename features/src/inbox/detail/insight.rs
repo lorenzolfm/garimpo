@@ -7,7 +7,7 @@ const SHOWN_DETAILS_MAX: usize = 4;
 
 fn is_older(insight: &database::queries::insights::Insight) -> bool {
     let options = insight.options.as_slice();
-    insight.fingerprint.is_some() && options.iter().all(|option| option.impact().is_none())
+    insight.fingerprint.is_some() && options.iter().all(|option| option.ratings().is_none())
 }
 
 fn sentence(text: &str) -> String {
@@ -197,12 +197,6 @@ const fn impact(grade: sentinel::grade::Grade) -> sentinel::solution::Level {
     }
 }
 
-fn rating(level: Option<database::types::insights::OptionEffort>) -> crate::inbox::detail::Rating {
-    level.map_or(crate::inbox::detail::Rating::UNRATED, |found| {
-        crate::inbox::detail::Rating::of(self::level(found))
-    })
-}
-
 fn plan(
     insight: &database::queries::insights::Insight,
     chosen: Option<&database::types::insights::InsightOption>,
@@ -301,20 +295,22 @@ fn offers(
         .as_slice()
         .iter()
         .enumerate()
-        .map(|(option, found)| crate::inbox::detail::Offer {
-            option,
-            title: found.title().to_owned(),
-            summary: found.tradeoffs().to_owned(),
-            impact: crate::inbox::detail::Rating {
-                level: Some(found.impact().map_or_else(|| impact(grade), level)),
-                note: note.clone().filter(|_| option == recommended),
-            },
-            scope: crate::inbox::detail::Rating::of(level(
-                found.scope().unwrap_or_else(|| found.effort()),
-            )),
-            risk: rating(found.risk()),
-            draft: draft(Some(found)),
-            checks: Vec::new(),
+        .map(|(option, found)| {
+            let rated = |level| crate::inbox::detail::Rating::of(self::level(level));
+            let ratings = found.ratings();
+            crate::inbox::detail::Offer {
+                option,
+                title: found.title().to_owned(),
+                summary: found.tradeoffs().to_owned(),
+                impact: crate::inbox::detail::Rating {
+                    level: Some(ratings.map_or_else(|| impact(grade), |of| level(of.impact))),
+                    note: note.clone().filter(|_| option == recommended),
+                },
+                scope: rated(ratings.map_or_else(|| found.effort(), |of| of.scope)),
+                risk: ratings.map_or(crate::inbox::detail::Rating::UNRATED, |of| rated(of.risk)),
+                draft: draft(Some(found)),
+                checks: Vec::new(),
+            }
         })
         .collect();
     offers.sort_by_key(|offer| {
@@ -497,7 +493,8 @@ mod tests {
         if !is_rated {
             return found;
         }
-        found.rated(database::types::insights::OptionEffort::High, low, low)
+        let impact = database::types::insights::OptionEffort::High;
+        found.rated(database::types::insights::OptionRatings { impact, scope: low, risk: low })
     }
 
     fn insight(

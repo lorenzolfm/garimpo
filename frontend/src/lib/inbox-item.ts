@@ -394,7 +394,7 @@ export function runbookSteps(text: string): RunbookStep[] {
       at += 1;
       continue;
     }
-    const line = raw.replace(STEP_MARKER, "");
+    const line = isFenced ? raw : raw.replace(STEP_MARKER, "");
     if (isFenced || isCommand(line)) {
       flush();
       const count = commandLines(lines, at);

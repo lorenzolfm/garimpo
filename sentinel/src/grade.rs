@@ -158,6 +158,7 @@ pub enum Symptom {
     Restarts,
     PublicSiteDown,
     OutOfMemory,
+    ImagePull,
     CannotStart,
     Storage,
     Down,
@@ -261,9 +262,9 @@ impl<'f> Traits<'f> {
             || names.has(&["restart", "restarts", "restarted", "restarting"])
         {
             Some(Symptom::Restarts)
-        } else if queries("kube_pod_container_status_waiting_reason")
-            || names.has_phrase(&["image", "pull"])
-        {
+        } else if names.has_phrase(&["image", "pull"]) {
+            Some(Symptom::ImagePull)
+        } else if queries("kube_pod_container_status_waiting_reason") {
             Some(Symptom::CannotStart)
         } else if names.has(&["disk", "disks", "storage", "filesystem", "pvc", "eviction"])
             || names.has_phrase(&["persistent", "volume"])
@@ -371,6 +372,7 @@ pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
             Some(
                 Symptom::Restarts
                 | Symptom::OutOfMemory
+                | Symptom::ImagePull
                 | Symptom::CannotStart
                 | Symptom::Storage
                 | Symptom::Down
@@ -389,7 +391,9 @@ pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
         Some(Symptom::CrashLoop) => serious(course, "A container is in a crash loop"),
         Some(Symptom::Restarts) => serious(course, "A container is restarting"),
         Some(Symptom::OutOfMemory) => serious(course, "A container ran out of memory"),
-        Some(Symptom::CannotStart) => serious(course, "A container can't start"),
+        Some(Symptom::ImagePull | Symptom::CannotStart) => {
+            serious(course, "A container can't start")
+        },
         Some(Symptom::Storage) => serious(course, "A disk is running low"),
         Some(Symptom::PublicSiteDown | Symptom::Down) => serious(course, "Something is down"),
         Some(Symptom::Unhealthy) => serious(course, "Something isn't ready or healthy"),

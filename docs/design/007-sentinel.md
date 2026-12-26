@@ -605,7 +605,8 @@ holds. The rules run in this order, and each finding joins one row at most:
 | Repeats | Subject, namespace and kind of problem | Any time | 2 findings | "The public site of elo can't be reached", with "2 together" |
 
 The node, services and deploy rules join only what is happening now, because they guess the cause from
-the time. The others don't guess, so they also join findings that stopped.
+the time. The others don't guess, so they also join findings that stopped. A row of repeats has the
+title and the fix of a problem that is happening now, if one of them is.
 
 The time runs from the first member, and rows don't chain: a finding that shares a node with one row
 and a workload with another joins only the first. Two subjects aren't enough for the services rule,
@@ -624,7 +625,7 @@ finding, one function for each kind of problem, and a title comes from nowhere e
 
 - A title names the subject and the problem in about ten words: "garimpo-web can't download its
   image". An error in a log is named by what failed: "loki rejects log lines that arrive too late". The
-  raw line is evidence.
+  most frequent line that says anything in words decides it. The raw line is evidence.
 - A page never shows the name of a setting, an environment variable, a rule or a label in its texts.
   Queries, labels, raw log lines and exact values are in **Technical detail**, one click away.
 - Counts in titles are whole: "restarted 5 times" and not "restarted 5.009 times". Other numbers keep

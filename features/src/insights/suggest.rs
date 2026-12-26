@@ -389,7 +389,7 @@ fn make_option(
         recommended,
     )
     .unwrap_or_else(|_| unreachable!("sanitized option satisfies InsightOption bounds"))
-    .rated(impact, scope, risk)
+    .rated(database::types::insights::OptionRatings { impact, scope, risk })
 }
 
 fn make_evidence(

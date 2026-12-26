@@ -3,6 +3,7 @@ pub const TITLE_MAX_CHARS: usize = 120;
 pub const EVIDENCE_LABELS_MAX: usize = 32;
 pub const EVIDENCE_TEXT_MAX_CHARS: usize = 2_048;
 pub const UNKNOWN_SUBJECT: &str = "unknown";
+pub(crate) const UNNAMED_ALERT: &str = "unnamed alert";
 
 const _: () = assert!(TITLE_MAX_CHARS < 256);
 const _: () = assert!(SUBJECT_MAX_CHARS > UNKNOWN_SUBJECT.len());

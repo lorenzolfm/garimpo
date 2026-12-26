@@ -7,22 +7,28 @@ mod service;
 pub mod words;
 
 mod rated {
-    type Rated = [crate::solution::Level; 3];
-
     const HIGH: crate::solution::Level = crate::solution::Level::High;
     const MEDIUM: crate::solution::Level = crate::solution::Level::Medium;
     const LOW: crate::solution::Level = crate::solution::Level::Low;
 
-    pub(super) const QUICK: Rated = [HIGH, LOW, LOW];
-    pub(super) const BOLD: Rated = [HIGH, LOW, MEDIUM];
-    pub(super) const LASTING: Rated = [HIGH, MEDIUM, LOW];
-    pub(super) const THOROUGH: Rated = [HIGH, MEDIUM, MEDIUM];
-    pub(super) const PARTIAL: Rated = [MEDIUM, LOW, LOW];
-    pub(super) const NARROW: Rated = [MEDIUM, LOW, MEDIUM];
-    pub(super) const LARGE: Rated = [MEDIUM, HIGH, MEDIUM];
-    pub(super) const STEADY: Rated = [MEDIUM, MEDIUM, LOW];
-    pub(super) const EVEN: Rated = [MEDIUM, MEDIUM, MEDIUM];
-    pub(super) const RISKY: Rated = [MEDIUM, MEDIUM, HIGH];
+    const fn rated(
+        impact: crate::solution::Level,
+        scope: crate::solution::Level,
+        risk: crate::solution::Level,
+    ) -> crate::solution::Ratings {
+        crate::solution::Ratings { impact, scope, risk }
+    }
+
+    pub(super) const QUICK: crate::solution::Ratings = rated(HIGH, LOW, LOW);
+    pub(super) const BOLD: crate::solution::Ratings = rated(HIGH, LOW, MEDIUM);
+    pub(super) const LASTING: crate::solution::Ratings = rated(HIGH, MEDIUM, LOW);
+    pub(super) const THOROUGH: crate::solution::Ratings = rated(HIGH, MEDIUM, MEDIUM);
+    pub(super) const PARTIAL: crate::solution::Ratings = rated(MEDIUM, LOW, LOW);
+    pub(super) const NARROW: crate::solution::Ratings = rated(MEDIUM, LOW, MEDIUM);
+    pub(super) const LARGE: crate::solution::Ratings = rated(MEDIUM, HIGH, MEDIUM);
+    pub(super) const STEADY: crate::solution::Ratings = rated(MEDIUM, MEDIUM, LOW);
+    pub(super) const EVEN: crate::solution::Ratings = rated(MEDIUM, MEDIUM, MEDIUM);
+    pub(super) const RISKY: crate::solution::Ratings = rated(MEDIUM, MEDIUM, HIGH);
 }
 
 pub const TITLE_WORDS_MAX: usize = 12;
@@ -90,8 +96,8 @@ impl Kind {
             Self::RequestErrors => ["services", "answering with errors"],
             Self::SiteDown => ["sites", "down"],
             Self::JobsStuck => ["projects", "with jobs that no worker takes"],
-            Self::JobsLost => ["projects", "losing the workers that run their jobs"],
-            Self::JobOverrunning => ["checks", "taking much longer than usual"],
+            Self::JobsLost => ["projects", "with jobs that ended without a result"],
+            Self::JobOverrunning => ["projects", "with checks much slower than usual"],
             Self::QueueWait => ["projects", "waiting for a worker"],
             Self::DeployWaiting => ["projects", "waiting in line to deploy"],
             Self::DeploySlow => ["projects", "with slow deploys"],
@@ -152,9 +158,7 @@ impl Kind {
 pub struct Fix {
     pub title: String,
     pub summary: String,
-    pub impact: crate::solution::Level,
-    pub scope: crate::solution::Level,
-    pub risk: crate::solution::Level,
+    pub ratings: crate::solution::Ratings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,10 +223,10 @@ impl Problem {
         mut self,
         title: impl Into<String>,
         summary: impl Into<String>,
-        [impact, scope, risk]: [crate::solution::Level; 3],
+        ratings: crate::solution::Ratings,
     ) -> Self {
         assert!(self.fixes.len() < FIXES_MAX);
-        self.fixes.push(Fix { title: title.into(), summary: summary.into(), impact, scope, risk });
+        self.fixes.push(Fix { title: title.into(), summary: summary.into(), ratings });
         self
     }
 
@@ -295,7 +299,12 @@ impl<'f> Facts<'f> {
 }
 
 pub(crate) fn mentions(text: &str, name: &str) -> bool {
-    text.to_lowercase().contains(&name.to_lowercase())
+    let text = text.to_lowercase();
+    text.match_indices(&name.to_lowercase()).any(|(at, found)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + found.len()..].chars().next();
+        !before.into_iter().chain(after).any(char::is_alphanumeric)
+    })
 }
 
 fn with_subject(finding: &crate::finding::Finding, title: &str) -> String {
@@ -310,7 +319,7 @@ fn with_subject(finding: &crate::finding::Finding, title: &str) -> String {
 fn unknown_metric(facts: &Facts<'_>, metric: &crate::finding::MetricEvidence) -> Problem {
     let is_project_probe = metric.project_slug.is_some();
     let what = words::spoken(facts.finding.probe().as_str());
-    let title = if is_project_probe {
+    let title = if is_project_probe || facts.finding.title().is_empty() {
         with_subject(facts.finding, &format!("{what} is past its limit"))
     } else {
         with_subject(facts.finding, facts.finding.title())

@@ -80,7 +80,7 @@ fn missing_setting(who: &str) -> crate::problem::Problem {
     )
 }
 
-fn stuck_creating(who: &str, minutes: &str) -> crate::problem::Problem {
+pub(super) fn stuck_creating(who: &str, minutes: &str) -> crate::problem::Problem {
     let is_runner = crate::problem::is_runner_job(who);
     let (title, matters) = if is_runner {
         (
@@ -120,13 +120,13 @@ fn waiting(facts: &crate::problem::Facts<'_>) -> Option<crate::problem::Problem>
     }
     let who = facts.workload();
     let minutes = format!(" for {}", crate::problem::words::lasting(facts.value));
-    match facts.label("reason")?.as_str() {
-        "CrashLoopBackOff" => Some(crash_loop(&who, "")),
-        "ImagePullBackOff" | "ErrImagePull" => Some(image_pull(&who)),
-        "CreateContainerConfigError" | "CreateContainerError" => Some(missing_setting(&who)),
-        "ContainerCreating" => Some(stuck_creating(&who, &minutes)),
-        _ => None,
-    }
+    Some(match facts.label("reason")?.as_str() {
+        "CrashLoopBackOff" => crash_loop(&who, ""),
+        "ImagePullBackOff" | "ErrImagePull" | "InvalidImageName" => image_pull(&who),
+        "CreateContainerConfigError" | "CreateContainerError" => missing_setting(&who),
+        "ContainerCreating" => stuck_creating(&who, &minutes),
+        _ => return None,
+    })
 }
 
 pub(super) fn restarts(who: &str, how_often: &str) -> crate::problem::Problem {

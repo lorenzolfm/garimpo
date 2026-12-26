@@ -238,6 +238,10 @@ fn same_place(place: &str, members: &[&Case<'_>]) -> String {
     naming(format!("{} problems {place}", members.len()), &nouns)
 }
 
+fn current<'c>(members: &[&'c Case<'c>]) -> &'c Case<'c> {
+    members.iter().find(|member| member.is_now).unwrap_or(&members[0])
+}
+
 fn title(cause: &Cause, members: &[&Case<'_>]) -> String {
     let title = match cause {
         Cause::RunnerJobs { kind } => runner_jobs(*kind, members.len()),
@@ -263,7 +267,7 @@ fn title(cause: &Cause, members: &[&Case<'_>]) -> String {
                 naming(format!("{} services past the limit of “{what}”", names.len()), &names)
             })
         },
-        Cause::Repeats { .. } => members[0].title.clone(),
+        Cause::Repeats { .. } => current(members).title.clone(),
     };
     crate::problem::words::fitting(&title, crate::finding::TITLE_MAX_CHARS)
 }
@@ -274,7 +278,8 @@ fn fix(cause: &Cause, members: &[&Case<'_>]) -> Option<String> {
         return first.clone();
     }
     match cause {
-        Cause::RunnerJobs { .. } | Cause::DeployLine | Cause::Repeats { .. } => first.clone(),
+        Cause::RunnerJobs { .. } | Cause::DeployLine => first.clone(),
+        Cause::Repeats { .. } => current(members).fix.clone(),
         Cause::Node { node } => {
             let node = crate::problem::words::short(node);
             Some(format!("Look at {node} first, because all of them are on it"))

@@ -140,16 +140,16 @@ fn plain(
         .into_iter()
         .enumerate()
         .map(|(option, offer)| {
-            let rating = |index: usize| {
+            let rating = |of: fn(sentinel::solution::Ratings) -> sentinel::solution::Level| {
                 offer.ratings.map_or(crate::inbox::detail::Rating::UNRATED, |ratings| {
-                    crate::inbox::detail::Rating::of(ratings[index])
+                    crate::inbox::detail::Rating::of(of(ratings))
                 })
             };
             crate::inbox::detail::Offer {
                 option,
-                impact: rating(0),
-                scope: rating(1),
-                risk: rating(2),
+                impact: rating(|ratings| ratings.impact),
+                scope: rating(|ratings| ratings.scope),
+                risk: rating(|ratings| ratings.risk),
                 title: offer.title,
                 summary: offer.summary,
                 draft: crate::loops::brief::Draft { title: title.clone(), body: offer.prompt },

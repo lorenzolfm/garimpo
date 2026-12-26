@@ -397,8 +397,21 @@ fn a_problem_that_repeats_on_one_subject_is_one_item() {
         seen(5, "cpu", "api", 0),
         seen(6, "cpu", "api", 0),
     ];
-    let title = "api restarted again and again".to_owned();
+    let title = "api is stuck restarting".to_owned();
     assert_eq!(clusters(&twice), [(title, vec![0, 1], 0)]);
+}
+
+#[test]
+fn a_problem_that_happens_now_names_the_row_and_not_one_that_ended() {
+    let query = "100 * node_filesystem_avail_bytes / node_filesystem_size_bytes";
+    let disk = |number: u8, mountpoint: &str, minute: i64| {
+        seen(number, "disk", "box", minute).asks(query).with("mountpoint", mountpoint)
+    };
+    let ended = "box has only 3% of its disk /backup free".to_owned();
+    let now = "box has only 3% of its disk /data free".to_owned();
+    let both = [disk(1, "/backup", 0).ended(), disk(2, "/data", 700)];
+    assert_eq!(clusters(&both), [(now, vec![0, 1], 0)]);
+    assert_eq!(clusters(&both.map(Seen::ended)), [(ended, vec![0, 1], 0)]);
 }
 
 #[test]

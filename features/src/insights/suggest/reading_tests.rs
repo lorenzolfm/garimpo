@@ -55,8 +55,7 @@ fn assert_reads_well(
         assert!(VERBS.contains(&verb), "{}", option.title());
         assert!(!option.title().ends_with('.'), "{}", option.title());
         assert!((2..=3).contains(&sentences(option.tradeoffs())), "{}", option.tradeoffs());
-        let ratings = [option.impact(), option.scope(), option.risk()];
-        assert!(ratings.iter().all(Option::is_some), "{}", option.title());
+        assert!(option.ratings().is_some(), "{}", option.title());
         names_subject |= option.title().contains(subject) || option.tradeoffs().contains(subject);
         texts.extend([option.title(), option.tradeoffs()]);
     }

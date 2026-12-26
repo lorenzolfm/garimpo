@@ -513,3 +513,103 @@ fn a_runbook_shows_the_commands_with_the_names_of_the_finding() {
         assert!(filled(bad).contains("<namespace>"), "{bad} never becomes part of a command");
     }
 }
+
+fn fired(labels: &[(&str, &str)]) -> sentinel::finding::Finding {
+    let labels: std::collections::BTreeMap<_, _> = labels.iter().copied().collect();
+    let body = serde_json::json!([{"labels": labels, "annotations": {},
+        "startsAt": "2026-12-24T02:00:00Z", "status": {"state": "active"}}]);
+    let alerts = sentinel::sources::parse_alerts(body.to_string().as_bytes()).unwrap();
+    let config = homelab();
+    sentinel::detect::alerts(&config.alert_probes()[0], &alerts, now()).remove(0)
+}
+
+#[test]
+fn an_alert_without_a_name_in_words_still_has_a_title() {
+    for name in ["", " ", "-", "___"] {
+        assert_eq!(fired(&[("alertname", name)]).title(), "Unnamed alert", "{name:?}");
+        let named = fired(&[("alertname", name), ("app", "shop")]);
+        assert_eq!(named.title(), "shop: unnamed alert", "{name:?}");
+    }
+    assert_eq!(fired(&[]).title(), "Unnamed alert");
+}
+
+#[test]
+fn a_name_that_is_only_part_of_a_word_does_not_name_the_subject() {
+    for (name, title) in
+        [("ReloadFails", "elo: Reload fails"), ("pool-of-elo-empty", "Pool of elo empty")]
+    {
+        assert_eq!(fired(&[("alertname", name), ("app", "elo")]).title(), title);
+    }
+}
+
+#[test]
+fn a_rare_line_with_a_known_cause_does_not_name_a_flood_of_other_errors() {
+    let flood = [CLAUSE, CLAUSE, CLAUSE, POOL];
+    assert_eq!(
+        logged("shop", &flood, 0.0).title(),
+        "shop logs “failed to price the cart of a guest”"
+    );
+    let unreadable = [STRANGE, STRANGE, STRANGE, POOL];
+    assert_eq!(logged("shop", &unreadable, 0.0).title(), "shop gets no database connection");
+}
+
+#[test]
+fn a_public_brief_masks_the_subject_before_it_escapes_markdown() {
+    let config = homelab();
+    let context = sentinel::render::Context {
+        audience: sentinel::render::Audience::Public,
+        ..context(&config)
+    };
+    let finding = logged("ana.dias@example.com", &[POOL], 0.0);
+    let plain =
+        sentinel::solution::plain(&finding, context, sentinel::solution::Investigated::default());
+    for offer in &plain.offers {
+        for text in [&offer.title, &offer.summary, &offer.prompt] {
+            assert!(!text.contains("ana.dias@"), "{text}");
+        }
+    }
+}
+
+fn measured(
+    title: &str,
+    subject: &str,
+    query: &str,
+    labels: &[[&str; 2]],
+) -> sentinel::finding::Finding {
+    let evidence = serde_json::json!({
+        "kind": "metric", "datasource_uid": "mimir", "query": query, "value": 3.0,
+        "comparison": ">", "threshold": 0.0, "labels": labels,
+    });
+    sentinel::finding::Finding::from_parts(
+        sentinel::fingerprint::Fingerprint::parse("00000000000000d2").unwrap(),
+        sentinel::config::ProbeName::parse("queue-depth").unwrap(),
+        sentinel::finding::ProbeKind::Metric,
+        sentinel::finding::Subject::from_label(Some(subject)),
+        sentinel::finding::Severity::Warning,
+        title,
+        None,
+        serde_json::from_value(evidence).unwrap(),
+    )
+}
+
+#[test]
+fn a_rule_whose_title_has_no_label_to_show_is_named_by_the_rule() {
+    assert_eq!(measured("", "", "up", &[]).title(), "Queue depth is past its limit");
+    assert_eq!(measured("", "shop", "up", &[]).title(), "shop: queue depth is past its limit");
+    assert_eq!(measured("Shop waits", "shop", "up", &[]).title(), "Shop waits");
+}
+
+#[test]
+fn a_container_that_waits_for_an_unknown_reason_is_not_blamed_on_its_image() {
+    let query = "kube_pod_container_status_waiting_reason > 0";
+    let kind = |labels: &[[&str; 2]]| {
+        let finding = measured("shop waits", "shop", query, labels);
+        sentinel::problem::of(&finding).kind
+    };
+    let image = sentinel::problem::Kind::ImagePull;
+    let stuck = sentinel::problem::Kind::StuckCreating;
+    assert_eq!(kind(&[["reason", "ImagePullBackOff"]]), image);
+    assert_eq!(kind(&[["reason", "InvalidImageName"]]), image);
+    assert_eq!(kind(&[["reason", "RunContainerError"]]), stuck);
+    assert_eq!(kind(&[]), stuck);
+}

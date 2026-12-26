@@ -314,7 +314,8 @@ pub(crate) fn alert_finding(
         .iter()
         .find_map(|name| alert.labels.get(name.as_str()).filter(|value| !value.is_empty()));
     let subject = crate::finding::Subject::from_label(subject_value.map(String::as_str));
-    let alertname = alert.labels.get("alertname").map_or("unnamed alert", String::as_str);
+    let alertname =
+        alert.labels.get("alertname").map_or(crate::finding::UNNAMED_ALERT, String::as_str);
     let severity = alert
         .labels
         .get("severity")

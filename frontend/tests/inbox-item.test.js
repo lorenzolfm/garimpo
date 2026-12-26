@@ -1062,6 +1062,7 @@ describe("item helpers", () => {
         "1. Open the run\n2. Read its log\n\n```sh\njournalctl -u api \\\n  --since today\n```",
         ["Open the run", "Read its log", ["journalctl -u api \\\n  --since today", null]],
       ],
+      ["- Save it\n\n```\n- name: api\n```", ["Save it", ["- name: api", null]]],
       [
         "SELECT the slow query first,\nthen read its plan",
         [["SELECT the slow query first,", null], "then read its plan"],

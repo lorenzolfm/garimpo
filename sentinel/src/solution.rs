@@ -37,6 +37,13 @@ impl Level {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ratings {
+    pub impact: Level,
+    pub scope: Level,
+    pub risk: Level,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Source {
     pub id: String,
@@ -540,7 +547,7 @@ const WHAT_NOT_TO_TOUCH: &str = "Fix the cause and not the signal: don't hide it
 pub struct Offer {
     pub title: String,
     pub summary: String,
-    pub ratings: Option<[Level; 3]>,
+    pub ratings: Option<Ratings>,
     pub prompt: String,
 }
 
@@ -577,6 +584,7 @@ pub fn plain(
         return elsewhere(finding, context);
     }
     let clean = |text: &str| context.audience.clean(text);
+    let escaped = |text: &str| crate::render::prose(&clean(text));
     let problem = crate::problem::of(finding);
     let mut sources = sources(finding, context);
     let first = sources[0].id.clone();
@@ -594,7 +602,7 @@ pub fn plain(
     let shown: Vec<&Source> = sources.iter().collect();
     let runbook = crate::problem::runbook(finding);
     let mut told = prose(&claims[..ruled]);
-    let wrong = crate::render::prose(&clean(&problem.wrong));
+    let wrong = escaped(&problem.wrong);
     told[0].text = format!("{wrong} Last seen at {}.", crate::render::when(context.now));
     told.extend_from_slice(&claims[ruled..]);
     let prompt = |what_to_change: String| {
@@ -602,9 +610,9 @@ pub fn plain(
             return cut(crate::render::digest_body(digest, context), PROMPT_MAX_BYTES);
         }
         let plan = Plan {
-            where_to_look: format!("Start with {}", crate::render::prose(&problem.look)),
+            where_to_look: format!("Start with {}", escaped(&problem.look)),
             what_to_change,
-            how_to_know_it_worked: crate::render::prose(&problem.worked),
+            how_to_know_it_worked: escaped(&problem.worked),
             what_not_to_touch: WHAT_NOT_TO_TOUCH.to_owned(),
         };
         prompt_with(context.audience, &told, &shown, &plan, runbook.as_deref())
@@ -617,8 +625,8 @@ pub fn plain(
             Offer {
                 title: clean(&fix.title),
                 summary: clean(&fix.summary),
-                ratings: Some([fix.impact, fix.scope, fix.risk]),
-                prompt: prompt(crate::render::prose(&change)),
+                ratings: Some(fix.ratings),
+                prompt: prompt(escaped(&change)),
             }
         })
         .collect();

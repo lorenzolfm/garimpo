@@ -63,6 +63,9 @@ const NAME_WORDS_MAX: usize = 8;
 
 fn name_of(alert: &crate::finding::AlertEvidence) -> String {
     let name = crate::problem::words::spoken(&alert.alertname);
+    if name.is_empty() {
+        return crate::finding::UNNAMED_ALERT.to_owned();
+    }
     let words: Vec<&str> = name.split_whitespace().collect();
     if words.len() <= NAME_WORDS_MAX {
         return name;
@@ -82,8 +85,8 @@ fn who(finding: &crate::finding::Finding, alert: &crate::finding::AlertEvidence)
         .or_else(|| label("pod"))
         .or_else(|| label("node"))
         .or_else(|| label("instance"))
-        .filter(|found| !found.is_empty())
         .map(crate::problem::words::short)
+        .filter(|found| !found.is_empty())
 }
 
 fn text_of(alert: &crate::finding::AlertEvidence) -> Option<String> {
@@ -126,7 +129,8 @@ pub(super) fn by_symptom(who: &str, symptom: crate::grade::Symptom) -> crate::pr
             crate::problem::service::site_down(who, "Visitors get an error")
         },
         crate::grade::Symptom::OutOfMemory => crate::problem::cluster::out_of_memory(who, ""),
-        crate::grade::Symptom::CannotStart => crate::problem::cluster::image_pull(who),
+        crate::grade::Symptom::ImagePull => crate::problem::cluster::image_pull(who),
+        crate::grade::Symptom::CannotStart => crate::problem::cluster::stuck_creating(who, ""),
         crate::grade::Symptom::Storage => full_disk(who),
         crate::grade::Symptom::Down => down(who),
         crate::grade::Symptom::Unhealthy => {

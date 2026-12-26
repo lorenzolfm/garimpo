@@ -257,7 +257,10 @@ impl BuildFindings {
             },
             |name| {
                 let name = crate::insights::wording::name(name);
-                format!("Building {name} takes most of its time, and no other check needs it.")
+                format!(
+                    "Building {name} takes most of its time. The logs that garimpo read show no \
+                     other check that needs it."
+                )
             },
         )
     }
@@ -474,7 +477,7 @@ mod tests {
         assert_eq!(cards[0].fingerprint.as_str(), "metrics:slowest-check:image");
         let details = cards[0].evidence.details();
         assert!(
-            details.iter().any(|line| line.ends_with("and no other check needs it.")),
+            details.iter().any(|line| line.ends_with("no other check that needs it.")),
             "{details:?}"
         );
     }

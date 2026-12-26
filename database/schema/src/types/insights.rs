@@ -452,15 +452,20 @@ impl std::fmt::Display for OptionEffort {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OptionRatings {
+    pub impact: OptionEffort,
+    pub scope: OptionEffort,
+    pub risk: OptionEffort,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsightOption {
     title: String,
     tradeoffs: String,
     effort: OptionEffort,
     recommended: bool,
-    impact: Option<OptionEffort>,
-    scope: Option<OptionEffort>,
-    risk: Option<OptionEffort>,
+    ratings: Option<OptionRatings>,
 }
 
 impl InsightOption {
@@ -470,30 +475,19 @@ impl InsightOption {
         effort: OptionEffort,
         recommended: bool,
     ) -> Result<Self, InsightValueError> {
-        let (impact, scope, risk) = (None, None, None);
-        let option = Self { title, tradeoffs, effort, recommended, impact, scope, risk };
+        let option = Self { title, tradeoffs, effort, recommended, ratings: None };
         option.validate()?;
         Ok(option)
     }
 
     #[must_use]
-    pub fn rated(self, impact: OptionEffort, scope: OptionEffort, risk: OptionEffort) -> Self {
-        Self { impact: Some(impact), scope: Some(scope), risk: Some(risk), ..self }
+    pub fn rated(self, ratings: OptionRatings) -> Self {
+        Self { ratings: Some(ratings), ..self }
     }
 
     #[must_use]
-    pub const fn impact(&self) -> Option<OptionEffort> {
-        self.impact
-    }
-
-    #[must_use]
-    pub const fn scope(&self) -> Option<OptionEffort> {
-        self.scope
-    }
-
-    #[must_use]
-    pub const fn risk(&self) -> Option<OptionEffort> {
-        self.risk
+    pub const fn ratings(&self) -> Option<OptionRatings> {
+        self.ratings
     }
 
     #[must_use]
@@ -568,9 +562,13 @@ impl InsightOption {
             Some(serde_json::Value::String(raw)) => OptionEffort::parse(raw).map(Some),
             Some(_) => Err(InsightValueError("insight option ratings must be strings")),
         };
-        let (impact, scope, risk) = (level("impact")?, level("scope")?, level("risk")?);
+        let ratings = match (level("impact")?, level("scope")?, level("risk")?) {
+            (Some(impact), Some(scope), Some(risk)) => Some(OptionRatings { impact, scope, risk }),
+            (None, None, None) => None,
+            _ => return Err(InsightValueError("insight option needs all three ratings or none")),
+        };
         let option = Self::try_new(title, tradeoffs, effort, recommended)?;
-        Ok(Self { impact, scope, risk, ..option })
+        Ok(Self { ratings, ..option })
     }
 
     fn to_json(&self) -> serde_json::Value {
@@ -579,8 +577,8 @@ impl InsightOption {
         map.insert("tradeoffs".to_owned(), serde_json::Value::String(self.tradeoffs.clone()));
         map.insert("effort".to_owned(), serde_json::Value::String(self.effort.as_str().to_owned()));
         map.insert("recommended".to_owned(), serde_json::Value::Bool(self.recommended));
-        for (name, level) in [("impact", self.impact), ("scope", self.scope), ("risk", self.risk)] {
-            if let Some(level) = level {
+        if let Some(OptionRatings { impact, scope, risk }) = self.ratings {
+            for (name, level) in [("impact", impact), ("scope", scope), ("risk", risk)] {
                 map.insert(name.to_owned(), serde_json::Value::String(level.as_str().to_owned()));
             }
         }
@@ -1531,7 +1529,8 @@ mod tests {
             true,
         )
         .unwrap();
-        let rated = older.clone().rated(high, low, low);
+        let ratings = crate::types::insights::OptionRatings { impact: high, scope: low, risk: low };
+        let rated = older.clone().rated(ratings);
         for option in [older, rated] {
             let options =
                 crate::types::insights::InsightOptions::try_new(vec![option.clone()]).unwrap();
@@ -1542,8 +1541,14 @@ mod tests {
             "title": "Fix it", "tradeoffs": "Fast", "effort": "low", "recommended": true,
         }]);
         let old = crate::types::insights::InsightOptions::from_json(&raw).unwrap();
-        assert_eq!(old.as_slice()[0].risk(), None);
-        raw[0]["risk"] = "huge".into();
+        assert_eq!(old.as_slice()[0].ratings(), None);
+        for (impact, scope, risk) in [("high", "low", "huge"), ("high", "low", "")] {
+            raw[0]["impact"] = impact.into();
+            raw[0]["scope"] = scope.into();
+            raw[0]["risk"] = risk.into();
+            assert!(crate::types::insights::InsightOptions::from_json(&raw).is_err());
+        }
+        raw[0]["risk"] = serde_json::Value::Null;
         assert!(crate::types::insights::InsightOptions::from_json(&raw).is_err());
     }
 

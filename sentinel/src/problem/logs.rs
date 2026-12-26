@@ -10,7 +10,7 @@ struct Known {
     wrong: &'static str,
     matters: &'static str,
     cause: &'static str,
-    fixes: &'static [(&'static str, &'static str, [crate::solution::Level; 3])],
+    fixes: &'static [(&'static str, &'static str, crate::solution::Ratings)],
 }
 
 const KNOWN: &[Known] = &[
@@ -359,13 +359,13 @@ fn quoted_value(line: &str, key: &str) -> Option<String> {
         (format!("\"{key}\": \""), true),
         (format!("{key}="), false),
     ] {
-        let Some(at) = line.find(&mark) else { continue };
-        let is_whole_key = line[..at].chars().next_back().is_none_or(|before| {
-            before.is_whitespace() || matches!(before, '{' | ',' | '"' | '(' | '[')
-        });
-        if !is_whole_key {
-            continue;
-        }
+        let is_whole_key = |at: &usize| {
+            line[..*at].chars().next_back().is_none_or(|before| {
+                before.is_whitespace() || matches!(before, '{' | ',' | '"' | '(' | '[')
+            })
+        };
+        let found = line.match_indices(&mark).map(|(at, _)| at).find(is_whole_key);
+        let Some(at) = found else { continue };
         let rest = &line[at + mark.len()..];
         let end = if is_quoted {
             let mut is_escaped = false;
@@ -495,7 +495,7 @@ fn search(
     window: &str,
 ) -> crate::problem::Problem {
     let what = crate::problem::words::spoken(finding.probe().as_str());
-    let is_error = crate::problem::mentions(&what, "error");
+    let is_error = what.split(' ').any(|word| matches!(word, "error" | "errors"));
     let (one, many) = if is_error { ("error line", "error lines") } else { ("line", "lines") };
     let lines = crate::problem::words::count(lines, one, many);
     let about = if is_error { String::new() } else { format!(" about {what}") };
@@ -522,8 +522,12 @@ pub(super) fn of(
     let volume = volume(logs);
     let look = format!("the first of these lines, and what was deployed on {who} just before it.");
     let worked = format!("{who} logs none of these errors for a day.");
-    let lines = || logs.templates.iter().map(crate::template::TemplateCount::template);
-    if let Some(known) = lines().find_map(known) {
+    let line = logs
+        .templates
+        .iter()
+        .map(crate::template::TemplateCount::template)
+        .find(|line| known(line).is_some() || !message(line).trim().is_empty());
+    if let Some(known) = line.and_then(known) {
         let mut problem = crate::problem::Problem::new(
             crate::problem::Kind::LogErrors,
             &who,
@@ -543,7 +547,7 @@ pub(super) fn of(
         }
         return problem;
     }
-    let message = lines().map(message).find(|message| !message.trim().is_empty());
+    let message = line.map(message);
     let title = message.as_deref().and_then(readable).map_or_else(
         || match logs.verdict {
             crate::finding::LogVerdict::New => format!("{who} logs errors that are new"),
@@ -603,6 +607,7 @@ mod tests {
                 "the pool is \\\"empty\\\" now",
             ),
             ("ERROR payment provider answered nothing", "payment provider answered nothing"),
+            ("level=error stderr=\"exit 1\" err=\"the disk is full\"", "the disk is full"),
             ("level=error status=<num>", ""),
         ] {
             let wanted = wanted.replace("\\\"", "\"");
