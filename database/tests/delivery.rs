@@ -451,3 +451,59 @@ async fn a_heartbeat_dates_the_build_from_when_the_worker_first_reported_it() ->
     assert_eq!(unknown.build, None);
     Ok(())
 }
+
+#[tokio::test]
+async fn default_branch_builds_are_recent_real_builds_of_the_named_ci_jobs() -> TestResult {
+    let ci = Ci::new().await?;
+    let garimpo = ci.project("garimpo").await?;
+    let other = ci.project("elo").await?;
+    let run = ci.run(garimpo, ("push", "main", "succeeded"), 600).await?;
+    let done = ci.job(run, "quickstart", ("nix_build", "{}", "succeeded"), (600, 2)).await?;
+    ci.client
+        .execute(
+            "INSERT INTO job_attempt_resources (
+               job_id, attempt, project_id, job_name, required_arch, job_kind, worker_id, outcome,
+               is_default_branch, from_cache, wall_time_ms, cpu_time_ms, recorded_at
+             ) SELECT
+               $1, listed.attempt, CASE WHEN listed.elsewhere THEN $3::bigint ELSE $2 END,
+               listed.name::job_name,
+               'x86_64', listed.kind::job_kind, $4, listed.outcome::job_state, listed.on_main,
+               listed.cached, listed.millis, listed.millis * 2,
+               now() - make_interval(days => listed.days_ago)
+             FROM (VALUES
+               (1, 'quickstart', 'nix_build', 'succeeded', TRUE, FALSE, FALSE, 1000, 29),
+               (2, 'quickstart', 'step', 'succeeded', TRUE, FALSE, FALSE, 2000, 1),
+               (3, 'quickstart', 'nix_build', 'succeeded', TRUE, FALSE, FALSE, 3000, 31),
+               (4, 'quickstart', 'nix_build', 'failed', TRUE, FALSE, FALSE, 4000, 1),
+               (5, 'quickstart', 'nix_build', 'succeeded', FALSE, FALSE, FALSE, 5000, 1),
+               (6, 'quickstart', 'nix_build', 'succeeded', TRUE, TRUE, FALSE, 6000, 1),
+               (7, 'quickstart', 'nix_build', 'succeeded', TRUE, FALSE, TRUE, 7000, 1),
+               (8, 'quickstart', 'mutation', 'succeeded', TRUE, FALSE, FALSE, 8000, 1),
+               (9, 'clippy', 'nix_build', 'succeeded', TRUE, FALSE, FALSE, 9000, 1)
+             ) AS listed (
+               attempt, name, kind, outcome, on_main, cached, elsewhere, millis, days_ago
+             )",
+            &[&done, &garimpo, &other, &ci.worker],
+        )
+        .await?;
+
+    let project = database::types::ProjectId::try_from(garimpo)?;
+    let name = database::types::JobName::try_from("quickstart")?;
+    let builds = ci
+        .read(async |connection| {
+            database::queries::machine_minutes::list_default_branch_builds(
+                connection,
+                project,
+                &[&name],
+            )
+            .await
+        })
+        .await?;
+    let times: Vec<_> = builds
+        .iter()
+        .map(|build| (build.wall_time_ms.map(|ms| *ms), build.cpu_time_ms.map(|ms| *ms)))
+        .collect();
+    assert_eq!(times, [(Some(2_000), Some(4_000)), (Some(1_000), Some(2_000))]);
+    assert!(builds.iter().all(|build| build.job_name == name));
+    Ok(())
+}

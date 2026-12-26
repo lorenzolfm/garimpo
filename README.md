@@ -112,6 +112,37 @@ The schedule page shows each run of these schedules in its week calendar, above 
 they reserve no machine. A past run links to its CI run, or says that it was missed or why it was
 skipped. A schedule that runs more than five times a day gets one entry per day with the counts.
 
+To see what a PR adds to the cost of each run, add a `[machine_minutes]` table to `garimpo.toml` on
+the default branch. Both keys are optional, and these are their defaults:
+
+```toml
+[machine_minutes]
+max_increase = 10
+accept_label = "ci-cost-increase"
+```
+
+After each PR run that passes, garimpo then posts the check `garimpo / machine minutes`. It says how
+many minutes the PR adds, and lists them per job:
+
+| Job | What counts |
+| --- | --- |
+| New | Its whole time |
+| Slower | The difference from the median of the last 10 merged PRs, but only if it took longer and used more CPU than in all of them |
+| Removed | The median, as saved time |
+| Cache hit, fuzzing, mutation testing | Nothing |
+
+- The check fails if the PR adds more than `max_increase` minutes. To accept the increase, add the
+  label to the PR. The check then passes without a new run, and fails again if you remove the label.
+- It compares with merged PRs and not with the runs of the default branch, because those get most
+  results from the cache that the PR filled. It needs at least 3 merged PRs with a passed run, and is
+  neutral until then.
+- It is also neutral when the PR adds a job whose result was already in a cache, for example because
+  you built it on a machine that is also a worker. garimpo then doesn't know how long it takes.
+- It is not a part of `garimpo / all`. To block a merge on it, make it a required check on GitHub.
+
+**Upgrade the server and every worker, including the MacBook, before adding `[machine_minutes]`.**
+Older ones reject unknown keys in `garimpo.toml`.
+
 Each step runs once by default. Set `retries` from 0 to 3 for extra attempts after a failure or
 timeout. With `retries = 2`, garimpo waits one minute before the second attempt and five minutes
 before the third. A fourth attempt also waits five minutes. The worker slot is free during each

@@ -1,5 +1,6 @@
 pub mod client;
 pub mod jwt;
+mod machine_minutes;
 
 pub use crate::github::client::ApiBaseUrl;
 pub use crate::github::client::CHECK_RUN_ANNOTATIONS_PER_REQUEST_MAX;
@@ -165,10 +166,20 @@ struct SentCheckRun {
     refreshed_installation_id: Option<database::types::PositiveBigint>,
 }
 
+fn external_id(target: features::github::CheckRunTarget) -> String {
+    match target {
+        features::github::CheckRunTarget::Job(job_id) => (*job_id).to_string(),
+        features::github::CheckRunTarget::Run(run_id) => format!("run-{}", *run_id),
+        features::github::CheckRunTarget::MachineMinutes(run_id) => {
+            format!("machine-minutes-{}", *run_id)
+        },
+    }
+}
+
 async fn send_check_run(
     github: &crate::github::Client,
     project: &database::queries::ci_projects::Project,
-    target: features::github::CheckRunTarget,
+    external_id: String,
     head_sha: &database::types::Commit,
     existing_check_run_id: Option<database::types::PositiveBigint>,
     request: &crate::github::client::UpdateCheckRunRequest,
@@ -184,10 +195,7 @@ async fn send_check_run(
     let request = crate::github::client::CreateCheckRunRequest {
         name: request.name.clone(),
         head_sha: head_sha.as_str().to_owned(),
-        external_id: match target {
-            features::github::CheckRunTarget::Job(job_id) => (*job_id).to_string(),
-            features::github::CheckRunTarget::Run(run_id) => format!("run-{}", *run_id),
-        },
+        external_id,
         details_url: request.details_url.clone(),
         state: request.state.clone(),
         output: request.output.clone(),
@@ -394,7 +402,8 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
             features::github::CheckRunTarget::Job(job_id) => {
                 tracing::Span::current().record("job_id", *job_id);
             },
-            features::github::CheckRunTarget::Run(run_id) => {
+            features::github::CheckRunTarget::Run(run_id)
+            | features::github::CheckRunTarget::MachineMinutes(run_id) => {
                 tracing::Span::current().record("run_id", *run_id);
             },
         }
@@ -417,6 +426,9 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
             },
             features::github::CheckRunTarget::Run(run_id) => {
                 handle_run_check_run(&pool, &github, id, run_id, stage).await
+            },
+            features::github::CheckRunTarget::MachineMinutes(run_id) => {
+                machine_minutes::report(&pool, &github, id, run_id).await
             },
         };
         drop(target_guard);
@@ -1155,6 +1167,9 @@ async fn has_check_run_report(
     let (field, value) = match target {
         features::github::CheckRunTarget::Job(id) => ("job_id", *id),
         features::github::CheckRunTarget::Run(id) => ("run_id", *id),
+        features::github::CheckRunTarget::MachineMinutes(id) => {
+            (features::github::MACHINE_MINUTES_RUN_FIELD, *id)
+        },
     };
     database::queries::outbox::has_live_matching(
         connection,
@@ -1432,6 +1447,14 @@ async fn persist_check_run_outcome(
                             )
                             .await?
                         },
+                        features::github::CheckRunTarget::MachineMinutes(run_id) => {
+                            database::queries::machine_minutes::set_check_run_id(
+                                connection,
+                                run_id,
+                                check_run_id,
+                            )
+                            .await?
+                        },
                     })
                 } else {
                     None
@@ -1444,7 +1467,8 @@ async fn persist_check_run_outcome(
                         features::github::CheckRunTarget::Job(job_id) => {
                             database::queries::ci_runs::is_job_terminal(connection, job_id).await?
                         },
-                        features::github::CheckRunTarget::Run(run_id) => {
+                        features::github::CheckRunTarget::Run(run_id)
+                        | features::github::CheckRunTarget::MachineMinutes(run_id) => {
                             database::queries::ci_runs::is_run_terminal(connection, run_id).await?
                         },
                     };
@@ -1461,6 +1485,10 @@ async fn persist_check_run_outcome(
                                     connection, run_id,
                                 )
                                 .await?;
+                            },
+                            features::github::CheckRunTarget::MachineMinutes(run_id) => {
+                                features::machine_minutes::enqueue_report(connection, run_id)
+                                    .await?;
                             },
                         }
                     }
@@ -1498,6 +1526,15 @@ async fn persist_check_run_outcome(
                         check_run_id = *check_run_id,
                         ?outcome,
                         "stored aggregate GitHub Check Run id"
+                    );
+                },
+                features::github::CheckRunTarget::MachineMinutes(run_id) => {
+                    tracing::info!(
+                        outbox_id = *id,
+                        run_id = *run_id,
+                        check_run_id = *check_run_id,
+                        ?outcome,
+                        "stored machine minutes GitHub Check Run id"
                     );
                 },
             }
@@ -1644,7 +1681,7 @@ async fn report_job_check_run_inner(
     let mut outcome = send_check_run(
         github,
         &check_context.project,
-        target,
+        external_id(target),
         &check_context.run.head_sha,
         check_context.job.github_check_run_id,
         &request,
@@ -1665,7 +1702,7 @@ async fn report_job_check_run_inner(
         outcome = send_check_run(
             github,
             &check_context.project,
-            target,
+            external_id(target),
             &check_context.run.head_sha,
             check_context.job.github_check_run_id,
             &request,
@@ -1807,7 +1844,7 @@ async fn report_run_check_run_inner(
     let outcome = send_check_run(
         github,
         &check_context.project,
-        target,
+        external_id(target),
         &check_context.run.head_sha,
         check_context.run.github_check_run_id,
         &request,

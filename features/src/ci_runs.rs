@@ -982,6 +982,7 @@ pub async fn complete_job_with_summary(
                         )
                         .await?;
                     }
+                    crate::machine_minutes::enqueue_for_finished_run(connection, run).await?;
                     crate::notifications::enqueue_run_notifications(
                         connection,
                         run.id,
