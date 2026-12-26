@@ -131,6 +131,7 @@ impl Setup {
     async fn log(&self, leased: &database::queries::ci_runs::LeasedJob, text: &str) {
         let appended = features::ci_runs::append_log_chunks(
             &self.pool,
+            &features::log_wakes::new().0,
             self.worker_id,
             leased.job.id,
             leased.lease_id,

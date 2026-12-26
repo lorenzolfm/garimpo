@@ -31,6 +31,7 @@ pub mod inbox;
 pub mod insights;
 pub mod integrations;
 pub mod junit;
+pub mod log_wakes;
 pub mod loops;
 pub mod machine_minutes;
 pub mod mcp;

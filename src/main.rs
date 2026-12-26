@@ -260,6 +260,7 @@ async fn serve(
     let run_watch = watches.hub::<features::ci_watch::RunWatch>();
     let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
     let watches = watches.build();
+    let (log_wakes, log_waker) = features::log_wakes::new();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
@@ -384,6 +385,7 @@ async fn serve(
         commit,
         run_watch,
         job_logs_watch,
+        log_wakes,
         clone_token_minter,
         accessible_repo_lister,
         repo_file_fetcher,
@@ -650,6 +652,8 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
+        let log_wakes_database = databases.public.pool();
+        tasks.spawn("log wakes", |stop| log_waker.run(log_wakes_database, stop));
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));

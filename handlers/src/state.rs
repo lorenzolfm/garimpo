@@ -6,6 +6,7 @@ pub struct AppState {
     pub commit: features::admin_logs::RunningCommit,
     pub run_watch: features::watch::Hub<features::ci_watch::RunWatch>,
     pub job_logs_watch: features::watch::Hub<features::ci_watch::JobLogsWatch>,
+    pub log_wakes: features::log_wakes::LogWakes,
     pub clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>>,
     pub accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>>,
     pub repo_file_fetcher: Option<std::sync::Arc<dyn features::github::RepoFileFetcher>>,

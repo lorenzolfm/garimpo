@@ -2719,6 +2719,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 if batch.len() == batch_max {
                     let outcome = features::ci_runs::append_log_chunks(
                         &self.state.database,
+                        &self.state.log_wakes,
                         worker.id,
                         job_id,
                         lease_id,
@@ -2755,6 +2756,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 };
                 match features::ci_runs::append_log_chunks(
                     &self.state.database,
+                    &self.state.log_wakes,
                     worker.id,
                     job_id,
                     lease_id,
