@@ -844,12 +844,10 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
         .unwrap();
     assert_eq!(succeeded_slot.failure_reason, None);
 
-    let range_start = created.materialized_slots[0].starts_at.unwrap().seconds - 3600;
-    let range_end = created.materialized_slots[1].ends_at.unwrap().seconds + 3600;
     let listed_slots = schedules
         .list_slots(crate::proto::ListSlotsRequest {
-            range_start: Some(ts(range_start)),
-            range_end: Some(ts(range_end)),
+            range_start: historical_slot.starts_at,
+            range_end: succeeded_slot.ends_at,
             project_public_id: Some(project.public_id.clone()),
             capacity_unit: None,
             exclude_cancelled: false,
@@ -859,16 +857,7 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
         .unwrap()
         .into_inner()
         .slots;
-    let listed_failed = listed_slots
-        .iter()
-        .find(|slot| slot.public_id == created.materialized_slots[0].public_id)
-        .expect("historical failed slot present in ListSlots");
-    assert_eq!(listed_failed.failure_reason.as_deref(), Some(refusal));
-    let listed_succeeded = listed_slots
-        .iter()
-        .find(|slot| slot.public_id == created.materialized_slots[1].public_id)
-        .expect("succeeded slot present in ListSlots");
-    assert_eq!(listed_succeeded.failure_reason, None);
+    assert_eq!(listed_slots, [historical_slot, succeeded_slot]);
 }
 
 #[tokio::test]

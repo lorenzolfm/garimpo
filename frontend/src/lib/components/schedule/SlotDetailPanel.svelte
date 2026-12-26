@@ -26,9 +26,9 @@
     isDifferentTimeZone,
     jobStateTone,
     missingTargetsNotice,
-    resolveSlotFailureReason,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
+    slotRunProblem,
     type ProjectScheduleOption,
     type ScheduleView,
     type SlotDetailView,
@@ -81,15 +81,7 @@
   const jobs = $derived(detail.jobs);
   const displayState = $derived(slotDisplayState(slot));
   const visual = $derived(SLOT_STATE_VISUALS[displayState]);
-  const failureReason = $derived(resolveSlotFailureReason(detail));
-  const showFailureBanner = $derived(failureReason !== null || displayState === "failed");
-  const failureBannerTitle = $derived(
-    displayState === "failed"
-      ? "Run failed"
-      : displayState === "crashed"
-        ? "Crash detected"
-        : "Run cancelled",
-  );
+  const problem = $derived(slotRunProblem(detail));
   const slotDurationSeconds = $derived(computeSlotDurationSeconds(slot.startsAt, slot.endsAt));
   const projectOption = $derived(
     projects.find((candidate) => candidate.publicId === slot.projectPublicId),
@@ -236,13 +228,13 @@
     </a>
   </div>
 
-  {#if showFailureBanner}
-    <AlertBanner tone="error" title={failureBannerTitle}>
-      {#if failureReason}
-        <p class="font-mono text-xs break-words">{failureReason}</p>
+  {#if problem}
+    <AlertBanner tone="error" title={problem.title}>
+      {#if problem.reason}
+        <p class="font-mono text-xs wrap-anywhere">{problem.reason}</p>
       {:else}
         <p class="text-xs">
-          This run failed without a recorded failure reason.
+          No reason was recorded.
           {#if runIdForLinks}
             <a
               href={`/runs/${runIdForLinks}`}

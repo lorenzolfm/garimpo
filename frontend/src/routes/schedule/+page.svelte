@@ -61,21 +61,12 @@
     type ScheduleFilters,
     type GridBookingPrefill,
     type ScheduleView,
-    type SlotDisplayState,
     type SlotView,
   } from "$lib/schedule";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
   const CLOCK_TICK_MS = 1_000;
-  const LEGEND_STATES: readonly SlotDisplayState[] = [
-    "booked",
-    "running",
-    "done",
-    "crashed",
-    "missed",
-    "cancelled",
-  ];
 
   const scheduleColumns: DataTableColumns = [
     { label: "Project" },
@@ -992,8 +983,7 @@
           {formatWeekRangeLabel(data.weekStart)}
         </h2>
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          {#each LEGEND_STATES as state (state)}
-            {@const visual = SLOT_STATE_VISUALS[state]}
+          {#each Object.entries(SLOT_STATE_VISUALS) as [state, visual] (state)}
             <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
               <span aria-hidden="true" class={["h-2 w-2 rounded-full", visual.dotClass]}></span>
               {visual.label}

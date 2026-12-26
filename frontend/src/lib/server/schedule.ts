@@ -423,6 +423,18 @@ function runStateName(state: RunState, context: string): RunStateName {
   }
 }
 
+function runFailureReason(
+  raw: string | undefined,
+  state: RunStateName | null,
+  context: string,
+): string | null {
+  const failureReason = raw?.trim() || null;
+  if (failureReason !== null && state !== "failed" && state !== "cancelled") {
+    throw new InvalidResponseError(`${context} has failure_reason on state '${state}'`);
+  }
+  return failureReason;
+}
+
 function scheduleLastRunView(
   lastRun: ScheduleLastRun | undefined,
   schedulePublicId: string,
@@ -436,20 +448,13 @@ function scheduleLastRunView(
     throw new InvalidResponseError(`${context} has invalid run_public_id`);
   }
   const state = runStateName(lastRun.state, context);
-  const failureReason =
-    lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
-      ? lastRun.failureReason.trim()
-      : null;
-  if (failureReason !== null && state !== "failed" && state !== "cancelled") {
-    throw new InvalidResponseError(`${context} has failure_reason on state '${state}'`);
-  }
   return {
     runId,
     runPublicId: lastRun.runPublicId,
     state,
     startedAt: iso(lastRun.startedAt),
     finishedAt: iso(lastRun.finishedAt),
-    failureReason,
+    failureReason: runFailureReason(lastRun.failureReason, state, context),
   };
 }
 
@@ -550,6 +555,11 @@ export function slotView(slot: Slot): SlotView {
   if ((status === "scheduled" || status === "missed") && runId !== null) {
     throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} cannot have run_id`);
   }
+  const context = `Slot ${slot.publicId}`;
+  const runState = slot.runState === undefined ? null : runStateName(slot.runState, context);
+  if ((runId === null) !== (runState === null)) {
+    throw new InvalidResponseError(`${context} run_id and run_state disagree`);
+  }
   const kind = batchKindName(slot.kind);
   const shardIndex = slot.shardIndex ?? null;
   const shardCount = slot.shardCount ?? null;
@@ -589,8 +599,9 @@ export function slotView(slot: Slot): SlotView {
     status,
     runId,
     runPublicId: slot.runPublicId ?? null,
-    runState: slot.runState === undefined ? null : enumName(RunState, slot.runState),
+    runState,
     hasCrashedJob: slot.hasCrashedJob,
+    failureReason: runFailureReason(slot.failureReason, runState, context),
     createdAt: iso(slot.createdAt),
     updatedAt: iso(slot.updatedAt),
     shardIndex,

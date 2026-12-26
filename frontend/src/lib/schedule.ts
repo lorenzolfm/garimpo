@@ -435,9 +435,9 @@ export interface SlotView {
   status: SlotStatusName;
   runId: string | null;
   runPublicId: string | null;
-  runState: string | null;
+  runState: RunStateName | null;
   hasCrashedJob: boolean;
-  failureReason?: string | null;
+  failureReason: string | null;
   createdAt: string | null;
   updatedAt: string | null;
   shardIndex: number | null;
@@ -659,7 +659,7 @@ export function hasAnyDaySelected(days: DaysOfWeekValue): boolean {
 }
 
 export function slotDisplayState(
-  slot: Pick<SlotView, "status" | "hasCrashedJob"> & { runState?: string | null },
+  slot: Pick<SlotView, "status" | "hasCrashedJob" | "runState">,
 ): SlotDisplayState {
   switch (slot.status) {
     case "scheduled":
@@ -670,7 +670,7 @@ export function slotDisplayState(
       if (slot.hasCrashedJob) {
         return "crashed";
       }
-      return slot.runState === "failed" ? "failed" : "done";
+      return slot.runState === "failed" || slot.runState === "cancelled" ? slot.runState : "done";
     case "missed":
       return "missed";
     case "cancelled":
@@ -680,29 +680,39 @@ export function slotDisplayState(
   }
 }
 
-export function resolveSlotFailureReason(
-  detail: Pick<SlotDetailView, "slot" | "schedule" | "run">,
-): string | null {
-  const slotReason = detail.slot.failureReason?.trim();
-  if (slotReason) {
-    return slotReason;
-  }
-  const lastRun = detail.schedule?.lastRun ?? null;
-  const lastRunReason = lastRun?.failureReason?.trim();
-  if (lastRun && lastRunReason) {
-    const slotRunId = detail.run?.id ?? detail.slot.runId;
-    const slotRunPublicId = detail.run?.publicId ?? detail.slot.runPublicId;
-    const matchesRunId = slotRunId !== null && lastRun.runId === slotRunId;
-    const matchesRunPublicId = slotRunPublicId !== null && lastRun.runPublicId === slotRunPublicId;
-    if (matchesRunId || matchesRunPublicId) {
-      return lastRunReason;
+export interface SlotRunProblem {
+  title: string;
+  reason: string | null;
+}
+
+export function slotRunProblem({
+  slot,
+  run,
+}: Pick<SlotDetailView, "slot" | "run">): SlotRunProblem | null {
+  switch (slot.runState) {
+    case "failed":
+      return {
+        title: slot.hasCrashedJob ? "Crash detected" : "Run failed",
+        reason: slot.failureReason,
+      };
+    case "cancelled": {
+      const cancelReason = run?.cancelReason ?? null;
+      return {
+        title: "Run cancelled",
+        reason:
+          slot.failureReason ?? (cancelReason === null ? null : runCancelReasonLabel(cancelReason)),
+      };
     }
+    case "held":
+    case "pending":
+    case "waiting":
+    case "running":
+    case "succeeded":
+    case null:
+      return null;
+    default:
+      return assertNever(slot.runState);
   }
-  const cancelReason = detail.run?.cancelReason?.trim();
-  if (cancelReason) {
-    return `Run cancelled: ${runCancelReasonLabel(cancelReason)}`;
-  }
-  return null;
 }
 
 export interface SlotStateVisual {
