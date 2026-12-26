@@ -484,17 +484,17 @@ dependencies = [
  "argon2",
  "blind_index",
  "database",
+ "database_ci",
  "database_runtime",
+ "database_schema",
  "deadpool",
  "diesel",
  "diesel-async",
  "doctest_macros",
- "nix_cache_core",
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
  "proptest",
- "scheduler",
  "seal",
  "serde_json",
  "sha2",
@@ -508,6 +508,19 @@ dependencies = [
  "uuid",
  "webauthn",
  "zeroize",
+]
+
+[[package]]
+name = "database_ci"
+version = "0.1.0"
+dependencies = [
+ "database_runtime",
+ "database_schema",
+ "diesel",
+ "scheduler",
+ "seal",
+ "serde_json",
+ "time",
 ]
 
 [[package]]
@@ -528,6 +541,21 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "zeroize",
+]
+
+[[package]]
+name = "database_schema"
+version = "0.1.0"
+dependencies = [
+ "blind_index",
+ "database_runtime",
+ "diesel",
+ "nix_cache_core",
+ "seal",
+ "serde_json",
+ "sha2",
+ "time",
+ "uuid",
 ]
 
 [[package]]
@@ -955,6 +983,7 @@ dependencies = [
  "password",
  "project_config",
  "seal",
+ "serde",
  "serde_json",
  "sha2",
  "telemetry",
@@ -1547,6 +1576,13 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "merge_queue"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "migrations_internals"

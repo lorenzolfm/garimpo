@@ -94,10 +94,10 @@ leases it, and jobs that need it can start at once. See
 ## Lease Order
 
 A worker that has a free slot leases one job per request. Gate projects come before shadow
-projects. Within each group, jobs go by the run's priority (`high`, `normal`, `low`), then by their
-[expected duration](#expected-duration), the shortest first. Jobs that are expected to take equally
-long go by age. A job that has waited for more than an hour goes ahead of the shorter ones of its
-priority.
+projects. Within each group, jobs go by the run's priority (`high`, `normal`, `low`), then by the
+[expected work left](#expected-work-left) in their run, the least first. So a run that only waits for
+its last job goes before one that has just started. The jobs of one run go by age. A job that has
+waited for more than 45 minutes goes ahead of the other ones of its priority.
 
 Run priority is assigned when a run is created. It changes only when a person starts a held run,
 which gives the run the priority of a person's pull request. A rerun keeps it. Pushes get `high`
@@ -111,12 +111,12 @@ A project can [raise its pull requests](../gitops-runbook.md#raise-the-priority-
 with `pull_request_priority = "high"` in `projects.toml`. Each of its pull request runs that would
 get `normal` priority then gets `high`, and `priority_reason` is `project_setting`. Nothing else
 changes: bots, schedules and manual runs keep their priority, and the setting does nothing in a
-shadow project. Among `high` jobs the shortest goes first, whether a push or a raised pull request
-queued it.
+shadow project. Among `high` runs the one with the least work left goes first, whether it is a push
+or a raised pull request.
 
-A job that has been ready for more than one hour is _aged_. Aged jobs go before the other jobs of
-their priority, the oldest first, however long they take. Aging can also move a job ahead of
-higher-priority work, with these limits:
+A job that has been ready for more than 45 minutes (`LEASE_AGING_AFTER`) is _aged_. Aged jobs go
+before the other jobs of their priority, the oldest first, however much work their run has left.
+Aging can also move a job ahead of higher-priority work, with these limits:
 
 - While aged jobs run on the worker, another aged job cannot move ahead of work whose priority is
   higher than that of the lowest-priority aged job running there. Aged low-priority jobs thus take
@@ -129,42 +129,54 @@ CI build slots, Nix evaluations, cached Nix builds, and batch jobs are separate 
 each queue applies these rules on its own.
 
 This gives a bound. Suppose no job stays active for more than `H` later leases from its queue, with
-`H` at least 1. Any number of shorter jobs can pass a job, but only until it is aged. From then on,
-if `n` older jobs wait ahead of it in the same queue, it is leased within `(n + 1) * (2 * H + 1)`
+`H` at least 1. Any number of jobs of other runs can pass a job, but only until it is aged. From then
+on, if `n` older jobs wait ahead of it in the same queue, it is leased within `(n + 1) * (2 * H + 1)`
 leases. If no aged job is active and aging did not decide the last lease, `1 + n * (2 * H + 1)`
-leases are enough. So a job waits at most one hour plus that many leases. The jobs that passed it
-don't count in `n`, because they are newer. The bound does not cover a shadow project's job while
-gate work is ready. It holds for any stream of shorter or `high` jobs, so neither short checks nor
-raised pull requests can starve another gate project.
+leases are enough. So a job waits at most 45 minutes plus that many leases. The newer jobs that
+passed it don't count in `n`. The bound does not cover a shadow project's job while gate work is
+ready. It holds for any stream of small runs or `high` jobs, so neither small pull requests nor
+raised ones can starve another gate project.
 
-### Expected Duration
+### Expected Work Left
 
-When a worker asks for a job, the server works out how long each ready job is expected to take: the
-mean time of the last 20 (`EXPECTED_SIZE_WINDOW`) attempts of the same check, in the same project and
-for the same architecture.
+When a worker asks for a job, the server adds up how long the unfinished jobs of each active run are
+expected to take, with `runs_by_work_left`. Running jobs count in full, and so do jobs that wait for
+other jobs. Each job counts with the mean time of the last 20 (`EXPECTED_SIZE_WINDOW`) attempts of the
+same check, in the same project and for the same architecture.
 
 - **What counts:** only attempts that succeeded on the default branch in the last 30 days. Failed
   attempts can end early, and would make a check look short.
 - **Builds and downloads are separate:** a build whose output is already in a cache is compared by
   its earlier downloads, and every other build by its earlier real builds.
-- **No history counts as average:** such a job gets the mean of the last 500
-  (`AVERAGE_DURATION_WINDOW`) attempts of all projects in the same queue. It goes after the short
-  checks and before the long builds.
-- **A pull request can't make its own jobs look short:** its attempts never count, and nothing in
+- **No history counts as average:** such a job counts as the mean of the last 500
+  (`AVERAGE_DURATION_WINDOW`) attempts of all projects of its kind: evaluations, downloads, or real
+  builds and steps. If there are none either, each job counts the same, so the run with the fewest
+  jobs left goes first.
+- **A pull request can't make its own run look short:** its attempts never count, and nothing in
   `ci.toml`, the flake or the logs sets a duration. A pull request that puts slow work into a check
-  that is quick on the default branch still gets the place of the quick check. The hour bounds what
-  this costs other jobs.
+  that is quick on the default branch still gets the place of the quick check. The 45 minutes bound
+  what this costs other jobs.
+- **An older run of a branch goes first:** it counts as having at most as much work left as any newer
+  run of the same branch. Otherwise the deploy of a newer push could pass a ready deploy of an older
+  one, and the older commit would be deployed last.
+- **An evaluation counts alone:** until it ends, garimpo doesn't know the other jobs of the run.
 - **Fuzz and mutation jobs go by age.** Their slot sets how long they run, and not the check.
 
 The mean is used and not the median, because some checks are quick on most commits and slow on the
 others. The median hides the slow ones, and a slot that such a check takes is lost for as long as it
 runs.
 
+The order is by run and not by job because a pull request waits for its last job. With the shortest
+job first, the last job is usually a long one that newer short jobs keep passing.
+[#756](https://github.com/lorenzolfm/garimpo/issues/756) replayed three days of real jobs through
+both orders: the mean time until a pull request run finished fell from 44 to 22 minutes, and runs on
+`main` took as long as before.
+
 ### Budget-Based Build Leasing and Skipping
 
 When a non-deploy worker uses budget-based leasing on the `build` lane (see
 [008-placement.md](008-placement.md)), the same lease order (gate before shadow, priority with
-bounded aging, aged jobs, expected duration, then `created_at` and `id`) governs which jobs are tried
+bounded aging, aged jobs, expected work left, then `created_at` and `id`) governs which jobs are tried
 first, scanning at most `64` eligible queued build jobs (`BUDGET_CANDIDATE_SCAN_MAX`):
 
 - **Head-of-line first:** The highest-order eligible job `J0` is always leased if its expected
@@ -181,7 +193,7 @@ first, scanning at most `64` eligible queued build jobs (`BUDGET_CANDIDATE_SCAN_
   builds are running, so once `J0` reaches the head of the queue (with available memory above the
   floor) it starts within at most `4` additional leases and one drain wave of the currently running
   builds.
-- **A reserved job keeps its place:** from its first skip on, `J0` goes before the shorter jobs of its
+- **A reserved job keeps its place:** from its first skip on, `J0` goes before the other jobs of its
   priority. One that arrives later is thus a skip like any other, and can't become the head and pass
   `J0` without being counted. Only aged jobs and jobs of a higher priority still go ahead of `J0`.
 - **Interaction with priority and aging:** A job behind `J0` that is aged and has priority lower
@@ -212,7 +224,7 @@ by the worker that asked, which goes on with the next job in lease order.
 
 - **Bound:** an offer delays a job by at most 15 seconds per attempt, plus the time until the next
   able worker asks. After that it is back in its place in the order for every able worker.
-- **Aging:** a job that has been ready for more than one hour is never offered. The aging bounds
+- **Aging:** a job that has been ready for more than 45 minutes is never offered. The aging bounds
   above count leases of aged jobs, so offers do not change them.
 - **Lanes and slots:** offers reserve nothing. They take no slot in any lane, and each lane keeps
   its limits.
@@ -236,6 +248,10 @@ long builds:
   - In **fixed-slot mode** (the default, and always used for deploy workers, older workers, or
     workers with unknown/stale headroom), concurrency is `max_concurrency`, reduced by
     `blocked_ci_slots` during a heavy batch job (minimum `1`).
+  - In both modes, the jobs together stay within
+    [the memory of the worker's Nix daemon](008-placement.md#step-7-723--implemented-the-memory-of-the-nix-daemon)
+    when the worker reports its limit. A job that must wait for that memory holds back the jobs behind
+    it on fixed slots. A job that can never fit is passed over.
   - In **budget mode**, concurrency is governed by the worker's operator-configured CPU/memory
     budget and fresh live headroom up to `budget_max_jobs` (default `8`, maximum `32`), pausing
     below `budget_memory_floor_mib` (default `2,048 MiB`). While a heavy batch job holds

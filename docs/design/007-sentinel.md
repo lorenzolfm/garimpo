@@ -141,6 +141,7 @@ These read the [delivery gauges](../observability.md#delivery-gauges) of the ser
 | `garimpo-queue-wait` | A job that is ready waited an hour for a worker. | No worker that can run it is online, open and free. `/machines` shows why. |
 | `garimpo-jobs-stuck-queued` | Jobs were queued for 15 minutes and no job ran at all. | The workers or the scheduler stopped. |
 | `garimpo-job-failures` | 3 jobs of a project were lost, crashed or timed out in an hour. | The worker or the runner breaks, not the project's code. |
+| `garimpo-out-of-memory` | The kernel killed the Nix daemon of a worker for its memory in the last hour. | Every build in it died. A job used more than its expected size, so compare the sizes of the jobs that ran together with the worker's room. |
 | `garimpo-deploy-waiting` | A deploy that is ready waited 10 minutes. | Deploys run one at a time, so another one is slow. |
 | `garimpo-deploy-slow` | The last deploy of a project took 10 minutes. | It builds what an earlier job should have cached, and holds up every other deploy. |
 | `garimpo-deploy-failed` | The last deploy of a default branch failed. | What was merged isn't live. Rerun it after a network failure. |

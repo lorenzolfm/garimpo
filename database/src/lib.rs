@@ -1,22 +1,10 @@
-#[rustfmt::skip]
-#[allow(
-    clippy::allow_attributes,
-    clippy::wildcard_imports,
-    reason = "diesel::table! writes a wildcard import for each table, and with no table an \
-              `expect` would go unfulfilled"
-)]
-pub mod schema;
-
-pub mod listen;
 pub mod queries;
-pub mod types;
 
 #[cfg(feature = "testing")]
 pub use database_runtime::testing;
 
 #[cfg(doctest)]
 mod doctests;
-mod shape;
 
 pub use database_runtime::ATTEMPTS_MAX;
 pub use database_runtime::Budget;
@@ -36,3 +24,6 @@ pub use database_runtime::TransactionAt;
 pub use database_runtime::WaitTimeout;
 pub use database_runtime::WriteConnection;
 pub use database_runtime::within;
+pub use database_schema::listen;
+pub use database_schema::schema;
+pub use database_schema::types;

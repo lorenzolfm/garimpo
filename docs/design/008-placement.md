@@ -63,6 +63,7 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds | **Implemented** |
 | 5 | #533 | Mutation runs on the desktop batch lane | **Implemented** |
 | 6 | #609 | Budgets on shared nodes: memory, pressure and a limit per node | **Implemented** |
+| 7 | #723 | The memory of the Nix daemon: no plan exceeds it, on fixed slots too | **Implemented** |
 
 After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
@@ -287,8 +288,8 @@ timestamps, resource numbers, and validated `/nix/store/<hash>-<name>.drv` deriv
 paths, and closes the connection. No command lines, environment variables, PIDs, or build
 logs leave the daemon pod. Because pull-request builds run as the same user under
 `sandbox = false`, the worker validates and bounds every field from the observer, rejects
-forged builder-prefixed stderr lines, and keeps Step 1's rule that only default-branch
-attempts set expected sizes.
+forged builder-prefixed stderr lines, and keeps Step 1's rule that a pull request can't lower an
+expected size.
 
 ### 3. Expected Job Size Rule and Anti-Gaming
 
@@ -310,10 +311,14 @@ Every job has a computed expected size for its `(project_id, job_name, required_
   **`2,000 millicores` (2.0 cores)** (`DEFAULT_EXPECTED_MEMORY_MIB`,
   `DEFAULT_EXPECTED_CORES_MILLICORES`), matching one current CI slot share
   (`CI_SLOT_MEMORY_MIB_DEFAULT`).
+- **Floors:** the expected size is never below the newest default-branch attempt, nor below the p90
+  of the *full builds* of the key, on the default branch and in pull requests. Without this, a
+  build that compiled nothing would make a job look small
+  ([Step 7](#3-a-build-that-compiled-nothing)).
 - **Anti-gaming:** Sizes come strictly from OS/kernel measurement on the worker—never from
-  `ci.toml`, flake outputs, or job logs—and pull-request runs (`is_default_branch = false`)
-  never enter the expected-size baseline. Nothing a pull request controls can lower a job's
-  expected size.
+  `ci.toml`, flake outputs, or job logs. Pull-request runs (`is_default_branch = false`) only count
+  for that floor, so they can raise an expected size but never lower it. Nothing a pull request
+  controls can lower a job's expected size.
 
 ### 4. Measurement Overhead
 
@@ -579,7 +584,7 @@ worker does not get it and is given the next job in lease order that is its own.
 - **Several jobs at once:** each offer uses up room on the better worker for the rest of that
   request, so a long queue is shared out and does not all wait for one machine.
 - **No room elsewhere:** a better worker without room makes nobody wait.
-- **Aged jobs** (ready for more than one hour) are never offered. The first able worker gets them.
+- **Aged jobs** (ready for more than 45 minutes) are never offered. The first able worker gets them.
 - **Unknown or stale headroom** (older than 30 seconds, Step 1) never makes another worker wait.
   A worker whose own headroom is unknown yields to any able worker with known headroom and room,
   for the same 15 seconds. If nobody's headroom is known, the first worker that asks gets the job.
@@ -868,3 +873,91 @@ how to work it out.
 more, and a disk that gets busy. New leases stop above the floor, and start again after a minute without
 pressure. An end-to-end test runs the real worker against the real server with a memory limit that no
 machine meets.
+
+## Step 7 (#723 — Implemented): The Memory of the Nix Daemon
+
+All Nix builds of `homelab-2` run inside one Nix daemon, in a pod with a limit of 10 GiB. Between 09:00
+and 14:05 UTC on 2026-12-26, that daemon restarted about 12 times. Kubernetes only keeps the reason of
+the last restart, and that one was an out-of-memory kill. Each time, every build in the daemon died, and
+the jobs ended with "maybe it crashed?". Two things were wrong. Fixed slots never compared the size of a
+job with the memory of the worker, so `test` (10,292 MiB) went to a daemon that can't hold it. And the
+expected size of `server` was 262 MiB, although it compiles the whole server.
+
+### 1. What the Worker Reports
+
+A worker that has a Nix daemon observer sends the daemon's memory limit in each heartbeat. The
+observer gets it from `--daemon-memory-limit-bytes`, or from the daemon's cgroup with
+`--daemon-cgroup`. On `homelab-2` the Kubernetes Downward API fills in the option from the pod's own
+limit, so the number is only in one place. The server needs no setting, and a changed limit counts
+from the first heartbeat after the pod restarts with it.
+
+- The server stores the limit (`workers.nix_daemon_memory_limit_mib`) and works out the **room** for
+  builds: the limit minus 1 GiB, or minus a quarter of a limit below 4 GiB. That part is for the
+  daemon itself, the evaluator's requests to it and measurements that are a little low. `homelab-2` has
+  a room of 9,216 MiB.
+- While the observer doesn't answer, for example because the daemon restarts, the last limit stays.
+- A worker without an observer, or whose daemon has no limit, sends nothing and has no such bound.
+
+### 2. The Rule
+
+The bound applies to the build lane of each worker with a limit, on fixed slots and by budget. Free
+memory is the room minus the expected memory of the build jobs that the worker holds. Each lease
+records that size (`jobs.leased_expected_memory_mib`), so the sum of the leases never exceeds the room.
+
+- **A job larger than the room** never goes to this worker, and the worker doesn't see it: it takes the
+  next job, and its batch runs don't wait for the large one. If no other worker can run the job now, it
+  waits. A fallback worker that can't hold a lost job doesn't keep it from the others either.
+- **A job that fits the room but not what is free** waits. On fixed slots, no job behind it passes it, so
+  it can't starve. By budget, the [bounded skips](#3-hard-bounds) apply.
+- **A job without a measured size** counts as 2,048 MiB, or as one slot's share of the room if that is
+  less.
+- **By budget**, the budget's memory is at most the room. A job larger than the budget still runs alone,
+  but only up to the room.
+- **Not counted:** evaluations run in the worker's pod, which has its own limit. Cached builds only
+  download.
+
+The rule uses the leases and not the daemon's available memory. The page cache of a build counts as used
+memory there, so a daemon that is nearly idle can look full, and a large job would never start.
+
+If a build uses more than its expected size, the sum of the real use can still pass the limit. The next
+lease then knows the larger size: a measured attempt on the default branch counts at once, also one
+that failed, and so does an earlier attempt of the same job.
+
+### 3. A Build That Compiled Nothing
+
+`server` is a set of small builds. On `main`, most of them come from the store, because the pull request
+has just built them. The job then uses 10 to 15 seconds of CPU and 130 MiB. A pull request that changes
+the server compiles for 24 minutes of CPU time and used 8,973 MiB. Only samples of the default branch
+counted, and all of them were small.
+
+So the expected size now has a floor: the p90 of the last 20 **full builds**. A full build used at least a
+quarter of the CPU time of the busiest of the last 40 samples of that key. The floor is computed for the
+default branch and for pull requests separately, and the larger one counts.
+
+A pull request can raise a size this way. At worst, a job then waits for a larger worker until newer
+samples replace that one, or for 30 days.
+
+### 4. When It Still Runs Out of Memory
+
+The worker counts the kernel's kills (`oom_kill` in `/proc/vmstat`) from the start of the job. If the
+connection to the daemon breaks and the count went up, the job's summary says "out of memory on homelab-2
+(limit 10 GiB)" and not "Nix daemon disconnected". The count is the node's, so a kill in another pod
+during the same job can be the wrong reason when the daemon restarts for another one.
+
+The attempt runs again like after any [infrastructure failure](../worker.md#automatic-retries).
+`garimpo.jobs.out_of_memory` counts it for the worker and the check, and the Sentinel probe
+`garimpo-out-of-memory` opens one inbox item per worker.
+
+### 5. What You Can See
+
+- `/machines`, `garimpo admin worker list` and `nix_daemon_memory` in MCP `list_workers` show the limit
+  and the room.
+- A waiting job says `homelab-2 can't run it: it needs 10.1 GiB, and the Nix daemon there has 9.0 GiB
+  for builds` or `waiting for 6.5 GiB of the Nix daemon's memory on homelab-2`.
+
+### 6. Tests
+
+`database/tests/placement.rs` leases six jobs to `homelab-2` in six orders, on fixed slots and by budget.
+The four large sizes were measured on 2026-12-26: `test`, `server`, `clippy` and `quickstartFlags`. No
+plan leases more than the room, and `test` never starts there. Another test gives `homelab-2` and the
+desktop one run, and `test` goes to the desktop.

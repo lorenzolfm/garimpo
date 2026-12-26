@@ -386,10 +386,10 @@ requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high pr
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 
-Within a priority, the job with the [shortest expected
-duration](docs/design/002-slots-and-runs.md#expected-duration) goes first. After an hour in the
-queue, a job goes ahead of the shorter ones, and can move ahead of higher-priority work. Priority
-never interrupts a running job.
+Within a priority, the run with the [least expected work
+left](docs/design/002-slots-and-runs.md#expected-work-left) goes first. After 45 minutes in the
+queue, a job goes ahead of those runs, and can move ahead of higher-priority work. Priority never
+interrupts a running job.
 
 A newer commit on the same ref cancels pending webhook runs. On the default branch, a run
 that has already started finishes. On other refs, workers stop superseded jobs when they renew
@@ -498,7 +498,7 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
 - [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
 - [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
-- [Merge queue](docs/design/013-merge-queue.md) — a proposal, not built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
+- [Merge queue](docs/design/013-merge-queue.md) — a proposal, of which only the rules are built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
 - [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
 - [Integrations](docs/integrations.md) — what an agent may read about a project: its database, GitHub repository and website, with saved queries, budgets, masking and a log, and what you must provide for each.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.

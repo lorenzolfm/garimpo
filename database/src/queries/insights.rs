@@ -6,8 +6,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::job_log_chunks::table, crate::schema::jobs::table);
-
 const LEGACY_QUEUE: &str = "metrics:queue-wait:project";
 pub const FLEET_QUEUE: &str = "metrics:queue-wait:fleet";
 pub const LIST_LIMIT_MAX: u16 = 256;
@@ -128,17 +126,17 @@ pub struct JobLogChunkForScan {
 #[diesel(table_name = crate::schema::job_log_chunks)]
 struct JobLogScanWindowRow {
     job_id: crate::types::JobId,
-    #[diesel(select_expression = crate::queries::sql_functions::min_non_negative_bigint(
+    #[diesel(select_expression = database_schema::sql_functions::min_non_negative_bigint(
         crate::schema::job_log_chunks::seq
     ))]
-    #[diesel(select_expression_type = crate::queries::sql_functions::min_non_negative_bigint<
+    #[diesel(select_expression_type = database_schema::sql_functions::min_non_negative_bigint<
         crate::schema::job_log_chunks::seq
     >)]
     first_seq: Option<crate::types::NonNegativeBigint>,
-    #[diesel(select_expression = crate::queries::sql_functions::min_non_negative_integer(
+    #[diesel(select_expression = database_schema::sql_functions::min_non_negative_integer(
         crate::schema::job_log_chunks::byte_offset
     ))]
-    #[diesel(select_expression_type = crate::queries::sql_functions::min_non_negative_integer<
+    #[diesel(select_expression_type = database_schema::sql_functions::min_non_negative_integer<
         crate::schema::job_log_chunks::byte_offset
     >)]
     first_byte_offset: Option<crate::types::NonNegativeInteger>,
@@ -1320,7 +1318,7 @@ pub async fn list_for_inbox(
         .and(crate::schema::insights::resolved_at.is_null());
     let [logs, metrics, traces] = crate::types::insights::FINDING_COPY_PREFIXES;
     let starts_with = |prefix| {
-        crate::queries::sql_functions::insight_fingerprint_starts_with(
+        database_schema::sql_functions::insight_fingerprint_starts_with(
             crate::schema::insights::fingerprint,
             prefix,
         )

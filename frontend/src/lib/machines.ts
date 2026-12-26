@@ -57,6 +57,11 @@ export type WorkerBudgetLimitView = {
   memoryMib: number;
 };
 
+export type NixDaemonMemoryView = {
+  limitMib: number;
+  roomMib: number;
+};
+
 export type WorkerBatchLaneView = {
   maxCpuMillicores: number;
   maxMemoryMib: number;
@@ -84,6 +89,7 @@ export type WorkerView = {
   supportsBudgetLeasing?: boolean;
   ownerBudget?: OwnerBudgetName | null;
   budgetLimit?: WorkerBudgetLimitView | null;
+  nixDaemonMemory?: NixDaemonMemoryView | null;
   codeRule?: CodeRuleView;
   os: string;
   arch: string;
@@ -646,6 +652,20 @@ export function formatWorkerBudgetLimit(
     return null;
   }
   return `Largest budget its node can spare: ${cores}, ${memory} memory`;
+}
+
+export function formatNixDaemonMemory(
+  memory: NixDaemonMemoryView | null | undefined,
+): string | null {
+  if (memory === null || memory === undefined) {
+    return null;
+  }
+  const limit = formatMibOrNull(memory.limitMib);
+  const room = formatMibOrNull(memory.roomMib);
+  if (limit === null || room === null) {
+    return null;
+  }
+  return `Its Nix daemon is limited to ${limit}, and builds share ${room} of it`;
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {

@@ -127,10 +127,25 @@ let
     + " leave build parallelism to the worker's /etc/nix/nix.conf"
   );
 
-  preparesTheDeploy = lib.assertMsg (lib.hasSuffix " .#deploy" (prepareCommand deploy)) (
-    "ci.toml: the deploy step's GARIMPO_PREPARE must build .#deploy, the script that the step runs:"
-    + " anything else leaves the deploy to compile the images itself"
-  );
+  evaluateFirst = mode: output: [
+    "bash"
+    "scripts/evaluate-first.sh"
+    mode
+    ".#${output}"
+  ];
+  freesTheEvaluator =
+    lib.assertMsg
+      (
+        prepareCommand deploy == lib.concatStringsSep " " (evaluateFirst "build" "deploy")
+        && stepCommand deploy == evaluateFirst "run" "deploy"
+        && stepCommand publish == evaluateFirst "run" "publishBatchImages"
+      )
+      (
+        "ci.toml: the deploy step must run bash scripts/evaluate-first.sh run .#deploy, its"
+        + " GARIMPO_PREPARE the same with build, and publish-batch-images the same with run"
+        + " .#publishBatchImages: nix run and nix build .#deploy keep the evaluator's 3 GiB until"
+        + " the build ends, and garimpo ignores a prepare command that fails"
+      );
 
   pushToMain = {
     event = [ "push" ];
@@ -150,19 +165,65 @@ let
     + " nothing else: on a push, each deploy would wait for it on the one deploy worker"
   );
 
+  conditions = ci.nix.when or { };
   admits = listed: needed: listed == [ ] || lib.subtractLists listed needed == [ ];
   runsOffPushes =
     condition:
     admits (condition.event or [ ]) offPushes.event
     && admits (condition.branch or [ ]) offPushes.branch;
   skippedOffPushes = lib.attrNames (
-    lib.filterAttrs (_: condition: !(runsOffPushes condition)) (ci.nix.when or { })
+    lib.filterAttrs (_: condition: !(runsOffPushes condition)) conditions
   );
   noneSkippedOffPushes = lib.assertMsg (skippedOffPushes == [ ]) (
     "ci.toml: garimpo skips publish-batch-images when it skips one of"
     + " [${lib.concatStringsSep ", " skippedOffPushes}]:"
     + " let nix.when run them on main for the events schedule and workflow_dispatch"
   );
+
+  jobOutputs = map (name: "checks.${system}.${name}") (lib.attrNames checks) ++ built;
+  outputsNamed =
+    name:
+    let
+      expanded = lib.replaceStrings [ "{system}" ] [ system ] name;
+    in
+    lib.intersectLists jobOutputs [
+      expanded
+      "checks.${system}.${expanded}"
+      "packages.${system}.${expanded}"
+    ];
+  conditional = lib.concatMap outputsNamed (lib.attrNames conditions);
+  noJob = lib.filter (name: outputsNamed name == [ ]) (lib.attrNames conditions);
+  conditionsNameJobs = lib.assertMsg (noJob == [ ]) (
+    "ci.toml: nix.when names [${lib.concatStringsSep ", " noJob}],"
+    + " which is no flake check and no extra output"
+  );
+
+  needsConditional =
+    step: lib.intersectLists conditional (lib.concatMap outputsNamed (step.needs or [ ])) != [ ];
+  needConditional = map (step: step.name) (lib.filter needsConditional gateSteps);
+  noneNeedConditional = lib.assertMsg (needConditional == [ ]) (
+    "ci.toml: [${lib.concatStringsSep ", " needConditional}] needs a check that nix.when can skip"
+    + " on a pull request, and garimpo would skip the step with it: remove it from needs"
+  );
+
+  pathOf = file: lib.removePrefix "${toString ../.}/" (toString file);
+  files = map pathOf (lib.fileset.toList ../.);
+  regexOf =
+    pattern:
+    lib.replaceStrings [ "\\*\\*/" "\\*\\*" "\\*" "\\?" ] [ "(.*/)?" ".*" "[^/]*" "[^/]" ] (
+      lib.escapeRegex (lib.removePrefix "!" pattern)
+    );
+  matchesNoFile =
+    pattern:
+    let
+      regex = regexOf pattern;
+    in
+    !lib.any (file: builtins.match regex file != null) files;
+  patterns = lib.concatMap (condition: condition.paths or [ ]) (lib.attrValues conditions);
+  stale = lib.filter matchesNoFile (lib.unique patterns);
+  patternsMatchFiles = lib.assertMsg (
+    stale == [ ]
+  ) "ci.toml: nix.when has paths that match no file: [${lib.concatStringsSep ", " stale}]";
 
   registryOnly = lib.assertMsg (
     lib.sort lib.lessThan (publish.secrets or [ ]) == [
@@ -191,10 +252,12 @@ let
     && noneMaySkip
     && noneNeedWeekly
     && noCores
-    && preparesTheDeploy
+    && freesTheEvaluator
     && onlyOnMain
     && neverOnAPush
     && noneSkippedOffPushes
+    && conditionsNameJobs
+    && noneNeedConditional
     && registryOnly
     && scheduled
     && knownOutputs
@@ -203,5 +266,5 @@ let
 in
 {
   inherit configuration;
-  valid = configuration && distinct && noRedundant && complete;
+  valid = configuration && patternsMatchFiles && distinct && noRedundant && complete;
 }

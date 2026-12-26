@@ -96,6 +96,7 @@ let
       for pid in $(cat "$unit/cgroup.procs"); do
         case "$(cat "/proc/$pid/comm" 2> /dev/null)" in
           *podman*)
+            grep -aqz '^inspect$' "/proc/$pid/cmdline" 2> /dev/null || continue
             kill -STOP "$pid" 2> /dev/null || continue
             if grep -q '^State:.T' "/proc/$pid/status" 2> /dev/null; then
               echo "$pid"

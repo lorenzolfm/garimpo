@@ -866,6 +866,7 @@ pub(crate) mod tests {
 
     pub(crate) struct Issued {
         pub(crate) signed_in: crate::admin_sessions::SignedIn,
+        pub(crate) public_id: database::types::Uuidv7,
         password: String,
         may_grant: bool,
     }
@@ -892,11 +893,12 @@ pub(crate) mod tests {
         let crate::admin_sessions::SignInOutcome::SignedIn(signed_in) = signed_in else {
             panic!("refused");
         };
-        Issued { signed_in, password, may_grant: created.may_grant }
+        let crate::admins::Created { public_id, may_grant, .. } = created;
+        Issued { signed_in, public_id, password, may_grant }
     }
 
     async fn made(setup: &crate::admin_sessions::tests::Setup, email: &str) -> bool {
-        let Issued { signed_in, password, may_grant } = issued(setup, email).await;
+        let Issued { signed_in, password, may_grant, .. } = issued(setup, email).await;
         setup.pass(std::time::Duration::from_secs(1));
         let nothing = crate::admin_totp::Offered::Nothing;
         let changed = setup

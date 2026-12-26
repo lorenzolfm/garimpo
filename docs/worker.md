@@ -611,6 +611,33 @@ deploy step whatever it must be able to trust.
 Upgrade the server before you start its first deploy worker, because an older server sends that worker
 any job. Steps with secrets wait until the deploy worker is online.
 
+### Deploys that replace their own worker
+
+A deploy can install a new version of the worker that runs it. The old worker may only get its stop
+signal minutes later, and would cut off the next deploy. To prevent that, create the file that
+`$GARIMPO_REPLACES_WORKER` names, just before the change that replaces the worker:
+
+```sh
+touch "$GARIMPO_REPLACES_WORKER"
+```
+
+When the step ends, also if it fails or is cancelled, the worker takes no new job. Waiting deploys
+stay queued, and the new worker runs them.
+
+- The Machines page shows the worker as paused, with the step that replaces it. The step's log says
+  so too.
+- If nothing stops the old worker within 15 minutes, it takes jobs again and logs
+  `no new worker replaced this one; taking jobs again`.
+- If the old worker stopped and the new one doesn't start, the run page and the Check Runs say that
+  the step waits for a deploy worker, and the Machines page shows the worker as offline.
+- Only a deploy worker sets the variable, and not for a prepare command. Older workers don't set it,
+  so check that it isn't empty. The name is reserved, so `ci.toml` can't use it as a step `env` key or
+  a secret name.
+- Give such a worker one slot (`--max-concurrency 1`). The deploys in its other slots would still be
+  cut off.
+- The worker can't know about a replacement that no step announces, such as a change to its manifest
+  by hand. Pause it on the Machines page and let its job end first.
+
 ### Prepare a deploy while the checks run
 
 A deploy worker is idle until the checks of a push pass. Name a prepare command to use that time:
@@ -823,11 +850,28 @@ refuses a budget with more memory than the machine has.
 - **Measured use:** machine memory − p95 of what everything except builds uses − 4096 MiB. Requests
   can be lower than real use, and then the limit alone is too large.
 - **The daemon:** the memory limit of the Nix daemon − the budget's memory floor. All builds run
-  inside it, also those of other workers.
+  inside it, also those of other workers. garimpo keeps the builds of this worker within
+  [the daemon's limit](#the-memory-limit-of-the-nix-daemon) by itself.
 - **Unknown builds:** budget ÷ `--max-concurrency` is what a build without measurements counts as.
   It should be close to your largest build.
 
 Take the smallest. Watch the node for a day before you raise it.
+
+### The memory limit of the Nix daemon
+
+With `--nix-daemon-observer`, the worker reports the memory limit of the pod that runs its Nix daemon.
+garimpo keeps 1 GiB of it for the daemon, or a quarter of a limit below 4 GiB, and leases build jobs
+only while their expected memory fits in the rest. This also applies to fixed slots. A job that is
+larger than the rest goes to another worker or waits for one.
+
+The worker needs no setting for this, but the observer must know the limit: pass it to
+`observe-nix-daemon` with `--daemon-memory-limit-bytes`, for example from the Kubernetes Downward API,
+or point `--daemon-cgroup` at the daemon's cgroup. Without either, garimpo has no limit to keep to.
+`garimpo admin worker list` shows both numbers.
+
+If the kernel kills the daemon anyway, the job's summary says so with the worker and the limit.
+[The design](design/008-placement.md#step-7-723--implemented-the-memory-of-the-nix-daemon) has the
+details.
 
 ### The node's memory and pressure
 

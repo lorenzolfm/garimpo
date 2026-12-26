@@ -330,12 +330,22 @@ describe("learning", () => {
     const body = await read();
     assert.match(body, /25%/);
     assert.match(body, />2 h</);
-    assert.match(body, /metric[^<]*· shop/);
+    assert.match(body, /metric · <a[^>]*href="\/projects\/shop"[^>]*>shop<\/a>/);
     assert.match(body, /Grade raised by a person<\/dt> <dd[^>]*>6</);
     assert.match(body, /Grade lowered by a person<\/dt> <dd[^>]*>7</);
     assert.match(body, /2 up, 1 down/);
     assert.match(body, /Expected<\/dt> <dd[^>]*>13</);
     assert.match(body, /3 not worth it, 1 wrong/);
+  });
+
+  it("refuses a precision that is not a ratio, and still shows the rest", async () => {
+    const tallies = { raised: 1, acted: 1, dismissed: 0, ignored: 0, undecided: 0 };
+    for (const precision of [Number.NaN, -0.5, 1.5]) {
+      scorecard = { ...sentinel.SentinelScorecard.create(), total: { ...tallies, precision } };
+      const body = await read();
+      assert.doesNotMatch(body, /Is Sentinel worth your attention/);
+      assert.match(body, /Last worked/);
+    }
   });
 
   it("offers a suggested change with its evidence and applies nothing by itself", async () => {
