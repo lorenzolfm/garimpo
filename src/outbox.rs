@@ -285,9 +285,13 @@ const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
 
+const WRITE_PERMITS: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(features::outbox::SLOTS_MAX).unwrap();
+
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
     poll_every: std::time::Duration,
+    write_permits: std::num::NonZeroU16,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -347,7 +351,11 @@ impl Outbox {
         }
         assert!(slots_total <= features::outbox::SLOTS_MAX);
         assert!(handlers.len() <= database::queries::outbox::ADDRESSES_MAX);
-        Ok(Self { handlers: handlers.iter().collect(), poll_every: POLL_EVERY })
+        Ok(Self {
+            handlers: handlers.iter().collect(),
+            poll_every: POLL_EVERY,
+            write_permits: WRITE_PERMITS,
+        })
     }
 
     #[must_use]
@@ -355,6 +363,12 @@ impl Outbox {
         assert!(every >= POLL_EVERY_MIN, "a poll of 1ms at least: {every:?}");
         assert!(every <= POLL_EVERY_MAX, "a poll of a day at most: {every:?}");
         Self { poll_every: every, ..self }
+    }
+
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_write_permits(self, write_permits: std::num::NonZeroU16) -> Self {
+        Self { write_permits, ..self }
     }
 
     #[must_use]
@@ -753,24 +767,32 @@ fn next_claim_at(
 #[derive(Clone)]
 struct Writes {
     database: database_runtime::Database,
-    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Writes {
-    async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.turn.lock().await
+    fn new(database: database_runtime::Database, permits: std::num::NonZeroU16) -> Self {
+        let permits = tokio::sync::Semaphore::new(usize::from(permits.get()));
+        Self { database, permits: std::sync::Arc::new(permits) }
     }
 
-    async fn write_with_turn<T, Body>(
+    async fn permit(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.permits
+            .acquire()
+            .await
+            .unwrap_or_else(|_| unreachable!("the outbox's write semaphore is never closed"))
+    }
+
+    async fn write_with_permit<T, Body>(
         &self,
-        turn: tokio::sync::MutexGuard<'_, ()>,
+        permit: tokio::sync::SemaphorePermit<'_>,
         body: Body,
     ) -> Result<T, database::Error>
     where
         Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
     {
         let written = database::within(database::Budget::of(1), self.database.write(body)).await;
-        drop(turn);
+        drop(permit);
         written
     }
 
@@ -778,8 +800,8 @@ impl Writes {
     where
         Body: AsyncFn(&mut database::WriteConnection<'_>) -> Result<T, database::Error>,
     {
-        let turn = self.turn().await;
-        self.write_with_turn(turn, body).await
+        let permit = self.permit().await;
+        self.write_with_permit(permit, body).await
     }
 }
 
@@ -808,10 +830,7 @@ pub async fn run(
     for address in outbox.addresses() {
         features::outbox::count_from_zero(address);
     }
-    let writes = Writes {
-        database: context.database.clone(),
-        turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-    };
+    let writes = Writes::new(context.database.clone(), outbox.write_permits);
     let mut loads = outbox.loads();
     let mut deliveries = tokio::task::JoinSet::new();
     let mut session = Session::Paused { until: tokio::time::Instant::now() };
@@ -866,7 +885,7 @@ pub async fn run(
             let now = tokio::time::Instant::now();
             let next_claim = next_claim_at(claim_after, now);
             if next_claim <= now {
-                let turn = tokio::select! {
+                let permit = tokio::select! {
                     biased;
                     () = stop.closed() => break 'running,
                     Some(joined) = deliveries.join_next() => {
@@ -875,10 +894,10 @@ pub async fn run(
                         }
                         continue 'running;
                     },
-                    turn = writes.turn() => turn,
+                    permit = writes.permit() => permit,
                 };
                 if stop.is_closed() {
-                    drop(turn);
+                    drop(permit);
                     break 'running;
                 }
                 claim_after = Some(tokio::time::Instant::now() + CLAIMS_APART_MIN);
@@ -888,7 +907,7 @@ pub async fn run(
                     outbox.purged = tracing::field::Empty,
                 );
                 let asked = loads.rooms();
-                let claimed = writes.write_with_turn(turn, async move |connection| {
+                let claimed = writes.write_with_permit(permit, async move |connection| {
                     let began = tokio::time::Instant::now();
                     let claim = database::queries::outbox::claim(connection, &asked).await?;
                     Ok((claim, began))

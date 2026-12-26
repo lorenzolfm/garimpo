@@ -491,7 +491,7 @@ impl McpTokenReach {
     }
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     SignalQueryText as "signal_query_text" over SignalQueryText,
     check: check_signal_query_text
 );

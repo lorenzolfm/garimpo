@@ -1065,6 +1065,13 @@ export function workerView(worker: Worker): WorkerView {
             maxJobs: worker.budget.maxJobs ?? 0,
             memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
           },
+    budgetReservation:
+      worker.budgetReservation === undefined
+        ? null
+        : {
+            jobId: worker.budgetReservation.jobId.toString(),
+            skips: worker.budgetReservation.skips,
+          },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
     ownerBudget: ownerBudgetName(worker.ownerBudget),
     budgetLimit:

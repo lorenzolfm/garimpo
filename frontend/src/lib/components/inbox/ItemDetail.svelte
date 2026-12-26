@@ -10,7 +10,7 @@
   import SuggestionEvidence from "$lib/components/loops/SuggestionEvidence.svelte";
   import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
   import { AlertBanner, Button, SurfaceCard, TabList } from "$lib/components/ui";
-  import { pickable, type DesignVersionView } from "$lib/design-canvas";
+  import { versionToStart, type DesignVersionView } from "$lib/design-canvas";
   import { canCheckNow, planEdit, type PlanEdit } from "$lib/fix-check";
   import { INBOX_KINDS, itemHref, labelIn } from "$lib/inbox";
   import {
@@ -81,22 +81,29 @@
     null,
   );
   let isPollingPaused = $state(false);
-  let pickedId = $state(
+  let pickedOption = $state(untrack(() => item.chosen ?? item.recommended));
+  let picks = $state<Record<number, string>>(
     untrack(() => {
-      const option = item.chosen ?? item.recommended;
-      return design && (design.chosenVersion ?? pickable(design, option)?.publicId ?? null);
+      const first =
+        design && (design.chosenVersion ?? versionToStart(design, pickedOption, {})?.publicId);
+      return first ? { [pickedOption]: first } : {};
     }),
   );
 
-  const picked = $derived(
-    design?.versions.find((version) => version.publicId === pickedId) ?? null,
-  );
-
   function versionOf({ option }: SolutionView): DesignVersionView | null {
-    if (design === null) {
-      return null;
+    return design && versionToStart(design, option, picks);
+  }
+
+  function pick(version: DesignVersionView) {
+    pickedOption = version.option;
+    picks[version.option] = version.publicId;
+  }
+
+  function pickSolution(solution: SolutionView) {
+    const version = versionOf(solution);
+    if (version !== null) {
+      pick(version);
     }
-    return picked?.option === option ? picked : pickable(design, option);
   }
 
   function keyOf(solution: SolutionView): string {
@@ -336,8 +343,8 @@
           suggestionId={suggestion.item.suggestion.publicId}
           {design}
           isNew={suggestion.item.suggestion.state === "new"}
-          picked={pickedId}
-          onpick={(version) => (pickedId = version.publicId)}
+          picked={picks[pickedOption] ?? null}
+          onpick={pick}
         />
       {/if}
       {#if item.plan && plan}
@@ -362,6 +369,7 @@
           }}
           onreset={() => delete edits[keyOf(solution)]}
           onstart={submitting(solution)}
+          onselect={() => pickSolution(solution)}
         />
       {/each}
       {#if design}<DesignSystem system={design.system} />{/if}

@@ -518,7 +518,7 @@ What garimpo can't see:
 | `/inbox?group=<key>` | One group with all its rows |
 | `/inbox/checks` | [The last sweeps, Sentinel's budgets and plan, and Learning](#check-now) |
 | `/projects/<slug>/loops` | The project's context, its loops with their last run, and the templates for a new one |
-| `/projects/<slug>/loops/<loop>` | The loop's board by lifecycle, its runs with tokens and cost, and its settings |
+| `/projects/<slug>/loops/<loop>` | The loop's suggestions in tabs by lifecycle, its runs with tokens and cost, and its settings |
 | `/inbox/<kind>/<id>` | [The page of one item](#one-page-for-each-item). A design suggestion also has [a canvas](010-design-canvas.md) |
 
 - A row is one line: a state icon, the title, the age and, on hover or focus, **Start**. **Start**
@@ -532,7 +532,7 @@ What garimpo can't see:
 - Times are relative, with the exact time on hover. Numbers in titles are rounded for people.
 - A grade has an icon and a word, and never only a color. Text meets WCAG AA in the light and the dark
   theme, which follow the system setting.
-- The board's columns and the cards stack on a phone. States have a label and not only a color.
+- The tabs of a loop wrap on a phone, and the cards stack. States have a label and not only a color.
 - Each page has its empty, loading and error states. An empty one says what to do next.
 
 ### Old Addresses

@@ -39,97 +39,6 @@ impl std::fmt::Display for DomainTextError {
 
 impl std::error::Error for DomainTextError {}
 
-macro_rules! validated_text_domain {
-    ($name:ident as $domain:literal over $sql:ident, check: $check:path) => {
-        #[derive(
-            Debug,
-            Clone,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = crate::schema::sql_types::$sql)]
-        pub struct $name(String);
-
-        impl $name {
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            #[must_use]
-            pub fn into_string(self) -> String {
-                self.0
-            }
-        }
-
-        impl std::ops::Deref for $name {
-            type Target = str;
-
-            fn deref(&self) -> &Self::Target {
-                &self.0
-            }
-        }
-
-        impl TryFrom<&str> for $name {
-            type Error = crate::types::DomainTextError;
-
-            fn try_from(text: &str) -> Result<Self, Self::Error> {
-                Self::try_from(text.to_owned())
-            }
-        }
-
-        impl TryFrom<String> for $name {
-            type Error = crate::types::DomainTextError;
-
-            fn try_from(text: String) -> Result<Self, Self::Error> {
-                if let Err(reason) = $check(&text) {
-                    return Err(crate::types::DomainTextError::new($domain, reason));
-                }
-                Ok(Self(text))
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = crate::types::DomainTextError;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::try_from(text.to_owned())
-            }
-        }
-
-        impl diesel::serialize::ToSql<crate::schema::sql_types::$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-                    self.0.as_str(),
-                    &mut out.reborrow(),
-                )
-            }
-        }
-
-        impl diesel::deserialize::FromSql<crate::schema::sql_types::$sql, diesel::pg::Pg>
-            for $name
-        {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text: String = diesel::deserialize::FromSql::<
-                    diesel::sql_types::Text,
-                    diesel::pg::Pg,
-                >::from_sql(bytes)?;
-                Self::try_from(text).map_err(Into::into)
-            }
-        }
-    };
-}
-
-pub(crate) use validated_text_domain;
-
 fn check_github_login(value: &str) -> Result<(), &'static str> {
     if value.is_empty() || value.len() > GITHUB_LOGIN_MAX_LEN || value.contains("--") {
         return Err("must be 1..=39 ASCII alphanumerics or single hyphens");
@@ -262,9 +171,15 @@ fn check_worker_build(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-validated_text_domain!(GithubLogin as "github_login" over GithubLogin, check: check_github_login);
-validated_text_domain!(GithubActor as "github_actor" over GithubActor, check: check_github_actor);
-validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
+    GithubLogin as "github_login" over GithubLogin,
+    check: check_github_login
+);
+crate::types::diesel_macros::validated_text_domain!(
+    GithubActor as "github_actor" over GithubActor,
+    check: check_github_actor
+);
+crate::types::diesel_macros::validated_text_domain!(
     PullRequestAuthor as "pull_request_author" over PullRequestAuthor,
     check: check_pull_request_author
 );
@@ -276,23 +191,35 @@ impl PullRequestAuthor {
             .unwrap_or_else(|_| unreachable!("PULL_REQUEST_GHOST_AUTHOR is valid"))
     }
 }
-validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     GithubRepoName as "github_repo_name" over GithubRepoName,
     check: check_github_repo_name
 );
-validated_text_domain!(GitRefName as "git_ref_name" over GitRefName, check: check_git_ref_name);
-validated_text_domain!(JobName as "job_name" over JobName, check: check_job_name);
-validated_text_domain!(ConfigToml as "config_toml" over CiConfigToml, check: check_config_toml);
-validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
+    GitRefName as "git_ref_name" over GitRefName,
+    check: check_git_ref_name
+);
+crate::types::diesel_macros::validated_text_domain!(
+    JobName as "job_name" over JobName,
+    check: check_job_name
+);
+crate::types::diesel_macros::validated_text_domain!(
+    ConfigToml as "config_toml" over CiConfigToml,
+    check: check_config_toml
+);
+crate::types::diesel_macros::validated_text_domain!(
     SummaryMarkdown as "summary_markdown" over CiSummaryMarkdown,
     check: check_summary_markdown
 );
-validated_text_domain!(WorkerBuild as "worker_build" over WorkerBuild, check: check_worker_build);
-validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
+    WorkerBuild as "worker_build" over WorkerBuild,
+    check: check_worker_build
+);
+crate::types::diesel_macros::validated_text_domain!(
     AnnotationContext as "annotation_context" over AnnotationContext,
     check: check_annotation_context
 );
-validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     AnnotationMarkdown as "annotation_markdown" over AnnotationMarkdown,
     check: check_annotation_markdown
 );

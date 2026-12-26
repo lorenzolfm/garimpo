@@ -1,6 +1,7 @@
 use base64::Engine as _;
 use http_body_util::BodyExt as _;
 
+mod machine_minutes;
 mod webhook_recovery;
 
 #[derive(Clone)]
@@ -167,6 +168,7 @@ struct MockGithubState {
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    pull_request_labels: tokio::sync::Mutex<std::collections::BTreeMap<u64, Vec<String>>>,
     hook: webhook_recovery::MockHook,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
 }
@@ -196,6 +198,7 @@ impl MockGithubState {
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            pull_request_labels: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             hook: webhook_recovery::MockHook::default(),
             verifier,
         })
@@ -272,6 +275,21 @@ async fn mock_github_handler(
             )
                 .into_response(),
         };
+    }
+
+    if method == axum::http::Method::GET
+        && let Some(number) = path.strip_prefix("/repos/lorenzolfm/garimpo/pulls/")
+    {
+        assert_eq!(auth, "Bearer ghs_short_lived_clone_token_ci_read_only");
+        let number: u64 = number.parse().unwrap();
+        let labels = state.pull_request_labels.lock().await.get(&number).cloned();
+        let labels: Vec<_> = labels
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| serde_json::json!({ "id": 1, "name": name, "color": "ededed" }))
+            .collect();
+        return axum::Json(serde_json::json!({ "number": number, "labels": labels }))
+            .into_response();
     }
 
     if method == axum::http::Method::GET

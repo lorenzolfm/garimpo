@@ -717,34 +717,14 @@ impl
     }
 }
 
-macro_rules! plain_text {
-    ($type:ident) => {
-        impl diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg> for $type {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-                    self.as_str(),
-                    &mut out.reborrow(),
-                )
-            }
-        }
-
-        impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg> for $type {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text: String = diesel::deserialize::FromSql::<
-                    diesel::sql_types::Text,
-                    diesel::pg::Pg,
-                >::from_sql(bytes)?;
-                Ok(Self::parse(text)?)
-            }
-        }
-    };
-}
-
-plain_text!(NixSignature);
-plain_text!(NixMachineKey);
+crate::types::diesel_macros::impl_text_sql!(
+    NixSignature as diesel::sql_types::Text,
+    parse: parse
+);
+crate::types::diesel_macros::impl_text_sql!(
+    NixMachineKey as diesel::sql_types::Text,
+    parse: parse
+);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,

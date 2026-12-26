@@ -1,9 +1,8 @@
 <script lang="ts">
   import CiScheduleEntry from "$lib/components/schedule/CiScheduleEntry.svelte";
-  import { Button } from "$lib/components/ui";
+  import SlotOverflow from "$lib/components/schedule/SlotOverflow.svelte";
+  import { Button, StatusBadge } from "$lib/components/ui";
   import {
-    CALENDAR_HOURS,
-    HOUR_MARKS,
     SLOT_STATE_VISUALS,
     batchKindLabel,
     formatDayHeader,
@@ -14,15 +13,28 @@
     gridCellStartMinute,
     groupCiScheduleRunsByDay,
     isDifferentTimeZone,
-    localDateKey,
     nextGridCell,
     segmentSlotsForWeek,
     weekDateKeys,
+    type CiCalendarRun,
     type CiScheduleRunsView,
     type CiScheduleView,
     type SlotCalendarSegment,
     type SlotView,
   } from "$lib/schedule";
+  import {
+    VISIBLE_LANES_MAX,
+    bandHours,
+    bandRangeLabel,
+    buildCalendarBands,
+    groupHiddenSegments,
+    resolveFocusedHour,
+    segmentAriaLabel,
+    visibleBandHours,
+    type CalendarBand,
+    type IdleBand,
+    type OverflowGroup,
+  } from "$lib/week-calendar";
 
   interface Props {
     slots: readonly SlotView[];
@@ -38,8 +50,8 @@
   }
 
   const HOUR_HEIGHT_PX = 36;
-  const DAY_HEIGHT_PX = 24 * HOUR_HEIGHT_PX;
   const MIN_BLOCK_HEIGHT_PX = 28;
+  const OVERFLOW_TRIGGER_HEIGHT_PX = 26;
   const DEFAULT_MOBILE_BOOK_MINUTE = 60;
 
   let {
@@ -56,8 +68,10 @@
   }: Props = $props();
 
   const days = $derived(weekDateKeys(weekStart));
-  const todayDateKey = $derived(localDateKey(now, browserTimeZone));
-  const nowMinuteOfDay = $derived(getTimeZoneDateParts(now, browserTimeZone).minuteOfDay);
+  const nowParts = $derived(getTimeZoneDateParts(now, browserTimeZone));
+  const todayDateKey = $derived(nowParts.dateKey);
+  const nowHour = $derived(nowParts.hour);
+  const nowMinuteOfDay = $derived(nowParts.minuteOfDay);
   const segmentsByDay = $derived(segmentSlotsForWeek(slots, weekStart, browserTimeZone));
   const ciReadiness = $derived(
     new Map(ciSchedules.map((schedule) => [schedule.publicId, schedule.readiness])),
@@ -67,23 +81,55 @@
   );
   const hasCiEntries = $derived(days.some((dateKey) => ciEntriesByDay[dateKey].length > 0));
 
+  let expandedHoursByWeek = $state<Record<string, readonly number[]>>({});
+  const expandedHours = $derived(new Set(expandedHoursByWeek[weekStart]));
+  const bands = $derived(
+    buildCalendarBands({
+      days,
+      segmentsByDay,
+      ciEntriesByDay,
+      now: { dateKey: todayDateKey, hour: nowHour },
+      expandedHours,
+    }),
+  );
+  const visibleHours = $derived(visibleBandHours(bands));
+
   let focusedDayIndex = $state(0);
-  let focusedHourIndex = $state(0);
+  let focusedHour = $state<number | null>(null);
+  const effectiveFocusedHour = $derived(resolveFocusedHour(focusedHour, visibleHours));
   let gridContainer = $state<HTMLDivElement | undefined>(undefined);
 
-  function handleCellKeydown(dayIndex: number, hourIndex: number, event: KeyboardEvent) {
+  function toggleIdleBand(band: IdleBand) {
+    const hours = new Set(expandedHours);
+    for (const hour of bandHours(band)) {
+      if (band.expanded) {
+        hours.delete(hour);
+      } else {
+        hours.add(hour);
+      }
+    }
+    expandedHoursByWeek[weekStart] = [...hours];
+  }
+
+  function handleCellKeydown(dayIndex: number, hour: number, event: KeyboardEvent) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
       return;
     }
-    const next = nextGridCell(dayIndex, hourIndex, event.key, days.length, CALENDAR_HOURS.length);
+    const next = nextGridCell(
+      dayIndex,
+      visibleHours.indexOf(hour),
+      event.key,
+      days.length,
+      visibleHours.length,
+    );
     if (!next) {
       return;
     }
     event.preventDefault();
     focusedDayIndex = next.dayIndex;
-    focusedHourIndex = next.hourIndex;
+    const targetHour = visibleHours[next.hourIndex];
+    focusedHour = targetHour;
     const targetDate = days[next.dayIndex];
-    const targetHour = CALENDAR_HOURS[next.hourIndex];
     gridContainer
       ?.querySelector<HTMLButtonElement>(
         `button[data-date="${targetDate}"][data-hour="${targetHour}"]`,
@@ -91,12 +137,17 @@
       ?.focus();
   }
 
-  function segmentStyle(segment: SlotCalendarSegment): string {
-    const rawTopPx = (segment.startMinute / 60) * HOUR_HEIGHT_PX;
+  function segmentStyle(
+    segment: SlotCalendarSegment,
+    bandStartHour: number,
+    bandHeightPx: number,
+  ): string {
+    const bandStartMinute = bandStartHour * 60;
+    const rawTopPx = ((segment.startMinute - bandStartMinute) / 60) * HOUR_HEIGHT_PX;
     const rawHeightPx = ((segment.endMinute - segment.startMinute) / 60) * HOUR_HEIGHT_PX;
-    const heightPx = Math.min(DAY_HEIGHT_PX, Math.max(MIN_BLOCK_HEIGHT_PX, rawHeightPx));
-    const topPx = Math.max(0, Math.min(rawTopPx, DAY_HEIGHT_PX - heightPx));
-    const widthPct = 100 / segment.laneCount;
+    const heightPx = Math.min(bandHeightPx, Math.max(MIN_BLOCK_HEIGHT_PX, rawHeightPx));
+    const topPx = Math.max(0, Math.min(rawTopPx, bandHeightPx - heightPx));
+    const widthPct = 100 / Math.min(segment.laneCount, VISIBLE_LANES_MAX);
     const leftPct = segment.lane * widthPct;
     return (
       `top: ${topPx.toFixed(1)}px; height: ${heightPx.toFixed(1)}px; ` +
@@ -104,24 +155,242 @@
     );
   }
 
-  function blockAriaLabel(segment: SlotCalendarSegment): string {
-    const slot = segment.slot;
-    const range = formatSlotTimeRange(slot.startsAt, slot.endsAt, browserTimeZone);
-    const state = SLOT_STATE_VISUALS[segment.displayState].label;
-    const shard = formatShardLabel(slot.shardIndex, slot.shardCount);
-    const shardPart = shard ? `, ${shard}` : "";
-    return (
-      `${slot.projectSlug} ${slot.kind}${shardPart}, ` +
-      `${state}, ${range} on ${slot.capacityUnit}`
-    );
+  function overflowAnchorTopPx(
+    group: OverflowGroup,
+    bandStartHour: number,
+    bandHeightPx: number,
+  ): number {
+    const bandStartMinute = bandStartHour * 60;
+    const rawBottomPx = ((group.endMinute - bandStartMinute) / 60) * HOUR_HEIGHT_PX;
+    return Math.max(2, Math.min(bandHeightPx, rawBottomPx) - OVERFLOW_TRIGGER_HEIGHT_PX);
   }
 </script>
 
-<div class="space-y-4">
-  <div class="hidden overflow-hidden rounded-lg border border-border-default bg-surface md:block">
+{#snippet hourGrid(band: CalendarBand, isLastBand: boolean, id?: string)}
+  {@const hours = bandHours(band)}
+  {@const bandHeightPx = hours.length * HOUR_HEIGHT_PX}
+  {@const bandStartMinute = band.startHour * 60}
+  {@const bandEndMinute = band.endHour * 60}
+  <div
+    {id}
+    class={[
+      "grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))]",
+      !isLastBand && "border-b border-border-subtle",
+      isLastBand && "rounded-b-lg",
+    ]}
+  >
     <div
-      class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))] border-b border-border-default
-             bg-surface-elevated"
+      class={["relative bg-surface-subtle", isLastBand && "rounded-bl-lg"]}
+      style={`height: ${bandHeightPx}px;`}
+    >
+      {#each hours as hour, rowIndex (hour)}
+        <div
+          class="absolute inset-x-0 pr-2 text-right font-mono text-[11px] leading-none
+                 text-fg-muted"
+          style={`top: ${rowIndex * HOUR_HEIGHT_PX + 4}px;`}
+        >
+          {formatMinuteOfDay(hour * 60)}
+        </div>
+      {/each}
+    </div>
+
+    {#each days as dateKey, dayIndex (dateKey)}
+      {@const header = formatDayHeader(dateKey)}
+      {@const bandSegments = segmentsByDay[dateKey].filter(
+        ({ startMinute }) => startMinute >= bandStartMinute && startMinute < bandEndMinute,
+      )}
+      {@const visibleSegments = bandSegments.filter(({ lane }) => lane < VISIBLE_LANES_MAX)}
+      {@const bandCiRuns = ciEntriesByDay[dateKey].filter(
+        (entry): entry is CiCalendarRun =>
+          entry.kind === "run" &&
+          entry.minuteOfDay >= bandStartMinute &&
+          entry.minuteOfDay < bandEndMinute,
+      )}
+      {@const isToday = dateKey === todayDateKey}
+      {@const showNowLine =
+        isToday && nowMinuteOfDay >= bandStartMinute && nowMinuteOfDay < bandEndMinute}
+      <div
+        class={[
+          "relative border-l border-border-subtle",
+          isToday && "bg-accent/[0.03]",
+          isLastBand && dayIndex === days.length - 1 && "rounded-br-lg",
+        ]}
+        style={`height: ${bandHeightPx}px;`}
+      >
+        {#each hours as hour, rowIndex (hour)}
+          {@const startMinute = gridCellStartMinute(hour)}
+          {@const isFocusedCell = dayIndex === focusedDayIndex && hour === effectiveFocusedHour}
+          <Button
+            variant="plain"
+            tabindex={isFocusedCell ? 0 : -1}
+            data-date={dateKey}
+            data-hour={hour}
+            aria-label={`Book slot on ${header.fullLabel} at ${formatMinuteOfDay(startMinute)}`}
+            onfocus={() => {
+              focusedDayIndex = dayIndex;
+              focusedHour = hour;
+            }}
+            onkeydown={(event: KeyboardEvent) => handleCellKeydown(dayIndex, hour, event)}
+            onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
+              onSelectOpenSlot(dateKey, startMinute, event.currentTarget)}
+            class={[
+              "absolute inset-x-0 z-10 cursor-pointer border-t text-left",
+              "hover:bg-accent/10 focus-visible:z-30 focus-visible:bg-accent/12",
+              hour % 2 === 0 ? "border-border-subtle/70" : "border-border-subtle/25",
+            ]}
+            style={`top: ${rowIndex * HOUR_HEIGHT_PX}px; height: ${HOUR_HEIGHT_PX}px;`}
+          />
+        {/each}
+
+        {#if showNowLine}
+          <div
+            aria-hidden="true"
+            class="pointer-events-none absolute inset-x-0 z-[15] border-t border-accent"
+            style={`top: ${(((nowMinuteOfDay - bandStartMinute) / 60) * HOUR_HEIGHT_PX).toFixed(
+              1,
+            )}px;`}
+          >
+            <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-accent"></span>
+          </div>
+        {/if}
+
+        {#each bandCiRuns as entry (entry.key)}
+          <div
+            aria-hidden="true"
+            data-ci-marker={entry.scheduledAt}
+            class="pointer-events-none absolute inset-x-0 z-[12] border-t border-dashed
+                   border-category-dot"
+            style={`top: ${(((entry.minuteOfDay - bandStartMinute) / 60) * HOUR_HEIGHT_PX).toFixed(
+              1,
+            )}px;`}
+          ></div>
+        {/each}
+
+        {#each visibleSegments as segment (segment.slot.publicId)}
+          {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+          {@const selected = selectedSlotId === segment.slot.publicId}
+          {@const durationMinutes = segment.endMinute - segment.startMinute}
+          {@const shardLabel = formatShardLabel(segment.slot.shardIndex, segment.slot.shardCount)}
+          {@const showBlockTz =
+            durationMinutes >= 120 &&
+            isDifferentTimeZone(segment.slot.scheduleTimeZone, browserTimeZone) &&
+            segment.slot.scheduleTimeZone !== null}
+          <a
+            href={slotHref(segment.slot.publicId)}
+            data-sveltekit-reset="false"
+            aria-current={selected ? "true" : undefined}
+            aria-label={segmentAriaLabel(segment, browserTimeZone)}
+            onclick={(event) => onSelectSlot?.(event.currentTarget)}
+            style={segmentStyle(segment, band.startHour, bandHeightPx)}
+            class={[
+              "absolute z-20 flex flex-col justify-between overflow-hidden border",
+              "px-2 py-1 text-left transition-colors focus-visible:z-30",
+              !segment.continuesFromPreviousDay && "rounded-t-md",
+              !segment.continuesToNextDay && "rounded-b-md",
+              (segment.continuesFromPreviousDay || segment.continuesToNextDay) && "border-dashed",
+              visual.blockClass,
+              selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
+            ]}
+          >
+            <div class="min-w-0">
+              {#if segment.laneCount > 1}
+                <span class="block truncate text-xs font-semibold leading-tight">
+                  {segment.slot.projectSlug}
+                </span>
+                <span
+                  class="block truncate font-mono text-[10px] font-medium uppercase
+                         tracking-wide opacity-85"
+                >
+                  {segment.slot.kind}
+                </span>
+              {:else}
+                <div class="flex items-center justify-between gap-1">
+                  <span class="truncate text-xs font-semibold leading-tight">
+                    {segment.slot.projectSlug}
+                  </span>
+                  <span
+                    class="shrink-0 font-mono text-[10px] font-medium uppercase
+                           tracking-wide"
+                  >
+                    {segment.slot.kind}
+                  </span>
+                </div>
+              {/if}
+              {#if durationMinutes < 45}
+                <p class="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px]">
+                  <span
+                    aria-hidden="true"
+                    class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                  ></span>
+                  <span class="truncate">
+                    {shardLabel ? `${shardLabel} · ${visual.label}` : visual.label}
+                  </span>
+                </p>
+              {:else if durationMinutes >= 75}
+                <p class="mt-0.5 truncate font-mono text-[10px] text-fg-secondary">
+                  {formatSlotTimeRange(segment.slot.startsAt, segment.slot.endsAt, browserTimeZone)}
+                  {#if shardLabel}
+                    · {shardLabel}
+                  {/if}
+                </p>
+                {#if showBlockTz && segment.slot.scheduleTimeZone}
+                  <p class="truncate font-mono text-[10px] text-accent-hover">
+                    {formatSlotTimeRange(
+                      segment.slot.startsAt,
+                      segment.slot.endsAt,
+                      segment.slot.scheduleTimeZone,
+                    )}
+                    {segment.slot.scheduleTimeZone}
+                  </p>
+                {/if}
+              {/if}
+            </div>
+
+            {#if durationMinutes >= 45}
+              <div class="flex items-center justify-between gap-1">
+                <span class="inline-flex items-center gap-1 font-mono text-[10px] font-medium">
+                  <span
+                    aria-hidden="true"
+                    class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                  ></span>
+                  {durationMinutes < 75 && shardLabel
+                    ? `${shardLabel} · ${visual.label}`
+                    : visual.label}
+                </span>
+                {#if durationMinutes >= 105}
+                  <span class="truncate font-mono text-[10px] text-fg-muted">
+                    {segment.slot.capacityUnit}
+                  </span>
+                {/if}
+              </div>
+            {/if}
+          </a>
+        {/each}
+
+        {#each groupHiddenSegments(bandSegments) as group (group.id)}
+          {@const topPx = overflowAnchorTopPx(group, band.startHour, bandHeightPx)}
+          <SlotOverflow
+            {group}
+            {dateKey}
+            {browserTimeZone}
+            {selectedSlotId}
+            {slotHref}
+            {onSelectSlot}
+            {topPx}
+            opens={topPx > bandHeightPx / 2 ? "up" : "down"}
+            align={dayIndex >= 3 ? "right" : "left"}
+          />
+        {/each}
+      </div>
+    {/each}
+  </div>
+{/snippet}
+
+<div class="space-y-4">
+  <div class="relative z-10 hidden rounded-lg border border-border-default bg-surface lg:block">
+    <div
+      class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))] rounded-t-lg border-b
+             border-border-default bg-surface-elevated"
     >
       <div class="px-2 py-2.5 text-right font-mono text-[11px] text-fg-muted">
         <span class="sr-only">Hour</span>
@@ -140,12 +409,7 @@
               {header.weekdayShort}
             </span>
             {#if isToday}
-              <span
-                class="rounded-full border border-accent/40 bg-accent/15 px-1.5 py-px font-mono
-                       text-[10px] font-medium text-accent-hover"
-              >
-                Today
-              </span>
+              <StatusBadge tone="warning" label="Today" size="sm" live={false} />
             {/if}
           </div>
           <p class="mt-0.5 text-xs font-medium text-fg-primary">{header.monthDay}</p>
@@ -181,169 +445,43 @@
       </div>
     {/if}
 
-    <div bind:this={gridContainer} class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))]">
-      <div class="relative bg-surface-subtle" style={`height: ${DAY_HEIGHT_PX}px;`}>
-        {#each HOUR_MARKS as hour (hour)}
+    <div bind:this={gridContainer}>
+      {#each bands as band, bandIndex (band.id)}
+        {@const isLastBand = bandIndex === bands.length - 1}
+        {#if band.kind === "idle"}
+          {@const gridId = `calendar-${band.id}`}
+          {@const rangeLabel = bandRangeLabel(band)}
           <div
-            class="absolute inset-x-0 pr-2 text-right font-mono text-[11px] leading-none
-                   text-fg-muted"
-            style={`top: ${hour * HOUR_HEIGHT_PX + 4}px;`}
+            class={[
+              "flex min-h-9 items-center justify-between gap-3 bg-surface-subtle px-3 py-1.5",
+              isLastBand && !band.expanded ? "rounded-b-lg" : "border-b border-border-subtle",
+            ]}
           >
-            {formatMinuteOfDay(hour * 60)}
-          </div>
-        {/each}
-      </div>
-
-      {#each days as dateKey, dayIndex (dateKey)}
-        {@const header = formatDayHeader(dateKey)}
-        {@const daySegments = segmentsByDay[dateKey] ?? []}
-        {@const isToday = dateKey === todayDateKey}
-        <div
-          class={["relative border-l border-border-subtle", isToday && "bg-accent/[0.03]"]}
-          style={`height: ${DAY_HEIGHT_PX}px;`}
-        >
-          {#each CALENDAR_HOURS as hour, hourIndex (hour)}
-            {@const startMinute = gridCellStartMinute(hour)}
-            {@const isFocusedCell = dayIndex === focusedDayIndex && hourIndex === focusedHourIndex}
+            <span class="font-mono text-xs text-fg-muted">
+              {rangeLabel} · {bandHours(band).length} quiet hours
+            </span>
             <Button
-              variant="plain"
-              tabindex={isFocusedCell ? 0 : -1}
-              data-date={dateKey}
-              data-hour={hour}
-              aria-label={`Book slot on ${header.fullLabel} at ${formatMinuteOfDay(startMinute)}`}
-              onfocus={() => {
-                focusedDayIndex = dayIndex;
-                focusedHourIndex = hourIndex;
-              }}
-              onkeydown={(event: KeyboardEvent) => handleCellKeydown(dayIndex, hourIndex, event)}
-              onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
-                onSelectOpenSlot(dateKey, startMinute, event.currentTarget)}
-              class={[
-                "absolute inset-x-0 z-10 cursor-pointer border-t text-left ",
-                "hover:bg-accent/10 focus-visible:z-30 focus-visible:bg-accent/12",
-                hour % 2 === 0 ? "border-border-subtle/70" : "border-border-subtle/25",
-              ]}
-              style={`top: ${hour * HOUR_HEIGHT_PX}px; height: ${HOUR_HEIGHT_PX}px;`}
-            />
-          {/each}
-
-          {#if isToday}
-            <div
-              aria-hidden="true"
-              class="pointer-events-none absolute inset-x-0 z-[15] border-t border-accent"
-              style={`top: ${((nowMinuteOfDay / 60) * HOUR_HEIGHT_PX).toFixed(1)}px;`}
+              variant="secondary"
+              size="sm"
+              aria-expanded={band.expanded}
+              aria-controls={gridId}
+              aria-label={`${band.expanded ? "Collapse" : "Expand"} ${rangeLabel}`}
+              onclick={() => toggleIdleBand(band)}
             >
-              <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-accent"></span>
-            </div>
+              {band.expanded ? "Collapse" : "Expand"}
+            </Button>
+          </div>
+          {#if band.expanded}
+            {@render hourGrid(band, isLastBand, gridId)}
           {/if}
-
-          {#each ciEntriesByDay[dateKey] as entry (entry.key)}
-            {#if entry.kind === "run"}
-              <div
-                aria-hidden="true"
-                data-ci-marker={entry.scheduledAt}
-                class="pointer-events-none absolute inset-x-0 z-[12] border-t border-dashed
-                       border-category-dot"
-                style={`top: ${((entry.minuteOfDay / 60) * HOUR_HEIGHT_PX).toFixed(1)}px;`}
-              ></div>
-            {/if}
-          {/each}
-
-          {#each daySegments as segment (`${segment.slot.publicId}:${segment.dateKey}`)}
-            {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
-            {@const selected = selectedSlotId === segment.slot.publicId}
-            {@const durationMinutes = segment.endMinute - segment.startMinute}
-            {@const shardLabel = formatShardLabel(segment.slot.shardIndex, segment.slot.shardCount)}
-            {@const showBlockTz =
-              durationMinutes >= 120 &&
-              isDifferentTimeZone(segment.slot.scheduleTimeZone, browserTimeZone) &&
-              segment.slot.scheduleTimeZone !== null}
-            <a
-              href={slotHref(segment.slot.publicId)}
-              data-sveltekit-reset="false"
-              aria-current={selected ? "true" : undefined}
-              aria-label={blockAriaLabel(segment)}
-              onclick={(event) => onSelectSlot?.(event.currentTarget)}
-              style={segmentStyle(segment)}
-              class={[
-                "absolute z-20 flex flex-col justify-between overflow-hidden border px-2 py-1 ",
-                "text-left transition-colors focus-visible:z-30",
-                !segment.continuesFromPreviousDay && "rounded-t-md",
-                !segment.continuesToNextDay && "rounded-b-md",
-                (segment.continuesFromPreviousDay || segment.continuesToNextDay) && "border-dashed",
-                visual.blockClass,
-                selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
-              ]}
-            >
-              <div class="min-w-0">
-                <div class="flex items-center justify-between gap-1">
-                  <span class="truncate text-xs font-semibold leading-tight">
-                    {segment.slot.projectSlug}
-                  </span>
-                  <span class="shrink-0 font-mono text-[10px] font-medium uppercase tracking-wide">
-                    {segment.slot.kind}
-                  </span>
-                </div>
-                {#if durationMinutes < 45}
-                  <p class="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px]">
-                    <span
-                      aria-hidden="true"
-                      class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
-                    ></span>
-                    <span class="truncate">
-                      {shardLabel ? `${shardLabel} · ${visual.label}` : visual.label}
-                    </span>
-                  </p>
-                {:else if durationMinutes >= 75}
-                  <p class="mt-0.5 truncate font-mono text-[10px] text-fg-secondary">
-                    {formatSlotTimeRange(
-                      segment.slot.startsAt,
-                      segment.slot.endsAt,
-                      browserTimeZone,
-                    )}
-                    {#if shardLabel}
-                      · {shardLabel}
-                    {/if}
-                  </p>
-                  {#if showBlockTz && segment.slot.scheduleTimeZone}
-                    <p class="truncate font-mono text-[10px] text-accent-hover">
-                      {formatSlotTimeRange(
-                        segment.slot.startsAt,
-                        segment.slot.endsAt,
-                        segment.slot.scheduleTimeZone,
-                      )}
-                      {segment.slot.scheduleTimeZone}
-                    </p>
-                  {/if}
-                {/if}
-              </div>
-
-              {#if durationMinutes >= 45}
-                <div class="flex items-center justify-between gap-1">
-                  <span class="inline-flex items-center gap-1 font-mono text-[10px] font-medium">
-                    <span
-                      aria-hidden="true"
-                      class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
-                    ></span>
-                    {durationMinutes < 75 && shardLabel
-                      ? `${shardLabel} · ${visual.label}`
-                      : visual.label}
-                  </span>
-                  {#if durationMinutes >= 105}
-                    <span class="truncate font-mono text-[10px] text-fg-muted">
-                      {segment.slot.capacityUnit}
-                    </span>
-                  {/if}
-                </div>
-              {/if}
-            </a>
-          {/each}
-        </div>
+        {:else}
+          {@render hourGrid(band, isLastBand)}
+        {/if}
       {/each}
     </div>
   </div>
 
-  <div class="space-y-3 md:hidden" aria-label="Weekly schedule by day">
+  <div class="space-y-3 lg:hidden" aria-label="Weekly schedule by day">
     {#each days as dateKey (dateKey)}
       {@const header = formatDayHeader(dateKey)}
       {@const daySegments = segmentsByDay[dateKey] ?? []}
@@ -359,12 +497,7 @@
           <div class="flex items-center gap-2">
             <h3 class="text-sm font-semibold text-fg-primary">{header.fullLabel}</h3>
             {#if isToday}
-              <span
-                class="rounded-full border border-accent/40 bg-accent/15 px-2 py-0.5 font-mono
-                       text-[11px] font-medium text-accent-hover"
-              >
-                Today
-              </span>
+              <StatusBadge tone="warning" label="Today" size="sm" live={false} />
             {/if}
           </div>
           <Button
@@ -399,7 +532,7 @@
                   href={slotHref(segment.slot.publicId)}
                   data-sveltekit-reset="false"
                   aria-current={selected ? "true" : undefined}
-                  aria-label={blockAriaLabel(segment)}
+                  aria-label={segmentAriaLabel(segment, browserTimeZone)}
                   onclick={(event) => onSelectSlot?.(event.currentTarget)}
                   class={[
                     "block min-h-11 rounded-md border px-3 py-2.5 transition-colors",
@@ -419,25 +552,15 @@
                         {batchKindLabel(segment.slot.kind)}
                       </span>
                       {#if mobileShardLabel}
-                        <span
-                          class="rounded-full border border-category-border bg-category-bg px-2
-                                 py-0.5 font-mono text-[11px] text-category-text"
-                        >
-                          {mobileShardLabel}
-                        </span>
+                        <StatusBadge
+                          tone="neutral"
+                          label={mobileShardLabel}
+                          size="sm"
+                          live={false}
+                        />
                       {/if}
                     </div>
-                    <span
-                      class={[
-                        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 ",
-                        "font-mono text-[11px] font-medium",
-                        visual.badgeClass,
-                      ]}
-                    >
-                      <span aria-hidden="true" class={["h-1.5 w-1.5 rounded-full", visual.dotClass]}
-                      ></span>
-                      {visual.label}
-                    </span>
+                    <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
                   </div>
 
                   <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs">

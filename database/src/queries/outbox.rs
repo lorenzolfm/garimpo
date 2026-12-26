@@ -96,7 +96,7 @@ impl Kind {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     StoredKind as crate::schema::sql_types::OutboxKind, "an", "outbox_kind" {
         Expiring => "expiring",
         Lasting => "lasting",
