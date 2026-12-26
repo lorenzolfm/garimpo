@@ -285,6 +285,9 @@ is broken.
   3 GiB until the build ends. The script evaluates in a process that exits, then builds the `.drv`
   by its path. `nix path-info --derivation` before `nix run` doesn't help: `nix run` needs
   attributes that it doesn't cache, and evaluates again.
+- Every other step starts with `nix`, such as `nix develop . --command bash …`. The desktop's worker
+  has no `bash` in its `PATH`, so a step that starts with it fails there before it runs.
+  `nix/deploy-gates.nix` checks it.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of

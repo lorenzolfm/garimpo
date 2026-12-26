@@ -140,7 +140,10 @@ arch = "x86_64-linux"
 labels = ["big"]
 timeout_secs = 7200
 needs = ["clippy", "jobs-ignore-commit", "lint", "server", "test", "testOnlyQueries", "webCheck"]
-command = ["bash", "scripts/filters.sh"]
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "scripts/filters.sh",
+]
 
 [[steps]]
 name = "vulnix"

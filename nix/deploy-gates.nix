@@ -140,6 +140,14 @@ let
     + " leave build parallelism to the worker's /etc/nix/nix.conf"
   );
 
+  startsWithNix = step: !(step ? command) || lib.head (lib.toList step.command) == "nix";
+  startWithoutNix = map (step: step.name) (lib.filter (step: !(startsWithNix step)) otherSteps);
+  allStartWithNix = lib.assertMsg (startWithoutNix == [ ]) (
+    "ci.toml: [${lib.concatStringsSep ", " startWithoutNix}] can't start on every worker:"
+    + " the desktop's has no bash in its PATH, so make the command a list that starts with nix,"
+    + " such as nix develop . --command"
+  );
+
   evaluateFirst = mode: output: [
     "bash"
     "scripts/evaluate-first.sh"
@@ -269,6 +277,7 @@ let
     && noneMaySkip
     && noneNeedOffPush
     && noCores
+    && allStartWithNix
     && freesTheEvaluator
     && onlyOnMain
     && neverOnAPush
