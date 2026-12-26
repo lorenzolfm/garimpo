@@ -2,36 +2,43 @@ use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 
 const HEAD_BYTES_MAX: usize = 16 * 1024;
+const CHUNK_BYTES: usize = 2 * 1024;
+const URL_BYTES_MAX: usize = 8_192;
+const CONNECTIONS_MAX: usize = 256;
+const DIALS_MAX: u32 = 8;
+const REFUSALS_TOLD_MAX: u32 = 8;
 const READ_HEAD_MAX: std::time::Duration = std::time::Duration::from_secs(15);
 const RESOLVE_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const CONNECT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
-const URL_BYTES_MAX: usize = 8_192;
+const DIAL_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+const ACCEPT_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+const _: () = assert!(CHUNK_BYTES < HEAD_BYTES_MAX);
+const _: () = assert!(CONNECTIONS_MAX > 0);
+const _: () = assert!(DIALS_MAX > 0);
+const _: () = assert!(
+    DIAL_EVERY.saturating_mul(DIALS_MAX).as_millis() < CONNECT_MAX.as_millis(),
+    "every address is dialed before the time to connect is over"
+);
 
 #[derive(Clone, Debug, Default)]
-pub enum Policy {
-    #[default]
-    Strict,
-    AllowTestTargets(std::sync::Arc<Vec<std::net::SocketAddr>>),
+pub(crate) struct Policy {
+    test_targets: std::sync::Arc<[std::net::SocketAddr]>,
 }
 
 impl Policy {
-    fn is_test_allowed(&self, addr: std::net::SocketAddr) -> bool {
-        match self {
-            Self::Strict => false,
-            Self::AllowTestTargets(allowed) => allowed.contains(&addr),
-        }
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_test_targets(targets: &[std::net::SocketAddr]) -> Self {
+        Self { test_targets: targets.into() }
     }
 
-    fn is_test_allowed_host(&self, host: &str, port: u16) -> bool {
-        let Ok(ip) = host.parse::<std::net::IpAddr>() else {
-            return false;
-        };
-        self.is_test_allowed(std::net::SocketAddr::new(ip, port))
+    fn test_target(&self, host: &str, port: u16) -> Option<std::net::SocketAddr> {
+        let target = std::net::SocketAddr::new(host.parse().ok()?, port);
+        self.test_targets.contains(&target).then_some(target)
     }
 }
 
-#[must_use]
-pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => is_forbidden_ipv4(v4),
         std::net::IpAddr::V6(v6) => {
@@ -49,7 +56,6 @@ pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-#[must_use]
 const fn is_forbidden_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let [a, b, c, _d] = v4.octets();
     a == 0
@@ -67,8 +73,7 @@ const fn is_forbidden_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || a >= 224
 }
 
-#[must_use]
-pub fn is_forbidden_hostname(host: &str) -> bool {
+fn is_forbidden_hostname(host: &str) -> bool {
     let bare = host.trim_end_matches('.');
     if bare.is_empty() || bare.contains('%') {
         return true;
@@ -130,325 +135,263 @@ fn parse_authority(
     Ok((host, port))
 }
 
-pub fn validate_url(raw: &str, policy: &Policy) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("URL must not be empty".to_owned());
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PageUrl<'a>(&'a str);
+
+impl<'a> PageUrl<'a> {
+    pub(crate) fn parse(raw: &'a str, policy: &Policy) -> Result<Self, &'static str> {
+        if raw.len() > URL_BYTES_MAX {
+            return Err("it is too long");
+        }
+        if raw.chars().any(|found| found.is_whitespace() || found.is_control() || found == '\\') {
+            return Err("it has a space, a control character or a backslash");
+        }
+        let (rest, default_port) = match (raw.strip_prefix("https://"), raw.strip_prefix("http://"))
+        {
+            (Some(rest), _) => (rest, 443),
+            (None, Some(rest)) => (rest, 80),
+            (None, None) => return Err("it isn't an https:// address"),
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let (host, port) = parse_authority(authority, Some(default_port))?;
+        if policy.test_target(host, port).is_some() {
+            return Ok(Self(raw));
+        }
+        if !raw.starts_with("https://") {
+            return Err("it isn't an https:// address");
+        }
+        if is_forbidden_hostname(host) {
+            return Err("its host is private or local");
+        }
+        Ok(Self(raw))
     }
-    if trimmed.len() > URL_BYTES_MAX {
-        return Err("URL exceeds maximum length".to_owned());
+
+    pub(crate) const fn as_str(self) -> &'a str {
+        self.0
     }
-    if !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err("URL must contain printable ASCII only".to_owned());
-    }
-    if trimmed.contains('\\') {
-        return Err("URL must not contain backslashes".to_owned());
-    }
-    let (is_https, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err("only https:// URLs are allowed".to_owned());
-    };
-    let authority = match rest.find(['/', '?', '#']) {
-        Some(index) => &rest[..index],
-        None => rest,
-    };
-    let default_port = if is_https { 443 } else { 80 };
-    let (host, port) = parse_authority(authority, Some(default_port)).map_err(str::to_owned)?;
-    if policy.is_test_allowed_host(host, port) {
-        return Ok(());
-    }
-    if !is_https {
-        return Err("only https:// URLs are allowed".to_owned());
-    }
-    if is_forbidden_hostname(host) {
-        return Err("host is in a forbidden private, loopback, or local range".to_owned());
-    }
-    Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reject {
+    Malformed,
     Forbidden,
     BadGateway,
 }
 
-async fn resolve_and_check(
-    host: &str,
-    port: u16,
-    policy: &Policy,
-) -> Result<Vec<std::net::SocketAddr>, Reject> {
-    if host.is_empty() || port == 0 {
-        return Err(Reject::Forbidden);
+impl Reject {
+    const fn status(self) -> &'static str {
+        match self {
+            Self::Malformed => "400 Bad Request",
+            Self::Forbidden => "403 Forbidden",
+            Self::BadGateway => "502 Bad Gateway",
+        }
     }
-    if policy.is_test_allowed_host(host, port)
-        && let Ok(ip) = host.parse::<std::net::IpAddr>()
-    {
-        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
-    }
-    if is_forbidden_hostname(host) {
-        return Err(Reject::Forbidden);
-    }
-    let resolved = tokio::time::timeout(RESOLVE_MAX, tokio::net::lookup_host((host, port)))
-        .await
-        .map_err(|_| Reject::BadGateway)?
-        .map_err(|_| Reject::BadGateway)?;
-    let mut addrs = Vec::new();
-    for addr in resolved {
-        if is_forbidden_ip(addr.ip()) {
+}
+
+#[derive(Debug)]
+struct Vetted(Vec<std::net::SocketAddr>);
+
+impl Vetted {
+    fn all_of(addresses: impl Iterator<Item = std::net::SocketAddr>) -> Result<Self, Reject> {
+        let addresses: Vec<_> = addresses.collect();
+        if addresses.is_empty() {
+            return Err(Reject::BadGateway);
+        }
+        if addresses.iter().any(|address| is_forbidden_ip(address.ip())) {
             return Err(Reject::Forbidden);
         }
-        addrs.push(addr);
+        Ok(Self(addresses))
     }
-    if addrs.is_empty() {
-        return Err(Reject::BadGateway);
-    }
-    Ok(addrs)
-}
 
-async fn dial_validated(addrs: &[std::net::SocketAddr]) -> Result<tokio::net::TcpStream, Reject> {
-    for &addr in addrs {
-        if let Ok(Ok(stream)) =
-            tokio::time::timeout(CONNECT_MAX, tokio::net::TcpStream::connect(addr)).await
-        {
-            return Ok(stream);
+    async fn resolve(host: &str, port: u16, policy: &Policy) -> Result<Self, Reject> {
+        if let Some(target) = policy.test_target(host, port) {
+            return Ok(Self(vec![target]));
+        }
+        if is_forbidden_hostname(host) {
+            return Err(Reject::Forbidden);
+        }
+        match tokio::time::timeout(RESOLVE_MAX, tokio::net::lookup_host((host, port))).await {
+            Ok(Ok(addresses)) => Self::all_of(addresses),
+            Ok(Err(_)) | Err(_) => Err(Reject::BadGateway),
         }
     }
-    Err(Reject::BadGateway)
+
+    async fn dial(self) -> Result<tokio::net::TcpStream, Reject> {
+        let mut dials = tokio::task::JoinSet::new();
+        for (nth, address) in (0..DIALS_MAX).zip(self.0) {
+            dials.spawn(async move {
+                tokio::time::sleep(DIAL_EVERY.saturating_mul(nth)).await;
+                let stream = tokio::net::TcpStream::connect(address).await?;
+                stream.set_nodelay(true)?;
+                Ok::<_, std::io::Error>(stream)
+            });
+        }
+        let first = async {
+            while let Some(dialed) = dials.join_next().await {
+                if let Ok(Ok(stream)) = dialed {
+                    return Ok(stream);
+                }
+            }
+            Err(Reject::BadGateway)
+        };
+        tokio::time::timeout(CONNECT_MAX, first).await.unwrap_or(Err(Reject::BadGateway))
+    }
 }
 
-pub struct EgressProxy {
+pub(crate) struct EgressProxy {
     port: u16,
-    cancel: tokio_util::sync::CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    accepting: tokio::task::JoinHandle<()>,
 }
 
 impl EgressProxy {
-    pub async fn start(policy: Policy) -> Result<Self, std::io::Error> {
+    pub(crate) async fn start(policy: Policy) -> Result<Self, std::io::Error> {
         let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         let listener = tokio::net::TcpListener::bind(loopback).await?;
         let port = listener.local_addr()?.port();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    () = task_cancel.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
-                            break;
-                        };
-                        let conn_policy = policy.clone();
-                        let conn_cancel = task_cancel.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                () = conn_cancel.cancelled() => {},
-                                () = handle_connection(stream, conn_policy) => {},
-                            }
-                        });
-                    },
-                }
-            }
-        });
-        Ok(Self { port, cancel, task })
+        let accepting = tokio::spawn(accept_connections(listener, policy));
+        Ok(Self { port, accepting })
     }
 
     #[must_use]
-    pub const fn port(&self) -> u16 {
+    pub(crate) const fn port(&self) -> u16 {
         self.port
     }
 }
 
 impl Drop for EgressProxy {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        self.task.abort();
+        self.accepting.abort();
     }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|window| window == b"\r\n\r\n").map(|pos| pos + 4)
+async fn accept_connections(listener: tokio::net::TcpListener, policy: Policy) {
+    let mut connections = tokio::task::JoinSet::new();
+    let mut refusals_told = 0;
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if connections.len() < CONNECTIONS_MAX => match accepted {
+                Ok((client, _)) => {
+                    connections.spawn(handle_connection(client, policy.clone()));
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "the browser's proxy failed to accept a connection");
+                    tokio::time::sleep(ACCEPT_AGAIN_AFTER).await;
+                },
+            },
+            Some(handled) = connections.join_next() => match handled {
+                Ok(Some(Refused { authority })) if refusals_told < REFUSALS_TOLD_MAX => {
+                    refusals_told += 1;
+                    tracing::warn!(?authority, "the browser was refused a private address");
+                },
+                Ok(_) => {},
+                Err(error) => tracing::warn!(%error, "a connection of the browser's proxy broke"),
+            },
+        }
+    }
 }
 
-async fn read_head(stream: &mut tokio::net::TcpStream) -> Result<(Vec<u8>, usize), &'static str> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0_u8; 2048];
-    let head_end = tokio::time::timeout(READ_HEAD_MAX, async {
-        loop {
-            let read = stream.read(&mut chunk).await.map_err(|_| "read failed")?;
-            if read == 0 {
-                return Err("closed before headers");
-            }
-            if buf.len().saturating_add(read) > HEAD_BYTES_MAX {
-                return Err("headers too large");
-            }
-            buf.extend_from_slice(&chunk[..read]);
-            if let Some(end) = find_header_end(&buf) {
-                return Ok(end);
+struct Head {
+    bytes: Vec<u8>,
+    end: usize,
+}
+
+async fn read_head(client: &mut tokio::net::TcpStream) -> Option<Head> {
+    let mut bytes = Vec::with_capacity(CHUNK_BYTES);
+    let mut chunk = [0_u8; CHUNK_BYTES];
+    let reading = async {
+        while bytes.len() < HEAD_BYTES_MAX {
+            let read = client.read(&mut chunk).await.ok().filter(|read| *read > 0)?;
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(start) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                return Some(start + 4);
             }
         }
-    })
-    .await
-    .map_err(|_| "timed out reading headers")??;
-    Ok((buf, head_end))
+        None
+    };
+    let end = tokio::time::timeout(READ_HEAD_MAX, reading).await.ok().flatten()?;
+    assert!(end <= bytes.len());
+    Some(Head { bytes, end })
 }
 
-async fn write_error(stream: &mut tokio::net::TcpStream, status: &str) {
+fn parse_request_line(head: &[u8]) -> Option<(&str, &str)> {
+    let mut words = std::str::from_utf8(head).ok()?.split("\r\n").next()?.split(' ');
+    match (words.next(), words.next(), words.next(), words.next()) {
+        (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) => Some((method, target)),
+        _ => None,
+    }
+}
+
+struct Refused {
+    authority: String,
+}
+
+async fn reject(client: &mut tokio::net::TcpStream, reject: Reject) {
+    let status = reject.status();
     let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    drop(stream.write_all(response.as_bytes()).await);
-    drop(stream.shutdown().await);
-}
-
-fn is_standard_http_method(method: &str) -> bool {
-    matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS" | "PATCH")
-}
-
-async fn handle_connection(mut client: tokio::net::TcpStream, policy: Policy) {
-    let Ok((buf, head_end)) = read_head(&mut client).await else {
-        write_error(&mut client, "400 Bad Request").await;
-        return;
-    };
-    let Ok(head_text) = std::str::from_utf8(&buf[..head_end]) else {
-        write_error(&mut client, "400 Bad Request").await;
-        return;
-    };
-    let mut lines = head_text.split("\r\n");
-    let Some(request_line) = lines.next() else {
-        write_error(&mut client, "400 Bad Request").await;
-        return;
-    };
-    let mut parts = request_line.split(' ');
-    let (Some(method), Some(target), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        write_error(&mut client, "400 Bad Request").await;
-        return;
-    };
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        write_error(&mut client, "505 HTTP Version Not Supported").await;
-        return;
+    if client.write_all(response.as_bytes()).await.is_ok() {
+        drop(client.shutdown().await);
     }
-    let leftover = &buf[head_end..];
-    if method == "CONNECT" {
-        handle_connect(&mut client, target, leftover, &policy).await;
-    } else if is_standard_http_method(method) {
-        let headers: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
-        handle_http(&mut client, method, target, version, &headers, leftover, &policy).await;
+}
+
+async fn handle_connection(mut client: tokio::net::TcpStream, policy: Policy) -> Option<Refused> {
+    client.set_nodelay(true).ok()?;
+    let Some(Head { bytes, end }) = read_head(&mut client).await else {
+        reject(&mut client, Reject::Malformed).await;
+        return None;
+    };
+    let (head, body) = bytes.split_at(end);
+    let Some((method, target)) = parse_request_line(head) else {
+        reject(&mut client, Reject::Malformed).await;
+        return None;
+    };
+    #[cfg(feature = "testing")]
+    if let Some((address, head)) = head_for_test_target(head, &policy) {
+        let mut upstream = tokio::net::TcpStream::connect(address).await.ok()?;
+        upstream.write_all(&[head.as_bytes(), body].concat()).await.ok()?;
+        drop(tokio::io::copy_bidirectional(&mut client, &mut upstream).await);
+        return None;
+    }
+    let tunnel = if method == "CONNECT" {
+        open_tunnel(target, &policy).await
     } else {
-        write_error(&mut client, "405 Method Not Allowed").await;
+        Err(Reject::Forbidden)
+    };
+    match tunnel {
+        Ok(mut upstream) => {
+            client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.ok()?;
+            upstream.write_all(body).await.ok()?;
+            drop(tokio::io::copy_bidirectional(&mut client, &mut upstream).await);
+            None
+        },
+        Err(why) => {
+            reject(&mut client, why).await;
+            let is_private = method == "CONNECT" && why == Reject::Forbidden;
+            is_private.then(|| Refused { authority: target.to_owned() })
+        },
     }
 }
 
-async fn handle_connect(
-    client: &mut tokio::net::TcpStream,
-    target: &str,
-    leftover: &[u8],
-    policy: &Policy,
-) {
-    let Ok((host, port)) = parse_authority(target, None) else {
-        write_error(client, "400 Bad Request").await;
-        return;
-    };
-    let addrs = match resolve_and_check(host, port, policy).await {
-        Ok(addrs) => addrs,
-        Err(Reject::Forbidden) => {
-            write_error(client, "403 Forbidden").await;
-            return;
-        },
-        Err(Reject::BadGateway) => {
-            write_error(client, "502 Bad Gateway").await;
-            return;
-        },
-    };
-    let Ok(mut upstream) = dial_validated(&addrs).await else {
-        write_error(client, "502 Bad Gateway").await;
-        return;
-    };
-    if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
-        return;
-    }
-    if !leftover.is_empty() && upstream.write_all(leftover).await.is_err() {
-        return;
-    }
-    drop(tokio::io::copy_bidirectional(client, &mut upstream).await);
+#[cfg(feature = "testing")]
+fn head_for_test_target(head: &[u8], policy: &Policy) -> Option<(std::net::SocketAddr, String)> {
+    let (method, target) = parse_request_line(head)?;
+    let (authority, path) = target.strip_prefix("http://")?.split_once('/')?;
+    let (host, port) = parse_authority(authority, Some(80)).ok()?;
+    let address = policy.test_target(host, port)?;
+    let request_line = format!("{method} /{path} HTTP/1.1");
+    let headers = std::str::from_utf8(head).ok()?.split("\r\n").skip(1).filter(|line| {
+        let name = line.split(':').next().unwrap_or_default().to_ascii_lowercase();
+        !matches!(name.as_str(), "" | "connection" | "proxy-connection")
+    });
+    let lines: Vec<&str> = std::iter::once(request_line.as_str())
+        .chain(headers)
+        .chain(["Connection: close", "", ""])
+        .collect();
+    Some((address, lines.join("\r\n")))
 }
 
-async fn handle_http(
-    client: &mut tokio::net::TcpStream,
-    method: &str,
-    target: &str,
-    version: &str,
-    headers: &[&str],
-    leftover: &[u8],
-    policy: &Policy,
-) {
-    let Some(rest) = target.strip_prefix("http://") else {
-        write_error(client, "403 Forbidden").await;
-        return;
-    };
-    let (authority, origin_target) = match rest.find(['/', '?']) {
-        Some(index) => {
-            let (auth, tail) = rest.split_at(index);
-            if tail.starts_with('/') { (auth, tail) } else { (auth, "/") }
-        },
-        None => (rest, "/"),
-    };
-    let Ok((host, port)) = parse_authority(authority, Some(80)) else {
-        write_error(client, "400 Bad Request").await;
-        return;
-    };
-    if !policy.is_test_allowed_host(host, port) {
-        write_error(client, "403 Forbidden").await;
-        return;
-    }
-    let addrs = match resolve_and_check(host, port, policy).await {
-        Ok(addrs) => addrs,
-        Err(Reject::Forbidden) => {
-            write_error(client, "403 Forbidden").await;
-            return;
-        },
-        Err(Reject::BadGateway) => {
-            write_error(client, "502 Bad Gateway").await;
-            return;
-        },
-    };
-    let Ok(mut upstream) = dial_validated(&addrs).await else {
-        write_error(client, "502 Bad Gateway").await;
-        return;
-    };
-    let mut forwarded = format!("{method} {origin_target} {version}\r\n");
-    let mut has_host = false;
-    for header in headers {
-        let Some((name, _)) = header.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("proxy-authorization")
-            || name.eq_ignore_ascii_case("connection")
-        {
-            continue;
-        }
-        if name.eq_ignore_ascii_case("host") {
-            has_host = true;
-        }
-        forwarded.push_str(header);
-        forwarded.push_str("\r\n");
-    }
-    if !has_host {
-        forwarded.push_str("Host: ");
-        forwarded.push_str(authority);
-        forwarded.push_str("\r\n");
-    }
-    forwarded.push_str("Connection: close\r\n\r\n");
-    if upstream.write_all(forwarded.as_bytes()).await.is_err() {
-        write_error(client, "502 Bad Gateway").await;
-        return;
-    }
-    if !leftover.is_empty() && upstream.write_all(leftover).await.is_err() {
-        return;
-    }
-    drop(tokio::io::copy_bidirectional(client, &mut upstream).await);
+async fn open_tunnel(target: &str, policy: &Policy) -> Result<tokio::net::TcpStream, Reject> {
+    let (host, port) = parse_authority(target, None).map_err(|_| Reject::Malformed)?;
+    Vetted::resolve(host, port, policy).await?.dial().await
 }
 
 #[cfg(test)]
@@ -526,16 +469,18 @@ mod tests {
     }
 
     #[test]
-    fn validate_url_enforces_https_and_rejects_forbidden_hosts() {
-        let strict = super::Policy::Strict;
+    fn a_page_url_is_https_and_has_no_forbidden_host() {
+        let strict = super::Policy::default();
         for ok in [
             "https://example.com",
             "https://example.com/pricing?plan=pro#top",
             "https://sub.example.com:8443/path",
             "https://93.184.216.34/",
             "https://[2606:4700:4700::1111]/",
+            "https://loja.example/coleção?cor=açaí",
+            "https://münchen.example/",
         ] {
-            assert!(super::validate_url(ok, &strict).is_ok(), "{ok} should pass");
+            assert!(super::PageUrl::parse(ok, &strict).is_ok(), "{ok} should pass");
         }
         for bad in [
             "",
@@ -563,8 +508,10 @@ mod tests {
             "https://user:pass@example.com/",
             "https://example.com:0/",
             "https://example.com\\@127.0.0.1/",
+            " https://example.com/",
+            "https://example.com/a b",
         ] {
-            assert!(super::validate_url(bad, &strict).is_err(), "{bad} should fail");
+            assert!(super::PageUrl::parse(bad, &strict).is_err(), "{bad} should fail");
         }
     }
 
@@ -595,7 +542,7 @@ mod tests {
             }
         });
 
-        let proxy = super::EgressProxy::start(super::Policy::Strict).await.unwrap();
+        let proxy = super::EgressProxy::start(super::Policy::default()).await.unwrap();
         let port = proxy.port();
 
         let connect_loopback = send_proxy_request(
@@ -672,7 +619,7 @@ mod tests {
             "FOOBAR http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
         )
         .await;
-        assert!(unknown_method.starts_with("HTTP/1.1 405"), "{unknown_method}");
+        assert!(unknown_method.starts_with("HTTP/1.1 403"), "{unknown_method}");
 
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -684,5 +631,48 @@ mod tests {
         assert!(after_drop.is_err());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_malformed_request_is_refused_and_the_proxy_goes_on() {
+        let proxy = super::EgressProxy::start(super::Policy::default()).await.unwrap();
+        let too_long = format!("CONNECT a.example:443 HTTP/1.1\r\n{}", "a: b\r\n".repeat(4_000));
+        for bad in [
+            "CONNECT a.example:443\r\n\r\n",
+            "CONNECT a.example:443 HTTP/2\r\n\r\n",
+            "CONNECT a.example HTTP/1.1\r\n\r\n",
+            "CONNECT a.example:0 HTTP/1.1\r\n\r\n",
+            "CONNECT me@a.example:443 HTTP/1.1\r\n\r\n",
+            &too_long[..super::HEAD_BYTES_MAX],
+        ] {
+            let answer = send_proxy_request(proxy.port(), bad).await;
+            assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        }
+    }
+
+    #[test]
+    fn one_forbidden_address_refuses_the_whole_host() {
+        let addresses = |all: &[&str]| -> Vec<std::net::SocketAddr> {
+            all.iter().map(|address| address.parse().unwrap()).collect()
+        };
+        let vetted = |all: &[&str]| super::Vetted::all_of(addresses(all).into_iter());
+        assert_eq!(vetted(&["1.1.1.1:443"]).unwrap().0, addresses(&["1.1.1.1:443"]));
+        let mixed = vetted(&["1.1.1.1:443", "10.0.0.1:443"]);
+        assert_eq!(mixed.unwrap_err(), super::Reject::Forbidden);
+        assert_eq!(vetted(&[]).unwrap_err(), super::Reject::BadGateway);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_refuses_does_not_stop_the_next_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap();
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = gone.local_addr().unwrap();
+        drop(gone);
+        let stream = super::Vetted(vec![closed, open]).dial().await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), open);
+        assert!(stream.nodelay().unwrap());
+        let failed = super::Vetted(vec![closed]).dial().await;
+        assert_eq!(failed.unwrap_err(), super::Reject::BadGateway);
     }
 }

@@ -5,7 +5,7 @@ pub mod credential;
 pub mod harness;
 pub mod options;
 mod process;
-pub mod proxy;
+mod proxy;
 pub mod work_dir;
 
 #[expect(

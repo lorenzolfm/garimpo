@@ -18,7 +18,7 @@ const AXE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const OUTLINE_BYTES_MAX: usize = 16_384;
 
 const SPEAK_OVER_PIPES: &str = r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#;
-const FLAGS: [&str; 15] = [
+const FLAGS: [&str; 17] = [
     "--headless=new",
     "--remote-debugging-pipe",
     "--no-first-run",
@@ -34,6 +34,8 @@ const FLAGS: [&str; 15] = [
     "--metrics-recording-only",
     "--mute-audio",
     "--password-store=basic",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 ];
 
 const BLANK: &str = "about:blank";
@@ -272,7 +274,8 @@ pub enum Error {
     Answer(&'static str),
     PageStatus(u64),
     AxeScript(std::io::Error),
-    BlockedUrl(String),
+    BlockedUrl(&'static str),
+    Proxy(std::io::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -287,7 +290,8 @@ impl std::fmt::Display for Error {
             Self::Answer(what) => write!(formatter, "the browser gave no {what}"),
             Self::AxeScript(error) => write!(formatter, "failed to read axe-core: {error}"),
             Self::PageStatus(status) => write!(formatter, "the page answered {status}"),
-            Self::BlockedUrl(reason) => write!(formatter, "blocked URL: {reason}"),
+            Self::BlockedUrl(reason) => write!(formatter, "the address can't be opened: {reason}"),
+            Self::Proxy(error) => write!(formatter, "the browser's proxy didn't start: {error}"),
         }
     }
 }
@@ -330,7 +334,6 @@ struct Session {
     _group: crate::process::Group,
     _profile: crate::work_dir::WorkDir,
     _proxy: Option<crate::proxy::EgressProxy>,
-    policy: crate::proxy::Policy,
     last_id: u64,
     tab: Option<String>,
     has_loaded: bool,
@@ -421,9 +424,8 @@ impl Session {
         Ok(())
     }
 
-    async fn visit(&mut self, url: &str) -> Result<(), Error> {
-        crate::proxy::validate_url(url, &self.policy).map_err(Error::BlockedUrl)?;
-        self.navigate(url).await
+    async fn visit(&mut self, page: crate::proxy::PageUrl<'_>) -> Result<(), Error> {
+        self.navigate(page.as_str()).await
     }
 
     async fn visit_blank(&mut self) -> Result<(), Error> {
@@ -548,16 +550,14 @@ impl Chrome {
             environment,
             work_root: work_root.into(),
             axe: None,
-            policy: crate::proxy::Policy::Strict,
+            policy: crate::proxy::Policy::default(),
         }
     }
 
+    #[cfg(feature = "testing")]
     #[must_use]
-    pub fn with_allowed_test_targets_for_tests(
-        mut self,
-        targets: Vec<std::net::SocketAddr>,
-    ) -> Self {
-        self.policy = crate::proxy::Policy::AllowTestTargets(std::sync::Arc::new(targets));
+    pub fn with_test_targets(mut self, targets: &[std::net::SocketAddr]) -> Self {
+        self.policy = crate::proxy::Policy::with_test_targets(targets);
         self
     }
 
@@ -577,7 +577,7 @@ impl Chrome {
             Network::Open => Some(
                 crate::proxy::EgressProxy::start(self.policy.clone())
                     .await
-                    .map_err(Error::NotStarted)?,
+                    .map_err(Error::Proxy)?,
             ),
             Network::Cut => None,
         };
@@ -609,7 +609,6 @@ impl Chrome {
             _group: group,
             _profile: profile,
             _proxy: proxy,
-            policy: self.policy.clone(),
             last_id: 0,
             tab: None,
             has_loaded: false,
@@ -629,14 +628,14 @@ impl Chrome {
     }
 
     async fn capture_page(&self, url: &str) -> Result<Captured, Error> {
-        crate::proxy::validate_url(url, &self.policy).map_err(Error::BlockedUrl)?;
+        let page = crate::proxy::PageUrl::parse(url, &self.policy).map_err(Error::BlockedUrl)?;
         let mut session = self.start(Network::Open).await?;
         let frame = session.open_tab().await?;
         let mut screens = Vec::with_capacity(SIZES.len());
         let mut facts = None;
         for size in &SIZES {
             session.resize(size).await?;
-            session.visit(url).await?;
+            session.visit(page).await?;
             let settled = session.evaluate(&frame, SETTLE).await?;
             let status = settled["status"].as_u64().unwrap_or(0);
             if status >= 400 {
@@ -658,7 +657,7 @@ impl Chrome {
     }
 
     async fn tour_page(&self, url: &str) -> Result<Seen, Error> {
-        crate::proxy::validate_url(url, &self.policy).map_err(Error::BlockedUrl)?;
+        let page = crate::proxy::PageUrl::parse(url, &self.policy).map_err(Error::BlockedUrl)?;
         let mut session = self.start(Network::Open).await?;
         let frame = session.open_tab().await?;
         session.call("Network.enable", serde_json::json!({})).await?;
@@ -671,7 +670,7 @@ impl Chrome {
             session.visit_blank().await?;
             session.resize(size).await?;
             session.traffic = Some(Traffic::default());
-            session.visit(url).await?;
+            session.visit(page).await?;
             let vitals = session.evaluate(&frame, VITALS).await?;
             let settled = session.evaluate(&frame, SETTLE).await?;
             let status = settled["status"].as_u64().unwrap_or(0);

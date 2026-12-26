@@ -91,8 +91,8 @@ fn findings(variant: &garimpo_analyst::proto::RenderedVariant) -> Vec<(String, b
 async fn a_page_gives_its_screens_and_its_design_system() {
     let mut chrome = Chrome::new("capture");
     assert!(chrome.chrome.check().await.unwrap().contains("Chrome"));
-    let (site, addr) = site().await;
-    chrome.chrome = chrome.chrome.clone().with_allowed_test_targets_for_tests(vec![addr]);
+    let (site, address) = site().await;
+    chrome.chrome = chrome.chrome.clone().with_test_targets(&[address]);
     let started = std::time::Instant::now();
     let captured = chrome.chrome.capture(&format!("{site}/shop#buy")).await.unwrap();
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
@@ -181,8 +181,8 @@ async fn a_visit_measures_a_page_and_lists_what_is_wrong() {
     if let Some(script) = &axe {
         chrome.chrome = chrome.chrome.clone().with_axe(std::path::Path::new(script)).unwrap();
     }
-    let (site, addr) = site().await;
-    chrome.chrome = chrome.chrome.clone().with_allowed_test_targets_for_tests(vec![addr]);
+    let (site, address) = site().await;
+    chrome.chrome = chrome.chrome.clone().with_test_targets(&[address]);
     let seen = chrome.chrome.visit(&format!("{site}/shop#buy")).await.unwrap();
     assert_eq!(sizes(&seen.screens), [(1_280, 3_000), (390, 3_000)]);
     assert!(seen.about.contains("Shop"), "{}", seen.about);
@@ -322,8 +322,7 @@ async fn capture_and_visit_block_redirects_and_subresources_to_loopback() {
     assert_eq!(internal_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let mut proxy_test = Chrome::new("ssrf-redirect-proxy");
-    proxy_test.chrome =
-        proxy_test.chrome.clone().with_allowed_test_targets_for_tests(vec![redirector_addr]);
+    proxy_test.chrome = proxy_test.chrome.clone().with_test_targets(&[redirector_addr]);
     assert!(proxy_test.chrome.capture(&entry_url).await.is_err());
     assert!(proxy_test.chrome.visit(&entry_url).await.is_err());
 
@@ -333,4 +332,48 @@ async fn capture_and_visit_block_redirects_and_subresources_to_loopback() {
     let seen = proxy_test.chrome.visit(&sub_url).await.unwrap();
     assert!(!seen.about.contains("INTERNAL-CANARY-SECRET"));
     assert_eq!(internal_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn a_page_never_reaches_the_network_around_the_proxy() {
+    let internal = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = internal.local_addr().unwrap().port();
+    let page = format!(
+        "<!doctype html><html><body><h1>Waits</h1><script>(async () => {{
+           const iceServers = [{{ urls: 'stun:127.0.0.1:{port}' }}];
+           const [one, other] = [new RTCPeerConnection({{ iceServers }}), new RTCPeerConnection()];
+           one.createDataChannel('leak');
+           await one.setLocalDescription(await one.createOffer());
+           await other.setRemoteDescription(one.localDescription);
+           await other.setLocalDescription(await other.createAnswer());
+           await one.setRemoteDescription(other.localDescription);
+           const candidate = 'candidate:1 1 udp 2113937151 127.0.0.1 {port} typ host';
+           await one.addIceCandidate({{ candidate, sdpMLineIndex: 0 }});
+           document.querySelector('h1').textContent = 'Asked';
+         }})();</script></body></html>"
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = [0; 4_096];
+            drop(stream.read(&mut asked).await);
+            let length = page.len();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {length}\r\n\
+                 connection: close\r\n\r\n{page}"
+            );
+            drop(stream.write_all(answer.as_bytes()).await);
+        }
+    });
+    let mut chrome = Chrome::new("webrtc");
+    chrome.chrome = chrome.chrome.clone().with_test_targets(&[address]);
+    let captured = chrome.chrome.capture(&format!("http://{address}/")).await.unwrap();
+    assert!(captured.outline.contains("h1: Asked"), "{}", captured.outline);
+    let soon = std::time::Duration::from_millis(200);
+    let mut packet = [0; 2_048];
+    let reached = tokio::time::timeout(soon, internal.recv_from(&mut packet)).await;
+    assert!(reached.is_err(), "{reached:?}");
 }
