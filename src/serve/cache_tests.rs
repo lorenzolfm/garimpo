@@ -3260,6 +3260,7 @@ async fn a_machine_publishes_only_what_its_key_signed_until_it_is_revoked() {
     let (status, body) = harness.cache_get(&nar).await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(zstd::stream::decode_all(body.as_slice()).unwrap(), app.as_bytes());
+    assert_nar_resumes(harness.cache_router.as_ref().unwrap(), &nar, &body).await;
     let info = "/cache/main/machines/desktop/nix-cache-info";
     let (status, body) = harness.cache_get(info).await;
     assert_eq!(status, axum::http::StatusCode::OK);

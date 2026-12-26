@@ -176,14 +176,14 @@ fn nar_response(outcome: features::nix_cache::NarDownloadOutcome) -> axum::respo
         },
         features::nix_cache::NarDownloadOutcome::NotFound => return not_found_response(),
     };
-    let (size_bytes, offset) = (opened.size_bytes, opened.offset);
-    assert!(offset < size_bytes);
-    let body = match opened.body {
-        features::nix_cache::NarBody::Empty => axum::body::Body::empty(),
-        features::nix_cache::NarBody::Stream { chunks, guard } => {
-            axum::body::Body::from_stream(NarChunkStream { chunks, _guard: guard })
+    let size_bytes = opened.size_bytes;
+    let (offset, body) = match opened.body {
+        features::nix_cache::NarBody::Empty => (0, axum::body::Body::empty()),
+        features::nix_cache::NarBody::Stream { offset, chunks, guard } => {
+            (offset, axum::body::Body::from_stream(NarChunkStream { chunks, _guard: guard }))
         },
     };
+    assert!(offset < size_bytes);
     let headers = [
         (axum::http::header::CONTENT_TYPE, CONTENT_TYPE_NAR.to_owned()),
         (axum::http::header::CACHE_CONTROL, "no-cache".to_owned()),

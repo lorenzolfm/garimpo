@@ -322,8 +322,8 @@ impl features::nix_cache::NarReader for LocalNarStore {
                     actual_bytes: metadata.len(),
                 });
             }
-            let (offset, body) = match mode {
-                features::nix_cache::NarReadMode::Head => (0, features::nix_cache::NarBody::Empty),
+            let body = match mode {
+                features::nix_cache::NarReadMode::Head => features::nix_cache::NarBody::Empty,
                 features::nix_cache::NarReadMode::Get { offset } => {
                     assert!(offset < expected_size_bytes);
                     let guard = file.into_std().await;
@@ -339,16 +339,15 @@ impl features::nix_cache::NarReader for LocalNarStore {
                     })?;
                     let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_CHUNKS);
                     tokio::spawn(stream_nar_file(file, expected_size_bytes - offset, sender));
-                    let body = features::nix_cache::NarBody::Stream {
+                    features::nix_cache::NarBody::Stream {
+                        offset,
                         chunks: receiver,
                         guard: Box::new(guard),
-                    };
-                    (offset, body)
+                    }
                 },
             };
             Ok(features::nix_cache::OpenNarOutcome::Opened(features::nix_cache::OpenedNar {
                 size_bytes: expected_size_bytes,
-                offset,
                 body,
             }))
         })
@@ -369,15 +368,15 @@ async fn send_stream_error(
 
 async fn stream_nar_file(
     mut file: tokio::fs::File,
-    expected_size_bytes: u64,
+    length_bytes: u64,
     sender: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
 ) {
-    assert!(expected_size_bytes > 0);
+    assert!(length_bytes > 0);
     let deadline = tokio::time::Instant::now() + features::nix_cache::CACHE_NAR_TRANSFER_TIMEOUT;
-    let mut remaining = expected_size_bytes;
+    let mut remaining = length_bytes;
     let mut buffer = vec![0_u8; features::nix_cache::CACHE_NAR_CHUNK_BYTES];
     while remaining > 0 {
-        assert!(remaining <= expected_size_bytes);
+        assert!(remaining <= length_bytes);
         let now = tokio::time::Instant::now();
         if now >= deadline {
             send_stream_error(

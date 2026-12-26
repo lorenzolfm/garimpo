@@ -51,6 +51,7 @@ pub enum NarReadMode {
 pub enum NarBody {
     Empty,
     Stream {
+        offset: u64,
         chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
         guard: StoreGuard,
     },
@@ -58,7 +59,6 @@ pub enum NarBody {
 
 pub struct OpenedNar {
     pub size_bytes: u64,
-    pub offset: u64,
     pub body: NarBody,
 }
 
@@ -1228,9 +1228,11 @@ pub async fn open_flake_input_for_deploy(
     match open_found_nar(reader, store_guard, Some(nar), NarReadMode::Get { offset: 0 }).await? {
         NarDownloadOutcome::Found(OpenedNar {
             size_bytes,
-            body: NarBody::Stream { chunks, guard },
-            ..
-        }) => Ok(FlakeInputOutcome::Found { nar_size, file_size: size_bytes, chunks, guard }),
+            body: NarBody::Stream { offset, chunks, guard },
+        }) => {
+            assert_eq!(offset, 0);
+            Ok(FlakeInputOutcome::Found { nar_size, file_size: size_bytes, chunks, guard })
+        },
         NarDownloadOutcome::Found(OpenedNar { body: NarBody::Empty, .. })
         | NarDownloadOutcome::RangeNotSatisfiable { .. }
         | NarDownloadOutcome::NotFound => Ok(FlakeInputOutcome::NotFound),
