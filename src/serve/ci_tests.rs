@@ -3970,6 +3970,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                     build_job_input("demote-me", "cached"),
                 ],
                 head_tree: None,
+                run_concurrency: None,
             },
             &bearer,
         ))

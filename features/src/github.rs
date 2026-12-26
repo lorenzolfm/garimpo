@@ -4278,6 +4278,7 @@ mod tests {
                     annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
                     root_flake_has_x86_64_linux_checks: None,
                     github_check_run_id: None,
+                    concurrency: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -4299,6 +4300,8 @@ mod tests {
                     lost_on_workers: None,
                     placement: None,
                     github_check_run_id: None,
+                    concurrency: None,
+                    replaced_by_run_id: None,
                     lifecycle,
                     created_at: now,
                     updated_at: now,
@@ -4683,6 +4686,7 @@ mod tests {
             annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: None,
             github_check_run_id: None,
+            concurrency: None,
             created_at: now,
             updated_at: now,
         };
@@ -4710,6 +4714,8 @@ mod tests {
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,
+            concurrency: None,
+            replaced_by_run_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -4902,6 +4908,8 @@ mod tests {
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,
+            concurrency: None,
+            replaced_by_run_id: None,
             created_at: now,
             updated_at: now,
         };

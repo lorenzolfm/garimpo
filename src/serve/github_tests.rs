@@ -6064,6 +6064,7 @@ async fn report_steps(
         lease_id: eval.lease_id,
         jobs,
         head_tree: Some(head_tree.to_owned()),
+        run_concurrency: None,
     };
     let reported = worker.report_eval_jobs(bearer_request(request, bearer)).await.unwrap();
     succeed_leased_job(worker, bearer, &eval).await;
@@ -6183,6 +6184,7 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
             check("boot", serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
         ],
         head_tree: None,
+        run_concurrency: None,
     };
     let refused = worker.report_eval_jobs(bearer_request(report.clone(), &bearer)).await;
     assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
@@ -7004,6 +7006,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                     },
                 ],
                 head_tree: None,
+                run_concurrency: None,
             },
             &bearer,
         ))

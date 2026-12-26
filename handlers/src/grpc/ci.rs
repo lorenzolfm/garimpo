@@ -763,7 +763,8 @@ fn parse_new_jobs(
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
-                "invalid jobs.spec_json step policy, skip_reason, skip_if_newer_ready or prepare",
+                "invalid jobs.spec_json step policy, skip_reason, concurrency, \
+                 skip_if_newer_ready or prepare",
             ));
         }
         parsed.push(job);
@@ -1615,6 +1616,12 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         inputs: run.trigger.inputs().map_or_default(|inputs| {
             inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
         }),
+        concurrency_group: run.concurrency.as_ref().map(|policy| policy.group.clone()),
+        concurrency_limit: run.concurrency.as_ref().map(|policy| {
+            u32::try_from(*policy.limit)
+                .unwrap_or_else(|_| unreachable!("PositiveSmallint fits in u32"))
+        }),
+        cancel_in_progress: run.concurrency.as_ref().map(|policy| policy.cancel_in_progress),
     }
 }
 
@@ -1886,12 +1893,12 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         lease_id,
         lease_expires_at: expires_at,
         github_check_run_id: job.github_check_run_id.map(|id| *id),
-        replaced_by_run_id: match job.lifecycle {
+        replaced_by_run_id: match &job.lifecycle {
             database::queries::ci_runs::JobLifecycle::Skipped {
-                reason: database::queries::ci_runs::SkipReason::Replaced(id),
+                reason: database::queries::ci_runs::SkipReason::Replaced(run_id),
                 ..
-            } => Some(*id),
-            _ => None,
+            } => Some(**run_id),
+            _ => job.replaced_by_run_id.map(|id| *id),
         },
         reused_from_run_id: match job.lifecycle {
             database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
@@ -1911,6 +1918,12 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         measured_size: None,
         expected_size: None,
         network_failure: job.failed_on_the_network(),
+        concurrency_group: job.concurrency.as_ref().map(|policy| policy.group.clone()),
+        concurrency_limit: job.concurrency.as_ref().map(|policy| {
+            u32::try_from(*policy.limit)
+                .unwrap_or_else(|_| unreachable!("PositiveSmallint fits in u32"))
+        }),
+        cancel_in_progress: job.concurrency.as_ref().map(|policy| policy.cancel_in_progress),
         failure_cause: proto_failure_cause(job.failure_cause).into(),
         failure_line: job.failure_line.as_deref().map(str::to_owned),
         earlier_attempts: Vec::new(),
@@ -2819,13 +2832,31 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     |error| tonic::Status::invalid_argument(format!("head_tree: {error}")),
                 )?;
             let new_jobs = parse_new_jobs(request.jobs)?;
-            match features::ci_runs::report_eval_jobs(
+            let run_concurrency = match request.run_concurrency {
+                Some(raw) => {
+                    let limit = i16::try_from(raw.limit).map_err(|_| {
+                        tonic::Status::invalid_argument("run_concurrency.limit out of range")
+                    })?;
+                    let policy = database::queries::ci_runs::ConcurrencyPolicy::try_new(
+                        raw.group,
+                        limit,
+                        raw.cancel_in_progress,
+                    )
+                    .map_err(|reason| {
+                        tonic::Status::invalid_argument(format!("run_concurrency: {reason}"))
+                    })?;
+                    Some(policy)
+                },
+                None => None,
+            };
+            match features::ci_runs::report_eval_jobs_with_concurrency(
                 &self.state.database,
                 worker.id,
                 eval_job_id,
                 lease_id,
                 head_tree.as_ref(),
                 &new_jobs,
+                run_concurrency,
             )
             .await
             .map_err(|error| crate::grpc::retried_database_status(&error))?
@@ -6818,6 +6849,7 @@ mod tests {
             annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: Some(true),
             github_check_run_id: None,
+            concurrency: None,
             created_at: now,
             updated_at: now,
         }
@@ -6956,6 +6988,8 @@ mod tests {
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,
+            concurrency: None,
+            replaced_by_run_id: None,
             created_at: now,
             updated_at: finished_at,
         };
@@ -7037,6 +7071,8 @@ mod tests {
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,
+            concurrency: None,
+            replaced_by_run_id: None,
             created_at: now,
             updated_at: now,
         }

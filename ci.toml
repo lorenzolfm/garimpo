@@ -170,7 +170,7 @@ command = [
 
 [[steps]]
 name = "deploy"
-env.GARIMPO_SKIP_IF_NEWER_READY = "true"
+concurrency = { group = "prod-deploy", limit = 1, cancel_in_progress = false }
 env.GARIMPO_PREPARE = "bash scripts/evaluate-first.sh build .#deploy"
 when.event = ["push"]
 when.branch = ["main"]
@@ -236,6 +236,7 @@ command = ["bash", "scripts/evaluate-first.sh", "run", ".#deploy"]
 
 [[steps]]
 name = "publish-batch-images"
+concurrency = { group = "prod-deploy", limit = 1, cancel_in_progress = false }
 when.event = ["schedule", "workflow_dispatch"]
 when.branch = ["main"]
 arch = "x86_64-linux"

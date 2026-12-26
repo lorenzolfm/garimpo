@@ -65,6 +65,9 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         superseded_by_run_id: None,
         public_id: None,
         inputs: std::collections::HashMap::new(),
+        concurrency_group: None,
+        concurrency_limit: None,
+        cancel_in_progress: None,
     }
 }
 
@@ -110,6 +113,9 @@ fn sample_job(
         retry_at: None,
         lost_on_workers: Vec::new(),
         lost_lease_terminal: false,
+        concurrency_group: None,
+        concurrency_limit: None,
+        cancel_in_progress: None,
     }
 }
 

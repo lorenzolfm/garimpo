@@ -1930,6 +1930,9 @@ diesel::table! {
         avoid_worker_until -> Nullable<Timestamptz>,
         reuse_key -> Nullable<Sha256>,
         reused_from_run_id -> Nullable<Int8>,
+        concurrency_group -> Nullable<Text>,
+        concurrency_limit -> Nullable<PositiveSmallint>,
+        cancel_in_progress -> Nullable<Bool>,
     }
 }
 
@@ -2522,6 +2525,7 @@ diesel::table! {
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::NonEmptyText;
     use super::sql_types::GitTree;
+    use super::sql_types::PositiveSmallint;
 
     runs (id) {
         id -> Int8,
@@ -2557,6 +2561,9 @@ diesel::table! {
         ci_schedule_cron -> Nullable<NonEmptyText>,
         annotations_version -> NonNegativeBigint,
         head_tree -> Nullable<GitTree>,
+        concurrency_group -> Nullable<Text>,
+        concurrency_limit -> Nullable<PositiveSmallint>,
+        cancel_in_progress -> Nullable<Bool>,
     }
 }
 

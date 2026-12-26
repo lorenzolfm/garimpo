@@ -454,6 +454,9 @@ message Run {
   RunPriorityReason priority_reason = 25;
   optional RunCiSchedule ci_schedule = 26;
   int64 annotations_version = 27;
+  optional string concurrency_group = 28;
+  optional uint32 concurrency_limit = 29;
+  optional bool cancel_in_progress = 30;
 }
 
 message RunCiSchedule {
@@ -497,6 +500,9 @@ message Job {
   repeated string lost_on_workers = 33;
   bool lost_lease_terminal = 34;
   optional int64 reused_from_run_id = 35;
+  optional string concurrency_group = 36;
+  optional uint32 concurrency_limit = 37;
+  optional bool cancel_in_progress = 38;
 }
 
 message JobEarlierAttempt {

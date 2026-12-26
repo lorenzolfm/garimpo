@@ -3331,6 +3331,7 @@ fn merge_labels(base: &[String], extra: &[crate::config::Label]) -> Result<Vec<S
 
 struct PlannedEvalJobs {
     jobs: Vec<crate::proto::NewJobInput>,
+    run_concurrency: Option<crate::proto::ConcurrencyConfigInput>,
     nix_count: usize,
     step_count: usize,
     skipped_steps: Vec<String>,
@@ -3351,6 +3352,21 @@ fn plan_eval_jobs(
     let mut planned = Vec::with_capacity(discovered.len() + config.steps.len());
     let mut seen_names = std::collections::BTreeSet::new();
     seen_names.insert(eval_job.name.clone());
+
+    let run_concurrency = match &config.concurrency {
+        Some(concurrency) => {
+            let group = concurrency
+                .group
+                .resolve("ci.toml", run_context)
+                .map_err(|error| format!("invalid ci.toml concurrency: {error}"))?;
+            Some(crate::proto::ConcurrencyConfigInput {
+                group,
+                limit: u32::from(concurrency.limit.get()),
+                cancel_in_progress: concurrency.cancel_in_progress,
+            })
+        },
+        None => None,
+    };
 
     let mut skipped_check_count = 0_usize;
     for nix_job in discovered {
@@ -3503,10 +3519,26 @@ fn plan_eval_jobs(
         if step.allow_failure {
             spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
         }
+        if let Some(concurrency) = &step.concurrency {
+            let group = concurrency
+                .group
+                .resolve(&format!("step {step_name:?}"), run_context)
+                .map_err(|error| format!("invalid ci.toml step concurrency: {error}"))?;
+            spec.insert(
+                "concurrency".to_owned(),
+                serde_json::json!({
+                    "group": group,
+                    "limit": concurrency.limit.get(),
+                    "cancel_in_progress": concurrency.cancel_in_progress,
+                }),
+            );
+        }
         if !step.secrets.is_empty() {
-            if step.env.iter().any(|(key, value)| {
-                key.as_str() == "GARIMPO_SKIP_IF_NEWER_READY" && value == "true"
-            }) {
+            if step.concurrency.is_none()
+                && step.env.iter().any(|(key, value)| {
+                    key.as_str() == "GARIMPO_SKIP_IF_NEWER_READY" && value == "true"
+                })
+            {
                 spec.insert("skip_if_newer_ready".to_owned(), serde_json::Value::Bool(true));
             }
             if step.prepare.is_some() {
@@ -3550,6 +3582,7 @@ fn plan_eval_jobs(
 
     Ok(PlannedEvalJobs {
         jobs: planned,
+        run_concurrency,
         nix_count: discovered.len() - skipped_check_count,
         step_count,
         skipped_steps: skipped_list,
@@ -3563,12 +3596,19 @@ async fn report_eval_jobs_with_retry(
     lease_id: i64,
     head_tree: Option<String>,
     jobs: Vec<crate::proto::NewJobInput>,
+    run_concurrency: Option<crate::proto::ConcurrencyConfigInput>,
     stopper: &mut crate::process::Stopper,
 ) -> Result<Vec<crate::proto::Job>, Ending> {
     assert!(eval_job_id > 0);
     assert!(lease_id > 0);
     assert_ne!(jobs.len(), 0);
-    let payload = crate::proto::ReportEvalJobsRequest { eval_job_id, lease_id, jobs, head_tree };
+    let payload = crate::proto::ReportEvalJobsRequest {
+        eval_job_id,
+        lease_id,
+        jobs,
+        head_tree,
+        run_concurrency,
+    };
     let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
         let mut request = tonic::Request::new(payload.clone());
@@ -4243,6 +4283,7 @@ async fn execute_nix_eval(
             lease_id,
             head_tree,
             planned.jobs,
+            planned.run_concurrency,
             stopper,
         )
         .await
@@ -9209,6 +9250,9 @@ mod tests {
                 network_failure: false,
                 measured_size: None,
                 expected_size: None,
+                concurrency_group: None,
+                concurrency_limit: None,
+                cancel_in_progress: None,
                 summary_markdown: None,
                 created_at: None,
                 started_at: None,
@@ -9223,6 +9267,9 @@ mod tests {
                 pr_sender_is_bot: None,
                 pr_prior_human_push: None,
                 activity: None,
+                concurrency_group: None,
+                concurrency_limit: None,
+                cancel_in_progress: None,
                 priority: i32::from(crate::proto::RunPriority::High),
                 priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
                 id: run_id,
@@ -10470,6 +10517,9 @@ command = "touch {dir}/late-started"
             pr_sender_is_bot: None,
             pr_prior_human_push: None,
             activity: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             priority: i32::from(crate::proto::RunPriority::High),
             priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
@@ -10505,6 +10555,9 @@ command = "touch {dir}/late-started"
             network_failure: false,
             measured_size: None,
             expected_size: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -10641,6 +10694,9 @@ command = "touch {dir}/late-started"
             network_failure: false,
             measured_size: None,
             expected_size: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -10799,6 +10855,70 @@ when.paths = ["docs/**"]
             ]
         );
         assert_eq!(paths_planned.jobs[1].depends_on, Vec::<String>::new());
+
+        let conc_cfg = crate::config::CiConfig::parse_toml(
+            r#"
+[concurrency]
+group = "ci-{branch}-{event}"
+limit = 2
+cancel_in_progress = true
+
+[[steps]]
+name = "no-secrets-deploy"
+command = "true"
+concurrency = { group = "prod-deploy", limit = 1 }
+
+[[steps]]
+name = "secrets-deploy"
+command = "true"
+secrets = ["DEPLOY_TOKEN"]
+env = { GARIMPO_SKIP_IF_NEWER_READY = "1" }
+concurrency = { group = "prod-deploy", limit = 1, cancel_in_progress = false }
+"#,
+        )
+        .unwrap();
+        let conc_planned = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &conc_cfg,
+            &pr_ctx,
+            &crate::changed_files::ChangedFiles::Unknown,
+            &crate::check_conditions::Skips::new(),
+            crate::reuse_key::Context { base_sha: None, publishes_builds: false },
+        )
+        .unwrap();
+        let run_conc = conc_planned.run_concurrency.as_ref().unwrap();
+        assert_eq!(run_conc.group, "ci-refs/pull/74/head-pull_request");
+        assert_eq!(run_conc.limit, 2);
+        assert!(run_conc.cancel_in_progress);
+
+        let no_secrets =
+            conc_planned.jobs.iter().find(|job| job.name == "no-secrets-deploy").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&no_secrets.spec_json).unwrap(),
+            serde_json::json!({
+                "ci_toml_step": "no-secrets-deploy",
+                "concurrency": {
+                    "group": "prod-deploy",
+                    "limit": 1,
+                    "cancel_in_progress": false,
+                }
+            })
+        );
+        let with_secrets =
+            conc_planned.jobs.iter().find(|job| job.name == "secrets-deploy").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&with_secrets.spec_json).unwrap(),
+            serde_json::json!({
+                "ci_toml_step": "secrets-deploy",
+                "secrets": ["DEPLOY_TOKEN"],
+                "concurrency": {
+                    "group": "prod-deploy",
+                    "limit": 1,
+                    "cancel_in_progress": false,
+                }
+            })
+        );
 
         let gated_cfg = crate::config::CiConfig::parse_toml(
             r#"
@@ -11022,6 +11142,9 @@ needs = ["fmtRust"]
             pr_sender_is_bot: None,
             pr_prior_human_push: None,
             activity: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             priority: i32::from(crate::proto::RunPriority::High),
             priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
@@ -11057,6 +11180,9 @@ needs = ["fmtRust"]
             network_failure: false,
             measured_size: None,
             expected_size: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11250,6 +11376,9 @@ command = \"true\"
             pr_sender_is_bot: None,
             pr_prior_human_push: None,
             activity: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             priority: i32::from(crate::proto::RunPriority::High),
             priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
@@ -11339,6 +11468,9 @@ command = \"true\"
             network_failure: false,
             measured_size: None,
             expected_size: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11909,6 +12041,9 @@ command = \"true\"
             pr_sender_is_bot: None,
             pr_prior_human_push: None,
             activity: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             priority: i32::from(crate::proto::RunPriority::High),
             priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
@@ -11944,6 +12079,9 @@ command = \"true\"
             network_failure: false,
             measured_size: None,
             expected_size: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -13226,6 +13364,9 @@ command = \"true\"
             network_failure: false,
             measured_size: None,
             expected_size: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -13406,6 +13547,9 @@ command = "echo publish"
             pr_sender_is_bot: None,
             pr_prior_human_push: None,
             activity: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             priority: i32::from(crate::proto::RunPriority::High),
             priority_reason: i32::from(crate::proto::RunPriorityReason::Push),
             root_flake_has_x86_64_linux_checks: None,
@@ -13442,6 +13586,9 @@ command = "echo publish"
             network_failure: false,
             measured_size: None,
             expected_size: None,
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -13550,6 +13697,9 @@ command = "echo publish"
             root_flake_has_x86_64_linux_checks: None,
             public_id: Some("run-public-42".to_owned()),
             inputs: std::collections::HashMap::new(),
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
         };
         let mut job = crate::proto::Job {
             earlier_attempts: Vec::new(),
@@ -13587,6 +13737,9 @@ command = "echo publish"
             finished_at: None,
             updated_at: None,
             public_id: Some("job-public-99".to_owned()),
+            concurrency_group: None,
+            concurrency_limit: None,
+            cancel_in_progress: None,
         };
 
         let run_context = crate::job::run_context_from_proto(&run).unwrap();
@@ -13922,6 +14075,9 @@ image = "alpine:3.21"
                 root_flake_has_x86_64_linux_checks: None,
                 public_id: None,
                 inputs: std::collections::HashMap::new(),
+                concurrency_group: None,
+                concurrency_limit: None,
+                cancel_in_progress: None,
             };
             let job = crate::proto::Job {
                 earlier_attempts: Vec::new(),
@@ -13959,6 +14115,9 @@ image = "alpine:3.21"
                 finished_at: None,
                 updated_at: None,
                 public_id: None,
+                concurrency_group: None,
+                concurrency_limit: None,
+                cancel_in_progress: None,
             };
             let assignment = crate::proto::LeasedJobAssignment {
                 expected_size: None,
@@ -14157,6 +14316,9 @@ image = "alpine:3.21"
                 pr_sender_is_bot: Some(true),
                 pr_prior_human_push: None,
                 activity: None,
+                concurrency_group: None,
+                concurrency_limit: None,
+                cancel_in_progress: None,
                 priority: i32::from(crate::proto::RunPriority::Low),
                 priority_reason: i32::from(crate::proto::RunPriorityReason::BotSender),
                 root_flake_has_x86_64_linux_checks: None,
@@ -14192,6 +14354,9 @@ image = "alpine:3.21"
                 network_failure: false,
                 measured_size: None,
                 expected_size: None,
+                concurrency_group: None,
+                concurrency_limit: None,
+                cancel_in_progress: None,
                 summary_markdown: None,
                 exit_code: None,
                 created_at: None,
