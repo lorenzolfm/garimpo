@@ -19,6 +19,8 @@ pub const WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN: i32 = 256;
 pub const WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT: i32 = 2_048;
 pub const WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX: i32 = WORKER_HEADROOM_MEMORY_MIB_MAX;
 pub const WORKER_BUDGET_RESERVATION_AFTER_SKIPS: i16 = 4;
+pub const NIX_DAEMON_MEMORY_LIMIT_MIB_MIN: i32 = 512;
+pub const NIX_DAEMON_MEMORY_LIMIT_MIB_MAX: i32 = WORKER_HEADROOM_MEMORY_MIB_MAX;
 pub const DISK_CLEAR_HEADROOM_MIB: i64 = 5 * 1024;
 pub const WORKER_DISK_GATE_ALERT_AFTER_DEFAULT: std::time::Duration =
     std::time::Duration::from_mins(15);
@@ -37,6 +39,8 @@ const _: () = assert!(WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN > 0);
 const _: () = assert!(WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN <= WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT);
 const _: () = assert!(WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT <= WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX);
 const _: () = assert!(WORKER_BUDGET_RESERVATION_AFTER_SKIPS > 0);
+const _: () = assert!(NIX_DAEMON_MEMORY_LIMIT_MIB_MIN / 2 >= WORKER_BUDGET_MEMORY_MIB_MIN);
+const _: () = assert!(NIX_DAEMON_MEMORY_LIMIT_MIB_MIN < NIX_DAEMON_MEMORY_LIMIT_MIB_MAX);
 const _: () = assert!(DISK_CLEAR_HEADROOM_MIB > 0);
 const _: () = assert!(!WORKER_DISK_GATE_ALERT_AFTER_DEFAULT.is_zero());
 
@@ -138,6 +142,90 @@ impl WorkerBudgetLimit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NixDaemonMemory {
+    limit_mib: std::num::NonZeroU32,
+    room_mib: std::num::NonZeroU32,
+}
+
+impl NixDaemonMemory {
+    pub fn from_columns(
+        worker_id: crate::types::WorkerId,
+        limit_mib: Option<crate::types::PositiveInteger>,
+        room_mib: Option<crate::types::PositiveInteger>,
+    ) -> Result<Option<Self>, crate::Error> {
+        let raw = |value: crate::types::PositiveInteger| {
+            u32::try_from(*value)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .unwrap_or_else(|| unreachable!("PositiveInteger is positive"))
+        };
+        match (limit_mib, room_mib) {
+            (None, None) => Ok(None),
+            (Some(limit), Some(room))
+                if (NIX_DAEMON_MEMORY_LIMIT_MIB_MIN..=NIX_DAEMON_MEMORY_LIMIT_MIB_MAX)
+                    .contains(&*limit)
+                    && *room >= WORKER_BUDGET_MEMORY_MIB_MIN
+                    && *room < *limit =>
+            {
+                Ok(Some(Self { limit_mib: raw(limit), room_mib: raw(room) }))
+            },
+            (limit, room) => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!(
+                    "worker {} has a Nix daemon memory limit of {limit:?} with a room of {room:?}",
+                    *worker_id,
+                )
+                .into(),
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn limit_mib(self) -> u32 {
+        self.limit_mib.get()
+    }
+
+    #[must_use]
+    pub const fn room_mib(self) -> u32 {
+        self.room_mib.get()
+    }
+
+    #[must_use]
+    pub fn default_slot_memory_mib(self, fixed_slots: crate::types::ci::MaxConcurrency) -> u32 {
+        let slots = u16::try_from(fixed_slots.get())
+            .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
+        worker_default_slot_share(self.room_mib(), slots)
+            .min(crate::queries::job_resources::DEFAULT_EXPECTED_MEMORY_MIB)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NixDaemonMemoryLimit(crate::types::PositiveInteger);
+
+impl NixDaemonMemoryLimit {
+    pub fn try_from_mib(raw: u32) -> Result<Self, crate::types::ci::InvalidValue> {
+        i32::try_from(raw)
+            .ok()
+            .filter(|limit| {
+                (NIX_DAEMON_MEMORY_LIMIT_MIB_MIN..=NIX_DAEMON_MEMORY_LIMIT_MIB_MAX).contains(limit)
+            })
+            .and_then(|limit| crate::types::PositiveInteger::try_from(limit).ok())
+            .map(Self)
+            .ok_or_else(|| {
+                crate::types::ci::InvalidValue::new(
+                    "Nix daemon memory limit_mib must be in 512..=16777216",
+                )
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NixDaemonMemoryReport {
+    Unlimited,
+    Unreadable,
+    Limited(NixDaemonMemoryLimit),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerBudget {
     cores_millicores: crate::types::PositiveInteger,
     memory_mib: crate::types::PositiveInteger,
@@ -225,6 +313,24 @@ impl WorkerBudget {
             },
             _ => Err(corrupt("budget fields must all be present or all NULL")),
         }
+    }
+
+    #[must_use]
+    pub fn within_nix_daemon(self, daemon: Option<NixDaemonMemory>) -> Self {
+        let Some(daemon) = daemon else {
+            return self;
+        };
+        let above_floor = daemon.limit_mib().saturating_sub(self.memory_floor_mib_u32());
+        let memory_mib = i32::try_from(daemon.room_mib().min(above_floor))
+            .unwrap_or_else(|_| unreachable!("a daemon's room is below its limit, which fits i32"))
+            .max(WORKER_BUDGET_MEMORY_MIB_MIN)
+            .min(*self.memory_mib);
+        let memory_mib = crate::types::PositiveInteger::try_from(memory_mib)
+            .unwrap_or_else(|_| unreachable!("a budget's memory is at least the minimum"));
+        let within = Self { memory_mib, ..self };
+        assert!(within.memory_mib_u32() <= daemon.room_mib());
+        assert!(within.memory_mib_u32() <= self.memory_mib_u32());
+        within
     }
 
     #[must_use]
@@ -790,7 +896,7 @@ pub struct Worker {
     pub name: crate::types::WorkerName,
     pub lifecycle: WorkerLifecycle,
     pub target: crate::types::ci::WorkerTarget,
-    pub hardware: WorkerHardware,
+    pub hardware: Box<WorkerHardware>,
     pub headroom: Option<Box<StoredWorkerHeadroom>>,
     pub capabilities: crate::types::ci::WorkerCapabilities,
     pub labels: crate::types::ci::Labels,
@@ -800,6 +906,7 @@ pub struct Worker {
     pub supports_budget_leasing: bool,
     pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
     pub budget_limit: Option<WorkerBudgetLimit>,
+    pub nix_daemon_memory: Option<NixDaemonMemory>,
     pub fallback: bool,
     pub code_rule: Box<crate::types::ci::CodeRule>,
     pub created_at: time::OffsetDateTime,
@@ -861,6 +968,8 @@ struct WorkerRow {
     owner_budget: Option<crate::types::WorkerOwnerBudget>,
     budget_limit_cores_millicores: Option<crate::types::PositiveInteger>,
     budget_limit_memory_mib: Option<crate::types::PositiveInteger>,
+    nix_daemon_memory_limit_mib: Option<crate::types::PositiveInteger>,
+    nix_daemon_memory_room_mib: Option<crate::types::PositiveInteger>,
 }
 
 impl Worker {
@@ -914,6 +1023,8 @@ impl Worker {
             owner_budget,
             budget_limit_cores_millicores,
             budget_limit_memory_mib,
+            nix_daemon_memory_limit_mib,
+            nix_daemon_memory_room_mib,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -1068,7 +1179,7 @@ impl Worker {
             name,
             lifecycle,
             target,
-            hardware: WorkerHardware { cpu_cores, memory_mib, disk_free_mib },
+            hardware: Box::new(WorkerHardware { cpu_cores, memory_mib, disk_free_mib }),
             headroom,
             capabilities,
             labels,
@@ -1078,6 +1189,11 @@ impl Worker {
             supports_budget_leasing: supports_budget_leasing.is_some(),
             owner_budget,
             budget_limit,
+            nix_daemon_memory: NixDaemonMemory::from_columns(
+                id,
+                nix_daemon_memory_limit_mib,
+                nix_daemon_memory_room_mib,
+            )?,
             fallback: fallback.is_some(),
             code_rule: Box::new(code_rule),
             created_at,
@@ -1383,6 +1499,7 @@ struct WorkerHeartbeatRow {
     budget_reserved_skips: Option<crate::types::PositiveSmallint>,
     build: Option<crate::types::WorkerBuild>,
     build_since: Option<time::OffsetDateTime>,
+    nix_daemon_memory_limit_mib: Option<crate::types::PositiveInteger>,
 }
 
 #[cfg(feature = "testing")]
@@ -1404,6 +1521,7 @@ pub async fn heartbeat(
         None,
         None,
         WorkerBudgetReport::Unsupported,
+        NixDaemonMemoryReport::Unlimited,
         None,
     )
     .await
@@ -1434,6 +1552,7 @@ pub async fn heartbeat_with_gate(
         gate,
         headroom,
         WorkerBudgetReport::Unsupported,
+        NixDaemonMemoryReport::Unlimited,
         None,
     )
     .await
@@ -1453,6 +1572,7 @@ pub async fn heartbeat_with_gate_and_budget(
     gate: Option<&WorkerGateReport>,
     headroom: Option<&WorkerHeadroom>,
     budget_report: WorkerBudgetReport,
+    nix_daemon_memory: NixDaemonMemoryReport,
     build: Option<&crate::types::WorkerBuild>,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
@@ -1550,6 +1670,11 @@ pub async fn heartbeat_with_gate_and_budget(
         (Some(reported), Some(since)) if current.build.as_ref() == Some(reported) => Some(since),
         (Some(_), _) => Some(now.get()),
     };
+    let next_nix_daemon_limit = match nix_daemon_memory {
+        NixDaemonMemoryReport::Unlimited => None,
+        NixDaemonMemoryReport::Unreadable => current.nix_daemon_memory_limit_mib,
+        NixDaemonMemoryReport::Limited(NixDaemonMemoryLimit(limit)) => Some(limit),
+    };
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
@@ -1602,6 +1727,7 @@ pub async fn heartbeat_with_gate_and_budget(
             .eq(next_limit.map(|limit| limit.cores_millicores)),
         crate::schema::workers::budget_limit_memory_mib
             .eq(next_limit.map(|limit| limit.memory_mib)),
+        crate::schema::workers::nix_daemon_memory_limit_mib.eq(next_nix_daemon_limit),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
@@ -2061,6 +2187,8 @@ pub async fn revoke_worker_detailed(
             .eq(None::<crate::types::NonNegativeBigint>),
         crate::schema::workers::headroom_owner_active.eq(None::<bool>),
         crate::schema::workers::headroom_reported_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::nix_daemon_memory_limit_mib
+            .eq(None::<crate::types::PositiveInteger>),
         crate::schema::workers::budget_leasing_enabled.eq(None::<crate::types::Tautology>),
         crate::schema::workers::budget_reserved_job_id.eq(None::<crate::types::JobId>),
         crate::schema::workers::budget_reserved_skips.eq(None::<crate::types::PositiveSmallint>),
