@@ -104,6 +104,29 @@ impl Item {
     }
 }
 
+#[test]
+fn the_answers_of_the_stub_name_what_to_change() {
+    for solution in explanation(3)["solutions"].as_array().unwrap() {
+        let title = solution["title"].as_str().unwrap();
+        assert!(!sentinel::solution::vague::says_nothing(title), "{title}");
+    }
+}
+
+pub(super) fn solution(title: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": title,
+        "summary": "The pool runs out. This gives it room.",
+        "impact": "high",
+        "scope": "low",
+        "risk": "medium",
+        "where_to_look": "The pool settings.",
+        "what_to_change": "Raise the maximum.",
+        "how_to_know_it_worked": "The alert stops firing after the deploy.",
+        "what_not_to_touch": "The alert.",
+        "evidence": ["e1"],
+    })
+}
+
 fn explanation(solutions: usize) -> serde_json::Value {
     let given = [sentinel::solution::Source {
         id: "e1".to_owned(),
@@ -112,22 +135,7 @@ fn explanation(solutions: usize) -> serde_json::Value {
         detail: None,
         url: None,
     }];
-    let solutions: Vec<_> = (1..=solutions)
-        .map(|way| {
-            serde_json::json!({
-                "title": format!("Way {way}"),
-                "summary": "The pool runs out. This gives it room.",
-                "impact": "high",
-                "scope": "low",
-                "risk": "medium",
-                "where_to_look": "The pool settings.",
-                "what_to_change": "Raise the maximum.",
-                "how_to_know_it_worked": "The alert stops firing after the deploy.",
-                "what_not_to_touch": "The alert.",
-                "evidence": ["e1"],
-            })
-        })
-        .collect();
+    let solutions: Vec<_> = (1..=solutions).map(|way| solution(&format!("Way {way}"))).collect();
     let answer = serde_json::json!({
         "claims": [{ "text": "The model says that the pool is empty.", "evidence": ["e1"] }],
         "suspected_component": "The payroll pool",
@@ -160,7 +168,7 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
         last_seen = '2026-12-01 10:05+00'";
     item.harness.sql().await.execute(quiet_since, &[]).await.unwrap();
     let shown = item.get().await;
-    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Runbook);
+    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Evidence);
     let [solution] = &shown.solutions[..] else { panic!("{:?}", shown.solutions) };
     let (title, body) = text(solution);
     assert!(title.contains("payroll"), "{title}");
@@ -180,12 +188,9 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
         let unrated = crate::proto::SuggestionLevel::Unspecified;
         assert_eq!(tag.as_ref().unwrap().level(), unrated, "it isn't a recommendation");
     }
-    assert!(shown.no_recommendation.starts_with("garimpo can't recommend a fix"), "{shown:?}");
-    assert_eq!(
-        shown.what_is_wrong,
-        "The alert “Pool empty” is firing. Its text says: PoolEmpty on payroll."
-    );
-    assert_ne!(shown.why_it_matters, "");
+    assert!(shown.no_recommendation.starts_with("garimpo has no fix for this one. "), "{shown:?}");
+    assert_eq!(shown.what_is_wrong, "The alert “Pool empty” is firing.");
+    assert_eq!(shown.why_it_matters, "PoolEmpty on payroll.");
     let ready = ready(shown.start);
     assert_eq!(
         (ready.verb(), ready.repository.as_str()),
@@ -214,7 +219,7 @@ async fn a_finding_shows_one_two_or_three_solutions_and_drops_text_for_another_a
         let (_, body) = text(&shown.solutions[0]);
         assert!(body.contains("Raise the maximum."), "{body}");
         assert!(body.contains("The model says"), "{body}");
-        assert!(body.contains("`PoolEmpty` has been firing"), "{body}");
+        assert!(body.contains("The alert “Pool empty” has been firing"), "{body}");
     }
     for stored in [
         serde_json::json!({ "audience": "public", "explanation": explanation(2) }),
@@ -222,7 +227,7 @@ async fn a_finding_shows_one_two_or_three_solutions_and_drops_text_for_another_a
     ] {
         item.store(stored).await;
         let shown = item.get().await;
-        assert_eq!(shown.origin(), crate::proto::InboxOrigin::Runbook);
+        assert_eq!(shown.origin(), crate::proto::InboxOrigin::Evidence);
         assert_eq!(shown.solutions.len(), 1, "it never shows an empty tab");
     }
     item.harness.stop().await;
@@ -233,7 +238,7 @@ async fn a_public_repository_gets_no_details_and_no_model_text_in_a_prompt() {
     let item = Item::start(PUBLIC, "PoolEmpty").await;
     item.explain("private", 3).await;
     let shown = item.get().await;
-    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Runbook);
+    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Evidence);
     let [solution] = &shown.solutions[..] else { panic!("{:?}", shown.solutions) };
     let (title, body) = text(solution);
     for leaked in ["payroll", "PoolEmpty", "The model says", "Raise the maximum"] {

@@ -278,10 +278,11 @@ fn one_probe_on_three_subjects_in_a_quarter_of_an_hour_is_one_cause() {
         seen(3, "container-restarts", "db", 15),
         seen(4, "container-restarts", "cron", 5),
     ];
-    let title = "4 services restarting: web, cron, api and db".to_owned();
-    assert_eq!(clusters(&restarts), [(title, vec![1, 3, 0, 2], 0)]);
+    let title = "4 programs restarted at the same time: web, cron, api and db".to_owned();
+    let together = [(title, vec![1, 3, 0, 2], 0)];
+    assert_eq!(clusters(&restarts), together);
     let ended = restarts.map(Seen::ended);
-    assert_eq!(clusters(&ended), Vec::new(), "problems that ended share no cause");
+    assert_eq!(clusters(&ended), together, "they still began together");
     let errors = [
         seen(1, "error-rate", "api", 0),
         seen(2, "error-rate", "web", 0),
@@ -289,6 +290,8 @@ fn one_probe_on_three_subjects_in_a_quarter_of_an_hour_is_one_cause() {
     ];
     let title = "3 services past the limit of “error rate”: api, web and db".to_owned();
     assert_eq!(clusters(&errors), [(title, vec![0, 1, 2], 0)]);
+    let ended = errors.map(Seen::ended);
+    assert_eq!(clusters(&ended), Vec::new(), "problems that ended share no cause");
 }
 
 #[test]
@@ -353,7 +356,7 @@ fn a_finding_joins_one_row_and_rows_dont_chain() {
         seen(3, "restarts", "c", 20),
         seen(4, "restarts", "d", 25),
     ]);
-    let title = "3 services restarting: b, c and d".to_owned();
+    let title = "3 programs restarted at the same time: b, c and d".to_owned();
     assert_eq!(late, [(title, vec![1, 2, 3], 14)]);
 }
 
@@ -392,8 +395,8 @@ fn a_problem_that_repeats_on_one_subject_is_one_item() {
     let twice = [
         seen(1, "restarts", "api", 0).ended(),
         seen(2, "crash-loop", "api", 700),
-        seen(3, "restarts", "web", 0),
-        seen(4, "restarts", "api", 0).with("namespace", "staging"),
+        seen(3, "restarts", "web", 100),
+        seen(4, "restarts", "api", 200).with("namespace", "staging"),
         seen(5, "cpu", "api", 0),
         seen(6, "cpu", "api", 0),
     ];

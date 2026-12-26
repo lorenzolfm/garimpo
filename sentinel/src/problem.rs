@@ -168,10 +168,11 @@ pub struct Problem {
     pub title: String,
     pub wrong: String,
     pub said: Option<String>,
-    pub matters: String,
+    pub matters: Option<String>,
     pub cause: Option<String>,
     pub look: String,
     pub worked: String,
+    pub is_passing: bool,
     pub fixes: Vec<Fix>,
 }
 
@@ -185,16 +186,22 @@ impl Problem {
         wrong: impl Into<String>,
         matters: impl Into<String>,
     ) -> Self {
+        let bare = Self::bare(kind, who, title, wrong);
+        Self { matters: Some(matters.into()), ..bare }
+    }
+
+    fn bare(kind: Kind, who: &str, title: impl Into<String>, wrong: impl Into<String>) -> Self {
         Self {
             kind,
             who: who.to_owned(),
             title: title.into(),
             wrong: wrong.into(),
             said: None,
-            matters: matters.into(),
+            matters: None,
             cause: None,
             look: String::new(),
             worked: MEASURED_AGAIN.to_owned(),
+            is_passing: false,
             fixes: Vec::new(),
         }
     }
@@ -212,6 +219,12 @@ impl Problem {
     fn look(mut self, look: impl Into<String>) -> Self {
         self.look = look.into();
         self
+    }
+
+    fn passing(mut self, look: impl Into<String>) -> Self {
+        self.is_passing = true;
+        self.fixes.clear();
+        self.look(look)
     }
 
     fn worked(mut self, worked: impl Into<String>) -> Self {
@@ -246,7 +259,13 @@ impl Problem {
     #[must_use]
     pub fn no_recommendation(&self) -> Option<String> {
         self.fixes.is_empty().then(|| {
-            format!("garimpo can't recommend a fix for this one. Look first at {}", self.look)
+            if self.is_passing {
+                return format!(
+                    "There is nothing to fix in {} if it stays up. Look first at {}",
+                    self.who, self.look
+                );
+            }
+            format!("garimpo has no fix for this one. Look first at {}", self.look)
         })
     }
 }
@@ -257,6 +276,7 @@ struct Facts<'f> {
     labels: &'f [(String, String)],
     value: f64,
     limit: f64,
+    restarts: Option<&'f crate::restarts::Restarts>,
 }
 
 impl<'f> Facts<'f> {
@@ -270,6 +290,7 @@ impl<'f> Facts<'f> {
             labels: metric.labels.as_slice(),
             value: metric.value,
             limit: metric.threshold,
+            restarts: metric.restarts.as_ref(),
         }
     }
 
@@ -331,14 +352,8 @@ fn unknown_metric(facts: &Facts<'_>, metric: &crate::finding::MetricEvidence) ->
         problem.wrong = format!("{} The last value was {value}, and {reported}.", problem.wrong);
         return problem;
     }
-    let problem = Problem::new(
-        Kind::Other,
-        &facts.subject(),
-        title,
-        format!("The last value of “{what}” was {value}, and {reported}."),
-        "Someone set this limit to hear about it before it hurts.",
-    );
-    problem.look(format!(
+    let wrong = format!("The last value of “{what}” was {value}, and {reported}.");
+    Problem::bare(Kind::Other, &facts.subject(), title, wrong).look(format!(
         "what changed when it passed {}: a deploy, a setting or the load. The query and the \
          runbook are under Evidence.",
         words::number(facts.limit)
@@ -403,6 +418,25 @@ pub fn is_runner_job(name: &str) -> bool {
 
 const fn is_shell_word(character: char) -> bool {
     character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '/' | ':')
+}
+
+#[must_use]
+pub fn is_runbook_first(finding: &crate::finding::Finding) -> bool {
+    finding.alert().is_some() && finding.runbook().is_some()
+}
+
+#[must_use]
+pub fn is_settled_by_rules(finding: &crate::finding::Finding) -> bool {
+    is_runbook_first(finding) || of(finding).is_passing
+}
+
+#[must_use]
+pub fn leads_with_its_runbook(finding: &crate::finding::Finding) -> bool {
+    if is_runbook_first(finding) {
+        return true;
+    }
+    let problem = of(finding);
+    finding.runbook().is_some() && problem.fixes.is_empty() && !problem.is_passing
 }
 
 #[must_use]

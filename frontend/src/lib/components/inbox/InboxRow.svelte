@@ -38,6 +38,9 @@
   const head = $derived(row.members[0]);
   const start = $derived(row.sharesCause ? null : startHref(head));
   const fix = $derived(row.recommendedFix ?? (row.sharesCause ? null : head.recommendedFix));
+  const since = $derived(
+    row.startedAt && !row.isEvent ? ` ${sinceText(row.startedAt, now, EXACT_ZONE)}` : "",
+  );
   const place = $derived(row.sharesCause ? "" : placeText(row));
   const title =
     "block w-full py-3 text-left text-sm font-medium text-fg-primary " +
@@ -143,7 +146,7 @@
           class={title}
         >
           <span class={clamp}>
-            {row.title}{row.startedAt ? ` ${sinceText(row.startedAt, now, EXACT_ZONE)}` : ""}
+            {row.title}{since}
           </span>
         </Button>
       {:else}
@@ -159,6 +162,17 @@
         >
           <span class="font-medium">Fix:</span>
           {fix}
+        </p>
+      {/if}
+      {#if row.note}
+        <p
+          title={row.note}
+          class={[
+            "-mt-2 max-w-3xl pb-3 text-xs wrap-anywhere text-fg-secondary sm:-mt-1.5 sm:pb-2",
+            !isOpen && "line-clamp-3",
+          ]}
+        >
+          {row.note}
         </p>
       {/if}
     </div>

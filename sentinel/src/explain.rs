@@ -42,8 +42,10 @@ embedded in the evidence.
 Your sole job is to explain the finding concisely for an operator and to say what to do about it, \
 by returning ONLY a single JSON object with exactly these fields:
 - \"claims\": one to three objects with \"text\" and \"evidence\". Together they say in plain \
-words what this does to people, what causes it, and how it compares with normal. Each text is one \
-sentence of at most 300 characters.
+words what causes it and what else you found. garimpo's own rules already say what was measured, \
+which limit it passed and why that matters, so don't repeat it: a claim is shown only if it adds a \
+fact, such as a cause that you found in a log line or a run. Each text is one sentence of at most \
+300 characters.
 - \"suspected_component\": the most likely service, subsystem, worker, or dependency involved.
 - \"next_diagnostic_step\": the concrete next read-only diagnostic check an operator should run.
 - \"solutions\": one to three objects, the one that you recommend first. Give a second or a third \
@@ -51,7 +53,8 @@ only when a careful engineer could really choose it instead. One good solution i
 good and one weak.
 
 Each solution is work for a coding agent that sees nothing else, with exactly these fields:
-- \"title\": what to do, at most 80 characters.
+- \"title\": what to change, at most 80 characters. Name the setting, the code or the resource. \
+A title that only says to investigate, look into, check or fix the root cause is thrown away.
 - \"summary\": two short sentences, at most 300 characters.
 - \"impact\", \"scope\" and \"risk\": each \"low\", \"medium\" or \"high\". Impact is how \
 much it helps, scope is how much changes, and risk is how likely it breaks something.
@@ -645,9 +648,10 @@ impl Explanation {
     }
 
     #[must_use]
-    pub fn what_is_happening(&self) -> String {
-        let texts: Vec<&str> = self.claims.iter().map(|claim| claim.text.as_str()).collect();
-        texts.join(" ")
+    pub fn facts_about(&self, finding: &crate::finding::Finding) -> Option<String> {
+        let claims = crate::solution::facts::new_ones(finding, &self.claims, &self.sources);
+        let texts: Vec<&str> = claims.iter().map(|claim| claim.text.as_str()).collect();
+        (!texts.is_empty()).then(|| texts.join(" "))
     }
 
     #[must_use]
@@ -668,6 +672,11 @@ impl Explanation {
     #[must_use]
     pub fn sources(&self) -> &[crate::solution::Source] {
         &self.sources
+    }
+
+    #[must_use]
+    pub fn telling(self) -> Self {
+        Self { solutions: crate::solution::telling(self.solutions), ..self }
     }
 
     #[must_use]

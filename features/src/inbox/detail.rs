@@ -43,6 +43,7 @@ pub struct Offer {
     pub impact: Rating,
     pub scope: Rating,
     pub risk: Rating,
+    pub is_runbook: bool,
     pub draft: crate::loops::brief::Draft,
     pub checks: Vec<sentinel::check::Proposal>,
 }
@@ -52,6 +53,7 @@ pub enum Origin {
     Investigation,
     Model,
     Runbook,
+    Evidence,
     Rules,
     Loop,
 }

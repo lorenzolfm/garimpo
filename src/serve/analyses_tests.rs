@@ -723,7 +723,7 @@ async fn the_solutions_of_an_investigation_reach_the_page_only_with_evidence_it_
         shown.push(page.detail);
     }
     let [refused, proven] = &shown[..] else { panic!("two investigations") };
-    assert_eq!(refused.origin, features::inbox::detail::Origin::Runbook);
+    assert_eq!(refused.origin, features::inbox::detail::Origin::Evidence);
     assert_eq!(refused.offers.len(), 1, "one unproven solution drops them all");
     assert_eq!(proven.origin, features::inbox::detail::Origin::Investigation);
     let titles: Vec<_> = proven.offers.iter().map(|offer| offer.title.as_str()).collect();

@@ -39,6 +39,7 @@ fn offer(option: usize, body: String) -> features::inbox::detail::Offer {
         impact: unrated(),
         scope: unrated(),
         risk: unrated(),
+        is_runbook: false,
         draft: features::loops::brief::Draft { title: "Do it".to_owned(), body },
         checks: Vec::new(),
     }
@@ -178,6 +179,8 @@ fn a_row_shows_the_problems_it_groups_up_to_a_limit() {
         started_at: AT,
         members,
         fix: Some("Roll back the last deploy".to_owned()),
+        note: None,
+        is_event: false,
     };
     let shown = crate::mcp::inbox::map_row(row.clone(), BASE);
     assert_eq!((shown.item.title.as_str(), shown.item.grade), (row.title.as_str(), "critical"));
@@ -356,20 +359,37 @@ fn an_item_that_stopped_gives_the_note_that_the_page_shows_in_place_of_its_promp
 }
 
 #[test]
-fn an_item_without_solutions_says_so_and_gives_the_runbook_prompt() {
-    let runbook = features::inbox::detail::Detail {
-        origin: features::inbox::detail::Origin::Runbook,
+fn an_item_without_solutions_says_so_and_gives_the_evidence_prompt() {
+    let evidence = features::inbox::detail::Detail {
+        origin: features::inbox::detail::Origin::Evidence,
         no_recommendation: Some("Look first at the log.".to_owned()),
         ..detail()
     };
-    let shown = crate::mcp::inbox::map_detail(runbook, BASE);
-    assert_eq!((shown.solutions.len(), shown.solutions_from), (0, "runbook"));
+    let shown = crate::mcp::inbox::map_detail(evidence, BASE);
+    assert_eq!((shown.solutions.len(), shown.solutions_from), (0, "evidence"));
     let why = shown.no_solutions.unwrap();
-    assert!(why.starts_with("Look first at the log. runbook_prompt is its evidence"), "{why}");
-    assert_eq!(shown.runbook_prompt.unwrap().text, "Look here.");
+    assert!(why.starts_with("Look first at the log. evidence_prompt is its evidence"), "{why}");
+    assert_eq!(shown.evidence_prompt.unwrap().text, "Look here.");
     let shown = crate::mcp::inbox::map_detail(detail(), BASE);
     assert_eq!((shown.solutions.len(), shown.no_solutions), (1, None));
-    assert!(shown.runbook_prompt.is_none());
+    assert!(shown.evidence_prompt.is_none());
     assert_eq!(shown.what_is_wrong, "Clippy takes 9 minutes.");
     assert_eq!(shown.why_it_matters, "Each pull request waits for it.");
+}
+
+#[test]
+fn the_runbook_of_an_alert_is_a_solution_that_says_where_it_is_from() {
+    let steps =
+        features::inbox::detail::Offer { is_runbook: true, ..offer(0, "Restart it.".to_owned()) };
+    let runbook = features::inbox::detail::Detail {
+        origin: features::inbox::detail::Origin::Runbook,
+        offers: vec![steps, offer(1, "Raise the limit.".to_owned())],
+        ..detail()
+    };
+    let shown = crate::mcp::inbox::map_detail(runbook, BASE);
+    assert_eq!((shown.solutions_from, shown.no_solutions), ("runbook", None));
+    let marks: Vec<_> =
+        shown.solutions.iter().map(|shown| (shown.recommended, shown.from_runbook)).collect();
+    assert_eq!(marks, [(true, true), (false, false)]);
+    assert!(shown.evidence_prompt.is_none());
 }

@@ -78,6 +78,41 @@ pub(crate) struct Observed {
     pub(crate) failures: Vec<(sentinel::config::ProbeName, String)>,
 }
 
+const RESTARTS_SERIES_MAX: u32 = 5_000;
+
+pub(crate) async fn restart_facts<'f>(
+    config: &'f sentinel::config::Config,
+    grafana: &crate::sentinel::grafana::Grafana,
+    findings: impl IntoIterator<Item = &'f sentinel::finding::Finding>,
+    now: time::OffsetDateTime,
+) -> Option<sentinel::restarts::Facts> {
+    let questions = sentinel::restarts::Questions::about(findings, config.shared_services())?;
+    let uid = config.cluster_datasource()?;
+    let range =
+        crate::sentinel::grafana::Range { start: now - sentinel::restarts::LOOK_BACK, end: now };
+    let answered = tokio::try_join!(
+        grafana.prometheus_range(
+            uid,
+            &questions.restarts,
+            range,
+            sentinel::restarts::STEP_SECONDS,
+            RESTARTS_SERIES_MAX,
+        ),
+        grafana.prometheus_instant(uid, &questions.ready, now),
+        grafana.prometheus_instant(uid, &questions.machines, now),
+    );
+    match answered {
+        Ok((restarts, ready, machines)) => {
+            Some(sentinel::restarts::Facts::new(&restarts, &ready, &machines, now))
+        },
+        Err(error) => {
+            let error = grafana.redact(&error.to_string());
+            tracing::warn!(%error, "couldn't ask why programs restarted");
+            None
+        },
+    }
+}
+
 async fn acquire_permit(limit: &tokio::sync::Semaphore) -> tokio::sync::SemaphorePermit<'_> {
     limit.acquire().await.unwrap_or_else(|_| unreachable!("concurrency semaphore is never closed"))
 }
@@ -602,6 +637,14 @@ pub async fn sweep(
     );
     observed.findings.extend(tests.findings);
     observed.failures.extend(tests.failures);
+    let facts = restart_facts(config, clients.grafana, &observed.findings, now).await;
+    let over = sentinel::restarts::settle(
+        &mut observed.findings,
+        Vec::new(),
+        facts.as_ref(),
+        config.shared_services(),
+        now,
+    );
     writeln!(
         out,
         "sentinel: {} probes, {} findings, {} probes failed",
@@ -613,6 +656,13 @@ pub async fn sweep(
         writeln!(
             out,
             "  ({project_probe_count} project probes run only in the server's own sweep)"
+        )?;
+    }
+    if !over.is_empty() {
+        writeln!(
+            out,
+            "  ({} programs restarted with their machines and are healthy again)",
+            over.len()
         )?;
     }
     for (probe, error) in &observed.failures {

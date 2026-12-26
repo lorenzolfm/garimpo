@@ -201,6 +201,7 @@ pub(super) async fn read(
             impact: rating(found.impact_level.or(Some(suggestion.impact)), &found.impact),
             scope: rating(found.scope_level, &found.scope),
             risk: rating(Some(found.risk_level), &found.risk),
+            is_runbook: false,
             draft: draft(&detail, option, base_url),
             checks: Vec::new(),
         })
