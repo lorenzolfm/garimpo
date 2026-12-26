@@ -67,7 +67,7 @@ let
   isQuickstart = name: name == "server.quickstart";
   isWorkerTest = lib.hasPrefix "nixos";
   jobsThat = matches: lib.filterAttrs (name: _: matches name) read;
-  vmTests = {
+  vmTests = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     quickstart = jobsThat isQuickstart;
     worker = jobsThat isWorkerTest;
   };

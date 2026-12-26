@@ -146,16 +146,10 @@ let
     mutants = reads.test // {
       mutantsConfig = at ".cargo/mutants.toml";
     };
-    workerBuild =
-      let
-        crates = closureOf "garimpo-worker";
-      in
-      {
-        inherit proto;
-        code = codeOf crates;
-        manifests = manifestsOf crates;
-        toolchain = at "rust-toolchain.toml";
-      };
+    workerBuild = programs.worker // {
+      manifests = manifestsOf (closureOf "garimpo-worker");
+      toolchain = at "rust-toolchain.toml";
+    };
   };
 
   readByNix = present [

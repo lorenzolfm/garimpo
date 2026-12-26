@@ -16,6 +16,8 @@ paths = [
   "flake.nix",
   "fuzz/fuzz_targets/**",
   "fuzz/src/**",
+  "nix/crate-dirs.nix",
+  "nix/files.nix",
   "rust-toolchain.toml",
 ]
 
@@ -26,6 +28,8 @@ paths = [
   "Cargo.lock",
   "flake.lock",
   "flake.nix",
+  "nix/crate-dirs.nix",
+  "nix/files.nix",
   "rust-toolchain.toml",
 ]
 

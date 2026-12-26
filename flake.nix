@@ -1666,7 +1666,9 @@
             );
           jobsWithPartsOfServer =
             removeAttrs jobs [ "server" ]
-            // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "server.${name}") serverBuilds;
+            // pkgs.lib.optionalAttrs (jobs ? server) (
+              pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "server.${name}") serverBuilds
+            );
 
           jobsIgnoreCommit = import ./nix/jobs-ignore-commit.nix {
             inherit

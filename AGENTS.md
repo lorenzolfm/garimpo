@@ -147,7 +147,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   that change how the checks are built, nightly runs and manual runs have it. It runs on the desktop
   (the label `big`), because garimpo doesn't count the memory of what a step builds:
   - `.#lib.jobsIgnoreCommit.<sys>.vmTests.{quickstart,worker}`: the same comparison for the VM tests
-  - `.#lib.oneJobPerBuild.<sys>`: no two jobs compile the same derivation
+  - `.#lib.oneJobPerBuild.<sys>`: no two jobs compile the same derivation of the repository's code
   - `.#lib.filters.<sys>.<check>-without-<part>`: a check fails without each part of its files
 - `lint` and `lintFrontend` together run `dev lint --without-base`. Repository-wide rules
   also check frontend files separately so web edits leave the Rust lint cached.
@@ -187,8 +187,9 @@ earlier run. `nix/files.nix` lists the files of each check, program and image, i
 - Nothing that a check builds may name the commit. The images in the checks and in `server.deploy`
   carry a made-up one, and only the packages, which the deploy pushes, carry the real one
   (`shippedAt` in `flake.nix`).
-- Two jobs may not compile the same derivation, except `ciWorker`, which the VM tests of the worker
-  share with `server`: moving them into `server` would run them on every pull request.
+- Two jobs may not compile the same derivation of the repository's code, except `ciWorker`, which
+  the VM tests of the worker share with `server`: moving them into `server` would run them on every
+  pull request. Jobs do share the builds of the dependencies, which rarely change.
 
 ### Checks that a pull request can skip
 
@@ -196,7 +197,8 @@ A check that costs minutes and that a pull request rarely breaks has a list of `
 `[nix.when]` in `ci.toml`. A pull request skips it, unless it changes one of the paths. A push to
 `main`, a nightly run and a manual run never skip it, so the deploy still waits for it.
 
-- `clippyIsolated`: the manifests, `clippy.toml`, the toolchain and the flake
+- `clippyIsolated`: the manifests, `clippy.toml`, the toolchain, the flake, and the lists of files
+  in `nix/files.nix` and `nix/crate-dirs.nix`
 - `clippyFuzz`: the same, and the code in `fuzz/`
 - `nixosWorkstation*`: the whole worker crate, because most of it takes part in how the worker
   starts, stops or shares the machine, and the worker's Nix modules, protocol and dependencies
