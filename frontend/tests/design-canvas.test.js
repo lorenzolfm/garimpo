@@ -272,6 +272,20 @@ describe("versions", () => {
     assert.equal(lib.pickable(design(versions), 1), null);
   });
 
+  it("starts the version picked for an option, and keeps the picks of the others", () => {
+    const { versions } = three();
+    const starts = (
+      /** @type {number} */ option,
+      /** @type {import("../src/lib/design-canvas").PickedVersions} */ picks,
+    ) => lib.versionToStart(design(versions), option, picks)?.publicId;
+    assert.equal(starts(0, {}), "a2");
+    assert.equal(starts(0, { 0: "a1" }), "a1");
+    assert.equal(starts(0, { 0: "a1", 1: "b1" }), "a1");
+    assert.equal(starts(1, { 0: "a1" }), "b1");
+    assert.equal(starts(1, { 1: "a1" }), "b1");
+    assert.equal(starts(0, { 0: "gone" }), "a2");
+  });
+
   it("says why a revision can't start", () => {
     const quiet = version();
     /** @type {import("../src/lib/design-canvas").DesignCommentView} */

@@ -56,7 +56,14 @@
   type Tool = "move" | "comment";
   type Drag =
     | { kind: "pan"; pointer: number; from: Point; start: Point }
-    | { kind: "board"; pointer: number; from: Point; start: Point; id: string }
+    | {
+        kind: "board";
+        pointer: number;
+        from: Point;
+        start: Point;
+        id: string;
+        movedBefore: Record<string, Point>;
+      }
     | {
         kind: "region";
         pointer: number;
@@ -65,6 +72,12 @@
         viewport: DesignViewportName;
         screen: HTMLElement;
       };
+
+  interface Pin {
+    boardId: string;
+    commentId: string;
+    label: string;
+  }
 
   const REFRESH_EVERY_MS = 10_000;
   const ZOOM_STEP = 1.25;
@@ -102,6 +115,7 @@
       : pair.flatMap((id) => boards.filter((board) => board.id === id)).slice(0, 2),
   );
   const placed = $derived(compared.length === 2 ? sideBySide(compared) : arrange(boards, moved));
+  const marked = $derived(isNew ? picked : design.chosenVersion);
   const news = $derived(revisionNews(design));
   const isRevising = $derived(design.revision !== null && isOpen(design.revision.state));
   const storageKey = $derived(`garimpo:design:${suggestionId}`);
@@ -130,26 +144,17 @@
 
   let lastPicked = untrack(() => picked);
   $effect(() => {
-    const next = picked;
-    if (next === lastPicked) {
+    const isHidden = view.width === 0 || view.height === 0;
+    if (isHidden || picked === lastPicked) {
       return;
     }
-    lastPicked = next;
-    if (next === null) {
-      return;
-    }
+    lastPicked = picked;
     untrack(() => {
-      if (!boards.some((board) => board.id === next)) {
+      if (picked === null || picked === selected.id) {
         return;
       }
-      if (pair !== null && !pair.includes(next)) {
-        pair = null;
-      }
-      selectedId = next;
-      region = null;
-      activeCommentId = null;
-      hoveredCommentId = null;
-      const board = placed.find((candidate) => candidate.id === next);
+      select(picked);
+      const board = placed.find(({ id }) => id === picked);
       if (board !== undefined) {
         revealFocused(board);
       }
@@ -165,27 +170,19 @@
   }
 
   function select(id: string) {
-    if (id !== selected.id) {
-      selectedId = id;
-      region = null;
-      activeCommentId = null;
-      hoveredCommentId = null;
+    if (id === selected.id) {
+      return;
     }
-  }
-
-  function show(id: string) {
-    pair = null;
-    select(id);
-    camera = fit(
-      placed.filter((board) => board.id === id),
-      view,
-    );
-  }
-
-  function focusBoard(id: string) {
     if (pair !== null && !pair.includes(id)) {
       pair = null;
     }
+    selectedId = id;
+    region = null;
+    activeCommentId = null;
+    hoveredCommentId = null;
+  }
+
+  function show(id: string) {
     select(id);
     camera = fit(
       placed.filter((board) => board.id === id),
@@ -195,6 +192,12 @@
 
   function isCommentHighlighted(id: string): boolean {
     return hoveredCommentId === id || activeCommentId === id;
+  }
+
+  function leaveComment(id: string) {
+    if (hoveredCommentId === id) {
+      hoveredCommentId = null;
+    }
   }
 
   function focusComment(boardId: string, commentId: string) {
@@ -276,19 +279,29 @@
       return points.length >= 2 ? [points[0], points[1]] : null;
     };
 
+    const cancelDrag = () => {
+      if (drag?.kind === "region") {
+        region = null;
+      } else if (drag?.kind === "board") {
+        moved = drag.movedBefore;
+      }
+      drag = null;
+    };
+
     const down = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest("[data-pin]")) {
+        return;
+      }
       if (event.pointerType === "touch") {
         if (touches.size >= 2 && !touches.has(event.pointerId)) {
           return;
         }
         touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        canvas.setPointerCapture(event.pointerId);
         if (touches.size === 2) {
-          if (drag?.kind === "region") {
-            region = null;
-          }
-          drag = null;
+          cancelDrag();
           pinch = touchPair();
-          canvas.setPointerCapture(event.pointerId);
           return;
         }
       } else if (!event.isPrimary || (event.button !== 0 && event.button !== 1)) {
@@ -297,7 +310,6 @@
       if (drag !== null || pinch !== null) {
         return;
       }
-      const target = event.target instanceof Element ? event.target : null;
       const screen = target?.closest<HTMLElement>("[data-screen]") ?? null;
       const id = target?.closest<HTMLElement>("[data-board]")?.dataset.board;
       const board = placed.find((candidate) => candidate.id === id);
@@ -311,7 +323,8 @@
           region = null;
           drag = { kind: "region", pointer, from, id: board.id, viewport, screen };
         } else if (pair === null) {
-          drag = { kind: "board", pointer, from, start: { x: board.x, y: board.y }, id: board.id };
+          const start = { x: board.x, y: board.y };
+          drag = { kind: "board", pointer, from, start, id: board.id, movedBefore: moved };
         }
       }
       drag ??= { kind: "pan", pointer, from, start: { x: camera.x, y: camera.y } };
@@ -419,24 +432,19 @@
   }
 </script>
 
-{#snippet regionBox(
-  box: DesignRegionView,
-  label: string,
-  isDraft: boolean,
-  commentId: string | null = null,
-  boardId: string | null = null,
-)}
-  {@const highlighted = commentId !== null && isCommentHighlighted(commentId)}
+{#snippet regionBox(box: DesignRegionView, pin: Pin | null)}
+  {@const highlighted = pin !== null && isCommentHighlighted(pin.commentId)}
   <div
     class={[
       "pointer-events-none absolute border-accent",
-      isDraft ? "border-dashed bg-accent/15" : "border-solid",
-      !isDraft && (highlighted ? "bg-accent/30" : "bg-accent/15"),
+      pin === null ? "border-dashed" : "border-solid",
+      highlighted ? "bg-accent/30" : "bg-accent/15",
     ]}
     style={boxStyle(box)}
     style:border-width={highlighted ? "calc(3px * var(--unit))" : "calc(2px * var(--unit))"}
   >
-    {#if label !== "" && commentId !== null && boardId !== null}
+    {#if pin !== null}
+      {@const { boardId, commentId, label } = pin}
       <Button
         variant="plain"
         data-pin={commentId}
@@ -450,20 +458,11 @@
             : "bg-accent hover:bg-accent-hover",
         ]}
         style="transform: scale(var(--unit))"
-        onpointerdown={(event: PointerEvent) => event.stopPropagation()}
         onclick={() => focusComment(boardId, commentId)}
         onmouseenter={() => (hoveredCommentId = commentId)}
-        onmouseleave={() => {
-          if (hoveredCommentId === commentId) {
-            hoveredCommentId = null;
-          }
-        }}
+        onmouseleave={() => leaveComment(commentId)}
         onfocus={() => (hoveredCommentId = commentId)}
-        onblur={() => {
-          if (hoveredCommentId === commentId) {
-            hoveredCommentId = null;
-          }
-        }}
+        onblur={() => leaveComment(commentId)}
       >
         {label}
       </Button>
@@ -527,9 +526,9 @@
               : "border-border-default bg-surface-subtle text-fg-secondary " +
                 "hover:border-border-strong hover:bg-surface-elevated hover:text-fg-primary",
           ]}
-          onclick={() => focusBoard(board.id)}
+          onclick={() => show(board.id)}
         >
-          {board.title}{board.id === picked ? " · picked" : ""}
+          {board.title}{board.id === marked ? " · picked" : ""}
         </Button>
       {/each}
     </div>
@@ -620,7 +619,7 @@
                   onfocus={() => revealFocused(board)}
                   onkeydown={(event: KeyboardEvent) => onBoardKey(event, board)}
                 >
-                  {board.title}{board.id === picked ? " · picked" : ""}
+                  {board.title}{board.id === marked ? " · picked" : ""}
                 </Button>
               </div>
               <div
@@ -664,17 +663,15 @@
                     {/if}
                     {#each board.comments as note, index (note.publicId)}
                       {#if note.region !== null && note.viewport === screen.viewport}
-                        {@render regionBox(
-                          note.region,
-                          String(index + 1),
-                          false,
-                          note.publicId,
-                          board.id,
-                        )}
+                        {@render regionBox(note.region, {
+                          boardId: board.id,
+                          commentId: note.publicId,
+                          label: String(index + 1),
+                        })}
                       {/if}
                     {/each}
                     {#if isSelected && region !== null && viewport === screen.viewport}
-                      {@render regionBox(region, "", true)}
+                      {@render regionBox(region, null)}
                     {/if}
                   </div>
                 {/each}
@@ -765,32 +762,22 @@
                     : "border-border-subtle hover:border-border-strong",
                 ]}
                 onmouseenter={() => (hoveredCommentId = note.publicId)}
-                onmouseleave={() => {
-                  if (hoveredCommentId === note.publicId) {
-                    hoveredCommentId = null;
-                  }
-                }}
+                onmouseleave={() => leaveComment(note.publicId)}
               >
                 <Button
                   variant="plain"
                   aria-pressed={activeCommentId === note.publicId}
-                  class="block w-full space-y-1 text-left"
+                  class="block min-h-6 w-full text-left text-xs text-fg-secondary"
                   onclick={() => (activeCommentId = note.publicId)}
                   onfocus={() => (hoveredCommentId = note.publicId)}
-                  onblur={() => {
-                    if (hoveredCommentId === note.publicId) {
-                      hoveredCommentId = null;
-                    }
-                  }}
+                  onblur={() => leaveComment(note.publicId)}
                 >
-                  <p class="text-xs text-fg-secondary">
-                    <span class="font-mono text-accent">{index + 1}</span>
-                    {labelOf(VIEWPORT_IDS, note.viewport)}{note.region === null
-                      ? ", the whole screen"
-                      : ", the marked part"}
-                  </p>
-                  <p class="text-sm whitespace-pre-wrap wrap-anywhere">{note.body}</p>
+                  <span class="font-mono text-accent">{index + 1}</span>
+                  {labelOf(VIEWPORT_IDS, note.viewport)}{note.region === null
+                    ? ", the whole screen"
+                    : ", the marked part"}
                 </Button>
+                <p class="text-sm whitespace-pre-wrap wrap-anywhere">{note.body}</p>
                 {#if isNew}
                   <form method="POST" action="?/uncomment" use:enhance={submitting("uncomment")}>
                     <HiddenInput name="comment" value={note.publicId} />

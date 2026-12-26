@@ -329,6 +329,19 @@ export function pickable(design: DesignView, option: number): DesignVersionView 
   return accessible.at(-1) ?? null;
 }
 
+export type PickedVersions = Readonly<Record<number, string>>;
+
+export function versionToStart(
+  design: DesignView,
+  option: number,
+  picks: PickedVersions,
+): DesignVersionView | null {
+  const picked = design.versions.find(
+    (version) => version.option === option && version.publicId === picks[option],
+  );
+  return picked ?? pickable(design, option);
+}
+
 export function revisionBlocker(design: DesignView, version: DesignVersionView): string | null {
   if (design.revision !== null && isOpen(design.revision.state)) {
     return "The agent is already working on a revision.";

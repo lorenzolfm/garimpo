@@ -43,7 +43,7 @@
     onedit: (change: Partial<PromptDraft>) => void;
     onreset: () => void;
     onstart: SubmitFunction;
-    onselect?: () => void;
+    onselect: () => void;
   }
 
   let {
@@ -89,13 +89,22 @@
     })),
   );
   const notes = $derived(tags.filter(({ note }) => note !== ""));
+
+  function selectUnlessPressed(event: FocusEvent & { currentTarget: HTMLElement }) {
+    if (!event.currentTarget.matches(":active")) {
+      onselect();
+    }
+  }
 </script>
 
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <article
   id={`solution-${index + 1}`}
   tabindex="-1"
   aria-labelledby={`${uid}-title`}
-  onfocusin={onselect}
+  onfocusin={selectUnlessPressed}
+  onclick={onselect}
   class={[
     "surface-card min-w-0 scroll-mt-20 space-y-4 rounded-card border p-5 sm:p-6",
     index === 0 ? "border-accent/60" : "border-border-subtle",
