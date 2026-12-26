@@ -150,6 +150,7 @@ let
     + " nothing else: on a push, each deploy would wait for it on the one deploy worker"
   );
 
+  conditions = ci.nix.when or { };
   admits = listed: needed: listed == [ ] || lib.subtractLists listed needed == [ ];
   runsOffPushes =
     condition:
@@ -164,17 +165,26 @@ let
     + " let nix.when run them on main for the events schedule and workflow_dispatch"
   );
 
-  conditions = ci.nix.when or { };
-  jobNamed =
-    name: lib.removePrefix "checks.${system}." (lib.replaceStrings [ "{system}" ] [ system ] name);
-  conditional = map jobNamed (lib.attrNames conditions);
-  noJob = lib.subtractLists (lib.attrNames checks ++ built) conditional;
+  jobOutputs = map (name: "checks.${system}.${name}") (lib.attrNames checks) ++ built;
+  outputsNamed =
+    name:
+    let
+      expanded = lib.replaceStrings [ "{system}" ] [ system ] name;
+    in
+    lib.intersectLists jobOutputs [
+      expanded
+      "checks.${system}.${expanded}"
+      "packages.${system}.${expanded}"
+    ];
+  conditional = lib.concatMap outputsNamed (lib.attrNames conditions);
+  noJob = lib.filter (name: outputsNamed name == [ ]) (lib.attrNames conditions);
   conditionsNameJobs = lib.assertMsg (noJob == [ ]) (
     "ci.toml: nix.when names [${lib.concatStringsSep ", " noJob}],"
     + " which is no flake check and no extra output"
   );
 
-  needsConditional = step: lib.intersectLists conditional (map jobNamed (step.needs or [ ])) != [ ];
+  needsConditional =
+    step: lib.intersectLists conditional (lib.concatMap outputsNamed (step.needs or [ ])) != [ ];
   needConditional = map (step: step.name) (lib.filter needsConditional gateSteps);
   noneNeedConditional = lib.assertMsg (needConditional == [ ]) (
     "ci.toml: [${lib.concatStringsSep ", " needConditional}] needs a check that nix.when can skip"
