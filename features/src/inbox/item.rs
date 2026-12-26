@@ -178,6 +178,9 @@ pub enum Goal {
 pub struct Signal {
     pub finding: sentinel::finding::Finding,
     pub started_at: time::OffsetDateTime,
+    pub active_since: time::OffsetDateTime,
+    pub is_now: bool,
+    pub filed_in: Option<sentinel::config::Repo>,
 }
 
 #[must_use]
@@ -221,6 +224,7 @@ pub struct Item {
     pub pull_request_url: Option<String>,
     pub signal: Option<Signal>,
     pub repeats: Option<database::types::sentinel::SentinelFingerprint>,
+    pub fix: Option<String>,
 }
 
 impl Item {

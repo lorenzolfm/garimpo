@@ -2808,6 +2808,10 @@ async fn execute_json(
                                         row.github_repo.as_str()
                                     )
                                 });
+                                let title = features::insights::shown_title(
+                                    &row.project_slug,
+                                    row.title.as_str(),
+                                );
                                 McpInsightOutput {
                                     id: *row.id,
                                     public_id: row.public_id.to_string(),
@@ -2820,7 +2824,7 @@ async fn execute_json(
                                     scope_value: row
                                         .scope_value
                                         .map(database::types::NonEmptyText::into_string),
-                                    title: row.title.as_str().to_owned(),
+                                    title,
                                     action: row.action.as_str().to_owned(),
                                     status: row.state.as_str().to_owned(),
                                     baseline_value: row.baseline_value,

@@ -11,6 +11,8 @@ const CLOSE: &str = "UPDATE sentinel_findings SET state = 'closed_completed',
 
 const CLOSED_EARLIER: &str = "UPDATE sentinel_outcomes SET happened_at = now() - INTERVAL '2 days'";
 
+const DOWN_TITLE: &str = "The public site of elo can't be reached";
+
 pub(super) async fn add_alert(bench: &Bench, fingerprint: &str, alertname: &str) {
     let evidence = serde_json::json!({
         "kind": "alert", "alertname": alertname, "labels": [], "summary": null,
@@ -98,7 +100,7 @@ async fn the_inbox_lists_the_three_kinds_and_pins_what_is_critical() {
 
     let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
     assert_eq!((inbox.needs_you, inbox.in_flight, inbox.snoozed, inbox.done), (4, 0, 0, 0));
-    assert_eq!(titles(&inbox.act_now), ["PublicSiteDown"]);
+    assert_eq!(titles(&inbox.act_now), [DOWN_TITLE]);
     assert_eq!(inbox.act_now[0].reason, "A public site is down.");
     let pinned = &inbox.act_now[0].members[0];
     assert_eq!(pinned.note, "today's suggestions are used up");
@@ -112,7 +114,7 @@ async fn the_inbox_lists_the_three_kinds_and_pins_what_is_critical() {
         cards,
         [
             ("CI and delivery", vec!["Slow clippy"]),
-            ("Performance", vec!["Slow requests"]),
+            ("Performance", vec!["elo: Slow requests"]),
             ("Tests", vec!["Flaky"]),
         ]
     );
@@ -275,7 +277,7 @@ async fn a_closed_finding_that_nobody_sees_any_more_leaves_act_now() {
     bench.client().execute(CLOSED_EARLIER, &[]).await.unwrap();
     let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
     assert_eq!((inbox.needs_you, inbox.done), (0, 1));
-    assert_eq!(titles(&inbox.stopped), ["PublicSiteDown"], "it came back, and stopped again");
+    assert_eq!(titles(&inbox.stopped), [DOWN_TITLE], "it came back, and stopped again");
     bench.analyses.signals.closer.close();
 }
 
@@ -349,7 +351,7 @@ async fn a_finding_that_stopped_leaves_the_list_and_stays_in_its_own_group_for_a
     let (needs_you, act_now, done, stopped) = shown().await;
     assert_eq!((needs_you, act_now, done), (0, 0, 1));
     assert_eq!(count(&bench).await, (0, false));
-    assert_eq!(titles(&stopped), ["PublicSiteDown"]);
+    assert_eq!(titles(&stopped), [DOWN_TITLE]);
     let member = &stopped[0].members[0];
     assert_eq!((member.state(), member.comebacks), (crate::proto::InboxState::Stopped, 0));
     let (started, ended) = (member.started_at.unwrap(), member.stopped_at.unwrap());

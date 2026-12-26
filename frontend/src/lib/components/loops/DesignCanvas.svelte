@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import {
     AlertBanner,
     Button,
@@ -477,7 +477,7 @@
   <SectionHeading id="canvas" title="Design" />
   <p class="text-sm text-fg-secondary wrap-anywhere">
     <a class={link} href={design.pageUrl} rel="noreferrer">{design.pageUrl}</a>
-    as it was <Timestamp iso={design.capturedAt} />, and what the agent drew.
+    as it was <RelativeTime iso={design.capturedAt} />, and what the agent drew.
   </p>
 
   {#if isNew && news !== null}
@@ -706,7 +706,7 @@
           <p class="text-sm whitespace-pre-wrap wrap-anywhere">{version.rationale}</p>
           {#if version.revisesNumber !== null}
             <p class="text-xs text-fg-secondary">
-              Revises version {version.revisesNumber}, <Timestamp iso={version.createdAt} />
+              Revises version {version.revisesNumber}, <RelativeTime iso={version.createdAt} />
             </p>
           {/if}
         {:else}

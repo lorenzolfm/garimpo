@@ -1,5 +1,6 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
+  import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import ProbeReview from "$lib/components/analyses/ProbeReview.svelte";
   import {
@@ -27,7 +28,6 @@
     type ProbeReviewView,
     type ProjectAnalysesView,
   } from "$lib/analyses";
-  import { severityTone } from "$lib/observability";
   import { untrack } from "svelte";
 
   type PendingAnalysisAction = "toggle" | "observe" | "investigate";
@@ -108,12 +108,7 @@
             {insight.title}
           </a>
           <span class="flex flex-wrap items-center gap-2">
-            <StatusBadge
-              tone={severityTone(insight.severity)}
-              label={insight.severity}
-              live={false}
-              size="sm"
-            />
+            <SeverityLabel severity={insight.severity} />
             {#if insight.state !== "open"}
               <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
             {/if}
@@ -121,7 +116,7 @@
         </div>
         <p class="line-clamp-3 text-sm wrap-anywhere text-fg-primary">{insight.summary}</p>
         <p class="text-fg-secondary">
-          {authorText(insight)}, <Timestamp iso={insight.createdAt} />
+          {authorText(insight)}, <RelativeTime iso={insight.createdAt} />
           {#if insight.confidence}
             <span>· {insight.confidence} confidence</span>
           {/if}
@@ -222,7 +217,7 @@
     {#if analysis.enabled && !analysis.runnerOnline}
       <AlertBanner tone="warning" title="No runner is online">
         {#if analysis.runnerLastSeenAt}
-          The last one asked for work <Timestamp iso={analysis.runnerLastSeenAt} />.
+          The last one asked for work <RelativeTime iso={analysis.runnerLastSeenAt} />.
         {:else}
           None has asked for work yet.
         {/if}
@@ -293,7 +288,7 @@
               <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
             </div>
             <p class="font-mono text-xs text-fg-secondary">
-              <Timestamp iso={item.finishedAt ?? item.requestedAt} />
+              <RelativeTime iso={item.finishedAt ?? item.requestedAt} />
               {#if item.harness}
                 · {item.harness}{item.model ? ` ${item.model}` : ""} ·
                 {counted.format(item.inputTokens)} in, {counted.format(item.outputTokens)} out

@@ -120,7 +120,7 @@ async fn sentinel_suggests_a_threshold_from_what_people_mute_and_can_take_it_bac
     assert_eq!((total.precision, total.minutes_to_action), (Some(0.0), Some(0)));
     assert_eq!(scorecard.probes[0].probe, "restarts");
     let [change] = &learned.changes[..] else { panic!("{:?}", learned.changes) };
-    assert_eq!(change.title, "Change threshold of restarts from 3 to 6.1");
+    assert_eq!(change.title, "Change the limit of “Restarts” from 3 to 6.1");
     assert!(change.file_text.as_deref().unwrap().contains("threshold = 6.1"));
 
     harness.mocks.set_mimir(mimir(&[("new", 5)]));
@@ -163,9 +163,9 @@ async fn old_suggestions_are_summed_up_once_and_the_week_ends_with_a_digest() {
     let weekly = harness.finding_of(digest).await.unwrap();
     let suggestion = harness.suggestion(&weekly, crate::proto::SentinelActionKind::Open).await;
     assert!(suggestion.title.unwrap().contains("Sentinel digest for "));
-    assert!(suggestion.body.contains("1. Snooze 1 suggestion from restarts for 30 days"));
+    assert!(suggestion.body.contains("1. Snooze 1 suggestion from “Restarts” for 30 days"));
     let change = harness.learning().await.changes.remove(0);
-    assert_eq!(change.title, "Snooze 1 suggestion from restarts for 30 days");
+    assert_eq!(change.title, "Snooze 1 suggestion from “Restarts” for 30 days");
     assert_eq!(change.fingerprints, [fingerprint.as_str()]);
 
     let accept = crate::proto::SentinelChangeDecision::Accept;
@@ -196,7 +196,7 @@ async fn a_suggested_change_is_withdrawn_when_its_reason_is_gone() {
     db.execute(refuse, &[]).await.unwrap();
     harness.sweep().await;
     let change = harness.learning().await.changes.remove(0);
-    assert_eq!(change.title, format!("Mute finding {fingerprint}"));
+    assert_eq!(change.title, "Mute “a restarted again and again”");
     db.execute("DELETE FROM sentinel_outcomes", &[]).await.unwrap();
     harness.sweep().await;
     assert_eq!(harness.learning().await.changes, []);
@@ -209,7 +209,7 @@ async fn a_suggested_change_is_withdrawn_when_its_reason_is_gone() {
     let held = harness.detail(&fingerprint).await;
     assert_eq!(held.suggestion, None);
     let reason = held.finding.unwrap().hold_reason.unwrap();
-    assert!(reason.contains("Mute finding"), "{reason}");
+    assert!(reason.contains("Mute a problem that people keep closing"), "{reason}");
     harness.stop().await;
 }
 
@@ -405,7 +405,7 @@ async fn an_accepted_snooze_leaves_out_what_someone_filed_in_the_meantime() {
         .unwrap();
     harness.sweep().await;
     let change = harness.learning().await.changes.remove(0);
-    assert_eq!(change.title, "Snooze 2 suggestions from restarts for 30 days");
+    assert_eq!(change.title, "Snooze 2 suggestions from “Restarts” for 30 days");
 
     let [filed, waiting] = [&raised[0].fingerprint, &raised[1].fingerprint];
     harness.press(filed, crate::proto::SentinelActionKind::Open).await;

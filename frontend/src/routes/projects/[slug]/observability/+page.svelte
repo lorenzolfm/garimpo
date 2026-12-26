@@ -34,14 +34,14 @@
     formatWindowSeconds,
     missingSetupStep,
     parseServiceNamesInput,
-    severityTone,
     validateProbeDraft,
     type ProbeFeedView,
     type ProjectProbeKindName,
     type ProjectProbeSeverityName,
     type ProjectProbeView,
   } from "$lib/observability";
-  import { itemHref } from "$lib/inbox";
+  import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
+  import { itemHref, severityLabel } from "$lib/inbox";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
   import { tick, untrack } from "svelte";
   import type { PageData, PageProps } from "./$types";
@@ -346,7 +346,7 @@
           { label: "Signal" },
           { label: "Query" },
           { label: "Threshold / Window" },
-          { label: "Severity" },
+          { label: "Priority" },
           { label: "Status" },
           { label: "Actions", align: "right" },
         ]
@@ -355,7 +355,7 @@
           { label: "Signal" },
           { label: "Query" },
           { label: "Threshold / Window" },
-          { label: "Severity" },
+          { label: "Priority" },
           { label: "Status" },
         ],
   );
@@ -803,12 +803,7 @@
                 </div>
               </td>
               <td class="px-4 py-3 whitespace-nowrap">
-                <StatusBadge
-                  tone={severityTone(probe.severity)}
-                  label={probe.severity}
-                  live={false}
-                  size="sm"
-                />
+                <SeverityLabel severity={probe.severity} />
               </td>
               <td class="px-4 py-3 whitespace-nowrap">
                 <StatusBadge
@@ -1129,7 +1124,7 @@
             />
           </FormField>
 
-          <FormField for="probe-severity" label="Severity">
+          <FormField for="probe-severity" label="Priority">
             <SelectInput
               id="probe-severity"
               name="severity"
@@ -1137,7 +1132,7 @@
               bind:value={probeSeverity}
             >
               {#each SEVERITY_OPTIONS as sev (sev)}
-                <option value={sev}>{sev}</option>
+                <option value={sev}>{severityLabel(sev)}</option>
               {/each}
             </SelectInput>
           </FormField>

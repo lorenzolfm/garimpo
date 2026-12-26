@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import {
     Button,
     CopyButton,
@@ -12,6 +12,7 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
+  import { checkName } from "$lib/inbox";
   import { opinionsText, percent, timeToAction } from "$lib/sentinel";
   import {
     PROBE_SORT_OPTIONS,
@@ -108,7 +109,7 @@
     <h4 class="font-medium wrap-anywhere">{change.title}</h4>
     {#if change.status === "suggested" && change.suggestedAt}
       <span class="shrink-0 text-xs text-fg-secondary">
-        Suggested <Timestamp iso={change.suggestedAt} />
+        Suggested <RelativeTime iso={change.suggestedAt} />
       </span>
     {/if}
   </div>
@@ -134,7 +135,7 @@
       <summary
         class="cursor-pointer px-3.5 py-2.5 font-medium text-fg-secondary hover:text-fg-primary"
       >
-        The same change in the config file
+        Technical detail: the same change as configuration
       </summary>
       <div class="space-y-2.5 border-t border-border-subtle p-3.5">
         <div class="flex justify-end">
@@ -240,7 +241,7 @@
         </Button>
       {/each}
       {#if acceptedAt}
-        <span class="ml-1">Accepted <Timestamp iso={acceptedAt} /></span>
+        <span class="ml-1">Accepted <RelativeTime iso={acceptedAt} /></span>
       {/if}
     </div>
   {/if}
@@ -253,8 +254,8 @@
       {@const total = scorecard.total}
       <SurfaceCard as="div" padding="sm" class="space-y-4">
         <p class="text-sm text-fg-secondary">
-          Findings raised from <Timestamp iso={scorecard.since} /> to
-          <Timestamp iso={scorecard.until} />
+          Findings raised from <RelativeTime iso={scorecard.since} /> to
+          <RelativeTime iso={scorecard.until} />
         </p>
         <dl class="grid grid-cols-2 gap-4 sm:grid-cols-4">
           {@render number("Precision", percent(total.precision))}
@@ -286,11 +287,11 @@
       {#if sortedProbes.length}
         <div class="space-y-3">
           <div class="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
-            <SectionHeading id="outcomes-by-probe" title="Outcomes by probe" level="h3" />
+            <SectionHeading id="outcomes-by-check" title="Outcomes by check" level="h3" />
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs text-fg-secondary">Sort by:</span>
               <SegmentedToggle
-                label="Sort probes by"
+                label="Sort checks by"
                 hideLabel
                 layout="wrap"
                 tone="accent"
@@ -300,9 +301,9 @@
             </div>
           </div>
           <DataTable
-            caption="Outcomes by probe"
+            caption="Outcomes by check"
             columns={[
-              { label: "Probe" },
+              { label: "Check" },
               { label: "Raised", align: "right" },
               { label: "Acted on", align: "right" },
               { label: "Dismissed", align: "right" },
@@ -316,7 +317,7 @@
             {#each sortedProbes as probe (`${probe.project ?? ""}/${probe.probe}`)}
               <tr>
                 <td class="px-4 py-3">
-                  <span class="font-mono">{probe.probe}</span>
+                  <span title={probe.probe}>{checkName(probe.probe)}</span>
                   <span class="text-fg-secondary">
                     {probe.kind}{#if probe.project}
                       {" · "}
@@ -393,7 +394,7 @@
             <span class="wrap-anywhere">{change.title}</span>
             <span class="text-fg-secondary">
               {change.status}
-              {#if at}<Timestamp iso={at} />{/if}
+              {#if at}<RelativeTime iso={at} />{/if}
             </span>
           </li>
         {/each}

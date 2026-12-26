@@ -413,54 +413,67 @@ struct Text {
     rank: f64,
 }
 
-fn stuck_text(stuck: &[Stuck<'_>]) -> Option<Text> {
+fn stuck_text(project: &str, stuck: &[Stuck<'_>]) -> Option<Text> {
     let worst = stuck.first()?;
     let names: Vec<_> = stuck.iter().map(|found| found.target).collect();
     let subject = crate::insights::suggest::fuzzing::subject(&names);
-    let (title, finding) = if let [only] = stuck {
-        (
-            format!("{subject} finds no new code"),
-            format!(
-                "{subject} reached no new code in its latest {} runs. It stays at {} edges.",
-                only.runs, only.edges
-            ),
+    let them = crate::insights::suggest::fuzzing::them(&names);
+    let finding = if let [only] = stuck {
+        format!(
+            "{subject} reached no new code in its latest {} runs. It stays at {} covered branches.",
+            only.runs,
+            crate::insights::wording::count(only.edges)
         )
     } else {
-        (
-            format!("{} fuzz targets find no new code", stuck.len()),
-            format!(
-                "{subject} reached no new code in at least their latest {STUCK_RUNS_MIN} runs. \
-                 The worst is {}: {} runs at {} edges.",
-                worst.target, worst.runs, worst.edges
-            ),
+        format!(
+            "{subject} reached no new code in at least their latest {STUCK_RUNS_MIN} runs. The \
+             worst is {}, with {} runs at {} covered branches.",
+            crate::insights::wording::name(worst.target),
+            worst.runs,
+            crate::insights::wording::count(worst.edges)
         )
     };
     Some(Text {
-        title,
+        title: crate::insights::wording::stuck_title(project, &names),
         finding,
-        action: "Give the listed targets better seeds or structured inputs, the worst first, so \
-                 that they reach new code.",
-        impact: "The time of the fuzzing slots goes to runs that reach new code",
+        action: "Give the listed targets better example inputs or structured ones, the worst \
+                 first, so that they reach new code.",
+        impact: "The fuzzing slots spend their time on runs that reach new code",
         metric_name: "fuzz_coverage_edges",
         details: stuck.iter().map(Stuck::describe).collect(),
         runs: stuck.iter().map(|found| found.runs).sum(),
         options: crate::insights::suggest::make_options(vec![
             crate::insights::suggest::make_option(
-                "Add realistic seed inputs and a libFuzzer dictionary",
-                "Unblocks magic-byte/header parsing quickly with low code risk.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Add realistic example inputs for {them}"),
+                "Good examples and a list of the format's keywords get the fuzzer past the first \
+                 checks of the input. No product code changes.",
+                [
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::LOW,
+                ],
                 true,
             ),
             crate::insights::suggest::make_option(
-                "Switch the targets to structure-aware Arbitrary input generation",
-                "Reaches deep semantic branches much faster; requires updating harness types.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Generate structured inputs for {them}"),
+                "The fuzzer then starts from valid values and gets deeper into the code. Somebody \
+                 has to describe the types of the input in the harness.",
+                [
+                    crate::insights::suggest::HIGH,
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                ],
                 false,
             ),
             crate::insights::suggest::make_option(
-                "Fuzz the saturated targets less often",
-                "Frees worker budget for active targets, but lowers chance of rare deep bugs.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Run {them} less often"),
+                "The slots are then free for targets that still find something. A rare problem in \
+                 this code would show up later.",
+                [
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::MEDIUM,
+                ],
                 false,
             ),
         ]),
@@ -469,57 +482,73 @@ fn stuck_text(stuck: &[Stuck<'_>]) -> Option<Text> {
     })
 }
 
-fn slower_text(slower: &[Slower<'_>]) -> Option<Text> {
+fn slower_text(project: &str, slower: &[Slower<'_>]) -> Option<Text> {
     let worst = slower.first()?;
     let names: Vec<_> = slower.iter().map(|found| found.target).collect();
     let subject = crate::insights::suggest::fuzzing::subject(&names);
-    let lost = (1.0 - worst.kept()) * 100.0;
-    let (title, finding) = if let [only] = slower {
-        (
-            format!("{subject} got {lost:.0}% slower"),
-            format!(
-                "{subject} fell from a median of {:.0} to {:.0} exec/s, and its latest {} runs \
-                 show it. It reached no new code that explains it.",
-                only.usual, only.speed, only.runs
-            ),
+    let them = crate::insights::suggest::fuzzing::them(&names);
+    let lost = 1.0 - worst.kept();
+    let speeds = format!(
+        "from {} to {} inputs a second",
+        crate::insights::wording::number(worst.usual),
+        crate::insights::wording::number(worst.speed)
+    );
+    let finding = if let [only] = slower {
+        format!(
+            "{subject} fell {speeds}, and its latest {} runs show it. It reached no new code that \
+             explains it.",
+            only.runs
         )
     } else {
-        (
-            format!("{} fuzz targets got slower", slower.len()),
-            format!(
-                "{subject} are clearly slower than before, in at least their latest \
-                 {SLOW_RUNS_MIN} runs. They reached no new code that explains it. The worst is \
-                 {}: {lost:.0}% slower, from a median of {:.0} to {:.0} exec/s.",
-                worst.target, worst.usual, worst.speed
-            ),
+        format!(
+            "{subject} are clearly slower than before, in at least their latest {SLOW_RUNS_MIN} \
+             runs. They reached no new code that explains it. The worst is {}, which got {} \
+             slower, {speeds}.",
+            crate::insights::wording::name(worst.target),
+            crate::insights::wording::percent(lost)
         )
     };
     Some(Text {
-        title,
+        title: crate::insights::wording::slower_title(project, &names, lost),
         finding,
         action: "Find what slowed the listed targets since their earlier runs, the worst first, \
                  and restore their speed.",
-        impact: "The listed targets run as many executions in a slot as before",
+        impact: "The fuzz targets try as many inputs in each run as before",
         metric_name: "fuzz_execs_per_sec",
         details: slower.iter().map(Slower::describe).collect(),
         runs: slower.iter().map(|found| found.runs).sum(),
         options: crate::insights::suggest::make_options(vec![
             crate::insights::suggest::make_option(
-                "Profile hot allocations or quadratic loops introduced in harness",
-                "Restores fuzz throughput directly; needs flamegraph or perf comparison.",
-                database::types::insights::OptionEffort::Medium,
+                &format!("Find what made {them} slower"),
+                "Compare a profile of the harness from before and after the change. Look for new \
+                 allocations and for loops that grow with the input.",
+                [
+                    crate::insights::suggest::HIGH,
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                ],
                 true,
             ),
             crate::insights::suggest::make_option(
-                "Bound max_len and skip oversized inputs in fuzz harness",
-                "Immediately recovers exec/s, but narrows maximum input size explored.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Limit the size of the inputs of {them}"),
+                "The speed comes back at once. The fuzzer then never tries larger inputs, so a \
+                 problem there stays hidden.",
+                [
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::MEDIUM,
+                ],
                 false,
             ),
             crate::insights::suggest::make_option(
-                "Minimize bloated corpus entries slowing per-iteration replay",
-                "Reduces corpus overhead without code edits; may need periodic re-minimization.",
-                database::types::insights::OptionEffort::Low,
+                &format!("Clean up the saved inputs of {them}"),
+                "Fewer and smaller inputs make each run start faster. The code stays the same, but \
+                 the cleanup has to run again from time to time.",
+                [
+                    crate::insights::suggest::MEDIUM,
+                    crate::insights::suggest::LOW,
+                    crate::insights::suggest::LOW,
+                ],
                 false,
             ),
         ]),
@@ -535,8 +564,8 @@ pub(super) fn suggest(
     let histories = &inputs.fuzz_histories;
     for card in TrendCard::ALL {
         let text = match card {
-            TrendCard::Stuck => stuck_text(&stuck_targets(histories)),
-            TrendCard::Slower => slower_text(&slower_targets(histories)),
+            TrendCard::Stuck => stuck_text(&inputs.project_slug, &stuck_targets(histories)),
+            TrendCard::Slower => slower_text(&inputs.project_slug, &slower_targets(histories)),
         };
         let Some(text) = text else {
             continue;
@@ -767,12 +796,12 @@ mod tests {
             panic!("expected two cards, got {}", cards.len());
         };
         assert_eq!(slower.fingerprint.as_str(), "fuzz:slower");
-        assert_eq!(slower.title.as_str(), "20 fuzz targets got slower");
+        assert_eq!(slower.title.as_str(), "20 fuzz targets of garimpo got slower");
         assert_eq!(slower.evidence.details().len(), 20);
         assert!(slower.evidence.details()[0].starts_with("target-007: 100 exec/s, 90% below"));
         assert!((slower.baseline_value.get() - 20.0 / 128.0).abs() < 1e-9);
         assert_eq!(stuck.fingerprint.as_str(), "fuzz:stuck");
-        assert_eq!(stuck.title.as_str(), "128 fuzz targets find no new code");
+        assert_eq!(stuck.title.as_str(), "128 fuzz targets of garimpo find no new code");
         assert_eq!(stuck.evidence.details().len(), targets);
         assert!(
             stuck.evidence.summary().contains("(target-020, target-021, target-022, 125 more)")

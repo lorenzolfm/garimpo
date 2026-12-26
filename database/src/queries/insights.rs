@@ -1345,9 +1345,10 @@ pub async fn list_for_inbox(
 
 pub async fn shown_copies_of(
     connection: &mut crate::ReadConnection<'_>,
-    finding: &crate::types::sentinel::SentinelFingerprint,
+    findings: &[crate::types::sentinel::SentinelFingerprint],
 ) -> Result<Vec<Insight>, crate::Error> {
-    let copies = crate::types::insights::InsightFingerprint::copies_of(finding);
+    let copies: Vec<_> =
+        findings.iter().flat_map(crate::types::insights::InsightFingerprint::copies_of).collect();
     crate::schema::insights::table
         .filter(crate::schema::insights::fingerprint.eq_any(copies))
         .filter(is_answered())

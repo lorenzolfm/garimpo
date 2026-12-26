@@ -163,13 +163,7 @@ describe("morning briefing branch matching and parsers", () => {
     assert.equal(briefing.matchesDefaultBranch("refs/heads/main", ""), false);
   });
 
-  it("parses finding severities, states, and validated detail links", () => {
-    assert.equal(briefing.parseFindingSeverity("critical"), "critical");
-    assert.equal(briefing.parseFindingSeverity(" WARNING "), "warning");
-    assert.equal(briefing.parseFindingSeverity("info"), "info");
-    assert.equal(briefing.parseFindingSeverity(""), "unknown");
-    assert.equal(briefing.parseFindingSeverity("   "), "unknown");
-
+  it("parses finding states and validated detail links", () => {
     assert.equal(briefing.parseFindingState("open"), "open");
     assert.equal(briefing.parseFindingState("closed completed"), "closed completed");
     assert.equal(briefing.parseFindingState(""), "unknown");
@@ -401,7 +395,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_A,
                 title: "Info drift",
                 subject: "worker-1",
-                severity: "info",
+                grade: "low",
                 state: "open",
                 lastSeen: "2026-12-17T07:50:00.000Z",
               },
@@ -409,7 +403,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_B,
                 title: "Disk critical",
                 subject: "homelab-1",
-                severity: "critical",
+                grade: "critical",
                 state: "open",
                 lastSeen: "2026-12-17T07:40:00.000Z",
               },
@@ -417,7 +411,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_C,
                 title: "Muted alert",
                 subject: "homelab-2",
-                severity: "critical",
+                grade: "critical",
                 state: "muted",
                 lastSeen: "2026-12-17T07:59:00.000Z",
               },
@@ -425,7 +419,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_D,
                 title: "Queue warning",
                 subject: "control",
-                severity: "warning",
+                grade: "medium",
                 state: "open",
                 lastSeen: "2026-12-17T07:55:00.000Z",
               },
@@ -448,15 +442,11 @@ describe("deriveMorningBriefing", () => {
     assert.equal(derived.alerts.findings.data.openCount, 3);
     assert.equal(derived.alerts.findings.data.hasMore, true);
     assert.deepEqual(
-      derived.alerts.findings.data.items.map((item) => [
-        item.fingerprint,
-        item.severity,
-        item.href,
-      ]),
+      derived.alerts.findings.data.items.map((item) => [item.fingerprint, item.grade, item.href]),
       [
         [VALID_FINGERPRINT_B, "critical", `/inbox/finding/${VALID_FINGERPRINT_B}`],
-        [VALID_FINGERPRINT_D, "warning", `/inbox/finding/${VALID_FINGERPRINT_D}`],
-        [VALID_FINGERPRINT_A, "info", `/inbox/finding/${VALID_FINGERPRINT_A}`],
+        [VALID_FINGERPRINT_D, "medium", `/inbox/finding/${VALID_FINGERPRINT_D}`],
+        [VALID_FINGERPRINT_A, "low", `/inbox/finding/${VALID_FINGERPRINT_A}`],
       ],
     );
   });
@@ -668,7 +658,7 @@ describe("MorningBriefingCards SSR", () => {
                 fingerprint: VALID_FINGERPRINT_A,
                 title: "High disk usage",
                 subject: "homelab-1",
-                severity: "warning",
+                grade: "medium",
                 state: "open",
                 lastSeen: NOW_ISO,
               },
@@ -698,6 +688,8 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /12/);
     assert.match(body, /Fuzz crash/);
     assert.match(body, /High disk usage/);
+    assert.match(body, /<\/svg>(?:<!--[^>]*-->|\s)*Medium/);
+    assert.doesNotMatch(body, />warning</);
     assert.doesNotMatch(body, /role="status"/);
 
     const targetSizePattern =

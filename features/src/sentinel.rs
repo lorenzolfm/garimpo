@@ -128,6 +128,10 @@ pub struct ListedFindings {
         database::types::sentinel::SentinelFingerprint,
         database::queries::sentinel::SentinelAction,
     >,
+    pub grades: std::collections::BTreeMap<
+        database::types::sentinel::SentinelFingerprint,
+        sentinel::grade::Grade,
+    >,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -506,6 +510,12 @@ pub(crate) fn reconstruct_finding(
 }
 
 #[must_use]
+pub fn title_of(row: &database::queries::sentinel::SentinelFinding) -> String {
+    reconstruct_finding(row)
+        .map_or_else(|_| row.title.as_str().to_owned(), |finding| finding.title().to_owned())
+}
+
+#[must_use]
 pub fn explore_links_for_finding(
     row: &database::queries::sentinel::SentinelFinding,
     grafana_url: Option<&sentinel::config::GrafanaUrl>,
@@ -712,7 +722,8 @@ pub async fn list_findings(
             let waiting =
                 database::queries::sentinel::waiting_suggestions_for(connection, &shown).await?;
             let waiting = waiting.into_iter().map(|row| (row.fingerprint.clone(), row)).collect();
-            Ok(ListedFindings { page, waiting })
+            let grades = crate::inbox::grades(connection, page.findings.clone()).await?;
+            Ok(ListedFindings { page, waiting, grades })
         })
         .await?;
     Ok(ListFindingsOutcome::Listed(listed))
