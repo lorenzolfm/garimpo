@@ -8942,6 +8942,9 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
         serde_json::json!({"skip_if_newer_ready": "true", "secrets": ["TOKEN"]}),
         serde_json::json!({"skip_if_newer_ready": true, "secrets": []}),
         serde_json::json!({"skip_if_newer_ready": true, "secrets": [null]}),
+        serde_json::json!({"prepare": true}),
+        serde_json::json!({"prepare": "true", "secrets": ["TOKEN"]}),
+        serde_json::json!({"prepare": true, "secrets": []}),
         serde_json::json!({"skip_reason": "paths", "allow_failure": true}),
         serde_json::json!({"safe_to_retry": "true"}),
         serde_json::json!({"safe_to_retry": null}),
@@ -10399,16 +10402,23 @@ async fn deploy_push(
     check: bool,
     opt_in: bool,
 ) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    let deploy =
+        serde_json::json!({"secrets": ["TOKEN"], "skip_if_newer_ready": opt_in, "retries": 2});
+    push_with_deploy(pool, project, seed, check, deploy).await
+}
+
+async fn push_with_deploy(
+    pool: &database::Pool,
+    project: database::types::ProjectId,
+    seed: usize,
+    check: bool,
+    deploy: serde_json::Value,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
     let mut jobs = Vec::new();
     if check {
         jobs.push(ci_step("build", vec![], 1, serde_json::json!({}))?);
     }
-    jobs.push(ci_step(
-        "deploy",
-        if check { vec!["build"] } else { vec![] },
-        3,
-        serde_json::json!({"secrets": ["TOKEN"], "skip_if_newer_ready": opt_in, "retries": 2}),
-    )?);
+    jobs.push(ci_step("deploy", if check { vec!["build"] } else { vec![] }, 3, deploy)?);
     let base_sha = Some(database::types::Commit::try_from(format!("{:040x}", seed - 1))?);
     let trigger = database::queries::ci_runs::RunTrigger::Push { base_sha };
     let input = database::queries::ci_runs::CreateRunInput {
@@ -10467,6 +10477,189 @@ async fn ready_deploys_skip_waiting_merges_and_preserve_the_running_deploy()
                 reason: database::queries::ci_runs::SkipReason::Replaced(by), ..
             } if by == ids[2]
         )));
+    }
+    Ok(())
+}
+
+async fn prepared_push(
+    pool: &database::Pool,
+    project: database::types::ProjectId,
+    seed: usize,
+    check: bool,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    let deploy = serde_json::json!({
+        "secrets": ["TOKEN"], "prepare": true, "skip_if_newer_ready": true, "retries": 2,
+    });
+    push_with_deploy(pool, project, seed, check, deploy).await
+}
+
+async fn waiting_prepares(
+    pool: &database::Pool,
+    worker: &database::queries::ci_workers::Worker,
+) -> Result<Vec<database::types::JobId>, database::Error> {
+    pool.read(async |connection| {
+        database::queries::ci_runs::list_waiting_prepares(connection, worker.id).await
+    })
+    .await
+}
+
+fn deploy_job(
+    run: &database::queries::ci_runs::RunWithJobs,
+) -> Result<database::types::JobId, &'static str> {
+    let deploy = run.jobs.iter().find(|job| job.name.as_str() == "deploy");
+    deploy.map(|job| job.id).ok_or("the run has no deploy")
+}
+
+#[tokio::test]
+async fn a_deploy_worker_prepares_the_oldest_waiting_deploys_until_they_are_leased_or_cancelled()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 1).await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let first = prepared_push(pool, project.id, 1, true).await?;
+    let second = prepared_push(pool, project.id, 2, true).await?;
+    let both = [deploy_job(&first)?, deploy_job(&second)?];
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both);
+    assert_eq!(waiting_prepares(pool, &worker).await?, []);
+    assert!(next_lease(pool, deployer.id).await?.is_none(), "preparing is not leasing");
+
+    let build = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(build.run.id, first.run.id);
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both);
+    let _ = finish_step(pool, worker.id, &build, failed_step()).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both[1..], "a failed check ends it");
+
+    let build = lease_ready_job(pool, worker.id, ttl).await?;
+    succeed_leased_job(pool, worker.id, build.job.id, build.lease_id, ttl).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both[1..], "it is ready but not leased");
+    assert_eq!(next_lease(pool, deployer.id).await?.unwrap().job.id, both[1]);
+    assert_eq!(waiting_prepares(pool, &deployer).await?, []);
+
+    let third = prepared_push(pool, project.id, 3, true).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, [deploy_job(&third)?]);
+    let cancelled = pool
+        .write(async |connection| {
+            let reason = database::types::RunCancelReason::UserRequested;
+            database::queries::ci_runs::cancel_run(connection, third.run.id, reason).await
+        })
+        .await?;
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+    assert_eq!(waiting_prepares(pool, &deployer).await?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_newer_ready_deploy_ends_the_prepare_command_that_it_replaces()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let old = prepared_push(pool, project.id, 1, false).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, [deploy_job(&old)?]);
+    let checking = prepared_push(pool, project.id, 2, true).await?;
+    let both = [deploy_job(&old)?, deploy_job(&checking)?];
+    assert_eq!(waiting_prepares(pool, &deployer).await?, both, "its checks still run");
+    let ready = prepared_push(pool, project.id, 3, false).await?;
+    assert_eq!(waiting_prepares(pool, &deployer).await?, [deploy_job(&ready)?]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_push_to_the_default_branch_that_may_get_its_secrets_is_prepared()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/*").await?;
+    store_secret(pool, project.id, "TOKEN", "refs/tags/*").await?;
+    store_secret(pool, project.id, "RELEASE", "refs/heads/release").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let push = || database::queries::ci_runs::RunTrigger::Push { base_sha: None };
+    let deploy = |spec: serde_json::Value| ci_step("deploy", vec!["build"], 1, spec);
+    let prepared = || serde_json::json!({"secrets": ["TOKEN"], "prepare": true});
+    let cases = [
+        (push(), "refs/heads/main", prepared(), true),
+        (push(), "refs/heads/release", prepared(), false),
+        (push(), "refs/tags/v1", prepared(), false),
+        (pull_request_trigger()?, "refs/pull/7/head", prepared(), false),
+        (
+            database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
+            "refs/heads/main",
+            prepared(),
+            false,
+        ),
+        (push(), "refs/heads/main", serde_json::json!({"secrets": ["TOKEN"]}), false),
+        (
+            push(),
+            "refs/heads/main",
+            serde_json::json!({"secrets": ["TOKEN"], "prepare": false}),
+            false,
+        ),
+        (
+            push(),
+            "refs/heads/main",
+            serde_json::json!({"secrets": ["TOKEN", "RELEASE"], "prepare": true}),
+            false,
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (index, (trigger, ref_name, spec, listed)) in cases.into_iter().enumerate() {
+        let jobs = vec![ci_step("build", vec![], 1, serde_json::json!({}))?, deploy(spec)?];
+        let run = run_on_ref(pool, project.id, trigger, ref_name, index + 1, jobs).await?;
+        if listed {
+            expected.push(deploy_job(&run)?);
+        }
+        assert_eq!(waiting_prepares(pool, &deployer).await?, expected, "case {index}");
+    }
+    assert_eq!(expected.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_prepares_only_what_it_could_lease() -> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let most = usize::from(database::queries::ci_runs::WAITING_PREPARES_MAX.get());
+    let mut expected = Vec::new();
+    for seed in 1..=most + 1 {
+        expected.push(deploy_job(&prepared_push(pool, project.id, seed, true).await?)?);
+    }
+    expected.truncate(most);
+    assert_eq!(waiting_prepares(pool, &deployer).await?, expected);
+    for (stop, resume) in [
+        ("UPDATE workers SET paused = TRUE", "UPDATE workers SET paused = FALSE"),
+        ("UPDATE workers SET accepting_work = FALSE", "UPDATE workers SET accepting_work = TRUE"),
+        ("UPDATE workers SET labels = '{nix}'", "UPDATE workers SET labels = '{nix,deploy}'"),
+        ("UPDATE workers SET labels = '{deploy}'", "UPDATE workers SET labels = '{nix,deploy}'"),
+        ("UPDATE projects SET enabled = FALSE", "UPDATE projects SET enabled = TRUE"),
+        ("DELETE FROM project_secrets", "SELECT 1"),
+    ] {
+        client.execute(stop, &[]).await?;
+        assert_eq!(waiting_prepares(pool, &deployer).await?, [], "{stop}");
+        client.execute(resume, &[]).await?;
+        if resume != "SELECT 1" {
+            assert_eq!(waiting_prepares(pool, &deployer).await?, expected, "{resume}");
+        }
     }
     Ok(())
 }

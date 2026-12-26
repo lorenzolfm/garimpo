@@ -349,6 +349,7 @@ pub struct Context {
     pub headroom: crate::headroom::HeadroomSampler,
     pub machine_watch: MachineWatch,
     pub running_jobs: crate::workstation::RunningJobs,
+    pub prepares: crate::prepare::Prepares,
     pub nix_gc: crate::nix_gc::NixGc,
     pub has_nix: bool,
 }
@@ -391,6 +392,11 @@ impl MachineWatch {
 impl Context {
     pub fn request_heartbeat(&self) {
         self.heartbeat_wake.notify_one();
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.active_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || self.prepares.is_running()
     }
 
     async fn nix_daemon_ready(&self, slot: u16) -> bool {
@@ -897,7 +903,7 @@ async fn heartbeats(context: std::sync::Arc<Context>, probe: Probe) -> Result<()
 async fn lease_in_lane(
     context: &Context,
     lane: Option<crate::proto::lease_lane_input::Lane>,
-) -> Result<Option<crate::proto::LeasedJobAssignment>, tonic::Status> {
+) -> Result<crate::proto::LeaseJobResponse, tonic::Status> {
     let ttl = context.options.lease_ttl;
     let mut request = tonic::Request::new(crate::proto::LeaseJobRequest {
         lease_ttl: Some(prost_types::Duration {
@@ -907,7 +913,24 @@ async fn lease_in_lane(
         lane: lane.map(|lane| crate::proto::LeaseLaneInput { lane: Some(lane) }),
     });
     request.set_timeout(RPC_TIMEOUT);
-    Ok(context.client.clone().lease_job(request).await?.into_inner().assignment)
+    Ok(context.client.clone().lease_job(request).await?.into_inner())
+}
+
+fn start_prepare(context: &std::sync::Arc<Context>, waiting: &[i64]) {
+    let Some(preparation) = context.prepares.choose(waiting) else {
+        return;
+    };
+    let context = std::sync::Arc::clone(context);
+    tokio::spawn(async move {
+        let preparing = std::sync::Arc::clone(&context);
+        let prepared =
+            tokio::spawn(async move { crate::job::prepare(&preparing, preparation).await });
+        if let Err(error) = prepared.await {
+            tracing::error!(%error, "a prepare command panicked; stopping the worker");
+            context.shutdown.cancel();
+        }
+        context.local_work.reap_if_idle();
+    });
 }
 
 async fn wait_dedicated_lanes(context: &Context) -> bool {
@@ -946,8 +969,7 @@ async fn gate_monitor(context: std::sync::Arc<Context>) {
             () = context.shutdown.cancelled() => return,
             () = tokio::time::sleep(interval) => {},
         }
-        let has_active = context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0;
-        let changed = context.gate.poll_once(has_active).await;
+        let changed = context.gate.poll_once(context.is_busy()).await;
         if changed {
             context.request_heartbeat();
         }
@@ -1018,8 +1040,7 @@ async fn collect_garbage_when_idle(context: &Context) -> bool {
         .gate
         .current_veto()
         .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk);
-    let is_idle = context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0;
-    if !(context.has_nix && is_idle && waits_for_disk) {
+    if !context.has_nix || context.is_busy() || !waits_for_disk {
         return false;
     }
     context
@@ -1036,6 +1057,7 @@ async fn collect_garbage_when_idle(context: &Context) -> bool {
 async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
     while !context.shutdown.is_cancelled() {
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
+            context.prepares.stop(crate::prepare::StopReason::Draining);
             pause(&context, context.poll_every).await;
             continue;
         }
@@ -1053,10 +1075,14 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
         let Some(mut permit) = context.slots.wait_for_lease_permit(&context.shutdown).await else {
             break;
         };
-        let turn = tokio::select! {
-            biased;
-            () = context.shutdown.cancelled() => break,
-            turn = context.local_work.share() => turn,
+        let turn = if context.prepares.is_running() {
+            context.local_work.postpone()
+        } else {
+            tokio::select! {
+                biased;
+                () = context.shutdown.cancelled() => break,
+                turn = context.local_work.share() => turn,
+            }
         };
         if context.draining.load(std::sync::atomic::Ordering::Relaxed)
             || !context.gate.check_before_lease(&context.heartbeat_wake).await
@@ -1071,7 +1097,7 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             .load(std::sync::atomic::Ordering::Relaxed)
             .then_some(crate::proto::lease_lane_input::Lane::Build(()));
         match lease_in_lane(&context, lane).await {
-            Ok(Some(mut assignment)) => {
+            Ok(crate::proto::LeaseJobResponse { assignment: Some(mut assignment), .. }) => {
                 if context.options.is_deploy_worker() {
                     if let Some(reason) = crate::job::deploy_refusal(&assignment) {
                         context.shutdown.cancel();
@@ -1123,9 +1149,14 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                     pause(&context, context.poll_every).await;
                 }
             },
-            Ok(None) => {
+            Ok(crate::proto::LeaseJobResponse { assignment: None, prepares }) => {
                 drop(turn);
                 drop(permit);
+                if context.options.is_deploy_worker()
+                    && let Some(waiting) = prepares
+                {
+                    start_prepare(&context, &waiting.job_ids);
+                }
                 pause(&context, context.poll_every).await;
             },
             Err(status) => {
@@ -1178,7 +1209,7 @@ async fn eval_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> Result<(
         }
         match lease_in_lane(&context, Some(crate::proto::lease_lane_input::Lane::NixEval(()))).await
         {
-            Ok(Some(assignment)) => {
+            Ok(crate::proto::LeaseJobResponse { assignment: Some(assignment), .. }) => {
                 let job_kind = assignment.job.as_ref().map(crate::proto::Job::kind);
                 if job_kind != Some(crate::proto::JobKind::NixEval) {
                     tracing::error!(
@@ -1205,7 +1236,7 @@ async fn eval_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> Result<(
                     pause(&context, context.poll_every).await;
                 }
             },
-            Ok(None) => {
+            Ok(crate::proto::LeaseJobResponse { assignment: None, .. }) => {
                 drop(turn);
                 pause(&context, context.poll_every).await;
             },
@@ -1255,7 +1286,7 @@ async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> 
         match lease_in_lane(&context, Some(crate::proto::lease_lane_input::Lane::CachedBuild(())))
             .await
         {
-            Ok(Some(assignment)) => {
+            Ok(crate::proto::LeaseJobResponse { assignment: Some(assignment), .. }) => {
                 let job_kind = assignment.job.as_ref().map(crate::proto::Job::kind);
                 if job_kind != Some(crate::proto::JobKind::NixBuild) {
                     tracing::error!(
@@ -1301,7 +1332,7 @@ async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> 
                     );
                 }
             },
-            Ok(None) => {
+            Ok(crate::proto::LeaseJobResponse { assignment: None, .. }) => {
                 drop(turn);
                 pause(&context, context.poll_every).await;
             },
@@ -1480,6 +1511,7 @@ pub async fn serve_with_runtime(
         headroom,
         machine_watch,
         running_jobs: crate::workstation::RunningJobs::default(),
+        prepares: crate::prepare::Prepares::default(),
         nix_gc,
         has_nix: probe.nix,
         options,
@@ -1566,6 +1598,7 @@ pub async fn serve_with_runtime(
         }
     }
     context.shutdown.cancel();
+    context.prepares.ended().await;
     for task in [gate_task, machine_task].into_iter().flatten() {
         task.await.map_err(Error::Task)?;
     }

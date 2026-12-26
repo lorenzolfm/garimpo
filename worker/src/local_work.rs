@@ -82,6 +82,15 @@ impl LocalWork {
         }
     }
 
+    #[must_use]
+    pub fn postpone(&self) -> Turn {
+        Turn {
+            lock: std::sync::Arc::clone(&self.lock),
+            contained: self.contained,
+            hold: Hold::Nothing,
+        }
+    }
+
     pub fn reap_if_idle(&self) {
         if self.contained
             && let Ok(_alone) = self.lock.try_write()
@@ -95,6 +104,13 @@ impl LocalWork {
 impl Turn {
     pub fn leave(&mut self) {
         self.hold = Hold::Nothing;
+    }
+
+    pub async fn share(&mut self) {
+        if matches!(self.hold, Hold::Nothing) {
+            let guard = std::sync::Arc::clone(&self.lock).read_owned().await;
+            self.hold = Hold::Shared { _guard: guard };
+        }
     }
 
     pub async fn go_alone(&mut self) -> Result<(), AloneError> {

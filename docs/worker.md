@@ -610,6 +610,41 @@ deploy step whatever it must be able to trust.
 Upgrade the server before you start its first deploy worker, because an older server sends that worker
 any job. Steps with secrets wait until the deploy worker is online.
 
+### Prepare a deploy while the checks run
+
+A deploy worker is idle until the checks of a push pass. Name a prepare command to use that time:
+
+```toml
+[[steps]]
+name = "deploy"
+secrets = ["DEPLOY_TOKEN"]
+command = ["nix", "run", ".#deploy"]
+env = { GARIMPO_PREPARE = "nix build --no-link --print-build-logs .#deploy" }
+```
+
+For a push to the default branch, the deploy worker runs it once the evaluation has planned the
+run's steps. The step finds the result in the worker's Nix store. The command should only build,
+because the checks may still fail.
+
+- It is split at spaces and runs without a shell, so quotes, `$`, `|` and similar characters make
+  `ci.toml` invalid. So does `GARIMPO_PREPARE` on a step without secrets.
+- It has the step's `env`, `sandbox` and `timeout_secs`, but no secrets and no artifacts.
+- A ready deploy goes first. If it is another one, the worker stops the command and starts it again
+  after that deploy. If it is the command's own deploy, the worker lets the command finish.
+- The worker stops the command if a check fails, the run is cancelled, a newer commit replaces the
+  step, or you pause or drain the worker.
+- If the command fails, the run goes on and the step builds everything itself.
+
+The step's log starts with the last 256 KiB of the command's output and a line that says how it
+went. While the command runs, only the deploy worker's own log shows it.
+
+A prepare command runs code from the default branch before its checks pass. Read [what that
+means](security-policy.md#prepare-commands) first. The design is in
+[012-prepare-commands.md](design/012-prepare-commands.md).
+
+Upgrade the server, the deploy worker and the workers that evaluate, in any order. Until all three
+are new, the command doesn't run.
+
 ### Flake inputs of a deploy
 
 A deploy doesn't need github.com for the flake inputs that CI already fetched for the same commit:
@@ -651,6 +686,8 @@ each step runs as the worker's user. The worker keeps them apart in time:
 - A step with secrets runs alone. Its job fetches the commit, then waits for the worker's other
   jobs to end. The worker leases nothing new until that job is over. A batch job in a Kubernetes
   pod doesn't count, because it runs outside the worker's container.
+- A [prepare command](#prepare-a-deploy-while-the-checks-run) also runs alone, and all of this list
+  applies to it. It ends before the job of a step with secrets fetches anything.
 - Before the step, the worker kills every process that earlier jobs left. This also ends the
   `nix-store` sessions that hold temporary GC roots. If garbage collection then removes a
   derivation, its build starts from the checkout instead.
