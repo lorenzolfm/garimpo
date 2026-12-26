@@ -4252,6 +4252,7 @@ memory_mib = 4096
                     gate,
                     headroom.as_ref(),
                     report,
+                    database::queries::ci_workers::NixDaemonMemoryReport::Unlimited,
                     None,
                 )
                 .await

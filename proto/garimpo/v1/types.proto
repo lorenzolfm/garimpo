@@ -362,6 +362,12 @@ message Worker {
   optional WorkerBudgetLimit budget_limit = 24;
   optional WorkerBudgetReservation budget_reservation = 25;
   bool fallback = 26;
+  optional NixDaemonMemory nix_daemon_memory = 27;
+}
+
+message NixDaemonMemory {
+  uint32 limit_mib = 1;
+  uint32 room_mib = 2;
 }
 
 message ProjectNames {

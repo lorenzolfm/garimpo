@@ -160,11 +160,15 @@ impl JobSizes {
         scheduler::PlacementHeadroom { memory_mib, cores_millicores }
     }
 
-    fn on_fixed_slots(&self, job: &PlacementJob) -> scheduler::PlacementHeadroom {
+    fn on_fixed_slots(
+        &self,
+        job: &PlacementJob,
+        default_memory_mib: u32,
+    ) -> scheduler::PlacementHeadroom {
         let expected = self.expected(job);
         let (memory, cores) = self.prior_peak(job);
         scheduler::PlacementHeadroom {
-            memory_mib: expected.memory_mib().max(memory.unwrap_or(0)),
+            memory_mib: expected.memory.value_or(default_memory_mib).max(memory.unwrap_or(0)),
             cores_millicores: expected.cores_millicores().max(cores.unwrap_or(0)),
         }
     }
@@ -187,6 +191,7 @@ enum BuildSeats {
     Fixed {
         free: usize,
         live: Option<scheduler::PlacementHeadroom>,
+        daemon_memory_free_mib: Option<u32>,
     },
     Budget {
         budget: crate::queries::ci_workers::WorkerBudget,
@@ -204,6 +209,8 @@ enum BuildBlock {
     NoFreeSlot,
     BelowMemoryFloor,
     TooBig,
+    NoDaemonMemory,
+    NeverFitsDaemon(crate::queries::ci_workers::NixDaemonMemory),
 }
 
 struct Seat {
@@ -263,6 +270,7 @@ impl Seat {
                 crate::queries::ci_workers::WorkerScheduling::Budget { budget, reservation },
                 Some((live, reported_at)),
             ) if mode == SeatMode::AsConfigured && worker.supports_budget_leasing => {
+                let budget = budget.within_nix_daemon(worker.nix_daemon_memory);
                 let footprints: Vec<_> = active
                     .iter()
                     .filter(|job| job.counts_against_budget(has_owner_budget))
@@ -289,6 +297,14 @@ impl Seat {
             },
             (_, live) => BuildSeats::Fixed {
                 free: fixed_limit.saturating_sub(build_jobs),
+                daemon_memory_free_mib: worker.nix_daemon_memory.map(|daemon| {
+                    let default_mib = daemon.default_slot_memory_mib(worker.max_concurrency);
+                    active
+                        .iter()
+                        .filter(|job| job.effective_lane() == crate::types::JobLeaseLane::Build)
+                        .map(|job| job.leased_memory_mib(default_mib))
+                        .fold(daemon.room_mib(), u32::saturating_sub)
+                }),
                 live: live.map(|(live, reported_at)| {
                     active
                         .iter()
@@ -331,9 +347,14 @@ impl Seat {
         self.worker.lifecycle.is_schedulable() && !self.worker.labels.reserve_for_deploys()
     }
 
-    const fn left(&self) -> Option<scheduler::PlacementHeadroom> {
+    fn left(&self) -> Option<scheduler::PlacementHeadroom> {
         match self.builds {
-            BuildSeats::Fixed { live, .. } => live,
+            BuildSeats::Fixed { live, daemon_memory_free_mib, .. } => {
+                live.map(|live| scheduler::PlacementHeadroom {
+                    memory_mib: live.memory_mib.min(daemon_memory_free_mib.unwrap_or(u32::MAX)),
+                    ..live
+                })
+            },
             BuildSeats::Budget { free, .. } => Some(free),
         }
     }
@@ -348,7 +369,14 @@ impl Seat {
             return scheduler::PlacementHeadroom { memory_mib: 0, cores_millicores: 0 };
         }
         match self.builds {
-            BuildSeats::Fixed { .. } => sizes.on_fixed_slots(job),
+            BuildSeats::Fixed { .. } => {
+                let default_memory_mib =
+                    self.worker.nix_daemon_memory.map_or(
+                        crate::queries::job_resources::DEFAULT_EXPECTED_MEMORY_MIB,
+                        |daemon| daemon.default_slot_memory_mib(self.worker.max_concurrency),
+                    );
+                sizes.on_fixed_slots(job, default_memory_mib)
+            },
             BuildSeats::Budget { budget, .. } => {
                 sizes.on_budget(job, budget, self.worker.max_concurrency)
             },
@@ -388,11 +416,12 @@ impl Seat {
             crate::types::JobLeaseLane::CachedBuild => self.cached_builds_free > 0,
             crate::types::JobLeaseLane::Batch => false,
             crate::types::JobLeaseLane::Build => match self.builds {
-                BuildSeats::Fixed { free, .. } => free > 0,
+                BuildSeats::Fixed { free, .. } => free > 0 && self.has_daemon_memory(lane, size),
                 BuildSeats::Budget { budget, free, jobs_free, idle, above_floor, .. } => {
                     let oversized = size.memory_mib > budget.memory_mib_u32()
                         || size.cores_millicores > budget.cores_millicores_u32();
                     let can_run_alone = oversized
+                        && self.outgrown_daemon(lane, size).is_none()
                         && idle
                         && position == QueuePosition::Head
                         && self.worker.runs_oversized_jobs_alone();
@@ -402,25 +431,57 @@ impl Seat {
         }
     }
 
+    fn has_daemon_memory(
+        &self,
+        lane: crate::types::JobLeaseLane,
+        size: scheduler::PlacementHeadroom,
+    ) -> bool {
+        match self.builds {
+            BuildSeats::Fixed { daemon_memory_free_mib: Some(free), .. } => {
+                lane != crate::types::JobLeaseLane::Build || size.memory_mib <= free
+            },
+            BuildSeats::Fixed { daemon_memory_free_mib: None, .. } | BuildSeats::Budget { .. } => {
+                true
+            },
+        }
+    }
+
+    fn outgrown_daemon(
+        &self,
+        lane: crate::types::JobLeaseLane,
+        size: scheduler::PlacementHeadroom,
+    ) -> Option<crate::queries::ci_workers::NixDaemonMemory> {
+        self.worker.nix_daemon_memory.filter(|daemon| {
+            lane == crate::types::JobLeaseLane::Build && size.memory_mib > daemon.room_mib()
+        })
+    }
+
     fn build_block(&self, job: &PlacementJob, size: scheduler::PlacementHeadroom) -> BuildBlock {
         assert!(!self.has_open_room(job, crate::types::JobLeaseLane::Build, size));
+        if let Some(daemon) = self.outgrown_daemon(crate::types::JobLeaseLane::Build, size) {
+            return BuildBlock::NeverFitsDaemon(daemon);
+        }
         match self.builds {
             BuildSeats::Budget { hard_reserved: Some(job_id), .. } if job_id != job.id => {
                 BuildBlock::ReservedFor(job_id)
             },
-            BuildSeats::Fixed { .. } | BuildSeats::Budget { jobs_free: 0, .. } => {
+            BuildSeats::Fixed { free: 0, .. } | BuildSeats::Budget { jobs_free: 0, .. } => {
                 BuildBlock::NoFreeSlot
             },
+            BuildSeats::Fixed { .. } => BuildBlock::NoDaemonMemory,
             BuildSeats::Budget { above_floor: false, .. } => BuildBlock::BelowMemoryFloor,
             BuildSeats::Budget { .. } => BuildBlock::TooBig,
         }
     }
 
-    fn is_over_owners_budget(
+    fn never_fits(
         &self,
         lane: crate::types::JobLeaseLane,
         size: scheduler::PlacementHeadroom,
     ) -> bool {
+        if self.outgrown_daemon(lane, size).is_some() {
+            return true;
+        }
         let BuildSeats::Budget { budget, .. } = self.builds else {
             return false;
         };
@@ -442,9 +503,13 @@ impl Seat {
             },
             crate::types::JobLeaseLane::Batch => unreachable!("batch jobs are never offered"),
             crate::types::JobLeaseLane::Build => match &mut self.builds {
-                BuildSeats::Fixed { free, .. } => {
+                BuildSeats::Fixed { free, daemon_memory_free_mib, .. } => {
                     assert!(*free > 0);
                     *free -= 1;
+                    if let Some(left) = daemon_memory_free_mib {
+                        assert!(size.memory_mib <= *left);
+                        *left -= size.memory_mib;
+                    }
                 },
                 BuildSeats::Budget { jobs_free, idle, .. } => {
                     assert!(*jobs_free > 0);
@@ -770,7 +835,7 @@ impl RequestLane {
 pub(super) enum Verdict {
     Take(crate::types::NonEmptyText),
     NoRoom,
-    OverOwnersBudget,
+    NeverFits,
     Offer,
 }
 
@@ -833,12 +898,25 @@ impl Round {
             recorded_offers: 0,
             now,
         };
+        let limits_builds = round.asker.worker.nix_daemon_memory.is_some()
+            && jobs.iter().any(|job| lane.of(job.kind) == crate::types::JobLeaseLane::Build);
         if by_budget
+            || limits_builds
             || jobs.iter().any(|job| round.peers.iter().any(|seat| round.is_able_peer(seat, job)))
         {
             round.sizes = JobSizes::load(connection, jobs).await?;
         }
         Ok(round)
+    }
+
+    pub(super) fn daemon_share(&self, job: &PlacementJob) -> Option<scheduler::PlacementHeadroom> {
+        let lane = self.lane.of(job.kind);
+        let is_limited = lane == crate::types::JobLeaseLane::Build
+            && matches!(
+                self.asker.builds,
+                BuildSeats::Fixed { daemon_memory_free_mib: Some(_), .. }
+            );
+        is_limited.then(|| self.asker.size(job, lane, &self.sizes))
     }
 
     pub(super) fn was_offered(&self, job: crate::types::JobId) -> bool {
@@ -869,9 +947,15 @@ impl Round {
             *self.asker.worker.id,
             *job.id,
         );
-        let by_budget = matches!(self.asker.builds, BuildSeats::Budget { .. });
+        let has_open_slot = match self.asker.builds {
+            BuildSeats::Fixed { daemon_memory_free_mib, .. } => {
+                daemon_memory_free_mib.is_none()
+                    || self.lane.of(job.kind) != crate::types::JobLeaseLane::Build
+            },
+            BuildSeats::Budget { .. } => false,
+        };
         let has_able_peer = self.peers.iter().any(|seat| self.is_able_peer(seat, job));
-        if !has_able_peer && !by_budget {
+        if !has_able_peer && has_open_slot {
             return Verdict::Take(note("only able worker online".to_owned()));
         }
         self.decide(job, queued_at, position, has_able_peer)
@@ -887,16 +971,16 @@ impl Round {
         let lane = self.lane.of(job.kind);
         let size = self.asker.size(job, lane, &self.sizes);
         let asker_has_room = match self.asker.builds {
-            BuildSeats::Fixed { .. } => true,
+            BuildSeats::Fixed { .. } => self.asker.has_daemon_memory(lane, size),
             BuildSeats::Budget { .. } => self.asker.has_room(job, lane, size, position),
         };
-        let over_owners_budget = self.asker.is_over_owners_budget(lane, size);
-        assert!(!(asker_has_room && over_owners_budget));
+        let never_fits = self.asker.never_fits(lane, size);
+        assert!(!(asker_has_room && never_fits));
         let take = |text: String| {
             if asker_has_room {
                 Verdict::Take(note(text))
-            } else if over_owners_budget {
-                Verdict::OverOwnersBudget
+            } else if never_fits {
+                Verdict::NeverFits
             } else {
                 Verdict::NoRoom
             }
@@ -1022,6 +1106,11 @@ fn tenths_rounded_up(value: u32, unit: u32) -> String {
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
+fn tenths_rounded_down(value: u32, unit: u32) -> String {
+    let tenths = u64::from(value) * 10 / u64::from(unit);
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 fn names(seats: &[&Seat]) -> String {
     seats.iter().map(|seat| seat.worker.name.as_str()).collect::<Vec<_>>().join(", ")
 }
@@ -1135,13 +1224,27 @@ impl WaitingJob<'_> {
             std::collections::BTreeMap::new();
         let mut below_floor: Vec<&Seat> = Vec::new();
         let mut too_big: Option<scheduler::PlacementHeadroom> = None;
+        let mut never_fits: Vec<String> = Vec::new();
+        let mut full: Vec<&Seat> = Vec::new();
+        let mut out_of_memory: std::collections::BTreeMap<u32, Vec<&Seat>> =
+            std::collections::BTreeMap::new();
         for &seat in seats {
             let size = seat.size(self.job, self.lane, sizes);
             match seat.build_block(self.job, size) {
                 BuildBlock::ReservedFor(job_id) => reserved.entry(job_id).or_default().push(seat),
                 BuildBlock::BelowMemoryFloor => below_floor.push(seat),
                 BuildBlock::TooBig => too_big = too_big.or(Some(size)),
-                BuildBlock::NoFreeSlot => {},
+                BuildBlock::NoDaemonMemory => {
+                    out_of_memory.entry(size.memory_mib).or_default().push(seat);
+                },
+                BuildBlock::NeverFitsDaemon(daemon) => never_fits.push(format!(
+                    "{} can't run it: it needs {} GiB, and the Nix daemon there has {} GiB for \
+                     builds",
+                    seat.worker.name.as_str(),
+                    tenths_rounded_up(size.memory_mib, 1_024),
+                    tenths_rounded_down(daemon.room_mib(), 1_024),
+                )),
+                BuildBlock::NoFreeSlot => full.push(seat),
             }
         }
         let mut reasons: Vec<String> = reserved
@@ -1159,6 +1262,17 @@ impl WaitingJob<'_> {
                 tenths_rounded_up(size.cores_millicores, 1_000),
             ));
         }
+        reasons.extend(out_of_memory.iter().map(|(&needed_mib, seats)| {
+            format!(
+                "waiting for {} GiB of the Nix daemon's memory on {}",
+                tenths_rounded_up(needed_mib, 1_024),
+                names(seats),
+            )
+        }));
+        if !never_fits.is_empty() && reasons.is_empty() && !full.is_empty() {
+            reasons.push(format!("no free build slot on {}", names(&full)));
+        }
+        reasons.extend(never_fits);
         (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
@@ -1215,11 +1329,17 @@ impl WaitingJob<'_> {
             }
             return Some(with_refusals(format!("not taking jobs: {}", names(&accepting))));
         }
+        let holds_it = |seat: &Seat| {
+            let size = seat.size(self.job, self.lane, sizes);
+            seat.outgrown_daemon(self.lane, size).is_none()
+        };
         let avoided = self.job.avoided_worker(now);
-        if running.iter().any(|seat| Some(seat.worker.id) != avoided) {
+        if running.iter().any(|seat| Some(seat.worker.id) != avoided && holds_it(seat)) {
             running.retain(|seat| Some(seat.worker.id) != avoided);
         }
-        if self.job.prefers_fallback(now) && running.iter().any(|seat| seat.worker.fallback) {
+        if self.job.prefers_fallback(now)
+            && running.iter().any(|seat| seat.worker.fallback && holds_it(seat))
+        {
             running.retain(|seat| seat.worker.fallback);
         }
         if self.lane == crate::types::JobLeaseLane::Batch {
@@ -1307,11 +1427,11 @@ mod tests {
                 crate::types::WorkerArch::X86_64,
             )
             .unwrap(),
-            hardware: crate::queries::ci_workers::WorkerHardware {
+            hardware: Box::new(crate::queries::ci_workers::WorkerHardware {
                 cpu_cores: crate::types::PositiveInteger::try_from(16).unwrap(),
                 memory_mib: crate::types::PositiveInteger::try_from(32_768).unwrap(),
                 disk_free_mib: crate::types::NonNegativeBigint::try_from(100_000).unwrap(),
-            },
+            }),
             headroom: None,
             capabilities: crate::types::ci::WorkerCapabilities::new(
                 crate::types::ci::NixCapability::Available { eval_jobs: false },
@@ -1328,6 +1448,7 @@ mod tests {
             supports_budget_leasing: true,
             owner_budget: None,
             budget_limit: None,
+            nix_daemon_memory: None,
             fallback: false,
             code_rule: Box::new(crate::types::ci::CodeRule::AnyRun),
             created_at: now,

@@ -225,10 +225,45 @@ impl DaemonHealth {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct OomKills {
+    before: Option<u64>,
+}
+
+impl OomKills {
+    #[must_use]
+    pub fn watch(proc_root: &std::path::Path) -> Self {
+        Self { before: count_oom_kills(proc_root) }
+    }
+
+    #[must_use]
+    pub fn happened(self, proc_root: &std::path::Path) -> bool {
+        self.before.zip(count_oom_kills(proc_root)).is_some_and(|(before, after)| after > before)
+    }
+}
+
+fn count_oom_kills(proc_root: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(proc_root.join("vmstat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|count| count.trim().parse().ok())
+}
+
+fn gib_text(mib: u32) -> String {
+    let tenths = (u64::from(mib) * 10 + 512) / 1_024;
+    if tenths % 10 == 0 {
+        format!("{} GiB", tenths / 10)
+    } else {
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NixDaemonFailure {
     Unreachable(String),
     Disconnected(String),
+    OutOfMemory { worker: String, limit_mib: Option<u32> },
 }
 
 impl NixDaemonFailure {
@@ -245,6 +280,14 @@ impl NixDaemonFailure {
                 "Infrastructure failure: Nix daemon disconnected during `{command}` after \
                  {elapsed}: {detail}"
             ),
+            Self::OutOfMemory { worker, limit_mib } => {
+                let limit = limit_mib
+                    .map_or_else(String::new, |limit| format!(" (limit {})", gib_text(limit)));
+                format!(
+                    "Infrastructure failure: out of memory on {worker}{limit}. The kernel killed \
+                     the Nix daemon during `{command}` after {elapsed}."
+                )
+            },
         };
         let sanitized = if raw.contains('\0') { raw.replace('\0', "") } else { raw };
         let summary = if sanitized.len() <= crate::secrets::CHECK_RUN_MAX_BYTES {
@@ -517,6 +560,46 @@ mod tests {
         stall_server.await.unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_oom_kill_counts_only_while_somebody_watches() {
+        let proc_root =
+            std::env::temp_dir().join(format!("garimpo-vmstat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let kills = |count: u64| {
+            let vmstat = format!("nr_free_pages 5\noom_kill {count}\noom_kill_disable 9\n");
+            std::fs::write(proc_root.join("vmstat"), vmstat).unwrap();
+        };
+        let unreadable = crate::nix_daemon::OomKills::watch(&proc_root);
+        kills(12);
+        assert!(!unreadable.happened(&proc_root), "nobody knows how many there were before");
+        let watch = crate::nix_daemon::OomKills::watch(&proc_root);
+        assert!(!watch.happened(&proc_root), "the 12 kills are older than the watch");
+        kills(13);
+        assert!(watch.happened(&proc_root));
+        std::fs::remove_file(proc_root.join("vmstat")).unwrap();
+        assert!(!watch.happened(&proc_root));
+        std::fs::remove_dir_all(&proc_root).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_ran_out_of_memory_says_so_with_the_worker_and_its_limit() {
+        let summary = |limit_mib| {
+            crate::nix_daemon::NixDaemonFailure::OutOfMemory {
+                worker: "homelab-2".to_owned(),
+                limit_mib,
+            }
+            .summary("nix build .#checks.x86_64-linux.test", "3m 59s")
+        };
+        assert_eq!(
+            summary(Some(10_240)),
+            "Infrastructure failure: out of memory on homelab-2 (limit 10 GiB). The kernel killed \
+             the Nix daemon during `nix build .#checks.x86_64-linux.test` after 3m 59s."
+        );
+        assert!(summary(Some(1_536)).contains("on homelab-2 (limit 1.5 GiB)."));
+        assert!(summary(Some(512)).contains("on homelab-2 (limit 0.5 GiB)."));
+        assert!(summary(None).contains("out of memory on homelab-2. The kernel"));
     }
 
     #[test]

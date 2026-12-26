@@ -159,6 +159,8 @@ pub struct WorkerSummaryRow {
     pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
     pub budget_limit_cores_millicores: Option<crate::types::PositiveInteger>,
     pub budget_limit_memory_mib: Option<crate::types::PositiveInteger>,
+    pub nix_daemon_memory_limit_mib: Option<crate::types::PositiveInteger>,
+    pub nix_daemon_memory_room_mib: Option<crate::types::PositiveInteger>,
     pub code_rule: crate::types::WorkerCodeRule,
     pub code_projects: Option<crate::types::ci::CodeProjects>,
 }
@@ -228,6 +230,16 @@ impl WorkerSummaryRow {
             self.id,
             self.budget_limit_cores_millicores,
             self.budget_limit_memory_mib,
+        )
+    }
+
+    pub fn nix_daemon_memory(
+        &self,
+    ) -> Result<Option<crate::queries::ci_workers::NixDaemonMemory>, crate::Error> {
+        crate::queries::ci_workers::NixDaemonMemory::from_columns(
+            self.id,
+            self.nix_daemon_memory_limit_mib,
+            self.nix_daemon_memory_room_mib,
         )
     }
 }

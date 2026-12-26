@@ -179,6 +179,7 @@ fn infra_failed(summary: String) -> Ending {
         crate::proto::JobInfraFailedInput {
             summary_markdown: Some(summary),
             network_failure: false,
+            out_of_memory: false,
         },
     ))
 }
@@ -189,8 +190,48 @@ fn network_failed(summary: String) -> Ending {
         crate::proto::JobInfraFailedInput {
             summary_markdown: Some(summary),
             network_failure: true,
+            out_of_memory: false,
         },
     ))
+}
+
+fn nix_daemon_failed(
+    failure: &crate::nix_daemon::NixDaemonFailure,
+    command: &str,
+    elapsed: &str,
+) -> Ending {
+    Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(
+        crate::proto::JobInfraFailedInput {
+            summary_markdown: Some(failure.summary(command, elapsed)),
+            network_failure: false,
+            out_of_memory: matches!(
+                failure,
+                crate::nix_daemon::NixDaemonFailure::OutOfMemory { .. }
+            ),
+        },
+    ))
+}
+
+fn watch_oom_kills() -> crate::nix_daemon::OomKills {
+    crate::nix_daemon::OomKills::watch(std::path::Path::new("/proc"))
+}
+
+async fn find_nix_daemon_failure(
+    context: &crate::agent::Context,
+    oom_kills: crate::nix_daemon::OomKills,
+    stderr_tail: &[u8],
+) -> Option<crate::nix_daemon::NixDaemonFailure> {
+    let failure =
+        detect_nix_daemon_failure(context.nix_daemon.as_ref(), &context.shutdown, stderr_tail)
+            .await?;
+    Some(if oom_kills.happened(std::path::Path::new("/proc")) {
+        crate::nix_daemon::NixDaemonFailure::OutOfMemory {
+            worker: context.options.name.clone(),
+            limit_mib: context.headroom.nix_daemon_limit_mib(),
+        }
+    } else {
+        failure
+    })
 }
 
 async fn detect_nix_daemon_failure(
@@ -3830,6 +3871,7 @@ async fn execute_nix_eval(
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
+    let oom_kills = watch_oom_kills();
     let mut stats = ExecutionStats::default();
     stopper.tighten_limit(EVAL_JOB_TIMEOUT);
     if !is_commit(&run.head_sha) {
@@ -4014,16 +4056,12 @@ async fn execute_nix_eval(
                     crate::nix::NixError::EvalFailed { stderr_tail, .. } => stderr_tail.as_bytes(),
                     _ => &[],
                 };
-                if let Some(failure) = detect_nix_daemon_failure(
-                    context.nix_daemon.as_ref(),
-                    &context.shutdown,
-                    stderr_tail,
-                )
-                .await
+                if let Some(failure) =
+                    find_nix_daemon_failure(context, oom_kills, stderr_tail).await
                 {
                     let elapsed = elapsed_text(eval_started.elapsed());
-                    let summary = failure.summary(&context.options.nix_eval_jobs_binary, &elapsed);
-                    return (infra_failed(summary), stats);
+                    let command = &context.options.nix_eval_jobs_binary;
+                    return (nix_daemon_failed(&failure, command, &elapsed), stats);
                 }
                 if let Some(failure) = &fetch_failure {
                     return (network_failed(retries.summary(failure)), stats);
@@ -4433,6 +4471,7 @@ async fn execute_nix_cached_fetch(
 ) -> (Ending, ExecutionStats) {
     assert!(!spec.rebuild, "cached fetch must never run for rebuild jobs");
     assert!(!spec.outputs.is_empty(), "cached fetch requires known output paths");
+    let oom_kills = watch_oom_kills();
     let targets: Vec<String> = if drv_present {
         vec![format!("{}^*", spec.drv_path)]
     } else {
@@ -4457,11 +4496,8 @@ async fn execute_nix_cached_fetch(
         },
     };
     if !dry_status.success() {
-        if let Some(failure) =
-            detect_nix_daemon_failure(context.nix_daemon.as_ref(), &context.shutdown, &dry_stderr)
-                .await
-        {
-            return (infra_failed(failure.summary(command_text, "0.0s")), stats);
+        if let Some(failure) = find_nix_daemon_failure(context, oom_kills, &dry_stderr).await {
+            return (nix_daemon_failed(&failure, command_text, "0.0s"), stats);
         }
         logs.system(&format!(
             "cached-lane dry-run exited with {dry_status}; requeuing for a build slot"
@@ -4522,14 +4558,8 @@ async fn execute_nix_cached_fetch(
     let end = match timed_end {
         crate::process::TimedStepEnd::Step(end) => end,
         crate::process::TimedStepEnd::AttemptTimedOut { stderr_tail } => {
-            if let Some(failure) = detect_nix_daemon_failure(
-                context.nix_daemon.as_ref(),
-                &context.shutdown,
-                &stderr_tail,
-            )
-            .await
-            {
-                return (infra_failed(failure.summary(command_text, &elapsed)), stats);
+            if let Some(failure) = find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                return (nix_daemon_failed(&failure, command_text, &elapsed), stats);
             }
             logs.system(&format!(
                 "cached-lane fetch timed out after {}s; requeuing for a build slot",
@@ -4551,14 +4581,8 @@ async fn execute_nix_cached_fetch(
             (cached_success_ending(command_text, "cached, fetched", &elapsed, &spec.outputs), stats)
         },
         crate::process::StepEnd::Exited { status, stderr_tail, .. } => {
-            if let Some(failure) = detect_nix_daemon_failure(
-                context.nix_daemon.as_ref(),
-                &context.shutdown,
-                &stderr_tail,
-            )
-            .await
-            {
-                return (infra_failed(failure.summary(command_text, &elapsed)), stats);
+            if let Some(failure) = find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                return (nix_daemon_failed(&failure, command_text, &elapsed), stats);
             }
             logs.system(&format!(
                 "cached-lane fetch failed ({status}) after {elapsed}; requeuing for a build slot"
@@ -4649,6 +4673,7 @@ async fn execute_nix_build(
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
+    let oom_kills = watch_oom_kills();
     let mut stats = ExecutionStats::default();
     let spec: crate::nix::NixBuildJobSpec = match serde_json::from_str(&job.spec_json) {
         Ok(spec) => spec,
@@ -4873,14 +4898,8 @@ async fn execute_nix_build(
                 });
                 exited(status, &command_text, &elapsed)
             } else {
-                match detect_nix_daemon_failure(
-                    context.nix_daemon.as_ref(),
-                    &context.shutdown,
-                    &stderr_tail,
-                )
-                .await
-                {
-                    Some(failure) => infra_failed(failure.summary(&command_text, &elapsed)),
+                match find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                    Some(failure) => nix_daemon_failed(&failure, &command_text, &elapsed),
                     None => network_summary
                         .map_or_else(|| exited(status, &command_text, &elapsed), network_failed),
                 }
@@ -5436,6 +5455,7 @@ async fn execute_step(
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
+    let oom_kills = watch_oom_kills();
     let mut stats = ExecutionStats::default();
     let lease_id = purpose.lease_id();
     let target = match StepJobTarget::parse(&job.spec_json) {
@@ -5873,14 +5893,8 @@ async fn execute_step(
         crate::process::StepEnd::Exited { status, stdout_tail, stderr_tail, .. } => {
             stats.summary_json =
                 annotations_summary_json_from_tails(&stdout_tail, &stderr_tail, step.masker);
-            match detect_nix_daemon_failure(
-                context.nix_daemon.as_ref(),
-                &context.shutdown,
-                &stderr_tail,
-            )
-            .await
-            {
-                Some(failure) => infra_failed(failure.summary(&command_label, &elapsed)),
+            match find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                Some(failure) => nix_daemon_failed(&failure, &command_label, &elapsed),
                 None => network_summary
                     .map_or_else(|| exited(status, &command_label, &elapsed), network_failed),
             }

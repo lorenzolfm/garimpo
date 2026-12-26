@@ -2042,9 +2042,12 @@ async fn worker_list(
         let limit = worker.budget_limit.map_or_else(String::new, |limit| {
             format!("\tbudget limit {}", budget_limit_text(limit))
         });
+        let daemon = worker.nix_daemon_memory.map_or_else(String::new, |daemon| {
+            format!("\tNix daemon {}MiB, builds {}MiB", daemon.limit_mib(), daemon.room_mib())
+        });
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}{limit}",
+            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}{limit}{daemon}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),

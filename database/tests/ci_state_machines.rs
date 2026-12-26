@@ -11529,7 +11529,7 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
             database::queries::ci_workers::heartbeat(
                 connection,
                 flaky.id,
-                flaky.hardware,
+                *flaky.hardware,
                 flaky.capabilities,
                 true,
                 None,
@@ -11556,7 +11556,7 @@ async fn cancelled_run_jobs_are_not_requeued_and_batch_jobs_keep_current_behavio
             database::queries::ci_workers::heartbeat(
                 connection,
                 worker.id,
-                worker.hardware,
+                *worker.hardware,
                 fuzz_caps,
                 true,
                 None,
@@ -13057,7 +13057,7 @@ async fn dedicated_lanes_preserve_priority_aging_roots_batch_holds_and_legacy_wo
             database::queries::ci_workers::heartbeat(
                 connection,
                 worker.id,
-                worker.hardware,
+                *worker.hardware,
                 worker.capabilities,
                 true,
                 Some(&held),
@@ -13434,6 +13434,7 @@ async fn send_budget_heartbeat(
                 } else {
                     database::queries::ci_workers::WorkerBudgetReport::Unsupported
                 },
+                database::queries::ci_workers::NixDaemonMemoryReport::Unlimited,
                 None,
             )
             .await
@@ -13468,6 +13469,7 @@ async fn report_budget_limit(
                 None,
                 None,
                 database::queries::ci_workers::WorkerBudgetReport::Supported { limit },
+                database::queries::ci_workers::NixDaemonMemoryReport::Unlimited,
                 None,
             )
             .await
@@ -15468,7 +15470,7 @@ async fn enable_worker_fuzz(
             database::queries::ci_workers::heartbeat(
                 connection,
                 worker.id,
-                worker.hardware,
+                *worker.hardware,
                 fuzz_caps,
                 true,
                 None,

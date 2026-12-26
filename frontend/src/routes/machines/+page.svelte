@@ -59,6 +59,7 @@
     formatWorkerBatchLane,
     formatWorkerBudget,
     formatWorkerBudgetBadges,
+    formatNixDaemonMemory,
     formatWorkerBudgetLimit,
     formatWorkerGateLabel,
     formatWorkerHeadroom,
@@ -1302,6 +1303,7 @@
         {@const budgetSummary = formatWorkerBudget(worker)}
         {@const budgetBadges = formatWorkerBudgetBadges(worker)}
         {@const budgetLimitSummary = formatWorkerBudgetLimit(worker.budgetLimit)}
+        {@const nixDaemonSummary = formatNixDaemonMemory(worker.nixDaemonMemory)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1601,6 +1603,9 @@
                 {/if}
                 {#if budgetLimitSummary}
                   <div class="text-xs text-fg-secondary">{budgetLimitSummary}</div>
+                {/if}
+                {#if nixDaemonSummary}
+                  <div class="text-xs text-fg-secondary">{nixDaemonSummary}</div>
                 {/if}
                 {#if batchLaneSummary}
                   <div class="text-xs text-fg-secondary">{batchLaneSummary}</div>

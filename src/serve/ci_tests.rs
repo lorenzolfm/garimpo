@@ -73,6 +73,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let unauth_hb = worker_client
         .heartbeat(crate::proto::HeartbeatRequest {
             budget_limit: None,
+            nix_daemon_memory: None,
             build: None,
             owner_budget: None,
             hardware: Some(crate::proto::WorkerHardware {
@@ -105,6 +106,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: Some(build.to_owned()),
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -561,6 +563,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -2719,6 +2722,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     let mut released = async || {
         let request = crate::proto::HeartbeatRequest {
             budget_limit: None,
+            nix_daemon_memory: None,
             build: None,
             owner_budget: None,
             hardware: worker.hardware,
@@ -2955,6 +2959,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -3273,6 +3278,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                         crate::proto::JobInfraFailedInput {
                             summary_markdown: Some("Network failure: a fetch".to_owned()),
                             network_failure: true,
+                            out_of_memory: false,
                         },
                     )),
                     stats: None,
@@ -3300,6 +3306,229 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         assert_eq!(listed_worker.blocked_ci_slots, 0, "{name} must clear its held CI slots");
         assert_eq!(listed_worker.blocked_ci_slots_by, None);
     }
+}
+
+#[tokio::test]
+async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out_of_it() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel =
+        tonic::transport::Endpoint::from_shared(served.grpc_url).unwrap().connect().await.unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: None,
+            machine_name: Some("homelab-2".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let hardware =
+        crate::proto::WorkerHardware { cpu_cores: 8, memory_mib: 32_768, disk_free_mib: 100_000 };
+    let capabilities = crate::proto::WorkerCapabilities {
+        nix: true,
+        nix_eval_jobs: true,
+        podman: false,
+        docker: false,
+        fuzz: false,
+        batch_lane: None,
+    };
+    let bearer = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(hardware),
+            capabilities: Some(capabilities),
+            labels: Vec::new(),
+            max_concurrency: 2,
+            accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .bearer_token;
+
+    let beat = |nix_daemon_memory: Option<crate::proto::NixDaemonMemoryReport>| {
+        bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(hardware),
+                capabilities: Some(capabilities),
+                accepting_work: true,
+                nix_daemon_memory,
+                ..Default::default()
+            },
+            &bearer,
+        )
+    };
+    let report = |limit| Some(crate::proto::NixDaemonMemoryReport { limit: Some(limit) });
+    let limit = |mib| report(crate::proto::nix_daemon_memory_report::Limit::LimitMib(mib));
+    let unreadable = report(crate::proto::nix_daemon_memory_report::Limit::Unreadable(()));
+    let ten_gib = Some(crate::proto::NixDaemonMemory { limit_mib: 10_240, room_mib: 9_216 });
+    for (report, expected) in [
+        (None, None),
+        (unreadable, None),
+        (limit(10_240), ten_gib),
+        (unreadable, ten_gib),
+        (limit(2_048), Some(crate::proto::NixDaemonMemory { limit_mib: 2_048, room_mib: 1_536 })),
+        (None, None),
+        (limit(10_240), ten_gib),
+    ] {
+        let beaten = worker_client.heartbeat(beat(report)).await.unwrap().into_inner();
+        assert_eq!(beaten.worker.unwrap().nix_daemon_memory, expected, "after {report:?}");
+    }
+    let refused_reports = [0, 511, 16_777_217, u32::MAX]
+        .map(limit)
+        .into_iter()
+        .chain([Some(crate::proto::NixDaemonMemoryReport { limit: None })]);
+    for report in refused_reports {
+        let refused = worker_client.heartbeat(beat(report)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{report:?}");
+    }
+    let listed = control
+        .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner()
+        .workers;
+    assert_eq!(listed[0].nix_daemon_memory, ten_gib);
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: 42_723,
+            installation_id: 7,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            mode: None,
+            default_branch: None,
+            create_only: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "a".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "test".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: r#"{"run":"true"}"#.to_owned(),
+                max_attempts: Some(2),
+                reuse_key: None,
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
+            }],
+        })
+        .await
+        .unwrap();
+    for out_of_memory in [true, false] {
+        let leased = worker_client
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                &bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        let job_id = leased.job.unwrap().id;
+        let completion = |network_failure| {
+            bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::InfraFailed(
+                        crate::proto::JobInfraFailedInput {
+                            summary_markdown: Some("Infrastructure failure".to_owned()),
+                            network_failure,
+                            out_of_memory,
+                        },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            )
+        };
+        if out_of_memory {
+            let refused = worker_client.complete_job(completion(true)).await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument, "one failure, two causes");
+        }
+        let ended = worker_client.complete_job(completion(false)).await.unwrap().into_inner();
+        assert_eq!(
+            ended.job.unwrap().state,
+            i32::from(crate::proto::JobState::Queued),
+            "an infrastructure failure runs again"
+        );
+    }
+
+    meters.force_flush().unwrap();
+    let snapshot = exporter.get_finished_metrics().unwrap().pop().unwrap();
+    let metric = snapshot
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .find(|metric| metric.name() == features::metrics::JOBS_OUT_OF_MEMORY)
+        .unwrap();
+    let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+        opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+    ) = metric.data()
+    else {
+        panic!("{} must be a u64 counter", metric.name());
+    };
+    let counts: Vec<_> = sum
+        .data_points()
+        .map(|point| {
+            let labels: std::collections::BTreeMap<_, _> = point
+                .attributes()
+                .map(|label| (label.key.as_str().to_owned(), label.value.to_string()))
+                .collect();
+            (labels, point.value())
+        })
+        .collect();
+    let labels = [("check.name", "test"), ("worker.name", "homelab-2")];
+    let labels = labels.map(|(key, value)| (key.to_owned(), value.to_owned())).into();
+    assert_eq!(counts, [(labels, 1)], "only the attempt that ran out of memory counts");
 }
 
 const _: () = assert!(
@@ -3634,6 +3863,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -4017,6 +4247,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -4055,6 +4286,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -4172,6 +4404,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -4488,6 +4721,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                 .heartbeat(bearer_request(
                     crate::proto::HeartbeatRequest {
                         budget_limit: None,
+                        nix_daemon_memory: None,
                         build: None,
                         owner_budget: None,
                         hardware: Some(crate::proto::WorkerHardware {
@@ -5373,6 +5607,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -5406,6 +5641,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -5993,6 +6229,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -6032,6 +6269,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -6240,6 +6478,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
