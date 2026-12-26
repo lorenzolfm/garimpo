@@ -91,6 +91,7 @@ struct RawProjectDefaults {
     cache: Option<String>,
     hold_bot_pull_requests: Option<bool>,
     pull_request_priority: Option<RawPullRequestPriority>,
+    reuse_pull_request_results: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -113,6 +114,7 @@ struct RawDeclaredProject {
     cache_push_branches: Vec<String>,
     hold_bot_pull_requests: Option<bool>,
     pull_request_priority: Option<RawPullRequestPriority>,
+    reuse_pull_request_results: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -192,6 +194,7 @@ pub fn parse_projects_toml(
     let default_hold = parsed.defaults.hold_bot_pull_requests.unwrap_or(false);
     let default_pull_request_priority =
         parsed.defaults.pull_request_priority.unwrap_or(RawPullRequestPriority::Normal);
+    let default_reuse = parsed.defaults.reuse_pull_request_results.unwrap_or(true);
     let default_labels = match parsed.defaults.default_labels {
         Some(raw_labels) => database::types::ci::Labels::parse(raw_labels)
             .map_err(|error| invalid_field("defaults.default_labels", error.to_string()))?,
@@ -307,6 +310,7 @@ pub fn parse_projects_toml(
             cache_push_branches,
             hold_bot_pull_requests: entry.hold_bot_pull_requests.unwrap_or(default_hold),
             raise_pull_requests: pull_request_priority == RawPullRequestPriority::High,
+            reuse_pull_request_results: entry.reuse_pull_request_results.unwrap_or(default_reuse),
             enabled,
         });
     }
@@ -878,6 +882,28 @@ enabled = false
             let error = parse("", &format!("pull_request_priority = {refused}")).unwrap_err();
             assert!(matches!(error, crate::ci_projects::ProjectsFileError::Syntax(_)), "{error}");
         }
+    }
+
+    #[test]
+    fn main_reuses_pull_request_results_unless_a_project_turns_it_off() {
+        let parse = |default: &str, first: &str| {
+            let raw = format!(
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n{default}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/homelab\"\ngithub_repo_id = 1\n{first}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 2\n"
+            );
+            crate::ci_projects::parse_projects_toml(&raw).map(|declared| {
+                [0, 1].map(|index| declared.as_slice()[index].reuse_pull_request_results)
+            })
+        };
+        let on = "reuse_pull_request_results = true";
+        let off = "reuse_pull_request_results = false";
+        assert_eq!(parse("", ""), Ok([true, true]));
+        assert_eq!(parse("", off), Ok([false, true]));
+        assert_eq!(parse(off, ""), Ok([false, false]));
+        assert_eq!(parse(off, on), Ok([true, false]));
+        let error = parse("", "reuse_pull_request_results = \"no\"").unwrap_err();
+        assert!(matches!(error, crate::ci_projects::ProjectsFileError::Syntax(_)), "{error}");
     }
 
     #[test]

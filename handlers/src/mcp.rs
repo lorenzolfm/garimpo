@@ -1420,6 +1420,7 @@ mod tests {
                             retry: "automatic".to_owned(),
                             retried_at: "2026-12-13T00:00:01Z".to_owned(),
                         }],
+                        reused_from_run_id: Some(7),
                         summary_markdown: Some("failed".to_owned()),
                         wait_reason: Some(
                             "waiting for macbook: root disk at 85%, limit 85%".to_owned(),
@@ -1503,6 +1504,7 @@ mod tests {
                     ("jobs[].public_id", "String"),
                     ("jobs[].required_arch", "String"),
                     ("jobs[].required_labels", "Vec<String>"),
+                    ("jobs[].reused_from_run_id", "Option<i64>"),
                     ("jobs[].started_at", "Option<String>"),
                     ("jobs[].state", "String"),
                     ("jobs[].stopping_at", "Option<String>"),

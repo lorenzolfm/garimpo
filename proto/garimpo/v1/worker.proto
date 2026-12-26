@@ -204,6 +204,7 @@ message ReportEvalJobsRequest {
   int64 eval_job_id = 1;
   int64 lease_id = 2;
   repeated NewJobInput jobs = 3;
+  optional string head_tree = 4;
 }
 
 message ReportEvalJobsResponse {

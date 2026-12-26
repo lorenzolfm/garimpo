@@ -175,6 +175,7 @@ fn job_spec(
         required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])?,
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({ "attr": name }))?,
         max_attempts: database::types::ci::MaxAttempts::try_new(max_attempts)?,
+        reuse_key: None,
     })
 }
 
@@ -931,6 +932,7 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
                 worker_b.id,
                 job_id,
                 lease_b.lease_id,
+                None,
                 &child_jobs,
             )
             .await
@@ -1688,6 +1690,7 @@ fn declared_project(
         hold_bot_pull_requests: false,
         raise_pull_requests: false,
         enabled: true,
+        reuse_pull_request_results: true,
     })
 }
 
@@ -1952,6 +1955,7 @@ async fn update_project_installation_id_uses_cas_and_create_run_rejects_uninstal
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            reuse_key: None,
         }],
     };
     let rejected = setup
@@ -2513,6 +2517,7 @@ fn custom_job_spec(
         required_labels: database::types::ci::Labels::parse(required_labels)?,
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({ "attr": name }))?,
         max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+        reuse_key: None,
     })
 }
 
@@ -3178,6 +3183,7 @@ async fn reconcile_nullable_github_repo_id_and_list_projects_reports_last_run_fl
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            reuse_key: None,
         }],
     };
     let rejected = setup
@@ -4366,6 +4372,7 @@ async fn report_eval_builds(
                 worker_id,
                 eval.job.id,
                 eval.lease_id,
+                None,
                 builds,
             )
             .await
@@ -7095,6 +7102,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &reserved,
             )
             .await
@@ -7115,6 +7123,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &batch,
             )
             .await
@@ -7135,6 +7144,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &batch,
             )
             .await
@@ -7165,6 +7175,7 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
                 worker.id,
                 eval_job_id,
                 lease_id,
+                None,
                 &conflicting,
             )
             .await
@@ -9062,6 +9073,7 @@ async fn planned_skips_never_queue_and_survive_reruns() -> Result<(), Box<dyn st
                     worker.id,
                     eval.job.id,
                     eval.lease_id,
+                    None,
                     &batch,
                 )
                 .await
@@ -11866,6 +11878,7 @@ async fn cached_run_finishes_while_four_long_builds_hold_all_build_slots()
                 worker.id,
                 eval_lease.job.id,
                 eval_lease.lease_id,
+                None,
                 &evaluated_jobs,
             )
             .await
@@ -12566,7 +12579,7 @@ async fn replay_homelab_2_burst_measures_queue_skip_share_and_cached_run_latency
                     let reported = pool
                         .write(async |connection| {
                             database::queries::ci_runs::report_eval_jobs(
-                                connection, worker.id, job_id, lease_id, &specs,
+                                connection, worker.id, job_id, lease_id, None, &specs,
                             )
                             .await
                         })

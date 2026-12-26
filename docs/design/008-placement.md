@@ -42,7 +42,8 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
    configured CPU/memory budget minus active expected sizes, bounded by live headroom.
 5. **Best able worker at start time.** Ready jobs go to the able worker with the most
    headroom remaining after placing the job, plus a bounded store-warmth bonus and an
-   owner-present penalty, decided when the job starts.
+   owner-present penalty, decided when the job starts. A Nix build goes first to a worker that
+   already built the same derivation.
 6. **Personal machines back off in steps.** Workstations carry separate away and present
    budgets, stop taking new jobs before shedding the cheapest-to-redo job under pressure,
    and run Nix builds at low CPU/IO priority inside memory bounds.
@@ -557,6 +558,10 @@ score = slots / 2   when the owner is present
   store as warm when the worker evaluated this run, or finished the same job of the same project
   and architecture successfully in the last 24 hours (`WARM_STORE_MAX_AGE`). This is a guess:
   garbage collection can empty a store sooner. A wrong guess costs downloads and nothing else.
+- **Already built (#704):** a worker that finished a Nix build of the same derivation in the last 24
+  hours, in any run, comes before every worker that didn't, whatever their scores. Only fetching or
+  uploading the output is left there. Between two such workers the score decides. A push to `main`
+  thus publishes what the pull request built without building it again.
 - **Ties** go to the fallback worker (#462), then to the worker that asked.
 
 Batch jobs (fuzzing and mutation) and deploy jobs are not scored. The first able worker gets them.
@@ -585,8 +590,9 @@ lease order, aging, and budget reservations.
 
 - Each job shows the worker it ran on and what decided it (`jobs.placement`, on the run page and as
   `placement` in MCP `get_run`), for example `best score: 7.0 job slots; next is homelab-2 with 3.0
-  job slots`, `tie with desktop at 7.0 job slots, kept by the fallback worker`, or
-  `offered to desktop, which did not take it within 15 s`.
+  job slots`, `already built it, with 3.0 job slots; next is homelab-2 with 7.0 job slots`, `tie
+  with desktop at 7.0 job slots, kept by the fallback worker`, or `offered to desktop, which did not
+  take it within 15 s`.
 - Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
   `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
   `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or

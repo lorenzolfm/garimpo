@@ -1054,6 +1054,17 @@ impl TrustPolicy {
     }
 
     #[must_use]
+    pub fn trusts(&self, actor: &crate::types::GithubActor) -> bool {
+        match self {
+            Self::TrustedAuthorsOnly { authors, .. } => authors
+                .as_slice()
+                .iter()
+                .any(|author| author.as_str().eq_ignore_ascii_case(actor.as_str())),
+            Self::AnyAuthor => false,
+        }
+    }
+
+    #[must_use]
     pub fn stored_authors(&self) -> Vec<Option<String>> {
         match self {
             Self::TrustedAuthorsOnly { authors, .. } => {

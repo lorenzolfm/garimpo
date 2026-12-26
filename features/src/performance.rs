@@ -329,6 +329,9 @@ fn non_negative_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) 
 }
 
 pub(crate) fn is_cached(job: &database::queries::performance::PerformanceJob) -> bool {
+    if job.state == database::types::JobState::Succeeded && job.worker_id.is_none() {
+        return true;
+    }
     let (Some(started_at), Some(finished_at)) = (job.started_at, job.finished_at) else {
         return false;
     };

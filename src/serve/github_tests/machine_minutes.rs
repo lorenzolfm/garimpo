@@ -143,6 +143,7 @@ impl Budget {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: build.spec(name).to_string(),
                 max_attempts: Some(1),
+                reuse_key: None,
             })
             .collect();
         self.worker
@@ -151,6 +152,7 @@ impl Budget {
                     eval_job_id: eval.0,
                     lease_id: eval.1,
                     jobs: reported,
+                    head_tree: None,
                 },
                 &self.bearer,
             ))

@@ -204,6 +204,7 @@ pub fn plan_mutation_diff_job(
         required_labels: eval_job.required_labels.clone(),
         spec_json,
         max_attempts: Some(1),
+        reuse_key: None,
     }))
 }
 
@@ -495,6 +496,7 @@ pub(crate) async fn run_git_capture(
 
     assert_ne!(args.len(), 0);
     assert!(max_stdout_bytes > 0);
+    let subcommand = args[0];
     let mut command = tokio::process::Command::new("git");
     command
         .args(args)
@@ -506,7 +508,7 @@ pub(crate) async fn run_git_capture(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(|error| {
-        DiffCommandError::Failed(format!("could not start `git diff`: {error}"))
+        DiffCommandError::Failed(format!("could not start `git {subcommand}`: {error}"))
     })?;
     let Some(stdout_pipe) = child.stdout.take() else {
         unreachable!("git stdout was piped");
@@ -523,10 +525,10 @@ pub(crate) async fn run_git_capture(
             if let Err(error) = child.kill().await
                 && error.kind() != std::io::ErrorKind::InvalidInput
             {
-                tracing::warn!(%error, "failed to kill git diff helper process");
+                tracing::warn!(%error, "failed to kill git helper process");
             }
             if let Err(error) = child.wait().await {
-                tracing::warn!(%error, "failed to reap git diff helper process");
+                tracing::warn!(%error, "failed to reap git helper process");
             }
             return Err(DiffCommandError::Stopped(cause));
         },
@@ -544,19 +546,19 @@ pub(crate) async fn run_git_capture(
             let status = child.wait().await?;
             Ok::<_, std::io::Error>((status, stdout, stderr))
         } => res.map_err(|error| {
-            DiffCommandError::Failed(format!("failed reading `git diff` output: {error}"))
+            DiffCommandError::Failed(format!("failed reading `git {subcommand}` output: {error}"))
         })?,
     };
     let (status, stdout, stderr) = output;
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr).trim().to_owned();
         return Err(DiffCommandError::Failed(format!(
-            "`git diff` failed ({status}): {stderr_text}"
+            "`git {subcommand}` failed ({status}): {stderr_text}"
         )));
     }
     if stdout.len() > max_stdout_bytes {
         return Err(DiffCommandError::Failed(format!(
-            "`git diff` output exceeded maximum size of {max_stdout_bytes} bytes"
+            "`git {subcommand}` output exceeded maximum size of {max_stdout_bytes} bytes"
         )));
     }
     assert!(stdout.len() <= max_stdout_bytes);
