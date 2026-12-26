@@ -1438,6 +1438,7 @@ pub(crate) async fn cancel_slot_in_tx(
                         check_name: job.name.clone(),
                         state: database::types::TerminalJobState::Cancelled,
                         failure_cause: None,
+                        retried: None,
                         worker,
                         finished_at,
                     }

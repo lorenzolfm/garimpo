@@ -26,6 +26,7 @@ export type RunView = {
   prSenderIsBot?: boolean;
   priority: RunPriority | null;
   priorityReason: RunPriorityReason | null;
+  ciSchedule?: { name: string | null; cronExpression: string } | null;
   refName: string;
   headSha: string;
   actor: string;
@@ -285,6 +286,17 @@ export type JobExpectedSizeView = {
   coresSource: JobExpectedSizeSourceName;
 };
 
+export type JobRetryName = "automatic" | "setting" | "manual";
+
+export type JobEarlierAttemptView = {
+  attempt: number;
+  cause: FailureCauseName;
+  line: string | null;
+  workerName: string;
+  retry: JobRetryName;
+  retriedAt: string | null;
+};
+
 export type JobView = {
   id: string;
   publicId?: string | null;
@@ -303,6 +315,7 @@ export type JobView = {
   networkFailure?: boolean;
   failureCause?: FailureCauseName | null;
   failureLine?: string | null;
+  earlierAttempts?: JobEarlierAttemptView[];
   replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;
@@ -615,7 +628,6 @@ export type RunAnnotationView = {
 export type RunSnapshot = {
   run: RunView;
   jobs: JobView[];
-  annotations?: RunAnnotationView[];
 };
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);

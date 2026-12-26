@@ -1415,6 +1415,28 @@ const fn proto_run_priority_reason(
     }
 }
 
+const fn proto_retry_kind(kind: database::types::RetryKind) -> crate::proto::JobRetryKind {
+    match kind {
+        database::types::RetryKind::Automatic => crate::proto::JobRetryKind::Automatic,
+        database::types::RetryKind::Setting => crate::proto::JobRetryKind::Setting,
+        database::types::RetryKind::Manual => crate::proto::JobRetryKind::Manual,
+    }
+}
+
+fn proto_earlier_attempt(
+    earlier: &database::queries::retries::EarlierAttempt,
+) -> crate::proto::JobEarlierAttempt {
+    crate::proto::JobEarlierAttempt {
+        attempt: u32::try_from(*earlier.attempt)
+            .unwrap_or_else(|_| unreachable!("NonNegativeSmallint fits in u32")),
+        cause: proto_failure_cause(Some(earlier.cause)).into(),
+        line: earlier.line.as_deref().map(str::to_owned),
+        worker_name: earlier.worker_name.as_str().to_owned(),
+        retry: proto_retry_kind(earlier.kind).into(),
+        retried_at: Some(crate::grpc::timestamp(earlier.retried_at)),
+    }
+}
+
 fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     let trigger_event = match run.trigger.event() {
         database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
@@ -1509,12 +1531,17 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         cancel_reason,
         superseded_by_run_id,
         version: *run.version,
+        annotations_version: *run.annotations_version,
         created_at: Some(crate::grpc::timestamp(run.created_at)),
         started_at,
         finished_at,
         updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
         public_id: Some(run.public_id.to_string()),
+        ci_schedule: run.trigger.ci_schedule().map(|schedule| crate::proto::RunCiSchedule {
+            name: schedule.name.as_deref().map(str::to_owned),
+            cron_expression: (*schedule.cron_expression).to_owned(),
+        }),
         inputs: run.trigger.inputs().map_or_default(|inputs| {
             inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
         }),
@@ -1800,6 +1827,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         network_failure: job.failed_on_the_network(),
         failure_cause: proto_failure_cause(job.failure_cause).into(),
         failure_line: job.failure_line.as_deref().map(str::to_owned),
+        earlier_attempts: Vec::new(),
     }
 }
 
@@ -1809,6 +1837,7 @@ fn proto_run_jobs(
     wait_reasons: &database::queries::ci_runs::JobWaitReasons,
     measured_sizes: &database::queries::job_resources::JobMeasuredSizes,
     expected_sizes: &database::queries::job_resources::JobExpectedSizes,
+    earlier_attempts: &database::queries::retries::EarlierAttempts,
 ) -> Vec<crate::proto::Job> {
     assert!(jobs.len() <= usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
     let dependency_skipped = database::queries::ci_runs::dependency_skipped_job_ids(run, jobs);
@@ -1821,6 +1850,12 @@ fn proto_run_jobs(
             } else {
                 mapped.wait_reason = wait_reasons.get(&job.id).cloned();
             }
+            mapped.earlier_attempts = earlier_attempts
+                .get(&job.id)
+                .into_iter()
+                .flatten()
+                .map(proto_earlier_attempt)
+                .collect();
             mapped.measured_size =
                 measured_sizes.get(&job.id).copied().map(proto_job_resource_usage);
             let expected = expected_sizes
@@ -2848,7 +2883,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
-                | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run }
+                | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::PartialRecorded { job, run } => {
                     if job.lifecycle.is_terminal() {
                         self.timings.job_finished(job.id, job.attempt);
@@ -3708,6 +3743,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_RUN_ANNOTATIONS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_DISPATCH_INPUTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -4505,6 +4541,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                             &found.wait_reasons,
                             &found.measured_sizes,
                             &found.expected_sizes,
+                            &found.earlier_attempts,
                         ),
                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(&found.deploy_waits),
                         mcp_actions: found
@@ -4520,6 +4557,33 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     }))
                 },
                 features::ci_runs::GetRunOutcome::NotFound => {
+                    Err(tonic::Status::not_found("run not found"))
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn list_run_annotations(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListRunAnnotationsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListRunAnnotationsResponse>, tonic::Status> {
+        let run_id = database::types::RunId::try_from(request.into_inner().run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let span = tracing::info_span!("list_run_annotations", run_id = *run_id);
+        async move {
+            match features::ci_runs::list_run_annotations(&self.state.database, run_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::ci_runs::ListRunAnnotationsOutcome::Found(found) => {
+                    Ok(tonic::Response::new(crate::proto::ListRunAnnotationsResponse {
+                        annotations: found.annotations.iter().map(proto_run_annotation).collect(),
+                        annotations_version: *found.annotations_version,
+                    }))
+                },
+                features::ci_runs::ListRunAnnotationsOutcome::NotFound => {
                     Err(tonic::Status::not_found("run not found"))
                 },
             }
@@ -4648,6 +4712,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 crate::grpc::whole::public::trigger_run_request::Trigger::Schedule(schedule) => {
                     database::queries::ci_runs::RunTrigger::Schedule {
                         base_sha: parse_opt_sha(schedule.base_sha)?,
+                        ci_schedule: None,
                     }
                 },
             };
@@ -4825,6 +4890,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                             &requeued.wait_reasons,
                             &requeued.measured_sizes,
                             &requeued.expected_sizes,
+                            &requeued.earlier_attempts,
                         ),
                     }))
                 },
@@ -4951,9 +5017,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     &first.wait_reasons,
                     &first.measured_sizes,
                     &first.expected_sizes,
+                    &first.earlier_attempts,
                 ),
                 job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
-                annotations: first.annotations.iter().map(proto_run_annotation).collect(),
             };
             let watcher = watcher.into_active();
             if sender.send(Ok(first_response)).await.is_ok()
@@ -4978,15 +5044,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                             &next.wait_reasons,
                                             &next.measured_sizes,
                                             &next.expected_sizes,
+                                            &next.earlier_attempts,
                                         ),
                                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(
                                             &next.deploy_waits,
                                         ),
-                                        annotations: next
-                                            .annotations
-                                            .iter()
-                                            .map(proto_run_annotation)
-                                            .collect(),
                                     };
                                     if sender.send(Ok(response)).await.is_err() {
                                         break;
@@ -6634,6 +6696,7 @@ mod tests {
             lifecycle,
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(1).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
             root_flake_has_x86_64_linux_checks: Some(true),
             github_check_run_id: None,
             created_at: now,
@@ -6770,6 +6833,7 @@ mod tests {
             },
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            automatic_retries: None,
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,
@@ -6850,6 +6914,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
+            automatic_retries: None,
             lost_on_workers: None,
             placement: None,
             github_check_run_id: None,
@@ -6955,12 +7020,14 @@ mod tests {
         let empty_waits = database::queries::ci_runs::JobWaitReasons::new();
         let empty_measured = database::queries::job_resources::JobMeasuredSizes::new();
         let empty_expected = database::queries::job_resources::JobExpectedSizes::new();
+        let no_earlier_attempts = database::queries::retries::EarlierAttempts::new();
         let mapped_failed = super::proto_run_jobs(
             &failed_run,
             &jobs,
             &empty_waits,
             &empty_measured,
             &empty_expected,
+            &no_earlier_attempts,
         );
         assert_eq!(mapped_failed[0].state, i32::from(crate::proto::JobState::Failed));
         assert_eq!(mapped_failed[1].state, i32::from(crate::proto::JobState::Skipped));
@@ -6975,6 +7042,7 @@ mod tests {
             &empty_waits,
             &empty_measured,
             &empty_expected,
+            &no_earlier_attempts,
         );
         assert_eq!(mapped_cancelled[1].state, i32::from(crate::proto::JobState::Cancelled));
         assert_eq!(mapped_cancelled[2].state, i32::from(crate::proto::JobState::Skipped));

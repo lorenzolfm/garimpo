@@ -182,13 +182,6 @@ impl MutationReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MutationDiff {
-    pub newly_missed: Vec<SurvivingMutant>,
-    pub newly_caught: Vec<SurvivingMutant>,
-    pub still_missed: Vec<SurvivingMutant>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutcomeSummary {
     Success,
@@ -369,38 +362,6 @@ pub fn parse_outcomes_json(json: &str) -> Result<MutationReport, MutantsParseErr
     let report = MutationReport { caught, unviable, timeout, baseline_failed, missed_mutants };
     assert_eq!(report.total(), report.caught + report.missed() + report.unviable + report.timeout);
     Ok(report)
-}
-
-#[must_use]
-pub fn diff_reports(previous: &MutationReport, current: &MutationReport) -> MutationDiff {
-    assert!(previous.missed_mutants.len() <= OUTCOMES_MAX);
-    assert!(current.missed_mutants.len() <= OUTCOMES_MAX);
-    let previous_by_key: std::collections::BTreeMap<MutantKey, &SurvivingMutant> =
-        previous.missed_mutants.iter().map(|mutant| (mutant.key(), mutant)).collect();
-    let current_by_key: std::collections::BTreeMap<MutantKey, &SurvivingMutant> =
-        current.missed_mutants.iter().map(|mutant| (mutant.key(), mutant)).collect();
-
-    let mut newly_missed = Vec::new();
-    let mut still_missed = Vec::new();
-    for (key, mutant) in &current_by_key {
-        if previous_by_key.contains_key(key) {
-            still_missed.push((*mutant).clone());
-        } else {
-            newly_missed.push((*mutant).clone());
-        }
-    }
-
-    let mut newly_caught = Vec::new();
-    for (key, mutant) in &previous_by_key {
-        if !current_by_key.contains_key(key) {
-            newly_caught.push((*mutant).clone());
-        }
-    }
-
-    assert_eq!(newly_missed.len() + still_missed.len(), current_by_key.len());
-    assert_eq!(newly_caught.len() + still_missed.len(), previous_by_key.len());
-
-    MutationDiff { newly_missed, newly_caught, still_missed }
 }
 
 fn usize_to_u64(value: usize) -> u64 {

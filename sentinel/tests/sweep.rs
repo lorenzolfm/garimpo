@@ -479,7 +479,7 @@ fn comments_carry_no_marker_so_they_never_enter_the_ledger() {
         now: now(),
     };
     for comment in [
-        sentinel::render::recurrence_comment(&found[0], context),
+        sentinel::render::recurrence_comment_with_explanation(&found[0], context, None),
         sentinel::render::regression_comment(&found[0], context),
     ] {
         assert!(sentinel::ledger::parse_marker(&comment).is_none());
@@ -629,7 +629,7 @@ title = "load is {value}"
     for text in [
         draft.title,
         draft.body.clone(),
-        sentinel::render::recurrence_comment(&finding, context),
+        sentinel::render::recurrence_comment_with_explanation(&finding, context, None),
         sentinel::render::regression_comment(&finding, context),
     ] {
         assert!(!text.contains("payroll") && !text.contains("77.5"), "{text}");

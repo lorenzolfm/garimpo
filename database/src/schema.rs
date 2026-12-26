@@ -150,6 +150,10 @@ pub mod sql_types {
     pub struct CiConfigToml;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "ci_schedule_skip_reason"))]
+    pub struct CiScheduleSkipReason;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ci_slug"))]
     pub struct CiSlug;
 
@@ -384,6 +388,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_name"))]
     pub struct JobName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_retry_kind"))]
+    pub struct JobRetryKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_state"))]
@@ -1167,6 +1175,25 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::GitRefName;
+    use super::sql_types::IanaTimeZone;
+    use super::sql_types::CiScheduleSkipReason;
+
+    ci_schedule_firings (id) {
+        id -> Int8,
+        project_id -> Int8,
+        cron_expression -> NonEmptyText,
+        ref_name -> GitRefName,
+        time_zone -> IanaTimeZone,
+        scheduled_at -> Timestamptz,
+        run_id -> Nullable<Int8>,
+        skip_reason -> Nullable<CiScheduleSkipReason>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::NonEmptyText;
     use super::sql_types::GitRefName;
@@ -1183,6 +1210,7 @@ diesel::table! {
         last_fired_minute -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        firings_unknown_before -> Nullable<Timestamptz>,
     }
 }
 
@@ -1783,6 +1811,24 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::JobRetryKind;
+    use super::sql_types::JobFailureCause;
+    use super::sql_types::NonEmptyText;
+
+    job_retries (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> NonNegativeSmallint,
+        kind -> JobRetryKind,
+        cause -> JobFailureCause,
+        line -> Nullable<NonEmptyText>,
+        worker_id -> Int8,
+        retried_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
 
     job_test_reports (job_id, attempt) {
         job_id -> Int8,
@@ -1874,6 +1920,9 @@ diesel::table! {
         failure_cause -> Nullable<JobFailureCause>,
         failure_line -> Nullable<NonEmptyText>,
         failure_patterns -> Nullable<PositiveSmallint>,
+        automatic_retries -> Nullable<PositiveSmallint>,
+        avoid_worker_id -> Nullable<Int8>,
+        avoid_worker_until -> Nullable<Timestamptz>,
     }
 }
 
@@ -2453,6 +2502,7 @@ diesel::table! {
     use super::sql_types::WebhookRole;
     use super::sql_types::Tautology;
     use super::sql_types::NonNegativeBigint;
+    use super::sql_types::NonEmptyText;
 
     runs (id) {
         id -> Int8,
@@ -2484,6 +2534,9 @@ diesel::table! {
         held_micros -> NonNegativeBigint,
         state_since -> Timestamptz,
         released_at -> Nullable<Timestamptz>,
+        ci_schedule_name -> Nullable<NonEmptyText>,
+        ci_schedule_cron -> Nullable<NonEmptyText>,
+        annotations_version -> NonNegativeBigint,
     }
 }
 
@@ -3017,6 +3070,8 @@ diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_database_evidence -> analyst_insights (insight_id));
 diesel::joinable!(analyst_insight_evidence -> data_source_feeds (feed_id));
+diesel::joinable!(ci_schedule_firings -> projects (project_id));
+diesel::joinable!(ci_schedule_firings -> runs (run_id));
 diesel::joinable!(ci_schedules -> projects (project_id));
 diesel::joinable!(commit_pushes -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
@@ -3060,6 +3115,8 @@ diesel::joinable!(job_failed_tests -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_log_reads -> jobs (job_id));
 diesel::joinable!(job_log_reads -> mcp_tokens (token_id));
+diesel::joinable!(job_retries -> jobs (job_id));
+diesel::joinable!(job_retries -> workers (worker_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> workers (worker_id));

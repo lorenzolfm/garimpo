@@ -2367,6 +2367,11 @@ slug = "elo"
 repo_url = "https://github.com/lorenzolfm/elo"
 default_branch = "main"
 
+[[triggers.schedules]]
+name = "batch-images"
+cron = "0 3 * * *"
+time_zone = "America/Sao_Paulo"
+
 [[mutation_targets]]
 name = "elo-mutants"
 image = "ghcr.io/lorenzolfm/elo-mutants:latest"
@@ -2563,6 +2568,18 @@ memory_mib = 8192
         .await
         .unwrap();
 
+    client
+        .execute(
+            "INSERT INTO ci_schedule_firings (
+               project_id, cron_expression, ref_name, time_zone, scheduled_at, run_id
+             )
+             SELECT project_id, cron_expression, ref_name, time_zone, '2026-12-24 06:00:00+00', $1
+             FROM ci_schedules",
+            &[&*run.id],
+        )
+        .await
+        .unwrap();
+
     let mutation_runs = tool_json(
         &call_tool(
             &router,
@@ -2591,6 +2608,32 @@ memory_mib = 8192
     assert_eq!(listed[0]["last_run"]["run_id"], serde_json::json!(*run.id));
     assert_eq!(listed[0]["last_run"]["state"], serde_json::json!("failed"));
     assert_eq!(listed[0]["last_run"]["failure_reason"], serde_json::json!(refusal));
+    let ci_schedules = schedules_json["ci_schedules"].as_array().unwrap();
+    assert_eq!(ci_schedules.len(), 1);
+    let nightly = &ci_schedules[0];
+    assert_eq!(nightly["project_slug"], serde_json::json!("elo"));
+    assert_eq!(nightly["name"], serde_json::json!("batch-images"));
+    assert_eq!(nightly["cron"], serde_json::json!("0 3 * * *"));
+    assert_eq!(nightly["time_zone"], serde_json::json!("America/Sao_Paulo"));
+    assert_eq!(nightly["ref_name"], serde_json::json!("refs/heads/main"));
+    assert_eq!(nightly["readiness"], serde_json::json!("missing_branch_head"));
+    assert!(nightly["next_run_at"].as_str().unwrap().ends_with("T06:00:00Z"), "{nightly}");
+    assert_eq!(nightly["last_run"]["run_id"], serde_json::json!(*run.id));
+    assert_eq!(nightly["last_run"]["state"], serde_json::json!("failed"));
+    assert_eq!(nightly["last_run"]["scheduled_at"], serde_json::json!("2026-12-24T06:00:00Z"));
+    assert_eq!(schedules_json["ci_schedules_truncated"], serde_json::json!(false));
+
+    let on_one_machine = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_schedules",
+            serde_json::json!({ "project": "elo", "capacity_unit": "homelab-1" }),
+        )
+        .await,
+    );
+    assert_eq!(on_one_machine["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(on_one_machine["ci_schedules"], serde_json::json!([]));
 
     let oversized_schedule = call_tool(
         &router,

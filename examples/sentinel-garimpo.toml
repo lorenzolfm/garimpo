@@ -183,18 +183,21 @@ label_replace(
     clamp_min(
       garimpo_jobs_completed_total{
         job="garimpo/garimpo",
-        job_state=~"worker_lost|timed_out|crashed"
+        job_state=~"worker_lost|timed_out|crashed",
+        job_retried=""
       }
       - (
         last_over_time(
           garimpo_jobs_completed_total{
             job="garimpo/garimpo",
-            job_state=~"worker_lost|timed_out|crashed"
+            job_state=~"worker_lost|timed_out|crashed",
+            job_retried=""
           }[2h] offset 1h
         )
         or garimpo_jobs_completed_total{
           job="garimpo/garimpo",
-          job_state=~"worker_lost|timed_out|crashed"
+          job_state=~"worker_lost|timed_out|crashed",
+          job_retried=""
         } * 0
       ),
       0

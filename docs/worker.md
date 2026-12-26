@@ -133,8 +133,11 @@ closure.
 ### Publication and cleanup
 
 An enabled project grants uploads on pushes to its default branch and any explicitly
-listed `cache_push_branches`. Tags, pull requests, batch jobs and local runs cannot
-publish. Once a command succeeds, the worker discovers Nix outputs, queries the cache
+listed `cache_push_branches`. Pull requests, tags, manual and scheduled runs, batch jobs,
+[steps with secrets](#steps-with-secrets) and local runs cannot publish. They add nothing to
+the cache, so they never fill it up. What they download counts as used and stays longer.
+
+Once a command succeeds, the worker discovers Nix outputs, queries the cache
 for missing closure paths, and streams only those NARs over gRPC while renewing its
 lease. Garimpo [checks the lease](security-policy.md#garimpo-cache-uploads) and
 publishes staged paths in the successful job completion transaction. An upload
@@ -148,6 +151,11 @@ be between zero and one byte below the maximum. Identical NARs count once across
 caches. A live download holds a shared file lock until its response body drops.
 Cleanup can stop advertising that NAR immediately. The orphan sweep unlinks the
 file once the lock is free.
+
+To see what fills the cache, look for `finished pushing trusted build outputs` in the logs of
+all workers. Each line has the `project`, the `run_id` and `bytes_uploaded`. An upload that
+fails partway logs `pushing build outputs to garimpo cache failed` instead, without a size.
+The paths it sent before that are still published if the job completes.
 
 Active uploads and each project's newest successful default-branch cache closure
 are protected, even if all paths were cache hits. Rerunning a job keeps the previous
@@ -300,14 +308,48 @@ before the lease expires. A job that ends meanwhile keeps reporting its outcome 
 120 seconds. If a worker dies without releasing its leases, garimpo needs up to the whole
 lease to notice, and only then requeues the jobs or ends them as `worker_lost`.
 
-For CI jobs (`nix_eval`, `nix_build`, and `step`), lost leases are counted apart from
-failed attempts. Garimpo requeues a CI job up to two times after a lost lease even when
-`max_attempts` is `1`, without retrying if the job's own command later fails. On a third
-lost lease, the job ends as `worker_lost` and its summary names the workers it was lost
-on. Jobs belonging to a cancelled run are never requeued. Batch jobs (`fuzz` and
-`mutation`) keep their previous behaviour and requeue only while `attempt < max_attempts`.
+A lost lease counts as an infrastructure failure, so a CI job (`nix_eval`, `nix_build`, and `step`)
+gets [automatic retries](#automatic-retries) after one, even when `max_attempts` is `1`. When it
+can't be retried any more, the job ends as `worker_lost` and its summary names the workers it was
+lost on. Jobs belonging to a cancelled run are never requeued. Batch jobs (`fuzz` and `mutation`)
+requeue only while `attempt < max_attempts`.
 
-To send lost-lease retries to a reliable machine, mark that worker as a fallback:
+## Automatic retries
+
+Garimpo reads [why a job failed](ci-insights.md#why-jobs-failed) and retries only what a second try
+can fix:
+
+| Cause | Retries |
+| --- | --- |
+| `infrastructure` | Up to 2, at once, on another worker if one can take the job |
+| `network` | Up to 2, after 30 seconds and then after 2 minutes, on any worker |
+| `code`, `dependency`, `deploy`, `timeout`, `unknown` | None |
+
+The two retries are for the job, whatever the mix of causes and lost leases. They don't need any
+setting. After a lost lease, they add to `retries` or `max_attempts` of a step. After any other
+failure, they add to them only when those leave no attempt. A step with `retries` or `max_attempts`
+still uses its other attempts for any cause, with its own waits. Fuzz and mutation runs get no
+automatic retries.
+
+**Steps with side effects.** A step that had already started runs again only if that is safe. A step
+without `secrets` is safe unless it says `safe_to_retry = false`. A step with `secrets`, like a
+deploy, isn't safe unless it says `safe_to_retry = true` or sets `retries`. A step whose worker was
+lost before it started always runs again. The [README](../README.md) has the setting.
+
+A worker that shuts down, or stops a job to free its machine, gives the job back. The job then runs
+again without using a retry. A step that had started and isn't safe ends as `worker_lost` instead.
+
+**Budget.** A run gets at most 20 automatic retries, and a project at most 60 in one hour, so a
+broken worker or service doesn't fill the queue. After that, a job fails as usual.
+
+When the budget or the side effects of a step stop a retry, the summary of the job says so. The run
+turns red only when the last attempt fails. The run's page and `get_run` in [MCP](mcp.md) show each
+earlier attempt with its cause and worker, and
+[`garimpo_jobs_completed_total`](observability.md#domain-ci-queue-worker-and-github-metrics) counts it.
+[CI insights](ci-insights.md#runs-that-a-retry-saved) says how to measure what the retries save.
+
+For 5 minutes after an infrastructure failure, the worker that failed takes the job again only if no
+other worker can. To send these retries to a reliable machine, mark that worker as a fallback:
 
 ```sh
 garimpo admin worker update --machine homelab-2 --fallback
@@ -315,8 +357,9 @@ garimpo admin worker update --machine homelab-2 --fallback
 
 Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
 fallback worker that matches its architecture, labels, capabilities, and code rule while such a
-worker is online, not paused, and accepting work. If no matching fallback worker is
-online and accepting work, any matching worker can lease it so the job never gets stuck.
+worker is online, not paused, and accepting work. After another infrastructure failure, that holds
+for the same 5 minutes. If no matching fallback worker is online and accepting work, any matching
+worker can lease it so the job never gets stuck.
 
 [Log uploads](#log-uploads) are retried for a shorter time than outcomes, so a long
 restart can leave a gap in a job's log.
@@ -327,6 +370,49 @@ the worker keeps trying to release its leases. A shorter stop grace period
 `terminationGracePeriodSeconds` on Kubernetes) ends those attempts, and the leases then
 have to expire.
 
+## Conditions for flake checks
+
+Every flake check runs in every run, unless `ci.toml` limits it under `[nix.when]`:
+
+```toml
+[nix.when."checks.{system}.quickstart"]
+event = ["push", "schedule"]
+branch = ["main"]
+
+[nix.when."checks.{system}.nixosWorkstationBatch"]
+paths = ["nix/modules/**", "worker/**"]
+```
+
+`event`, `branch` and `paths` mean the same as [in a step's `when`](../README.md), and a check runs
+only if it meets all that are set. `branch` never matches a pull request.
+
+- **A push to the default branch runs every check**, whatever `[nix.when]` says. `main` stays the
+  full gate, and a deploy still waits for every check. The exception is a fast-forward to a commit
+  that already ran for a pull request, a tag or another branch: garimpo reuses that run, with its
+  skipped checks and without a deploy. GitHub's merge buttons make a new commit, so they always get
+  a full run.
+- **When in doubt, a check runs.** `paths` skips nothing if the worker has no base commit to compare
+  with or can't fetch it. Manual and scheduled runs have no base commit.
+- **A skipped check counts as passed** for `garimpo / all`. The run page and its own GitHub check
+  show it as skipped, with the condition that it didn't meet, and the log of the evaluation lists
+  it. A check that was cancelled for any other reason still fails `garimpo / all`.
+- **A step that needs a skipped check is left out of the run**, as when it needs a skipped step.
+- Rerunning a run doesn't run its skipped checks.
+
+A name matches like one under [`nix.timeout_secs`](../README.md), so it can also name one of the
+`extra_outputs`. At most 256 names can have a condition. The evaluation fails if a name matches no
+check and no extra output. If the name is for another system, such as `checks.aarch64-darwin.ios`
+on Linux, the log only mentions it, so write the system out for a check that only one system has.
+`garimpo-worker eval-nix` and `run-local` also fail on an unknown name. `validate-config` can't find
+one, because it doesn't evaluate the flake.
+
+Garimpo still evaluates a skipped check, so a condition saves its build and not its evaluation.
+`run-local` applies `event` and `branch`, but not `paths`. It reads the default branch from
+`garimpo.toml`, or takes `main` if there is no such file.
+
+Upgrade the server and every worker before using `[nix.when]`. Older workers reject the key, and an
+older server refuses the skipped checks that a worker reports.
+
 ## Step environment variables
 
 The worker sets these variables in every step, including steps in a container sandbox:
@@ -335,6 +421,7 @@ The worker sets these variables in every step, including steps in a container sa
 | --- | --- |
 | `CI`, `GARIMPO` | `true` |
 | `GARIMPO_EVENT` | `push`, `tag`, `pull_request`, `workflow_dispatch` or `schedule` |
+| `GARIMPO_SCHEDULE` | Name of the `[[triggers.schedules]]` entry that started the run, if it has one |
 | `GARIMPO_REF` | Full ref, such as `refs/heads/main` or `refs/pull/74/head` |
 | `GARIMPO_REF_NAME` | The ref without `refs/heads/` or `refs/tags/`; other refs stay whole |
 | `GARIMPO_SHA` | Commit that the run tests |
@@ -350,7 +437,8 @@ The worker sets these variables in every step, including steps in a container sa
 
 A variable without a value is unset, not empty. `garimpo-worker run-local` sets only `CI`,
 `GARIMPO`, `GARIMPO_EVENT`, `GARIMPO_REF` and `GARIMPO_REF_NAME`, and its `GARIMPO_REF` is the
-branch name as you pass it or as Git reports it.
+branch name as you pass it or as Git reports it. With `--event schedule --schedule <name>` it also
+sets `GARIMPO_SCHEDULE` and runs the steps of that schedule.
 
 The `GARIMPO_*` names in this table are reserved. A `ci.toml` that uses one as a step `env` key or
 a secret name is invalid. Anyone who can open a pull request or push a branch can choose some of
@@ -430,14 +518,16 @@ any other error in the output don't.
   to all tries together.
 - The log says why each try failed and when the next one starts.
 - A step with secrets isn't run again in place, because it may already have changed something. Only
-  the fetch of its [flake inputs](#flake-inputs-of-a-deploy) is retried, with the same limits.
+  the fetch of its [flake inputs](#flake-inputs-of-a-deploy) is retried, with the same limits. A step
+  with `safe_to_retry = false` isn't run again in place either.
 
 A job that still fails ends as `worker_lost`. Its summary starts with `Network failure:`, its Check
-Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`. As
-after other infrastructure failures, Garimpo leases it again while it has attempts left, deploys
-included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
-fails inside a Nix build, like a crate or a source tarball, isn't recognised and isn't tried again,
-but its [cause](ci-insights.md#why-jobs-failed) can still be `network`.
+Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`.
+Before it ends, the job gets its [automatic retries](#automatic-retries), and a step also the
+attempts of its own setting. A commit that `git` can't fetch gets the same mark, but has its own
+retries. A fetch that fails inside a Nix build, like a crate or a source tarball, isn't recognised
+and isn't tried again in place, but its [cause](ci-insights.md#why-jobs-failed) can still be
+`network`, and then the job is retried.
 
 ### Status of fuzz and mutation runs
 

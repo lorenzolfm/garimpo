@@ -625,6 +625,8 @@ pub async fn seed_triggered_run(
     let actor =
         crate::types::GithubActor::try_from("lorenzolfm").unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
+    let zero_annotations =
+        crate::types::NonNegativeBigint::try_from(0_i64).unwrap_or_else(|_| unreachable!());
     let run_id: crate::types::RunId = diesel::insert_into(crate::schema::runs::table)
         .values((
             crate::schema::runs::public_id.eq(run_public_id),
@@ -638,6 +640,7 @@ pub async fn seed_triggered_run(
             crate::schema::runs::state.eq(run_state),
             crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
             crate::schema::runs::version.eq(one_big),
+            crate::schema::runs::annotations_version.eq(zero_annotations),
             crate::schema::runs::created_at.eq(input.created_at),
             crate::schema::runs::started_at.eq(Some(input.started_at)),
             crate::schema::runs::finished_at.eq(Some(input.finished_at)),

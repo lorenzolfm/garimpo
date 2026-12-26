@@ -52,6 +52,7 @@
     jobStateLabel,
     runCancelReasonLabel,
     failureCauseLabel,
+    jobRetryLabel,
     runStateLabel,
     runTriggerLabel,
   } from "$lib/labels";
@@ -142,13 +143,14 @@
 
   const runId = $derived(data.run.id);
   let live = $state<RunSnapshot | null>(null);
+  let liveAnnotations = $state<RunAnnotationView[] | null>(null);
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const runInputs = $derived(
     Object.entries(run.inputs ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   );
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
-  const annotations = $derived<RunAnnotationView[]>(live?.annotations ?? data.annotations ?? []);
+  const annotations = $derived<RunAnnotationView[]>(liveAnnotations ?? data.annotations ?? []);
   const runSummaryItems = $derived(buildRunSummaryItems(jobs, annotations));
   const incomplete = $derived(
     run.state === "succeeded" && jobs.some((job) => job.state === "incomplete"),
@@ -355,6 +357,7 @@
     return () => {
       artifactRefreshThrottle.reset();
       live = null;
+      liveAnnotations = null;
       liveVersion += 1;
       logs = {};
       timings = {};
@@ -471,6 +474,16 @@
         artifactRefreshThrottle.trigger();
       }
     });
+    source.addEventListener("annotations", (event) => {
+      if (!active) {
+        return;
+      }
+      const payload = JSON.parse((event as MessageEvent<string>).data) as {
+        annotations: RunAnnotationView[];
+      };
+      liveAnnotations = payload.annotations;
+      liveVersion += 1;
+    });
     source.addEventListener("log", (event) => {
       if (!active) {
         return;
@@ -563,6 +576,7 @@
       await invalidateAll();
       if (!destroyed && runId === startedRunId && liveVersion === versionBeforeRefresh) {
         live = null;
+        liveAnnotations = null;
       }
     } catch (caught) {
       console.error("Refreshing run failed:", caught);
@@ -601,6 +615,7 @@
           if (result.type !== "success") return;
           if (liveVersion === versionBeforeRerun) {
             live = null;
+            liveAnnotations = null;
           }
           paused = false;
           streamGeneration += 1;
@@ -1001,7 +1016,10 @@
       {:else}
         {shortSha(run.headSha)}
       {/if}
-      · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
+      · {runTriggerLabel(run.trigger)}{#if run.ciSchedule}
+        {" "}<span class="font-medium text-fg-primary" title={run.ciSchedule.cronExpression}
+          >{run.ciSchedule.name ?? run.ciSchedule.cronExpression}</span
+        >{/if} by {run.actor}{#if run.priority}
         · {runPriorityLabel(run)}{/if}
     </span>
     {#if runInputs.length > 0}
@@ -1643,6 +1661,9 @@
         {#if job.failureCause}
           <span>· {failureCauseLabel(job.failureCause).toLowerCase()}</span>
         {/if}
+        {#if job.earlierAttempts && job.earlierAttempts.length > 0}
+          <span>· attempt {job.attempt}</span>
+        {/if}
         {#if sidebarWorker !== null}
           <span class="truncate">· {sidebarWorker}</span>
         {/if}
@@ -1935,6 +1956,33 @@
               {#if selectedJob.failureLine}
                 <p class="mt-1 font-mono wrap-anywhere">{selectedJob.failureLine}</p>
               {/if}
+            </div>
+          {/if}
+          {#if selectedJob.earlierAttempts && selectedJob.earlierAttempts.length > 0}
+            <div
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
+                     text-fg-secondary"
+            >
+              <h3 id="earlier-attempts-heading" class="font-medium text-fg-primary">
+                Earlier attempts
+              </h3>
+              <ol aria-labelledby="earlier-attempts-heading" class="mt-1 space-y-1.5">
+                {#each selectedJob.earlierAttempts as earlier (earlier.attempt)}
+                  <li>
+                    <p>
+                      Attempt {earlier.attempt} on
+                      <span class="font-mono text-fg-primary">{earlier.workerName}</span>:
+                      <span title={failureCauseDescription(earlier.cause)}>
+                        {failureCauseLabel(earlier.cause).toLowerCase()}.
+                      </span>
+                      {jobRetryLabel(earlier.retry)}, <Timestamp iso={earlier.retriedAt} />
+                    </p>
+                    {#if earlier.line}
+                      <p class="font-mono wrap-anywhere">{earlier.line}</p>
+                    {/if}
+                  </li>
+                {/each}
+              </ol>
             </div>
           {/if}
           {@const measuredSummary = formatJobMeasuredSummary(selectedJob.measuredSize)}

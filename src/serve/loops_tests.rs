@@ -687,10 +687,18 @@ impl Cited {
             signals: Some(features::signals::Garimpo { pool, cipher: &cipher, reader: &reader }),
             integrations: None,
         };
-        let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
-        let looking = features::fixes::watch::look_at_due(sources, || false);
-        let looked = Box::pin(database::within(budget, looking)).await.unwrap();
-        assert_eq!((looked.looked_at, looked.errors), (1, 0));
+        let mut looks = 0;
+        loop {
+            let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
+            let looking = features::fixes::watch::look_at_due(sources, || false);
+            let looked = Box::pin(database::within(budget, looking)).await.unwrap();
+            assert_eq!(looked.errors, 0);
+            if looked.looked_at == 0 {
+                break;
+            }
+            looks += 1;
+            assert!(looks <= 3, "the answer takes too many looks");
+        }
         let sql = "SELECT string_agg(concat_ws(' ', stage, outcome, value, note), '; '
                        ORDER BY stage) FROM fix_readings WHERE position = 0";
         self.bench.client().query_one(sql, &[]).await.unwrap().get(0)
@@ -717,7 +725,8 @@ async fn a_cited_signal_is_measured_again_in_the_scope_it_was_cited_from() {
     let opened = database::within(database::Budget::of(1), opening).await.unwrap();
     assert_eq!(opened, features::fixes::acts::OpenOutcome::Opened);
     let read = cited.check_now().await;
-    assert_eq!(read, "before found 1.5; asked found 1.5");
+    let unknown = "before_deploy unreadable garimpo doesn't know when the fix began to run";
+    assert_eq!(read, format!("before found 1.5; {unknown}; asked found 1.5"));
 
     let change = async |sql: &str| cited.bench.client().batch_execute(sql).await.unwrap();
     change("UPDATE project_observability SET service_names = ARRAY['elo']").await;

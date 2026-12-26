@@ -33,6 +33,8 @@ import {
   type AnnotationStyle as AnnotationStyleName,
   type DispatchInputSpecView,
   type DispatchInputTypeName,
+  type JobEarlierAttemptView,
+  type JobRetryName,
   type JobView,
   type LogChunkView,
   type LogStreamName,
@@ -70,6 +72,7 @@ import type {
   InsightMetricInput,
   InsightScope,
   Job,
+  JobEarlierAttempt,
   JobLogChunk,
   NewJobInput,
   Project,
@@ -89,6 +92,7 @@ import {
   JobExpectedSizeSource,
   JobKind,
   JobLogStream,
+  JobRetryKind,
   JobState,
   NotificationChannelKind,
   NotificationDeliveryStatus,
@@ -242,6 +246,30 @@ function failureCauseName(cause: FailureCause): FailureCauseName | null {
   }
 }
 
+function jobRetryName(retry: JobRetryKind): JobRetryName {
+  switch (retry) {
+    case JobRetryKind.AUTOMATIC:
+      return "automatic";
+    case JobRetryKind.SETTING:
+      return "setting";
+    case JobRetryKind.MANUAL:
+      return "manual";
+    default:
+      throw new InvalidResponseError(`Unknown JobRetryKind: ${String(retry)}`);
+  }
+}
+
+function earlierAttemptView(earlier: JobEarlierAttempt): JobEarlierAttemptView {
+  return {
+    attempt: earlier.attempt,
+    cause: failureCauseName(earlier.cause) ?? "unknown",
+    line: earlier.line ?? null,
+    workerName: earlier.workerName,
+    retry: jobRetryName(earlier.retry),
+    retriedAt: iso(earlier.retriedAt),
+  };
+}
+
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
@@ -254,6 +282,9 @@ export function runView(run: Run): RunView {
     priority: runPriority(run.priority),
     priorityReason: runPriorityReason(run.priorityReason),
     prSenderIsBot: run.prSenderIsBot,
+    ciSchedule: run.ciSchedule
+      ? { name: run.ciSchedule.name ?? null, cronExpression: run.ciSchedule.cronExpression }
+      : null,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
@@ -366,6 +397,7 @@ export function jobView(job: Job): JobView {
     networkFailure: job.networkFailure,
     failureCause: failureCauseName(job.failureCause),
     failureLine: job.failureLine ?? null,
+    earlierAttempts: (job.earlierAttempts ?? []).map(earlierAttemptView),
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),

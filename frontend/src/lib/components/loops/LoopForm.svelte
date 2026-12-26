@@ -1,13 +1,24 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { tick, untrack } from "svelte";
   import {
     Button,
     CheckboxInput,
     HiddenInput,
     SelectInput,
+    StatusBadge,
     TextInput,
     TextareaInput,
   } from "$lib/components/ui";
+  import {
+    canAddTourRow,
+    countConfiguredTourRows,
+    serializeTourRows,
+    tokenBudgetHelper,
+    tourRowUrlError,
+    tourRowsFrom,
+    type TourRow,
+  } from "$lib/components/loops/loop-ui";
   import {
     LOOP_CADENCES,
     LOOP_NAME_MAX_LENGTH,
@@ -18,7 +29,6 @@
     TOKENS_PER_WEEK_MIN,
     TOUR_PAGES_MAX,
     pagesAsked,
-    tourText,
     type LoopSettingsView,
     type LoopTemplatePagesName,
   } from "$lib/loops";
@@ -32,13 +42,66 @@
 
   let { action, settings, pages, submitLabel }: Props = $props();
   const pageHelpId = $props.id();
+  const tokenHelpId = $derived(`${pageHelpId}-tokens`);
+  const addOwnId = $derived(`${pageHelpId}-add-own`);
+  const addCompetitorId = $derived(`${pageHelpId}-add-competitor`);
   let saving = $state(false);
   const asked = $derived(pagesAsked(pages, settings));
   const visits = $derived(asked.own !== "no" || asked.competitors !== "no");
 
+  const initialAsked = untrack(() => pagesAsked(pages, settings));
+  const initialOwn = untrack(() =>
+    tourRowsFrom(settings.tour, false, initialAsked.own === "required", 1),
+  );
+  const initialCompetitors = untrack(() =>
+    tourRowsFrom(
+      settings.tour,
+      true,
+      initialAsked.competitors === "required",
+      initialOwn.length + 1,
+    ),
+  );
+  let nextRowId = initialOwn.length + initialCompetitors.length + 1;
+  let ownRows = $state<TourRow[]>(initialOwn);
+  let competitorRows = $state<TourRow[]>(initialCompetitors);
+  let tokensPerWeekMax = $state<number | undefined>(untrack(() => settings.tokensPerWeekMax));
+
+  const configuredTourCount = $derived(countConfiguredTourRows(ownRows, competitorRows));
+  const canAddMorePages = $derived(canAddTourRow(ownRows, competitorRows));
+  const ownSerialized = $derived(serializeTourRows(ownRows));
+  const competitorSerialized = $derived(serializeTourRows(competitorRows));
+  const tokenHelperText = $derived(tokenBudgetHelper(tokensPerWeekMax));
+
+  function addTourRow(isCompetitor: boolean) {
+    if (!canAddMorePages) {
+      return;
+    }
+    const row: TourRow = { id: nextRowId++, url: "", label: "" };
+    if (isCompetitor) {
+      competitorRows = [...competitorRows, row];
+    } else {
+      ownRows = [...ownRows, row];
+    }
+  }
+
+  async function removeTourRow(isCompetitor: boolean, rowId: number, required: boolean) {
+    const rows = isCompetitor ? competitorRows : ownRows;
+    const next =
+      required && rows.length <= 1
+        ? rows.map((row) => (row.id === rowId ? { ...row, url: "", label: "" } : row))
+        : rows.filter((row) => row.id !== rowId);
+    if (isCompetitor) {
+      competitorRows = next;
+    } else {
+      ownRows = next;
+    }
+    await tick();
+    document.getElementById(isCompetitor ? addCompetitorId : addOwnId)?.focus();
+  }
+
   const TOUR_HELP =
-    `Write one page on each line, as https://address | Name, and at most ${TOUR_PAGES_MAX} in ` +
-    "all. Each run opens them in a browser without signing in, takes screenshots and checks them.";
+    `Add at most ${TOUR_PAGES_MAX} pages in all. Each run opens them in a browser without ` +
+    "signing in, takes screenshots and checks them.";
 </script>
 
 <form
@@ -75,37 +138,161 @@
     value={settings.objective}
   />
   {#if visits}
-    <div class="space-y-1.5">
-      <div class={["grid gap-4", asked.competitors !== "no" && "lg:grid-cols-2"]}>
-        {#if asked.own !== "no"}
-          <TextareaInput
-            name="own_pages"
-            label={asked.own === "required" ? "Pages to visit" : "Pages to visit (optional)"}
-            required={asked.own === "required"}
-            rows={4}
-            mono
-            spellcheck="false"
-            placeholder="https://shop.example/ | Home"
-            aria-describedby={`${pageHelpId}-tour`}
-            value={tourText(settings.tour, false)}
-          />
-        {/if}
-        {#if asked.competitors !== "no"}
-          <TextareaInput
-            name="competitor_pages"
-            label={asked.competitors === "required"
-              ? "Pages of competitors"
-              : "Pages of competitors (optional)"}
-            required={asked.competitors === "required"}
-            rows={4}
-            mono
-            spellcheck="false"
-            placeholder="https://rival.example/ | Rival, home"
-            aria-describedby={`${pageHelpId}-tour`}
-            value={tourText(settings.tour, true)}
-          />
-        {/if}
+    <div class="space-y-4 rounded-control border border-border-subtle bg-surface-subtle/30 p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+          Tour pages
+        </p>
+        <StatusBadge
+          tone={configuredTourCount >= TOUR_PAGES_MAX ? "warning" : "neutral"}
+          label={`${configuredTourCount} / ${TOUR_PAGES_MAX}`}
+          size="sm"
+          live={false}
+        />
       </div>
+
+      {#if asked.own !== "no"}
+        {@const ownRequired = asked.own === "required"}
+        <HiddenInput name="own_pages" value={ownSerialized} />
+        <fieldset class="space-y-3">
+          <legend class="text-xs font-semibold text-fg-primary">
+            {ownRequired ? "Pages to visit" : "Pages to visit (optional)"}
+          </legend>
+          {#if ownRows.length > 0}
+            <ul class="space-y-3">
+              {#each ownRows as row, index (row.id)}
+                {@const urlError = tourRowUrlError(row.url)}
+                {@const errorId = `${pageHelpId}-own-err-${row.id}`}
+                <li class="space-y-1.5">
+                  <div class="grid gap-2 sm:grid-cols-[1fr_14rem_auto] sm:items-end">
+                    <TextInput
+                      type="url"
+                      label={index === 0 ? "Page URL" : undefined}
+                      aria-label={index === 0 ? undefined : `Page URL ${index + 1}`}
+                      required={(ownRequired && index === 0) || row.label.trim() !== ""}
+                      pattern="https://.*"
+                      mono
+                      spellcheck="false"
+                      placeholder="https://shop.example/"
+                      aria-invalid={urlError !== null ? "true" : undefined}
+                      aria-describedby={urlError !== null ? errorId : `${pageHelpId}-tour`}
+                      bind:value={row.url}
+                    />
+                    <TextInput
+                      label={index === 0 ? "Name (optional)" : undefined}
+                      aria-label={index === 0 ? undefined : `Page name ${index + 1}`}
+                      maxlength={LOOP_NAME_MAX_LENGTH}
+                      placeholder="Home"
+                      bind:value={row.label}
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      class="min-h-10"
+                      aria-label={`Remove page ${index + 1}`}
+                      disabled={ownRequired &&
+                        ownRows.length === 1 &&
+                        row.url === "" &&
+                        row.label === ""}
+                      onclick={() => void removeTourRow(false, row.id, ownRequired)}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                  {#if urlError !== null}
+                    <p id={errorId} role="alert" class="text-xs text-status-error-text">
+                      {urlError}
+                    </p>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <Button
+            id={addOwnId}
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={!canAddMorePages}
+            onclick={() => addTourRow(false)}
+          >
+            Add page
+          </Button>
+        </fieldset>
+      {/if}
+
+      {#if asked.competitors !== "no"}
+        {@const competitorsRequired = asked.competitors === "required"}
+        <HiddenInput name="competitor_pages" value={competitorSerialized} />
+        <fieldset class="space-y-3 border-t border-border-subtle pt-4">
+          <legend class="text-xs font-semibold text-fg-primary">
+            {competitorsRequired ? "Pages of competitors" : "Pages of competitors (optional)"}
+          </legend>
+          {#if competitorRows.length > 0}
+            <ul class="space-y-3">
+              {#each competitorRows as row, index (row.id)}
+                {@const urlError = tourRowUrlError(row.url)}
+                {@const errorId = `${pageHelpId}-comp-err-${row.id}`}
+                <li class="space-y-1.5">
+                  <div class="grid gap-2 sm:grid-cols-[1fr_14rem_auto] sm:items-end">
+                    <TextInput
+                      type="url"
+                      label={index === 0 ? "Competitor URL" : undefined}
+                      aria-label={index === 0 ? undefined : `Competitor URL ${index + 1}`}
+                      required={(competitorsRequired && index === 0) || row.label.trim() !== ""}
+                      pattern="https://.*"
+                      mono
+                      spellcheck="false"
+                      placeholder="https://rival.example/"
+                      aria-invalid={urlError !== null ? "true" : undefined}
+                      aria-describedby={urlError !== null ? errorId : `${pageHelpId}-tour`}
+                      bind:value={row.url}
+                    />
+                    <TextInput
+                      label={index === 0 ? "Name (optional)" : undefined}
+                      aria-label={index === 0 ? undefined : `Competitor name ${index + 1}`}
+                      maxlength={LOOP_NAME_MAX_LENGTH}
+                      placeholder="Rival, home"
+                      bind:value={row.label}
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      class="min-h-10"
+                      aria-label={`Remove competitor page ${index + 1}`}
+                      disabled={competitorsRequired &&
+                        competitorRows.length === 1 &&
+                        row.url === "" &&
+                        row.label === ""}
+                      onclick={() => void removeTourRow(true, row.id, competitorsRequired)}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                  {#if urlError !== null}
+                    <p id={errorId} role="alert" class="text-xs text-status-error-text">
+                      {urlError}
+                    </p>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <Button
+            id={addCompetitorId}
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={!canAddMorePages}
+            onclick={() => addTourRow(true)}
+          >
+            Add competitor page
+          </Button>
+        </fieldset>
+      {/if}
+
       <p id={`${pageHelpId}-tour`} class="text-xs text-fg-secondary">
         {TOUR_HELP}
       </p>
@@ -145,16 +332,22 @@
       max={RUNS_PER_WEEK_MAX}
       defaultValue={settings.runsPerWeekMax}
     />
-    <TextInput
-      type="number"
-      name="tokens_per_week_max"
-      label="Most tokens a week"
-      required
-      min={TOKENS_PER_WEEK_MIN}
-      max={TOKENS_PER_WEEK_MAX}
-      step={100_000}
-      defaultValue={settings.tokensPerWeekMax}
-    />
+    <div class="space-y-1.5">
+      <TextInput
+        type="number"
+        name="tokens_per_week_max"
+        label="Most tokens a week"
+        required
+        min={TOKENS_PER_WEEK_MIN}
+        max={TOKENS_PER_WEEK_MAX}
+        step={100_000}
+        aria-describedby={tokenHelpId}
+        bind:value={tokensPerWeekMax}
+      />
+      <p id={tokenHelpId} class="text-xs text-fg-secondary">
+        {tokenHelperText}
+      </p>
+    </div>
   </div>
   <fieldset class="space-y-2">
     <legend class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">

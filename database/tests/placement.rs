@@ -496,6 +496,17 @@ impl Fleet {
         name: &str,
         size: (u32, u32),
     ) -> TestResult {
+        self.succeeded_after(worker, seed, name, size, 1).await
+    }
+
+    async fn succeeded_after(
+        &self,
+        worker: database::types::WorkerId,
+        seed: u32,
+        name: &str,
+        size: (u32, u32),
+        seconds: u64,
+    ) -> TestResult {
         let run = self.run(seed, vec![build(name)?]).await?;
         let found = self
             .pool
@@ -507,7 +518,7 @@ impl Fleet {
             Some(size.0 * GIB),
             None,
             Some(size.1 * 1_000),
-            Some(1_000),
+            Some(seconds * 1_000),
         )?;
         let attempt = database::types::PositiveSmallint::try_from(1)?;
         self.pool
@@ -922,13 +933,37 @@ async fn a_reservation_for_a_later_job_does_not_stop_the_job_ahead_of_it() -> Te
     fleet.succeeded_on(worker, 90, "large", (6, 4)).await?;
     fleet.succeeded_on(worker, 91, "small", (1, 1)).await?;
     fleet.set_budget(worker, 8, 8).await?;
+    fleet.run(1, vec![build("large")?]).await?;
+    fleet.advance(3_601);
     fleet.heartbeat(worker, Some(free(16, 16))).await?;
-    fleet.run(1, vec![build("large")?, build("small")?]).await?;
+    fleet.run(2, vec![build("small")?]).await?;
     fleet.reserve(worker, "small", 4).await?;
 
     let (name, _) = fleet.ask(worker).await?.ok_or("the head of the queue fits")?;
     assert_eq!(name, "large");
     assert_eq!(fleet.reservation(worker).await?, Some(("small".to_owned(), 4)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reserved_job_keeps_its_place_when_shorter_ones_arrive() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    fleet.succeeded_after(worker, 90, "running", (6, 4), 600).await?;
+    fleet.succeeded_after(worker, 91, "reserved", (6, 4), 600).await?;
+    fleet.succeeded_after(worker, 92, "check", (1, 1), 5).await?;
+    fleet.set_budget(worker, 8, 8).await?;
+    fleet.heartbeat(worker, Some(free(16, 16))).await?;
+    fleet.run(1, vec![build("running")?]).await?;
+    assert_eq!(fleet.ask(worker).await?.map(|(name, _)| name).as_deref(), Some("running"));
+    fleet.run(2, vec![build("reserved")?]).await?;
+    fleet.reserve(worker, "reserved", 3).await?;
+    fleet.run(3, vec![build("check")?]).await?;
+    fleet.run(4, vec![build("check")?]).await?;
+
+    assert_eq!(fleet.ask(worker).await?.map(|(name, _)| name).as_deref(), Some("check"));
+    assert_eq!(fleet.reservation(worker).await?, Some(("reserved".to_owned(), 4)));
+    assert_eq!(fleet.ask(worker).await?, None, "the second check would be a fifth skip");
     Ok(())
 }
 

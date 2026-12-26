@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod batch;
 pub mod changed_files;
+pub mod check_conditions;
 pub mod config;
 pub mod daemon_observer;
 pub mod deploy_gates;
@@ -178,6 +179,7 @@ options (eval-nix / run-local):
   --nix-binary <bin>          path or name of nix binary (run-local)
   --branch <ref>              branch or ref name for when filters (run-local, default: git HEAD)
   --event <event>             trigger event: push|pull_request|tag|workflow_dispatch|schedule
+  --schedule <name>           schedule that starts the run (run-local, with --event schedule)
   --step <name>               run only the named step and its dependencies (repeatable, run-local)
   --env <KEY=VALUE>           set a step environment variable (repeatable, run-local)
   --secret-file <path>        load KEY=VALUE secrets from a file for masking/injection (run-local)
@@ -244,6 +246,7 @@ pub struct RunLocalArgs {
     pub system: Option<NixSystem>,
     pub branch: Option<String>,
     pub event: crate::config::TriggerEvent,
+    pub schedule: Option<String>,
     pub steps: Vec<crate::config::StepName>,
     pub env: std::collections::BTreeMap<crate::config::EnvKey, String>,
     pub secret_file: Option<std::path::PathBuf>,
@@ -560,6 +563,7 @@ where
     let mut system = None;
     let mut branch = None;
     let mut event = crate::config::TriggerEvent::Push;
+    let mut schedule = None;
     let mut steps = Vec::new();
     let mut env = std::collections::BTreeMap::new();
     let mut secret_file = None;
@@ -597,6 +601,11 @@ where
                 let raw = next_utf8(&mut iter, "--event")?;
                 event = crate::config::TriggerEvent::parse(&raw)
                     .ok_or(UsageError::InvalidOptionValue { option: "--event", value: raw })?;
+            },
+            "--schedule" => {
+                let raw = next_utf8(&mut iter, "--schedule")?;
+                let parsed = parse_schedule_opt("--schedule", raw)?;
+                set_unique_option(&mut schedule, "--schedule", parsed)?;
             },
             "--step" => {
                 let raw = next_utf8(&mut iter, "--step")?;
@@ -652,12 +661,17 @@ where
         return Err(UsageError::MissingOptionValue("<repo-path>"));
     };
 
+    if schedule.is_some() && event != crate::config::TriggerEvent::Schedule {
+        return Err(UsageError::InvalidOption("--schedule needs --event schedule".to_owned()));
+    }
+
     Ok(Command::RunLocal(RunLocalArgs {
         repo_path,
         flake_ref,
         system,
         branch,
         event,
+        schedule,
         steps,
         env,
         secret_file,
@@ -672,6 +686,16 @@ fn parse_branch_opt(option: &'static str, raw: String) -> Result<String, UsageEr
     if raw.is_empty()
         || raw.len() > crate::config::MAX_ATTR_LEN
         || raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(UsageError::InvalidOptionValue { option, value: raw });
+    }
+    Ok(raw)
+}
+
+fn parse_schedule_opt(option: &'static str, raw: String) -> Result<String, UsageError> {
+    if raw.trim().is_empty()
+        || raw.len() > project_config::TRIGGER_SCHEDULE_NAME_MAX_LEN
+        || raw.contains(char::is_control)
     {
         return Err(UsageError::InvalidOptionValue { option, value: raw });
     }
@@ -1212,6 +1236,8 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             } else {
                 let config = crate::config::CiConfig::load_from_file(path, false)
                     .map_err(RunError::Config)?;
+                let repo_dir = path.parent().unwrap_or(std::path::Path::new(""));
+                config.check_schedules(repo_dir).map_err(RunError::Config)?;
                 let order = config.topological_order().map_err(RunError::Config)?;
                 writeln!(out, "nix.enabled: {}", config.nix.enabled).map_err(RunError::Write)?;
                 writeln!(out, "steps: {}", config.steps.len()).map_err(RunError::Write)?;
@@ -1269,6 +1295,8 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             if !eval_result.eval_errors.is_empty() {
                 return Err(RunError::PipelineFailed);
             }
+            crate::check_conditions::check_names(&config.nix, &eval_result.discovered, system)
+                .map_err(RunError::Config)?;
         },
         Command::RunLocal(args) => {
             let sink = crate::logs::TerminalLogSink::stderr();
@@ -1573,6 +1601,7 @@ fn run_local_with_sink(
         event: args.event,
         ref_name,
         inputs: std::collections::BTreeMap::new(),
+        schedule: args.schedule.clone(),
     };
     let reporter = crate::nix::MemoryEvalReporter::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1605,8 +1634,11 @@ fn load_or_zero_config(
     has_flake_override: bool,
 ) -> Result<crate::config::CiConfig, RunError> {
     match crate::config::CiConfig::load_from_repo(repo_path, system).map_err(RunError::Config)? {
-        crate::config::ConfigLoadOutcome::FromFile(cfg)
-        | crate::config::ConfigLoadOutcome::ZeroConfigFlake(cfg) => Ok(cfg),
+        crate::config::ConfigLoadOutcome::FromFile(cfg) => {
+            cfg.check_schedules(repo_path).map_err(RunError::Config)?;
+            Ok(cfg)
+        },
+        crate::config::ConfigLoadOutcome::ZeroConfigFlake(cfg) => Ok(cfg),
         crate::config::ConfigLoadOutcome::NoConfig if has_flake_override => {
             Ok(crate::config::CiConfig::zero_config_flake(system))
         },
@@ -1649,6 +1681,9 @@ fn write_pipeline_report(
         if !build.status.is_success() {
             writeln!(out, "{}", build.summary_markdown).map_err(RunError::Write)?;
         }
+    }
+    for (check, skip) in &outcome.check_skips {
+        writeln!(out, "[SKIP] {check}: {skip}").map_err(RunError::Write)?;
     }
     for step in &outcome.steps {
         let label = match &step.status {
@@ -2076,6 +2111,75 @@ command = "echo $DEPLOY_TOKEN"
                 crate::step::StepError::SecretNotAllowedForPullRequest { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn run_local_takes_a_schedule_only_with_the_schedule_event() {
+        let parse = |options: &[&str]| {
+            crate::Command::parse(["run-local", "/tmp/repo"].iter().chain(options).copied())
+        };
+        let crate::Command::RunLocal(args) =
+            parse(&["--schedule", "weekly checks", "--event", "schedule"]).unwrap()
+        else {
+            panic!("expected RunLocal");
+        };
+        assert_eq!(args.schedule.as_deref(), Some("weekly checks"));
+        for options in [
+            vec!["--schedule", "nightly"],
+            vec!["--schedule", "nightly", "--event", "push"],
+            vec!["--schedule", "a", "--schedule", "b", "--event", "schedule"],
+        ] {
+            assert!(
+                matches!(parse(&options), Err(crate::UsageError::InvalidOption(_))),
+                "{options:?}"
+            );
+        }
+        assert!(matches!(
+            parse(&["--schedule", " ", "--event", "schedule"]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--schedule", .. })
+        ));
+    }
+
+    #[test]
+    fn validate_config_checks_named_schedules_against_the_garimpo_toml_beside_it() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-validate-schedule").unwrap();
+        let ci_toml = temp.path().join("ci.toml");
+        std::fs::write(
+            &ci_toml,
+            "[[steps]]\nname = \"weekly\"\ncommand = \"true\"\nwhen.schedule = [\"weekly\"]\n",
+        )
+        .unwrap();
+        let validate = || {
+            let command = crate::Command::ValidateConfig { path: ci_toml.clone() };
+            crate::run(&command, &mut Vec::new())
+        };
+        assert!(matches!(
+            validate(),
+            Err(crate::RunError::Config(crate::config::ConfigError::UnknownWhenSchedule { .. }))
+        ));
+        std::fs::write(
+            temp.path().join("garimpo.toml"),
+            r#"
+[project]
+slug = "demo"
+repo_url = "https://github.com/example/demo"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "weekly"
+cron = "0 6 * * 1"
+
+[[fuzz_targets]]
+name = "parser"
+image = "ghcr.io/example/demo-fuzz:main"
+binary = "/targets/parser"
+default_duration_seconds = 60
+cpu_millicores = 500
+memory_mib = 256
+"#,
+        )
+        .unwrap();
+        assert!(validate().is_ok());
     }
 
     #[test]

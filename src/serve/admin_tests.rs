@@ -1583,16 +1583,28 @@ fn the_response_oneofs_match_the_service_descriptors() {
             ("/garimpo.v1.WorkerService/GetUpstreamArtifact".to_owned(), "payload".to_owned()),
             ("/garimpo.v1.WorkerService/GetFlakeInput".to_owned(), "payload".to_owned()),
             ("/garimpo.v1.RunsService/GetArtifactPayload".to_owned(), "payload".to_owned()),
+            (
+                "/garimpo.v1.SchedulesService/ListCiScheduleRuns".to_owned(),
+                "schedules.occurrences".to_owned(),
+            ),
+            (
+                "/garimpo.v1.SchedulesService/ListCiScheduleRuns".to_owned(),
+                "schedules.each.occurrences.outcome".to_owned(),
+            ),
             ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
             ("/garimpo.v1.AnalystService/Lease".to_owned(), "assignment.design.subject".to_owned()),
             ("/garimpo.v1.LoopsService/GetInboxItem".to_owned(), "start".to_owned()),
+            (
+                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
+                "fix.rows.before_deploy.outcome".to_owned()
+            ),
             (
                 "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
                 "fix.rows.readings.outcome".to_owned()
             ),
             (
                 "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
-                "fix.rows.before.outcome".to_owned()
+                "fix.rows.at_start.outcome".to_owned()
             ),
             ("/garimpo.v1.LoopsService/StartInboxItem".to_owned(), "outcome".to_owned()),
             ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),

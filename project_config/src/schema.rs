@@ -82,6 +82,8 @@ pub struct TriggerPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) on_push: Option<bool>,
     pub(crate) on_pull_request: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) on_draft_pull_request: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) on_tag: Option<bool>,
     pub(crate) branches: Vec<String>,
@@ -99,6 +101,11 @@ impl TriggerPolicy {
     #[must_use]
     pub const fn on_pull_request(&self) -> bool {
         self.on_pull_request
+    }
+
+    #[must_use]
+    pub const fn on_draft_pull_request(&self) -> bool {
+        self.on_draft_pull_request
     }
 
     #[must_use]
@@ -400,6 +407,8 @@ pub(crate) struct RawTriggerPolicy {
     pub(crate) on_push: Option<bool>,
     #[serde(default)]
     pub(crate) on_pull_request: bool,
+    #[serde(default)]
+    pub(crate) on_draft_pull_request: bool,
     #[serde(default)]
     pub(crate) on_tag: Option<bool>,
     #[serde(default)]
