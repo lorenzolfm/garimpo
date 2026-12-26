@@ -2032,9 +2032,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const GET_PREPARE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
-        1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
-    );
+    const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);
@@ -2717,15 +2715,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 });
                 chunks_received += 1;
                 if batch.len() == batch_max {
-                    let outcome = features::ci_runs::append_log_chunks(
-                        &self.state.database,
-                        worker.id,
-                        job_id,
-                        lease_id,
-                        &batch,
-                    )
-                    .await
-                    .map_err(|error| crate::grpc::retried_database_status(&error))?;
+                    let outcome = self
+                        .state
+                        .job_logs
+                        .append(&self.state.database, worker.id, job_id, lease_id, &batch)
+                        .await
+                        .map_err(|error| crate::grpc::retried_database_status(&error))?;
                     batch.clear();
                     match outcome {
                         database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
@@ -2753,15 +2748,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 let Some((job_id, lease_id)) = bound_lease else {
                     unreachable!("non-empty batch always binds job_id and lease_id");
                 };
-                match features::ci_runs::append_log_chunks(
-                    &self.state.database,
-                    worker.id,
-                    job_id,
-                    lease_id,
-                    &batch,
-                )
-                .await
-                .map_err(|error| crate::grpc::retried_database_status(&error))?
+                match self
+                    .state
+                    .job_logs
+                    .append(&self.state.database, worker.id, job_id, lease_id, &batch)
+                    .await
+                    .map_err(|error| crate::grpc::retried_database_status(&error))?
                 {
                     database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
                         chunks_accepted += appended.chunks_accepted;

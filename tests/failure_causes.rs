@@ -129,21 +129,23 @@ impl Setup {
     }
 
     async fn log(&self, leased: &database::queries::ci_runs::LeasedJob, text: &str) {
-        let appended = features::ci_runs::append_log_chunks(
-            &self.pool,
-            self.worker_id,
-            leased.job.id,
-            leased.lease_id,
-            &[database::queries::ci_runs::LogChunkInput {
-                received_at: None,
-                stream: database::types::JobLogStream::Stderr,
-                data: database::types::ci::JobLogChunkData::try_new(text.as_bytes().to_vec())
-                    .unwrap(),
-                position: None,
-            }],
-        )
-        .await
-        .unwrap();
+        let appended = features::job_logs::new()
+            .0
+            .append(
+                &self.pool,
+                self.worker_id,
+                leased.job.id,
+                leased.lease_id,
+                &[database::queries::ci_runs::LogChunkInput {
+                    received_at: None,
+                    stream: database::types::JobLogStream::Stderr,
+                    data: database::types::ci::JobLogChunkData::try_new(text.as_bytes().to_vec())
+                        .unwrap(),
+                    position: None,
+                }],
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             appended,
             database::queries::ci_runs::AppendLogChunksOutcome::Appended(_)

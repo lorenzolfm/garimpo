@@ -31,6 +31,26 @@ struct Lease {
     delivery: garimpo_worker::upload::Delivery,
 }
 
+impl Lease {
+    fn chunk(
+        &self,
+        data: &str,
+        offset: u64,
+        lost_before: u64,
+    ) -> Vec<garimpo_worker::proto::StreamLogsRequest> {
+        vec![garimpo_worker::proto::StreamLogsRequest {
+            job_id: self.job_id,
+            lease_id: self.id,
+            stream: Some(garimpo_worker::proto::JobLogStreamInput {
+                stream: Some(garimpo_worker::proto::job_log_stream_input::Stream::Stdout(())),
+            }),
+            data: data.as_bytes().to_vec(),
+            position: Some(garimpo_worker::proto::LogPosition { offset, lost_before }),
+            received_at: None,
+        }]
+    }
+}
+
 struct StoredChunk {
     offset: Option<i64>,
     stream: String,
@@ -39,7 +59,13 @@ struct StoredChunk {
 
 impl Server {
     async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-        let served = crate::testing::Served::start().await?;
+        Self::on(crate::testing::Served::start().await?, 1).await
+    }
+
+    async fn on(
+        served: crate::testing::Served,
+        max_concurrency: u32,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let channel =
             tonic::transport::Endpoint::from_shared(served.grpc_url.clone())?.connect().await?;
         let mut control = ControlClient::new(channel.clone());
@@ -78,7 +104,7 @@ impl Server {
                     batch_lane: None,
                 }),
                 labels: Vec::new(),
-                max_concurrency: 1,
+                max_concurrency,
                 accepting_work: true,
                 budget: None,
                 supports_budget_leasing: false,
@@ -416,18 +442,7 @@ async fn an_undeclared_gap_and_a_different_overlap_are_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut server = Server::start().await?;
     let lease = server.lease().await?;
-    let chunk = |data: &str, offset, lost_before| {
-        vec![garimpo_worker::proto::StreamLogsRequest {
-            job_id: lease.job_id,
-            lease_id: lease.id,
-            stream: Some(garimpo_worker::proto::JobLogStreamInput {
-                stream: Some(garimpo_worker::proto::job_log_stream_input::Stream::Stdout(())),
-            }),
-            data: data.as_bytes().to_vec(),
-            position: Some(garimpo_worker::proto::LogPosition { offset, lost_before }),
-            received_at: None,
-        }]
-    };
+    let chunk = |data, offset, lost_before| lease.chunk(data, offset, lost_before);
     server.store(chunk("stored", 0, 0)).await?;
     for (requests, code) in [
         (chunk("gap", 7, 0), tonic::Code::OutOfRange),
@@ -579,3 +594,5 @@ fn random_failures_and_retries_leave_the_exact_log_with_every_loss_reported() {
     let LogCoverage { recovered, reported, resumed } = coverage.into_inner();
     assert!(recovered > 0 && reported > 0 && resumed > 0, "{recovered} {reported} {resumed}");
 }
+
+mod wakes;

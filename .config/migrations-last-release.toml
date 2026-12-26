@@ -78,4 +78,5 @@ migrations = [
   "2026-12-25-180000-0000_check_skips",
   "2026-12-26-010000-0000_reuse_pull_request_results",
   "2026-12-26-143000-0000_nix_daemon_memory",
+  "2026-12-26-190000-0000_log_chunks_notify_nobody",
 ]
