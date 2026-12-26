@@ -755,6 +755,24 @@ async fn a_job_is_not_starved_when_the_better_worker_never_asks() -> TestResult 
 }
 
 #[tokio::test]
+async fn an_aged_job_goes_to_the_first_able_worker_and_is_not_offered() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let full = fleet.pair_any("full").await?;
+    let empty = fleet.pair_any("empty").await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    fleet.advance(45 * 60);
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(empty, Some(free(32, 16))).await?;
+
+    assert_eq!(fleet.ask(full).await?, None, "a job is aged only after more than 45 minutes");
+    fleet.advance(1);
+    assert_eq!(fleet.waits(run).await?, [Some("offered to empty for up to 15 s".to_owned())]);
+    let (_, placement) = fleet.ask(full).await?.ok_or("an aged job does not wait for an offer")?;
+    assert_eq!(placement, "waited over 45 min, so the first able worker took it");
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_and_stale_headroom_never_make_another_worker_wait() -> TestResult {
     let fleet = Fleet::new().await?;
     let known = fleet.pair_any("known").await?;

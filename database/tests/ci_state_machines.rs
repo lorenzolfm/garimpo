@@ -5906,8 +5906,34 @@ async fn only_recent_successes_of_the_default_branch_make_a_job_look_short()
     Ok(())
 }
 
+async fn demote_next_download(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
+    let lane = database::queries::ci_runs::LeaseRequestLane::CachedBuild;
+    let outcome = lease_in_lane(pool, worker_id, ttl, lane).await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(lease) = outcome else {
+        return Err(format!("expected a download, got {outcome:?}").into());
+    };
+    let demoted = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease_with_mode(
+                connection,
+                worker_id,
+                lease.job.id,
+                lease.lease_id,
+                database::queries::ci_runs::ReleaseLeaseMode::DemoteToBuildSlot,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(demoted, database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }));
+    Ok(())
+}
+
 #[tokio::test]
-async fn builds_and_downloads_are_compared_only_with_their_own_kind()
+async fn builds_downloads_and_evaluations_are_compared_only_with_their_own_kind()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
     let pool = &setup.database;
@@ -5924,27 +5950,41 @@ async fn builds_and_downloads_are_compared_only_with_their_own_kind()
     ]) {
         record_history(pool, project, worker.id, check, seed, &history).await?;
     }
-    for (lane, cache_status, order) in [
-        (
-            database::queries::ci_runs::LeaseRequestLane::CachedBuild,
-            "cached",
-            ["small-closure", "new", "large-closure"],
-        ),
-        (
-            database::queries::ci_runs::LeaseRequestLane::Build,
-            "not_built",
-            ["large-closure", "new", "small-closure"],
-        ),
+    let downloads = database::queries::ci_runs::LeaseRequestLane::CachedBuild;
+    let builds = database::queries::ci_runs::LeaseRequestLane::Build;
+    let quickest_download_first = ["small-closure", "new", "large-closure"];
+    let quickest_build_first = ["large-closure", "new", "small-closure"];
+    for (cache_status, rebuild, is_demoted, lane, order) in [
+        (Some("cached"), false, false, downloads, quickest_download_first),
+        (Some("local"), false, false, downloads, quickest_download_first),
+        (Some("not_built"), false, false, builds, quickest_build_first),
+        (None, false, false, builds, quickest_build_first),
+        (Some("cached"), true, false, builds, quickest_build_first),
+        (Some("cached"), false, true, builds, quickest_build_first),
     ] {
         for (number, name) in (1..).zip(order.into_iter().rev()) {
             let trigger = pull_request_by(number, false)?;
-            let jobs = vec![nix_build_spec(name, Some(cache_status), Some(false))?];
+            let jobs = vec![nix_build_spec(name, cache_status, Some(rebuild))?];
             let (ref_name, seed) = (format!("refs/pull/{number}/head"), usize::try_from(number)?);
             run_on_ref(pool, project, trigger, &ref_name, seed, jobs).await?;
+            if is_demoted {
+                demote_next_download(pool, worker.id).await?;
+            }
         }
         let expected = order.map(|name| (project, name.to_owned()));
-        assert_eq!(leased_checks(pool, worker.id, lane).await?, expected);
+        let leased = leased_checks(pool, worker.id, lane).await?;
+        assert_eq!(leased, expected, "{cache_status:?}, {rebuild}, {is_demoted}");
     }
+    let evaluation_first =
+        [job_spec("new-evaluation", nix_eval, vec![], 1)?, nix_build_spec("new", None, None)?];
+    for (number, job) in (1..).zip(evaluation_first) {
+        let trigger = pull_request_by(number, false)?;
+        let (ref_name, seed) = (format!("refs/pull/{number}/head"), usize::try_from(number)?);
+        run_on_ref(pool, project, trigger, &ref_name, seed, vec![job]).await?;
+    }
+    let every_lane = database::queries::ci_runs::LeaseRequestLane::Any;
+    let expected = ["new", "new-evaluation"].map(|name| (project, name.to_owned()));
+    assert_eq!(leased_checks(pool, worker.id, every_lane).await?, expected);
     Ok(())
 }
 
