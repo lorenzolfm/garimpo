@@ -139,10 +139,16 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev npm-audit`: `dev npm-audit` (npm advisories for `frontend/package-lock.json`)
-- CI `rust-builds-ignore-commit`: `nix build .#lib.rustBuildsIgnoreCommit.<sys>` (the Rust
-  derivations are the same in another commit that has no `frontend/`). It is a step and not a
-  flake check because it evaluates the flake from a second tree that it writes to the store, which
-  `nix flake check --no-build` can't do
+- CI `jobs-ignore-commit`: `nix build .#lib.jobsIgnoreCommit.<sys>` (no job but the ones that read
+  text changes in another commit that changes only files that no job reads, and no Rust derivation
+  changes without `frontend/`). It is a step and not a flake check because it evaluates the flake
+  from a second tree that it writes to the store, which `nix flake check --no-build` can't do
+- CI `filters`: `scripts/filters.sh` builds what is too slow for every run, so only pull requests
+  that change how the checks are built, nightly runs and manual runs have it. It runs on the desktop
+  (the label `big`), because garimpo doesn't count the memory of what a step builds:
+  - `.#lib.jobsIgnoreCommit.<sys>.vmTests.{quickstart,worker}`: the same comparison for the VM tests
+  - `.#lib.oneJobPerBuild.<sys>`: no two jobs compile the same derivation
+  - `.#lib.filters.<sys>.<check>-without-<part>`: a check fails without each part of its files
 - `lint` and `lintFrontend` together run `dev lint --without-base`. Repository-wide rules
   also check frontend files separately so web edits leave the Rust lint cached.
 - The `lint-base` step runs only the protocol and migration comparisons, with
@@ -159,9 +165,30 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks, the
 `runnerEntrypoint` and `axe-core` packages, and the deny, npm-audit, lint-base and
-rust-builds-ignore-commit steps. It counts a check that the pull request skips as passed.
+jobs-ignore-commit steps. It counts a check that the pull request skips as passed.
 On `main`, garimpo's `deploy` step publishes and deploys the images. GitHub Actions does it only
 when somebody starts `ci.yml` by hand. No workflow may use a self-hosted runner.
+
+### What each check reads
+
+A pull request builds only the checks whose files it changes, because Nix has the others from an
+earlier run. `nix/files.nix` lists the files of each check, program and image, in named parts.
+
+- Add a new file to each list whose check reads it, or to `unread` if only `lint` and `lineWidth`
+  do. The evaluation stops at a file that no list has, and at a `.rs` file outside a crate's `src/`,
+  `tests/` or `fuzz/fuzz_targets/`.
+- A check must fail when a part of its files is missing. If it passes with less, a mistake in the
+  list turns a test off and nobody sees it. `clippy`, `test` and `fmtRust` compare the integration
+  tests that cargo sees with the repository's (`seesEveryTest` in `flake.nix`), and `failsWithout`
+  is for a check that would find nothing to do. The `filters` step builds each check without each
+  part.
+- A program gets the code only of the crates in its closure (`nix/crate-dirs.nix`), the manifests of
+  all, and an empty `src/lib.rs` for each other crate, because cargo wants a target in every member.
+- Nothing that a check builds may name the commit. The images in the checks and in `server.deploy`
+  carry a made-up one, and only the packages, which the deploy pushes, carry the real one
+  (`shippedAt` in `flake.nix`).
+- Two jobs may not compile the same derivation, except `ciWorker`, which the VM tests of the worker
+  share with `server`: moving them into `server` would run them on every pull request.
 
 ### Checks that a pull request can skip
 
@@ -173,9 +200,6 @@ A check that costs minutes and that a pull request rarely breaks has a list of `
 - `clippyFuzz`: the same, and the code in `fuzz/`
 - `nixosWorkstation*`: the whole worker crate, because most of it takes part in how the worker
   starts, stops or shares the machine, and the worker's Nix modules, protocol and dependencies
-- `workerImage` and `analystImage`: the image's Nix files, the dependencies, and the code that
-  starts the worker or the whole analyst crate. The `server` check still builds both images on every
-  pull request, so only the tests that run them are skipped
 
 What only a skipped check finds shows up after the merge and stops the deploy, for example code of
 one crate that compiles only because another crate turns a feature on. `dev clippy` runs the three
@@ -227,8 +251,8 @@ is broken.
   derivation path and rejects duplicate jobs when evaluating `server`, `deploy` or
   `publishBatchImages`. Every run evaluates `server`, so every run checks coverage. Listing checks
   must only need names. Forcing all derivation paths there makes each replacement evaluator repeat
-  the work after hitting its memory limit. The `rust-builds-ignore-commit` step tests discovery in
-  a tree without `frontend/`. Only `publishBatchImages` builds and tests the two batch images.
+  the work after hitting its memory limit. The `jobs-ignore-commit` step tests discovery in a tree
+  without `frontend/`. Only `publishBatchImages` builds and tests the two batch images.
 - Put each build that needs the server package in `serverBuilds` in `flake.nix`, not in a check or
   an extra output of its own. Two jobs can run on two machines, which don't share what a pull
   request builds, and each would compile the server. A small job is worse: garimpo gives it the
@@ -236,12 +260,13 @@ is broken.
   with them.
 - A Rust derivation must not change with the commit or with files outside its sources, or each
   deploy compiles it again. The server reads its commit from `GARIMPO_COMMIT` when it starts. Add
-  each new Rust build to `rustBuilds` in `flake.nix`, so that the `rust-builds-ignore-commit` step
-  covers it.
+  each new Rust build to `rustBuilds` in `flake.nix`, so that the `jobs-ignore-commit` step covers
+  it.
 - No step can have `allow_failure`: garimpo counts an allowed failure as passed. Besides these two
-  steps, only a weekly step can have `when`, which must be exactly
-  `when.event = ["schedule", "workflow_dispatch"]`. garimpo skips a step when it skips one that the
-  step needs, so no other step can need a weekly one.
+  steps, only a step that never runs on a push can have `when`. A weekly step has exactly
+  `when.event = ["schedule", "workflow_dispatch"]`, and `filters` has `pull_request` too, with
+  `when.paths`. garimpo skips a step when it skips one that the step needs, so no other step can
+  need one of these.
 - `[nix.when]` must let every check run on `main` for `schedule` and `workflow_dispatch`, because
   `publish-batch-images` needs all of them and garimpo leaves it out if it skips one.
   `nix/deploy-gates.nix` checks it.

@@ -24,9 +24,21 @@ let
     "schedule"
     "workflow_dispatch"
   ];
-  weekly = lib.partition (step: (step.when or { }) == { event = offPushEvents; }) otherSteps;
-  weeklySteps = map (step: step.name) weekly.right;
-  gateSteps = weekly.wrong;
+  onChangedPaths = {
+    event = [ "pull_request" ] ++ offPushEvents;
+  };
+  neverOnPush =
+    step:
+    let
+      condition = step.when or { };
+    in
+    condition == {
+      event = offPushEvents;
+    }
+    || condition ? paths && removeAttrs condition [ "paths" ] == onChangedPaths;
+  offPush = lib.partition neverOnPush otherSteps;
+  offPushSteps = map (step: step.name) offPush.right;
+  gateSteps = offPush.wrong;
 
   outputs = lib.mapAttrs' (name: lib.nameValuePair "packages.${system}.${name}") packages;
   built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
@@ -72,15 +84,16 @@ let
   maySkip = map (step: step.name) (lib.filter (step: step ? when) gateSteps);
   noneMaySkip = lib.assertMsg (maySkip == [ ]) (
     "ci.toml: garimpo skips the deploy when it skips one of [${lib.concatStringsSep ", " maySkip}]:"
-    + " remove when, or make it exactly the events schedule and workflow_dispatch"
+    + " remove when, or make it exactly the events schedule and workflow_dispatch, or exactly the"
+    + " events pull_request, schedule and workflow_dispatch with paths"
   );
 
-  needWeekly = map (step: step.name) (
-    lib.filter (step: lib.intersectLists weeklySteps (step.needs or [ ]) != [ ]) gateSteps
+  needOffPush = map (step: step.name) (
+    lib.filter (step: lib.intersectLists offPushSteps (step.needs or [ ]) != [ ]) gateSteps
   );
-  noneNeedWeekly = lib.assertMsg (needWeekly == [ ]) (
-    "ci.toml: a push never runs [${lib.concatStringsSep ", " weeklySteps}], so garimpo would skip"
-    + " [${lib.concatStringsSep ", " needWeekly}] and the deploy with them: remove them from needs"
+  noneNeedOffPush = lib.assertMsg (needOffPush == [ ]) (
+    "ci.toml: a push never runs [${lib.concatStringsSep ", " offPushSteps}], so garimpo would skip"
+    + " [${lib.concatStringsSep ", " needOffPush}] and the deploy with them: remove them from needs"
   );
 
   endsNixFlags = arg: arg == "--" || arg == "--command" || arg == "-c";
@@ -200,7 +213,9 @@ let
 
   needsConditional =
     step: lib.intersectLists conditional (lib.concatMap outputsNamed (step.needs or [ ])) != [ ];
-  needConditional = map (step: step.name) (lib.filter needsConditional gateSteps);
+  needConditional = map (step: step.name) (
+    lib.filter needsConditional (gateSteps ++ lib.filter (step: step.when ? paths) offPush.right)
+  );
   noneNeedConditional = lib.assertMsg (needConditional == [ ]) (
     "ci.toml: [${lib.concatStringsSep ", " needConditional}] needs a check that nix.when can skip"
     + " on a pull request, and garimpo would skip the step with it: remove it from needs"
@@ -219,11 +234,13 @@ let
       regex = regexOf pattern;
     in
     !lib.any (file: builtins.match regex file != null) files;
-  patterns = lib.concatMap (condition: condition.paths or [ ]) (lib.attrValues conditions);
+  patterns = lib.concatMap (condition: condition.paths or [ ]) (
+    lib.attrValues conditions ++ map (step: step.when or { }) ci.steps
+  );
   stale = lib.filter matchesNoFile (lib.unique patterns);
   patternsMatchFiles = lib.assertMsg (
     stale == [ ]
-  ) "ci.toml: nix.when has paths that match no file: [${lib.concatStringsSep ", " stale}]";
+  ) "ci.toml: a when has paths that match no file: [${lib.concatStringsSep ", " stale}]";
 
   registryOnly = lib.assertMsg (
     lib.sort lib.lessThan (publish.secrets or [ ]) == [
@@ -250,7 +267,7 @@ let
   configuration =
     noneMayFail
     && noneMaySkip
-    && noneNeedWeekly
+    && noneNeedOffPush
     && noCores
     && freesTheEvaluator
     && onlyOnMain
