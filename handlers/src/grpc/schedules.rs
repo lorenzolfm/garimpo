@@ -254,6 +254,7 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         run_id: view.slot.run_id.map(|id| *id),
         shard_index,
         shard_count,
+        failure_reason: view.failure_reason.clone(),
     }
 }
 
@@ -1025,5 +1026,49 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proto_slot_maps_failure_reason() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let slot_public_id = "0194b1a0-0000-7000-8000-000000000001".parse().unwrap();
+        let project_public_id = "0194b1a0-0000-7000-8000-000000000002".parse().unwrap();
+        let run_public_id = "0194b1a0-0000-7000-8000-000000000003".parse().unwrap();
+        let view = features::schedules::SlotView {
+            slot: database::queries::schedules::SlotRow {
+                id: database::types::SlotId::try_from(1).unwrap(),
+                public_id: slot_public_id,
+                schedule_id: None,
+                schedule_date: None,
+                project_id: database::types::ProjectId::try_from(1).unwrap(),
+                kind: database::types::BatchKind::Mutation,
+                capacity_unit: "homelab-2".parse().unwrap(),
+                starts_at: now,
+                ends_at: now + time::Duration::hours(4),
+                status: database::types::SlotStatus::Completed,
+                run_id: Some(database::types::RunId::try_from(42).unwrap()),
+                created_at: now,
+                updated_at: now,
+                shard_index: None,
+                shard_count: None,
+            },
+            project_public_id,
+            project_slug: "garimpo".parse().unwrap(),
+            schedule_public_id: None,
+            schedule_time_zone: None,
+            run_public_id: Some(run_public_id),
+            run_state: Some(database::types::RunState::Failed),
+            has_crashed_job: false,
+            failure_reason: Some("admission denied".to_owned()),
+        };
+
+        let mapped = super::proto_slot(&view);
+        assert_eq!(mapped.failure_reason.as_deref(), Some("admission denied"));
+
+        let without_reason = features::schedules::SlotView { failure_reason: None, ..view };
+        assert_eq!(super::proto_slot(&without_reason).failure_reason, None);
     }
 }

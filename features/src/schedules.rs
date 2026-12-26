@@ -37,6 +37,7 @@ pub struct SlotView {
     pub run_public_id: Option<database::types::Uuidv7>,
     pub run_state: Option<database::types::RunState>,
     pub has_crashed_job: bool,
+    pub failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,6 +510,8 @@ async fn enrich_slot_views(
             .collect();
     let crashed_runs =
         database::queries::schedules::list_crashed_run_ids(connection, &run_ids).await?;
+    let failure_reasons =
+        database::queries::schedules::list_run_failure_reasons(connection, &runs).await?;
 
     let mut views = Vec::with_capacity(slots.len());
     for slot in slots {
@@ -524,14 +527,19 @@ async fn enrich_slot_views(
             },
             None => (None, None),
         };
-        let (run_public_id, run_state, has_crashed_job) = match slot.run_id {
+        let (run_public_id, run_state, has_crashed_job, failure_reason) = match slot.run_id {
             Some(run_id) => {
                 let Some(run) = runs.get(&run_id) else {
                     unreachable!("slots.run_id references an existing run");
                 };
-                (Some(run.public_id), Some(run.state), crashed_runs.contains(&run_id))
+                (
+                    Some(run.public_id),
+                    Some(run.state),
+                    crashed_runs.contains(&run_id),
+                    failure_reasons.get(&run_id).cloned(),
+                )
             },
-            None => (None, None, false),
+            None => (None, None, false, None),
         };
         views.push(SlotView {
             slot,
@@ -542,6 +550,7 @@ async fn enrich_slot_views(
             run_public_id,
             run_state,
             has_crashed_job,
+            failure_reason,
         });
     }
     Ok(views)
@@ -5134,6 +5143,167 @@ default_duration_seconds = 45
         assert_eq!(
             lease_fuzz_job(&harness.pool, worker_id).await,
             database::queries::ci_runs::LeaseJobOutcome::AtCapacity
+        );
+    }
+
+    #[tokio::test]
+    async fn get_slot_and_list_slots_return_per_slot_failure_reasons() {
+        let harness = Harness::new(utc(2026, time::Month::December, 18, 0, 0, 0)).await;
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-fail-reasons", 1).await;
+
+        let created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Fuzz,
+                capacity_unit: "unit-fail-reasons".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(1, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3_600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created { materialized_slots, .. } = created
+        else {
+            panic!("expected schedule creation, got {created:?}");
+        };
+        let night1 = materialized_slots[0].slot.public_id;
+        let night2 = materialized_slots[1].slot.public_id;
+
+        harness.set_now(utc(2026, time::Month::December, 18, 1, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased1) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected night 1 fuzz job leased");
+        };
+        let denial = database::types::SummaryMarkdown::try_from(
+            "\n  target exceeds homelab-2 batch admission limit  \nsecond line".to_owned(),
+        )
+        .unwrap();
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &leased1,
+            5,
+            database::queries::ci_runs::JobCompletion::Failed {
+                exit_code: std::num::NonZeroI32::new(1),
+                summary_markdown: Some(denial),
+            },
+        )
+        .await;
+        harness.set_now(utc(2026, time::Month::December, 18, 2, 1, 0));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+
+        harness.set_now(utc(2026, time::Month::December, 19, 1, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased2) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected night 2 fuzz job leased");
+        };
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &leased2,
+            10,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+        harness.set_now(utc(2026, time::Month::December, 19, 2, 1, 0));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+
+        let booked = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-fail-reasons".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 19, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 19, 5, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(one_off) = booked else {
+            panic!("expected one-off booking, got {booked:?}");
+        };
+        let one_off_id = one_off.slot.public_id;
+
+        harness.set_now(utc(2026, time::Month::December, 19, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased3) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected one-off fuzz job leased");
+        };
+        let one_off_job_name = leased3.job.name.as_str().to_owned();
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &leased3,
+            5,
+            database::queries::ci_runs::JobCompletion::Failed {
+                exit_code: std::num::NonZeroI32::new(2),
+                summary_markdown: None,
+            },
+        )
+        .await;
+        harness.set_now(utc(2026, time::Month::December, 19, 5, 1, 0));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+
+        let night1_detail = match crate::schedules::get_slot(&harness.pool, night1).await.unwrap() {
+            crate::schedules::GetSlotOutcome::Found(detail) => detail,
+            crate::schedules::GetSlotOutcome::NotFound => panic!("night 1 slot missing"),
+        };
+        assert_eq!(
+            night1_detail.slot.failure_reason.as_deref(),
+            Some("target exceeds homelab-2 batch admission limit"),
+        );
+
+        let one_off_detail =
+            match crate::schedules::get_slot(&harness.pool, one_off_id).await.unwrap() {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("one-off slot missing"),
+            };
+        let expected_fallback = format!("{one_off_job_name} ended as failed");
+        assert_eq!(one_off_detail.slot.failure_reason.as_deref(), Some(expected_fallback.as_str()));
+
+        let listed = crate::schedules::list_slots(
+            &harness.pool,
+            crate::schedules::ListSlotsRequest {
+                range: crate::schedules::SlotRange::new(
+                    utc(2026, time::Month::December, 18, 0, 0, 0),
+                    utc(2026, time::Month::December, 20, 0, 0, 0),
+                )
+                .unwrap(),
+                project_public_id: Some(harness.project_public_id),
+                capacity_unit: Some("unit-fail-reasons".parse().unwrap()),
+                exclude_cancelled: false,
+                limit: std::num::NonZeroU16::new(20).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::ListSlotsOutcome::Listed(views) = listed else {
+            panic!("expected listed slots, got {listed:?}");
+        };
+        let by_id: std::collections::BTreeMap<database::types::Uuidv7, Option<String>> =
+            views.into_iter().map(|view| (view.slot.public_id, view.failure_reason)).collect();
+        assert_eq!(
+            by_id.get(&night1).and_then(Option::as_deref),
+            Some("target exceeds homelab-2 batch admission limit"),
+        );
+        assert_eq!(by_id.get(&night2).and_then(Option::as_deref), None);
+        assert_eq!(
+            by_id.get(&one_off_id).and_then(Option::as_deref),
+            Some(expected_fallback.as_str()),
         );
     }
 }
