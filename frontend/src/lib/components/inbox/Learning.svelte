@@ -1,19 +1,100 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { tick } from "svelte";
+  import { enhance, type SubmitFunction } from "$app/forms";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { Button, DataTable, HiddenInput, SurfaceCard } from "$lib/components/ui";
+  import {
+    Button,
+    CopyButton,
+    DataTable,
+    HiddenInput,
+    SectionHeading,
+    SegmentedToggle,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
   import { opinionsText, percent, timeToAction } from "$lib/sentinel";
+  import {
+    PROBE_SORT_OPTIONS,
+    decisionCancelId,
+    decisionConfirmPrompt,
+    decisionSubmitLabel,
+    decisionTriggerId,
+    openDecision,
+    precisionTone,
+    sortProbes,
+    transitionDecision,
+    type DecisionFlow,
+    type DecisionOption,
+    type DecisionTarget,
+    type ProbeSortKey,
+  } from "$lib/sentinel-learning";
   import type { LearningView } from "$lib/server/sentinel";
 
   type Change = LearningView["suggested"][number];
 
+  const SUGGESTED_ACTIONS: readonly DecisionOption[] = [
+    { action: "accept", text: "Accept" },
+    { action: "reject", text: "Reject" },
+  ];
+  const ACCEPTED_ACTIONS: readonly DecisionOption[] = [{ action: "revert", text: "Revert" }];
+
   let { learning }: { learning: LearningView } = $props();
-  let deciding = $state(false);
+  let flow = $state.raw<DecisionFlow>({ phase: "idle" });
+  let probeSort = $state<ProbeSortKey>("precision");
 
   const scorecard = $derived(learning.scorecard);
+  const sortedProbes = $derived(scorecard ? sortProbes(scorecard.probes, probeSort) : []);
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
-  const fileText = "mt-2 rounded-control bg-canvas p-4 whitespace-pre-wrap wrap-anywhere";
+  const fileText = "overflow-x-auto font-mono text-xs whitespace-pre-wrap wrap-anywhere";
+
+  async function requestDecision(target: DecisionTarget) {
+    flow = transitionDecision(flow, { kind: "request", target });
+    await tick();
+    document.getElementById(decisionCancelId(target))?.focus();
+  }
+
+  async function dismissDecision() {
+    if (flow.phase !== "confirming") {
+      return;
+    }
+    const { target } = flow;
+    flow = transitionDecision(flow, { kind: "dismiss" });
+    await tick();
+    document.getElementById(decisionTriggerId(target))?.focus();
+  }
+
+  const submitDecision: SubmitFunction = ({ cancel }) => {
+    if (flow.phase !== "confirming") {
+      cancel();
+      return;
+    }
+    const { target } = flow;
+    flow = transitionDecision(flow, { kind: "submit" });
+    return async ({ update }) => {
+      try {
+        await update();
+      } finally {
+        flow = transitionDecision(flow, { kind: "settled" });
+        await tick();
+        if (document.activeElement === document.body) {
+          document.getElementById(decisionTriggerId(target))?.focus();
+        }
+      }
+    };
+  };
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.key !== "Escape") {
+      return;
+    }
+    if (flow.phase === "confirming") {
+      event.preventDefault();
+      void dismissDecision();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 {#snippet number(name: string, value: string | number)}
   <div>
@@ -23,64 +104,151 @@
 {/snippet}
 
 {#snippet details(change: Change)}
-  <h4 class="font-medium wrap-anywhere">{change.title}</h4>
+  <div class="flex flex-col justify-between gap-1 sm:flex-row sm:items-baseline">
+    <h4 class="font-medium wrap-anywhere">{change.title}</h4>
+    {#if change.status === "suggested" && change.suggestedAt}
+      <span class="shrink-0 text-xs text-fg-secondary">
+        Suggested <Timestamp iso={change.suggestedAt} />
+      </span>
+    {/if}
+  </div>
   <ul class="list-disc space-y-1 pl-5 text-sm text-fg-secondary">
     {#each change.evidence as line}
       <li class="wrap-anywhere">{line}</li>
     {/each}
   </ul>
   {#if change.fingerprints.length}
-    <p class="flex flex-wrap gap-x-3 gap-y-1 text-sm">
-      {#each change.fingerprints as fingerprint (fingerprint)}
-        <a class={[link, "font-mono"]} href={`/inbox/finding/${fingerprint}`}>{fingerprint}</a>
-      {/each}
-    </p>
+    <div class="space-y-1.5">
+      <p class="text-xs font-medium text-fg-secondary">
+        Affected findings ({change.fingerprints.length})
+      </p>
+      <p class="flex flex-wrap gap-x-3 gap-y-1 text-sm">
+        {#each change.fingerprints as fingerprint (fingerprint)}
+          <a class={[link, "font-mono"]} href={`/inbox/finding/${fingerprint}`}>{fingerprint}</a>
+        {/each}
+      </p>
+    </div>
   {/if}
   {#if change.fileText}
-    <details class="text-sm">
-      <summary class="cursor-pointer text-fg-secondary">The same change in the config file</summary>
-      <pre class={fileText}>{change.fileText}</pre>
+    <details class="rounded-control border border-border-subtle bg-canvas text-sm">
+      <summary
+        class="cursor-pointer px-3.5 py-2.5 font-medium text-fg-secondary hover:text-fg-primary"
+      >
+        The same change in the config file
+      </summary>
+      <div class="space-y-2.5 border-t border-border-subtle p-3.5">
+        <div class="flex justify-end">
+          <CopyButton
+            value={change.fileText}
+            label="Copy config"
+            copiedLabel="Copied"
+            statusMessage="Copied config snippet to clipboard"
+            ariaLabels={{
+              idle: `Copy config for ${change.title}`,
+              copied: `Copied config for ${change.title}`,
+              failed: `Copy failed for ${change.title}`,
+            }}
+            resetKey={`${change.id}:${change.digest}`}
+            variant="secondary"
+            size="sm"
+          />
+        </div>
+        <pre class={fileText}>{change.fileText}</pre>
+      </div>
     </details>
   {/if}
 {/snippet}
 
-{#snippet decision(change: Change, action: "accept" | "reject" | "revert", text: string)}
-  <form
-    method="POST"
-    action={`?/${action}`}
-    use:enhance={({ cancel }) => {
-      if (deciding) {
-        cancel();
-        return;
-      }
-      deciding = true;
-      return async ({ update }) => {
-        try {
-          await update();
-        } finally {
-          deciding = false;
-        }
-      };
-    }}
-  >
-    <HiddenInput name="id" value={change.id} />
-    <HiddenInput name="digest" value={change.digest} />
-    <Button
-      type="submit"
-      size="sm"
-      class="min-h-11 sm:min-h-9"
-      variant={action === "accept" ? "primary" : "secondary"}
-      disabled={deciding}
-      aria-label={`${text}: ${change.title}`}
+{#snippet decisionRow(
+  change: Change,
+  actions: readonly DecisionOption[],
+  acceptedAt: string | null,
+)}
+  {@const open = openDecision(flow, change.id, actions)}
+  {#if open}
+    <div
+      class={[
+        "flex flex-col justify-between gap-3 border-t border-border-subtle pt-3",
+        "sm:flex-row sm:items-center",
+      ]}
     >
-      {text}
-    </Button>
-  </form>
+      <p
+        class={[
+          "text-xs",
+          open.action === "accept" ? "text-fg-secondary" : "text-status-error-text",
+        ]}
+      >
+        {decisionConfirmPrompt(open.action)}
+      </p>
+      <div class="flex flex-wrap items-center gap-2">
+        <form method="POST" action={`?/${open.action}`} use:enhance={submitDecision}>
+          <HiddenInput name="id" value={change.id} />
+          <HiddenInput name="digest" value={change.digest} />
+          <Button
+            type="submit"
+            size="sm"
+            class="min-h-11 sm:min-h-9"
+            variant={open.action === "accept" ? "primary" : "danger"}
+            disabled={open.isSubmitting}
+            aria-label={`${decisionSubmitLabel(open)}: ${change.title}`}
+          >
+            {decisionSubmitLabel(open)}
+          </Button>
+        </form>
+        <Button
+          id={decisionCancelId({ changeId: change.id, action: open.action })}
+          type="button"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          variant="secondary"
+          disabled={open.isSubmitting}
+          onclick={dismissDecision}
+        >
+          Cancel
+        </Button>
+        {#each actions as option (option.action)}
+          {#if option.action !== open.action}
+            <Button
+              type="button"
+              size="sm"
+              class="min-h-11 sm:min-h-9"
+              variant="secondary"
+              disabled
+              aria-label={`${option.text}: ${change.title}`}
+            >
+              {option.text}
+            </Button>
+          {/if}
+        {/each}
+      </div>
+    </div>
+  {:else}
+    <div class="flex flex-wrap items-center gap-2 text-sm text-fg-secondary">
+      {#each actions as option (option.action)}
+        {@const target = { changeId: change.id, action: option.action }}
+        <Button
+          id={decisionTriggerId(target)}
+          type="button"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          variant={option.action === "accept" ? "primary" : "secondary"}
+          disabled={flow.phase === "submitting"}
+          aria-label={`${option.text}: ${change.title}`}
+          onclick={() => requestDecision(target)}
+        >
+          {option.text}
+        </Button>
+      {/each}
+      {#if acceptedAt}
+        <span class="ml-1">Accepted <Timestamp iso={acceptedAt} /></span>
+      {/if}
+    </div>
+  {/if}
 {/snippet}
 
 <div class="space-y-6">
   <section aria-labelledby="scorecard" class="space-y-4">
-    <h3 id="scorecard" class="text-base font-semibold">Is Sentinel worth your attention?</h3>
+    <SectionHeading id="scorecard" title="Is Sentinel worth your attention?" level="h3" />
     {#if scorecard}
       {@const total = scorecard.total}
       <SurfaceCard as="div" padding="sm" class="space-y-4">
@@ -115,42 +283,72 @@
           {@render number("No data", scorecard.fixes.unknown)}
         </dl>
       </SurfaceCard>
-      {#if scorecard.probes.length}
-        <DataTable
-          caption="Outcomes by probe"
-          columns={[
-            { label: "Probe" },
-            { label: "Raised", align: "right" },
-            { label: "Acted on", align: "right" },
-            { label: "Dismissed", align: "right" },
-            { label: "Ignored", align: "right" },
-            { label: "Precision", align: "right" },
-            { label: "Time to action", align: "right" },
-            { label: "Grade changed", align: "right" },
-            { label: "People said", align: "right" },
-          ]}
-        >
-          {#each scorecard.probes as probe (`${probe.project ?? ""}/${probe.probe}`)}
-            <tr>
-              <td class="px-4 py-3">
-                <span class="font-mono">{probe.probe}</span>
-                <span class="text-fg-secondary">
-                  {probe.kind}{probe.project ? ` · ${probe.project}` : ""}
-                </span>
-              </td>
-              <td class="px-4 py-3 text-right font-mono">{probe.raised}</td>
-              <td class="px-4 py-3 text-right font-mono">{probe.acted}</td>
-              <td class="px-4 py-3 text-right font-mono">{probe.dismissed}</td>
-              <td class="px-4 py-3 text-right font-mono">{probe.ignored}</td>
-              <td class="px-4 py-3 text-right font-mono">{percent(probe.precision)}</td>
-              <td class="px-4 py-3 text-right font-mono">{timeToAction(probe.minutesToAction)}</td>
-              <td class="px-4 py-3 text-right font-mono whitespace-nowrap">
-                {probe.regrades.up} up, {probe.regrades.down} down
-              </td>
-              <td class="px-4 py-3 text-right font-mono">{opinionsText(probe.opinions)}</td>
-            </tr>
-          {/each}
-        </DataTable>
+      {#if sortedProbes.length}
+        <div class="space-y-3">
+          <div class="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+            <SectionHeading id="outcomes-by-probe" title="Outcomes by probe" level="h3" />
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs text-fg-secondary">Sort by:</span>
+              <SegmentedToggle
+                label="Sort probes by"
+                hideLabel
+                layout="wrap"
+                tone="accent"
+                options={PROBE_SORT_OPTIONS}
+                bind:value={probeSort}
+              />
+            </div>
+          </div>
+          <DataTable
+            caption="Outcomes by probe"
+            columns={[
+              { label: "Probe" },
+              { label: "Raised", align: "right" },
+              { label: "Acted on", align: "right" },
+              { label: "Dismissed", align: "right" },
+              { label: "Ignored", align: "right" },
+              { label: "Precision", align: "right" },
+              { label: "Time to action", align: "right" },
+              { label: "Grade changed", align: "right" },
+              { label: "People said", align: "right" },
+            ]}
+          >
+            {#each sortedProbes as probe (`${probe.project ?? ""}/${probe.probe}`)}
+              <tr>
+                <td class="px-4 py-3">
+                  <span class="font-mono">{probe.probe}</span>
+                  <span class="text-fg-secondary">
+                    {probe.kind}{#if probe.project}
+                      {" · "}
+                      <a class={link} href={`/projects/${encodeURIComponent(probe.project)}`}>
+                        {probe.project}
+                      </a>
+                    {/if}
+                  </span>
+                </td>
+                <td class="px-4 py-3 text-right font-mono">{probe.raised}</td>
+                <td class="px-4 py-3 text-right font-mono">{probe.acted}</td>
+                <td class="px-4 py-3 text-right font-mono">{probe.dismissed}</td>
+                <td class="px-4 py-3 text-right font-mono">{probe.ignored}</td>
+                <td class="px-4 py-3 text-right">
+                  <StatusBadge
+                    tone={precisionTone(probe.precision)}
+                    label={percent(probe.precision)}
+                    size="sm"
+                    live={false}
+                  />
+                </td>
+                <td class="px-4 py-3 text-right font-mono">
+                  {timeToAction(probe.minutesToAction)}
+                </td>
+                <td class="px-4 py-3 text-right font-mono whitespace-nowrap">
+                  {probe.regrades.up} up, {probe.regrades.down} down
+                </td>
+                <td class="px-4 py-3 text-right font-mono">{opinionsText(probe.opinions)}</td>
+              </tr>
+            {/each}
+          </DataTable>
+        </div>
       {/if}
     {:else}
       <p class="rounded-card border border-border-subtle p-6 text-fg-secondary">
@@ -160,14 +358,11 @@
   </section>
 
   <section aria-labelledby="suggested" class="space-y-4">
-    <h3 id="suggested" class="text-base font-semibold">Suggested changes</h3>
+    <SectionHeading id="suggested" title="Suggested changes" level="h3" />
     {#each learning.suggested as change (change.id)}
       <SurfaceCard padding="sm" class="space-y-3">
         {@render details(change)}
-        <div class="flex flex-wrap gap-2">
-          {@render decision(change, "accept", "Accept")}
-          {@render decision(change, "reject", "Reject")}
-        </div>
+        {@render decisionRow(change, SUGGESTED_ACTIONS, null)}
       </SurfaceCard>
     {:else}
       <p class="rounded-card border border-border-subtle p-6 text-fg-secondary">
@@ -178,14 +373,11 @@
 
   {#if learning.accepted.length}
     <section aria-labelledby="accepted" class="space-y-4">
-      <h3 id="accepted" class="text-base font-semibold">Accepted changes</h3>
+      <SectionHeading id="accepted" title="Accepted changes" level="h3" />
       {#each learning.accepted as change (change.id)}
         <SurfaceCard padding="sm" class="space-y-3">
           {@render details(change)}
-          <div class="flex flex-wrap items-center gap-3 text-sm text-fg-secondary">
-            {@render decision(change, "revert", "Revert")}
-            {#if change.decidedAt}<span>Accepted <Timestamp iso={change.decidedAt} /></span>{/if}
-          </div>
+          {@render decisionRow(change, ACCEPTED_ACTIONS, change.decidedAt)}
         </SurfaceCard>
       {/each}
     </section>
@@ -193,7 +385,7 @@
 
   {#if learning.past.length}
     <section aria-labelledby="past" class="space-y-4">
-      <h3 id="past" class="text-base font-semibold">Rejected and reverted</h3>
+      <SectionHeading id="past" title="Rejected and reverted" level="h3" />
       <ul class="divide-y divide-border-subtle text-sm">
         {#each learning.past as change (change.id)}
           {@const at = change.revertedAt ?? change.decidedAt}
