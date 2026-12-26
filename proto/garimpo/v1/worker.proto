@@ -66,6 +66,14 @@ message HeartbeatRequest {
   optional OwnerBudgetReport owner_budget = 11;
   optional string build = 12;
   optional WorkerBudgetLimit budget_limit = 13;
+  optional NixDaemonMemoryReport nix_daemon_memory = 14;
+}
+
+message NixDaemonMemoryReport {
+  oneof limit {
+    uint32 limit_mib = 1;
+    google.protobuf.Empty unreadable = 2;
+  }
 }
 
 message HeartbeatResponse {
@@ -238,6 +246,7 @@ message JobTimedOutInput {
 message JobInfraFailedInput {
   optional string summary_markdown = 1;
   bool network_failure = 2;
+  bool out_of_memory = 3;
 }
 
 message JobIncompleteInput {

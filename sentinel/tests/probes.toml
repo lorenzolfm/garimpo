@@ -370,6 +370,47 @@ labels = { project_slug = "elo", job_state = "worker_lost", service = "garimpo" 
 value = 1
 
 [[case]]
+probe = "garimpo-out-of-memory"
+name = 'the Nix daemon of homelab-2 dies twice and takes three jobs with it'
+at = "150m"
+
+[[case.series]]
+name = '''
+garimpo_jobs_out_of_memory_total{
+  job="garimpo/garimpo", worker_name="homelab-2", check_name="test"
+}'''
+values = "1x100 2x15 3x45"
+
+[[case.series]]
+name = '''
+garimpo_jobs_out_of_memory_total{
+  job="garimpo/garimpo", worker_name="homelab-2", check_name="server"
+}'''
+values = "_x100 1x60"
+
+[[case.answers]]
+labels = { worker_name = "homelab-2", service = "garimpo" }
+value = 3
+subject = "garimpo"
+title = '3 jobs ran out of memory on homelab-2 in the last hour'
+
+[[case]]
+probe = "garimpo-out-of-memory"
+name = 'a job that ran out of memory two hours ago'
+at = "150m"
+
+[[case.series]]
+name = '''
+garimpo_jobs_out_of_memory_total{
+  job="garimpo/garimpo", worker_name="homelab-2", check_name="test"
+}'''
+values = "0x20 1x140"
+
+[[case.answers]]
+labels = { worker_name = "homelab-2", service = "garimpo" }
+value = 0
+
+[[case]]
 probe = "pods-pending"
 name = 'pods that no node has room for'
 at = "50m"

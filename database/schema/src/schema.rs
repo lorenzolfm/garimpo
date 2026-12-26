@@ -3077,6 +3077,8 @@ diesel::table! {
         build_since -> Nullable<Timestamptz>,
         budget_limit_cores_millicores -> Nullable<PositiveInteger>,
         budget_limit_memory_mib -> Nullable<PositiveInteger>,
+        nix_daemon_memory_limit_mib -> Nullable<PositiveInteger>,
+        nix_daemon_memory_room_mib -> Nullable<PositiveInteger>,
     }
 }
 

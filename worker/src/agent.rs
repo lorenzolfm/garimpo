@@ -834,6 +834,7 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         owner_budget,
         build: crate::BUILD.map(str::to_owned),
         budget_limit,
+        nix_daemon_memory: context.headroom.nix_daemon_memory(),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
