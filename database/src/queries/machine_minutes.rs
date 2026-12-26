@@ -11,6 +11,7 @@ pair_not_equal!(crate::schema::job_attempt_resources::table, crate::schema::jobs
 pub const RECENT_PULL_REQUEST_RUNS_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(300).unwrap();
 pub const DEFAULT_BRANCH_LOOKBACK_DAYS: i64 = 30;
+pub const COMPARED_NAMES_MAX: u16 = 4_096;
 
 const JOB_BUILDS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20_000).unwrap();
 
@@ -43,10 +44,7 @@ pub async fn list_finished_pull_request_runs(
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::PullRequest))
         .filter(crate::schema::runs::id.le(newest))
-        .filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
-        )
+        .filter(crate::schema::runs::state.ne_all(crate::types::RunState::UNFINISHED))
         .filter(crate::schema::runs::pr_number.is_not_null())
         .select(PullRequestRun::as_select())
         .order(crate::schema::runs::id.desc())
@@ -95,6 +93,25 @@ pub async fn list_merged(
         .load_at_most(connection, RECENT_PULL_REQUEST_RUNS_MAX.get())
         .await?;
     Ok(merged.iter().filter_map(|number| numbers.get(number).copied()).collect())
+}
+
+pub async fn list_planned_names(
+    connection: &mut crate::ReadConnection<'_>,
+    run_ids: &[crate::types::RunId],
+    names: &[&crate::types::JobName],
+) -> Result<std::collections::BTreeSet<crate::types::JobName>, crate::Error> {
+    assert!(run_ids.len() <= usize::from(RECENT_PULL_REQUEST_RUNS_MAX.get()));
+    assert!(names.len() <= usize::from(COMPARED_NAMES_MAX));
+    let planned: Vec<crate::types::JobName> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq_any(run_ids))
+        .filter(crate::schema::jobs::name.eq_any(names))
+        .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::CI))
+        .select(crate::schema::jobs::name)
+        .distinct()
+        .load_at_most(connection, COMPARED_NAMES_MAX)
+        .await?;
+    assert!(planned.len() <= names.len());
+    Ok(planned.into_iter().collect())
 }
 
 type SpecText = diesel::dsl::Nullable<
@@ -160,7 +177,7 @@ pub async fn list_default_branch_builds(
     project_id: crate::types::ProjectId,
     names: &[&crate::types::JobName],
 ) -> Result<Vec<DefaultBranchBuild>, crate::Error> {
-    assert!(names.len() <= usize::from(crate::queries::ci_runs::RUN_JOBS_MAX));
+    assert!(names.len() <= usize::from(COMPARED_NAMES_MAX));
     let since = connection.now().get() - time::Duration::days(DEFAULT_BRANCH_LOOKBACK_DAYS);
     crate::schema::job_attempt_resources::table
         .filter(crate::schema::job_attempt_resources::project_id.eq(project_id))

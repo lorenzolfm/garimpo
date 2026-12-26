@@ -15,6 +15,22 @@ const _: () = assert!(REFERENCE_PULL_REQUESTS_MIN <= REFERENCE_PULL_REQUESTS_MAX
 const _: () = assert!(SAMPLES_MIN <= REFERENCE_PULL_REQUESTS_MIN);
 const _: () = assert!(NAMED_JOBS_MAX <= TABLE_ROWS_MAX);
 const _: () = assert!(TENTH_OF_A_MINUTE_MS > 0);
+#[expect(
+    clippy::as_conversions,
+    reason = "widening u16 in const assert against usize where From is not const"
+)]
+const _: () = assert!(
+    REFERENCE_PULL_REQUESTS_MAX * RUNS_PER_PULL_REQUEST_MAX + OWN_RUNS_MAX
+        <= database::queries::machine_minutes::RECENT_PULL_REQUEST_RUNS_MAX.get() as usize
+);
+#[expect(
+    clippy::as_conversions,
+    reason = "widening u16 in const assert against usize where From is not const"
+)]
+const _: () = assert!(
+    (1 + RUNS_PER_PULL_REQUEST_MAX) * database::queries::ci_runs::RUN_JOBS_MAX as usize
+        <= database::queries::machine_minutes::COMPARED_NAMES_MAX as usize
+);
 
 pub static METRIC_CHECK_NAME: std::sync::LazyLock<database::types::JobName> =
     std::sync::LazyLock::new(|| {
@@ -114,6 +130,7 @@ struct Evidence {
     present: std::collections::BTreeSet<database::types::JobName>,
     own: JobUsages,
     merged: Vec<JobUsages>,
+    planned_in_merged: std::collections::BTreeSet<database::types::JobName>,
     default_branch: std::collections::BTreeMap<database::types::JobName, Vec<Usage>>,
 }
 
@@ -187,52 +204,44 @@ impl Evidence {
     }
 
     fn is_known(&self, name: &database::types::JobName) -> bool {
-        self.default_branch.contains_key(name)
-            || self.merged.iter().any(|usages| usages.contains_key(name))
+        self.planned_in_merged.contains(name) || self.default_branch.contains_key(name)
     }
 
     fn compare(&self) -> Comparison {
-        let mut jobs: Vec<JobComparison> = self
-            .own
-            .iter()
-            .map(|(name, &usage)| self.compare_job(name, usage))
-            .chain(self.removed().into_iter().map(|name| {
-                let samples = self.samples(name);
-                JobComparison {
-                    name: name.clone(),
-                    own_ms: None,
-                    median_ms: median_ms(&samples),
-                    longest_ms: longest_ms(&samples),
-                    change: Change::Removed,
-                }
-            }))
-            .collect();
+        let own = self.own.iter().map(|(name, &usage)| self.compare_own(name, usage));
+        let removed = self.removed().into_iter().map(|name| self.compare_removed(name));
+        let mut jobs: Vec<JobComparison> = own.chain(removed).collect();
         jobs.sort_by_key(|job| {
             (
-                std::cmp::Reverse(job.counted_ms().abs()),
+                std::cmp::Reverse(job.change.counted_ms().abs()),
                 job.change != Change::NewWithoutTime,
-                std::cmp::Reverse(job.own_ms),
+                std::cmp::Reverse(job.change.uncounted_ms()),
                 job.name.clone(),
             )
         });
         Comparison { jobs, pull_requests: self.merged.len() }
     }
 
-    fn compare_job(&self, name: &database::types::JobName, usage: Option<Usage>) -> JobComparison {
+    fn compare_own(&self, name: &database::types::JobName, usage: Option<Usage>) -> JobComparison {
         let samples = self.samples(name);
-        let change = match (self.is_known(name), usage) {
-            (false, Some(_)) => Change::New,
-            (false, None) => Change::NewWithoutTime,
-            (true, Some(usage)) if has_grown(usage, &samples) => Change::Grown,
-            (true, _) => Change::None,
+        let before = Before::of(&samples);
+        let is_new = !self.is_known(name);
+        let change = match (usage, before) {
+            (Some(usage), _) if is_new => Change::New { own_ms: usage.wall_ms },
+            (None, _) if is_new => Change::NewWithoutTime,
+            (Some(usage), Some(before)) if has_grown(usage, &samples) => Change::Grown {
+                own_ms: usage.wall_ms,
+                increase_ms: usage.wall_ms - before.median_ms,
+            },
+            (usage, _) => Change::None { own_ms: usage.map(|usage| usage.wall_ms) },
         };
-        JobComparison {
-            name: name.clone(),
-            own_ms: usage.map(|usage| usage.wall_ms),
-            median_ms: median_ms(&samples),
-            longest_ms: longest_ms(&samples),
-            change,
-        }
+        JobComparison { name: name.clone(), before, change }
+    }
+
+    fn compare_removed(&self, name: &database::types::JobName) -> JobComparison {
+        let before = Before::of(&self.samples(name));
+        let saved_ms = before.map_or(0, |before| before.median_ms);
+        JobComparison { name: name.clone(), before, change: Change::Removed { saved_ms } }
     }
 }
 
@@ -245,73 +254,80 @@ fn has_grown(usage: Usage, samples: &[Usage]) -> bool {
         && samples.iter().all(|sample| usage.wall_ms > sample.wall_ms)
 }
 
-fn longest_ms(samples: &[Usage]) -> Option<i64> {
-    samples.iter().map(|sample| sample.wall_ms).max()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Before {
+    median_ms: i64,
+    longest_ms: i64,
 }
 
-fn median_ms(samples: &[Usage]) -> Option<i64> {
-    let mut walls: Vec<i64> = samples.iter().map(|sample| sample.wall_ms).collect();
-    walls.sort_unstable();
-    let upper = *walls.get(walls.len() / 2)?;
-    if walls.len() % 2 == 1 {
-        return Some(upper);
+impl Before {
+    fn of(samples: &[Usage]) -> Option<Self> {
+        let mut walls: Vec<i64> = samples.iter().map(|sample| sample.wall_ms).collect();
+        walls.sort_unstable();
+        let longest_ms = *walls.last()?;
+        let upper = walls[walls.len() / 2];
+        let median_ms =
+            if walls.len() % 2 == 1 { upper } else { walls[walls.len() / 2 - 1].midpoint(upper) };
+        assert!(median_ms <= longest_ms);
+        Some(Self { median_ms, longest_ms })
     }
-    let lower = walls[walls.len() / 2 - 1];
-    assert!(lower <= upper);
-    Some(lower.midpoint(upper))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Change {
-    None,
-    New,
+    None { own_ms: Option<i64> },
+    New { own_ms: i64 },
     NewWithoutTime,
-    Grown,
-    Removed,
+    Grown { own_ms: i64, increase_ms: i64 },
+    Removed { saved_ms: i64 },
+}
+
+impl Change {
+    const fn counted_ms(self) -> i64 {
+        match self {
+            Self::None { .. } | Self::NewWithoutTime => 0,
+            Self::New { own_ms } => own_ms,
+            Self::Grown { increase_ms, .. } => increase_ms,
+            Self::Removed { saved_ms } => -saved_ms,
+        }
+    }
+
+    const fn uncounted_ms(self) -> Option<i64> {
+        match self {
+            Self::None { own_ms } => own_ms,
+            Self::New { .. } | Self::NewWithoutTime | Self::Grown { .. } | Self::Removed { .. } => {
+                None
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JobComparison {
     name: database::types::JobName,
-    own_ms: Option<i64>,
-    median_ms: Option<i64>,
-    longest_ms: Option<i64>,
+    before: Option<Before>,
     change: Change,
 }
 
 impl JobComparison {
-    fn counted_ms(&self) -> i64 {
-        let own = self.own_ms.unwrap_or(0);
-        let median = self.median_ms.unwrap_or(0);
-        match self.change {
-            Change::None | Change::NewWithoutTime => 0,
-            Change::New => own,
-            Change::Grown => own - median,
-            Change::Removed => -median,
-        }
-    }
-
     fn row(&self) -> String {
-        let minutes = |ms: Option<i64>| ms.map_or_else(|| "–".to_owned(), minutes);
-        let own = match self.change {
-            Change::None if self.own_ms.is_none() => "cached".to_owned(),
-            Change::NewWithoutTime => "unknown".to_owned(),
-            _ => minutes(self.own_ms),
+        let (own, counts) = match self.change {
+            Change::None { own_ms: None } => ("cached".to_owned(), "0".to_owned()),
+            Change::None { own_ms: Some(own_ms) } => (minutes(own_ms), "0".to_owned()),
+            Change::New { own_ms } => (minutes(own_ms), format!("**+{}** (new)", minutes(own_ms))),
+            Change::NewWithoutTime => ("unknown".to_owned(), "unknown (new)".to_owned()),
+            Change::Grown { own_ms, increase_ms } => {
+                (minutes(own_ms), format!("**+{}**", minutes(increase_ms)))
+            },
+            Change::Removed { saved_ms } => {
+                ("–".to_owned(), format!("−{} (removed)", minutes(saved_ms)))
+            },
         };
-        let counted = self.counted_ms();
-        let counts = match self.change {
-            Change::None => "0".to_owned(),
-            Change::New => format!("**+{}** (new)", self::minutes(counted)),
-            Change::NewWithoutTime => "unknown (new)".to_owned(),
-            Change::Grown => format!("**+{}**", self::minutes(counted)),
-            Change::Removed => format!("−{} (removed)", self::minutes(-counted)),
-        };
-        format!(
-            "| `{}` | {own} | {} | {} | {counts} |\n",
-            self.name.as_str(),
-            minutes(self.median_ms),
-            minutes(self.longest_ms),
-        )
+        let (median, longest) = self.before.map_or_else(
+            || ("–".to_owned(), "–".to_owned()),
+            |before| (minutes(before.median_ms), minutes(before.longest_ms)),
+        );
+        format!("| `{}` | {own} | {median} | {longest} | {counts} |\n", self.name.as_str())
     }
 }
 
@@ -333,7 +349,7 @@ struct Comparison {
 
 impl Comparison {
     fn increase_ms(&self) -> i64 {
-        self.jobs.iter().map(JobComparison::counted_ms).sum::<i64>().max(0)
+        self.jobs.iter().map(|job| job.change.counted_ms()).sum::<i64>().max(0)
     }
 
     fn jobs_without_time(&self) -> Vec<&str> {
@@ -587,6 +603,7 @@ async fn load_evidence(
         .map(|own| own.id)
         .take(OWN_RUNS_MAX)
         .collect();
+    assert_eq!(own_runs.first(), Some(&run.id));
     let merged_runs = load_merged_runs(connection, run.project_id, pr_number, &runs).await?;
     let run_ids: Vec<database::types::RunId> =
         merged_runs.iter().flatten().chain(&own_runs).copied().collect();
@@ -609,10 +626,24 @@ async fn load_evidence(
                 usages_of_merged(merged_builds.iter().filter(|build| runs.contains(&build.run_id)))
             })
             .collect(),
+        planned_in_merged: std::collections::BTreeSet::new(),
         default_branch: std::collections::BTreeMap::new(),
     };
+    assert!(evidence.merged.len() <= REFERENCE_PULL_REQUESTS_MAX);
+    if evidence.merged.len() < REFERENCE_PULL_REQUESTS_MIN {
+        return Ok(evidence);
+    }
+    let merged_run_ids: Vec<database::types::RunId> =
+        merged_runs.iter().flatten().copied().collect();
+    let own_names: Vec<&database::types::JobName> = evidence.own.keys().collect();
+    evidence.planned_in_merged = database::queries::machine_minutes::list_planned_names(
+        connection,
+        &merged_run_ids,
+        &own_names,
+    )
+    .await?;
     let few_samples = evidence.names_with_few_samples();
-    if evidence.merged.len() < REFERENCE_PULL_REQUESTS_MIN || few_samples.is_empty() {
+    if few_samples.is_empty() {
         return Ok(evidence);
     }
     let built = database::queries::machine_minutes::list_default_branch_builds(
@@ -691,6 +722,10 @@ mod tests {
             present: own.iter().map(|&(job, _)| name(job)).collect(),
             own: jobs(own),
             merged: merged.iter().map(|usages| jobs(usages)).collect(),
+            planned_in_merged: merged
+                .iter()
+                .flat_map(|usages| usages.iter().map(|&(job, _)| name(job)))
+                .collect(),
             default_branch: std::collections::BTreeMap::new(),
         }
     }
@@ -698,9 +733,19 @@ mod tests {
     fn change_of(
         comparison: &crate::machine_minutes::Comparison,
         job: &str,
-    ) -> (crate::machine_minutes::Change, i64) {
-        let found = comparison.jobs.iter().find(|found| found.name.as_str() == job).unwrap();
-        (found.change, found.counted_ms() / MINUTE_MS)
+    ) -> crate::machine_minutes::Change {
+        comparison.jobs.iter().find(|found| found.name.as_str() == job).unwrap().change
+    }
+
+    fn unchanged(own_minutes: Option<i64>) -> crate::machine_minutes::Change {
+        crate::machine_minutes::Change::None { own_ms: own_minutes.map(|own| own * MINUTE_MS) }
+    }
+
+    fn grown(own_minutes: i64, increase_minutes: i64) -> crate::machine_minutes::Change {
+        crate::machine_minutes::Change::Grown {
+            own_ms: own_minutes * MINUTE_MS,
+            increase_ms: increase_minutes * MINUTE_MS,
+        }
     }
 
     fn config(keys: &str) -> project_config::MachineMinutesConfig {
@@ -732,8 +777,11 @@ mod tests {
             &[&before, &before, &before],
         )
         .compare();
-        assert_eq!(change_of(&comparison, "quickstart"), (crate::machine_minutes::Change::New, 8));
-        assert_eq!(change_of(&comparison, "test"), (crate::machine_minutes::Change::None, 0));
+        assert_eq!(
+            change_of(&comparison, "quickstart"),
+            crate::machine_minutes::Change::New { own_ms: 8 * MINUTE_MS }
+        );
+        assert_eq!(change_of(&comparison, "test"), unchanged(None));
         assert_eq!(comparison.increase_ms(), 13 * MINUTE_MS);
 
         let config = config("");
@@ -774,18 +822,17 @@ mod tests {
             let comparison = evidence(&[("test", own)], &before).compare();
             change_of(&comparison, "test")
         };
-        let same = (crate::machine_minutes::Change::None, 0);
-        assert_eq!(counted(Some(usage(30, 41))), (crate::machine_minutes::Change::Grown, 24));
-        assert_eq!(counted(Some(usage(30, 40))), same);
-        assert_eq!(counted(Some(usage(11, 90))), same);
-        assert_eq!(counted(None), same);
+        assert_eq!(counted(Some(usage(30, 41))), grown(30, 24));
+        assert_eq!(counted(Some(usage(30, 40))), unchanged(Some(30)));
+        assert_eq!(counted(Some(usage(11, 90))), unchanged(Some(11)));
+        assert_eq!(counted(None), unchanged(None));
         let without_cpu =
             Some(crate::machine_minutes::Usage { wall_ms: 30 * MINUTE_MS, cpu_ms: None });
-        assert_eq!(counted(without_cpu), (crate::machine_minutes::Change::Grown, 24));
+        assert_eq!(counted(without_cpu), grown(30, 24));
 
         let two =
             evidence(&[("test", Some(usage(30, 90)))], &[before[0], before[1], &[]]).compare();
-        assert_eq!(change_of(&two, "test"), same);
+        assert_eq!(change_of(&two, "test"), unchanged(Some(30)));
     }
 
     #[test]
@@ -800,7 +847,7 @@ mod tests {
             evidence(&[("test", Some(usage(20, 40)))], &[&before, &before, &rare]).compare();
         assert_eq!(
             change_of(&merged_checks, "integration"),
-            (crate::machine_minutes::Change::Removed, -9)
+            crate::machine_minutes::Change::Removed { saved_ms: 9 * MINUTE_MS }
         );
         assert!(merged_checks.jobs.iter().all(|job| job.name.as_str() != "rare"));
         assert_eq!(merged_checks.increase_ms(), 6 * MINUTE_MS);
@@ -848,8 +895,8 @@ mod tests {
             .insert(name("test"), vec![usage(4, 30), usage(6, 40), usage(5, 35)]);
         evidence.default_branch.insert(name("old"), vec![usage(8, 9)]);
         let comparison = evidence.compare();
-        assert_eq!(change_of(&comparison, "test"), (crate::machine_minutes::Change::Grown, 25));
-        assert_eq!(change_of(&comparison, "old"), (crate::machine_minutes::Change::None, 0));
+        assert_eq!(change_of(&comparison, "test"), grown(30, 25));
+        assert_eq!(change_of(&comparison, "old"), unchanged(Some(9)));
     }
 
     #[test]

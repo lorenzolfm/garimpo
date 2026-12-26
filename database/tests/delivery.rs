@@ -507,3 +507,32 @@ async fn default_branch_builds_are_recent_real_builds_of_the_named_ci_jobs() -> 
     assert!(builds.iter().all(|build| build.job_name == name));
     Ok(())
 }
+
+#[tokio::test]
+async fn finished_pull_request_runs_include_the_ones_that_a_newer_push_cancelled() -> TestResult {
+    let ci = Ci::new().await?;
+    let garimpo = ci.project("garimpo").await?;
+    let other = ci.project("elo").await?;
+    let succeeded = ci.run(garimpo, ("pull_request", "1/head", "succeeded"), 60).await?;
+    let cancelled = ci.run(garimpo, ("pull_request", "1/head", "user_requested"), 50).await?;
+    let failed = ci.run(garimpo, ("pull_request", "1/head", "failed"), 40).await?;
+    ci.run(garimpo, ("pull_request", "1/head", "running"), 30).await?;
+    ci.run(garimpo, ("push", "main", "succeeded"), 20).await?;
+    ci.run(other, ("pull_request", "1/head", "succeeded"), 10).await?;
+    let newest = ci.run(garimpo, ("pull_request", "1/head", "succeeded"), 5).await?;
+    ci.run(garimpo, ("pull_request", "1/head", "succeeded"), 1).await?;
+
+    let project = database::types::ProjectId::try_from(garimpo)?;
+    let newest_run = database::types::RunId::try_from(newest)?;
+    let runs = ci
+        .read(async |connection| {
+            database::queries::machine_minutes::list_finished_pull_request_runs(
+                connection, project, newest_run,
+            )
+            .await
+        })
+        .await?;
+    let ids: Vec<i64> = runs.iter().map(|run| *run.id).collect();
+    assert_eq!(ids, [newest, failed, cancelled, succeeded]);
+    Ok(())
+}

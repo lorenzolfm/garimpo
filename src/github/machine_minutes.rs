@@ -77,17 +77,24 @@ pub(super) async fn report(
     id: database::queries::outbox::MessageId,
     run_id: database::types::RunId,
 ) -> Result<(), crate::outbox::Error> {
-    let loaded = pool
+    let stage = features::github::CheckRunStage::Completed;
+    let loaded = match pool
         .read(async move |connection| {
             features::machine_minutes::load_report(connection, run_id).await
         })
-        .await?;
+        .await
+    {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            features::metrics::record_check_run_failure(None, stage);
+            return Err(error.into());
+        },
+    };
     let features::machine_minutes::LoadReportOutcome::Ready(report) = loaded else {
         return Ok(());
     };
     tracing::Span::current().record("project", report.project.slug.as_str());
     let check_name = &*features::machine_minutes::METRIC_CHECK_NAME;
-    let stage = features::github::CheckRunStage::Completed;
     let target = features::github::CheckRunTarget::MachineMinutes(run_id);
     let outcome = send_report(github, &report, target).await;
     let persisted = crate::github::persist_check_run_outcome(

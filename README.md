@@ -131,6 +131,8 @@ many minutes the PR adds, and lists them per job:
 | Removed | The median, as saved time |
 | Cache hit, fuzzing, mutation testing | Nothing |
 
+- A job is new if none of those merged PRs had it, not even as skipped by `when.paths`, and the
+  default branch didn't build it in the last 30 days.
 - The check fails if the PR adds more than `max_increase` minutes. To accept the increase, add the
   label to the PR. The check then passes without a new run, and fails again if you remove the label.
 - It compares with merged PRs and not with the runs of the default branch, because those get most

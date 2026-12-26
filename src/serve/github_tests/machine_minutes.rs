@@ -24,15 +24,30 @@ accept_label = "costs-more"
 enum Build {
     Took { wall_minutes: u64, cpu_minutes: u64 },
     Cached,
+    Skipped,
 }
 
 impl Build {
+    fn spec(self, name: &str) -> serde_json::Value {
+        let flake_attr = format!("checks.x86_64-linux.{name}");
+        match self {
+            Self::Took { .. } | Self::Cached => serde_json::json!({
+                "flake_attr": flake_attr,
+                "drv_path": format!("/nix/store/{}-{name}.drv", "a".repeat(32)),
+            }),
+            Self::Skipped => {
+                serde_json::json!({ "flake_attr": flake_attr, "skip_reason": "paths" })
+            },
+        }
+    }
+
     fn stats(self) -> crate::proto::JobExecutionStats {
         let (built, wall_time_ms, cpu_time_ms) = match self {
             Self::Took { wall_minutes, cpu_minutes } => {
                 (1, wall_minutes * MINUTE_MS, cpu_minutes * MINUTE_MS)
             },
             Self::Cached => (0, 900, 100),
+            Self::Skipped => unreachable!("no worker gets a skipped job"),
         };
         crate::proto::JobExecutionStats {
             nix_builds: Some(crate::proto::NixBuildCounts { built, cached: 1 - built }),
@@ -116,7 +131,7 @@ impl Budget {
         let eval = self.lease(sha).await;
         let reported = jobs
             .iter()
-            .map(|(name, _)| crate::proto::NewJobInput {
+            .map(|(name, build)| crate::proto::NewJobInput {
                 name: (*name).to_owned(),
                 kind: Some(crate::proto::JobKindInput {
                     kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
@@ -126,11 +141,7 @@ impl Budget {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
                 required_labels: vec!["homelab-2".to_owned()],
-                spec_json: serde_json::json!({
-                    "flake_attr": format!("checks.x86_64-linux.{name}"),
-                    "drv_path": format!("/nix/store/{}-{name}.drv", "a".repeat(32)),
-                })
-                .to_string(),
+                spec_json: build.spec(name).to_string(),
                 max_attempts: Some(1),
             })
             .collect();
@@ -146,7 +157,7 @@ impl Budget {
             .await
             .unwrap();
         self.complete(&eval, Build::Took { wall_minutes: 1, cpu_minutes: 1 }).await;
-        for _ in jobs {
+        for _ in jobs.iter().filter(|(_, build)| !matches!(build, Build::Skipped)) {
             let leased = self.lease(sha).await;
             let (_, build) = jobs.iter().find(|(name, _)| *name == leased.2).unwrap();
             self.complete(&leased, *build).await;
@@ -264,7 +275,8 @@ fn sha(digit: char) -> String {
 #[tokio::test]
 async fn a_pull_request_with_a_costly_new_check_fails_until_its_label_accepts_it() {
     let mut budget = Budget::start().await;
-    let usual = [("test", Build::Took { wall_minutes: 4, cpu_minutes: 30 })];
+    let usual =
+        [("test", Build::Took { wall_minutes: 4, cpu_minutes: 30 }), ("webCheck", Build::Skipped)];
     let merged = serde_json::json!({ "action": "closed", "state": "closed", "merged": true });
 
     budget.push(1, "opened", &sha('1'), &usual).await;
@@ -279,6 +291,7 @@ async fn a_pull_request_with_a_costly_new_check_fails_until_its_label_accepts_it
     let jobs = [
         ("test", Build::Cached),
         ("quickstart", Build::Took { wall_minutes: 14, cpu_minutes: 20 }),
+        ("webCheck", Build::Took { wall_minutes: 25, cpu_minutes: 50 }),
     ];
     budget.push(4, "opened", &costly, &jobs).await;
 
@@ -305,6 +318,7 @@ async fn a_pull_request_with_a_costly_new_check_fails_until_its_label_accepts_it
     assert!(text.contains("| `quickstart` | 14.0 | – | – | **+14.0** (new) |"), "{text}");
     assert!(text.contains("| `test` | cached | 4.0 | 4.0 | 0 |"), "{text}");
     assert!(text.contains("| `nix-eval` | 1.0 | 1.0 | 1.0 | 0 |"), "{text}");
+    assert!(text.contains("| `webCheck` | 25.0 | – | – | 0 |"), "{text}");
 
     budget.relabel(4, &costly, "labeled", &["bug", "Costs-More"]).await;
     let accepted = budget.check(3).await;
