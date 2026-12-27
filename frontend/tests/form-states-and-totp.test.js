@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
@@ -38,6 +39,8 @@ let totpPage;
 let passwordPage;
 /** @type {import("svelte").Component<any>} */
 let passkeysPage;
+/** @type {import("svelte").Component<any>} */
+let loginPage;
 /** @type {typeof import("../src/lib/qr").encodeQrSvg} */
 let encodeQrSvg;
 
@@ -115,6 +118,7 @@ before(async () => {
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
   passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
   passkeysPage = (await vite.ssrLoadModule("/src/routes/admin/passkeys/+page.svelte")).default;
+  loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   ({ encodeQrSvg } = await vite.ssrLoadModule("/src/lib/qr.ts"));
 
   http = createHttpServer(vite.middlewares);
@@ -364,6 +368,73 @@ describe("TOTP state propagation across admin security routes", () => {
       },
     });
     assert.match(recovery.body, /Recovery code/);
+  });
+
+  it("uses three-state WebAuthn checking and inline removal errors on /admin/passkeys", () => {
+    const passkeys = {
+      ok: true,
+      items: [
+        { credentialId: "cred-1", name: "YubiKey 5C", addedAt: "2026-01-01T00:00:00Z" },
+        { credentialId: "cred-2", name: "MacBook Pro", addedAt: "2026-01-02T00:00:00Z" },
+      ],
+    };
+
+    const initial = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: null,
+      },
+    });
+    assert.match(initial.body, /Checking browser passkey support\.\.\./);
+    assert.doesNotMatch(
+      initial.body,
+      /WebAuthn passkeys are not supported in this browser context\./,
+    );
+
+    const inlineErr = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: { removeCredentialId: "cred-1", removeError: "Invalid TOTP code." },
+      },
+    });
+    const formMatch = inlineErr.body.match(/<form\b[^>]*id="rm-form-cred-1"[^>]*>[\s\S]*?<\/form>/);
+    assert.ok(formMatch, "expected #rm-form-cred-1 to be rendered");
+    assert.match(formMatch[0], /role="alert"[^>]*>[\s\S]*Invalid TOTP code\./);
+    assert.equal(
+      inlineErr.body.match(/Invalid TOTP code\./g)?.length,
+      1,
+      "removal error should appear only once inside the open row form",
+    );
+
+    const missingRowErr = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: { removeCredentialId: "deleted-elsewhere", removeError: "Passkey not found." },
+      },
+    });
+    assert.match(missingRowErr.body, /role="alert"[^>]*>[\s\S]*Passkey not found\./);
+    assert.doesNotMatch(missingRowErr.body, /id="rm-form-/);
+  });
+
+  it("renders stable passkey checking state, flex-wrap, and clears passkeyError on /login", () => {
+    const { body } = render(loginPage, {
+      props: {
+        data: { pageTitle: "Sign In", next: "/" },
+        form: null,
+      },
+    });
+    assert.match(body, /Checking browser passkey support\.\.\./);
+    assert.match(body, /class="[^"]*\bflex-wrap\b[^"]*"/);
+    assert.match(body, /<button\b[^>]*disabled[^>]*>[\s\S]*Checking\.\.\.[\s\S]*<\/button>/);
+
+    const source = readFileSync(
+      new URL("../src/routes/login/+page.svelte", import.meta.url),
+      "utf8",
+    );
+    assert.match(
+      source,
+      /use:enhance=\{\(\)\s*=>\s*\{[\s\S]*?passkeyError\s*=\s*null;[\s\S]*?submitting\s*=\s*true;/,
+    );
   });
 });
 

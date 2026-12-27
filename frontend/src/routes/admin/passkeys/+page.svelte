@@ -13,6 +13,7 @@
     TextInput,
   } from "$lib/components/ui";
   import { shortId } from "$lib/format";
+  import type { WebAuthnSupport } from "$lib/step-up";
   import {
     createPasskeyCredential,
     getPasskeyAssertion,
@@ -29,7 +30,7 @@
   const totpEnabled = $derived(data.totpEnabled);
   const hasPasskeys = $derived(data.passkeys.ok && data.passkeys.items.length > 0);
 
-  let webauthnSupported = $state(false);
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
   let passkeyName = $state("");
   let stepUpChoice = $state<"password" | "passkey">("password");
   const stepUpKind = $derived.by((): "password" | "passkey" => {
@@ -60,13 +61,21 @@
     const serverCredentialId = form?.removeCredentialId;
     return serverCredentialId ? serverCredentialId : null;
   });
+  const hasInlineRemoveErrorRow = $derived(
+    Boolean(
+      form?.removeError &&
+      form.removeCredentialId &&
+      data.passkeys.ok &&
+      data.passkeys.items.some((passkey) => passkey.credentialId === form.removeCredentialId),
+    ),
+  );
   let removeSecondFactorKind = $derived<"totp" | "recovery">(
     form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
   );
   let removing = $state(false);
 
   onMount(() => {
-    webauthnSupported = isWebAuthnSupported();
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function openRemovePanel(credentialId: string) {
@@ -184,7 +193,7 @@
       <AlertBanner tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
-    {#if form?.removeError}
+    {#if form?.removeError && !hasInlineRemoveErrorRow}
       <AlertBanner tone="error">{form.removeError}</AlertBanner>
     {/if}
 
@@ -247,6 +256,10 @@
                          p-4"
                 >
                   <input type="hidden" name="credentialId" value={passkey.credentialId} />
+
+                  {#if form?.removeError && form.removeCredentialId === passkey.credentialId}
+                    <AlertBanner tone="error">{form.removeError}</AlertBanner>
+                  {/if}
 
                   <FormField
                     for={`rm-pwd-${passkey.credentialId}`}
@@ -331,7 +344,9 @@
       </p>
     </div>
 
-    {#if !webauthnSupported}
+    {#if webauthnSupport === "checking"}
+      <p class="text-sm text-fg-secondary">Checking browser passkey support...</p>
+    {:else if webauthnSupport === "unsupported"}
       <p class="text-sm text-fg-secondary">
         WebAuthn passkeys are not supported in this browser context.
       </p>

@@ -11,6 +11,7 @@
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
+  import type { WebAuthnSupport } from "$lib/step-up";
   import {
     getPasskeyAssertion,
     isWebAuthnSupported,
@@ -24,7 +25,7 @@
 
   let secondFactorKind = $state<"none" | "totp" | "recovery">("none");
   let submitting = $state(false);
-  let passkeySupported = $state(false);
+  let passkeySupport = $state<WebAuthnSupport>("checking");
   let passkeyBusy = $state(false);
   let passkeyError = $state<string | null>(null);
 
@@ -35,7 +36,7 @@
   });
 
   onMount(() => {
-    passkeySupported = isWebAuthnSupported();
+    passkeySupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function handlePasskeySignIn() {
@@ -102,6 +103,7 @@
     <form
       method="POST"
       use:enhance={() => {
+        passkeyError = null;
         submitting = true;
         return async ({ update }) => {
           submitting = false;
@@ -169,13 +171,17 @@
     </form>
   </SurfaceCard>
 
-  {#if passkeySupported}
+  {#if passkeySupport !== "unsupported"}
     <SurfaceCard as="section" padding="sm">
-      <div class="flex items-center justify-between gap-4">
+      <div class="flex flex-wrap items-center justify-between gap-4">
         <div class="space-y-1">
           <SectionHeading title="Passkey" level="h2" />
           <p class="text-xs text-fg-secondary">
-            Authenticate directly with a registered security key.
+            {#if passkeySupport === "checking"}
+              Checking browser passkey support...
+            {:else}
+              Authenticate directly with a registered security key.
+            {/if}
           </p>
         </div>
         <Button
@@ -183,10 +189,16 @@
           variant="secondary"
           size="sm"
           onclick={handlePasskeySignIn}
-          disabled={passkeyBusy || submitting}
+          disabled={passkeySupport !== "supported" || passkeyBusy || submitting}
           class="shrink-0"
         >
-          {passkeyBusy ? "Waiting..." : "Sign in with passkey"}
+          {#if passkeySupport === "checking"}
+            Checking...
+          {:else if passkeyBusy}
+            Waiting...
+          {:else}
+            Sign in with passkey
+          {/if}
         </Button>
       </div>
     </SurfaceCard>
