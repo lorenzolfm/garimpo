@@ -89,6 +89,8 @@
     });
     stones.sort((a, b) => a.size - b.size);
     const golds = [{ angle: 3.9, radius: 0.5, size: 0.2 }, { angle: 0.7, radius: 0.46, size: 0.2 }];
+    assert(heroHead, "Expected a top-level header");
+    assert(heroWords, "Expected hero words");
     assert(beats.length === 8, "The keyframes expect eight sections");
     assert(nuggets.length === golds.length, "Each gold needs a nugget to land on");
     root.classList.add("live");
@@ -231,20 +233,19 @@
       if (!night && t === before) return;
       before = t;
 
+      const gone = span(t, 0.1, 0.42);
+      const hidden = gone > 0.5;
+      move(heroHead, 0, -gone * H * 0.12);
+      heroHead.style.opacity = (1 - gone).toFixed(3);
+      heroHead.style.pointerEvents = hidden ? "none" : "";
+
       if (t < 1.05) {
         const k = ease(span(t, 0.02, 0.7));
         for (const [element, depth] of layers) move(element, 0, k * depth * H);
         rays.style.transform = `rotate(${(t * 50).toFixed(2)}deg)`;
-        const gone = span(t, 0.1, 0.42);
         heroWords.style.opacity = (1 - gone).toFixed(3);
-        move(heroHead, 0, -gone * H * 0.12);
-        heroHead.style.opacity = (1 - gone).toFixed(3);
-        heroWords.style.pointerEvents = gone > 0.5 ? "none" : "";
-        heroHead.style.pointerEvents = gone > 0.5 ? "none" : "";
+        heroWords.style.pointerEvents = hidden ? "none" : "";
         move(heroWords, 0, -gone * H * 0.12);
-      } else {
-        heroHead.style.opacity = "0";
-        heroHead.style.pointerEvents = "none";
       }
 
       let [, x, y, d, tilt, rot] = at(Math.min(t, 5));
@@ -340,7 +341,10 @@
       ask();
     };
     const showHero = (event) => {
-      if (event.target.matches(":focus-visible") && time() > 0.1) scrollTo({ top: 0, behavior: "instant" });
+      const t = time();
+      if (t > 0.1 && (event.target.matches(":focus-visible") || span(t, 0.1, 0.42) > 0.5)) {
+        scrollTo({ top: 0, behavior: "instant" });
+      }
     };
     heroHead.addEventListener("focusin", showHero);
     $(".hero").addEventListener("focusin", showHero);
@@ -349,6 +353,7 @@
     addEventListener("load", settle);
     document.fonts?.ready.then(settle);
     new ResizeObserver(settle).observe($("#main"));
-    settle();
+    measure();
+    draw(performance.now());
   }
 }
