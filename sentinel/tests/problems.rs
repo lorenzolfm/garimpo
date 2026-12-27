@@ -353,8 +353,9 @@ fn every_problem_is_explained_and_has_options_that_are_about_it() {
             context(&config),
             sentinel::solution::Investigated::default(),
         );
-        assert_ne!(problem.what_is_wrong(), problem.matters, "{title}");
-        let mut shown = vec![problem.what_is_wrong(), problem.matters.clone()];
+        let mut shown = vec![problem.what_is_wrong()];
+        assert_ne!(problem.matters.as_ref(), Some(&shown[0]), "{title}");
+        shown.extend(problem.matters.clone());
         for text in &shown {
             assert!(sentences(text) >= 1, "{title}: {text}");
         }
@@ -378,7 +379,7 @@ fn every_problem_is_explained_and_has_options_that_are_about_it() {
 
         if let Some(why) = problem.no_recommendation() {
             unknown.push(title.to_owned());
-            assert!(why.starts_with("garimpo can't recommend a fix for this one. Look first at "));
+            assert!(why.starts_with("garimpo has no fix for this one. Look first at "));
             assert!(plain.offers[0].ratings.is_none() && plain.offers.len() == 1, "{title}");
             continue;
         }
@@ -388,6 +389,7 @@ fn every_problem_is_explained_and_has_options_that_are_about_it() {
         for fix in &problem.fixes {
             let verb = fix.title.split(' ').next().unwrap();
             let is_good = VERBS.contains(&verb)
+                && !sentinel::solution::vague::says_nothing(&fix.title)
                 && fix.title.split(' ').count() <= FIX_WORDS_MAX
                 && (2..=3).contains(&sentences(&fix.summary))
                 && titles.insert(fix.title.clone());
@@ -612,4 +614,126 @@ fn a_container_that_waits_for_an_unknown_reason_is_not_blamed_on_its_image() {
     assert_eq!(kind(&[["reason", "InvalidImageName"]]), image);
     assert_eq!(kind(&[["reason", "RunContainerError"]]), stuck);
     assert_eq!(kind(&[]), stuck);
+}
+
+fn with_runbook(name: &str, summary: Option<&str>) -> sentinel::finding::Finding {
+    let mut annotations = std::collections::BTreeMap::from([(
+        "runbook",
+        "Restart the exporter: kubectl rollout restart deployment/exporter -n <namespace>. Then \
+         read its log.",
+    )]);
+    annotations.extend(summary.map(|text| ("summary", text)));
+    let body = serde_json::json!([{
+        "labels": {"alertname": name, "app": "shop", "namespace": "shops"},
+        "annotations": annotations, "startsAt": "2026-12-24T02:00:00Z",
+        "status": {"state": "active"},
+    }]);
+    let alerts = sentinel::sources::parse_alerts(body.to_string().as_bytes()).unwrap();
+    let config = homelab();
+    sentinel::detect::alerts(&config.alert_probes()[0], &alerts, now()).remove(0)
+}
+
+fn plain(
+    finding: &sentinel::finding::Finding,
+    investigated: sentinel::solution::Investigated<'_>,
+) -> sentinel::solution::Plain {
+    sentinel::solution::plain(finding, context(&homelab()), investigated)
+}
+
+fn model_solution(title: &str) -> sentinel::solution::Solution {
+    serde_json::from_value(serde_json::json!({
+        "title": title, "summary": "It ends the wait.", "impact": "high", "scope": "low",
+        "risk": "low", "where_to_look": "The pool.", "what_to_change": "Its size.",
+        "how_to_know_it_worked": "Nobody waits.", "what_not_to_touch": "The rest.",
+        "evidence": ["e1"],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_runbook_of_an_alert_is_its_recommended_fix() {
+    let finding = with_runbook("PoolEmpty", Some("Orders of shop fail"));
+    let rules = plain(&finding, sentinel::solution::Investigated::default());
+    assert_eq!(rules.author, sentinel::solution::Author::Runbook);
+    assert_eq!(sentinel::solution::recommended(&finding).as_deref(), Some("Follow the runbook"));
+    let [offer] = &rules.offers[..] else { panic!("{:?}", rules.offers) };
+    assert!(offer.is_runbook && offer.ratings.is_none());
+    assert_eq!(offer.title, "Follow the runbook");
+    let (_, change) = offer.prompt.split_once("## What to change").unwrap();
+    assert!(change.contains("kubectl rollout restart deployment/exporter -n shops"), "{change}");
+    assert_eq!(offer.prompt.matches("kubectl rollout").count(), 1, "{}", offer.prompt);
+
+    let known = with_runbook("DiskFull", None);
+    let rules = plain(&known, sentinel::solution::Investigated::default());
+    assert_eq!(rules.author, sentinel::solution::Author::Rules);
+    assert_eq!(rules.offers.len(), sentinel::solution::SOLUTIONS_MAX);
+    let marked: Vec<_> = rules.offers.iter().map(|offer| offer.is_runbook).collect();
+    assert_eq!(marked, [true, false, false], "the runbook comes first");
+
+    let solutions = ["Raise the pool", "Close idle connections", "Add a replica"];
+    let solutions = solutions.map(model_solution);
+    let investigated =
+        sentinel::solution::Investigated { solutions: &solutions, ..Default::default() };
+    let model = plain(&finding, investigated);
+    assert_eq!(model.author, sentinel::solution::Author::Model);
+    let titles: Vec<_> = model.offers.iter().map(|offer| offer.title.as_str()).collect();
+    assert_eq!(titles, ["Follow the runbook", "Raise the pool", "Close idle connections"]);
+}
+
+#[test]
+fn an_alert_says_what_stops_working_in_its_own_words_or_not_at_all() {
+    let of = |summary| sentinel::problem::of(&with_runbook("PoolEmpty", summary));
+    let told = of(Some("Orders of shop fail"));
+    assert_eq!(told.matters.as_deref(), Some("Orders of shop fail."));
+    assert_eq!(told.what_is_wrong(), "The alert “Pool empty” is firing.");
+    let silent = of(None);
+    assert_eq!(silent.matters, None);
+    let grade = sentinel::grade::finding(
+        &with_runbook("PoolEmpty", None),
+        sentinel::grade::Course { now: true, came_back: false },
+    );
+    assert_ne!(grade.reason, "");
+}
+
+#[test]
+fn a_model_adds_only_facts_that_the_rules_dont_have() {
+    let finding = logged("shop", &[POOL], 0.0);
+    let problem = sentinel::problem::of(&finding);
+    let source = |id: &str, label: &str, text: &str| sentinel::solution::Source {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        text: text.to_owned(),
+        detail: None,
+        url: None,
+    };
+    let sources = [
+        source("e1", "Error lines", "40 error lines in 60 minutes"),
+        source("e2", "Message", "Logged 3 times: “too many clients already”"),
+    ];
+    let claim = |text: &str, cited: &str| sentinel::solution::Claim {
+        text: text.to_owned(),
+        sources: vec![cited.to_owned()],
+    };
+    let old = claim(
+        "This failure is detected because the deployment failure metric is greater than zero.",
+        "e2",
+    );
+    let measured = claim("The errors rose.", "e1");
+    let fact = claim("A nightly import keeps 90 connections open.", "e2");
+    let texts = |claims: &[sentinel::solution::Claim]| {
+        let investigated =
+            sentinel::solution::Investigated { claims, sources: &sources, ..Default::default() };
+        let plain = plain(&finding, investigated);
+        for claim in &plain.claims {
+            for id in &claim.sources {
+                assert!(plain.sources.iter().any(|source| source.id == *id), "{id}");
+            }
+        }
+        plain.claims.into_iter().map(|claim| claim.text).collect::<Vec<_>>()
+    };
+    let rules = texts(&[]);
+    assert_eq!(rules[..2], [problem.what_is_wrong(), problem.matters.unwrap()]);
+    assert_eq!(texts(&[old.clone(), measured.clone()]), rules, "an old text adds nothing");
+    let with_fact = texts(&[old, measured, fact.clone()]);
+    assert_eq!(with_fact, [rules[0].clone(), rules[1].clone(), fact.text]);
 }

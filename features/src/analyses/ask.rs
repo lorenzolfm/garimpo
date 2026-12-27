@@ -241,7 +241,9 @@ solutions has 1 to 3 ways to solve it, and the first is the one you recommend. G
 second or third only when it is a real alternative: another approach, not a smaller or larger \
 version of the first. Answer with an empty list when your evidence doesn't show a cause. An agent \
 that has seen nothing of this gets one of them as its task, after a person read it.
-- title names the change in a few words. summary says in two sentences what changes and why.
+- title names the change in a few words. summary says in two sentences what changes and why. \
+garimpo throws away a solution whose title only says to investigate, look into or fix the root \
+cause.
 - impact is how much it helps, scope how much work and code it touches, and risk what it can \
 break: each is low, medium or high.
 - where_to_look, what_to_change, how_to_know_it_worked and what_not_to_touch are each a few \

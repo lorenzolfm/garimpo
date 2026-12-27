@@ -41,7 +41,7 @@
   let pausing = $state(false);
   let picked = $state<{ loopId: string; tab: SuggestionTab } | null>(null);
 
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const loop = $derived(data.loop);
   const board = $derived(boardOf(data.suggestions));
   const suggestionTabs = $derived(buildSuggestionTabs(board));

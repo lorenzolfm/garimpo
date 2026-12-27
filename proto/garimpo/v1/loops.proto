@@ -150,6 +150,7 @@ enum InboxOrigin {
   INBOX_ORIGIN_RUNBOOK = 3;
   INBOX_ORIGIN_RULES = 4;
   INBOX_ORIGIN_LOOP = 5;
+  INBOX_ORIGIN_EVIDENCE = 6;
 }
 
 enum InboxVerb {
@@ -447,6 +448,8 @@ message InboxRow {
   repeated InboxMember members = 6;
   uint32 problems = 7;
   string recommended_fix = 8;
+  string note = 9;
+  bool is_event = 10;
 }
 
 message InboxGroup {
@@ -553,6 +556,7 @@ message InboxSolution {
   InboxRating risk = 6;
   InboxText text = 7;
   repeated FixProposal checks = 8;
+  bool is_runbook = 9;
 }
 
 message InboxText {

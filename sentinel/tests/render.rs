@@ -138,7 +138,7 @@ subject_label = "host"
 title = "wide"
 runbook = "look closer"
 "#,
-        "`".repeat(3810)
+        "`".repeat(3860)
     ))
 }
 
@@ -481,7 +481,7 @@ default_repo = "acme/ops"
 grafana_url = "https://grafana.example"
 
 [[metric_probe]]
-name = "wide"
+name = "disk-full"
 datasource_uid = "mimir"
 promql = "{}"
 op = ">"
@@ -490,7 +490,7 @@ subject_label = "host"
 title = "wide"
 runbook = "{}"
 "#,
-        "`".repeat(3810),
+        "`".repeat(3700),
         "r".repeat(1_024),
     ))
     .unwrap();

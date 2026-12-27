@@ -180,7 +180,7 @@
                 </div>
                 <div
                   class="break-all rounded-control border border-border-subtle bg-canvas px-3 py-2
-                         font-mono text-sm tracking-widest text-accent"
+                         font-mono text-sm tracking-widest text-fg-primary"
                 >
                   {activeEnrollment.secret}
                 </div>

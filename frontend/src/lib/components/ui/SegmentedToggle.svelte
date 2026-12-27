@@ -6,7 +6,7 @@
     readonly disabled?: boolean;
   }
 
-  export type SegmentedToggleTone = "accent" | "neutral";
+  export type SegmentedToggleTone = "strong" | "neutral";
   export type SegmentedToggleLayout = "grid" | "wrap";
 </script>
 
@@ -49,8 +49,8 @@
   };
 
   const activeToneClasses: Record<SegmentedToggleTone, string> = {
-    accent: "border border-transparent bg-accent font-semibold text-canvas",
-    neutral: "border border-border-strong bg-surface-elevated font-medium text-fg-primary",
+    strong: "border border-transparent bg-fg-primary font-semibold text-canvas",
+    neutral: "border border-border-control bg-surface-elevated font-medium text-fg-primary",
   };
 
   function assertNeverLayout(value: never): never {
@@ -108,7 +108,7 @@
     role="group"
     aria-labelledby={labelId}
     class={[
-      "gap-1 rounded-control border border-border-default bg-canvas p-1",
+      "gap-1 rounded-control border border-border-control bg-canvas p-1",
       resolved.groupLayoutClass,
     ]}
   >

@@ -163,13 +163,16 @@ impl JobSizes {
     fn on_fixed_slots(
         &self,
         job: &PlacementJob,
-        default_memory_mib: u32,
+        unmeasured: scheduler::PlacementHeadroom,
     ) -> scheduler::PlacementHeadroom {
         let expected = self.expected(job);
         let (memory, cores) = self.prior_peak(job);
         scheduler::PlacementHeadroom {
-            memory_mib: expected.memory.value_or(default_memory_mib).max(memory.unwrap_or(0)),
-            cores_millicores: expected.cores_millicores().max(cores.unwrap_or(0)),
+            memory_mib: expected.memory.value_or(unmeasured.memory_mib).max(memory.unwrap_or(0)),
+            cores_millicores: expected
+                .cores
+                .value_or(unmeasured.cores_millicores)
+                .max(cores.unwrap_or(0)),
         }
     }
 }
@@ -187,9 +190,30 @@ impl QueuePosition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotCores {
+    free_millicores: u32,
+    is_building: bool,
+}
+
+impl SlotCores {
+    const fn have_room_for(self, cores_millicores: u32) -> bool {
+        cores_millicores <= self.free_millicores || !self.is_building
+    }
+
+    const fn after(self, cores_millicores: u32) -> Self {
+        Self {
+            free_millicores: self.free_millicores.saturating_sub(cores_millicores),
+            is_building: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildSeats {
     Fixed {
         free: usize,
+        cores: SlotCores,
+        unmeasured_cores: u32,
         live: Option<scheduler::PlacementHeadroom>,
         daemon_memory_free_mib: Option<u32>,
     },
@@ -209,6 +233,7 @@ enum BuildBlock {
     NoFreeSlot,
     BelowMemoryFloor,
     TooBig,
+    NoCores,
     NoDaemonMemory,
     NeverFitsDaemon(crate::queries::ci_workers::NixDaemonMemory),
 }
@@ -227,6 +252,35 @@ enum SeatMode {
     FixedSlots,
 }
 
+fn without_unobserved(
+    live: scheduler::PlacementHeadroom,
+    reported_at: time::OffsetDateTime,
+    active: &[crate::queries::ci_runs::ActiveJobRow],
+) -> scheduler::PlacementHeadroom {
+    active
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.effective_lane(),
+                crate::types::JobLeaseLane::Build | crate::types::JobLeaseLane::NixEval
+            )
+        })
+        .map(|job| {
+            job.footprint(
+                crate::queries::job_resources::DEFAULT_EXPECTED_MEMORY_MIB,
+                crate::queries::job_resources::DEFAULT_EXPECTED_CORES_MILLICORES,
+                reported_at,
+            )
+        })
+        .filter(|footprint| !footprint.observed_by_headroom)
+        .fold(live, |left, footprint| {
+            left.after(scheduler::PlacementHeadroom {
+                memory_mib: footprint.expected_memory_mib,
+                cores_millicores: footprint.expected_cores_millicores,
+            })
+        })
+}
+
 impl Seat {
     fn new(
         worker: crate::queries::ci_workers::Worker,
@@ -240,14 +294,14 @@ impl Seat {
         let has_owner_budget = worker.owner_budget.is_some();
         let budgeted_jobs =
             active.iter().filter(|job| job.counts_against_budget(has_owner_budget)).count();
-        let slots = usize::try_from(worker.max_concurrency.get())
+        let slots = u16::try_from(worker.max_concurrency.get())
             .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
         let blocked = if in_lane(crate::types::JobLeaseLane::Batch) > 0 {
             worker.blocked_ci_slots.as_ref().map_or(0, |hold| usize::from(hold.slots().get()))
         } else {
             0
         };
-        let fixed_limit = slots.saturating_sub(blocked).max(1);
+        let fixed_limit = usize::from(slots).saturating_sub(blocked).max(1);
         let live = match worker.live_headroom(now) {
             crate::queries::ci_workers::LiveWorkerHeadroom::Fresh {
                 headroom, reported_at, ..
@@ -295,41 +349,41 @@ impl Seat {
                         .map(|reservation| reservation.job_id),
                 }
             },
-            (_, live) => BuildSeats::Fixed {
-                free: fixed_limit.saturating_sub(build_jobs),
-                daemon_memory_free_mib: worker.nix_daemon_memory.map(|daemon| {
-                    let default_mib = daemon.default_slot_memory_mib(worker.max_concurrency);
-                    active
-                        .iter()
-                        .filter(|job| job.effective_lane() == crate::types::JobLeaseLane::Build)
-                        .map(|job| job.leased_memory_mib(default_mib))
-                        .fold(daemon.room_mib(), u32::saturating_sub)
-                }),
-                live: live.map(|(live, reported_at)| {
-                    active
-                        .iter()
-                        .filter(|job| {
-                            matches!(
-                                job.effective_lane(),
-                                crate::types::JobLeaseLane::Build
-                                    | crate::types::JobLeaseLane::NixEval
-                            )
-                        })
-                        .map(|job| {
-                            job.footprint(
-                                crate::queries::job_resources::DEFAULT_EXPECTED_MEMORY_MIB,
-                                crate::queries::job_resources::DEFAULT_EXPECTED_CORES_MILLICORES,
-                                reported_at,
-                            )
-                        })
-                        .filter(|footprint| !footprint.observed_by_headroom)
-                        .fold(live, |left, footprint| {
-                            left.after(scheduler::PlacementHeadroom {
-                                memory_mib: footprint.expected_memory_mib,
-                                cores_millicores: footprint.expected_cores_millicores,
-                            })
-                        })
-                }),
+            (scheduling, live) => {
+                let all_cores = match scheduling {
+                    crate::queries::ci_workers::WorkerScheduling::Budget { budget, .. } => {
+                        budget.cores_millicores_u32()
+                    },
+                    crate::queries::ci_workers::WorkerScheduling::FixedSlots { .. } => {
+                        worker.hardware.cores_millicores()
+                    },
+                };
+                let slot_share =
+                    crate::queries::ci_workers::worker_default_slot_share(all_cores, slots);
+                let unmeasured_cores = slot_share
+                    .min(crate::queries::job_resources::DEFAULT_EXPECTED_CORES_MILLICORES);
+                let reserved = active
+                    .iter()
+                    .map(|job| job.reserved_cores_millicores(unmeasured_cores))
+                    .fold(0, u32::saturating_add);
+                BuildSeats::Fixed {
+                    free: fixed_limit.saturating_sub(build_jobs),
+                    cores: SlotCores {
+                        free_millicores: all_cores.saturating_sub(reserved),
+                        is_building: build_jobs > 0,
+                    },
+                    unmeasured_cores,
+                    daemon_memory_free_mib: worker.nix_daemon_memory.map(|daemon| {
+                        let default_mib = daemon.default_slot_memory_mib(worker.max_concurrency);
+                        active
+                            .iter()
+                            .filter(|job| job.effective_lane() == crate::types::JobLeaseLane::Build)
+                            .map(|job| job.leased_memory_mib(default_mib))
+                            .fold(daemon.room_mib(), u32::saturating_sub)
+                    }),
+                    live: live
+                        .map(|(live, reported_at)| without_unobserved(live, reported_at, active)),
+                }
             },
         };
         Self {
@@ -369,13 +423,19 @@ impl Seat {
             return scheduler::PlacementHeadroom { memory_mib: 0, cores_millicores: 0 };
         }
         match self.builds {
-            BuildSeats::Fixed { .. } => {
-                let default_memory_mib =
+            BuildSeats::Fixed { unmeasured_cores, .. } => {
+                let unmeasured_memory_mib =
                     self.worker.nix_daemon_memory.map_or(
                         crate::queries::job_resources::DEFAULT_EXPECTED_MEMORY_MIB,
                         |daemon| daemon.default_slot_memory_mib(self.worker.max_concurrency),
                     );
-                sizes.on_fixed_slots(job, default_memory_mib)
+                sizes.on_fixed_slots(
+                    job,
+                    scheduler::PlacementHeadroom {
+                        memory_mib: unmeasured_memory_mib,
+                        cores_millicores: unmeasured_cores,
+                    },
+                )
             },
             BuildSeats::Budget { budget, .. } => {
                 sizes.on_budget(job, budget, self.worker.max_concurrency)
@@ -416,7 +476,11 @@ impl Seat {
             crate::types::JobLeaseLane::CachedBuild => self.cached_builds_free > 0,
             crate::types::JobLeaseLane::Batch => false,
             crate::types::JobLeaseLane::Build => match self.builds {
-                BuildSeats::Fixed { free, .. } => free > 0 && self.has_daemon_memory(lane, size),
+                BuildSeats::Fixed { free, cores, .. } => {
+                    free > 0
+                        && self.has_daemon_memory(lane, size)
+                        && cores.have_room_for(size.cores_millicores)
+                },
                 BuildSeats::Budget { budget, free, jobs_free, idle, above_floor, .. } => {
                     let oversized = size.memory_mib > budget.memory_mib_u32()
                         || size.cores_millicores > budget.cores_millicores_u32();
@@ -468,6 +532,11 @@ impl Seat {
             BuildSeats::Fixed { free: 0, .. } | BuildSeats::Budget { jobs_free: 0, .. } => {
                 BuildBlock::NoFreeSlot
             },
+            BuildSeats::Fixed { .. }
+                if self.has_daemon_memory(crate::types::JobLeaseLane::Build, size) =>
+            {
+                BuildBlock::NoCores
+            },
             BuildSeats::Fixed { .. } => BuildBlock::NoDaemonMemory,
             BuildSeats::Budget { above_floor: false, .. } => BuildBlock::BelowMemoryFloor,
             BuildSeats::Budget { .. } => BuildBlock::TooBig,
@@ -503,9 +572,10 @@ impl Seat {
             },
             crate::types::JobLeaseLane::Batch => unreachable!("batch jobs are never offered"),
             crate::types::JobLeaseLane::Build => match &mut self.builds {
-                BuildSeats::Fixed { free, daemon_memory_free_mib, .. } => {
+                BuildSeats::Fixed { free, cores, daemon_memory_free_mib, .. } => {
                     assert!(*free > 0);
                     *free -= 1;
+                    *cores = cores.after(size.cores_millicores);
                     if let Some(left) = daemon_memory_free_mib {
                         assert!(size.memory_mib <= *left);
                         *left -= size.memory_mib;
@@ -811,12 +881,29 @@ async fn load_seats(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AskedBy {
+    Budget,
+    FixedSlots,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RequestLane {
     ByKind,
     Only(crate::types::JobLeaseLane),
 }
 
 impl RequestLane {
+    const fn reserves_cores(self) -> bool {
+        matches!(
+            self,
+            Self::Only(crate::types::JobLeaseLane::Build | crate::types::JobLeaseLane::NixEval)
+        )
+    }
+
+    const fn waits_for_cores(self) -> bool {
+        matches!(self, Self::Only(crate::types::JobLeaseLane::Build))
+    }
+
     const fn of(self, kind: crate::types::JobKind) -> crate::types::JobLeaseLane {
         match self {
             Self::Only(lane) => lane,
@@ -862,7 +949,7 @@ impl Round {
         asker: crate::types::WorkerId,
         asker_active: &[crate::queries::ci_runs::ActiveJobRow],
         lane: RequestLane,
-        by_budget: bool,
+        asked_by: AskedBy,
         jobs: &[&PlacementJob],
     ) -> Result<Self, crate::Error> {
         assert_ne!(jobs.len(), 0);
@@ -872,6 +959,7 @@ impl Round {
             .iter()
             .position(|worker| worker.id == asker)
             .unwrap_or_else(|| unreachable!("the asking worker is locked and not revoked"));
+        let by_budget = asked_by == AskedBy::Budget;
         let mode = if by_budget { SeatMode::AsConfigured } else { SeatMode::FixedSlots };
         let asker = Seat::new(workers.swap_remove(position), asker_active, 0, mode, now);
         assert_eq!(by_budget, matches!(asker.builds, BuildSeats::Budget { .. }));
@@ -900,7 +988,7 @@ impl Round {
         };
         let limits_builds = round.asker.worker.nix_daemon_memory.is_some()
             && jobs.iter().any(|job| lane.of(job.kind) == crate::types::JobLeaseLane::Build);
-        if by_budget
+        if lane.reserves_cores()
             || limits_builds
             || jobs.iter().any(|job| round.peers.iter().any(|seat| round.is_able_peer(seat, job)))
         {
@@ -909,14 +997,32 @@ impl Round {
         Ok(round)
     }
 
-    pub(super) fn daemon_share(&self, job: &PlacementJob) -> Option<scheduler::PlacementHeadroom> {
-        let lane = self.lane.of(job.kind);
-        let is_limited = lane == crate::types::JobLeaseLane::Build
+    fn is_limited_by_daemon(&self, lane: crate::types::JobLeaseLane) -> bool {
+        lane == crate::types::JobLeaseLane::Build
             && matches!(
                 self.asker.builds,
                 BuildSeats::Fixed { daemon_memory_free_mib: Some(_), .. }
-            );
-        is_limited.then(|| self.asker.size(job, lane, &self.sizes))
+            )
+    }
+
+    pub(super) fn daemon_share(&self, job: &PlacementJob) -> Option<scheduler::PlacementHeadroom> {
+        let lane = self.lane.of(job.kind);
+        self.is_limited_by_daemon(lane).then(|| self.asker.size(job, lane, &self.sizes))
+    }
+
+    pub(super) fn asker_lacks_cores(&self, job: &PlacementJob) -> bool {
+        match self.asker.builds {
+            BuildSeats::Fixed { cores, .. } => {
+                self.lane.waits_for_cores()
+                    && !cores.have_room_for(self.asker_size(job).cores_millicores)
+            },
+            BuildSeats::Budget { .. } => unreachable!("only fixed slots reserve cores by slot"),
+        }
+    }
+
+    pub(super) fn asker_size(&self, job: &PlacementJob) -> scheduler::PlacementHeadroom {
+        assert!(self.lane.reserves_cores());
+        self.asker.size(job, self.lane.of(job.kind), &self.sizes)
     }
 
     pub(super) fn was_offered(&self, job: crate::types::JobId) -> bool {
@@ -947,13 +1053,8 @@ impl Round {
             *self.asker.worker.id,
             *job.id,
         );
-        let has_open_slot = match self.asker.builds {
-            BuildSeats::Fixed { daemon_memory_free_mib, .. } => {
-                daemon_memory_free_mib.is_none()
-                    || self.lane.of(job.kind) != crate::types::JobLeaseLane::Build
-            },
-            BuildSeats::Budget { .. } => false,
-        };
+        let has_open_slot =
+            !self.lane.waits_for_cores() && !self.is_limited_by_daemon(self.lane.of(job.kind));
         let has_able_peer = self.peers.iter().any(|seat| self.is_able_peer(seat, job));
         if !has_able_peer && has_open_slot {
             return Verdict::Take(note("only able worker online".to_owned()));
@@ -970,9 +1071,10 @@ impl Round {
     ) -> Verdict {
         let lane = self.lane.of(job.kind);
         let size = self.asker.size(job, lane, &self.sizes);
-        let asker_has_room = match self.asker.builds {
-            BuildSeats::Fixed { .. } => self.asker.has_daemon_memory(lane, size),
-            BuildSeats::Budget { .. } => self.asker.has_room(job, lane, size, position),
+        let asker_has_room = if self.lane.waits_for_cores() {
+            self.asker.has_room(job, lane, size, position)
+        } else {
+            self.asker.has_daemon_memory(lane, size)
         };
         let never_fits = self.asker.never_fits(lane, size);
         assert!(!(asker_has_room && never_fits));
@@ -1224,6 +1326,7 @@ impl WaitingJob<'_> {
             std::collections::BTreeMap::new();
         let mut below_floor: Vec<&Seat> = Vec::new();
         let mut too_big: Option<scheduler::PlacementHeadroom> = None;
+        let mut without_cores: Option<u32> = None;
         let mut never_fits: Vec<String> = Vec::new();
         let mut full: Vec<&Seat> = Vec::new();
         let mut out_of_memory: std::collections::BTreeMap<u32, Vec<&Seat>> =
@@ -1234,6 +1337,9 @@ impl WaitingJob<'_> {
                 BuildBlock::ReservedFor(job_id) => reserved.entry(job_id).or_default().push(seat),
                 BuildBlock::BelowMemoryFloor => below_floor.push(seat),
                 BuildBlock::TooBig => too_big = too_big.or(Some(size)),
+                BuildBlock::NoCores => {
+                    without_cores = without_cores.or(Some(size.cores_millicores));
+                },
                 BuildBlock::NoDaemonMemory => {
                     out_of_memory.entry(size.memory_mib).or_default().push(seat);
                 },
@@ -1269,6 +1375,13 @@ impl WaitingJob<'_> {
                 names(seats),
             )
         }));
+        if let Some(cores) = without_cores {
+            let able = if reasons.is_empty() { "able" } else { "other able" };
+            reasons.push(format!(
+                "no {able} worker has {} cores that no other job has reserved",
+                tenths_rounded_up(cores, 1_000),
+            ));
+        }
         if !never_fits.is_empty() && reasons.is_empty() && !full.is_empty() {
             reasons.push(format!("no free build slot on {}", names(&full)));
         }

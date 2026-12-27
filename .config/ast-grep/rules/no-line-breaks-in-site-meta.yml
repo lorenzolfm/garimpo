@@ -1,0 +1,22 @@
+id: no-line-breaks-in-site-meta
+language: html
+severity: error
+message: >-
+  Put the whole attribute value of a `<meta>` tag on one line, because a crawler can
+  copy the line break and the indentation into the text that it shows.
+note: |
+  Checked: no attribute value of a `<meta>` tag under site/ has a line break inside. A break between
+  two attributes is fine.
+files:
+  - site/**
+rule:
+  kind: attribute_value
+  regex: '\n'
+  inside:
+    any:
+      - kind: self_closing_tag
+      - kind: start_tag
+    has:
+      kind: tag_name
+      regex: ^meta$
+    stopBy: end

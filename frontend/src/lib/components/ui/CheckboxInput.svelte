@@ -32,8 +32,8 @@
     type="checkbox"
     {...rest}
     bind:checked
-    class="mt-0.5 h-4 w-4 shrink-0 rounded border border-border-default bg-canvas accent-accent
-           focus:ring-2 focus:ring-accent/40 disabled:cursor-not-allowed
+    class="mt-0.5 h-4 w-4 shrink-0 rounded border border-border-control bg-canvas accent-fg-primary
+           focus:ring-2 focus:ring-fg-primary disabled:cursor-not-allowed
            disabled:opacity-60"
   />
   <span class="min-w-0 space-y-0.5">

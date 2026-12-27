@@ -582,10 +582,10 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                 );
                 let options = make_options(vec![
                     make_option(
-                        &format!("Fix the crash that {named} hits most often"),
+                        &format!("Add the newest crash of {named} as a test and fix it"),
                         &format!(
-                            "Open the newest crash of {named} and fix its cause. The runs then go \
-                             past that point and reach code that they never tested."
+                            "Most runs of {named} end at a crash. Once it is fixed, they go past \
+                             that point and reach code that they never tested."
                         ),
                         [HIGH, MEDIUM, LOW],
                         true,
@@ -1039,10 +1039,10 @@ fn suggest_metrics_and_ci(
             )
         } else {
             make_option(
-                &format!("Compare a typical run of check {named} with a slow one"),
+                &format!("Shorten the step of check {named} that varies most"),
                 &format!(
-                    "{cause} Open the logs of both runs side by side, and shorten the step that \
-                     differs most."
+                    "{cause} Open the logs of a typical run and of a slow one side by side to find \
+                     that step."
                 ),
                 [MEDIUM, LOW, LOW],
                 true,
@@ -1145,17 +1145,17 @@ fn suggest_metrics_and_ci(
         );
         let options = make_options(vec![
             make_option(
-                &format!("Fix what makes check {named} fail at random"),
-                "Open a commit where it failed and then passed, and compare the two logs. Wait \
-                 for an event instead of a fixed time, and don't share ports, files or rows \
-                 between tests.",
+                &format!("Make the tests of check {named} wait for events and share nothing"),
+                "Most tests that fail at random wait for a fixed time, or share a port, a file or \
+                 a row with another one. The two logs of a commit where it failed and then passed \
+                 show which.",
                 [HIGH, MEDIUM, LOW],
                 true,
             ),
             make_option(
-                &format!("Run a failed commit of check {named} again on the same worker"),
-                "If it fails only there, the machine is the cause and not the code. It costs a \
-                 few extra runs.",
+                &format!("Run check {named} on another worker"),
+                "If it stops failing there, the machine is the cause and not the code. Fewer \
+                 workers can take it in the meantime.",
                 [MEDIUM, LOW, LOW],
                 false,
             ),
@@ -1242,9 +1242,9 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
         );
         let first = if error_rate >= crate::insights::wording::FAILING_FROM {
             make_option(
-                &format!("Fix what makes {span} in {service} fail"),
-                "Open a failed trace and read the error of its last call. Fix that cause first, \
-                 because trying again only hides it.",
+                &format!("Correct the call that fails in {span} of {service}"),
+                "It is the last call of a failed trace, and its error says what it needs. Trying \
+                 again only hides it.",
                 [HIGH, MEDIUM, LOW],
                 true,
             )

@@ -1930,6 +1930,7 @@ diesel::table! {
         avoid_worker_until -> Nullable<Timestamptz>,
         reuse_key -> Nullable<Sha256>,
         reused_from_run_id -> Nullable<Int8>,
+        reserved_cores_millicores -> Nullable<PositiveInteger>,
         matrix_group -> Nullable<JobName>,
         matrix_fail_fast -> Nullable<Bool>,
         matrix_max_parallel -> Nullable<PositiveSmallint>,

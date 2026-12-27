@@ -20,7 +20,7 @@
     `/suggestions/${suggestion.publicId}/screens/${page.screen.publicId}`,
   );
   const canRedesign = $derived(!page.isCompetitor && page.url.startsWith("https://"));
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
 
 <li
@@ -32,7 +32,7 @@
     target="_blank"
     rel="noopener"
     aria-label={`Open the ${page.screen.viewport} screenshot of ${page.label}`}
-    class="block max-h-64 overflow-hidden rounded-control border border-border-default bg-canvas"
+    class="block max-h-64 overflow-hidden rounded-control border border-border-control bg-canvas"
   >
     <img
       src={screenHref}

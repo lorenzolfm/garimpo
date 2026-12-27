@@ -51,8 +51,8 @@
       {#if projectSlug}
         <a
           href={`/projects/${projectSlug}/fuzzing`}
-          class="font-mono text-accent underline decoration-accent/40 underline-offset-2
-                 hover:text-accent-hover"
+          class="font-mono text-fg-primary underline underline-offset-2
+                 hover:decoration-2"
         >
           View project fuzzing
         </a>
@@ -217,8 +217,8 @@
               <a
                 href={`/projects/${projectSlug}/crashes/${crash.artifactPublicId}`}
                 class="inline-flex min-h-8 shrink-0 items-center rounded-control border
-                       border-border-default bg-surface-subtle px-3 font-medium text-fg-primary
-                       transition-colors hover:border-border-strong hover:bg-surface-elevated"
+                       border-border-control bg-surface-subtle px-3 font-medium text-fg-primary
+                       transition-colors hover:border-fg-secondary hover:bg-surface-elevated"
               >
                 Inspect &amp; reproduce
               </a>

@@ -115,9 +115,9 @@
         "inline-flex items-center gap-1.5 rounded-control border px-3 py-1.5 " +
           "font-mono text-xs transition-colors",
         selected
-          ? "border-accent/50 bg-accent/10 font-semibold text-accent"
-          : "border-border-default bg-surface-subtle text-fg-secondary " +
-            "hover:border-border-strong hover:text-fg-primary",
+          ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
+          : "border-border-control bg-surface-subtle text-fg-secondary " +
+            "hover:border-fg-secondary hover:text-fg-primary",
       ]}
     >
       {item.label}{#if item.warning}<span

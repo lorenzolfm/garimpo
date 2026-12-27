@@ -1,0 +1,87 @@
+id: site-link-preview
+language: html
+severity: error
+message: >-
+  Give this page the whole link-preview card, or a link to it on social media has no title or
+  picture.
+note: |
+  Copy the `og:` and `twitter:` tags of site/index.html into the page's `<head>`, and write the
+  page's own title, description and `og:url`. The picture can stay the same.
+  Checked: every HTML page under site/ has each tag that the rule lists, written as
+  `<meta property="og:..." content="..." />` or `<meta name="twitter:..." content="..." />` with
+  the attributes in this order, and an `https://` address in `og:url` and in both images.
+files:
+  - site/**
+rule:
+  kind: document
+  any:
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:title" content="[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:description" content="[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:type" content="[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:site_name" content="[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:url" content="https://[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:image" content="https://[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:image:width" content="[0-9]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:image:height" content="[0-9]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta property="og:image:alt" content="[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta name="twitter:card" content="summary_large_image" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta name="twitter:title" content="[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta name="twitter:description" content="[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta name="twitter:image" content="https://[^"]+" />$'
+          stopBy: end
+    - not:
+        has:
+          kind: self_closing_tag
+          regex: '^<meta name="twitter:image:alt" content="[^"]+" />$'
+          stopBy: end

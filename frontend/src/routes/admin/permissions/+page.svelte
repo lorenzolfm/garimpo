@@ -515,7 +515,7 @@
           label="Expiry"
           options={EXPIRY_OPTIONS}
           bind:value={expiryPreset}
-          tone="accent"
+          tone="strong"
           onchange={() => {
             nowTick = Date.now();
           }}

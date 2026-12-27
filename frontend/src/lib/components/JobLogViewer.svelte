@@ -634,7 +634,7 @@
   function lineRowClass(line: LogLine, isActive: boolean): string {
     const base = `${rowGridClass()} items-baseline gap-x-3 border-l-2 pr-4 pl-3.5 py-px`;
     if (isActive) {
-      return `${base} border-accent bg-status-warning-bg`;
+      return `${base} border-fg-primary bg-status-warning-bg`;
     }
     if (line.isError) {
       return `${base} border-status-error-border bg-status-error-bg/50`;
@@ -672,20 +672,20 @@
       "w-full select-none rounded-xs text-right tabular-nums transition-colors " +
       "hover:text-fg-primary";
     const placement = gutterPlacementClass(hasTime);
-    const tone = isActive ? "font-semibold text-accent" : "text-fg-muted";
+    const tone = isActive ? "font-semibold text-fg-primary" : "text-fg-muted";
     return placement ? `${placement} ${base} ${tone}` : `${base} ${tone}`;
   }
 
   function matchClass(active: boolean): string {
     return active
-      ? "rounded-xs bg-accent font-semibold text-canvas"
+      ? "rounded-xs bg-fg-primary font-semibold text-canvas"
       : "rounded-xs bg-status-warning-bg text-status-warning-text";
   }
 
   function groupHeaderRowClass(group: LogGroup, isActive: boolean): string {
     const base = `${rowGridClass()} items-center gap-x-3 border-y border-l-2 pr-4 pl-3.5 py-0.5`;
     if (isActive) {
-      return `${base} border-l-accent border-y-border-subtle bg-status-warning-bg`;
+      return `${base} border-l-fg-primary border-y-border-subtle bg-status-warning-bg`;
     }
     if (group.hasError) {
       return (
@@ -770,8 +770,8 @@
         type="button"
         variant="secondary"
         size="sm"
-        class="min-h-9 aria-pressed:border-accent/60 aria-pressed:bg-surface-elevated
-               aria-pressed:text-accent"
+        class="min-h-9 aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
+               aria-pressed:font-semibold"
         aria-pressed={showTimes}
         onclick={() => (showTimes = !showTimes)}
       >

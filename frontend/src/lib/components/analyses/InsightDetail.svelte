@@ -54,7 +54,7 @@
   });
   const draft = $derived({ ...written, ...edits[selected] });
 
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
   function edit(change: { title?: string; body?: string }) {
     edits[selected] = { ...edits[selected], ...change };

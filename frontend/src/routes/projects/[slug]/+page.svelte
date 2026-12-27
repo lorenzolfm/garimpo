@@ -126,17 +126,18 @@
       <div class="flex flex-wrap items-center gap-2">
         <a
           href={`/runs?project=${encodeURIComponent(slug)}&trigger=schedule`}
-          class="inline-flex min-h-9 items-center rounded-control border border-border-default
+          class="inline-flex min-h-9 items-center rounded-control border border-border-control
                  bg-surface-subtle px-3 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-border-strong hover:bg-surface-elevated"
+                 hover:border-fg-secondary hover:bg-surface-elevated"
         >
           Scheduled runs
         </a>
         <a
           href={`/schedule?project=${encodeURIComponent(slug)}`}
-          class="inline-flex min-h-9 items-center rounded-control border border-accent/50
-                 bg-accent/10 px-3.5 text-xs font-semibold text-accent transition-colors
-                 hover:bg-accent/20"
+          class="inline-flex min-h-9 items-center rounded-control border
+                 border-border-control bg-surface-subtle px-3.5 text-xs font-semibold
+                 text-fg-primary transition-colors hover:border-fg-secondary
+                 hover:bg-surface-elevated"
         >
           View schedule
         </a>
@@ -177,7 +178,7 @@
               {#if schedule.lastRun}
                 <a
                   href={`/runs/${schedule.lastRun.runId}`}
-                  class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                  class="text-fg-primary underline underline-offset-4 hover:decoration-2"
                 >
                   <Timestamp iso={schedule.lastRun.scheduledAt} />
                 </a>
@@ -259,7 +260,8 @@
             <td class="px-4 py-2.5 font-mono text-xs">
               <a
                 href={`/runs/${run.id}`}
-                class="font-semibold text-accent hover:text-accent-hover hover:underline"
+                class="font-semibold text-fg-primary underline underline-offset-2
+                       hover:decoration-2"
               >
                 #{run.id}
               </a>

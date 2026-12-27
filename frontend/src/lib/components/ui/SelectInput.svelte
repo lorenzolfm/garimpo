@@ -44,8 +44,8 @@
     bind:this={element}
     bind:value
     class={[
-      "w-full rounded-control border border-border-default bg-canvas font-sans",
-      "text-ellipsis text-fg-primary transition-colors focus:border-accent",
+      "w-full rounded-control border border-border-control bg-canvas font-sans",
+      "text-ellipsis text-fg-primary transition-colors focus:border-fg-primary",
       "disabled:cursor-not-allowed disabled:opacity-60",
       sizeClasses[size],
       className,

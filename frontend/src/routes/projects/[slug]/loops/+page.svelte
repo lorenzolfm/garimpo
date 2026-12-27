@@ -38,7 +38,7 @@
   const areas = $derived(templatesByArea(data.templates));
   const templateGalleryOpen = $derived(data.loops.length === 0 || data.isChoosing);
 
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
   async function closeRemoval(itemId: string) {
     removal = null;
@@ -168,7 +168,7 @@
                     <a
                       href={`?template=${encodeURIComponent(template.slug)}#new-loop`}
                       class="surface-card block h-full space-y-1 rounded-control border
-                             border-border-subtle p-4 transition-colors hover:border-border-strong"
+                             border-border-control p-4 transition-colors hover:border-fg-secondary"
                     >
                       <span class="block font-medium">{template.settings.name}</span>
                       <span class="block text-sm text-fg-secondary">{template.purpose}</span>

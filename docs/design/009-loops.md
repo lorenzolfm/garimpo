@@ -375,17 +375,17 @@ A finding, an insight and a suggestion open the same page, at `/inbox/<kind>/<id
 1. The goal and the kind, with arrows to the previous and the next item of the same tray.
 2. The grade, the goal, the state and the date issued.
 3. A title, then **What is wrong**, **Why it matters** and **What to do**, each in a sentence or two.
-   What to do is the recommended solution. When garimpo can't recommend one, it says so and says what
-   to look at first.
+   What to do is the recommended solution. When garimpo has none, it says so and says what to look at
+   first.
 4. **Archive**, **Useful** (a heart) and, for a finding, **Snooze**. A muted finding has **Unmute**
    instead.
 5. Three tabs:
 
 | Tab | Shows |
 | --- | --- |
-| **Solutions** | One to three solutions, the recommended one first |
+| **Solutions** | One to three solutions, the recommended one first. The runbook of an alert is the first one, with its steps as a numbered list and a button that copies each command |
 | **Activity** | Each sweep that changed the item, its grade changes, what an investigation checked, who acted, the issue and the pull request |
-| **Evidence** | The chart with its limit, then one line for each source, with its link and age. Queries, labels and raw log lines are folded under **Technical detail**. A runbook is a numbered list with a button that copies each command |
+| **Evidence** | The chart with its limit, then one line for each source, with its link and age. Queries, labels and raw log lines are folded under **Technical detail**. |
 
 A **solution** has a title, a summary, three tags and a prompt. The color of a tag says whether it is
 good or bad for the person: a high impact is green, and a high risk is red. The tag always says it in
@@ -524,7 +524,7 @@ What garimpo can't see:
 | `/inbox/<kind>/<id>` | [The page of one item](#one-page-for-each-item). A design suggestion also has [a canvas](010-design-canvas.md) |
 
 - A row is a state icon, the title, the age and, on hover or focus, **Start**. Under the title it names
-  the recommended fix. **Start** opens the item where its issue text is read and filed. The details of a row hold the reason of its
+  the recommended fix, or for problems with one cause what garimpo knows about it. **Start** opens the item where its issue text is read and filed. The details of a row hold the reason of its
   grade, its state in words, its members and the control to change the grade.
 - One search box covers titles, subjects, projects, loops and probes. The filters are tray, project,
   kind (the source), grade and state. They are in the address, so a filtered inbox can be linked.

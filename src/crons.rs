@@ -181,7 +181,7 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     "sentinel-sweep",
     SENTINEL_SWEEP_EVERY,
     SENTINEL_SWEEP_TIMEOUT,
-    database::Budget::of(7),
+    database::Budget::of(8),
     |context, _stop| {
         Box::pin(async move {
             let Some(runtime) = context.sentinel else {

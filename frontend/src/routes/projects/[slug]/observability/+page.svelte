@@ -484,11 +484,12 @@
           {#each windowOptions() as days (days)}
             <Button
               type="button"
-              variant={windowDays === days ? "primary" : "secondary"}
+              variant="secondary"
               size="sm"
               onclick={() => selectWindow(days)}
               aria-pressed={windowDays === days}
-              class="font-mono"
+              class="font-mono aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
+                     aria-pressed:font-semibold"
             >
               {days}d
             </Button>
@@ -535,8 +536,7 @@
   <div class="space-y-6">
     {#if !canManage}
       <AlertBanner tone="status" title="Read-only view">
-        <a href="/login" class="font-medium text-accent underline hover:text-accent-hover"
-          >Sign in</a
+        <a href="/login" class="font-medium text-fg-primary underline hover:decoration-2">Sign in</a
         >
         to edit this project's Loki, Prometheus, and Tempo observability scope or manage probes.
       </AlertBanner>
@@ -551,7 +551,7 @@
     {#if missingStep === "data-source"}
       <AlertBanner tone="status" title="Step 1 of 3: no data source is connected">
         Probes read a Grafana.
-        <a href="/data-sources" class="font-medium text-accent underline hover:text-accent-hover">
+        <a href="/data-sources" class="font-medium text-fg-primary underline hover:decoration-2">
           Connect one under Data sources
         </a>
         first.

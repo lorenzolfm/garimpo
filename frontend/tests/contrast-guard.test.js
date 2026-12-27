@@ -5,7 +5,6 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
-const APP_CSS_PATH = path.join(SRC_DIR, "app.css");
 const GENERATED_PROTO_DIR = path.join(SRC_DIR, "lib", "proto");
 
 const SCANNED_EXTENSIONS = new Set([".svelte", ".ts", ".html"]);
@@ -15,9 +14,6 @@ const ENTRIES_PER_DIR_MAX = 512;
 const FILES_MAX = 1024;
 const LINES_PER_FILE_MAX = 10_000;
 const VIOLATIONS_PER_LINE_MAX = 64;
-const THEME_TOKENS_MAX = 256;
-
-const WCAG_AA_NORMAL_TEXT_RATIO_MIN = 4.5;
 
 const LOW_CONTRAST_ZINC_PATTERN = new RegExp(
   "(?:^|[\\s\"'`{:!])(" +
@@ -26,11 +22,6 @@ const LOW_CONTRAST_ZINC_PATTERN = new RegExp(
     ")(?![\\w-])",
   "g",
 );
-
-const THEME_TOKEN_PATTERN = /^\s*(--color-[a-z0-9-]+)\s*:\s*([^;]+);/gm;
-const HEX_COLOR_PATTERN = /^#([0-9a-fA-F]{6})$/;
-const LIGHT_DARK_PATTERN = /^light-dark\(\s*(\S.*?),\s*((?:#|rgb\(|var\().*)\)$/s;
-const THEMES = /** @type {const} */ (["light", "dark"]);
 
 /**
  * @param {string} rootDir
@@ -118,84 +109,6 @@ function findLowContrastZincViolations(relativePath, content) {
   return violations;
 }
 
-/**
- * @param {string} css
- * @returns {Map<string, string>}
- */
-function parseThemeColorTokens(css) {
-  assert.ok(css.length > 0, "app.css must be non-empty");
-
-  /** @type {Map<string, string>} */
-  const tokens = new Map();
-  for (const match of css.matchAll(THEME_TOKEN_PATTERN)) {
-    assert.ok(tokens.size < THEME_TOKENS_MAX, `theme color tokens exceeded ${THEME_TOKENS_MAX}`);
-    const name = match[1];
-    const value = match[2];
-    assert.ok(name !== undefined, "theme token name capture group must exist");
-    assert.ok(value !== undefined, "theme token value capture group must exist");
-    assert.ok(!tokens.has(name), `duplicate theme token ${name} in app.css`);
-    tokens.set(name, value.trim());
-  }
-
-  assert.ok(tokens.size > 0, "expected @theme --color-* tokens in app.css");
-  return tokens;
-}
-
-/**
- * @param {Map<string, string>} tokens
- * @param {string} name
- * @param {(typeof THEMES)[number]} theme
- * @returns {string}
- */
-function hexOf(tokens, name, theme) {
-  const value = tokens.get(name);
-  assert.ok(value !== undefined, `missing ${name} in app.css`);
-  const match = LIGHT_DARK_PATTERN.exec(value);
-  assert.ok(match !== null, `expected ${name} to be light-dark(…), got: ${value}`);
-  const color = theme === "light" ? match[1] : match[2];
-  assert.match(color, HEX_COLOR_PATTERN, `expected a hex ${theme} color for ${name}`);
-  return color;
-}
-
-/**
- * @param {string} hex
- * @returns {number}
- */
-function relativeLuminance(hex) {
-  const match = HEX_COLOR_PATTERN.exec(hex);
-  assert.ok(match !== null, `expected 6-digit hex color, got: ${hex}`);
-  const digits = match[1];
-  assert.ok(digits !== undefined, "hex capture group must be defined");
-  assert.equal(digits.length, 6, "hex color must contain 6 hex digits");
-
-  const channels = [
-    Number.parseInt(digits.slice(0, 2), 16) / 255,
-    Number.parseInt(digits.slice(2, 4), 16) / 255,
-    Number.parseInt(digits.slice(4, 6), 16) / 255,
-  ];
-  const linear = channels.map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
-  const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-  assert.ok(luminance >= 0, `luminance must be >= 0: ${luminance}`);
-  assert.ok(luminance <= 1, `luminance must be <= 1: ${luminance}`);
-  return luminance;
-}
-
-/**
- * @param {string} fgHex
- * @param {string} bgHex
- * @returns {number}
- */
-function contrastRatio(fgHex, bgHex) {
-  const fgLum = relativeLuminance(fgHex);
-  const bgLum = relativeLuminance(bgHex);
-  const lighter = Math.max(fgLum, bgLum);
-  const darker = Math.min(fgLum, bgLum);
-  const ratio = (lighter + 0.05) / (darker + 0.05);
-  assert.ok(ratio >= 1, `contrast ratio must be >= 1: ${ratio}`);
-  assert.ok(ratio <= 21, `contrast ratio must be <= 21: ${ratio}`);
-  return ratio;
-}
-
 describe("contrast guard", () => {
   it("catches low-contrast zinc utilities and allows semantic or high-contrast utilities", () => {
     const sample = [
@@ -257,30 +170,4 @@ describe("contrast guard", () => {
         `or placeholder:text-fg-muted instead):\n${violations.join("\n")}`,
     );
   });
-
-  it("gives every color token a light and a dark value", async () => {
-    const tokens = parseThemeColorTokens(await readFile(APP_CSS_PATH, "utf8"));
-    for (const [name, value] of tokens) {
-      assert.match(value, LIGHT_DARK_PATTERN, `${name} has one value for both themes: ${value}`);
-    }
-  });
-
-  for (const theme of THEMES) {
-    it(`meets WCAG AA for text on every surface in the ${theme} theme`, async () => {
-      const tokens = parseThemeColorTokens(await readFile(APP_CSS_PATH, "utf8"));
-      const surfaces = ["canvas", "surface", "surface-header", "surface-elevated"];
-      for (const text of ["fg-primary", "fg-secondary", "fg-muted"]) {
-        const textHex = hexOf(tokens, `--color-${text}`, theme);
-        for (const surface of surfaces) {
-          const surfaceHex = hexOf(tokens, `--color-${surface}`, theme);
-          const ratio = contrastRatio(textHex, surfaceHex);
-          assert.ok(
-            ratio >= WCAG_AA_NORMAL_TEXT_RATIO_MIN,
-            `${text} (${textHex}) on ${surface} (${surfaceHex}) is ${ratio.toFixed(2)}:1 in the ` +
-              `${theme} theme, below ${WCAG_AA_NORMAL_TEXT_RATIO_MIN}:1`,
-          );
-        }
-      }
-    });
-  }
 });

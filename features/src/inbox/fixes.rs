@@ -55,6 +55,9 @@ fn stored_fix(
     config: Option<&sentinel::config::Config>,
     stored: &Stored,
 ) -> Option<String> {
+    if sentinel::problem::is_settled_by_rules(&asked.signal.finding) {
+        return None;
+    }
     let audience = audience(config, &asked.signal, &stored.visibilities);
     let title = |solutions: &[sentinel::solution::Solution]| {
         solutions.first().map(|solution| solution.title.clone())

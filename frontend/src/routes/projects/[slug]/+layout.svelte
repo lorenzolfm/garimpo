@@ -104,7 +104,7 @@
     "aria-[current=page]:text-fg-primary",
     "aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0",
     "aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5",
-    "aria-[current=page]:after:bg-accent",
+    "aria-[current=page]:after:bg-fg-primary",
   ];
 </script>
 
