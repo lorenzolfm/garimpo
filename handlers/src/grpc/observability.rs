@@ -209,26 +209,6 @@ pub(super) fn parse_window_seconds(
         .map_err(|error| tonic::Status::invalid_argument(format!("window_seconds: {error}")))
 }
 
-impl Observability {
-    async fn run_admin_write<R, F, Fut>(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-        rpc_name: &'static str,
-        audit_body: &serde_json::Value,
-        action: F,
-    ) -> Result<tonic::Response<R>, tonic::Status>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
-    {
-        let method = crate::grpc::audited::method(
-            database::queries::admin_logs::OBSERVABILITY_SERVICE,
-            rpc_name,
-        );
-        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
-    }
-}
-
 #[tonic::async_trait]
 impl crate::grpc::whole::public::ObservabilityService for Observability {
     const GET_OBSERVABILITY_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -310,8 +290,13 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             "tempo_service": req.tempo_service,
             "enabled": req.enabled,
         });
-        self.run_admin_write(&metadata, "SetObservability", &audit_body, || async {
-            let lookup = match req.lookup {
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Observability, "SetObservability"),
+            &audit_body,
+            || async {
+                let lookup = match req.lookup {
                 crate::grpc::whole::public::set_observability_request::Lookup::ProjectPublicId(
                     raw,
                 ) => features::observability::ProjectLookup::PublicId(
@@ -325,70 +310,74 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
                     )
                 },
             };
-            let namespace = req
-                .namespace
-                .trim()
-                .parse::<database::types::observability::KubernetesNamespace>()
-                .map_err(|error| tonic::Status::invalid_argument(format!("namespace: {error}")))?;
-            let service_names =
-                database::types::observability::ObservabilityServiceNames::parse_list(
-                    &req.service_names,
+                let namespace = req
+                    .namespace
+                    .trim()
+                    .parse::<database::types::observability::KubernetesNamespace>()
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("namespace: {error}"))
+                    })?;
+                let service_names =
+                    database::types::observability::ObservabilityServiceNames::parse_list(
+                        &req.service_names,
+                    )
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("service_names: {error}"))
+                    })?;
+                let loki_selector = req
+                    .loki_selector
+                    .as_deref()
+                    .map(database::types::observability::ObservabilityLokiSelector::parse_trimmed)
+                    .transpose()
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("loki_selector: {error}"))
+                    })?;
+                let tempo_service = req
+                    .tempo_service
+                    .as_deref()
+                    .map(|raw| {
+                        raw.trim()
+                            .parse::<database::types::observability::ObservabilityServiceName>()
+                    })
+                    .transpose()
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("tempo_service: {error}"))
+                    })?;
+
+                let outcome = features::observability::set_project_observability(
+                    &self.state.database,
+                    lookup,
+                    features::observability::SetProjectObservabilityRequest {
+                        namespace,
+                        service_names,
+                        loki_selector,
+                        tempo_service,
+                        enabled: req.enabled,
+                    },
                 )
-                .map_err(|error| {
-                    tonic::Status::invalid_argument(format!("service_names: {error}"))
-                })?;
-            let loki_selector = req
-                .loki_selector
-                .as_deref()
-                .map(database::types::observability::ObservabilityLokiSelector::parse_trimmed)
-                .transpose()
-                .map_err(|error| {
-                    tonic::Status::invalid_argument(format!("loki_selector: {error}"))
-                })?;
-            let tempo_service = req
-                .tempo_service
-                .as_deref()
-                .map(|raw| {
-                    raw.trim().parse::<database::types::observability::ObservabilityServiceName>()
-                })
-                .transpose()
-                .map_err(|error| {
-                    tonic::Status::invalid_argument(format!("tempo_service: {error}"))
-                })?;
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
 
-            let outcome = features::observability::set_project_observability(
-                &self.state.database,
-                lookup,
-                features::observability::SetProjectObservabilityRequest {
-                    namespace,
-                    service_names,
-                    loki_selector,
-                    tempo_service,
-                    enabled: req.enabled,
-                },
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-
-            match outcome {
-                features::observability::SetProjectObservabilityOutcome::Saved {
-                    project_public_id,
-                    project_slug,
-                    observability,
-                    effective_loki_selector,
-                } => Ok(crate::proto::SetObservabilityResponse {
-                    observability: Some(proto_observability(
+                match outcome {
+                    features::observability::SetProjectObservabilityOutcome::Saved {
                         project_public_id,
-                        &project_slug,
-                        &observability,
+                        project_slug,
+                        observability,
                         effective_loki_selector,
-                    )),
-                }),
-                features::observability::SetProjectObservabilityOutcome::ProjectNotFound => {
-                    Err(tonic::Status::not_found("project not found"))
-                },
-            }
-        })
+                    } => Ok(crate::proto::SetObservabilityResponse {
+                        observability: Some(proto_observability(
+                            project_public_id,
+                            &project_slug,
+                            &observability,
+                            effective_loki_selector,
+                        )),
+                    }),
+                    features::observability::SetProjectObservabilityOutcome::ProjectNotFound => {
+                        Err(tonic::Status::not_found("project not found"))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -417,107 +406,114 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             "severity": req.severity.as_str_name(),
             "enabled": req.enabled,
         });
-        self.run_admin_write(&metadata, "UpsertProbe", &audit_body, || async {
-            let lookup = match req.lookup {
-                crate::grpc::whole::public::upsert_probe_request::Lookup::ProjectPublicId(raw) => {
-                    features::observability::ProjectLookup::PublicId(
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Observability, "UpsertProbe"),
+            &audit_body,
+            || async {
+                let lookup = match req.lookup {
+                    crate::grpc::whole::public::upsert_probe_request::Lookup::ProjectPublicId(
+                        raw,
+                    ) => features::observability::ProjectLookup::PublicId(
                         crate::grpc::domain::parse_uuid("project_public_id", &raw)?,
-                    )
-                },
-                crate::grpc::whole::public::upsert_probe_request::Lookup::ProjectSlug(raw) => {
-                    features::observability::ProjectLookup::Slug(
-                        raw.parse::<database::types::ProjectSlug>().map_err(|error| {
-                            tonic::Status::invalid_argument(format!("project_slug: {error}"))
-                        })?,
-                    )
-                },
-            };
-            let probe_public_id = req
-                .probe_public_id
-                .as_deref()
-                .map(|raw| crate::grpc::domain::parse_uuid("probe_public_id", raw.trim()))
-                .transpose()?;
-            let name = req
-                .name
-                .trim()
-                .parse::<database::types::sentinel::SentinelProbeName>()
-                .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
-            let kind = parse_probe_kind(req.kind)?;
-            let feed = features::observability::FeedChoice::PublicId(
-                crate::grpc::domain::parse_uuid("feed_public_id", req.feed_public_id.trim())?,
-            );
-            let query =
-                database::types::observability::ObservabilityProbeQuery::parse_trimmed(&req.query)
-                    .map_err(|error| tonic::Status::invalid_argument(format!("query: {error}")))?;
-            let threshold = parse_threshold(req.threshold)?;
-            let window_seconds = parse_window_seconds(req.window_seconds)?;
-            let severity = parse_severity(req.severity)?;
-            let outcome = features::observability::upsert_project_probe(
-                &self.state.database,
-                lookup,
-                features::observability::UpsertProjectProbeRequest {
-                    probe_public_id,
-                    name,
-                    feed,
-                    draft: features::observability::ProbeDraft {
-                        kind,
-                        query,
-                        threshold,
-                        window_seconds,
-                        severity,
+                    ),
+                    crate::grpc::whole::public::upsert_probe_request::Lookup::ProjectSlug(raw) => {
+                        features::observability::ProjectLookup::Slug(
+                            raw.parse::<database::types::ProjectSlug>().map_err(|error| {
+                                tonic::Status::invalid_argument(format!("project_slug: {error}"))
+                            })?,
+                        )
                     },
-                    enabled: req.enabled,
-                },
-            )
-            .await
-            .map_err(|error| {
-                if database::queries::observability::is_probe_name_conflict(&error) {
-                    tonic::Status::already_exists("a probe with that name already exists")
-                } else if database::queries::observability::is_probe_limit_exceeded(&error) {
-                    tonic::Status::resource_exhausted(format!(
-                        "project reached maximum of {} observability probes",
-                        database::types::observability::PROJECT_PROBES_MAX
-                    ))
-                } else {
-                    crate::grpc::database_status(&error)
-                }
-            })?;
-
-            match outcome {
-                features::observability::UpsertProjectProbeOutcome::Saved {
-                    project_public_id,
-                    probe,
-                    created,
-                    ..
-                } => Ok(crate::proto::UpsertProbeResponse {
-                    probe: Some(proto_probe(project_public_id, &probe)),
-                    created,
-                }),
-                features::observability::UpsertProjectProbeOutcome::ProjectNotFound => {
-                    Err(tonic::Status::not_found("project not found"))
-                },
-                features::observability::UpsertProjectProbeOutcome::ProbeNotFound => {
-                    Err(tonic::Status::not_found("probe not found"))
-                },
-                features::observability::UpsertProjectProbeOutcome::NameConflict => {
-                    Err(tonic::Status::already_exists("a probe with that name already exists"))
-                },
-                features::observability::UpsertProjectProbeOutcome::UnusableFeed(unusable) => {
-                    Err(match unusable {
-                        features::observability::UnusableFeed::NotFound => {
-                            tonic::Status::not_found(unusable.to_string())
+                };
+                let probe_public_id = req
+                    .probe_public_id
+                    .as_deref()
+                    .map(|raw| crate::grpc::domain::parse_uuid("probe_public_id", raw.trim()))
+                    .transpose()?;
+                let name = req
+                    .name
+                    .trim()
+                    .parse::<database::types::sentinel::SentinelProbeName>()
+                    .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+                let kind = parse_probe_kind(req.kind)?;
+                let feed = features::observability::FeedChoice::PublicId(
+                    crate::grpc::domain::parse_uuid("feed_public_id", req.feed_public_id.trim())?,
+                );
+                let query = database::types::observability::ObservabilityProbeQuery::parse_trimmed(
+                    &req.query,
+                )
+                .map_err(|error| tonic::Status::invalid_argument(format!("query: {error}")))?;
+                let threshold = parse_threshold(req.threshold)?;
+                let window_seconds = parse_window_seconds(req.window_seconds)?;
+                let severity = parse_severity(req.severity)?;
+                let outcome = features::observability::upsert_project_probe(
+                    &self.state.database,
+                    lookup,
+                    features::observability::UpsertProjectProbeRequest {
+                        probe_public_id,
+                        name,
+                        feed,
+                        draft: features::observability::ProbeDraft {
+                            kind,
+                            query,
+                            threshold,
+                            window_seconds,
+                            severity,
                         },
-                        _ => tonic::Status::invalid_argument(unusable.to_string()),
-                    })
-                },
-                features::observability::UpsertProjectProbeOutcome::TooManyProbes => {
-                    Err(tonic::Status::resource_exhausted(format!(
-                        "project reached maximum of {} observability probes",
-                        database::types::observability::PROJECT_PROBES_MAX
-                    )))
-                },
-            }
-        })
+                        enabled: req.enabled,
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    if database::queries::observability::is_probe_name_conflict(&error) {
+                        tonic::Status::already_exists("a probe with that name already exists")
+                    } else if database::queries::observability::is_probe_limit_exceeded(&error) {
+                        tonic::Status::resource_exhausted(format!(
+                            "project reached maximum of {} observability probes",
+                            database::types::observability::PROJECT_PROBES_MAX
+                        ))
+                    } else {
+                        crate::grpc::database_status(&error)
+                    }
+                })?;
+
+                match outcome {
+                    features::observability::UpsertProjectProbeOutcome::Saved {
+                        project_public_id,
+                        probe,
+                        created,
+                        ..
+                    } => Ok(crate::proto::UpsertProbeResponse {
+                        probe: Some(proto_probe(project_public_id, &probe)),
+                        created,
+                    }),
+                    features::observability::UpsertProjectProbeOutcome::ProjectNotFound => {
+                        Err(tonic::Status::not_found("project not found"))
+                    },
+                    features::observability::UpsertProjectProbeOutcome::ProbeNotFound => {
+                        Err(tonic::Status::not_found("probe not found"))
+                    },
+                    features::observability::UpsertProjectProbeOutcome::NameConflict => {
+                        Err(tonic::Status::already_exists("a probe with that name already exists"))
+                    },
+                    features::observability::UpsertProjectProbeOutcome::UnusableFeed(unusable) => {
+                        Err(match unusable {
+                            features::observability::UnusableFeed::NotFound => {
+                                tonic::Status::not_found(unusable.to_string())
+                            },
+                            _ => tonic::Status::invalid_argument(unusable.to_string()),
+                        })
+                    },
+                    features::observability::UpsertProjectProbeOutcome::TooManyProbes => {
+                        Err(tonic::Status::resource_exhausted(format!(
+                            "project reached maximum of {} observability probes",
+                            database::types::observability::PROJECT_PROBES_MAX
+                        )))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -534,28 +530,34 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             "probe_public_id": req.probe_public_id,
             "enabled": enabled,
         });
-        self.run_admin_write(&metadata, "SetProbeEnabled", &audit_body, || async {
-            let public_id =
-                crate::grpc::domain::parse_uuid("probe_public_id", &req.probe_public_id)?;
-            let outcome = features::observability::set_project_probe_enabled(
-                &self.state.database,
-                public_id,
-                enabled,
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::observability::SetProjectProbeEnabledOutcome::Updated {
-                    project_public_id,
-                    probe,
-                } => Ok(crate::proto::SetProbeEnabledResponse {
-                    probe: Some(proto_probe(project_public_id, &probe)),
-                }),
-                features::observability::SetProjectProbeEnabledOutcome::NotFound => {
-                    Err(tonic::Status::not_found("probe not found"))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Observability, "SetProbeEnabled"),
+            &audit_body,
+            || async {
+                let public_id =
+                    crate::grpc::domain::parse_uuid("probe_public_id", &req.probe_public_id)?;
+                let outcome = features::observability::set_project_probe_enabled(
+                    &self.state.database,
+                    public_id,
+                    enabled,
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::observability::SetProjectProbeEnabledOutcome::Updated {
+                        project_public_id,
+                        probe,
+                    } => Ok(crate::proto::SetProbeEnabledResponse {
+                        probe: Some(proto_probe(project_public_id, &probe)),
+                    }),
+                    features::observability::SetProjectProbeEnabledOutcome::NotFound => {
+                        Err(tonic::Status::not_found("probe not found"))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -567,27 +569,33 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
         let audit_body = serde_json::json!({
             "probe_public_id": req.probe_public_id,
         });
-        self.run_admin_write(&metadata, "DeleteProbe", &audit_body, || async {
-            let public_id =
-                crate::grpc::domain::parse_uuid("probe_public_id", &req.probe_public_id)?;
-            let outcome = features::observability::delete_project_probe_by_public_id(
-                &self.state.database,
-                public_id,
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::observability::DeleteProbeByIdOutcome::Deleted {
-                    project_public_id,
-                    probe,
-                } => Ok(crate::proto::DeleteProbeResponse {
-                    probe: Some(proto_probe(project_public_id, &probe)),
-                }),
-                features::observability::DeleteProbeByIdOutcome::NotFound => {
-                    Err(tonic::Status::not_found("probe not found"))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Observability, "DeleteProbe"),
+            &audit_body,
+            || async {
+                let public_id =
+                    crate::grpc::domain::parse_uuid("probe_public_id", &req.probe_public_id)?;
+                let outcome = features::observability::delete_project_probe_by_public_id(
+                    &self.state.database,
+                    public_id,
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::observability::DeleteProbeByIdOutcome::Deleted {
+                        project_public_id,
+                        probe,
+                    } => Ok(crate::proto::DeleteProbeResponse {
+                        probe: Some(proto_probe(project_public_id, &probe)),
+                    }),
+                    features::observability::DeleteProbeByIdOutcome::NotFound => {
+                        Err(tonic::Status::not_found("probe not found"))
+                    },
+                }
+            },
+        )
         .await
     }
 }

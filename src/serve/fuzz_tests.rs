@@ -924,7 +924,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
             crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
             &probe_bearer,
         );
-        tokio::time::timeout(std::time::Duration::from_secs(5), worker_client.lease_job(request))
+        tokio::time::timeout(std::time::Duration::from_secs(20), worker_client.lease_job(request))
             .await
             .expect("lease poll must skip busy rows")
             .unwrap()

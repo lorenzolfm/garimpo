@@ -629,36 +629,6 @@ fn parse_ask(
     }
 }
 
-impl ProjectAnalysis {
-    async fn authorize(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-    ) -> Result<(), tonic::Status> {
-        let token = crate::grpc::audited::bearer_token(metadata)
-            .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
-        crate::grpc::admin::full_session(&self.state.database, &token).await?;
-        Ok(())
-    }
-
-    async fn write<R, F, Fut>(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-        rpc_name: &'static str,
-        audit_body: &serde_json::Value,
-        action: F,
-    ) -> Result<tonic::Response<R>, tonic::Status>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
-    {
-        let method = crate::grpc::audited::method(
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            rpc_name,
-        );
-        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
-    }
-}
-
 #[tonic::async_trait]
 impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
     const LIST_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -676,7 +646,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         request: tonic::Request<crate::grpc::whole::public::ProjectAnalysisServiceListRequest>,
     ) -> Result<tonic::Response<crate::proto::ProjectAnalysisServiceListResponse>, tonic::Status>
     {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let req = request.into_inner();
         let lookup = parse_project(&req.project_public_id)?;
         let limit =
@@ -737,26 +707,34 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "project_public_id": req.project_public_id,
             "enabled": req.enabled,
         });
-        self.write(&metadata, "SetAnalysisEnabled", &audit_body, || async {
-            let lookup = parse_project(&req.project_public_id)?;
-            let outcome =
-                features::analyses::set_enabled(&self.state.database, lookup, req.enabled)
-                    .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::analyses::SetEnabledOutcome::Enabled => {
-                    Ok(crate::proto::SetAnalysisEnabledResponse { enabled: true, cancelled: 0 })
-                },
-                features::analyses::SetEnabledOutcome::Disabled { cancelled } => {
-                    Ok(crate::proto::SetAnalysisEnabledResponse {
-                        enabled: false,
-                        cancelled: u32::try_from(cancelled).unwrap_or(u32::MAX),
-                    })
-                },
-                features::analyses::SetEnabledOutcome::ProjectNotFound => Err(project_not_found()),
-                features::analyses::SetEnabledOutcome::NoMapping => Err(no_mapping()),
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(ProjectAnalysis, "SetAnalysisEnabled"),
+            &audit_body,
+            || async {
+                let lookup = parse_project(&req.project_public_id)?;
+                let outcome =
+                    features::analyses::set_enabled(&self.state.database, lookup, req.enabled)
+                        .await
+                        .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::analyses::SetEnabledOutcome::Enabled => {
+                        Ok(crate::proto::SetAnalysisEnabledResponse { enabled: true, cancelled: 0 })
+                    },
+                    features::analyses::SetEnabledOutcome::Disabled { cancelled } => {
+                        Ok(crate::proto::SetAnalysisEnabledResponse {
+                            enabled: false,
+                            cancelled: u32::try_from(cancelled).unwrap_or(u32::MAX),
+                        })
+                    },
+                    features::analyses::SetEnabledOutcome::ProjectNotFound => {
+                        Err(project_not_found())
+                    },
+                    features::analyses::SetEnabledOutcome::NoMapping => Err(no_mapping()),
+                }
+            },
+        )
         .await
     }
 
@@ -770,39 +748,47 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "kind": req.kind.as_str_name(),
             "finding_fingerprint": req.finding_fingerprint,
         });
-        self.write(&metadata, "RequestAnalysis", &audit_body, || async {
-            let lookup = parse_project(&req.project_public_id)?;
-            let ask = parse_ask(req.kind, req.finding_fingerprint)?;
-            let outcome = features::analyses::request(&self.state.database, lookup, ask)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            let answer = |analysis: &database::queries::analyses::Analysis, already_open| {
-                Ok(crate::proto::RequestAnalysisResponse {
-                    analysis_public_id: analysis.public_id.to_string(),
-                    already_open,
-                })
-            };
-            match outcome {
-                features::analyses::RequestOutcome::Queued(analysis) => answer(&analysis, false),
-                features::analyses::RequestOutcome::AlreadyOpen(analysis) => {
-                    answer(&analysis, true)
-                },
-                features::analyses::RequestOutcome::ProjectNotFound => Err(project_not_found()),
-                features::analyses::RequestOutcome::ProjectDisabled => {
-                    Err(tonic::Status::failed_precondition("project is disabled"))
-                },
-                features::analyses::RequestOutcome::FindingNotFound => {
-                    Err(tonic::Status::not_found("the project has no such finding"))
-                },
-                features::analyses::RequestOutcome::NotEnabled => {
-                    Err(tonic::Status::failed_precondition("analysis is off for this project"))
-                },
-                features::analyses::RequestOutcome::NoMapping => Err(no_mapping()),
-                features::analyses::RequestOutcome::BudgetSpent(spent) => {
-                    Err(tonic::Status::resource_exhausted(budget_message(spent)))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(ProjectAnalysis, "RequestAnalysis"),
+            &audit_body,
+            || async {
+                let lookup = parse_project(&req.project_public_id)?;
+                let ask = parse_ask(req.kind, req.finding_fingerprint)?;
+                let outcome = features::analyses::request(&self.state.database, lookup, ask)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                let answer = |analysis: &database::queries::analyses::Analysis, already_open| {
+                    Ok(crate::proto::RequestAnalysisResponse {
+                        analysis_public_id: analysis.public_id.to_string(),
+                        already_open,
+                    })
+                };
+                match outcome {
+                    features::analyses::RequestOutcome::Queued(analysis) => {
+                        answer(&analysis, false)
+                    },
+                    features::analyses::RequestOutcome::AlreadyOpen(analysis) => {
+                        answer(&analysis, true)
+                    },
+                    features::analyses::RequestOutcome::ProjectNotFound => Err(project_not_found()),
+                    features::analyses::RequestOutcome::ProjectDisabled => {
+                        Err(tonic::Status::failed_precondition("project is disabled"))
+                    },
+                    features::analyses::RequestOutcome::FindingNotFound => {
+                        Err(tonic::Status::not_found("the project has no such finding"))
+                    },
+                    features::analyses::RequestOutcome::NotEnabled => {
+                        Err(tonic::Status::failed_precondition("analysis is off for this project"))
+                    },
+                    features::analyses::RequestOutcome::NoMapping => Err(no_mapping()),
+                    features::analyses::RequestOutcome::BudgetSpent(spent) => {
+                        Err(tonic::Status::resource_exhausted(budget_message(spent)))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -817,24 +803,33 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "threshold": crate::grpc::observability::threshold_audit(req.threshold.as_ref()),
             "window_seconds": req.window_seconds,
         });
-        self.write(&metadata, "TryProbe", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
-            let edited =
-                crate::grpc::reviews::parse_edited(&req.query, req.threshold, req.window_seconds)?;
-            let Some(reader) = self.state.signal_reader.as_deref() else {
-                return Err(tonic::Status::unavailable("this server reads no signals"));
-            };
-            let garimpo = features::signals::Garimpo {
-                pool: &self.state.database,
-                cipher: &self.state.cipher,
-                reader,
-            };
-            let outcome = features::analyses::review::try_probe(garimpo, id, edited)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            crate::grpc::reviews::tried(outcome)
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(ProjectAnalysis, "TryProbe"),
+            &audit_body,
+            || async {
+                let id =
+                    crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
+                let edited = crate::grpc::reviews::parse_edited(
+                    &req.query,
+                    req.threshold,
+                    req.window_seconds,
+                )?;
+                let Some(reader) = self.state.signal_reader.as_deref() else {
+                    return Err(tonic::Status::unavailable("this server reads no signals"));
+                };
+                let garimpo = features::signals::Garimpo {
+                    pool: &self.state.database,
+                    cipher: &self.state.cipher,
+                    reader,
+                };
+                let outcome = features::analyses::review::try_probe(garimpo, id, edited)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                crate::grpc::reviews::tried(outcome)
+            },
+        )
         .await
     }
 
@@ -851,25 +846,34 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "window_seconds": req.window_seconds,
             "severity": req.severity.as_str_name(),
         });
-        self.write(&metadata, "AcceptProbe", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
-            let name: database::types::sentinel::SentinelProbeName =
-                req.name.trim().parse().map_err(|error| invalid("name", error))?;
-            let severity = crate::grpc::observability::parse_severity(req.severity)?;
-            let edited =
-                crate::grpc::reviews::parse_edited(&req.query, req.threshold, req.window_seconds)?;
-            let outcome = features::analyses::review::accept_probe(
-                &self.state.database,
-                id,
-                name,
-                severity,
-                edited,
-            )
-            .await
-            .map_err(|error| crate::grpc::reviews::accept_error(&error))?;
-            crate::grpc::reviews::accepted(outcome)
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(ProjectAnalysis, "AcceptProbe"),
+            &audit_body,
+            || async {
+                let id =
+                    crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
+                let name: database::types::sentinel::SentinelProbeName =
+                    req.name.trim().parse().map_err(|error| invalid("name", error))?;
+                let severity = crate::grpc::observability::parse_severity(req.severity)?;
+                let edited = crate::grpc::reviews::parse_edited(
+                    &req.query,
+                    req.threshold,
+                    req.window_seconds,
+                )?;
+                let outcome = features::analyses::review::accept_probe(
+                    &self.state.database,
+                    id,
+                    name,
+                    severity,
+                    edited,
+                )
+                .await
+                .map_err(|error| crate::grpc::reviews::accept_error(&error))?;
+                crate::grpc::reviews::accepted(outcome)
+            },
+        )
         .await
     }
 
@@ -882,16 +886,22 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "proposal_public_id": req.proposal_public_id,
             "reason": req.reason,
         });
-        self.write(&metadata, "RejectProbe", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
-            let reason = crate::grpc::reviews::prose("reason", &req.reason)?;
-            let outcome =
-                features::analyses::review::reject_probe(&self.state.database, id, reason)
-                    .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
-            crate::grpc::reviews::rejected(outcome)
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(ProjectAnalysis, "RejectProbe"),
+            &audit_body,
+            || async {
+                let id =
+                    crate::grpc::domain::parse_uuid("proposal_public_id", &req.proposal_public_id)?;
+                let reason = crate::grpc::reviews::prose("reason", &req.reason)?;
+                let outcome =
+                    features::analyses::review::reject_probe(&self.state.database, id, reason)
+                        .await
+                        .map_err(|error| crate::grpc::database_status(&error))?;
+                crate::grpc::reviews::rejected(outcome)
+            },
+        )
         .await
     }
 
@@ -899,7 +909,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetAnalystInsightRequest>,
     ) -> Result<tonic::Response<crate::proto::GetAnalystInsightResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let id = request.into_inner().insight_public_id;
         let id = crate::grpc::domain::parse_uuid("insight_public_id", &id)?;
         let outcome = features::analyses::review::insight(&self.state.database, id)
@@ -940,22 +950,34 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "issue_title": req.issue_title,
             "issue_body": req.issue_body,
         });
-        self.write(&metadata, "FileAnalystInsight", &audit_body, || async {
-            let id = crate::grpc::domain::parse_uuid("insight_public_id", &req.insight_public_id)?;
-            let option = req
-                .option
-                .map(usize::try_from)
-                .transpose()
-                .map_err(|error| invalid("option", error))?;
-            let draft = features::loops::brief::Draft::parse(&req.issue_title, &req.issue_body)
-                .map_err(|error| invalid("issue", error))?;
-            let opener = self.state.issue_opener.as_deref();
-            let outcome =
-                features::analyses::review::file(&self.state.database, opener, id, option, &draft)
-                    .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
-            crate::grpc::reviews::filed(outcome)
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(ProjectAnalysis, "FileAnalystInsight"),
+            &audit_body,
+            || async {
+                let id =
+                    crate::grpc::domain::parse_uuid("insight_public_id", &req.insight_public_id)?;
+                let option = req
+                    .option
+                    .map(usize::try_from)
+                    .transpose()
+                    .map_err(|error| invalid("option", error))?;
+                let draft = features::loops::brief::Draft::parse(&req.issue_title, &req.issue_body)
+                    .map_err(|error| invalid("issue", error))?;
+                let opener = self.state.issue_opener.as_deref();
+                let outcome = features::analyses::review::file(
+                    &self.state.database,
+                    opener,
+                    id,
+                    option,
+                    &draft,
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                crate::grpc::reviews::filed(outcome)
+            },
+        )
         .await
     }
 
@@ -969,16 +991,23 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "dismissal": req.dismissal.as_str_name(),
             "note": req.note,
         });
-        self.write(&metadata, "DismissAnalystInsight", &audit_body, || async {
-            let id = crate::grpc::domain::parse_uuid("insight_public_id", &req.insight_public_id)?;
-            let (dismissal, note) =
-                crate::grpc::reviews::parse_dismiss(req.dismissal, req.note.as_deref())?;
-            let outcome =
-                features::analyses::review::dismiss(&self.state.database, id, dismissal, note)
-                    .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
-            crate::grpc::reviews::dismissed(outcome)
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(ProjectAnalysis, "DismissAnalystInsight"),
+            &audit_body,
+            || async {
+                let id =
+                    crate::grpc::domain::parse_uuid("insight_public_id", &req.insight_public_id)?;
+                let (dismissal, note) =
+                    crate::grpc::reviews::parse_dismiss(req.dismissal, req.note.as_deref())?;
+                let outcome =
+                    features::analyses::review::dismiss(&self.state.database, id, dismissal, note)
+                        .await
+                        .map_err(|error| crate::grpc::database_status(&error))?;
+                crate::grpc::reviews::dismissed(outcome)
+            },
+        )
         .await
     }
 }
