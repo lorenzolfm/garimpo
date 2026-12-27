@@ -64,7 +64,41 @@ async fn load(pool: &database::Pool) -> Result<Everything, database::Error> {
     ])
 }
 
-async fn load_act_now(pool: &database::Pool) -> Result<Everything, database::Error> {
+struct ActNowCandidates {
+    items: Vec<item::Item>,
+    missing: Vec<item::Kind>,
+}
+
+fn put_together_act_now(
+    loaded: [(item::Kind, Result<sources::ActNowLoaded, database::Error>); 3],
+) -> Result<ActNowCandidates, database::Error> {
+    let mut items = Vec::new();
+    let mut missing = Vec::new();
+    let mut loaded_any = false;
+    let mut failure = None;
+    for (kind, outcome) in loaded {
+        match outcome {
+            Ok(loaded) => {
+                items.extend(loaded.items);
+                loaded_any = true;
+            },
+            Err(error) => {
+                tracing::error!(?kind, %error, "the inbox could not load one of its sources");
+                missing.push(kind);
+                failure = Some(error);
+            },
+        }
+    }
+    if loaded_any {
+        Ok(ActNowCandidates { items, missing })
+    } else if let Some(error) = failure {
+        Err(error)
+    } else {
+        unreachable!("each source either loads or fails")
+    }
+}
+
+async fn load_act_now(pool: &database::Pool) -> Result<ActNowCandidates, database::Error> {
     let findings =
         pool.read(async move |connection| sources::findings_for_act_now(connection).await);
     let insights =
@@ -72,13 +106,13 @@ async fn load_act_now(pool: &database::Pool) -> Result<Everything, database::Err
     let suggestions =
         pool.read(async move |connection| sources::suggestions_for_act_now(connection).await);
     let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
-    let mut everything = put_together([
+    let mut candidates = put_together_act_now([
         (item::Kind::Finding, findings),
         (item::Kind::Insight, insights),
         (item::Kind::Suggestion, suggestions),
     ])?;
-    if !everything.missing.contains(&item::Kind::Finding) {
-        let present: std::collections::BTreeSet<_> = everything
+    if !candidates.missing.contains(&item::Kind::Finding) {
+        let present: std::collections::BTreeSet<_> = candidates
             .items
             .iter()
             .filter_map(|item| match &item.id {
@@ -86,9 +120,10 @@ async fn load_act_now(pool: &database::Pool) -> Result<Everything, database::Err
                 item::ItemId::Insight(_) | item::ItemId::Suggestion(_) => None,
             })
             .collect();
-        let missing_copies: Vec<_> = everything
+        let missing_copies: Vec<_> = candidates
             .items
             .iter()
+            .filter(|item| item.state.tray() != item::Tray::Done)
             .filter_map(|item| item.repeats.as_ref())
             .filter(|fingerprint| !present.contains(*fingerprint))
             .cloned()
@@ -103,19 +138,19 @@ async fn load_act_now(pool: &database::Pool) -> Result<Everything, database::Err
                 })
                 .await
             {
-                Ok(extra) => everything.items.extend(extra),
+                Ok(extra) => candidates.items.extend(extra),
                 Err(error) => {
                     tracing::error!(
                         kind = ?item::Kind::Finding,
                         %error,
                         "the inbox could not load findings referenced by active insight copies"
                     );
-                    everything.missing.push(item::Kind::Finding);
+                    candidates.missing.push(item::Kind::Finding);
                 },
             }
         }
     }
-    Ok(everything)
+    Ok(candidates)
 }
 
 struct Around {

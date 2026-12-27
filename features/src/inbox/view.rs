@@ -282,6 +282,7 @@ fn problems(items: Vec<crate::inbox::item::Item>) -> Vec<Problem> {
 }
 
 fn cluster_tray(tray: crate::inbox::item::Tray, problems: Vec<Problem>) -> Vec<Row> {
+    assert!(problems.iter().all(|problem| problem.head().state.tray() == tray));
     let mut signals = Vec::new();
     for (index, problem) in problems.iter().enumerate() {
         let can_join = tray != crate::inbox::item::Tray::Done

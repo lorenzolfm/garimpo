@@ -379,6 +379,8 @@ pub async fn list_for_act_now(
     states: &[crate::types::loops::SuggestionState],
     watched: &[crate::types::SuggestionId],
 ) -> Result<crate::Page<Suggestion>, crate::Error> {
+    assert_ne!(states, []);
+    assert!(watched.len() <= usize::from(crate::queries::inbox::TRACKED_MAX.get()));
     let query = crate::schema::suggestions::table
         .order((
             crate::schema::suggestions::state_changed_at.desc(),

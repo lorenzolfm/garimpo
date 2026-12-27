@@ -880,28 +880,33 @@ fn count_act_now_matches_full_view_across_trays_and_clusters() {
     );
 }
 
-async fn seed_shop_and_loop(pool: &database::Pool, client: &tokio_postgres::Client) {
-    let project = database::queries::ci_projects::UpsertProjectInput {
-        slug: "shop".try_into().unwrap(),
-        github_owner: "acme".try_into().unwrap(),
-        github_repo: "shop".try_into().unwrap(),
-        github_repo_id: 42.try_into().unwrap(),
-        installation_id: 7.try_into().unwrap(),
-        create_only: false,
-        default_branch: None,
-        visibility: database::types::ProjectVisibility::Private,
-        mode: None,
-        trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
-        default_labels: database::types::ci::Labels::empty(),
-        config_override_toml: None,
-        cache_name: None,
-        enabled: true,
-    };
-    let _: database::queries::ci_projects::UpsertProjectOutcome =
-        crate::ci_projects::upsert_project(pool, &project).await.unwrap();
-    client
-        .batch_execute(
-            "INSERT INTO loops (public_id, project_id, name, objective, cadence, reads_runs,
+#[cfg(test)]
+mod database_tests {
+    async fn seed_shop_and_loop(pool: &database::Pool, client: &tokio_postgres::Client) {
+        let project = database::queries::ci_projects::UpsertProjectInput {
+            slug: "shop".try_into().unwrap(),
+            github_owner: "acme".try_into().unwrap(),
+            github_repo: "shop".try_into().unwrap(),
+            github_repo_id: 42.try_into().unwrap(),
+            installation_id: 7.try_into().unwrap(),
+            create_only: false,
+            default_branch: None,
+            visibility: database::types::ProjectVisibility::Private,
+            mode: None,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            cache_name: None,
+            enabled: true,
+        };
+        let outcome = crate::ci_projects::upsert_project(pool, &project).await.unwrap();
+        assert!(matches!(
+            outcome,
+            database::queries::ci_projects::UpsertProjectOutcome::Upserted(_)
+        ));
+        client
+            .batch_execute(
+                "INSERT INTO loops (public_id, project_id, name, objective, cadence, reads_runs,
                  reads_job_logs, reads_tests, reads_signals, reads_insights, runs_per_week_max,
                  tokens_per_week_max, tour_json, created_at, updated_at)
              SELECT '0198b2f0-0000-7000-8000-000000000001'::uuid, id, 'Reliability',
@@ -913,39 +918,39 @@ async fn seed_shop_and_loop(pool: &database::Pool, client: &tokio_postgres::Clie
              SELECT '0198b2f0-0000-7000-8000-000000000002'::uuid, project_id, 'suggest', 'cadence',
                  id, 'queued', 0, 0, 0, now(), '[]'
                FROM loops WHERE name = 'Reliability';",
-        )
-        .await
-        .unwrap();
-}
+            )
+            .await
+            .unwrap();
+    }
 
-#[tokio::test]
-async fn count_act_now_matches_full_inbox_load_on_database() {
-    let test_database = database::testing::test_database().await;
-    let connections = std::num::NonZeroU16::new(4).unwrap();
-    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-    let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
-    let (client, connection) =
-        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    seed_shop_and_loop(&pool, &client).await;
+    #[tokio::test]
+    async fn count_act_now_matches_full_inbox_load_on_database() {
+        let test_database = database::testing::test_database().await;
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        seed_shop_and_loop(&pool, &client).await;
 
-    let restarts_json = concat!(
-        r#"{"kind":"metric","datasource_uid":"mimir","query":"restarts","#,
-        r#""value":3.0,"comparison":">","threshold":1.0,"labels":[]}"#,
-    );
-    let critical_restarts_json = concat!(
-        r#"{"kind":"metric","datasource_uid":"mimir","query":"restarts","#,
-        r#""value":6.0,"comparison":">","threshold":1.0,"labels":[]}"#,
-    );
-    let err_json = concat!(
-        r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
-        r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
-    );
-    let watch_plan = r#"{"checks":[]}"#;
+        let restarts_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"restarts","#,
+            r#""value":3.0,"comparison":">","threshold":1.0,"labels":[]}"#,
+        );
+        let critical_restarts_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"restarts","#,
+            r#""value":6.0,"comparison":">","threshold":1.0,"labels":[]}"#,
+        );
+        let err_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
+            r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
+        );
+        let watch_plan = r#"{"checks":[]}"#;
 
-    client
-        .batch_execute(&format!(
-            "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
                  state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at,
                  mute_reason, evidence_json, first_seen, last_seen, absent_sweeps, updated_at,
                  snoozed_until, active_since, stopped, came_back_at)
@@ -1097,43 +1102,43 @@ async fn count_act_now_matches_full_inbox_load_on_database() {
                  now() - interval '2 hours', 'judged', now(), 1, 'worse', 'Worse.',
                  now() - interval '10 minutes'
                FROM suggestions WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;"
-        ))
-        .await
-        .unwrap();
+            ))
+            .await
+            .unwrap();
 
-    let full = crate::inbox::load(&pool).await.unwrap();
-    let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
-        &crate::inbox::view::rows(full.items),
-    ));
-    let actual = crate::inbox::count_act_now(&pool).await.unwrap();
-    assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
-    assert_eq!(actual.problems, 10);
-}
+        let full = crate::inbox::load(&pool).await.unwrap();
+        let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
+            &crate::inbox::view::rows(full.items),
+        ));
+        let actual = crate::inbox::count_act_now(&pool).await.unwrap();
+        assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
+        assert_eq!(actual.problems, 10);
+    }
 
-#[tokio::test]
-async fn count_act_now_skips_finished_scans_projects_and_closing_prs() {
-    let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build();
-    let meters =
-        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-    opentelemetry::global::set_meter_provider(meters.clone());
+    #[tokio::test]
+    async fn count_act_now_skips_finished_scans_projects_and_closing_prs() {
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
 
-    let test_database = database::testing::test_database().await;
-    let connections = std::num::NonZeroU16::new(4).unwrap();
-    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-    let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
-    let (client, connection) =
-        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    seed_shop_and_loop(&pool, &client).await;
+        let test_database = database::testing::test_database().await;
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        seed_shop_and_loop(&pool, &client).await;
 
-    let err_json = concat!(
-        r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
-        r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
-    );
-    client
-        .batch_execute(&format!(
-            "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+        let err_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
+            r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
+        );
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
                  state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at,
                  evidence_json, first_seen, last_seen, absent_sweeps, updated_at, active_since,
                  stopped, came_back_at)
@@ -1182,61 +1187,61 @@ async fn count_act_now_skips_finished_scans_projects_and_closing_prs() {
              INSERT INTO issue_pull_requests (project_id, issue_number, number, state,
                  first_seen_at, changed_at)
              SELECT id, 1, 9001, 'open', now(), now() FROM projects WHERE slug = 'shop';"
-        ))
-        .await
-        .unwrap();
+            ))
+            .await
+            .unwrap();
 
-    let count_selects = || -> u64 {
-        meters.force_flush().unwrap();
-        let exported = metrics.get_finished_metrics().unwrap();
-        let last = exported.last().unwrap();
-        last.scope_metrics()
-            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
-            .filter(|metric| metric.name() == "db.client.operation.duration")
-            .flat_map(|metric| {
-                let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
-                    opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
-                ) = metric.data()
-                else {
-                    panic!("db.client.operation.duration is a histogram");
-                };
-                histogram.data_points().cloned().collect::<Vec<_>>()
-            })
-            .filter(|point| {
-                point.attributes().any(|kv| {
-                    kv.key.as_str() == "db.operation.name" && kv.value.as_str() == "SELECT"
+        let count_selects = || -> u64 {
+            meters.force_flush().unwrap();
+            let exported = metrics.get_finished_metrics().unwrap();
+            let last = exported.last().unwrap();
+            last.scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == "db.client.operation.duration")
+                .flat_map(|metric| {
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                        opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                    ) = metric.data()
+                    else {
+                        panic!("db.client.operation.duration is a histogram");
+                    };
+                    histogram.data_points().cloned().collect::<Vec<_>>()
                 })
-            })
-            .map(|point| point.count())
-            .sum()
-    };
+                .filter(|point| {
+                    point.attributes().any(|kv| {
+                        kv.key.as_str() == "db.operation.name" && kv.value.as_str() == "SELECT"
+                    })
+                })
+                .map(|point| point.count())
+                .sum()
+        };
 
-    let full_before = count_selects();
-    let full = crate::inbox::load(&pool).await.unwrap();
-    let full_queries = count_selects() - full_before;
-    let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
-        &crate::inbox::view::rows(full.items.clone()),
-    ));
-    assert!(full.items.len() > 3_000, "full load reads finished bulk pages");
+        let full_before = count_selects();
+        let full = crate::inbox::load(&pool).await.unwrap();
+        let full_queries = count_selects() - full_before;
+        let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
+            &crate::inbox::view::rows(full.items.clone()),
+        ));
+        assert!(full.items.len() > 3_000, "full load reads finished bulk pages");
 
-    let candidates = crate::inbox::load_act_now(&pool).await.unwrap();
-    assert_eq!(candidates.items.len(), 6, "active-candidate load skips finished bulk pages");
+        let candidates = crate::inbox::load_act_now(&pool).await.unwrap();
+        assert_eq!(candidates.items.len(), 6, "active-candidate load skips finished bulk pages");
 
-    client.batch_execute("SELECT pg_stat_reset();").await.unwrap();
-    let act_now_before = count_selects();
-    let actual = crate::inbox::count_act_now(&pool).await.unwrap();
-    let act_now_queries = count_selects() - act_now_before;
-    assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
-    assert_eq!(actual.problems, 1);
-    assert!(
-        act_now_queries < full_queries,
-        "expected fewer SQL queries ({act_now_queries} < {full_queries})",
-    );
+        client.batch_execute("SELECT pg_stat_reset();").await.unwrap();
+        let act_now_before = count_selects();
+        let actual = crate::inbox::count_act_now(&pool).await.unwrap();
+        let act_now_queries = count_selects() - act_now_before;
+        assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
+        assert_eq!(actual.problems, 1);
+        assert!(
+            act_now_queries < full_queries,
+            "expected fewer SQL queries ({act_now_queries} < {full_queries})",
+        );
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    client.batch_execute("SELECT pg_stat_clear_snapshot();").await.unwrap();
-    for skipped_table in ["projects", "issue_pull_requests", "loops"] {
-        let scans: i64 = client
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        client.batch_execute("SELECT pg_stat_clear_snapshot();").await.unwrap();
+        for skipped_table in ["projects", "issue_pull_requests", "loops"] {
+            let scans: i64 = client
             .query_one(
                 "SELECT (seq_scan + idx_scan)::bigint FROM pg_stat_user_tables WHERE relname = $1",
                 &[&skipped_table],
@@ -1244,6 +1249,90 @@ async fn count_act_now_skips_finished_scans_projects_and_closing_prs() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(scans, 0, "count_act_now must not scan {skipped_table}");
+            assert_eq!(scans, 0, "count_act_now must not scan {skipped_table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn load_act_now_skips_stale_comebacks_and_done_copy_targets() {
+        let test_database = database::testing::test_database().await;
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        seed_shop_and_loop(&pool, &client).await;
+
+        let err_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
+            r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
+        );
+        let watch_plan = r#"{"checks":[]}"#;
+
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+                 state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at,
+                 mute_reason, evidence_json, first_seen, last_seen, absent_sweeps, updated_at,
+                 snoozed_until, active_since, stopped, came_back_at)
+             VALUES
+             ('0000000000000091', 'errors', 'metric', 'stale-comeback-svc', 'critical',
+              'stale comeback errors', 'closed_completed', 'acme/shop', 191,
+              'https://github.com/acme/shop/issues/191', now() - interval '30 days',
+              now() - interval '25 days', NULL, '{err_json}'::jsonb, now() - interval '30 days',
+              now() - interval '20 days', 0, now(), NULL, now() - interval '20 days', false,
+              ARRAY[]::timestamptz[]),
+             ('0000000000000092', 'errors', 'metric', 'done-copy-muted-svc', 'critical',
+              'muted errors', 'muted', NULL, NULL, NULL, NULL, NULL, 'known noise',
+              '{err_json}'::jsonb, now() - interval '3 days', now() - interval '5 minutes', 0,
+              now(), NULL, now() - interval '2 days', false, ARRAY[]::timestamptz[]);
+
+             UPDATE sentinel_findings
+                SET stopped = true, absent_sweeps = 3,
+                    came_back_at = ARRAY[now() - interval '22 days', now() - interval '20 days']
+              WHERE fingerprint = '0000000000000091';
+
+             INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric,
+                 scope_kind, scope_value, title, action, evidence_json, options_json, confidence,
+                 rank_score, baseline_value, baseline_window_start, baseline_window_end,
+                 baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs,
+                 github_issue_number, state, expiry_reason, created_at, updated_at)
+             SELECT '0198b2f0-0060-7000-8000-000000000001'::uuid, id, 'metrics',
+                 'metrics:sentinel:0000000000000092', 'job_duration_p95', 'check',
+                 'done-copy-muted-svc', 'Fixed copied muted finding', 'Fix it', '{{}}'::jsonb,
+                 '[]'::jsonb, 0.9, 1.0, 10.0, now() - interval '10 days',
+                 now() - interval '1 day', 10, 0.1, 7, 50, 292, 'open', NULL,
+                 now() - interval '2 hours', now() - interval '1 minute'
+               FROM projects WHERE slug = 'shop';
+
+             INSERT INTO fix_watches (public_id, insight_id, plan_json, started_at, state,
+                 next_look_at, round, verdict, verdict_reason, judged_at)
+             SELECT '0198b2f0-0061-7000-8000-000000000001'::uuid, id, '{watch_plan}'::jsonb,
+                 now() - interval '2 hours', 'judged', now(), 1, 'fixed', 'Fixed.',
+                 now() - interval '10 minutes'
+               FROM insights WHERE public_id = '0198b2f0-0060-7000-8000-000000000001'::uuid;"
+            ))
+            .await
+            .unwrap();
+
+        let candidates = crate::inbox::load_act_now(&pool).await.unwrap();
+        let loaded_findings: Vec<_> = candidates
+            .items
+            .iter()
+            .filter(|item| item.id.kind() == crate::inbox::item::Kind::Finding)
+            .collect();
+        assert!(
+            loaded_findings.is_empty(),
+            "stale comeback and Done-copy target findings must not be loaded: {loaded_findings:?}",
+        );
+
+        let full = crate::inbox::load(&pool).await.unwrap();
+        let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
+            &crate::inbox::view::rows(full.items),
+        ));
+        let actual = crate::inbox::count_act_now(&pool).await.unwrap();
+        assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
+        assert_eq!(actual.problems, 0);
     }
 }

@@ -8,7 +8,7 @@ pub const READINGS_PER_STAGE_MAX: usize = 32;
 pub const ROUNDS_MAX: i16 = 20;
 pub const EVENTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(200).unwrap();
 pub const WATCHES_PER_ITEM_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20).unwrap();
-const LATEST_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
+pub(crate) const LATEST_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 const READINGS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(4_000).unwrap();
 
 const _: () = assert!(ROUNDS_MAX == 20 && READINGS_PER_STAGE_MAX * (1 + 20 * 6) <= 4_000);

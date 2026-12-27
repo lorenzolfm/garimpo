@@ -22,6 +22,7 @@ impl Pasts {
         fingerprints: &[Fingerprint],
         checked: crate::fixes::view::Checked,
     ) -> Result<Self, database::Error> {
+        assert_eq!(checked.kind(), database::queries::inbox::Kind::Finding);
         if fingerprints.is_empty() {
             return Ok(Self {
                 completed: std::collections::BTreeMap::new(),

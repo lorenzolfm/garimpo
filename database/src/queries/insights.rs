@@ -1305,17 +1305,31 @@ pub async fn list_insights_filtered(
     Ok(insights)
 }
 
-pub async fn list_for_inbox(
-    connection: &mut crate::ReadConnection<'_>,
-    part: crate::queries::inbox::Part,
-) -> Result<crate::Page<Insight>, crate::Error> {
+fn active_insights_filter() -> Box<
+    dyn diesel::BoxableExpression<
+            crate::schema::insights::table,
+            diesel::pg::Pg,
+            SqlType = diesel::sql_types::Bool,
+        >,
+> {
     let active = [
         crate::types::insights::InsightState::Open,
         crate::types::insights::InsightState::Tracking,
     ];
-    let is_active = crate::schema::insights::state
-        .eq_any(active)
-        .and(crate::schema::insights::resolved_at.is_null());
+    Box::new(
+        crate::schema::insights::state
+            .eq_any(active)
+            .and(crate::schema::insights::resolved_at.is_null()),
+    )
+}
+
+fn shown_insights_filter() -> Box<
+    dyn diesel::BoxableExpression<
+            crate::schema::insights::table,
+            diesel::pg::Pg,
+            SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+        >,
+> {
     let [logs, metrics, traces] = crate::types::insights::FINDING_COPY_PREFIXES;
     let starts_with = |prefix| {
         database_schema::sql_functions::insight_fingerprint_starts_with(
@@ -1324,12 +1338,21 @@ pub async fn list_for_inbox(
         )
     };
     let is_copy = starts_with(logs).or(starts_with(metrics)).or(starts_with(traces));
-    let is_shown = crate::schema::insights::fingerprint
-        .is_null()
-        .or(diesel::dsl::not(is_copy))
-        .or(is_answered());
+    Box::new(
+        crate::schema::insights::fingerprint
+            .is_null()
+            .or(diesel::dsl::not(is_copy))
+            .or(is_answered()),
+    )
+}
+
+pub async fn list_for_inbox(
+    connection: &mut crate::ReadConnection<'_>,
+    part: crate::queries::inbox::Part,
+) -> Result<crate::Page<Insight>, crate::Error> {
+    let is_active = active_insights_filter();
     let query = crate::schema::insights::table
-        .filter(is_shown)
+        .filter(shown_insights_filter())
         .select(InsightRow::as_select())
         .order((crate::schema::insights::updated_at.desc(), crate::schema::insights::id.desc()));
     let rows = match part {
@@ -1347,27 +1370,10 @@ pub async fn list_for_act_now(
     connection: &mut crate::ReadConnection<'_>,
     watched: &[crate::types::InsightId],
 ) -> Result<crate::Page<Insight>, crate::Error> {
-    let active = [
-        crate::types::insights::InsightState::Open,
-        crate::types::insights::InsightState::Tracking,
-    ];
-    let is_active = crate::schema::insights::state
-        .eq_any(active)
-        .and(crate::schema::insights::resolved_at.is_null());
-    let [logs, metrics, traces] = crate::types::insights::FINDING_COPY_PREFIXES;
-    let starts_with = |prefix| {
-        database_schema::sql_functions::insight_fingerprint_starts_with(
-            crate::schema::insights::fingerprint,
-            prefix,
-        )
-    };
-    let is_copy = starts_with(logs).or(starts_with(metrics)).or(starts_with(traces));
-    let is_shown = crate::schema::insights::fingerprint
-        .is_null()
-        .or(diesel::dsl::not(is_copy))
-        .or(is_answered());
+    assert!(watched.len() <= usize::from(crate::queries::inbox::TRACKED_MAX.get()));
+    let is_active = active_insights_filter();
     let query = crate::schema::insights::table
-        .filter(is_shown)
+        .filter(shown_insights_filter())
         .select(InsightRow::as_select())
         .order((crate::schema::insights::updated_at.desc(), crate::schema::insights::id.desc()));
     let rows = if watched.is_empty() {

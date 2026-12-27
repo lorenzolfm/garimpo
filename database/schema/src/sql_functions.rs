@@ -277,6 +277,15 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    #[sql_name = "ANY"]
+    fn any_timestamp(
+        values: diesel::sql_types::Array<
+            diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+        >,
+    ) -> diesel::sql_types::Timestamptz;
+}
+
+diesel::define_sql_function! {
     #[sql_name = "record_job_offers"]
     fn record_job_offers(
         job_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
