@@ -262,10 +262,14 @@
       aria-modal="true"
       aria-labelledby={titleId}
       aria-describedby={description ? descriptionId : undefined}
-      class="surface-card w-full max-w-md rounded-card border border-border-default p-6 shadow-2xl"
+      class="surface-card flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden
+             rounded-card border border-border-default shadow-2xl"
     >
-      <div class="flex items-start justify-between gap-4 border-b border-border-subtle pb-4">
-        <div>
+      <div
+        class="flex shrink-0 items-start justify-between gap-4 border-b border-border-subtle px-6
+               pt-5 pb-4"
+      >
+        <div class="min-w-0">
           <h2 id={titleId} class="text-base font-semibold text-fg-primary">
             {title}
           </h2>
@@ -273,112 +277,127 @@
             <p id={descriptionId} class="mt-1 text-xs text-fg-secondary">{description}</p>
           {/if}
         </div>
-        <Button variant="secondary" size="sm" disabled={submitting} onclick={onClose}>Close</Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          class="shrink-0"
+          disabled={submitting}
+          onclick={onClose}
+        >
+          Close
+        </Button>
       </div>
 
-      {#if summaryItems.length > 0}
-        <dl
-          class="mt-4 space-y-2 rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-                 text-xs"
-        >
-          {#each summaryItems as item, index (`${index}:${item.label}`)}
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <dt class="font-mono uppercase tracking-wider text-fg-muted">{item.label}</dt>
-              <dd
-                class={item.mono
-                  ? "break-all font-mono text-fg-primary"
-                  : "font-medium text-fg-primary"}
-              >
-                {#if item.timestamp !== undefined}
-                  {#if item.value}{item.value}{" · "}{/if}<Timestamp iso={item.timestamp} />
-                {:else}
-                  {item.value}
-                {/if}
-              </dd>
-            </div>
-          {/each}
-        </dl>
-      {/if}
-
-      {#if errorMessage}
-        <AlertBanner tone="error" class="mt-4 px-3.5 py-2.5 text-xs">
-          <p>{errorMessage}</p>
-          {#if requiredPermission}
-            <p class="mt-1.5">
-              Missing permission:
-              <span class="font-medium text-fg-primary">{permissionLabel(requiredPermission)}</span>
-              (<code
-                class="rounded-control border border-status-error-border bg-canvas px-1.5 py-0.5
-                       font-mono text-[11px]"
-              >
-                {shortRpcName(requiredPermission)}
-              </code>)
-            </p>
+      <form class="flex min-h-0 flex-1 flex-col" onsubmit={handleSubmit}>
+        <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+          {#if summaryItems.length > 0}
+            <dl
+              class="space-y-2 rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+                     text-xs"
+            >
+              {#each summaryItems as item, index (`${index}:${item.label}`)}
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                  <dt class="font-mono uppercase tracking-wider text-fg-muted">{item.label}</dt>
+                  <dd
+                    class={item.mono
+                      ? "break-all font-mono text-fg-primary"
+                      : "font-medium text-fg-primary"}
+                  >
+                    {#if item.timestamp !== undefined}
+                      {#if item.value}{item.value}{" · "}{/if}<Timestamp iso={item.timestamp} />
+                    {:else}
+                      {item.value}
+                    {/if}
+                  </dd>
+                </div>
+              {/each}
+            </dl>
           {/if}
-        </AlertBanner>
-      {/if}
 
-      <form class="mt-4 space-y-4" onsubmit={handleSubmit}>
-        <StepUpMethodToggle
-          id={stepUpGroupId}
-          {resolution}
-          disabled={submitting}
-          onchange={handleMethodChange}
-        />
+          {#if errorMessage}
+            <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">
+              <p>{errorMessage}</p>
+              {#if requiredPermission}
+                <p class="mt-1.5">
+                  Missing permission:
+                  <span class="font-medium text-fg-primary">
+                    {permissionLabel(requiredPermission)}
+                  </span>
+                  (<code
+                    class="rounded-control border border-status-error-border bg-canvas px-1.5
+                           py-0.5 font-mono text-[11px]"
+                  >
+                    {shortRpcName(requiredPermission)}
+                  </code>)
+                </p>
+              {/if}
+            </AlertBanner>
+          {/if}
 
-        {#if resolution.kind === "checking"}
-          <p class="text-xs text-fg-secondary">Checking browser passkey support...</p>
-        {:else if resolution.kind === "blocked"}
-          <p class="text-xs text-fg-secondary">
-            No step-up verification method is available in this browser.
-          </p>
-        {:else if resolution.method === "passkey"}
-          <p class="text-xs text-fg-secondary">
-            Your browser will prompt you to verify with a registered passkey or security key.
-          </p>
-        {:else}
-          <div class="space-y-3">
-            <TextInput
-              id={passwordId}
-              label="Current Password"
-              type="password"
-              autocomplete="current-password"
-              required
-              disabled={submitting}
-              bind:value={password}
-            />
+          <StepUpMethodToggle
+            id={stepUpGroupId}
+            {resolution}
+            disabled={submitting}
+            onchange={handleMethodChange}
+          />
 
-            {#if totpEnabled}
-              <SelectInput
-                id={secondFactorKindId}
-                label="Second Factor"
-                disabled={submitting}
-                bind:value={selectedSecondFactor}
-                onchange={() => {
-                  secondFactorCode = "";
-                }}
-              >
-                <option value="totp">TOTP code</option>
-                <option value="recovery">Recovery code</option>
-              </SelectInput>
-
+          {#if resolution.kind === "checking"}
+            <p class="text-xs text-fg-secondary">Checking browser passkey support...</p>
+          {:else if resolution.kind === "blocked"}
+            <p class="text-xs text-fg-secondary">
+              No step-up verification method is available in this browser.
+            </p>
+          {:else if resolution.method === "passkey"}
+            <p class="text-xs text-fg-secondary">
+              Your browser will prompt you to verify with a registered passkey or security key.
+            </p>
+          {:else}
+            <div class="space-y-3">
               <TextInput
-                id={secondFactorCodeId}
-                label={selectedSecondFactor === "totp" ? "6-Digit TOTP Code" : "Recovery Code"}
-                type="text"
-                mono
-                inputmode={selectedSecondFactor === "totp" ? "numeric" : "text"}
-                autocomplete={selectedSecondFactor === "totp" ? "one-time-code" : "off"}
+                id={passwordId}
+                label="Current Password"
+                type="password"
+                autocomplete="current-password"
                 required
                 disabled={submitting}
-                bind:value={secondFactorCode}
-                placeholder={selectedSecondFactor === "totp" ? "123456" : "Enter recovery code"}
+                bind:value={password}
               />
-            {/if}
-          </div>
-        {/if}
 
-        <div class="flex items-center justify-end gap-2.5 border-t border-border-subtle pt-4">
+              {#if totpEnabled}
+                <SelectInput
+                  id={secondFactorKindId}
+                  label="Second Factor"
+                  disabled={submitting}
+                  bind:value={selectedSecondFactor}
+                  onchange={() => {
+                    secondFactorCode = "";
+                  }}
+                >
+                  <option value="totp">TOTP code</option>
+                  <option value="recovery">Recovery code</option>
+                </SelectInput>
+
+                <TextInput
+                  id={secondFactorCodeId}
+                  label={selectedSecondFactor === "totp" ? "6-Digit TOTP Code" : "Recovery Code"}
+                  type="text"
+                  mono
+                  inputmode={selectedSecondFactor === "totp" ? "numeric" : "text"}
+                  autocomplete={selectedSecondFactor === "totp" ? "one-time-code" : "off"}
+                  required
+                  disabled={submitting}
+                  bind:value={secondFactorCode}
+                  placeholder={selectedSecondFactor === "totp" ? "123456" : "Enter recovery code"}
+                />
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <div
+          class="flex shrink-0 items-center justify-end gap-2.5 border-t border-border-subtle
+                 bg-surface-subtle/60 px-6 py-4"
+        >
           <Button variant="secondary" size="sm" disabled={submitting} onclick={onClose}>
             Cancel
           </Button>
