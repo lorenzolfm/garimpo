@@ -95,10 +95,10 @@ export const actions = {
       return fail(400, { problem: UNKNOWN_SOURCE });
     }
     if (!isValidDataSourceName(name)) {
-      return fail(400, { problem: NAME_PROBLEM });
+      return fail(400, { problem: NAME_PROBLEM, problemSourceId: publicId });
     }
     if (token.length > 0 && !isValidDataSourceToken(token)) {
-      return fail(400, { problem: TOKEN_PROBLEM });
+      return fail(400, { problem: TOKEN_PROBLEM, problemSourceId: publicId });
     }
     try {
       const source = await updateDataSource(session.token, {
@@ -111,7 +111,7 @@ export const actions = {
       return { message: `${what} ${source.name}.` };
     } catch (caught) {
       const { status, message } = dataSourcesProblem(caught);
-      return fail(status, { problem: message });
+      return fail(status, { problem: message, problemSourceId: publicId });
     }
   },
 
@@ -126,7 +126,7 @@ export const actions = {
       return { message: "Disconnected. garimpo no longer holds its token." };
     } catch (caught) {
       const { status, message } = dataSourcesProblem(caught);
-      return fail(status, { problem: message });
+      return fail(status, { problem: message, problemSourceId: publicId });
     }
   },
 } satisfies Actions;
