@@ -279,6 +279,6 @@
   .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"]
     tbody
     :global(tr > td:last-child:not([colspan]):not(:first-child)) {
-    box-shadow: -8px 0 14px -8px light-dark(rgb(9 10 13 / 0.24), rgb(0 0 0 / 0.75));
+    box-shadow: -8px 0 14px -8px var(--color-surface-overlay);
   }
 </style>
