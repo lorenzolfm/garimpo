@@ -1607,9 +1607,10 @@ fn normalize_authority(authority: &str) -> Option<String> {
 }
 
 fn normalize_repo_path(path: &str) -> Option<&str> {
+    const GIT_SUFFIX: &str = ".git";
     assert!(path.len() < crate::validate::REPO_URL_MAX_LEN);
-    let stripped = path.strip_suffix(".git").unwrap_or(path);
-    if !crate::validate::is_valid_url_path(stripped) {
+    let stripped = path.strip_suffix(GIT_SUFFIX).unwrap_or(path);
+    if stripped.ends_with(GIT_SUFFIX) || !crate::validate::is_valid_url_path(stripped) {
         return None;
     }
     assert_ne!(stripped, "");
