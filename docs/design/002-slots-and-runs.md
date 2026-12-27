@@ -394,13 +394,12 @@ The `scheduler` workspace crate implements the scheduling and slot-booking rules
 deterministic functions with zero I/O (taking explicit `time::OffsetDateTime` timestamps):
 
 - **Bounded domain types:** `CapacityUnit`, `CapacityUnitId`, `TimeWindow`, `GracePeriod`,
-  `TestKind`, `SlotStatus`, `RunState`, `TargetState`, `MutationProgress`, `BookingCandidate`,
-  `BookedSlot`, `RunOrigin`, `ActiveRunState`, `ActiveRun`, `IdleCandidate`, `StopReason`, and
-  `ScheduleAction`.
+  `TestKind`, `SlotStatus`, `RunState`, `TargetState`, `BookingCandidate`, `BookedSlot`,
+  `RunOrigin`, `ActiveRunState`, `ActiveRun`, `IdleCandidate`, `StopReason`, and `ScheduleAction`.
 - **`can_book(existing_slots, candidate)`:** rejects any overlapping non-cancelled slot on the
   same `CapacityUnitId` using half-open `[starts_at, ends_at)` semantics; order-independent.
 - **`allocate_fuzz_slices(remaining_seconds, targets)`:** deterministic equal time split with
-  exact remainder handling, plus `redistribute_after_crash` for early target crashes.
+  exact remainder handling.
 - **`plan_tick(now, grace_period, booked_slots, active_runs)`:** deterministically emits
   `ForceKill`, `RequestGracefulStop`, and `StartSlot` actions while enforcing at most one active
   run per capacity unit and fixed slot boundaries.
