@@ -722,7 +722,7 @@ the same way, as `nix_store_disk_free_mib` and `disk_free_mib`. It also reports 
 `root_disk_free_mib`, which starts no hold. On Linux the percentage is the one of `df`. On macOS it
 counts the whole APFS container, because its volumes share the free space. The worker's log has a line
 when a hold opens and one when it ends, with the value that opened it (`opened_with`) and the value now
-(`now`).
+(`now`). A hold whose signal can't be read any more ends after 1 minute, and that line has no `now`.
 
 With budgets, the gate no longer checks the disk or the owner's idle time by default. Each check is
 still there for a host that sets it, and then stops everything as before.

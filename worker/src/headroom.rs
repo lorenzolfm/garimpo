@@ -310,11 +310,6 @@ pub(crate) fn fuller_disk(
         })
 }
 
-fn disk_free_mib(path: &str) -> Option<u64> {
-    let usage = crate::nix_gc::DiskUsage::for_path(std::path::Path::new(path)).ok()?;
-    Some(usage.available_mib())
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "pure Linux headroom sampler accepts injectable roots for tests"
@@ -352,8 +347,9 @@ fn sample_linux_with_roots(
     let cores_free_millicores = min_option_u32([host_cores_free, self_cores_free, nix_cores_free])
         .map(|mc| mc.min(CORES_MILLICORES_MAX));
 
-    let root_disk_free_mib = disk_free_mib("/");
-    let nix_store_disk_free_mib = disk_free_mib(crate::nix_gc::NIX_STORE);
+    let root_disk_free_mib = crate::agent::disk_free_mib(std::path::Path::new("/")).ok();
+    let nix_store_disk_free_mib =
+        crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok();
 
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
@@ -837,8 +833,9 @@ async fn sample_macos(
 ) -> crate::proto::WorkerHeadroomReport {
     let memory_available_mib = macos_memory_available_mib().await;
     let cores_free_millicores = macos_cores_free_millicores(host_cores).await;
-    let root_disk_free_mib = disk_free_mib("/");
-    let nix_store_disk_free_mib = disk_free_mib(crate::nix_gc::NIX_STORE);
+    let root_disk_free_mib = crate::agent::disk_free_mib(std::path::Path::new("/")).ok();
+    let nix_store_disk_free_mib =
+        crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok();
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
         OwnerPresenceOverride::Auto if gate_idle => Some(true),

@@ -232,6 +232,28 @@ struct Hold {
 }
 
 impl Hold {
+    fn open(signal: Signal, limits: Limits, reading: &Reading) -> Self {
+        tracing::info!(
+            signal = signal.flag_name(),
+            opened_with = reading.value,
+            limit = limits.hold(),
+            clear = limits.clear(signal),
+            "a pressure hold opened"
+        );
+        Self { opened_with: reading.value, last: reading.clone(), clear_since: None }
+    }
+
+    fn end(self, signal: Signal, limits: Limits, reading: Option<&Reading>) {
+        tracing::info!(
+            signal = signal.flag_name(),
+            opened_with = self.opened_with,
+            now = reading.map(|reading| reading.value),
+            limit = limits.hold(),
+            clear = limits.clear(signal),
+            "a pressure hold ended"
+        );
+    }
+
     fn veto(&self, signal: Signal, limits: Limits) -> crate::gate::GateVeto {
         let mut state = signal.describe(self.last.value, limits.hold());
         if limits.level(signal, self.last.value) < Level::Hold {
@@ -270,42 +292,19 @@ impl Watch {
         self.thresholds.set(signal, limits);
     }
 
-    fn open_hold(&mut self, signal: Signal, reading: &Reading) {
-        let limits = self.thresholds.get(signal);
-        tracing::info!(
-            signal = signal.flag_name(),
-            opened_with = reading.value,
-            limit = limits.hold(),
-            clear = limits.clear(signal),
-            "a pressure hold opened"
-        );
-        let hold = Hold { opened_with: reading.value, last: reading.clone(), clear_since: None };
-        assert!(self.holds.insert(signal, hold).is_none(), "a signal has one hold at a time");
-    }
-
-    fn end_hold(&mut self, signal: Signal) {
-        let limits = self.thresholds.get(signal);
-        let ended = self.holds.remove(&signal);
-        let Some(hold) = ended else { unreachable!("only a hold that is open can end") };
-        tracing::info!(
-            signal = signal.flag_name(),
-            opened_with = hold.opened_with,
-            now = hold.last.value,
-            limit = limits.hold(),
-            clear = limits.clear(signal),
-            "a pressure hold ended"
-        );
-    }
-
     fn follow(&mut self, now: tokio::time::Instant, signal: Signal, reading: Option<&Reading>) {
         let limits = self.thresholds.get(signal);
         let level = reading.map(|reading| limits.level(signal, reading.value));
-        let Some(hold) = self.holds.get_mut(&signal) else {
-            if let Some(reading) = reading.filter(|_| level >= Some(Level::Hold)) {
-                self.open_hold(signal, reading);
-            }
-            return;
+        let mut open = match self.holds.entry(signal) {
+            std::collections::btree_map::Entry::Occupied(open) => open,
+            std::collections::btree_map::Entry::Vacant(free) => {
+                if let Some(reading) = reading.filter(|_| level >= Some(Level::Hold)) {
+                    free.insert(Hold::open(signal, limits, reading));
+                }
+                return;
+            },
         };
+        let hold = open.get_mut();
         if let Some(reading) = reading {
             hold.last = reading.clone();
         }
@@ -319,7 +318,7 @@ impl Watch {
         };
         let since = *hold.clear_since.get_or_insert(now);
         if now.saturating_duration_since(since) >= resume_after {
-            self.end_hold(signal);
+            open.remove().end(signal, limits, reading);
         }
     }
 
@@ -395,6 +394,38 @@ mod tests {
         let reason = reading.veto(crate::pressure::Signal::DiskUsed, "disk 83% full").reason;
         assert!(reason.starts_with("disk 83% full (/state dir/\u{e9}"), "{reason}");
         assert!(reason.len() <= 256, "{}", reason.len());
+    }
+
+    #[test]
+    fn the_log_of_a_hold_that_ends_has_a_value_of_now_only_if_there_is_one() {
+        use std::io::Read as _;
+        let disk = crate::pressure::Signal::DiskUsed;
+        let end_with = |readings: crate::pressure::Readings| {
+            let (mut log, writer) = std::io::pipe().unwrap();
+            let subscriber = crate::logging::subscriber(
+                crate::logging::LogFormat::Json,
+                tracing_subscriber::EnvFilter::new("info"),
+                std::sync::Arc::new(writer),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                let mut watch = crate::pressure::Watch::new(crate::pressure::Thresholds::default());
+                let opened = tokio::time::Instant::now();
+                watch.see(opened, &[(disk, 83.into())].into(), false);
+                assert!(watch.hold().is_some());
+                watch.see(opened, &readings, false);
+                watch.see(opened + crate::pressure::RESUME_AFTER, &readings, false);
+                assert_eq!(watch.hold(), None);
+            });
+            let mut text = String::new();
+            log.read_to_string(&mut text).unwrap();
+            let end: serde_json::Value =
+                serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(end["message"], "a pressure hold ended");
+            assert_eq!(end["opened_with"], 83);
+            end["now"].as_u64()
+        };
+        assert_eq!(end_with([(disk, 65.into())].into()), Some(65));
+        assert_eq!(end_with(crate::pressure::Readings::new()), None);
     }
 
     #[test]
