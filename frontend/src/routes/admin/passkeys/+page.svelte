@@ -12,7 +12,9 @@
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
+  import { resolvePasskeyRemoveState, type RemoveDisclosureOverride } from "$lib/auth-ui";
   import { shortId } from "$lib/format";
+  import type { WebAuthnSupport } from "$lib/step-up";
   import {
     createPasskeyCredential,
     getPasskeyAssertion,
@@ -29,7 +31,7 @@
   const totpEnabled = $derived(data.totpEnabled);
   const hasPasskeys = $derived(data.passkeys.ok && data.passkeys.items.length > 0);
 
-  let webauthnSupported = $state(false);
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
   let passkeyName = $state("");
   let stepUpChoice = $state<"password" | "passkey">("password");
   const stepUpKind = $derived.by((): "password" | "passkey" => {
@@ -45,28 +47,22 @@
   let addError = $state<string | null>(null);
   let addSuccess = $state<string | null>(null);
 
-  type RemoveDisclosureOverride =
-    | { readonly forForm: ActionData; readonly state: "closed" }
-    | { readonly forForm: ActionData; readonly state: "open"; readonly credentialId: string };
-
-  let removeOverride = $state.raw<RemoveDisclosureOverride | null>(null);
-  const activeRemoveId = $derived.by((): string | null => {
-    if (removeOverride !== null && removeOverride.forForm === form) {
-      return removeOverride.state === "open" ? removeOverride.credentialId : null;
-    }
-    if (form?.removed) {
-      return null;
-    }
-    const serverCredentialId = form?.removeCredentialId;
-    return serverCredentialId ? serverCredentialId : null;
-  });
+  let removeOverride = $state.raw<RemoveDisclosureOverride<ActionData> | null>(null);
+  const passkeyIds = $derived(
+    data.passkeys.ok
+      ? new Set(data.passkeys.items.map((passkey) => passkey.credentialId))
+      : new Set<string>(),
+  );
+  const removeState = $derived(resolvePasskeyRemoveState(form, removeOverride, passkeyIds));
+  const activeRemoveId = $derived(removeState.activeRemoveId);
+  const removeError = $derived(removeState.errorPlacement);
   let removeSecondFactorKind = $derived<"totp" | "recovery">(
     form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
   );
   let removing = $state(false);
 
   onMount(() => {
-    webauthnSupported = isWebAuthnSupported();
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function openRemovePanel(credentialId: string) {
@@ -184,8 +180,8 @@
       <AlertBanner tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
-    {#if form?.removeError}
-      <AlertBanner tone="error">{form.removeError}</AlertBanner>
+    {#if removeError.kind === "banner"}
+      <AlertBanner tone="error">{removeError.message}</AlertBanner>
     {/if}
 
     {#if !data.passkeys.ok}
@@ -200,6 +196,10 @@
           {#each data.passkeys.items as passkey (passkey.credentialId)}
             {@const isRemoveOpen = activeRemoveId === passkey.credentialId}
             {@const removeFormId = `rm-form-${passkey.credentialId}`}
+            {@const inlineError =
+              removeError.kind === "inline" && removeError.credentialId === passkey.credentialId
+                ? removeError.message
+                : null}
             <li id={`rm-row-${passkey.credentialId}`} class="space-y-3 p-5">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -247,6 +247,10 @@
                          p-4"
                 >
                   <input type="hidden" name="credentialId" value={passkey.credentialId} />
+
+                  {#if inlineError}
+                    <AlertBanner tone="error">{inlineError}</AlertBanner>
+                  {/if}
 
                   <FormField
                     for={`rm-pwd-${passkey.credentialId}`}
@@ -331,11 +335,13 @@
       </p>
     </div>
 
-    {#if !webauthnSupported}
+    {#if webauthnSupport === "checking"}
+      <p class="text-sm text-fg-secondary">Checking browser passkey support...</p>
+    {:else if webauthnSupport === "unsupported"}
       <p class="text-sm text-fg-secondary">
         WebAuthn passkeys are not supported in this browser context.
       </p>
-    {:else}
+    {:else if webauthnSupport === "supported"}
       {#if addError}
         <AlertBanner tone="error">{addError}</AlertBanner>
       {/if}
