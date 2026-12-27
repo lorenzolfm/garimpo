@@ -30,30 +30,58 @@ let
           }
         }
       }
-      for (use = 1; use <= uses; use++) {
-        item = id[use]
-        if (in_file[use] == file[item] && line[use] >= start[item] && line[use] <= end[item]) {
-          continue
-        }
-        counts = 1
-        for (impl = 1; impl <= impls; impl++) {
-          if (in_file[use] == at[impl] && line[use] >= from[impl] && line[use] <= to[impl] \
-            && (impl, item) in own) {
-            counts = 0
+      pass = 0
+      do {
+        pass++
+        delete used
+        for (use = 1; use <= uses; use++) {
+          item = id[use]
+          if (item in dead) {
+            continue
+          }
+          if (in_file[use] == file[item] && line[use] >= start[item] && line[use] <= end[item]) {
+            continue
+          }
+          counts = 1
+          for (d in dead) {
+            if (in_file[use] == file[d] && line[use] >= start[d] && line[use] <= end[d]) {
+              counts = 0
+              break
+            }
+          }
+          if (!counts) {
+            continue
+          }
+          for (impl = 1; impl <= impls; impl++) {
+            if (in_file[use] == at[impl] && line[use] >= from[impl] && line[use] <= to[impl] \
+              && ((impl, item) in own || (impl in dead_impl))) {
+              counts = 0
+              break
+            }
+          }
+          if (counts) {
+            used[item] = 1
           }
         }
-        if (counts) {
-          used[item] = 1
-        }
-      }
-      for (item in exists) {
-        if (!(item in used)) {
-          print "item\t" item
-          for (impl = 1; impl <= impls; impl++) {
-            if ((impl, item) in own && !(impl in out)) {
-              out[impl] = 1
-              print "impl\t" at[impl] "\t" from[impl]
+        added = 0
+        for (item in exists) {
+          if (!(item in dead) && !(item in used)) {
+            dead[item] = pass
+            added = 1
+            for (impl = 1; impl <= impls; impl++) {
+              if ((impl, item) in own) {
+                dead_impl[impl] = 1
+              }
             }
+          }
+        }
+      } while (added)
+      for (item in dead) {
+        print "item\t" item "\t" dead[item]
+        for (impl = 1; impl <= impls; impl++) {
+          if ((impl, item) in own && !(impl in out)) {
+            out[impl] = 1
+            print "impl\t" at[impl] "\t" from[impl]
           }
         }
       }
@@ -152,7 +180,18 @@ pkgs.writeShellApplication {
       if [ ! -s "$work/unused" ]; then
         break
       fi
-      gawk --field-separator '\t' '$1 == "item" { print $2 }' "$work/unused" >> "$work/found"
+      gawk --field-separator '\t' '$1 == "item" { print $2 "\t" $3 }' "$work/unused" \
+        >> "$work/found"
+      if gawk --field-separator '\t' '
+        FILENAME == ARGV[1] { name[$1] = $6; next }
+        $1 == "item" \
+          && name[$2] !~ / (TestOnlyQueriesCanaryRow|test_only_queries_[a-z_]*canary)$/ {
+          real = 1
+        }
+        END { exit real }
+      ' "$work/items" "$work/unused"; then
+        break
+      fi
 
       while IFS=$'\t' read -r kind first second; do
         if [ "$kind" = item ]; then
@@ -174,9 +213,12 @@ pkgs.writeShellApplication {
     done
 
     gawk --field-separator '\t' '
-      FILENAME == ARGV[1] { found[$1] = 1; next }
+      FILENAME == ARGV[1] { found[$1] = $2; next }
       FILENAME == ARGV[2] { if ($1 == "exists") { there[$2] = 1 }; next }
-      { printf "%s\t%s\t%d\t%s\t%s\n", $1, $2, $5, $6, ($1 in there) ($1 in found) }
+      {
+        printf "%s\t%s\t%d\t%s\t%s\t%d\n", $1, $2, $5, $6, ($1 in there) ($1 in found), \
+          ($1 in found ? found[$1] : 0)
+      }
     ' "$work/found" "$work/first" "$work/items" > "$work/report"
 
     canaries=(
@@ -200,6 +242,16 @@ pkgs.writeShellApplication {
       exit 1
     fi
 
+    canary_pass="$(gawk --field-separator '\t' \
+      '$4 == "fn test_only_queries_canary" { print $6 }' "$work/report")"
+    row_pass="$(gawk --field-separator '\t' \
+      '$4 == "struct TestOnlyQueriesCanaryRow" { print $6 }' "$work/report")"
+    if [ "$canary_pass" -ne 1 ] || [ "$row_pass" -le "$canary_pass" ]; then
+      echo "test-only-queries: expected TestOnlyQueriesCanaryRow (pass $row_pass) to be" \
+        "eliminated transitively after test_only_queries_canary (pass $canary_pass)" >&2
+      exit 1
+    fi
+
     gawk --field-separator '\t' '
       $5 == "11" && $4 !~ / (TestOnlyQueriesCanaryRow|test_only_queries_[a-z_]*canary)$/ {
         printf "%s:%d: %s\n", $2, $3, $4
@@ -210,5 +262,10 @@ pkgs.writeShellApplication {
       echo "only the tests use each above: put it behind #[cfg(feature = \"testing\")]" >&2
       exit 1
     }
+
+    if [ "$round" -gt 1 ]; then
+      echo "test-only-queries: clean run took $round checks instead of 1" >&2
+      exit 1
+    fi
   '';
 }
