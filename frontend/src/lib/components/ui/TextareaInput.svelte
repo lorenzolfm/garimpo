@@ -3,12 +3,13 @@
   import type { HTMLTextareaAttributes } from "svelte/elements";
   import FormControlWrapper from "./FormControlWrapper.svelte";
   import {
+    resolveTextControlSizeClass,
     TEXT_CONTROL_BASE_CLASSES,
-    TEXT_CONTROL_SIZE_CLASSES,
     type FormControlSize,
   } from "./form-control";
 
-  interface Props extends Omit<HTMLTextareaAttributes, "class" | "value"> {
+  interface Props extends Omit<HTMLTextareaAttributes, "id" | "class" | "value"> {
+    id?: string;
     label?: string | Snippet;
     value?: string;
     element?: HTMLTextAreaElement;
@@ -30,6 +31,8 @@
     wrapperClass = "",
     ...rest
   }: Props = $props();
+
+  const sizeClass = $derived(resolveTextControlSizeClass(size));
 </script>
 
 <FormControlWrapper {id} {label} {size} {wrapperClass}>
@@ -38,11 +41,6 @@
     {id}
     {...rest}
     bind:value
-    class={[
-      TEXT_CONTROL_BASE_CLASSES,
-      TEXT_CONTROL_SIZE_CLASSES[size],
-      mono && "font-mono",
-      className,
-    ]}
+    class={[TEXT_CONTROL_BASE_CLASSES, sizeClass, mono && "font-mono", className]}
   ></textarea>
 </FormControlWrapper>

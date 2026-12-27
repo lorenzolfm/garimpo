@@ -3,8 +3,8 @@
   import type { HTMLInputAttributes } from "svelte/elements";
   import FormControlWrapper from "./FormControlWrapper.svelte";
   import {
+    resolveTextControlSizeClass,
     TEXT_CONTROL_BASE_CLASSES,
-    TEXT_CONTROL_SIZE_CLASSES,
     type FormControlSize,
   } from "./form-control";
 
@@ -25,8 +25,9 @@
         defaultValue?: string;
       };
 
-  type Props = Omit<HTMLInputAttributes, "size" | "class" | keyof InputValue> &
+  type Props = Omit<HTMLInputAttributes, "id" | "size" | "class" | keyof InputValue> &
     InputValue & {
+      id?: string;
       label?: string | Snippet;
       element?: HTMLInputElement;
       size?: FormControlSize;
@@ -49,6 +50,8 @@
     wrapperClass = "",
     ...rest
   }: Props = $props();
+
+  const sizeClass = $derived(resolveTextControlSizeClass(size));
 </script>
 
 <FormControlWrapper {id} {label} {size} {wrapperClass}>
@@ -59,11 +62,6 @@
     {type}
     {defaultValue}
     bind:value
-    class={[
-      TEXT_CONTROL_BASE_CLASSES,
-      TEXT_CONTROL_SIZE_CLASSES[size],
-      mono && "font-mono",
-      className,
-    ]}
+    class={[TEXT_CONTROL_BASE_CLASSES, sizeClass, mono && "font-mono", className]}
   />
 </FormControlWrapper>

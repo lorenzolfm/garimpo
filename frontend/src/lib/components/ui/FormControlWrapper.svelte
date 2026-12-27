@@ -1,9 +1,9 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { FORM_LABEL_CLASSES, type FormControlSize } from "./form-control";
+  import { resolveFormControlWrapperState, type FormControlSize } from "./form-control";
 
   interface Props {
-    id?: string | null;
+    id: string;
     label?: string | Snippet;
     size?: FormControlSize;
     wrapperClass?: string;
@@ -11,12 +11,14 @@
   }
 
   let { id, label, size = "md", wrapperClass = "", children }: Props = $props();
+
+  const resolved = $derived(resolveFormControlWrapperState(id, label, size, wrapperClass));
 </script>
 
-{#if label || wrapperClass}
-  <div class={["space-y-1.5", wrapperClass]}>
-    {#if label}
-      <label for={id} class={FORM_LABEL_CLASSES[size]}>
+{#if resolved.hasWrapper}
+  <div class={["space-y-1.5", resolved.wrapperClass]}>
+    {#if label !== undefined}
+      <label for={id} class={resolved.labelClass}>
         {#if typeof label === "string"}
           {label}
         {:else}

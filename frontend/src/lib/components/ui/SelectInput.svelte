@@ -2,9 +2,10 @@
   import type { Snippet } from "svelte";
   import type { HTMLSelectAttributes } from "svelte/elements";
   import FormControlWrapper from "./FormControlWrapper.svelte";
-  import type { FormControlSize } from "./form-control";
+  import { resolveFormControlSize, type FormControlSize } from "./form-control";
 
-  interface Props extends Omit<HTMLSelectAttributes, "size" | "class" | "value"> {
+  interface Props extends Omit<HTMLSelectAttributes, "id" | "size" | "class" | "value"> {
+    id?: string;
     size?: FormControlSize;
     multiple?: false;
     value?: T;
@@ -32,7 +33,9 @@
   const sizeClasses = {
     md: "select-chevron-3 py-2 text-sm",
     sm: "select-chevron-2.5 py-1.5 text-xs",
-  } as const;
+  } as const satisfies Record<FormControlSize, string>;
+
+  const sizeClass = $derived(sizeClasses[resolveFormControlSize(size)]);
 </script>
 
 <FormControlWrapper {id} {label} {size} {wrapperClass}>
@@ -44,7 +47,7 @@
       "w-full rounded-control border border-border-control bg-canvas font-sans",
       "text-ellipsis text-fg-primary transition-colors focus:border-fg-primary",
       "disabled:cursor-not-allowed disabled:opacity-60",
-      sizeClasses[size],
+      sizeClass,
       className,
     ]}
     {...rest}

@@ -11,6 +11,8 @@ let render;
 /** @type {typeof import("svelte").createRawSnippet} */
 let createRawSnippet;
 /** @type {import("svelte").Component<any>} */
+let FormControlWrapper;
+/** @type {import("svelte").Component<any>} */
 let TextInput;
 /** @type {import("svelte").Component<any>} */
 let TextareaInput;
@@ -35,6 +37,9 @@ before(async () => {
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
+  FormControlWrapper = (
+    await vite.ssrLoadModule("/src/lib/components/ui/FormControlWrapper.svelte")
+  ).default;
   TextInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextInput.svelte")).default;
   TextareaInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextareaInput.svelte")).default;
   SelectInput = (await vite.ssrLoadModule("/src/lib/components/ui/SelectInput.svelte")).default;
@@ -71,10 +76,7 @@ describe("accessible form controls", () => {
     assert.deepEqual(offenders, []);
   });
 
-  it("renders the input default until a value is supplied", async () => {
-    const { default: TextInput } = await vite.ssrLoadModule(
-      "/src/lib/components/ui/TextInput.svelte",
-    );
+  it("renders the input default until a value is supplied", () => {
     const props = { id: "branch", defaultValue: "main" };
     const initial = render(TextInput, { props });
     assert.match(findControl(initial.body, "input", "branch"), /value="main"/);
@@ -344,6 +346,81 @@ describe("accessible form controls", () => {
         );
         assert.doesNotMatch(bareControl, /\bfont-mono\b/);
       }
+
+      const blankWrapper = render(entry.component, {
+        props: { ...entry.extraProps(), id: `${entry.name}-blank-wrap`, wrapperClass: "   " },
+      });
+      assert.doesNotMatch(
+        blankWrapper.body,
+        /<div\b/,
+        `${entry.name} whitespace-only wrapperClass must not render a div`,
+      );
     }
+  });
+
+  it("rejects invalid size, empty label, and missing or blank id invariants", () => {
+    const selectChildren = () =>
+      createRawSnippet(() => ({ render: () => '<option value="a">Alpha</option>' }));
+    const controlChild = () => createRawSnippet(() => ({ render: () => '<input id="wrapped" />' }));
+
+    const controls = [
+      { name: "TextInput", component: TextInput, extraProps: () => ({}) },
+      { name: "TextareaInput", component: TextareaInput, extraProps: () => ({}) },
+      {
+        name: "SelectInput",
+        component: SelectInput,
+        extraProps: () => ({ children: selectChildren() }),
+      },
+    ];
+
+    for (const entry of controls) {
+      for (const badSize of ["lg", "toString", ""]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: `${entry.name}-bad-size`, size: badSize },
+            }).body,
+          /unknown FormControlSize/,
+          `${entry.name} must reject invalid size ${JSON.stringify(badSize)}`,
+        );
+      }
+
+      for (const badLabel of ["", "   ", null]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: `${entry.name}-bad-label`, label: badLabel },
+            }).body,
+          /FormControlWrapper label/,
+          `${entry.name} must reject invalid label ${JSON.stringify(badLabel)}`,
+        );
+      }
+
+      for (const badId of ["", "   ", null]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: badId, label: "Valid label" },
+            }).body,
+          /FormControlWrapper id must be non-empty/,
+          `${entry.name} must reject invalid id ${JSON.stringify(badId)}`,
+        );
+      }
+    }
+
+    assert.throws(
+      () =>
+        render(FormControlWrapper, {
+          props: { label: "Orphan label", children: controlChild() },
+        }).body,
+      /FormControlWrapper id must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(FormControlWrapper, {
+          props: { id: "wrapped", wrapperClass: null, children: controlChild() },
+        }).body,
+      /FormControlWrapper wrapperClass must be a string/,
+    );
   });
 });
