@@ -29,6 +29,8 @@
     TOKENS_PER_WEEK_MIN,
     TOUR_PAGES_MAX,
     pagesAsked,
+    type LoopCadenceName,
+    type LoopReadName,
     type LoopSettingsView,
     type LoopTemplatePagesName,
   } from "$lib/loops";
@@ -64,6 +66,16 @@
   let nextRowId = initialOwn.length + initialCompetitors.length + 1;
   let ownRows = $state<TourRow[]>(initialOwn);
   let competitorRows = $state<TourRow[]>(initialCompetitors);
+  let objective = $state(untrack(() => settings.objective));
+  let cadence = $state<LoopCadenceName>(untrack(() => settings.cadence));
+  let reads = $state<Record<LoopReadName, boolean>>(
+    untrack(
+      () =>
+        Object.fromEntries(
+          LOOP_READS.map((read) => [read.id, settings.reads.includes(read.id)]),
+        ) as Record<LoopReadName, boolean>,
+    ),
+  );
   let tokensPerWeekMax = $state<number | undefined>(untrack(() => settings.tokensPerWeekMax));
 
   const configuredTourCount = $derived(countConfiguredTourRows(ownRows, competitorRows));
@@ -72,7 +84,11 @@
   const competitorSerialized = $derived(serializeTourRows(competitorRows));
   const tokenHelperText = $derived(tokenBudgetHelper(tokensPerWeekMax));
 
-  function addTourRow(isCompetitor: boolean) {
+  function tourUrlInputId(isCompetitor: boolean, rowId: number): string {
+    return `${pageHelpId}-${isCompetitor ? "comp" : "own"}-url-${rowId}`;
+  }
+
+  async function addTourRow(isCompetitor: boolean) {
     if (!canAddMorePages) {
       return;
     }
@@ -82,21 +98,34 @@
     } else {
       ownRows = [...ownRows, row];
     }
+    await tick();
+    document.getElementById(tourUrlInputId(isCompetitor, row.id))?.focus();
   }
 
   async function removeTourRow(isCompetitor: boolean, rowId: number, required: boolean) {
     const rows = isCompetitor ? competitorRows : ownRows;
-    const next =
-      required && rows.length <= 1
-        ? rows.map((row) => (row.id === rowId ? { ...row, url: "", label: "" } : row))
-        : rows.filter((row) => row.id !== rowId);
+    const removedIndex = rows.findIndex((row) => row.id === rowId);
+    const clearedRequired = required && rows.length <= 1;
+    const next = clearedRequired
+      ? rows.map((row) => (row.id === rowId ? { ...row, url: "", label: "" } : row))
+      : rows.filter((row) => row.id !== rowId);
     if (isCompetitor) {
       competitorRows = next;
     } else {
       ownRows = next;
     }
+    const focusId = clearedRequired
+      ? tourUrlInputId(isCompetitor, rowId)
+      : next.length > 0
+        ? tourUrlInputId(
+            isCompetitor,
+            next[Math.min(Math.max(removedIndex, 0), next.length - 1)].id,
+          )
+        : isCompetitor
+          ? addCompetitorId
+          : addOwnId;
     await tick();
-    document.getElementById(isCompetitor ? addCompetitorId : addOwnId)?.focus();
+    document.getElementById(focusId)?.focus();
   }
 
   const TOUR_HELP =
@@ -135,7 +164,7 @@
     required
     rows={4}
     maxlength={PROSE_MAX_LENGTH}
-    value={settings.objective}
+    bind:value={objective}
   />
   {#if visits}
     <div class="space-y-4 rounded-control border border-border-subtle bg-surface-subtle/30 p-4">
@@ -166,6 +195,7 @@
                 <li class="space-y-1.5">
                   <div class="grid gap-2 sm:grid-cols-[1fr_14rem_auto] sm:items-end">
                     <TextInput
+                      id={tourUrlInputId(false, row.id)}
                       type="url"
                       label={index === 0 ? "Page URL" : undefined}
                       aria-label={index === 0 ? undefined : `Page URL ${index + 1}`}
@@ -215,7 +245,7 @@
             variant="secondary"
             size="sm"
             disabled={!canAddMorePages}
-            onclick={() => addTourRow(false)}
+            onclick={() => void addTourRow(false)}
           >
             Add page
           </Button>
@@ -237,6 +267,7 @@
                 <li class="space-y-1.5">
                   <div class="grid gap-2 sm:grid-cols-[1fr_14rem_auto] sm:items-end">
                     <TextInput
+                      id={tourUrlInputId(true, row.id)}
                       type="url"
                       label={index === 0 ? "Competitor URL" : undefined}
                       aria-label={index === 0 ? undefined : `Competitor URL ${index + 1}`}
@@ -286,7 +317,7 @@
             variant="secondary"
             size="sm"
             disabled={!canAddMorePages}
-            onclick={() => addTourRow(true)}
+            onclick={() => void addTourRow(true)}
           >
             Add competitor page
           </Button>
@@ -318,7 +349,7 @@
     </div>
   {/if}
   <div class="grid gap-4 sm:grid-cols-3">
-    <SelectInput name="cadence" label="Runs" value={settings.cadence}>
+    <SelectInput name="cadence" label="Runs" bind:value={cadence}>
       {#each LOOP_CADENCES as cadence (cadence.id)}
         <option value={cadence.id}>{cadence.label}</option>
       {/each}
@@ -360,7 +391,7 @@
           value={read.id}
           label={read.label}
           description={read.description}
-          checked={settings.reads.includes(read.id)}
+          bind:checked={reads[read.id]}
         />
       {/each}
     </div>
