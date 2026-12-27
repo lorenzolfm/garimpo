@@ -59,6 +59,22 @@ impl Checked {
         let is_archived = self.archives.iter().any(|done| done.item == *id && done.at > at);
         if is_archived { None } else { failed(verdict) }
     }
+
+    pub(crate) fn active_items(&self) -> impl Iterator<Item = &database::queries::inbox::Item> {
+        self.watches.iter().filter_map(|watch| {
+            let can_enter_active = match &watch.phase {
+                database::queries::fixes::Phase::Waiting { .. }
+                | database::queries::fixes::Phase::Watching(_) => true,
+                database::queries::fixes::Phase::Judged { judged, .. } => {
+                    let (verdict, at) = settled(judged);
+                    let is_archived =
+                        self.archives.iter().any(|done| done.item == watch.item && done.at > at);
+                    !is_archived && verdict != database::types::fixes::FixVerdict::Fixed
+                },
+            };
+            can_enter_active.then_some(&watch.item)
+        })
+    }
 }
 
 fn settled(

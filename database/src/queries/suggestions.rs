@@ -1,5 +1,6 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
@@ -371,6 +372,34 @@ pub async fn list_in(
         .select(Listed::as_select())
         .load_page(connection, limit)
         .await
+}
+
+pub async fn list_for_act_now(
+    connection: &mut crate::ReadConnection<'_>,
+    states: &[crate::types::loops::SuggestionState],
+    watched: &[crate::types::SuggestionId],
+) -> Result<crate::Page<Suggestion>, crate::Error> {
+    let query = crate::schema::suggestions::table
+        .order((
+            crate::schema::suggestions::state_changed_at.desc(),
+            crate::schema::suggestions::id.desc(),
+        ))
+        .select(Suggestion::as_select());
+    if watched.is_empty() {
+        query
+            .filter(crate::schema::suggestions::state.eq_any(states))
+            .load_page(connection, crate::queries::inbox::ACTIVE_MAX)
+            .await
+    } else {
+        query
+            .filter(
+                crate::schema::suggestions::state
+                    .eq_any(states)
+                    .or(crate::schema::suggestions::id.eq_any(watched)),
+            )
+            .load_page(connection, crate::queries::inbox::ITEMS_MAX)
+            .await
+    }
 }
 
 pub async fn list_tracked(

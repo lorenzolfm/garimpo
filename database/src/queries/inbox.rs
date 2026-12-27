@@ -11,7 +11,7 @@ pub const REGRADES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).
 pub const PROJECTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_024).unwrap();
 pub const HISTORY_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 const TRACKED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
-const ITEMS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(3_000).unwrap();
+pub(crate) const ITEMS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(3_000).unwrap();
 
 const _: () = assert!(ACTIVE_MAX.get() + FINISHED_MAX.get() == ITEMS_MAX.get());
 const _: () = assert!(TRACKED_MAX.get() >= ITEMS_MAX.get());
@@ -67,6 +67,73 @@ pub async fn findings(
             query.filter(diesel::dsl::not(is_active)).load_page(connection, part.rows_max()).await
         },
     }
+}
+
+pub async fn findings_for_act_now(
+    connection: &mut crate::ReadConnection<'_>,
+    watched: &[crate::types::sentinel::SentinelFingerprint],
+    comebacks_min: i32,
+) -> Result<crate::Page<crate::queries::sentinel::SentinelFinding>, crate::Error> {
+    assert!(watched.len() <= usize::from(TRACKED_MAX.get()));
+    let waiting = crate::schema::sentinel_actions::table
+        .filter(
+            crate::schema::sentinel_actions::status
+                .eq(crate::types::sentinel::SentinelActionStatus::Suggested),
+        )
+        .filter(crate::schema::sentinel_actions::completed_at.is_null())
+        .select(crate::schema::sentinel_actions::fingerprint);
+    let active = [
+        crate::types::sentinel::SentinelFindingState::Held,
+        crate::types::sentinel::SentinelFindingState::Open,
+        crate::types::sentinel::SentinelFindingState::Quiet,
+    ];
+    let is_active = crate::schema::sentinel_findings::state
+        .eq_any(active)
+        .or(crate::schema::sentinel_findings::hold_reason.is_not_null())
+        .or(crate::schema::sentinel_findings::fingerprint.eq_any(waiting));
+    let comeback = crate::schema::sentinel_findings::state
+        .eq(crate::types::sentinel::SentinelFindingState::ClosedCompleted)
+        .and(crate::schema::sentinel_findings::stopped.eq(true))
+        .and(
+            database_schema::sql_functions::timestamp_array_cardinality(
+                crate::schema::sentinel_findings::came_back_at,
+            )
+            .ge(comebacks_min),
+        );
+    let query = crate::schema::sentinel_findings::table
+        .select(crate::queries::sentinel::SentinelFinding::as_select())
+        .order((
+            crate::schema::sentinel_findings::last_seen.desc(),
+            crate::schema::sentinel_findings::fingerprint.asc(),
+        ));
+    if watched.is_empty() {
+        query.filter(is_active.or(comeback)).load_page(connection, ITEMS_MAX).await
+    } else {
+        query
+            .filter(
+                is_active
+                    .or(comeback)
+                    .or(crate::schema::sentinel_findings::fingerprint.eq_any(watched)),
+            )
+            .load_page(connection, ITEMS_MAX)
+            .await
+    }
+}
+
+pub async fn findings_by_fingerprints(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+) -> Result<Vec<crate::queries::sentinel::SentinelFinding>, crate::Error> {
+    assert!(fingerprints.len() <= usize::from(ITEMS_MAX.get()));
+    if fingerprints.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::schema::sentinel_findings::table
+        .filter(crate::schema::sentinel_findings::fingerprint.eq_any(fingerprints))
+        .select(crate::queries::sentinel::SentinelFinding::as_select())
+        .order(crate::schema::sentinel_findings::fingerprint.asc())
+        .load_up_to(connection, ITEMS_MAX)
+        .await
 }
 
 #[derive(

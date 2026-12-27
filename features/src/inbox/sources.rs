@@ -225,11 +225,15 @@ fn note_of_finding(
     }
 }
 
+enum FindingMode {
+    Full { projects: Projects, closing: Closing },
+    ActNow,
+}
+
 struct Around {
-    projects: Projects,
+    mode: FindingMode,
     waiting: std::collections::BTreeMap<Fingerprint, Option<String>>,
     pasts: crate::inbox::past::Pasts,
-    closing: Closing,
     now: time::OffsetDateTime,
 }
 
@@ -248,24 +252,36 @@ fn item_of_finding(
     let state = state_of_finding(row, &finding, waiting.is_some(), course, around.now);
     let started_at =
         finding.alert().map_or(row.active_since, sentinel::finding::AlertEvidence::starts_at);
-    let test_repo = finding.project_repo().map(ToString::to_string);
-    let issue_repo = row.issue_repo.as_ref().map(|repo| repo.as_str().to_owned());
-    let project = finding
-        .project_slug()
-        .map(str::to_owned)
-        .or_else(|| around.projects.of_repo(&test_repo?))
-        .or_else(|| around.projects.of_repo(issue_repo.as_deref()?))
-        .or_else(|| around.projects.of_repo(waiting?.as_ref()?))
-        .or_else(|| around.projects.of_subject(row.subject.as_str()));
     let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
-    let issue = issue_repo
-        .as_deref()
-        .and_then(|repo| around.projects.id_of_repo(repo))
-        .zip(issue_number(row));
-    let pull_request = around.pasts.checked.pull_request(&id).or_else(|| around.closing.of(issue));
+    let (title, project, issue_url, pull_request_url, fix) = match &around.mode {
+        FindingMode::Full { projects, closing } => {
+            let test_repo = finding.project_repo().map(ToString::to_string);
+            let issue_repo = row.issue_repo.as_ref().map(|repo| repo.as_str().to_owned());
+            let project = finding
+                .project_slug()
+                .map(str::to_owned)
+                .or_else(|| projects.of_repo(&test_repo?))
+                .or_else(|| projects.of_repo(issue_repo.as_deref()?))
+                .or_else(|| projects.of_repo(waiting?.as_ref()?))
+                .or_else(|| projects.of_subject(row.subject.as_str()));
+            let issue = issue_repo
+                .as_deref()
+                .and_then(|repo| projects.id_of_repo(repo))
+                .zip(issue_number(row));
+            let pull_request = around.pasts.checked.pull_request(&id).or_else(|| closing.of(issue));
+            (
+                finding.title().to_owned(),
+                project,
+                row.issue_url.as_deref().map(str::to_owned),
+                pull_request_url(issue_repo, pull_request),
+                sentinel::solution::recommended(&finding),
+            )
+        },
+        FindingMode::ActNow => (String::new(), None, None, None, None),
+    };
     let mut item = crate::inbox::item::Item {
         id: crate::inbox::item::ItemId::Finding(row.fingerprint.clone()),
-        title: finding.title().to_owned(),
+        title,
         subject: Some(row.subject.as_str().to_owned()),
         probe: Some(row.probe.as_str().to_owned()),
         project,
@@ -282,10 +298,10 @@ fn item_of_finding(
         changed_at: row.issue_updated_at.unwrap_or(row.last_seen),
         stopped_at: row.stopped.then_some(row.last_seen),
         comebacks: comebacks_of(row, around.now),
-        issue_url: row.issue_url.as_deref().map(str::to_owned),
-        pull_request_url: pull_request_url(issue_repo, pull_request),
+        issue_url,
+        pull_request_url,
         repeats: None,
-        fix: sentinel::solution::recommended(&finding),
+        fix,
         signal: Some(crate::inbox::item::Signal {
             finding,
             started_at,
@@ -308,7 +324,10 @@ pub(super) async fn finding_items(
 ) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
     let fingerprints: Vec<_> = rows.iter().map(|row| row.fingerprint.clone()).collect();
     let around = Around {
-        projects: Projects::load(connection).await?,
+        mode: FindingMode::Full {
+            projects: Projects::load(connection).await?,
+            closing: Closing::load(connection, rows.iter().filter_map(issue_number)).await?,
+        },
         waiting: database::queries::inbox::waiting(connection)
             .await?
             .into_iter()
@@ -320,7 +339,6 @@ pub(super) async fn finding_items(
             })
             .collect(),
         pasts: crate::inbox::past::Pasts::load(connection, &fingerprints).await?,
-        closing: Closing::load(connection, rows.iter().filter_map(issue_number)).await?,
         now: connection.now().get(),
     };
     Ok(rows
@@ -334,6 +352,81 @@ pub(super) async fn finding_items(
             },
         })
         .collect())
+}
+
+async fn finding_items_with_checked(
+    connection: &mut database::ReadConnection<'_>,
+    rows: Vec<database::queries::sentinel::SentinelFinding>,
+    checked: crate::fixes::view::Checked,
+) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fingerprints: Vec<_> = rows.iter().map(|row| row.fingerprint.clone()).collect();
+    let around = Around {
+        mode: FindingMode::ActNow,
+        waiting: database::queries::inbox::waiting(connection)
+            .await?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.fingerprint,
+                    row.target_repo.map(database::types::sentinel::SentinelRepo::into_string),
+                )
+            })
+            .collect(),
+        pasts: crate::inbox::past::Pasts::load_with_checked(connection, &fingerprints, checked)
+            .await?,
+        now: connection.now().get(),
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| match crate::sentinel::reconstruct_finding(&row) {
+            Ok(finding) => Some(item_of_finding(&row, finding, &around)),
+            Err(error) => {
+                let fingerprint = row.fingerprint.as_str();
+                tracing::error!(fingerprint, %error, "the inbox can't show a stored finding");
+                None
+            },
+        })
+        .collect())
+}
+
+pub(super) async fn findings_for_act_now(
+    connection: &mut database::ReadConnection<'_>,
+) -> Result<Loaded, database::Error> {
+    let checked =
+        crate::fixes::view::Checked::load(connection, database::queries::inbox::Kind::Finding)
+            .await?;
+    let watched: Vec<_> = checked
+        .active_items()
+        .filter_map(|item| match item {
+            database::queries::inbox::Item::Finding(fingerprint) => Some(fingerprint.clone()),
+            database::queries::inbox::Item::Insight(_)
+            | database::queries::inbox::Item::Suggestion(_) => None,
+        })
+        .collect();
+    let comebacks_min = i32::try_from(COMEBACKS_TO_STAY).unwrap_or(i32::MAX);
+    let page =
+        database::queries::inbox::findings_for_act_now(connection, &watched, comebacks_min).await?;
+    let is_cut = page.more_after().is_some();
+    let read_at = connection.now().get();
+    let items = finding_items_with_checked(connection, page.into_rows(), checked).await?;
+    Ok(Loaded { items, is_cut, read_at })
+}
+
+pub(super) async fn finding_items_for_act_now_by_fingerprints(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprints: &[Fingerprint],
+) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
+    let rows = database::queries::inbox::findings_by_fingerprints(connection, fingerprints).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let checked =
+        crate::fixes::view::Checked::load(connection, database::queries::inbox::Kind::Finding)
+            .await?;
+    finding_items_with_checked(connection, rows, checked).await
 }
 
 pub(super) async fn findings(
@@ -553,6 +646,79 @@ pub(super) async fn insights(
     Ok(Loaded { items: insight_items(connection, rows).await?, is_cut, read_at })
 }
 
+pub(super) async fn insights_for_act_now(
+    connection: &mut database::ReadConnection<'_>,
+) -> Result<Loaded, database::Error> {
+    let kind = database::queries::inbox::Kind::Insight;
+    let checked = crate::fixes::view::Checked::load(connection, kind).await?;
+    let watched: Vec<_> = checked
+        .active_items()
+        .filter_map(|item| match item {
+            database::queries::inbox::Item::Insight(id) => Some(*id),
+            database::queries::inbox::Item::Finding(_)
+            | database::queries::inbox::Item::Suggestion(_) => None,
+        })
+        .collect();
+    let page = database::queries::insights::list_for_act_now(connection, &watched).await?;
+    let is_cut = page.more_after().is_some();
+    let read_at = connection.now().get();
+    let insights = page.into_rows();
+    if insights.is_empty() {
+        return Ok(Loaded { items: Vec::new(), is_cut, read_at });
+    }
+    let previous: Vec<_> =
+        insights.iter().filter_map(|insight| insight.previous_insight_id).collect();
+    let improved = if previous.is_empty() {
+        Vec::new()
+    } else {
+        database::queries::inbox::improved_insights(connection, &previous).await?
+    };
+    let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let items = insights
+        .into_iter()
+        .map(|insight| {
+            let came_back = insight.previous_insight_id.is_some_and(|id| improved.contains(&id));
+            let ruled = grade_insight(&insight, came_back);
+            let (state, note) = state_of_insight(&insight);
+            let id = database::queries::inbox::Item::Insight(insight.id);
+            let choice = crate::inbox::item::choice_in(&regrades, &id);
+            let issue_url = insight.lifecycle.github_issue_number().map(|_| String::new());
+            let mut item = crate::inbox::item::Item {
+                id: crate::inbox::item::ItemId::Insight(insight.id),
+                title: String::new(),
+                subject: None,
+                probe: None,
+                project: None,
+                goal: goal_of_insight(&insight),
+                state,
+                note,
+                grade: ruled.grade,
+                reason: String::new(),
+                ruled: ruled.clone(),
+                choice,
+                weight: insight.rank_score.get(),
+                started_at: insight.created_at,
+                raised_at: insight.created_at,
+                changed_at: insight.updated_at,
+                stopped_at: None,
+                comebacks: 0,
+                issue_url,
+                pull_request_url: None,
+                signal: None,
+                repeats: insight
+                    .fingerprint
+                    .as_ref()
+                    .and_then(database::types::insights::InsightFingerprint::copied_finding),
+                fix: None,
+            };
+            item.grade_by(ruled);
+            checked.apply(&mut item, &id, insight.created_at);
+            item
+        })
+        .collect();
+    Ok(Loaded { items, is_cut, read_at })
+}
+
 const fn state_of_suggestion(
     state: database::types::loops::SuggestionState,
 ) -> crate::inbox::item::State {
@@ -700,4 +866,87 @@ pub(super) async fn suggestions(
     }
     let read_at = connection.now().get();
     Ok(Loaded { items: suggestion_items(connection, rows).await?, is_cut, read_at })
+}
+
+pub(super) async fn suggestions_for_act_now(
+    connection: &mut database::ReadConnection<'_>,
+) -> Result<Loaded, database::Error> {
+    let kind = database::queries::inbox::Kind::Suggestion;
+    let checked = crate::fixes::view::Checked::load(connection, kind).await?;
+    let watched: Vec<_> = checked
+        .active_items()
+        .filter_map(|item| match item {
+            database::queries::inbox::Item::Suggestion(id) => Some(*id),
+            database::queries::inbox::Item::Finding(_)
+            | database::queries::inbox::Item::Insight(_) => None,
+        })
+        .collect();
+    let states: Vec<_> = database::types::loops::SuggestionState::ALL
+        .iter()
+        .copied()
+        .filter(|state| state_of_suggestion(*state).tray() != crate::inbox::item::Tray::Done)
+        .collect();
+    let page =
+        database::queries::suggestions::list_for_act_now(connection, &states, &watched).await?;
+    let is_cut = page.more_after().is_some();
+    let read_at = connection.now().get();
+    let rows = page.into_rows();
+    if rows.is_empty() {
+        return Ok(Loaded { items: Vec::new(), is_cut, read_at });
+    }
+    let high_ids: Vec<_> = rows
+        .iter()
+        .filter(|suggestion| suggestion.impact == database::types::loops::SuggestionLevel::High)
+        .map(|suggestion| suggestion.id)
+        .collect();
+    let measured = if high_ids.is_empty() {
+        Vec::new()
+    } else {
+        database::queries::inbox::measured_suggestions(connection, &high_ids).await?
+    };
+    let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let items = rows
+        .into_iter()
+        .map(|suggestion| {
+            let ruled = grade_suggestion(suggestion.impact, measured.contains(&suggestion.id));
+            let id = database::queries::inbox::Item::Suggestion(suggestion.id);
+            let choice = crate::inbox::item::choice_in(&regrades, &id);
+            let weight = match suggestion.impact {
+                database::types::loops::SuggestionLevel::Low => 0.0,
+                database::types::loops::SuggestionLevel::Medium => 1.0,
+                database::types::loops::SuggestionLevel::High => 2.0,
+            };
+            let mut item = crate::inbox::item::Item {
+                id: crate::inbox::item::ItemId::Suggestion(suggestion.public_id),
+                title: String::new(),
+                subject: None,
+                probe: None,
+                project: None,
+                goal: crate::inbox::item::Goal::Reliability,
+                state: state_of_suggestion(suggestion.state),
+                note: None,
+                grade: ruled.grade,
+                reason: String::new(),
+                ruled: ruled.clone(),
+                choice,
+                weight,
+                started_at: suggestion.created_at,
+                raised_at: suggestion.created_at,
+                changed_at: suggestion.state_changed_at,
+                stopped_at: None,
+                comebacks: 0,
+                issue_url: None,
+                pull_request_url: None,
+                signal: None,
+                repeats: None,
+                fix: None,
+            };
+            item.grade_by(ruled);
+            let answered_at =
+                suggestion.outcome.map_or(suggestion.created_at, |_| suggestion.state_changed_at);
+            checked.apply(&mut item, &id, answered_at);
+            item
+        })
+        .collect();
+    Ok(Loaded { items, is_cut, read_at })
 }

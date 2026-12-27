@@ -268,6 +268,15 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    #[sql_name = "cardinality"]
+    fn timestamp_array_cardinality(
+        values: diesel::sql_types::Array<
+            diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+        >,
+    ) -> diesel::sql_types::Integer;
+}
+
+diesel::define_sql_function! {
     #[sql_name = "record_job_offers"]
     fn record_job_offers(
         job_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,

@@ -1343,6 +1343,44 @@ pub async fn list_for_inbox(
     rows.try_map(Insight::from_row)
 }
 
+pub async fn list_for_act_now(
+    connection: &mut crate::ReadConnection<'_>,
+    watched: &[crate::types::InsightId],
+) -> Result<crate::Page<Insight>, crate::Error> {
+    let active = [
+        crate::types::insights::InsightState::Open,
+        crate::types::insights::InsightState::Tracking,
+    ];
+    let is_active = crate::schema::insights::state
+        .eq_any(active)
+        .and(crate::schema::insights::resolved_at.is_null());
+    let [logs, metrics, traces] = crate::types::insights::FINDING_COPY_PREFIXES;
+    let starts_with = |prefix| {
+        database_schema::sql_functions::insight_fingerprint_starts_with(
+            crate::schema::insights::fingerprint,
+            prefix,
+        )
+    };
+    let is_copy = starts_with(logs).or(starts_with(metrics)).or(starts_with(traces));
+    let is_shown = crate::schema::insights::fingerprint
+        .is_null()
+        .or(diesel::dsl::not(is_copy))
+        .or(is_answered());
+    let query = crate::schema::insights::table
+        .filter(is_shown)
+        .select(InsightRow::as_select())
+        .order((crate::schema::insights::updated_at.desc(), crate::schema::insights::id.desc()));
+    let rows = if watched.is_empty() {
+        query.filter(is_active).load_page(connection, crate::queries::inbox::ACTIVE_MAX).await?
+    } else {
+        query
+            .filter(is_active.or(crate::schema::insights::id.eq_any(watched)))
+            .load_page(connection, crate::queries::inbox::ITEMS_MAX)
+            .await?
+    };
+    rows.try_map(Insight::from_row)
+}
+
 pub async fn shown_copies_of(
     connection: &mut crate::ReadConnection<'_>,
     findings: &[crate::types::sentinel::SentinelFingerprint],
