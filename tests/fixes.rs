@@ -15,7 +15,7 @@ mod tests {
     const CONFIG: &str = r#"
 [sentinel]
 default_repo = "acme/shop"
-garimpo_url = "https://garimpo.test"
+console_url = "https://garimpo.test"
 default_visibility = "private"
 
 [[metric_probe]]

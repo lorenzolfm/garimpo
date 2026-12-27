@@ -536,7 +536,7 @@
       </p>
     </SurfaceCard>
   {:else}
-    <DataTable caption="Runs" columns={runColumns} density="compact">
+    <DataTable caption="Runs" columns={runColumns} density="compact" stickyLastColumn>
       {#each data.runs as run (run.id)}
         {@const project = data.projectSummaries[run.projectId]}
         {@const refLabel = run.refName.replace(/^refs\/heads\//, "")}

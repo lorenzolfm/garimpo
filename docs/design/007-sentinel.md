@@ -758,7 +758,7 @@ one pass, as `project_config` does.
 [sentinel]
 default_repo = "lorenzolfm/homelab"      # owner/name
 grafana_url = "https://grafana.example"  # links in issues point here
-garimpo_url = "https://garimpo.example"  # optional; allowed host for AI triage links
+console_url = "https://garimpo.example"  # optional; allowed host for AI triage links
 min_severity = "warning"
 max_suggestions_per_hour = 5
 max_suggestions_per_day = 20

@@ -67,13 +67,18 @@ pub(crate) fn section(out: &mut String, heading: &str, text: &str) {
     out.push_str(text.trim_end());
 }
 
+fn console_url(base_url: Option<&str>) -> Option<sentinel::config::ConsoleUrl> {
+    base_url.and_then(|raw| sentinel::config::ConsoleUrl::parse(raw).ok())
+}
+
 fn evidence(detail: &database::queries::suggestions::Detail, base_url: Option<&str>) -> String {
+    let console = console_url(base_url);
     let mut lines = Vec::with_capacity(detail.signals.len() + detail.runs.len());
     for run in &detail.runs {
         let id = *run.run_public_id;
-        let name = base_url.map_or_else(
+        let name = console.as_ref().map_or_else(
             || format!("Run `{id}`"),
-            |base| format!("[Run {}]({base}/runs/{id})", *run.run_id),
+            |console| format!("[Run {}]({})", *run.run_id, console.run(id)),
         );
         lines.push(format!(
             "- {name} ({}, {}): {}",
@@ -118,11 +123,11 @@ fn cited_page(
     base_url: Option<&str>,
 ) -> String {
     let size = page.viewport.label();
-    let screen = base_url.map_or_else(
+    let screen = console_url(base_url).map_or_else(
         || size.to_owned(),
-        |base| {
+        |console| {
             let id = *detail.listed.suggestion.public_id;
-            format!("[{size}]({base}/suggestions/{id}/screens/{})", *page.screen_public_id)
+            format!("[{size}]({})", console.suggestion_screen(id, *page.screen_public_id))
         },
     );
     let mut text = format!(
@@ -178,7 +183,7 @@ fn screens(
     version_id: Option<database::types::DesignVersionId>,
     base_url: Option<&str>,
 ) -> String {
-    let Some(base) = base_url else {
+    let Some(console) = console_url(base_url) else {
         return String::new();
     };
     let id = *detail.listed.suggestion.public_id;
@@ -186,7 +191,7 @@ fn screens(
         .screens_of(version_id)
         .map(|screen| {
             let name = screen.viewport.label();
-            format!("[{name}]({base}/suggestions/{id}/screens/{})", *screen.public_id)
+            format!("[{name}]({})", console.suggestion_screen(id, *screen.public_id))
         })
         .collect();
     format!(" ({})", links.join(", "))
@@ -338,12 +343,10 @@ pub(crate) fn not_taken(
 #[must_use]
 pub fn footer(suggestion: database::types::Uuidv7, base_url: Option<&str>) -> String {
     let id = *suggestion;
-    let origin = base_url.map_or_else(
+    let origin = console_url(base_url).map_or_else(
         || format!("Started by a person from garimpo suggestion `{id}`."),
-        |base| {
-            format!(
-                "Started by a person from [a garimpo suggestion]({base}/inbox/suggestion/{id})."
-            )
+        |console| {
+            format!("Started by a person from [a garimpo suggestion]({}).", console.suggestion(id))
         },
     );
     format!("---\n\n{origin}\n\n<!-- garimpo-suggestion: {id} -->")

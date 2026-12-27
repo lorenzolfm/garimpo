@@ -73,8 +73,8 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
     assert_eq!(config.policy().default_repo().to_string(), "lorenzolfm/homelab");
     assert_eq!(config.policy().default_evidence(), sentinel::config::EvidencePolicy::Templates);
     assert_eq!(
-        config.policy().garimpo_url().map(sentinel::config::GarimpoUrl::as_str),
-        Some("https://garimpo.lorenzo.sh")
+        config.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
+        Some("https://garimpo.tail174781.ts.net")
     );
     assert_eq!(config.policy().limits().per_hour, 5);
     assert_eq!(config.policy().limits().per_day, 20);
@@ -977,7 +977,7 @@ reason = "   "
 }
 
 #[test]
-fn garimpo_url_and_daily_model_call_cap_validate_bounds_and_defaults() {
+fn console_url_and_daily_model_call_cap_validate_bounds_and_defaults() {
     let minimal = r#"
 [sentinel]
 default_repo = "a/b"
@@ -986,14 +986,14 @@ default_repo = "a/b"
 name = "alerts"
 "#;
     let parsed = sentinel::config::parse(minimal).unwrap();
-    assert_eq!(parsed.policy().garimpo_url(), None);
+    assert_eq!(parsed.policy().console_url(), None);
     assert_eq!(parsed.policy().max_model_calls_per_day(), 20);
 
     let full = format!(
         r#"
 [sentinel]
 default_repo = "a/b"
-garimpo_url = "https://garimpo.lorenzo.sh/"
+console_url = "https://garimpo.lorenzo.sh/"
 max_model_calls_per_day = {}
 
 [[alert_probe]]
@@ -1003,11 +1003,11 @@ name = "alerts"
     );
     let parsed = sentinel::config::parse(&full).unwrap();
     assert_eq!(
-        parsed.policy().garimpo_url().map(sentinel::config::GarimpoUrl::as_str),
+        parsed.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
         Some("https://garimpo.lorenzo.sh")
     );
     assert_eq!(
-        parsed.policy().garimpo_url().map(sentinel::config::GarimpoUrl::authority),
+        parsed.policy().console_url().map(sentinel::config::ConsoleUrl::authority),
         Some("garimpo.lorenzo.sh")
     );
     assert_eq!(
@@ -1041,22 +1041,47 @@ name = "alerts"
     let bad_url = r#"
 [sentinel]
 default_repo = "a/b"
-garimpo_url = "https://garimpo.lorenzo.sh?x=1"
+console_url = "https://garimpo.lorenzo.sh?x=1"
 
 [[alert_probe]]
 name = "alerts"
 "#;
-    assert!(rejects_only(bad_url, "sentinel.garimpo_url"));
+    assert!(rejects_only(bad_url, "sentinel.console_url"));
 
     let port_only_url = r#"
 [sentinel]
 default_repo = "a/b"
-garimpo_url = "https://:443"
+console_url = "https://:443"
 
 [[alert_probe]]
 name = "alerts"
 "#;
-    assert!(rejects_only(port_only_url, "sentinel.garimpo_url"));
+    assert!(rejects_only(port_only_url, "sentinel.console_url"));
+
+    let legacy_key = r#"
+[sentinel]
+default_repo = "a/b"
+garimpo_url = "https://garimpo.tail174781.ts.net/"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    let parsed_legacy = sentinel::config::parse(legacy_key).unwrap();
+    assert_eq!(
+        parsed_legacy.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
+        Some("https://garimpo.tail174781.ts.net")
+    );
+
+    let duplicate_keys = r#"
+[sentinel]
+default_repo = "a/b"
+console_url = "https://a.example"
+garimpo_url = "https://b.example"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert!(sentinel::config::parse(duplicate_keys).is_err());
 }
 
 #[test]

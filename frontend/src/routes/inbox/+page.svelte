@@ -64,6 +64,12 @@
 
   const now = $derived(Math.max(data.now, clock));
   const query = $derived(data.query);
+  const trayCounts = $derived(
+    isFiltered(query) || !data.summary ? data.counts : data.summary.counts,
+  );
+  const needsYouCount = $derived(
+    data.summary ? data.summary.counts["needs-you"] : data.counts["needs-you"],
+  );
   const isLoading = $derived(navigating.to?.route.id === "/inbox");
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const here = $derived(inboxHref(query, { group: query.group, skip: query.skip }));
@@ -210,7 +216,9 @@
     {:else}
       <h2 id="act-now" class="sr-only">Act now</h2>
       {#if !findingsMissing && !data.sentinelPaused}
-        <p class="text-sm text-fg-secondary">Nothing to act on now.</p>
+        <p class="text-sm text-fg-secondary">
+          {needsYouCount === 0 ? "Nothing to act on now." : "Nothing critical."}
+        </p>
       {/if}
     {/if}
     {#if findingsMissing}
@@ -236,7 +244,7 @@
                aria-[current=page]:font-semibold aria-[current=page]:text-fg-primary"
       >
         {tray.label}
-        <span class="font-mono text-xs">{data.counts[tray.id]}</span>
+        <span class="font-mono text-xs">{trayCounts[tray.id]}</span>
       </a>
     {/each}
   </nav>

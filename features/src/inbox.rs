@@ -163,12 +163,35 @@ pub struct ActNow {
     pub is_partial: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxSummary {
+    pub summary: view::Summary,
+    pub missing: Vec<item::Kind>,
+    pub is_cut: bool,
+    pub paused: bool,
+}
+
 pub async fn count_act_now(pool: &database::Pool) -> Result<ActNow, database::Error> {
     let everything = load(pool).await?;
     let rows = view::rows(everything.items);
     Ok(ActNow {
         problems: view::count_problems(view::act_now(&rows)),
         is_partial: !everything.missing.is_empty(),
+    })
+}
+
+pub async fn summary(pool: &database::Pool) -> Result<InboxSummary, database::Error> {
+    let paused = pool.read(async move |connection| {
+        Ok(database::queries::sentinel::control(connection).await?.paused())
+    });
+    let (everything, paused) = tokio::join!(load(pool), paused);
+    let everything = everything?;
+    let rows = view::rows(everything.items);
+    Ok(InboxSummary {
+        summary: view::summary(&rows),
+        missing: everything.missing,
+        is_cut: everything.is_cut,
+        paused: paused?,
     })
 }
 

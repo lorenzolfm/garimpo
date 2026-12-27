@@ -852,7 +852,7 @@ fn elsewhere(finding: &crate::finding::Finding, context: crate::render::Context<
     let happened = crate::render::what_happened(finding, context).trim().to_owned();
     let mut body = String::new();
     section(&mut body, "Problem", &happened);
-    let link = crate::render::link_to(finding, context.garimpo_url);
+    let link = crate::render::link_to(finding, context.console_url);
     let evidence = link.map_or_else(
         || "The evidence is in garimpo.".to_owned(),
         |link| format!("The evidence is in garimpo: [{}]({}).", link.label, link.url),

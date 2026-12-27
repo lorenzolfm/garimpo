@@ -715,6 +715,7 @@ fn a_listing_has_the_rows_the_order_the_groups_and_the_counts_of_the_page() {
                     suggested: card.suggested,
                     in_progress: card.in_progress,
                     ready_for_review: card.ready_for_review,
+                    held: card.held,
                     rows_total: card.rows_total,
                 })
                 .collect();
@@ -760,4 +761,48 @@ fn an_id_is_read_from_its_own_text_and_only_as_its_own_kind() {
     ] {
         assert_eq!(crate::inbox::item::ItemId::parse(kind, raw), None, "{raw}");
     }
+}
+
+#[test]
+fn summary_counts_trays_act_now_and_pending_by_kind_including_held() {
+    let items = vec![
+        finding(1, sentinel::grade::Grade::Critical, crate::inbox::item::State::Suggested),
+        finding(2, sentinel::grade::Grade::Medium, crate::inbox::item::State::Held),
+        finding(3, sentinel::grade::Grade::Low, crate::inbox::item::State::Filed),
+        insight(4, sentinel::grade::Grade::High, crate::inbox::item::State::Suggested),
+        suggestion(5, sentinel::grade::Grade::Medium, crate::inbox::item::State::ReadyForReview),
+        finding(6, sentinel::grade::Grade::Low, crate::inbox::item::State::Snoozed),
+        finding(7, sentinel::grade::Grade::Low, crate::inbox::item::State::Resolved),
+    ];
+    let rows = crate::inbox::view::rows(items);
+    let summary = crate::inbox::view::summary(&rows);
+    assert_eq!(summary.act_now, 1);
+    assert_eq!(summary.needs_you, 4);
+    assert_eq!(summary.in_flight, 1);
+    assert_eq!(summary.snoozed, 1);
+    assert_eq!(summary.done, 1);
+    assert_eq!(summary.findings, 2);
+    assert_eq!(summary.insights, 1);
+    assert_eq!(summary.suggestions, 1);
+
+    let view = crate::inbox::view::view(
+        &rows,
+        &crate::inbox::view::Query {
+            tray: crate::inbox::item::Tray::NeedsYou,
+            filter: crate::inbox::view::Filter::default(),
+            grouping: crate::inbox::view::Grouping::Goal,
+            group: None,
+            skip: 0,
+        },
+        NOW,
+    );
+    let reliability = view
+        .cards
+        .iter()
+        .find(|card| {
+            card.group == crate::inbox::view::Group::Goal(crate::inbox::item::Goal::Reliability)
+        })
+        .unwrap();
+    assert_eq!(reliability.suggested, 1);
+    assert_eq!(reliability.held, 1);
 }

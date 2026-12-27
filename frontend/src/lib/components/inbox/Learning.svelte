@@ -302,6 +302,7 @@
           </div>
           <DataTable
             caption="Outcomes by check"
+            stickyLastColumn
             columns={[
               { label: "Check" },
               { label: "Raised", align: "right" },

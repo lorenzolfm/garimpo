@@ -1165,7 +1165,11 @@
         <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
       </SurfaceCard>
     {:else}
-      <DataTable caption="Recurring fuzzing and mutation schedules" columns={scheduleColumns}>
+      <DataTable
+        caption="Recurring fuzzing and mutation schedules"
+        columns={scheduleColumns}
+        stickyLastColumn
+      >
         {#each filteredSchedules as schedule (schedule.publicId)}
           {@const browserWindow = formatScheduleStartInBrowser(schedule)}
           {@const busy = togglingScheduleId === schedule.publicId}
@@ -1370,7 +1374,11 @@
         <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
       </SurfaceCard>
     {:else}
-      <DataTable caption="Declarative CI schedules from garimpo.toml" columns={ciScheduleColumns}>
+      <DataTable
+        caption="Declarative CI schedules from garimpo.toml"
+        columns={ciScheduleColumns}
+        stickyLastColumn
+      >
         {#each filteredCiSchedules as schedule (schedule.publicId)}
           <tr class="hover:bg-surface-subtle">
             <td class="whitespace-nowrap px-3 py-3 font-medium text-fg-primary">
