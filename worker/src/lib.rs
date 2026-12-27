@@ -2222,6 +2222,35 @@ memory_mib = 2048
         let rendered = String::from_utf8(out).unwrap();
         assert_eq!(rendered, "project.slug: demo-project\nfuzz_targets: 1\nmutation_targets: 1\n");
 
+        let schedule_only_dir = temp.path().join("schedule-only");
+        std::fs::create_dir_all(&schedule_only_dir).unwrap();
+        let schedule_only_garimpo = schedule_only_dir.join("garimpo.toml");
+        std::fs::write(
+            &schedule_only_garimpo,
+            r#"
+[project]
+slug = "demo-schedule-only"
+repo_url = "https://github.com/example/demo-schedule-only"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "nightly"
+cron = "0 4 * * *"
+"#,
+        )
+        .unwrap();
+        let mut schedule_out = Vec::new();
+        crate::run(
+            &crate::Command::ValidateConfig { path: schedule_only_garimpo },
+            &mut schedule_out,
+        )
+        .unwrap();
+        let schedule_rendered = String::from_utf8(schedule_out).unwrap();
+        assert_eq!(
+            schedule_rendered,
+            "project.slug: demo-schedule-only\nfuzz_targets: 0\nmutation_targets: 0\n",
+        );
+
         let invalid_dir = temp.path().join("invalid");
         std::fs::create_dir_all(&invalid_dir).unwrap();
         let invalid_garimpo = invalid_dir.join("garimpo.toml");

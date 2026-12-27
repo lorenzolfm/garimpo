@@ -679,3 +679,34 @@ pub async fn set_target_enabled(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn prepare_config_sync_accepts_schedule_only_manifest_and_rejects_empty() {
+        let schedule_only = r#"
+[project]
+slug = "sched-only"
+repo_url = "https://github.com/lorenzolfm/sched-only"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "nightly"
+cron = "0 4 * * *"
+"#;
+        let prepared = super::prepare_config_sync(schedule_only).unwrap();
+        assert_eq!(prepared.slug, "sched-only");
+        assert_eq!(prepared.targets, []);
+        assert_eq!(prepared.ci_schedules.len(), 1);
+        assert_eq!(prepared.ci_schedules[0].name.as_deref(), Some("nightly"));
+
+        let empty = r#"
+[project]
+slug = "empty"
+repo_url = "https://github.com/lorenzolfm/empty"
+default_branch = "main"
+"#;
+        let error = super::prepare_config_sync(empty).unwrap_err();
+        assert!(error.contains("triggers.schedules"), "unexpected error: {error}");
+    }
+}
