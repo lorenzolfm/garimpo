@@ -3550,3 +3550,588 @@ async fn control_list_cache_machines_returns_ordered_publishers_and_usage() {
     assert_eq!(listed.machines_max, u32::from(database::queries::nix_cache_machines::MACHINES_MAX));
     drop(closer);
 }
+
+#[tokio::test]
+async fn cache_retention_does_not_block_concurrent_uploads_or_reads() {
+    use features::nix_cache::NarReader as _;
+    use features::nix_cache::NarWriter as _;
+
+    let database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&database).await;
+    let dir = temp_cache_dir("retention-no-stall");
+    let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+    store.ensure_ready().unwrap();
+    let name = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let cache = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &seal::testing::cipher(), &name),
+    )
+    .await
+    .unwrap();
+
+    let kept_raw = b"kept-nar-for-concurrent-reads".to_vec();
+    let kept_hash = sha256(&kept_raw);
+    let kept_compressed = zstd::stream::encode_all(kept_raw.as_slice(), 1).unwrap();
+    let kept_file_sha = sha256(&kept_compressed);
+    store.write_compressed_nar_bytes(&kept_hash, &kept_compressed).unwrap();
+    let kept_input = database::queries::nix_cache::RecordNarinfoInput {
+        cache_id: cache.id,
+        store_path: database::types::nix_cache::NixStorePath::parse(
+            "/nix/store/00000000000000000000000000009998-kept",
+        )
+        .unwrap(),
+        nar_sha256: kept_hash,
+        nar_size: database::types::PositiveBigint::try_from(i64::try_from(kept_raw.len()).unwrap())
+            .unwrap(),
+        file_sha256: kept_file_sha,
+        file_size: database::types::PositiveBigint::try_from(
+            i64::try_from(kept_compressed.len()).unwrap(),
+        )
+        .unwrap(),
+        compression: database::types::nix_cache::NixNarCompression::Zstd,
+        deriver: None,
+        references_basenames: database::types::nix_cache::NixReferences::empty(),
+        signatures: database::types::nix_cache::NixSignatures::empty(),
+        ca: None,
+    };
+    let recorded = database::within(
+        database::Budget::of(1),
+        features::nix_cache::record_narinfo(&pool, kept_input),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded, features::nix_cache::RecordNarinfoOutcome::Inserted);
+
+    let shared_guard = store.read_guard().await.unwrap();
+    let no_op_policy = retention_policy(14, i64::MAX, 0);
+    let removed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        garimpo::cache::retention::collect(&pool, &store, no_op_policy),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(removed, 0);
+    drop(shared_guard);
+
+    let batch = usize::from(database::queries::nix_cache::PRUNE_BATCH);
+    let victim_count = batch + 64;
+    let victim_compressed = zstd::stream::encode_all(b"victim-payload".as_slice(), 1).unwrap();
+    let victim_size = i64::try_from(victim_compressed.len()).unwrap();
+    let inserted = client
+        .execute(
+            "WITH nars AS (
+               INSERT INTO nix_cache_nars
+                 (nar_sha256, nar_size, file_sha256, file_size, compression, created_at)
+               SELECT digest, 14, digest, $2::bigint, 'zstd', now() - interval '30 days'
+                 FROM (SELECT decode(lpad(to_hex(n), 64, '0'), 'hex') AS digest
+                         FROM generate_series(1, $1::int) n) hashes
+               RETURNING id
+             )
+             INSERT INTO nix_cache_narinfos
+               (cache_id, nar_id, store_hash, store_path, references_basenames,
+                signatures, created_at)
+             SELECT $3, id, lpad(id::text, 32, '0'),
+                    '/nix/store/' || lpad(id::text, 32, '0') || '-victim', '{}', '{}',
+                    now() - interval '30 days'
+               FROM nars",
+            &[&i32::try_from(victim_count).unwrap(), &victim_size, &*cache.id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, u64::try_from(victim_count).unwrap());
+    for n in 1..=victim_count {
+        let hex = format!("{n:064x}");
+        let hash = database::types::nix_cache::decode_hex_sha256(&hex).unwrap();
+        let path = store.nar_path(&hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &victim_compressed).unwrap();
+    }
+
+    let kept_bytes = i64::try_from(kept_compressed.len()).unwrap();
+    let policy = retention_policy(14, kept_bytes + 1, kept_bytes);
+    let collect_pool = pool.clone();
+    let collect_store = std::sync::Arc::clone(&store);
+    let collect_task = tokio::spawn(async move {
+        garimpo::cache::retention::collect(&collect_pool, &collect_store, policy).await.unwrap()
+    });
+
+    let upload_store = std::sync::Arc::clone(&store);
+    let upload_task = tokio::spawn(async move {
+        for index in 0_u32..8 {
+            let raw = format!("concurrent-upload-{index}").into_bytes();
+            let compressed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+            let nar_sha = sha256(&raw);
+            let file_sha = sha256(&compressed);
+            let nar_size =
+                database::types::PositiveBigint::try_from(i64::try_from(raw.len()).unwrap())
+                    .unwrap();
+            let file_size =
+                database::types::PositiveBigint::try_from(i64::try_from(compressed.len()).unwrap())
+                    .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(features::nix_cache::NarUploadChunk::Data(compressed)).await.unwrap();
+            tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+            drop(tx);
+            let staged = upload_store
+                .receive_and_store_nar(nar_sha, nar_size, file_sha, file_size, rx)
+                .await
+                .unwrap();
+            drop(staged);
+        }
+    });
+
+    let read_store = std::sync::Arc::clone(&store);
+    let read_pool = pool.clone();
+    let read_cache = name.clone();
+    let read_task = tokio::spawn(async move {
+        for _ in 0..8 {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::nix_cache::open_cached_nar(
+                    &read_pool,
+                    read_store.as_ref(),
+                    &read_cache,
+                    &kept_hash,
+                    features::nix_cache::NarReadMode::Get { offset: 0 },
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, features::nix_cache::NarDownloadOutcome::Found(_)));
+        }
+    });
+
+    let (removed, (), ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let removed = collect_task.await.unwrap();
+        upload_task.await.unwrap();
+        read_task.await.unwrap();
+        (removed, (), ())
+    })
+    .await
+    .unwrap();
+    assert_eq!(removed, victim_count);
+    assert!(store.nar_exists(&kept_hash).unwrap());
+    drop(closer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_retention_skips_nars_held_by_uploader_or_streaming_reader() {
+    use features::nix_cache::NarWriter as _;
+
+    let database = database::testing::test_database().await;
+    let (pool, closer, _client) = pool_of(&database).await;
+    let dir = temp_cache_dir("retention-guards");
+    let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+    store.ensure_ready().unwrap();
+    let name = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let cache = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &seal::testing::cipher(), &name),
+    )
+    .await
+    .unwrap();
+
+    let staged_raw = b"in-flight-uploaded-nar".to_vec();
+    let staged_compressed = zstd::stream::encode_all(staged_raw.as_slice(), 1).unwrap();
+    let staged_hash = sha256(&staged_raw);
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(features::nix_cache::NarUploadChunk::Data(staged_compressed.clone())).await.unwrap();
+    tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+    drop(tx);
+    let staged = store
+        .receive_and_store_nar(
+            staged_hash,
+            database::types::PositiveBigint::try_from(i64::try_from(staged_raw.len()).unwrap())
+                .unwrap(),
+            sha256(&staged_compressed),
+            database::types::PositiveBigint::try_from(
+                i64::try_from(staged_compressed.len()).unwrap(),
+            )
+            .unwrap(),
+            rx,
+        )
+        .await
+        .unwrap();
+
+    let reader_raw = b"streaming-reader-nar".to_vec();
+    let reader_compressed = zstd::stream::encode_all(reader_raw.as_slice(), 1).unwrap();
+    let reader_hash = sha256(&reader_raw);
+    store.write_compressed_nar_bytes(&reader_hash, &reader_compressed).unwrap();
+    let recorded = database::within(
+        database::Budget::of(1),
+        features::nix_cache::record_narinfo(
+            &pool,
+            database::queries::nix_cache::RecordNarinfoInput {
+                cache_id: cache.id,
+                store_path: database::types::nix_cache::NixStorePath::parse(
+                    "/nix/store/00000000000000000000000000009997-reader",
+                )
+                .unwrap(),
+                nar_sha256: reader_hash,
+                nar_size: database::types::PositiveBigint::try_from(
+                    i64::try_from(reader_raw.len()).unwrap(),
+                )
+                .unwrap(),
+                file_sha256: sha256(&reader_compressed),
+                file_size: database::types::PositiveBigint::try_from(
+                    i64::try_from(reader_compressed.len()).unwrap(),
+                )
+                .unwrap(),
+                compression: database::types::nix_cache::NixNarCompression::Zstd,
+                deriver: None,
+                references_basenames: database::types::nix_cache::NixReferences::empty(),
+                signatures: database::types::nix_cache::NixSignatures::empty(),
+                ca: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded, features::nix_cache::RecordNarinfoOutcome::Inserted);
+
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::nix_cache::open_cached_nar(
+            &pool,
+            store.as_ref(),
+            &name,
+            &reader_hash,
+            features::nix_cache::NarReadMode::Get { offset: 0 },
+        ),
+    )
+    .await
+    .unwrap();
+    let features::nix_cache::NarDownloadOutcome::Found(opened) = outcome else {
+        panic!("expected cached NAR to open");
+    };
+
+    let policy = retention_policy(14, 1, 0);
+    let removed = garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(store.nar_exists(&staged_hash).unwrap());
+    assert!(store.nar_exists(&reader_hash).unwrap());
+
+    drop(staged);
+    drop(opened);
+    let removed_after = garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap();
+    assert_eq!(removed_after, 0);
+    assert!(!store.nar_exists(&staged_hash).unwrap());
+    assert!(!store.nar_exists(&reader_hash).unwrap());
+    drop(closer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_retention_preserves_victim_reuploaded_between_prune_and_unlink() {
+    use features::nix_cache::NarWriter as _;
+
+    let database = database::testing::test_database().await;
+    let (pool, closer, _client) = pool_of(&database).await;
+    let dir = temp_cache_dir("retention-reupload");
+    let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+    store.ensure_ready().unwrap();
+    let name = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let cache = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &seal::testing::cipher(), &name),
+    )
+    .await
+    .unwrap();
+
+    let stage_and_record = |store_path: &'static str, raw: Vec<u8>| {
+        let store = std::sync::Arc::clone(&store);
+        let pool = pool.clone();
+        async move {
+            let compressed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+            let nar_sha = sha256(&raw);
+            let file_sha = sha256(&compressed);
+            let nar_size =
+                database::types::PositiveBigint::try_from(i64::try_from(raw.len()).unwrap())
+                    .unwrap();
+            let file_size =
+                database::types::PositiveBigint::try_from(i64::try_from(compressed.len()).unwrap())
+                    .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(features::nix_cache::NarUploadChunk::Data(compressed.clone())).await.unwrap();
+            tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+            drop(tx);
+            let staged = store
+                .receive_and_store_nar(nar_sha, nar_size, file_sha, file_size, rx)
+                .await
+                .unwrap();
+            let recorded = database::within(
+                database::Budget::of(1),
+                features::nix_cache::record_narinfo(
+                    &pool,
+                    database::queries::nix_cache::RecordNarinfoInput {
+                        cache_id: cache.id,
+                        store_path: database::types::nix_cache::NixStorePath::parse(store_path)
+                            .unwrap(),
+                        nar_sha256: nar_sha,
+                        nar_size,
+                        file_sha256: staged.file_sha256,
+                        file_size: staged.file_size,
+                        compression: database::types::nix_cache::NixNarCompression::Zstd,
+                        deriver: None,
+                        references_basenames: database::types::nix_cache::NixReferences::empty(),
+                        signatures: database::types::nix_cache::NixSignatures::empty(),
+                        ca: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(recorded, features::nix_cache::RecordNarinfoOutcome::Inserted);
+            drop(staged);
+            (nar_sha, raw, compressed)
+        }
+    };
+
+    let path_a = "/nix/store/00000000000000000000000000009995-reupload-staged";
+    let path_b = "/nix/store/00000000000000000000000000009996-reupload-committed";
+    let (hash_a, raw_a, compressed_a) =
+        stage_and_record(path_a, b"victim-a-reuploaded-while-staged".to_vec()).await;
+    let (hash_b, raw_b, compressed_b) =
+        stage_and_record(path_b, b"victim-b-reuploaded-and-committed".to_vec()).await;
+
+    let victims = database::within(
+        database::Budget::of(1),
+        pool.write(async |connection| {
+            database::queries::nix_cache::prune(connection, time::Duration::days(14), 0).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(victims.len(), 2);
+
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(4);
+    tx_a.send(features::nix_cache::NarUploadChunk::Data(compressed_a.clone())).await.unwrap();
+    tx_a.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+    drop(tx_a);
+    let staged_a = store
+        .receive_and_store_nar(
+            hash_a,
+            database::types::PositiveBigint::try_from(i64::try_from(raw_a.len()).unwrap()).unwrap(),
+            sha256(&compressed_a),
+            database::types::PositiveBigint::try_from(i64::try_from(compressed_a.len()).unwrap())
+                .unwrap(),
+            rx_a,
+        )
+        .await
+        .unwrap();
+
+    stage_and_record(path_b, raw_b).await;
+
+    garimpo::cache::retention::remove_unreferenced_for_test(&pool, &store, victims).await.unwrap();
+    assert!(store.nar_exists(&hash_a).unwrap());
+    assert!(store.nar_exists(&hash_b).unwrap());
+    assert_eq!(std::fs::read(store.nar_path(&hash_b)).unwrap(), compressed_b);
+
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::nix_cache::open_cached_nar(
+            &pool,
+            store.as_ref(),
+            &name,
+            &hash_b,
+            features::nix_cache::NarReadMode::Get { offset: 0 },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, features::nix_cache::NarDownloadOutcome::Found(_)));
+
+    drop(staged_a);
+    drop(closer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "benchmark"]
+async fn bench_collect_concurrent_upload_and_read_latency() {
+    use features::nix_cache::NarWriter as _;
+    use std::io::Write as _;
+
+    let database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&database).await;
+    let dir = temp_cache_dir("bench-retention-concurrency");
+    let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+    store.ensure_ready().unwrap();
+    let name = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let cache = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &seal::testing::cipher(), &name),
+    )
+    .await
+    .unwrap();
+
+    let batch = usize::from(database::queries::nix_cache::PRUNE_BATCH);
+    let victim_count = batch * 3;
+    let victim_raw = b"victim-nar-payload".to_vec();
+    let victim_compressed = zstd::stream::encode_all(victim_raw.as_slice(), 1).unwrap();
+    let victim_size = i64::try_from(victim_compressed.len()).unwrap();
+
+    let inserted = client
+        .execute(
+            "WITH nars AS (
+               INSERT INTO nix_cache_nars
+                 (nar_sha256, nar_size, file_sha256, file_size, compression, created_at)
+               SELECT digest, 18, digest, $2::bigint, 'zstd', now() - interval '30 days'
+                 FROM (SELECT decode(lpad(to_hex(n), 64, '0'), 'hex') AS digest
+                         FROM generate_series(1, $1::int) n) hashes
+               RETURNING id
+             )
+             INSERT INTO nix_cache_narinfos
+               (cache_id, nar_id, store_hash, store_path, references_basenames,
+                signatures, created_at)
+             SELECT $3, id, lpad(id::text, 32, '0'),
+                    '/nix/store/' || lpad(id::text, 32, '0') || '-victim', '{}', '{}',
+                    now() - interval '30 days'
+               FROM nars",
+            &[&i32::try_from(victim_count).unwrap(), &victim_size, &*cache.id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, u64::try_from(victim_count).unwrap());
+
+    for n in 1..=victim_count {
+        let hex = format!("{n:064x}");
+        let hash = database::types::nix_cache::decode_hex_sha256(&hex).unwrap();
+        let path = store.nar_path(&hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &victim_compressed).unwrap();
+    }
+
+    let kept_raw = b"kept-nar-payload-for-concurrent-reads".to_vec();
+    let kept_hash = sha256(&kept_raw);
+    let kept_compressed = zstd::stream::encode_all(kept_raw.as_slice(), 1).unwrap();
+    let kept_file_sha = sha256(&kept_compressed);
+    store.write_compressed_nar_bytes(&kept_hash, &kept_compressed).unwrap();
+    let kept_input = database::queries::nix_cache::RecordNarinfoInput {
+        cache_id: cache.id,
+        store_path: database::types::nix_cache::NixStorePath::parse(
+            "/nix/store/00000000000000000000000000009999-kept",
+        )
+        .unwrap(),
+        nar_sha256: kept_hash,
+        nar_size: database::types::PositiveBigint::try_from(i64::try_from(kept_raw.len()).unwrap())
+            .unwrap(),
+        file_sha256: kept_file_sha,
+        file_size: database::types::PositiveBigint::try_from(
+            i64::try_from(kept_compressed.len()).unwrap(),
+        )
+        .unwrap(),
+        compression: database::types::nix_cache::NixNarCompression::Zstd,
+        deriver: None,
+        references_basenames: database::types::nix_cache::NixReferences::empty(),
+        signatures: database::types::nix_cache::NixSignatures::empty(),
+        ca: None,
+    };
+    let recorded = database::within(
+        database::Budget::of(1),
+        features::nix_cache::record_narinfo(&pool, kept_input),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded, features::nix_cache::RecordNarinfoOutcome::Inserted);
+
+    let kept_bytes = i64::try_from(kept_compressed.len()).unwrap();
+    let policy = retention_policy(14, kept_bytes + 1, kept_bytes);
+
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_upload = std::sync::Arc::clone(&done);
+    let done_read = std::sync::Arc::clone(&done);
+
+    let upload_store = std::sync::Arc::clone(&store);
+    let upload_task = tokio::spawn(async move {
+        let mut latencies = Vec::new();
+        let mut index: u64 = 0;
+        while !done_upload.load(std::sync::atomic::Ordering::Relaxed) {
+            let raw = format!("concurrent-upload-{index}").into_bytes();
+            let compressed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+            let nar_sha = sha256(&raw);
+            let file_sha = sha256(&compressed);
+            let nar_size =
+                database::types::PositiveBigint::try_from(i64::try_from(raw.len()).unwrap())
+                    .unwrap();
+            let file_size =
+                database::types::PositiveBigint::try_from(i64::try_from(compressed.len()).unwrap())
+                    .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(features::nix_cache::NarUploadChunk::Data(compressed)).await.unwrap();
+            tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+            drop(tx);
+            let start = std::time::Instant::now();
+            let staged = upload_store
+                .receive_and_store_nar(nar_sha, nar_size, file_sha, file_size, rx)
+                .await
+                .unwrap();
+            latencies.push(start.elapsed());
+            drop(staged);
+            index += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        latencies
+    });
+
+    let read_store = std::sync::Arc::clone(&store);
+    let read_pool = pool.clone();
+    let read_cache = name.clone();
+    let read_task = tokio::spawn(async move {
+        let mut latencies = Vec::new();
+        while !done_read.load(std::sync::atomic::Ordering::Relaxed) {
+            let start = std::time::Instant::now();
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::nix_cache::open_cached_nar(
+                    &read_pool,
+                    read_store.as_ref(),
+                    &read_cache,
+                    &kept_hash,
+                    features::nix_cache::NarReadMode::Get { offset: 0 },
+                ),
+            )
+            .await
+            .unwrap();
+            latencies.push(start.elapsed());
+            assert!(matches!(outcome, features::nix_cache::NarDownloadOutcome::Found(_)));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        latencies
+    });
+
+    let collect_start = std::time::Instant::now();
+    let removed = garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap();
+    let collect_elapsed = collect_start.elapsed();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let mut upload_latencies = upload_task.await.unwrap();
+    let mut read_latencies = read_task.await.unwrap();
+    assert_eq!(removed, victim_count);
+    upload_latencies.sort();
+    read_latencies.sort();
+
+    let summarize = |label: &str, samples: &[std::time::Duration]| -> String {
+        let count = samples.len();
+        let p50 = samples.get(count / 2).copied().unwrap_or_default();
+        let p95 = samples.get((count * 95) / 100).copied().unwrap_or_default();
+        let max = samples.last().copied().unwrap_or_default();
+        format!(
+            "{label}: count={count} p50_ms={:.2} p95_ms={:.2} max_ms={:.2}",
+            p50.as_secs_f64() * 1000.0,
+            p95.as_secs_f64() * 1000.0,
+            max.as_secs_f64() * 1000.0,
+        )
+    };
+    let report = format!(
+        "BENCH_RETENTION collect_ms={:.2} removed={removed} | {} | {}\n",
+        collect_elapsed.as_secs_f64() * 1000.0,
+        summarize("upload", &upload_latencies),
+        summarize("read", &read_latencies),
+    );
+    std::io::stderr().write_all(report.as_bytes()).unwrap();
+    drop(closer);
+    std::fs::remove_dir_all(dir).unwrap();
+}

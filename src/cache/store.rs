@@ -1,12 +1,16 @@
 use sha2::Digest as _;
 use std::io::Read as _;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncSeekExt as _;
 use zstd::stream::raw::Operation as _;
 
 const LOCK_ATTEMPTS_MAX: u16 = 500;
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+const FILE_LOCK_ATTEMPTS_MAX: u16 = 2000;
+const FILE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+const PLACE_ATTEMPTS_MAX: u32 = 16;
 
 #[derive(Clone, Copy)]
 pub(super) enum LockMode {
@@ -128,6 +132,60 @@ impl LocalNarStore {
         ))
     }
 
+    fn place_locked_nar_from_temp(
+        &self,
+        mut temp: TempFileGuard,
+        nar_sha256: &database::types::Sha256Digest,
+    ) -> Result<(PlacedNar, std::fs::File), std::io::Error> {
+        let final_path = self.nar_path(nar_sha256);
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp_file = temp.take_file();
+        let temp_path = temp.path();
+        for _ in 0..PLACE_ATTEMPTS_MAX {
+            match std::fs::hard_link(temp_path, &final_path) {
+                Ok(()) => {
+                    drop(temp);
+                    return Ok((PlacedNar::PlacedNew, temp_file));
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut existing = match std::fs::File::open(&final_path) {
+                        Ok(file) => file,
+                        Err(open_error) if open_error.kind() == std::io::ErrorKind::NotFound => {
+                            continue;
+                        },
+                        Err(open_error) => return Err(open_error),
+                    };
+                    lock_file_shared_blocking(&existing)?;
+                    let file_meta = existing.metadata()?;
+                    let path_meta = match std::fs::symlink_metadata(&final_path) {
+                        Ok(meta) => meta,
+                        Err(meta_error) if meta_error.kind() == std::io::ErrorKind::NotFound => {
+                            continue;
+                        },
+                        Err(meta_error) => return Err(meta_error),
+                    };
+                    if !path_meta.is_file()
+                        || path_meta.dev() != file_meta.dev()
+                        || path_meta.ino() != file_meta.ino()
+                    {
+                        continue;
+                    }
+                    let (file_sha256, file_size) =
+                        hash_nar_file(&mut existing, features::nix_cache::CACHE_NAR_BYTES_MAX)?;
+                    drop(temp);
+                    return Ok((PlacedNar::AlreadyExisted { file_sha256, file_size }, existing));
+                },
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to place and lock NAR file after retries",
+        ))
+    }
+
     pub fn place_compressed_nar_from_temp(
         &self,
         temp_path: &std::path::Path,
@@ -184,11 +242,44 @@ impl LocalNarStore {
     }
 }
 
+fn lock_file_shared_blocking(file: &std::fs::File) -> std::io::Result<()> {
+    for _ in 0..FILE_LOCK_ATTEMPTS_MAX {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(FILE_LOCK_RETRY);
+            },
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out locking NAR file"))
+}
+
+async fn lock_file_shared_async(file: &std::fs::File) -> std::io::Result<()> {
+    for _ in 0..FILE_LOCK_ATTEMPTS_MAX {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(FILE_LOCK_RETRY).await;
+            },
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out locking NAR file"))
+}
+
 fn hash_existing_nar_file(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint), std::io::Error> {
     let mut file = std::fs::File::open(path)?;
+    hash_nar_file(&mut file, max_bytes)
+}
+
+fn hash_nar_file(
+    file: &mut std::fs::File,
+    max_bytes: u64,
+) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint), std::io::Error> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::new(
@@ -330,7 +421,7 @@ impl features::nix_cache::NarReader for LocalNarStore {
                 features::nix_cache::NarReadMode::Get { offset } => {
                     assert!(offset < expected_size_bytes);
                     let guard = file.into_std().await;
-                    guard.try_lock_shared().map_err(|error| {
+                    lock_file_shared_async(&guard).await.map_err(|error| {
                         features::nix_cache::NarStoreError::Io(error.to_string())
                     })?;
                     let mut file =
@@ -469,20 +560,31 @@ async fn stream_nar_file(
 
 struct TempFileGuard {
     path: Option<std::path::PathBuf>,
+    file: Option<std::fs::File>,
 }
 
 impl TempFileGuard {
     fn new(path: std::path::PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path: Some(path), file: None }
     }
 
-    fn disarm(&mut self) -> std::path::PathBuf {
-        self.path.take().unwrap_or_else(|| unreachable!("TempFileGuard disarmed twice"))
+    fn attach(&mut self, file: std::fs::File) {
+        assert!(self.file.is_none());
+        self.file = Some(file);
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.path.as_deref().unwrap_or_else(|| unreachable!("TempFileGuard has no path"))
+    }
+
+    fn take_file(&mut self) -> std::fs::File {
+        self.file.take().unwrap_or_else(|| unreachable!("TempFileGuard has no attached file"))
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
+        drop(self.file.take());
         if let Some(path) = self.path.take() {
             drop(std::fs::remove_file(path));
         }
@@ -623,7 +725,7 @@ enum NextUploadChunk {
 }
 
 enum WriterOutcome {
-    Completed(std::time::Duration),
+    Completed { storage: std::time::Duration, temp_file: std::fs::File },
     StoppedForVerifier,
 }
 
@@ -877,7 +979,6 @@ fn run_writer_loop(
     }
     let file_finalize = std::time::Instant::now();
     let file_digest: [u8; database::types::SHA256_BYTES] = file_hasher.finalize().into();
-    drop(temp_file);
     storage += file_finalize.elapsed();
     if database::types::Sha256Digest::from(file_digest) != expected_file_sha256 {
         return Err(features::nix_cache::NarWriteError::InvalidData(
@@ -885,7 +986,7 @@ fn run_writer_loop(
         ));
     }
     abort_signal.disarm();
-    Ok(WriterOutcome::Completed(storage))
+    Ok(WriterOutcome::Completed { storage, temp_file })
 }
 
 fn receive_verified_nar(
@@ -919,8 +1020,7 @@ fn receive_verified_nar(
     let (temp_path, temp_file) = store
         .allocate_temp_file()
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-    let guard = TempFileGuard::new(temp_path);
-    let temp_file = temp_file;
+    let mut guard = TempFileGuard::new(temp_path);
     let allocation_elapsed = allocation.elapsed();
 
     let verify_init = std::time::Instant::now();
@@ -935,7 +1035,7 @@ fn receive_verified_nar(
     let verifier_failed = std::sync::atomic::AtomicBool::new(false);
     let writer_aborted = std::sync::atomic::AtomicBool::new(false);
 
-    let (storage, verification) = std::thread::scope(|scope| {
+    let (storage, verification, temp_file) = std::thread::scope(|scope| {
         let (verify_tx, verify_rx) =
             std::sync::mpsc::sync_channel::<VerifyMessage>(VERIFIER_CHANNEL_CHUNKS);
         let verifier_failed_ref = &verifier_failed;
@@ -976,9 +1076,9 @@ fn receive_verified_nar(
         });
         match (writer_result, verification_result) {
             (
-                Ok(WriterOutcome::Completed(storage)),
+                Ok(WriterOutcome::Completed { storage, temp_file }),
                 Ok(VerifierOutcome::Verified(verification)),
-            ) => Ok((storage, verification)),
+            ) => Ok((storage, verification, temp_file)),
             (Err(error), _) | (_, Err(error)) => Err(error),
             (
                 Ok(WriterOutcome::StoppedForVerifier),
@@ -986,11 +1086,18 @@ fn receive_verified_nar(
             ) => {
                 unreachable!("writer stops for verifier only after verifier fails")
             },
-            (Ok(WriterOutcome::Completed(_)), Ok(VerifierOutcome::Aborted)) => {
+            (Ok(WriterOutcome::Completed { .. }), Ok(VerifierOutcome::Aborted)) => {
                 unreachable!("verifier cannot abort after writer completes without aborting")
             },
         }
     })?;
+
+    let lock = std::time::Instant::now();
+    temp_file
+        .lock_shared()
+        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
+    guard.attach(temp_file);
+    let storage = storage + lock.elapsed();
 
     Ok((guard, features::nix_cache::NarTimings { storage, verification }))
 }
@@ -1019,26 +1126,17 @@ impl features::nix_cache::NarWriter for LocalNarStore {
             let task_error = |error| {
                 features::nix_cache::NarWriteError::Io(format!("NAR writer task failed: {error}"))
             };
-            let (mut verified, timings) = tokio::task::spawn_blocking(move || {
-                receive_verified_nar(
+            tokio::task::spawn_blocking(move || {
+                let (verified, timings) = receive_verified_nar(
                     &store,
                     nar_sha256,
                     expected_nar_size,
                     expected_file_sha256,
                     expected_file_size,
                     chunks,
-                )
-            })
-            .await
-            .map_err(task_error)??;
-            let lock = self
-                .lock(LockMode::Shared)
-                .await
-                .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-            let store = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let placed = store
-                    .place_compressed_nar_from_temp(&verified.disarm(), &nar_sha256)
+                )?;
+                let (placed, guard) = store
+                    .place_locked_nar_from_temp(verified, &nar_sha256)
                     .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
                 let (file_sha256, file_size) = match placed {
                     PlacedNar::PlacedNew => (expected_file_sha256, expected_file_size),
@@ -1048,7 +1146,7 @@ impl features::nix_cache::NarWriter for LocalNarStore {
                 };
                 Ok(features::nix_cache::StagedNar {
                     timings,
-                    guard: Box::new(lock),
+                    guard: Box::new(guard),
                     file_sha256,
                     file_size,
                 })
@@ -1542,6 +1640,161 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         drop(collector);
         drop(store.lock(shared).await.unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_and_store_nar_locks_placed_inode_without_store_lock() {
+        use features::nix_cache::NarWriter as _;
+
+        let root = std::env::temp_dir().join(format!("cache-inode-lock-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let exclusive_store_lock =
+            store.lock(crate::cache::store::LockMode::Exclusive).await.unwrap();
+
+        let raw = b"payload locked per inode without store lock";
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let nar_sha256 = sha256_digest(raw);
+        let file_sha256 = sha256_digest(&compressed);
+        let nar_size = positive_len(raw.len());
+        let file_size = positive_len(compressed.len());
+
+        let stage = |bytes: Vec<u8>| {
+            let store = store.clone();
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tx.send(features::nix_cache::NarUploadChunk::Data(bytes)).await.unwrap();
+                tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+                drop(tx);
+                store
+                    .receive_and_store_nar(nar_sha256, nar_size, file_sha256, file_size, rx)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let staged = stage(compressed.clone()).await;
+        assert_eq!(staged.file_sha256, file_sha256);
+        assert_eq!(staged.file_size, file_size);
+
+        let path = store.nar_path(&nar_sha256);
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+
+        let duplicate = stage(compressed).await;
+        assert_eq!(duplicate.file_sha256, file_sha256);
+        assert_eq!(duplicate.file_size, file_size);
+        drop(staged);
+        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+
+        drop(duplicate);
+        probe.try_lock().unwrap();
+        drop(probe);
+        drop(exclusive_store_lock);
+        assert_tmp_dir_empty(&root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_nar_retries_per_file_shared_lock_until_exclusive_lock_is_released() {
+        use features::nix_cache::NarReader as _;
+
+        let root = std::env::temp_dir().join(format!("cache-open-retry-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let raw = b"payload for open_nar per-file lock retry";
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let nar_sha256 = sha256_digest(raw);
+        store.write_compressed_nar_bytes(&nar_sha256, &compressed).unwrap();
+
+        let path = store.nar_path(&nar_sha256);
+        let exclusive = std::fs::File::open(&path).unwrap();
+        exclusive.try_lock().unwrap();
+
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            drop(exclusive);
+        });
+
+        let expected_size = u64::try_from(compressed.len()).unwrap();
+        let outcome = store
+            .open_nar(
+                &nar_sha256,
+                expected_size,
+                features::nix_cache::CACHE_NAR_BYTES_MAX,
+                features::nix_cache::NarReadMode::Get { offset: 0 },
+            )
+            .await
+            .unwrap();
+        releaser.await.unwrap();
+
+        let features::nix_cache::OpenNarOutcome::Opened(opened) = outcome else {
+            panic!("expected NAR to open after exclusive lock released");
+        };
+        let features::nix_cache::NarBody::Stream { mut chunks, guard, .. } = opened.body else {
+            panic!("expected streaming NAR body");
+        };
+        let mut received = Vec::new();
+        while let Some(chunk) = chunks.recv().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(received, compressed);
+        drop(guard);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn place_locked_nar_retries_when_existing_file_is_unlinked_while_locked() {
+        use features::nix_cache::NarWriter as _;
+
+        let root = std::env::temp_dir().join(format!("cache-place-race-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let raw = b"payload for concurrent unlink during placement";
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let nar_sha256 = sha256_digest(raw);
+        let file_sha256 = sha256_digest(&compressed);
+        store.write_compressed_nar_bytes(&nar_sha256, b"stale-bytes").unwrap();
+
+        let path = store.nar_path(&nar_sha256);
+        let exclusive = std::fs::File::open(&path).unwrap();
+        exclusive.try_lock().unwrap();
+
+        let unlink_path = path.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::fs::remove_file(&unlink_path).unwrap();
+            drop(exclusive);
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(features::nix_cache::NarUploadChunk::Data(compressed.clone())).await.unwrap();
+        tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+        drop(tx);
+        let staged = store
+            .receive_and_store_nar(
+                nar_sha256,
+                positive_len(raw.len()),
+                file_sha256,
+                positive_len(compressed.len()),
+                rx,
+            )
+            .await
+            .unwrap();
+        remover.join().unwrap();
+
+        assert_eq!(staged.file_sha256, file_sha256);
+        assert_eq!(std::fs::read(&path).unwrap(), compressed);
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(staged);
+        probe.try_lock().unwrap();
+        drop(probe);
+        assert_tmp_dir_empty(&root);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
