@@ -23,11 +23,13 @@ package and set `garimpo-job-run` as the container `Entrypoint`.
 It uses `umask 077` and writes only under `$TMPDIR` and `$GARIMPO_DATA_DIR`.
 
 When the Kubernetes worker and Job have different UIDs, the worker sets `GARIMPO_WORKER_UID`.
-Before each atomic rename the entrypoint sets a POSIX ACL on the temporary file. The owner
-can read and write, the worker can read, and the owning group and others have no access.
-This covers crash inputs, `mutants.json`, `outcomes.json` and diffs, including snapshots.
-The worker can traverse newly created diff directories. It only counts corpus files and reads
-their sizes, so corpus contents and `missed.txt` get no extra permissions.
+The entrypoint creates each temporary output with mode 0600 before copying bytes into it.
+This keeps inherited ACLs from granting access even if the source is group-writable.
+For crash inputs, `mutants.json`, `outcomes.json` and diffs, including snapshots, it then sets
+a POSIX ACL before the atomic rename. The owner can read and write, the worker can read,
+and the owning group and others have no access. The worker can traverse new diff directories.
+It only counts corpus files and reads their sizes, so corpus contents and `missed.txt`
+stay private to the Job.
 
 See [runner isolation](005-runner-and-isolation.md) for volume setup. Rebuild project images
 with the updated entrypoint. Older images ignore the UID and can leave private files behind.

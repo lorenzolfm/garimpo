@@ -24,6 +24,7 @@ let
       readonly CRASH_ARTIFACTS_MAX=4096
       readonly CORPUS_FILES_MAX=100000
       readonly MUTATION_DIFFS_MAX=100000
+      readonly MUTATION_DIFF_DEPTH_MAX=4
       readonly WAIT_INTERRUPTS_MAX=1024
       readonly FUZZ_MERGE_RESERVE_MAX_SECONDS=30
       readonly FUZZ_CHILD_GRACE_MIN_SECONDS=2
@@ -181,19 +182,25 @@ let
         done
       }
 
-      ensure_output_dir() {
-        local dir="$1"
-        [ -n "$dir" ] || die 1 "empty output directory"
-        if [ -L "$dir" ]; then
-          die 1 "refusing symlink output directory: $dir"
-        fi
-        if [ ! -d "$dir" ]; then
-          ensure_output_dir "''${dir%/*}"
-          mkdir -- "$dir"
-          if [ -n "$worker_uid" ]; then
-            setfacl -P --set "u::rwx,u:$worker_uid:--x,g::---,o::---" -- "$dir"
+      ensure_diff_dir() {
+        local dir="$1" relative="$2" depth
+        [ -d "$dir" ] && [ ! -L "$dir" ] || die 1 "invalid report directory: $dir"
+        [[ "$relative" == diff/* ]] || die 1 "invalid diff path: $relative"
+        for ((depth = 0; depth < MUTATION_DIFF_DEPTH_MAX; depth++)); do
+          dir="$dir/''${relative%%/*}"
+          relative="''${relative#*/}"
+          if [ -L "$dir" ]; then
+            die 1 "refusing symlink output directory: $dir"
           fi
-        fi
+          if [ ! -d "$dir" ]; then
+            mkdir -- "$dir"
+            if [ -n "$worker_uid" ]; then
+              setfacl -P --set "u::rwx,u:$worker_uid:--x,g::---,o::---" -- "$dir"
+            fi
+          fi
+          [[ "$relative" == */* ]] || return 0
+        done
+        die 1 "mutation diff path exceeds depth limit"
       }
 
       ATOMIC_COPY_SEQ=0
@@ -210,10 +217,14 @@ let
           die 1 "refusing to overwrite symlink or directory destination: $dst"
         fi
         dst_dir="''${dst%/*}"
-        ensure_output_dir "$dst_dir"
+        [ -d "$dst_dir" ] && [ ! -L "$dst_dir" ] || die 1 "invalid output directory: $dst_dir"
+        case "$3" in
+          worker | private) ;;
+          *) die 1 "invalid output access: $3" ;;
+        esac
         ATOMIC_COPY_SEQ=$((ATOMIC_COPY_SEQ + 1))
         tmp_dst="$dst_dir/.tmp.$$.$ATOMIC_COPY_SEQ"
-        if [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
+        if [ -n "$worker_uid" ] || [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
           tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
         fi
         if ! cp --no-dereference -- "$src" "$tmp_dst"; then
@@ -224,7 +235,7 @@ let
           rm --force -- "$tmp_dst"
           die 1 "refusing symlink or non-regular file after copy: $src"
         fi
-        if [ -n "$worker_uid" ] && [ "''${3:-}" = worker ]; then
+        if [ -n "$worker_uid" ] && [ "$3" = worker ]; then
           if ! setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" -- "$tmp_dst"; then
             rm --force -- "$tmp_dst"
             die 1 "cannot grant worker read access to $dst"
@@ -375,7 +386,7 @@ let
                   "$copied" >&2
                 break
               fi
-              atomic_copy "$input" "$dest_path"
+              atomic_copy "$input" "$dest_path" private
               copied=$((copied + 1))
             fi
           done < "$hashes_file"
@@ -415,7 +426,8 @@ let
         fi
         if [ -d "$src_dir/diff" ]; then
           list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
-          find -P "$src_dir/diff" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
+          find -P "$src_dir/diff" -mindepth 1 -maxdepth "$MUTATION_DIFF_DEPTH_MAX" \
+            \( -name '.*' -prune \) \
             -o \( -type f -print0 \) |
             head --zero-terminated --lines="$((MUTATION_DIFFS_MAX + 1))" |
             LC_ALL=C sort --zero-terminated > "$list_file"
@@ -429,6 +441,7 @@ let
               [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
               die 1 "internal invariant: unsafe diff relative path: $rel_path"
             fi
+            ensure_diff_dir "$report_dir" "$rel_path"
             atomic_copy "$diff_file" "$report_dir/$rel_path" worker
           done < "$list_file"
           rm --force -- "$list_file"
@@ -456,7 +469,7 @@ let
           die 1 "refusing symlink mutation output: $src_dir/missed.txt"
         fi
         if [ -f "$src_dir/missed.txt" ]; then
-          atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt"
+          atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt" private
         fi
         if [ -L "$src_dir/outcomes.json" ]; then
           die 1 "refusing symlink mutation output: $src_dir/outcomes.json"
@@ -497,6 +510,7 @@ let
               break
             fi
             if [ ! -e "$report_dir/diff/''${diff_file##*/}" ]; then
+              ensure_diff_dir "$report_dir" "diff/''${diff_file##*/}"
               atomic_copy "$diff_file" "$report_dir/diff/''${diff_file##*/}" worker
             fi
           done < "$list_file"
@@ -986,6 +1000,7 @@ let
         ;;
       crashes)
         printf 'pre-crash-seed' > "$work_corpus/before_crash"
+        chmod 0666 "$work_corpus/before_crash"
         printf 'crash-payload-generic' > "''${artifact_prefix}crash-deadbeef"
         printf 'crash-backslash-payload' > "''${artifact_prefix}crash\\weird"
         printf 'oom-payload' > "''${artifact_prefix}oom-1111"
@@ -1106,6 +1121,9 @@ let
         printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n' \
           > "$out_dir/mutants.out/diff/0001.diff"
         printf 'src/lib.rs:10: missed\n' > "$out_dir/mutants.out/missed.txt"
+        chmod 0666 "$out_dir/mutants.out/missed.txt"
+        mkdir --parents "$out_dir/mutants.out/diff/a/b/c"
+        printf 'deep diff\n' > "$out_dir/mutants.out/diff/a/b/c/deep.diff"
         exit 2
         ;;
       flat)
@@ -1553,6 +1571,16 @@ let
           [ -f "$data/projects/elo/reports/mut-003/outcomes.json" ] ||
             fail "missing outcomes.json for absolute cargo path"
 
+          mkdir --parents "$root/outside/b/c" "$data/projects/elo/reports/mut-link/diff"
+          ln -s "$root/outside" "$data/projects/elo/reports/mut-link/diff/a"
+          status=0
+          TMPDIR="$tmp" GARIMPO_DATA_DIR="$data" GARIMPO_RUN_ID="mut-link" \
+          GARIMPO_PROJECT="elo" GARIMPO_TARGET="elo-mutants" GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" MOCK_MODE="nested" \
+            garimpo-job-run ${mockMutants} > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "1" "refuse a symlink above an existing diff directory"
+          [ ! -e "$root/outside/b/c/deep.diff" ] || fail "diff escaped the report directory"
+
           status=0
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="mut-symlink" \
@@ -1788,8 +1816,11 @@ let
             "GARIMPO_TIME_BUDGET_SECONDS=30"
           )
 
-          expect_rejected "worker-uid" "''${base[@]}" "GARIMPO_WORKER_UID=1:rwx" \
-            garimpo-job-run ${mockFuzz}
+          local invalid_uid
+          for invalid_uid in 0 01 1:rwx 4294967295 10000000000; do
+            expect_rejected "worker-uid-$invalid_uid" "''${base[@]}" \
+              "GARIMPO_WORKER_UID=$invalid_uid" garimpo-job-run ${mockFuzz}
+          done
           expect_rejected "dotdot-project" "''${base[@]}" "GARIMPO_PROJECT=../etc" \
             garimpo-job-run ${mockFuzz}
           expect_rejected "slash-project" "''${base[@]}" "GARIMPO_PROJECT=a/b" \

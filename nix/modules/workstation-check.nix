@@ -239,6 +239,14 @@ let
         if as_user 1001 test -w "$path"; then exit 1; fi
       }
 
+      check_private() {
+        local path="$1"
+        test "$(stat -c %a "$path")" = 600
+        as_user 65532 cat "$path"
+        as_user 1001 stat "$path"
+        if as_user 1001 test -r "$path"; then exit 1; fi
+      }
+
       export GARIMPO_DATA_DIR=/shared-batch
       export GARIMPO_PROJECT=demo GARIMPO_TARGET=parser GARIMPO_COMMIT_SHA=deadbeef
       export GARIMPO_WORKER_UID=1001 GARIMPO_TIME_BUDGET_SECONDS=30
@@ -255,14 +263,14 @@ let
       crash="$project/crashes/fuzz/parser-deadbeef-crash-$hash"
       check_result "$crash"
       test "$(as_user 1001 cat "$crash")" = crash-payload-generic
-      as_user 1001 stat "$project"/corpus/parser/*
-      if as_user 1001 test -r "$project"/corpus/parser/*; then exit 1; fi
+      check_private "$project"/corpus/parser/*
 
       status=0
       GARIMPO_KIND=mutation GARIMPO_RUN_ID=mutation \
         as_user 65532 garimpo-job-run ${runnerEntrypoint.mockMutants} || status=$?
       test "$status" = 2
-      for file in outcomes.json mutants.json diff/0001.diff; do
+      check_private "$project/reports/mutation/missed.txt"
+      for file in outcomes.json mutants.json diff/0001.diff diff/a/b/c/deep.diff; do
         check_result "$project/reports/mutation/$file"
       done
     '';
