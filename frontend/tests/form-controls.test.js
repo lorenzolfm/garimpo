@@ -8,6 +8,16 @@ import { createServer } from "vite";
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
+/** @type {import("svelte").Component<any>} */
+let FormControlWrapper;
+/** @type {import("svelte").Component<any>} */
+let TextInput;
+/** @type {import("svelte").Component<any>} */
+let TextareaInput;
+/** @type {import("svelte").Component<any>} */
+let SelectInput;
 /** @type {import("svelte").Component<any>} */
 let loginPage;
 /** @type {import("svelte").Component<any>} */
@@ -26,6 +36,13 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
+  FormControlWrapper = (
+    await vite.ssrLoadModule("/src/lib/components/ui/FormControlWrapper.svelte")
+  ).default;
+  TextInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextInput.svelte")).default;
+  TextareaInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextareaInput.svelte")).default;
+  SelectInput = (await vite.ssrLoadModule("/src/lib/components/ui/SelectInput.svelte")).default;
   loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
@@ -37,7 +54,7 @@ after(async () => {
   await vite.close();
 });
 
-/** @param {string} body @param {"input" | "select"} tag @param {string} id */
+/** @param {string} body @param {"input" | "select" | "textarea"} tag @param {string} id */
 function findControl(body, tag, id) {
   const re = new RegExp(`<${tag}[^>]*\\bid="${id}"[^>]*>`);
   const match = body.match(re);
@@ -59,10 +76,7 @@ describe("accessible form controls", () => {
     assert.deepEqual(offenders, []);
   });
 
-  it("renders the input default until a value is supplied", async () => {
-    const { default: TextInput } = await vite.ssrLoadModule(
-      "/src/lib/components/ui/TextInput.svelte",
-    );
+  it("renders the input default until a value is supplied", () => {
     const props = { id: "branch", defaultValue: "main" };
     const initial = render(TextInput, { props });
     assert.match(findControl(initial.body, "input", "branch"), /value="main"/);
@@ -221,5 +235,192 @@ describe("accessible form controls", () => {
     assert.match(body, /<label for="project-repo"/);
     assert.match(body, /<label for="project-repo-id"/);
     assert.match(body, /<label for="project-installation-id"/);
+  });
+
+  it("renders shared wrapper, label, size, and mono variants across form controls", () => {
+    const selectChildren = () =>
+      createRawSnippet(() => ({ render: () => '<option value="a">Alpha</option>' }));
+    const snippetLabel = () =>
+      createRawSnippet(() => ({ render: () => '<span class="custom-label">Custom</span>' }));
+
+    const controls = [
+      {
+        name: "TextInput",
+        component: TextInput,
+        tag: /** @type {const} */ ("input"),
+        extraProps: () => ({}),
+        mdSizeClass: "px-3.5 py-2.5 text-sm",
+        smSizeClass: "px-2.5 py-1.5 text-xs",
+        baseFocusClass: "focus:border-fg-primary",
+        supportsMono: true,
+      },
+      {
+        name: "TextareaInput",
+        component: TextareaInput,
+        tag: /** @type {const} */ ("textarea"),
+        extraProps: () => ({}),
+        mdSizeClass: "px-3.5 py-2.5 text-sm",
+        smSizeClass: "px-2.5 py-1.5 text-xs",
+        baseFocusClass: "focus:border-fg-primary",
+        supportsMono: true,
+      },
+      {
+        name: "SelectInput",
+        component: SelectInput,
+        tag: /** @type {const} */ ("select"),
+        extraProps: () => ({ children: selectChildren() }),
+        mdSizeClass: "select-chevron-3 py-2 text-sm",
+        smSizeClass: "select-chevron-2.5 py-1.5 text-xs",
+        baseFocusClass: "focus:border-fg-primary",
+        supportsMono: false,
+      },
+    ];
+
+    for (const entry of controls) {
+      const bare = render(entry.component, {
+        props: { ...entry.extraProps(), id: `${entry.name}-bare` },
+      });
+      assert.doesNotMatch(bare.body, /<div\b/, `${entry.name} bare control must not render a div`);
+      assert.doesNotMatch(
+        bare.body,
+        /<label\b/,
+        `${entry.name} bare control must not render label`,
+      );
+      const bareControl = findControl(bare.body, entry.tag, `${entry.name}-bare`);
+      assert.ok(bareControl.includes(entry.mdSizeClass), `${entry.name} default md size`);
+      assert.ok(bareControl.includes("border-border-control"), `${entry.name} control border`);
+      assert.ok(bareControl.includes(entry.baseFocusClass), `${entry.name} focus class`);
+
+      const wrappedOnly = render(entry.component, {
+        props: { ...entry.extraProps(), id: `${entry.name}-wrap`, wrapperClass: "mt-4" },
+      });
+      assert.match(wrappedOnly.body, /<div class="space-y-1\.5 mt-4">/);
+      assert.doesNotMatch(wrappedOnly.body, /<label\b/);
+      findControl(wrappedOnly.body, entry.tag, `${entry.name}-wrap`);
+
+      const stringLabelMd = render(entry.component, {
+        props: { ...entry.extraProps(), label: "Field label" },
+      });
+      assert.match(stringLabelMd.body, /<div class="space-y-1\.5">/);
+      const labelForMatch = stringLabelMd.body.match(/<label for="([^"]+)" class="([^"]+)"/);
+      assert.ok(labelForMatch, `${entry.name} renders label with auto-generated id`);
+      const [, generatedId, mdLabelClass] = labelForMatch;
+      assert.equal(
+        mdLabelClass,
+        "block text-[11px] font-semibold uppercase tracking-wider text-fg-secondary",
+      );
+      assert.match(
+        stringLabelMd.body,
+        /<label[^>]*>(?:<!--[^>]*-->)*Field label(?:<!--[^>]*-->)*<\/label>/,
+      );
+      findControl(stringLabelMd.body, entry.tag, generatedId);
+
+      const snippetLabelSm = render(entry.component, {
+        props: {
+          ...entry.extraProps(),
+          id: `${entry.name}-sm`,
+          label: snippetLabel(),
+          size: "sm",
+          wrapperClass: "col-span-2",
+        },
+      });
+      assert.match(snippetLabelSm.body, /<div class="space-y-1\.5 col-span-2">/);
+      assert.match(
+        snippetLabelSm.body,
+        new RegExp(
+          `<label for="${entry.name}-sm" ` +
+            'class="block text-\\[11px\\] font-medium text-fg-secondary">',
+        ),
+      );
+      assert.match(snippetLabelSm.body, /<span class="custom-label">Custom<\/span>/);
+      const smControl = findControl(snippetLabelSm.body, entry.tag, `${entry.name}-sm`);
+      assert.ok(smControl.includes(entry.smSizeClass), `${entry.name} sm size`);
+
+      if (entry.supportsMono) {
+        const monoControl = render(entry.component, {
+          props: { ...entry.extraProps(), id: `${entry.name}-mono`, mono: true },
+        });
+        assert.match(
+          findControl(monoControl.body, entry.tag, `${entry.name}-mono`),
+          /\bfont-mono\b/,
+        );
+        assert.doesNotMatch(bareControl, /\bfont-mono\b/);
+      }
+
+      const blankWrapper = render(entry.component, {
+        props: { ...entry.extraProps(), id: `${entry.name}-blank-wrap`, wrapperClass: "   " },
+      });
+      assert.doesNotMatch(
+        blankWrapper.body,
+        /<div\b/,
+        `${entry.name} whitespace-only wrapperClass must not render a div`,
+      );
+    }
+  });
+
+  it("rejects invalid size, empty label, and missing or blank id invariants", () => {
+    const selectChildren = () =>
+      createRawSnippet(() => ({ render: () => '<option value="a">Alpha</option>' }));
+    const controlChild = () => createRawSnippet(() => ({ render: () => '<input id="wrapped" />' }));
+
+    const controls = [
+      { name: "TextInput", component: TextInput, extraProps: () => ({}) },
+      { name: "TextareaInput", component: TextareaInput, extraProps: () => ({}) },
+      {
+        name: "SelectInput",
+        component: SelectInput,
+        extraProps: () => ({ children: selectChildren() }),
+      },
+    ];
+
+    for (const entry of controls) {
+      for (const badSize of ["lg", "toString", ""]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: `${entry.name}-bad-size`, size: badSize },
+            }).body,
+          /unknown FormControlSize/,
+          `${entry.name} must reject invalid size ${JSON.stringify(badSize)}`,
+        );
+      }
+
+      for (const badLabel of ["", "   ", null]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: `${entry.name}-bad-label`, label: badLabel },
+            }).body,
+          /FormControlWrapper label/,
+          `${entry.name} must reject invalid label ${JSON.stringify(badLabel)}`,
+        );
+      }
+
+      for (const badId of ["", "   ", null]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: badId, label: "Valid label" },
+            }).body,
+          /FormControlWrapper id must be non-empty/,
+          `${entry.name} must reject invalid id ${JSON.stringify(badId)}`,
+        );
+      }
+    }
+
+    assert.throws(
+      () =>
+        render(FormControlWrapper, {
+          props: { label: "Orphan label", children: controlChild() },
+        }).body,
+      /FormControlWrapper id must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(FormControlWrapper, {
+          props: { id: "wrapped", wrapperClass: null, children: controlChild() },
+        }).body,
+      /FormControlWrapper wrapperClass must be a string/,
+    );
   });
 });
