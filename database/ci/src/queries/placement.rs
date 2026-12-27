@@ -625,6 +625,7 @@ struct RunOriginRow {
     project: crate::types::ProjectSlug,
     #[diesel(select_expression = crate::schema::commit_pushes::pusher.nullable())]
     pusher: Option<crate::types::CommitPusher>,
+    vouched_by_person: Option<crate::types::Tautology>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -721,7 +722,11 @@ impl JobFacts {
                 .load_at_most(connection, runs_max)
                 .await?;
             facts.origins.extend(origins.into_iter().map(|row| {
-                let pusher = row.pusher.unwrap_or(crate::types::CommitPusher::Unknown);
+                let pusher = if row.vouched_by_person.is_some() {
+                    crate::types::CommitPusher::Person
+                } else {
+                    row.pusher.unwrap_or(crate::types::CommitPusher::Unknown)
+                };
                 (row.id, CommitOrigin { project: row.project, pusher })
             }));
             let job_ids: Vec<crate::types::JobId> = chunk.iter().map(|job| job.id).collect();
@@ -1224,7 +1229,7 @@ fn refusal(worker: &crate::queries::ci_workers::Worker, origin: &CommitOrigin) -
             crate::types::CommitPusher::Bot => "a bot pushed it".to_owned(),
             crate::types::CommitPusher::Unknown => "garimpo did not see who pushed it".to_owned(),
             crate::types::CommitPusher::Person => {
-                unreachable!("a commit that a person pushed is accepted")
+                unreachable!("a commit that a person pushed or vouched for is accepted")
             },
         },
         crate::types::ci::CodeRule::NamedProjects(projects) if projects.as_slice().is_empty() => {

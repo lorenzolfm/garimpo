@@ -484,7 +484,8 @@ A worker needs a pairing token. It works once, for one machine name, and lasts 1
 give `--ttl`, up to `24h`. A new worker accepts no code unless you also say whose code it may run:
 
 - `--accept any-run`: every run. Use it for a machine that only builds.
-- `--accept person-pushed`: only commits that a person pushed, not a bot. Use it for a workstation.
+- `--accept person-pushed`: only commits that a person pushed, not a bot, and a bot's held runs that
+  a person started. Use it for a workstation.
 - `--accept-project demo`: every run of one project. Repeat it for more projects.
 
 ### NixOS
@@ -867,7 +868,8 @@ of `garimpo / all` says why a job failed. Only `get_run` says why a queued job f
 - **You see:** the run's state is `held`. The check says
   `garimpo / all: held, waits for a person`.
 - **Why:** a bot pushed to a pull request, and `hold_bot_pull_requests` is on.
-- **Fix:** read the change first. Then a trusted person presses **Run now** on the run's page or
+- **Fix:** read the change first, because starting the run also lets workers with
+  `--accept person-pushed` build it. Then a trusted person presses **Run now** on the run's page or
   comments `/garimpo run` on the pull request. An agent can call `trigger_run` with the branch.
 
 ### A missing secret

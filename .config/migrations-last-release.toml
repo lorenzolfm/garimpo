@@ -80,4 +80,5 @@ migrations = [
   "2026-12-26-143000-0000_nix_daemon_memory",
   "2026-12-26-190000-0000_log_chunks_notify_nobody",
   "2026-12-26-200000-0000_job_cpu_reservations",
+  "2026-12-26-203000-0000_held_run_vouches",
 ]

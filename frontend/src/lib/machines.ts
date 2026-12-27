@@ -279,7 +279,7 @@ export function formatCodeRule(rule: CodeRuleView): string {
     case "any-run":
       return "any run";
     case "person-pushed":
-      return "commits a person pushed";
+      return "commits a person pushed or started";
     case "named-projects":
       return rule.projects.length === 0 ? "nothing yet" : `only ${rule.projects.join(", ")}`;
   }

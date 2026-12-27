@@ -3074,6 +3074,7 @@ async fn move_unstarted_run(
     row: &RunRow,
     from: crate::types::RunState,
     to: crate::types::RunState,
+    vouched_by_person: Option<crate::types::Tautology>,
 ) -> Result<(), crate::Error> {
     assert_eq!(row.state, from);
     let now = connection.now();
@@ -3086,6 +3087,7 @@ async fn move_unstarted_run(
     )
     .set((
         crate::schema::runs::state.eq(to),
+        crate::schema::runs::vouched_by_person.eq(vouched_by_person),
         crate::schema::runs::version.eq(next_version),
         crate::schema::runs::updated_at.eq(now),
     ))
@@ -3094,9 +3096,26 @@ async fn move_unstarted_run(
     notify_run_changed(connection, row.id).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRunStart {
+    ByPerson,
+    ByWebhook,
+}
+
+impl HeldRunStart {
+    #[must_use]
+    pub const fn vouches(self) -> Option<crate::types::Tautology> {
+        match self {
+            Self::ByPerson => Some(crate::types::Tautology),
+            Self::ByWebhook => None,
+        }
+    }
+}
+
 pub async fn release_held_run(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
+    start: HeldRunStart,
 ) -> Result<Option<RunWithJobs>, crate::Error> {
     let row: Option<RunRow> = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
@@ -3113,6 +3132,7 @@ pub async fn release_held_run(
         &row,
         crate::types::RunState::Held,
         crate::types::RunState::Pending,
+        start.vouches(),
     )
     .await?;
     let released = get_run(connection, run_id)
@@ -3151,6 +3171,7 @@ pub async fn hold_pending_bot_runs(
                 row,
                 crate::types::RunState::Pending,
                 crate::types::RunState::Held,
+                None,
             )
             .await?;
             let run = get_run(connection, row.id)
@@ -4649,6 +4670,7 @@ async fn find_eligible_jobs(
         .otherwise(crate::schema::runs::priority)
     };
     let deploys = worker.labels.reserve_for_deploys();
+    let accepts_vouched_runs = worker.code_rule == crate::types::WorkerCodeRule::PersonPushed;
     let held_for_worker = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
@@ -4664,12 +4686,17 @@ async fn find_eligible_jobs(
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
             .filter(job_ready(connection.now().get()))
             .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
-            .filter(database_schema::sql_functions::worker_accepts_commit(
-                worker.code_rule,
-                worker.code_projects.as_ref(),
-                crate::schema::runs::project_id,
-                crate::schema::runs::head_sha,
-            ))
+            .filter(
+                accepts_vouched_runs
+                    .into_sql::<diesel::sql_types::Bool>()
+                    .and(crate::schema::runs::vouched_by_person.is_not_null())
+                    .or(database_schema::sql_functions::worker_accepts_commit(
+                        worker.code_rule,
+                        worker.code_projects.as_ref(),
+                        crate::schema::runs::project_id,
+                        crate::schema::runs::head_sha,
+                    )),
+            )
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_worker)))
             .filter(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
@@ -4708,12 +4735,17 @@ async fn find_eligible_jobs(
                     .contains(vec![Some(crate::types::ci::DEPLOY_LABEL)])
                     .eq(deploys),
             )
-            .filter(database_schema::sql_functions::worker_accepts_commit(
-                crate::schema::workers::code_rule,
-                crate::schema::workers::code_projects,
-                crate::schema::runs::project_id,
-                crate::schema::runs::head_sha,
-            ))
+            .filter(
+                crate::schema::workers::code_rule
+                    .eq(crate::types::WorkerCodeRule::PersonPushed)
+                    .and(crate::schema::runs::vouched_by_person.is_not_null())
+                    .or(database_schema::sql_functions::worker_accepts_commit(
+                        crate::schema::workers::code_rule,
+                        crate::schema::workers::code_projects,
+                        crate::schema::runs::project_id,
+                        crate::schema::runs::head_sha,
+                    )),
+            )
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_available)))
             .filter(
                 database_schema::sql_functions::jobs_too_large_for_nix_daemon(
