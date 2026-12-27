@@ -11,15 +11,24 @@ pub const PULL_REQUEST_TOP_AUTHORS_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(8).unwrap();
 pub const PULL_REQUEST_OTHER_AUTHOR: &str = "other";
 
+const PULL_REQUEST_STATE_COUNT_MAX: u16 = 3;
+const COUNTED_PULL_REQUEST_ROWS_MAX_U16: u16 =
+    match crate::queries::ci_projects::DECLARED_PROJECTS_MAX
+        .checked_mul(PULL_REQUEST_TOP_AUTHORS_MAX.get() + 1)
+    {
+        Some(author_rows_max) => match author_rows_max.checked_mul(PULL_REQUEST_STATE_COUNT_MAX) {
+            Some(rows_max) => rows_max,
+            None => panic!("COUNTED_PULL_REQUEST_ROWS_MAX overflows u16"),
+        },
+        None => panic!("COUNTED_PULL_REQUEST_ROWS_MAX overflows u16"),
+    };
 #[expect(
     clippy::as_conversions,
     reason = "widening u16 in const arithmetic where From is not const"
 )]
-pub const COUNTED_PULL_REQUEST_ROWS_MAX: usize = (crate::queries::ci_projects::DECLARED_PROJECTS_MAX
-    as usize)
-    * (PULL_REQUEST_TOP_AUTHORS_MAX.get() as usize + 1)
-    * crate::types::PullRequestState::ALL.len();
+pub const COUNTED_PULL_REQUEST_ROWS_MAX: usize = COUNTED_PULL_REQUEST_ROWS_MAX_U16 as usize;
 
+const _: () = assert!(crate::queries::ci_projects::DECLARED_PROJECTS_MAX > 0);
 const _: () = assert!(UPSERT_BATCH_MAX > 0);
 const _: () = assert!(UPSERT_RECORDS_MAX >= UPSERT_BATCH_MAX);
 #[expect(
@@ -27,6 +36,12 @@ const _: () = assert!(UPSERT_RECORDS_MAX >= UPSERT_BATCH_MAX);
     reason = "widening u16 in const assert against usize where From is not const"
 )]
 const _: () = assert!(UPSERT_BATCH_MAX * 6 < u16::MAX as usize);
+#[expect(
+    clippy::as_conversions,
+    reason = "widening u16 in const assert against slice len where From is not const"
+)]
+const _: () =
+    assert!((PULL_REQUEST_STATE_COUNT_MAX as usize) == crate::types::PullRequestState::ALL.len());
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PullRequestAuthorLabel(PullRequestAuthorLabelInner);
@@ -289,63 +304,53 @@ pub async fn record_project_pull_request_sync(
 pub async fn count_pull_requests_by_author(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<PullRequestAuthorCount>, crate::Error> {
-    let raw: serde_json::Value =
+    let projects_max = crate::types::PositiveInteger::try_from(i32::from(
+        crate::queries::ci_projects::DECLARED_PROJECTS_MAX,
+    ))
+    .unwrap_or_else(|_| unreachable!("DECLARED_PROJECTS_MAX is positive"));
+    let top_authors_max =
+        crate::types::PositiveInteger::try_from(i32::from(PULL_REQUEST_TOP_AUTHORS_MAX.get()))
+            .unwrap_or_else(|_| unreachable!("PULL_REQUEST_TOP_AUTHORS_MAX is positive"));
+    let other_author = crate::types::PullRequestAuthor::try_from(PULL_REQUEST_OTHER_AUTHOR)
+        .unwrap_or_else(|_| unreachable!("PULL_REQUEST_OTHER_AUTHOR is valid"));
+    let rows: Vec<database_schema::sql_functions::PullRequestAuthorCountRow> =
         diesel::select(database_schema::sql_functions::count_pull_requests_by_author_batch(
-            i32::from(crate::queries::ci_projects::DECLARED_PROJECTS_MAX),
-            i32::from(PULL_REQUEST_TOP_AUTHORS_MAX.get()),
-            PULL_REQUEST_OTHER_AUTHOR,
+            projects_max,
+            top_authors_max,
+            other_author,
         ))
-        .load_one(connection)
+        .load_at_most(connection, COUNTED_PULL_REQUEST_ROWS_MAX_U16)
         .await?;
-    let rows = raw.as_array().unwrap_or_else(|| {
-        unreachable!("count_pull_requests_by_author_batch returns a JSON array")
-    });
     assert!(rows.len() <= COUNTED_PULL_REQUEST_ROWS_MAX);
 
     let mut grouped: std::collections::BTreeMap<
         (crate::types::ProjectSlug, PullRequestAuthorLabel, crate::types::PullRequestState),
         u64,
     > = std::collections::BTreeMap::new();
-    for entry in rows {
-        let project_slug_str = entry
-            .get("project_slug")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_else(|| unreachable!("missing project_slug in batch row: {entry}"));
-        let project_slug =
-            crate::types::ProjectSlug::try_from(project_slug_str).unwrap_or_else(|error| {
-                unreachable!("invalid project_slug {project_slug_str}: {error}")
-            });
-        let author_str = entry
-            .get("author")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_else(|| unreachable!("missing author in batch row: {entry}"));
-        let author = if author_str == PULL_REQUEST_OTHER_AUTHOR {
-            PullRequestAuthorLabel::other()
-        } else {
-            let parsed = crate::types::PullRequestAuthor::try_from(author_str)
-                .unwrap_or_else(|error| unreachable!("invalid author {author_str}: {error}"));
-            PullRequestAuthorLabel::from_author(parsed)
+    for row in rows {
+        let author = match row.author {
+            Some(author) => {
+                assert_ne!(
+                    author.as_str(),
+                    PULL_REQUEST_OTHER_AUTHOR,
+                    "SQL batch must fold the other sentinel into NULL"
+                );
+                PullRequestAuthorLabel::from_author(author)
+            },
+            None => PullRequestAuthorLabel::other(),
         };
-        let state_str = entry
-            .get("state")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_else(|| unreachable!("missing state in batch row: {entry}"));
-        let state = match state_str {
-            "open" => crate::types::PullRequestState::Open,
-            "merged" => crate::types::PullRequestState::Merged,
-            "closed" => crate::types::PullRequestState::Closed,
-            other => unreachable!("invalid pull request state {other}"),
-        };
-        let pull_requests = entry
-            .get("pull_requests")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or_else(|| unreachable!("missing pull_requests in batch row: {entry}"));
-        assert!(pull_requests > 0, "GROUP BY count_star is always positive");
+        let pull_requests = u64::try_from(*row.pull_requests)
+            .unwrap_or_else(|_| unreachable!("{}", *row.pull_requests));
+        assert!(pull_requests > 0, "positive_bigint is always positive");
 
         for &all_state in crate::types::PullRequestState::ALL {
-            grouped.entry((project_slug.clone(), author.clone(), all_state)).or_insert(0);
+            grouped.entry((row.project_slug.clone(), author.clone(), all_state)).or_insert(0);
         }
-        *grouped.entry((project_slug, author, state)).or_insert(0) += pull_requests;
+        let slot = grouped
+            .get_mut(&(row.project_slug, author, row.state))
+            .unwrap_or_else(|| unreachable!("all states were inserted above"));
+        assert_eq!(*slot, 0, "duplicate (project_slug, author, state) batch row");
+        *slot = pull_requests;
     }
 
     let counts: Vec<PullRequestAuthorCount> = grouped
@@ -358,6 +363,7 @@ pub async fn count_pull_requests_by_author(
         })
         .collect();
     assert!(counts.len() <= COUNTED_PULL_REQUEST_ROWS_MAX);
+    assert_eq!(counts.len() % crate::types::PullRequestState::ALL.len(), 0);
     Ok(counts)
 }
 

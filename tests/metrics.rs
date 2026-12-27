@@ -2704,8 +2704,17 @@ async fn pull_request_author_counts_batch_parity_and_single_select_query() {
     let gamma_id = upsert("gamma", 909_602, true).await;
     let beta_id = upsert("beta", 909_603, true).await;
     let delta_id = upsert("delta", 909_604, true).await;
+    let exact_eight_id = upsert("exact-eight", 909_607, true).await;
     let disabled_id = upsert("disabled-proj", 909_605, false).await;
     let unsynced_id = upsert("unsynced-proj", 909_606, true).await;
+
+    let empty_counts = setup_pool
+        .read(async move |connection| {
+            database::queries::pull_requests::count_pull_requests_by_author(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(empty_counts, Vec::new());
 
     let now = setup_pool.now().get();
     let make_records = |specs: &[(&str, usize, usize, usize)]| {
@@ -2733,6 +2742,16 @@ async fn pull_request_author_counts_batch_parity_and_single_select_query() {
 
     let beta_records = make_records(&[("alice", 2, 0, 1), ("other", 0, 1, 0)]);
     let delta_records = make_records(&[("bob", 1, 0, 0), ("carol", 0, 1, 0)]);
+    let exact_eight_records = make_records(&[
+        ("dev-1", 1, 0, 0),
+        ("dev-2", 0, 1, 0),
+        ("dev-3", 0, 0, 1),
+        ("dev-4", 1, 0, 0),
+        ("dev-5", 0, 1, 0),
+        ("dev-6", 0, 0, 1),
+        ("dev-7", 1, 0, 0),
+        ("dev-8", 0, 1, 0),
+    ]);
     let gamma_records = make_records(&[
         ("author-01", 5, 5, 0),
         ("author-02", 4, 4, 1),
@@ -2772,6 +2791,18 @@ async fn pull_request_author_counts_batch_parity_and_single_select_query() {
             .await?;
             database::queries::pull_requests::record_project_pull_request_sync(
                 connection, delta_id, now,
+            )
+            .await?;
+            database::queries::pull_requests::upsert_pull_requests(
+                connection,
+                exact_eight_id,
+                &exact_eight_records,
+            )
+            .await?;
+            database::queries::pull_requests::record_project_pull_request_sync(
+                connection,
+                exact_eight_id,
+                now,
             )
             .await?;
             database::queries::pull_requests::upsert_pull_requests(
@@ -2887,6 +2918,14 @@ async fn pull_request_author_counts_batch_parity_and_single_select_query() {
         row("beta", "other", 0, 1, 0),
         row("delta", "bob", 1, 0, 0),
         row("delta", "carol", 0, 1, 0),
+        row("exact-eight", "dev-1", 1, 0, 0),
+        row("exact-eight", "dev-2", 0, 1, 0),
+        row("exact-eight", "dev-3", 0, 0, 1),
+        row("exact-eight", "dev-4", 1, 0, 0),
+        row("exact-eight", "dev-5", 0, 1, 0),
+        row("exact-eight", "dev-6", 0, 0, 1),
+        row("exact-eight", "dev-7", 1, 0, 0),
+        row("exact-eight", "dev-8", 0, 1, 0),
         row("gamma", "author-01", 5, 5, 0),
         row("gamma", "author-02", 4, 4, 1),
         row("gamma", "author-03", 3, 4, 1),
@@ -2901,4 +2940,46 @@ async fn pull_request_author_counts_batch_parity_and_single_select_query() {
     .collect();
 
     assert_eq!(counts, expected);
+
+    let (pg, pg_conn) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let pg_task = tokio::spawn(async move {
+        drop(pg_conn.await);
+    });
+
+    let overflow = pg
+        .query("SELECT * FROM count_pull_requests_by_author_batch(1, 8, 'other')", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(overflow.code(), Some(&tokio_postgres::error::SqlState::PROGRAM_LIMIT_EXCEEDED));
+
+    for null_sql in [
+        "SELECT * FROM count_pull_requests_by_author_batch(NULL, 8, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, NULL, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, 8, NULL)",
+    ] {
+        let err = pg.query(null_sql, &[]).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED),
+            "expected null_value_not_allowed for: {null_sql}",
+        );
+    }
+
+    for invalid_sql in [
+        "SELECT * FROM count_pull_requests_by_author_batch(0, 8, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(-1, 8, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, 0, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, -1, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, 8, '')",
+    ] {
+        let err = pg.query(invalid_sql, &[]).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
+            "expected check_violation for: {invalid_sql}",
+        );
+    }
+
+    pg_task.abort();
 }

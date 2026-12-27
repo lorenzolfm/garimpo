@@ -294,11 +294,45 @@ diesel::define_sql_function! {
     ) -> diesel::sql_types::Integer;
 }
 
+#[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
+#[diesel(postgres_type(name = "pull_request_author_count"))]
+pub struct PullRequestAuthorCountSql;
+
+#[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+pub struct PullRequestAuthorCountRow {
+    pub project_slug: crate::types::ProjectSlug,
+    pub author: Option<crate::types::PullRequestAuthor>,
+    pub state: crate::types::PullRequestState,
+    pub pull_requests: crate::types::PositiveBigint,
+}
+
+impl diesel::deserialize::FromSql<PullRequestAuthorCountSql, diesel::pg::Pg>
+    for PullRequestAuthorCountRow
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let (project_slug, author, state, pull_requests): (
+            crate::types::ProjectSlug,
+            Option<crate::types::PullRequestAuthor>,
+            crate::types::PullRequestState,
+            crate::types::PositiveBigint,
+        ) = diesel::deserialize::FromSql::<
+            diesel::sql_types::Record<(
+                crate::schema::sql_types::CiSlug,
+                diesel::sql_types::Nullable<crate::schema::sql_types::PullRequestAuthor>,
+                crate::schema::sql_types::PullRequestState,
+                crate::schema::sql_types::PositiveBigint,
+            )>,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
+        Ok(Self { project_slug, author, state, pull_requests })
+    }
+}
+
 diesel::define_sql_function! {
     #[sql_name = "count_pull_requests_by_author_batch"]
     fn count_pull_requests_by_author_batch(
-        projects_max: diesel::sql_types::Integer,
-        top_authors_max: diesel::sql_types::Integer,
-        other_author: diesel::sql_types::Text,
-    ) -> diesel::sql_types::Jsonb;
+        projects_max: crate::schema::sql_types::PositiveInteger,
+        top_authors_max: crate::schema::sql_types::PositiveInteger,
+        other_author: crate::schema::sql_types::PullRequestAuthor,
+    ) -> PullRequestAuthorCountSql;
 }
