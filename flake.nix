@@ -530,6 +530,77 @@
 
           gatedClippy = run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings";
 
+          clippyIsolated = ''
+            (
+              set -o pipefail
+              build_cores="''${NIX_BUILD_CORES:-}"
+              if [[ ! "$build_cores" =~ ^[1-9][0-9]*$ ]]; then
+                echo "NIX_BUILD_CORES is not a positive integer: '$build_cores'" >&2
+                exit 1
+              fi
+
+              crates=(${pkgs.lib.escapeShellArgs isolatedCrates})
+              crate_count="''${#crates[@]}"
+              workers="$build_cores"
+              if [ "$workers" -gt 4 ]; then
+                workers=4
+              fi
+              if [ "$workers" -gt "$crate_count" ]; then
+                workers="$crate_count"
+              fi
+              worker_jobs=$((build_cores / workers))
+              if [ "$worker_jobs" -lt 1 ]; then
+                worker_jobs=1
+              fi
+
+              base_target="''${CARGO_TARGET_DIR:-target}"
+              worker_targets=()
+
+              ${import ./nix/side-by-side.nix}
+
+              cleanup_clippy_isolated() {
+                stop_the_rest
+                if [ "''${#worker_targets[@]}" -gt 0 ]; then
+                  rm -rf -- "''${worker_targets[@]}"
+                fi
+              }
+              trap cleanup_clippy_isolated EXIT
+
+              for ((i = 1; i < workers; i++)); do
+                target_dir="$NIX_BUILD_TOP/clippy-target-$i"
+                worker_targets+=("$target_dir")
+                cp --archive --reflink=auto -- "$base_target" "$target_dir"
+              done
+
+              run_worker() {
+                local target_dir="$1"
+                shift
+                local crate
+                trap 'rm -f "''${clippy_log:-}"' EXIT
+                export CARGO_TARGET_DIR="$target_dir"
+                export CARGO_BUILD_JOBS="$worker_jobs"
+                for crate in "$@"; do
+                  ${gatedClippy ''-p "$crate" --lib''}
+                done
+              }
+
+              for ((i = 0; i < workers; i++)); do
+                shard=()
+                for ((j = i; j < crate_count; j += workers)); do
+                  shard+=("''${crates[j]}")
+                done
+                if [ "$i" -eq 0 ]; then
+                  target_dir="$base_target"
+                else
+                  target_dir="$NIX_BUILD_TOP/clippy-target-$i"
+                fi
+                start "worker-$i" run_worker "$target_dir" "''${shard[@]}"
+              done
+
+              finish "these clippyIsolated workers failed"
+            )
+          '';
+
           testOnlyQueriesRun = "--package garimpo --lib --bins";
 
           checkedDeps = craneLib.buildDepsOnly (
@@ -549,6 +620,7 @@
             let
               part = pkgs.lib.toLower (pkgs.lib.removePrefix "clippy" name);
               from = if name == "clippyFuzz" then onlyCratesOf "fuzz" else src: { inherit src; };
+              command = if name == "clippyIsolated" then clippyIsolated else run gatedClippy;
             in
             craneLib.cargoClippy (
               common
@@ -559,7 +631,7 @@
                 buildPhase = ''
                   runHook preBuild
                   ${pkgs.lib.optionalString (files.reads.${name} ? tests) seesEveryTest}
-                  ${run gatedClippy}
+                  ${command}
                   runHook postBuild
                 '';
                 doCheck = false;
