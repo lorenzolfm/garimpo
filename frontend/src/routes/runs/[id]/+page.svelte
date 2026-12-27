@@ -2235,7 +2235,9 @@
             {/if}
           {/if}
           {#if jobCargoTimings.length > 0}
-            <CargoTimings timings={jobCargoTimings} />
+            {#key `${selectedJob.id}:${selectedJob.attempt}`}
+              <CargoTimings timings={jobCargoTimings} />
+            {/key}
           {/if}
           {#key selectedJob.id}
             <JobLogViewer
