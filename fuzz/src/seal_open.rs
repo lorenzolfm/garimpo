@@ -1,3 +1,5 @@
+static CIPHER: std::sync::LazyLock<seal::Cipher> = std::sync::LazyLock::new(seal::testing::cipher);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Class(seal::KeyId);
 
@@ -54,16 +56,15 @@ pub fn run(data: &[u8]) {
     ) else {
         return;
     };
-    let cipher = seal::testing::cipher();
     match input {
         Input::Raw { bytes, class } => {
-            if let Ok(plaintext) = open(&cipher, class, bytes) {
+            if let Ok(plaintext) = open(&CIPHER, class, bytes) {
                 assert_ne!(plaintext, [0_u8; 0]);
                 assert_eq!(plaintext.len() + seal::OVERHEAD_BYTES, bytes.len());
             }
         },
         Input::Sealed { plaintext, sealed_as, change, opened_as } => {
-            let Some(sealed) = seal(&cipher, sealed_as, plaintext) else {
+            let Some(sealed) = seal(&CIPHER, sealed_as, plaintext) else {
                 assert_eq!(plaintext, [0_u8; 0]);
                 return;
             };
@@ -75,12 +76,119 @@ pub fn run(data: &[u8]) {
                 Change::Cut(length) => changed.truncate(length % sealed.len()),
                 Change::Extended(bytes) => changed.extend_from_slice(bytes),
             }
-            let opened = open(&cipher, opened_as, &changed);
+            let opened = open(&CIPHER, opened_as, &changed);
             if changed == sealed && opened_as == sealed_as {
                 assert_eq!(opened.as_deref(), Ok(plaintext));
             } else {
                 assert!(opened.is_err(), "{changed:02x?} opened as {opened_as:?}");
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CIPHER, Change, Class, Input, open, run, seal};
+
+    fn parse(data: &[u8]) -> Input<'_> {
+        <Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(arbitrary::Unstructured::new(data))
+            .unwrap()
+    }
+
+    #[test]
+    fn repeated_runs_cover_raw_and_sealed_paths() {
+        let raw_invalid = [0, 0, 0, 0, b't', b'e', b's', b't', 0x00, 0x04];
+        assert!(matches!(parse(&raw_invalid), Input::Raw { bytes: b"test", .. }));
+
+        let ciphertext = seal(&CIPHER, Class(seal::KeyId::Sensitive), b"payload").unwrap();
+        let mut raw_valid = Vec::with_capacity(ciphertext.len() + 6);
+        raw_valid.extend_from_slice(&0_u32.to_le_bytes());
+        raw_valid.extend_from_slice(&ciphertext);
+        raw_valid.push(0x00);
+        raw_valid.push(u8::try_from(ciphertext.len()).unwrap());
+        assert!(matches!(
+            parse(&raw_valid),
+            Input::Raw { bytes, class }
+                if bytes == ciphertext.as_slice() && class == Class(seal::KeyId::Sensitive)
+        ));
+
+        let sealed_empty = [0xff, 0xff, 0xff, 0xff, 0x00, 0, 0, 0, 0, 0x00, 0x00];
+        assert!(matches!(
+            parse(&sealed_empty),
+            Input::Sealed { plaintext: [], change: Change::Kept, .. }
+        ));
+
+        let sealed_kept =
+            [0xff, 0xff, 0xff, 0xff, b'h', b'e', b'l', b'l', b'o', 0x01, 0, 0, 0, 0, 0x01, 0x05];
+        assert!(matches!(
+            parse(&sealed_kept),
+            Input::Sealed {
+                plaintext: b"hello",
+                sealed_as: Class(seal::KeyId::Regular),
+                change: Change::Kept,
+                opened_as: Class(seal::KeyId::Regular),
+            }
+        ));
+
+        let sealed_wrong_class =
+            [0xff, 0xff, 0xff, 0xff, b'h', b'e', b'l', b'l', b'o', 0x01, 0, 0, 0, 0, 0x02, 0x05];
+        assert!(matches!(
+            parse(&sealed_wrong_class),
+            Input::Sealed {
+                plaintext: b"hello",
+                sealed_as: Class(seal::KeyId::Regular),
+                change: Change::Kept,
+                opened_as: Class(seal::KeyId::Totp),
+            }
+        ));
+
+        let mut sealed_flipped =
+            vec![0xff, 0xff, 0xff, 0xff, b'a', b'b', b'c', 0x00, 0, 0, 0, 0x40];
+        sealed_flipped.extend_from_slice(&0_usize.to_le_bytes());
+        sealed_flipped.extend_from_slice(&[0x01, 0x00, 0x03]);
+        assert!(matches!(
+            parse(&sealed_flipped),
+            Input::Sealed { plaintext: b"abc", change: Change::Flipped { .. }, .. }
+        ));
+
+        let mut sealed_cut = vec![0xff, 0xff, 0xff, 0xff, b'a', b'b', b'c', 0x00, 0, 0, 0, 0x80];
+        sealed_cut.extend_from_slice(&0_usize.to_le_bytes());
+        sealed_cut.extend_from_slice(&[0x00, 0x03]);
+        assert!(matches!(
+            parse(&sealed_cut),
+            Input::Sealed { plaintext: b"abc", change: Change::Cut(_), .. }
+        ));
+
+        let sealed_extended = [
+            0xff, 0xff, 0xff, 0xff, b'a', b'b', b'c', 0x00, 0, 0, 0, 0xc0, 0xaa, 0xbb, 0x00, 0x02,
+            0x03,
+        ];
+        assert!(matches!(
+            parse(&sealed_extended),
+            Input::Sealed { plaintext: b"abc", change: Change::Extended([0xaa, 0xbb]), .. }
+        ));
+
+        for _ in 0..4 {
+            run(&raw_invalid);
+            run(&raw_valid);
+            run(&sealed_empty);
+            run(&sealed_kept);
+            run(&sealed_wrong_class);
+            run(&sealed_flipped);
+            run(&sealed_cut);
+            run(&sealed_extended);
+        }
+    }
+
+    #[test]
+    fn static_cipher_generates_distinct_nonces_across_calls() {
+        for id in seal::KeyId::ALL {
+            let class = Class(id);
+            let first = seal(&CIPHER, class, b"same").unwrap();
+            let second = seal(&CIPHER, class, b"same").unwrap();
+            assert_ne!(first, second);
+            assert_eq!(open(&CIPHER, class, &first).as_deref(), Ok(b"same".as_slice()));
+            assert_eq!(open(&CIPHER, class, &second).as_deref(), Ok(b"same".as_slice()));
+        }
     }
 }
