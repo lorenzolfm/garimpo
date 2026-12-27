@@ -7,6 +7,10 @@ on:
     paths:
       - site/**
       - .github/workflows/site.yml
+  pull_request:
+    paths:
+      - site/**
+      - .github/workflows/site.yml
   workflow_dispatch:
 
 permissions: {}
@@ -28,6 +32,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+
+      - name: Check link-preview metadata
+        run: python3 site/check-link-preview.py
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
