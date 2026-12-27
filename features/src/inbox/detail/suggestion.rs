@@ -201,6 +201,7 @@ pub(super) async fn read(
             impact: rating(found.impact_level.or(Some(suggestion.impact)), &found.impact),
             scope: rating(found.scope_level, &found.scope),
             risk: rating(Some(found.risk_level), &found.risk),
+            is_runbook: false,
             draft: draft(&detail, option, base_url),
             checks: Vec::new(),
         })
@@ -218,7 +219,7 @@ pub(super) async fn read(
     let from = if count == 1 { "one source".to_owned() } else { format!("{count} sources") };
     Ok(Some(crate::inbox::detail::Found {
         wrong: suggestion.problem.as_str().to_owned(),
-        matters,
+        matters: Some(matters),
         no_recommendation: None,
         claims: vec![claim],
         sources,

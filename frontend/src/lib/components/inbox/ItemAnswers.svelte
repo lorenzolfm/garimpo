@@ -1,7 +1,7 @@
 <script lang="ts">
   import InlineCode from "$lib/components/InlineCode.svelte";
   import { Button } from "$lib/components/ui";
-  import { headerClaims, solutionToShow, type ItemView } from "$lib/inbox-item";
+  import { headerClaims, runbookOpening, solutionToShow, type ItemView } from "$lib/inbox-item";
 
   interface Props {
     item: ItemView;
@@ -15,8 +15,9 @@
   const claims = $derived(headerClaims(item));
   const solution = $derived(solutionToShow(item));
   const index = $derived(item.solutions.indexOf(solution));
+  const summary = $derived((solution.isRunbook && runbookOpening(item)) || solution.summary);
   const heading = "text-xs font-semibold text-fg-secondary";
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
 
 {#snippet chips(ids: string[])}
@@ -27,8 +28,8 @@
         variant="plain"
         aria-label={`Source: ${source.label}`}
         onclick={() => onsource(id)}
-        class="mr-1 inline-flex min-h-6 items-center rounded-full border border-border-default px-2
-               align-baseline text-xs text-accent hover:border-accent"
+        class="mr-1 inline-flex min-h-6 items-center rounded-full border border-border-control px-2
+               align-baseline text-xs text-fg-primary hover:border-fg-primary"
       >
         {source.label}
       </Button>
@@ -73,9 +74,9 @@
     {:else}
       <dd class="space-y-1 wrap-anywhere">
         <p class="font-medium">{@render jump(solution.title)}</p>
-        {#if solution.summary}
+        {#if summary}
           <p class="line-clamp-4 text-sm text-fg-secondary">
-            <InlineCode text={solution.summary} />
+            <InlineCode text={summary} />
           </p>
         {/if}
       </dd>

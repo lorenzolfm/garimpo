@@ -394,7 +394,7 @@ describe("run summary rollup and panel", () => {
       if (card.includes('data-annotation-context="coverage-report"')) {
         assert.match(jumpButtons[0], /aria-label="Jump to job test:unit"/);
         assert.match(collapseButtons[0], /aria-label="Collapse Coverage Report for test:unit"/);
-        assert.match(jumpButtons[0], /border-accent\/70!/);
+        assert.match(jumpButtons[0], /border-fg-primary!/);
         assert.match(jumpButtons[0], /aria-current="true"/);
         assert.match(
           card,
@@ -402,7 +402,7 @@ describe("run summary rollup and panel", () => {
         );
         assert.match(card, /<th[^>]*scope="col"/);
       } else {
-        assert.doesNotMatch(card, /border-accent\/70!/);
+        assert.doesNotMatch(card, /border-fg-primary!/);
         assert.doesNotMatch(card, /aria-current/);
       }
       if (card.includes('data-annotation-context="step-summary"')) {

@@ -30,6 +30,7 @@ let
       "lock"
       "md"
       "svelte"
+      "svg"
       "ts"
     ];
     names = [

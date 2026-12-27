@@ -61,7 +61,7 @@
       <div
         class={[
           "surface-card flex min-w-0 flex-col gap-4 rounded-card border p-5",
-          index === selected ? "border-accent" : "border-border-subtle",
+          index === selected ? "border-fg-primary" : "border-border-subtle",
         ]}
       >
         <div class="flex flex-wrap gap-2">

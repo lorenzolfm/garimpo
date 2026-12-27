@@ -144,7 +144,7 @@
             data-selected-group={isSelected ? "true" : undefined}
             class={[
               "scroll-mt-20 border-l-2 px-5 py-3.5 transition-colors",
-              isSelected ? "border-l-accent bg-surface-subtle/60" : "border-l-transparent",
+              isSelected ? "border-l-fg-primary bg-surface-subtle/60" : "border-l-transparent",
             ]}
           >
             <div class="mb-2 flex items-center justify-between gap-2">
@@ -164,7 +164,7 @@
                     <span
                       class={[
                         "shrink-0 font-medium",
-                        isSelected ? "text-accent" : "text-fg-secondary",
+                        isSelected ? "text-fg-primary" : "text-fg-secondary",
                       ]}
                     >
                       View job <span aria-hidden="true">→</span>
@@ -219,9 +219,9 @@
                         group.jobName,
                       )}
                       class="inline-flex min-h-9 items-center rounded-control border
-                             border-border-default bg-surface-elevated px-3 font-mono text-xs
+                             border-border-control bg-surface-elevated px-3 font-mono text-xs
                              font-medium text-fg-primary transition-colors
-                             hover:border-border-strong hover:bg-surface"
+                             hover:border-fg-secondary hover:bg-surface"
                     >
                       Download
                     </a>

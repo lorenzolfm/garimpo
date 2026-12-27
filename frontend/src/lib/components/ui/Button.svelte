@@ -39,23 +39,24 @@
   }: Props = $props();
 
   const destructiveClasses =
-    "border border-status-error-border bg-status-error-bg font-medium text-status-error-text " +
-    "hover:border-status-error-dot/60";
+    "border border-status-error-dot bg-status-error-bg font-medium text-status-error-text " +
+    "hover:border-status-error-text";
 
   const variantClasses: Record<Exclude<ButtonVariant, "plain">, string> = {
     primary:
-      "border border-transparent bg-accent font-semibold text-canvas " + "hover:bg-accent-hover",
+      "border border-accent-border bg-accent font-semibold text-accent-text " +
+      "hover:bg-accent-hover",
     secondary:
-      "border border-border-default bg-surface-subtle font-medium text-fg-primary " +
-      "hover:border-border-strong hover:bg-surface-elevated",
+      "border border-border-control bg-surface-subtle font-medium text-fg-primary " +
+      "hover:border-fg-secondary hover:bg-surface-elevated",
     danger: destructiveClasses,
     destructive: destructiveClasses,
     success:
-      "border border-status-ok-border bg-status-ok-bg font-medium text-status-ok-text " +
-      "hover:border-status-ok-dot/60",
+      "border border-status-ok-dot bg-status-ok-bg font-medium text-status-ok-text " +
+      "hover:border-status-ok-text",
     warning:
-      "border border-status-warning-border bg-status-warning-bg font-medium " +
-      "text-status-warning-text hover:border-accent hover:bg-surface-elevated",
+      "border border-status-warning-dot bg-status-warning-bg font-medium " +
+      "text-status-warning-text hover:border-status-warning-text hover:bg-surface-elevated",
   };
 
   const sizeClasses = {

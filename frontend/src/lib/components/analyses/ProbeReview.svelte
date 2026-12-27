@@ -135,7 +135,7 @@
     />
     {#if probe.exploreUrl}
       <a
-        class="text-xs text-accent underline underline-offset-2 hover:text-accent-hover"
+        class="text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
         href={probe.exploreUrl}
         rel="noreferrer">Open in Grafana</a
       >

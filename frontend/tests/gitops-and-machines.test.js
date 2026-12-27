@@ -934,7 +934,7 @@ describe("machines page", () => {
     assert.match(drainHtml, /aria-label="Cancel drain confirmation for homelab-2"/);
     assert.match(drainHtml, /id="edit-btn-1"/);
     assert.match(drainHtml, /id="revoke-btn-1"/);
-    assert.match(drainHtml, /id="confirm-drain-1"[^>]*class="[^"]*border-status-warning-border/);
+    assert.match(drainHtml, /id="confirm-drain-1"[^>]*class="[^"]*border-status-warning-dot/);
 
     const revokeHtml = render(machinesPage, {
       props: {
@@ -957,7 +957,7 @@ describe("machines page", () => {
     assert.match(revokeHtml, /Running jobs will be interrupted/);
     assert.match(revokeHtml, /id="drain-btn-1"/);
     assert.match(revokeHtml, /id="edit-btn-1"/);
-    assert.match(revokeHtml, /id="confirm-revoke-1"[^>]*class="[^"]*border-status-error-border/);
+    assert.match(revokeHtml, /id="confirm-revoke-1"[^>]*class="[^"]*border-status-error-dot/);
   });
 
   it("renders an inline Pair machine button in the empty state when closed", () => {

@@ -86,7 +86,7 @@
         <a
           href="/admin/password"
           class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-accent transition-colors hover:text-accent-hover"
+                 text-fg-primary underline underline-offset-4 hover:decoration-2"
         >
           Change password &rarr;
         </a>
@@ -133,7 +133,7 @@
         <a
           href="/admin/totp"
           class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-accent transition-colors hover:text-accent-hover"
+                 text-fg-primary underline underline-offset-4 hover:decoration-2"
         >
           {data.totpEnabled ? "Manage TOTP" : "Set up TOTP"} &rarr;
         </a>
@@ -172,7 +172,7 @@
         <a
           href="/admin/passkeys"
           class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-accent transition-colors hover:text-accent-hover"
+                 text-fg-primary underline underline-offset-4 hover:decoration-2"
         >
           Manage passkeys &rarr;
         </a>
@@ -335,7 +335,7 @@
       <a
         href="/admin/permissions"
         class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-               text-accent transition-colors hover:text-accent-hover"
+               text-fg-primary underline underline-offset-4 hover:decoration-2"
       >
         Manage permissions &rarr;
       </a>

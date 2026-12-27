@@ -929,6 +929,7 @@ name = "alerts"
 "#;
 
 fn solution(title: &str) -> serde_json::Value {
+    assert!(!sentinel::solution::vague::says_nothing(title), "{title} names nothing to change");
     serde_json::json!({
         "title": title,
         "summary": "Point the deployment at a tag that exists.",
@@ -1388,7 +1389,9 @@ async fn comment_and_reopen_actions_receive_ai_triage_without_markers() {
             panic!("one suggestion: {out}");
         };
         assert!(body.contains("#### AI triage"), "{body}");
-        assert!(body.contains("Connection pool timeouts keep recurring."), "{body}");
+        assert!(body.contains("atlas postgres pool"), "{body}");
+        let repeated = "Connection pool timeouts keep recurring.";
+        assert!(!body.contains(repeated), "the rules say it already: {body}");
         assert!(sentinel::ledger::parse_marker(body).is_none());
     }
 }

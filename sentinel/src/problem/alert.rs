@@ -10,9 +10,9 @@ fn backup(who: &str) -> crate::problem::Problem {
     .look("the log of the last backup run.")
     .worked("The next backup finishes, and a test restore reads it.")
     .fix(
-        "Fix the error of the last backup and run it again",
-        "Its log names what stopped it. Run it by hand once, and don't wait for the next planned \
-         run.",
+        "Renew the key of the backup and run it again",
+        "Do it if the log says that the login or the key was refused. Run it by hand once, and \
+         don't wait for the next planned run.",
         crate::problem::rated::QUICK,
     )
     .fix(
@@ -89,11 +89,17 @@ fn who(finding: &crate::finding::Finding, alert: &crate::finding::AlertEvidence)
         .filter(|found| !found.is_empty())
 }
 
-fn text_of(alert: &crate::finding::AlertEvidence) -> Option<String> {
-    let text = alert.summary.as_ref().or(alert.description.as_ref())?;
-    let line = crate::finding::one_line(text, crate::finding::EVIDENCE_TEXT_MAX_CHARS);
+fn shown(text: Option<&str>) -> Option<String> {
+    let line = crate::finding::one_line(text?, crate::finding::EVIDENCE_TEXT_MAX_CHARS);
     (!line.is_empty())
         .then(|| crate::problem::words::sentence(&crate::problem::words::fitting(&line, 300)))
+}
+
+fn saying(problem: crate::problem::Problem, text: Option<String>) -> crate::problem::Problem {
+    match text {
+        Some(text) => problem.said(format!("Its text says: {text}")),
+        None => problem,
+    }
 }
 
 fn by_name(
@@ -107,15 +113,19 @@ fn by_name(
         Some(_) | None => crate::problem::words::capital(&name),
     };
     let subject = who.unwrap_or_else(|| finding.subject().as_str());
-    crate::problem::Problem::new(
+    let problem = crate::problem::Problem::bare(
         crate::problem::Kind::Other,
         subject,
         title,
         format!("The alert “{name}” is firing."),
-        "Someone wrote this alert to hear about it before it hurts.",
     )
     .look("the alert rule, for when it began to fire and what changed then.")
-    .worked("The alert stops firing.")
+    .worked("The alert stops firing.");
+    let description = shown(alert.description.as_deref());
+    match shown(alert.summary.as_deref()) {
+        Some(summary) => crate::problem::Problem { matters: Some(summary), ..problem },
+        None => saying(problem, description),
+    }
 }
 
 pub(super) fn by_symptom(who: &str, symptom: crate::grade::Symptom) -> crate::problem::Problem {
@@ -149,9 +159,9 @@ pub(super) fn of(
         .as_deref()
         .zip(crate::grade::symptom(finding))
         .map(|(who, symptom)| by_symptom(who, symptom));
-    let mut problem = known.unwrap_or_else(|| by_name(finding, alert, who.as_deref()));
-    if let Some(text) = text_of(alert) {
-        problem = problem.said(format!("Its text says: {text}"));
-    }
-    problem
+    let Some(problem) = known else {
+        return by_name(finding, alert, who.as_deref());
+    };
+    let text = shown(alert.summary.as_deref()).or_else(|| shown(alert.description.as_deref()));
+    saying(problem, text)
 }

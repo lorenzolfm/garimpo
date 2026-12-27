@@ -251,6 +251,7 @@ fn planned_while_muted(
             slow: false,
             unswept_probes: Vec::new(),
         },
+        over: Vec::new(),
         study: None,
     }
 }

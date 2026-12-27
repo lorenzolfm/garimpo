@@ -290,7 +290,7 @@ describe("CopyButton", () => {
       },
     });
     assertCopyButtonMarkup(body, "Copy ID");
-    assert.match(body, /border-border-default/);
+    assert.match(body, /border-border-control/);
     assert.match(body, /bg-surface-subtle/);
     assert.match(body, /hover:bg-surface-elevated/);
     assert.match(body, /px-3\.5 py-1\.5 text-xs/);

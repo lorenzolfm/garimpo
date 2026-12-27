@@ -11,7 +11,7 @@
   const checks = $derived(data.checks.data);
   const status = $derived(data.status.data);
   const learning = $derived(data.learning.data);
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
 
 {#snippet used(name: string, count: number, most: number)}

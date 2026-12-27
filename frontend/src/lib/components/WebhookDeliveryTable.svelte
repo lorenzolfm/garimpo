@@ -162,7 +162,7 @@
           <span class="text-fg-secondary">{replayed.reason}</span>
         {/if}
         {#if replayRunId}
-          <a href={`/runs/${replayRunId}`} class="font-mono text-accent underline">
+          <a href={`/runs/${replayRunId}`} class="font-mono text-fg-primary underline">
             View run #{replayRunId}
           </a>
         {/if}
@@ -259,8 +259,8 @@
                   {/if}
                   {#if delivery.replayedFromDeliveryId}
                     <span
-                      class="rounded border border-accent/35 bg-accent/10 px-2 py-0.5 font-mono
-                             text-xs text-accent"
+                      class="rounded border border-border-strong bg-surface-elevated px-2 py-0.5
+                             font-mono text-xs text-fg-primary"
                     >
                       replayed from {delivery.replayedFromDeliveryId}
                     </span>

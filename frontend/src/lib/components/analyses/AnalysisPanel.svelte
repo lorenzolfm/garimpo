@@ -103,7 +103,8 @@
         <div class="flex flex-wrap items-center justify-between gap-2">
           <a
             href={insightHref(slug, insight.publicId)}
-            class="text-sm font-semibold wrap-anywhere text-accent hover:underline"
+            class="text-sm font-semibold wrap-anywhere text-fg-primary underline underline-offset-2
+                   hover:decoration-2"
           >
             {insight.title}
           </a>
@@ -323,7 +324,8 @@
                     Insight
                     <a
                       href={insightHref(slug, insight.publicId)}
-                      class="text-accent hover:underline">{insight.title}</a
+                      class="text-fg-primary underline underline-offset-2 hover:decoration-2"
+                      >{insight.title}</a
                     >: {insightBadge(insight.state).label.toLowerCase()}
                   </li>
                 {/each}

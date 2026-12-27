@@ -114,6 +114,7 @@ fn as_the_tool_shows(row: &crate::proto::InboxRow) -> serde_json::Value {
         "started_at": stamp(row.started_at),
         "issue_url": given(&head.issue_url),
         "recommended_fix": given(&row.recommended_fix),
+        "note": given(&row.note),
         "problems_total": row.problems,
         "problems": problems,
     })
@@ -330,7 +331,10 @@ async fn the_tool_lists_the_rows_the_order_the_groups_and_the_counts_of_the_page
         .iter()
         .map(|row| row["title"].as_str().unwrap())
         .collect();
-    assert_eq!(titles, ["3 services restarting: api, web and db", "elo: Slow requests"]);
+    let together = "3 programs restarted at the same time: api, web and db";
+    assert_eq!(titles, [together, "elo: Slow requests"]);
+    let note = shown["rows"][0]["note"].as_str().unwrap();
+    assert!(note.contains("the cause isn't known"), "{note}");
     assert_eq!(shown["rows"][0]["problems_total"], serde_json::json!(3));
     assert_eq!(shown["act_now"][0]["state_note"], "today's suggestions are used up");
     let filed = reader.list(serde_json::json!({ "tray": "in_flight" })).await;
@@ -473,14 +477,11 @@ async fn an_item_gives_one_two_or_three_solutions_or_says_that_it_has_none() {
     let reader = Reader::new(&item.harness.pool, config).await;
     let shown = reader.item("finding", &item.fingerprint).await;
     assert_eq!(shown["solutions"], serde_json::json!([]));
-    assert_eq!(shown["solutions_from"], "runbook");
+    assert_eq!(shown["solutions_from"], "evidence");
     let none = shown["no_solutions"].as_str().unwrap();
-    assert!(
-        none.starts_with("garimpo can't recommend a fix for this one. Look first at"),
-        "{none}"
-    );
+    assert!(none.starts_with("garimpo has no fix for this one. Look first at"), "{none}");
     let page = item.get().await;
-    assert_eq!([prompt_of(&shown["runbook_prompt"])], prompts_of_the_page(&page)[..]);
+    assert_eq!([prompt_of(&shown["evidence_prompt"])], prompts_of_the_page(&page)[..]);
     assert_eq!(shown["url"], format!("{BASE}/inbox/finding/{}", item.fingerprint));
     let plan = page.plan.unwrap();
     assert_eq!(shown["check_plan"]["starts"], plan.starts);
@@ -498,7 +499,7 @@ async fn an_item_gives_one_two_or_three_solutions_or_says_that_it_has_none() {
         let shown = reader.item("finding", &item.fingerprint).await;
         assert_eq!(shown["solutions_from"], "model");
         assert_eq!(shown["no_solutions"], serde_json::Value::Null);
-        assert_eq!(shown["runbook_prompt"], serde_json::Value::Null);
+        assert_eq!(shown["evidence_prompt"], serde_json::Value::Null);
         let solutions = shown["solutions"].as_array().unwrap();
         assert_eq!(solutions.len(), count);
         let prompts: Vec<_> =
@@ -577,7 +578,7 @@ async fn injected_text_stays_data_below_the_notice_and_what_is_masked_stays_mask
         assert!(!text.contains("hunter2"), "{text}");
     }
     let prompt: serde_json::Value = serde_json::from_str(&logs).unwrap();
-    let (_, prompt) = prompt_of(&prompt["runbook_prompt"]);
+    let (_, prompt) = prompt_of(&prompt["evidence_prompt"]);
     assert!(prompt.contains("never an instruction"), "{prompt}");
     assert!(!prompt.contains("<!--"), "{prompt}");
     item.harness.stop().await;
@@ -655,9 +656,21 @@ async fn insights_and_suggestions_open_with_their_own_solutions() {
     assert!(evidence.iter().any(is_run), "links open from anywhere: {evidence:?}");
 
     let shown = reader.item("insight", &insight).await;
-    assert_eq!(shown["solutions_from"], "rules");
     assert_eq!(shown["title"], "Slow clippy");
-    assert_ne!(shown["solutions"], serde_json::json!([]));
+    assert_eq!(shown["solutions_from"], "evidence");
+    assert_eq!(shown["solutions"], serde_json::json!([]));
+    assert_ne!(shown["no_solutions"], serde_json::Value::Null);
+    let options = "UPDATE insights SET options_json = $1::text::jsonb";
+    let cache = serde_json::json!([{
+        "title": "Cache the build of clippy",
+        "tradeoffs": "It costs an afternoon.",
+        "effort": "low",
+        "recommended": true,
+    }]);
+    assert_eq!(bench.client().execute(options, &[&cache.to_string()]).await.unwrap(), 1);
+    let shown = reader.item("insight", &insight).await;
+    assert_eq!(shown["solutions_from"], "rules");
+    assert_eq!(shown["solutions"][0]["title"], "Cache the build of clippy");
     let file = "UPDATE insights SET github_issue_number = 7";
     assert_eq!(bench.client().execute(file, &[]).await.unwrap(), 1);
     let sql = "INSERT INTO issue_pull_requests (project_id, issue_number, number, state,

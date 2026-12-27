@@ -2,6 +2,7 @@ use sha2::Digest as _;
 use std::io::Read as _;
 use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
+use tokio::io::AsyncSeekExt as _;
 use zstd::stream::raw::Operation as _;
 
 const LOCK_ATTEMPTS_MAX: u16 = 500;
@@ -323,17 +324,23 @@ impl features::nix_cache::NarReader for LocalNarStore {
             }
             let body = match mode {
                 features::nix_cache::NarReadMode::Head => features::nix_cache::NarBody::Empty,
-                features::nix_cache::NarReadMode::Get => {
+                features::nix_cache::NarReadMode::Get { offset } => {
+                    assert!(offset < expected_size_bytes);
                     let guard = file.into_std().await;
                     guard.try_lock_shared().map_err(|error| {
                         features::nix_cache::NarStoreError::Io(error.to_string())
                     })?;
-                    let file = tokio::fs::File::from_std(guard.try_clone().map_err(|error| {
+                    let mut file =
+                        tokio::fs::File::from_std(guard.try_clone().map_err(|error| {
+                            features::nix_cache::NarStoreError::Io(error.to_string())
+                        })?);
+                    file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|error| {
                         features::nix_cache::NarStoreError::Io(error.to_string())
-                    })?);
+                    })?;
                     let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_CHUNKS);
-                    tokio::spawn(stream_nar_file(file, expected_size_bytes, sender));
+                    tokio::spawn(stream_nar_file(file, expected_size_bytes - offset, sender));
                     features::nix_cache::NarBody::Stream {
+                        offset,
                         chunks: receiver,
                         guard: Box::new(guard),
                     }
@@ -361,15 +368,15 @@ async fn send_stream_error(
 
 async fn stream_nar_file(
     mut file: tokio::fs::File,
-    expected_size_bytes: u64,
+    length_bytes: u64,
     sender: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
 ) {
-    assert!(expected_size_bytes > 0);
+    assert!(length_bytes > 0);
     let deadline = tokio::time::Instant::now() + features::nix_cache::CACHE_NAR_TRANSFER_TIMEOUT;
-    let mut remaining = expected_size_bytes;
+    let mut remaining = length_bytes;
     let mut buffer = vec![0_u8; features::nix_cache::CACHE_NAR_CHUNK_BYTES];
     while remaining > 0 {
-        assert!(remaining <= expected_size_bytes);
+        assert!(remaining <= length_bytes);
         let now = tokio::time::Instant::now();
         if now >= deadline {
             send_stream_error(

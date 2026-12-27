@@ -862,7 +862,7 @@
                    hover:border-status-warning-dot/70"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="font-mono text-xs font-semibold text-accent-hover">
+              <span class="font-mono text-xs font-semibold text-status-warning-text">
                 Next up · {formatCountdown(upcoming.startsAt, now.getTime())}
               </span>
               <span class="font-mono text-xs text-fg-secondary">on {upcoming.capacityUnit}</span>
@@ -1072,18 +1072,18 @@
             href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, -7) })}
             data-sveltekit-reset="false"
             aria-label="Previous week"
-            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+            class="inline-flex min-h-9 items-center rounded-control border border-border-control
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
-                   hover:border-border-strong"
+                   hover:border-fg-secondary"
           >
             ← Prev
           </a>
           <a
             href={buildScheduleUrl({ week: todayWeekStart })}
             data-sveltekit-reset="false"
-            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+            class="inline-flex min-h-9 items-center rounded-control border border-border-control
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
-                   hover:border-border-strong"
+                   hover:border-fg-secondary"
           >
             This week
           </a>
@@ -1091,9 +1091,9 @@
             href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, 7) })}
             data-sveltekit-reset="false"
             aria-label="Next week"
-            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+            class="inline-flex min-h-9 items-center rounded-control border border-border-control
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
-                   hover:border-border-strong"
+                   hover:border-fg-secondary"
           >
             Next →
           </a>
@@ -1175,7 +1175,7 @@
               <div>
                 <a
                   href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
-                  class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
+                  class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
                 >
                   {schedule.projectSlug}
                 </a>
@@ -1211,7 +1211,7 @@
             <td class="px-4 py-3 align-top font-mono text-xs text-fg-secondary">
               <a
                 href="/machines"
-                class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                class="text-fg-primary underline underline-offset-4 hover:decoration-2"
               >
                 {schedule.capacityUnit}
               </a>
@@ -1229,8 +1229,8 @@
                     />
                     <a
                       href={`/runs/${lastRun.runId}`}
-                      class="font-mono text-xs text-accent underline underline-offset-4
-                             hover:text-accent-hover"
+                      class="font-mono text-xs text-fg-primary underline underline-offset-4
+                             hover:decoration-2"
                     >
                       #{lastRun.runId}
                     </a>
@@ -1255,8 +1255,8 @@
                           ? `Show less for ${schedule.projectSlug} ${schedule.kind} failure`
                           : `Show full reason for ${schedule.projectSlug} ${schedule.kind} failure`}
                         onclick={() => toggleFailureReason(schedule.publicId)}
-                        class="rounded-sm font-mono text-[11px] text-accent underline
-                               underline-offset-2 hover:text-accent-hover"
+                        class="rounded-sm font-mono text-[11px] text-fg-primary underline
+                               underline-offset-2 hover:decoration-2"
                       >
                         {isFailureExpanded ? "Show less" : "Show full reason"}
                       </Button>
@@ -1376,7 +1376,7 @@
             <td class="whitespace-nowrap px-3 py-3 font-medium text-fg-primary">
               <a
                 href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
-                class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
+                class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
               >
                 {schedule.projectSlug}
               </a>
@@ -1400,7 +1400,7 @@
               {#if schedule.lastRun}
                 <a
                   href={`/runs/${schedule.lastRun.runId}`}
-                  class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                  class="text-fg-primary underline underline-offset-4 hover:decoration-2"
                 >
                   <Timestamp iso={schedule.lastRun.scheduledAt} />
                 </a>
@@ -1421,7 +1421,7 @@
             <td class="whitespace-nowrap px-3 py-3 text-right font-mono text-xs">
               <a
                 href={`/runs?project=${encodeURIComponent(schedule.projectSlug)}&trigger=schedule`}
-                class="font-medium text-accent hover:text-accent-hover hover:underline"
+                class="font-medium text-fg-primary underline underline-offset-2 hover:decoration-2"
               >
                 View runs
               </a>

@@ -193,7 +193,7 @@
         and Garimpo caches.
         <a
           href="/machines?pair=1&preset=deploy"
-          class="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+          class="font-medium text-fg-primary underline underline-offset-2 hover:decoration-2"
         >
           Pair a deploy worker
         </a>

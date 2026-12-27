@@ -3,24 +3,55 @@
     addCrateNames,
     MAX_CRATES_PER_COMMAND,
     externalWork,
+    filterCargoTimings,
     hasCacheMiss,
     perPackageMisses,
+    sortCargoTimings,
     type CargoTiming,
+    type CargoTimingSort,
   } from "$lib/cargo-log";
   import {
     AlertBanner,
+    CheckboxInput,
     DataTable,
+    SegmentedToggle,
     StatusBadge,
     type DataTableColumns,
+    type SegmentedToggleOption,
     type StatusTone,
   } from "$lib/components/ui";
 
   const MAX_VISIBLE_CRATES = 6;
   const MAX_SUMMARY_CRATES = 8;
 
+  const sortOptions: readonly SegmentedToggleOption<CargoTimingSort>[] = [
+    { value: "rebuilds", label: "Rebuilds" },
+    { value: "slowest", label: "Slowest" },
+    { value: "original", label: "Original" },
+  ];
+
   let { timings }: { timings: CargoTiming[] } = $props();
+  let detailsOpenOverride = $state<boolean | null>(null);
+  let cacheMissesOnly = $state(false);
+  let sortOverride = $state<CargoTimingSort | null>(null);
+
   const rebuilds = $derived(timings.filter(hasCacheMiss));
+  const hasCacheMisses = $derived(rebuilds.length > 0);
   const count = $derived(rebuilds.reduce((sum, timing) => sum + timing.external, 0));
+  const isOpen = $derived(detailsOpenOverride ?? hasCacheMisses);
+  const effectiveCacheMissesOnly = $derived(cacheMissesOnly && hasCacheMisses);
+  const sortOrder = $derived<CargoTimingSort>(
+    sortOverride ?? (hasCacheMisses ? "rebuilds" : "original"),
+  );
+  const visibleTimings = $derived(
+    sortCargoTimings(filterCargoTimings(timings, effectiveCacheMissesOnly), sortOrder),
+  );
+
+  $effect(() => {
+    if (!hasCacheMisses && cacheMissesOnly) {
+      cacheMissesOnly = false;
+    }
+  });
   const seconds = $derived(
     rebuilds.reduce<number | null>(
       (sum, timing) => (sum === null || timing.seconds === null ? null : sum + timing.seconds),
@@ -38,6 +69,13 @@
 
   function duration(totalSeconds: number) {
     return `${Number(totalSeconds.toFixed(2))}s`;
+  }
+
+  function handleDetailsToggle(event: Event & { currentTarget: HTMLDetailsElement }) {
+    const nextOpen = event.currentTarget.open;
+    if (nextOpen !== isOpen) {
+      detailsOpenOverride = nextOpen;
+    }
   }
 
   const commandColumns: DataTableColumns = [
@@ -63,7 +101,7 @@
 </script>
 
 <section class="space-y-2 border-b border-border-subtle px-5 py-3 text-sm">
-  {#if count}
+  {#if hasCacheMisses}
     <AlertBanner tone="warning" title="Possible dependency cache miss">
       <p>
         After restoring cached dependencies, Cargo ran {externalWork(count)}.{#if seconds !== null}
@@ -90,10 +128,35 @@
       {/each}
     </AlertBanner>
   {/if}
-  <details>
+  <details open={isOpen} ontoggle={handleDetailsToggle}>
     <summary class="cursor-pointer font-semibold text-fg-primary">
-      Cargo commands ({timings.length})
+      Cargo commands ({effectiveCacheMissesOnly
+        ? `${visibleTimings.length} of ${timings.length}`
+        : timings.length})
     </summary>
+    <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+      <CheckboxInput
+        label="Cache misses only"
+        bind:checked={
+          () => effectiveCacheMissesOnly,
+          (next) => {
+            cacheMissesOnly = next && hasCacheMisses;
+          }
+        }
+        disabled={!hasCacheMisses}
+        class="w-fit py-1.5"
+      />
+      <SegmentedToggle
+        label="Sort Cargo commands"
+        hideLabel
+        layout="wrap"
+        options={sortOptions}
+        value={sortOrder}
+        onchange={(next) => {
+          sortOverride = next;
+        }}
+      />
+    </div>
     <DataTable
       variant="embedded"
       density="compact"
@@ -101,7 +164,7 @@
       columns={commandColumns}
       class="mt-2 rounded-control border border-border-subtle"
     >
-      {#each timings as timing}
+      {#each visibleTimings as timing}
         {@const status = statuses[timing.status]}
         {@const crateSummary = formatCrateList(timing.crates, MAX_VISIBLE_CRATES)}
         {@const missed = hasCacheMiss(timing)}

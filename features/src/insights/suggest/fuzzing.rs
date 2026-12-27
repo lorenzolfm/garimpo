@@ -369,10 +369,10 @@ pub(super) fn suggest_no_work(
         ),
         options: crate::insights::suggest::make_options(vec![
             crate::insights::suggest::make_option(
-                &format!("Fix what stops {them} from starting"),
+                &format!("Correct the image or the build of {them}"),
                 &format!(
-                    "Open the log of the latest run, and check the image and the build first. \
-                     {gain}"
+                    "The log of the latest run says which of them stops it before the fuzzer \
+                     starts. {gain}"
                 ),
                 [
                     crate::insights::suggest::HIGH,

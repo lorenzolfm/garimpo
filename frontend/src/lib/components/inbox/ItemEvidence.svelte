@@ -13,7 +13,7 @@
 
   let { sources, chart, now }: Props = $props();
 
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const facts = $derived(sources.map((source) => ({ source, ...evidenceView(source) })));
 </script>
 
@@ -36,7 +36,7 @@
       <li
         id={`source-${source.id}`}
         tabindex="-1"
-        class="grid scroll-mt-20 gap-x-4 gap-y-1 py-3 focus:bg-accent/10
+        class="grid scroll-mt-20 gap-x-4 gap-y-1 py-3 focus:bg-surface-elevated
                sm:grid-cols-[9rem_minmax(0,1fr)_auto]"
       >
         <span class="text-sm font-medium wrap-anywhere">{source.label}</span>
