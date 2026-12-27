@@ -234,6 +234,7 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         u32::try_from(value.count().get())
             .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"))
     });
+    let run = view.run.as_ref();
     crate::proto::Slot {
         public_id: view.slot.public_id.to_string(),
         project_public_id: view.project_public_id.to_string(),
@@ -246,14 +247,15 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         starts_at: Some(crate::grpc::timestamp(view.slot.starts_at)),
         ends_at: Some(crate::grpc::timestamp(view.slot.ends_at)),
         status: proto_slot_status(view.slot.status),
-        run_public_id: view.run_public_id.map(|id| id.to_string()),
-        run_state: view.run_state.map(crate::grpc::domain::proto_run_state),
-        has_crashed_job: view.has_crashed_job,
+        run_public_id: run.map(|run| run.public_id.to_string()),
+        run_state: run.map(|run| crate::grpc::domain::proto_run_state(run.state)),
+        has_crashed_job: run.is_some_and(|run| run.has_crashed_job),
         created_at: Some(crate::grpc::timestamp(view.slot.created_at)),
         updated_at: Some(crate::grpc::timestamp(view.slot.updated_at)),
         run_id: view.slot.run_id.map(|id| *id),
         shard_index,
         shard_count,
+        failure_reason: run.and_then(|run| run.failure_reason.clone()),
     }
 }
 

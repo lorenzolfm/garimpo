@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { StatusBadge } from "$lib/components/ui";
   import {
     measureText,
@@ -20,7 +20,7 @@
     `/suggestions/${suggestion.publicId}/screens/${page.screen.publicId}`,
   );
   const canRedesign = $derived(!page.isCompetitor && page.url.startsWith("https://"));
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
 
 <li
@@ -32,7 +32,7 @@
     target="_blank"
     rel="noopener"
     aria-label={`Open the ${page.screen.viewport} screenshot of ${page.label}`}
-    class="block max-h-64 overflow-hidden rounded-control border border-border-default bg-canvas"
+    class="block max-h-64 overflow-hidden rounded-control border border-border-control bg-canvas"
   >
     <img
       src={screenHref}
@@ -67,7 +67,7 @@
     {/if}
     <p class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-fg-secondary">
       <span>{page.screen.viewport}, {page.screen.width} pixels wide</span>
-      <Timestamp iso={page.capturedAt} />
+      <RelativeTime iso={page.capturedAt} />
       {#if canRedesign}
         <a class={link} href={redesignHref(projectSlug, page.url, suggestion)}>
           Draw redesigns of this page

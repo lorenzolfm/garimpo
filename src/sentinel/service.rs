@@ -277,6 +277,7 @@ impl Planner<'_> {
             limits: self.config.policy().limits(),
             withdraw_after: self.config.policy().withdraw_after(),
             quiet_after: self.config.policy().quiet_after(),
+            over: Vec::new(),
             study: None,
         }
     }
@@ -506,6 +507,12 @@ impl SentinelRuntime {
             None
         };
         sentinel::learn::adjust(&mut observed.findings, &changes);
+        let over = match &planner {
+            Some(planner) => settle_restarts(pool, planner, &mut observed.findings, now)
+                .await
+                .map_err(features::sentinel::SweepError::Database)?,
+            None => Vec::new(),
+        };
 
         let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
         let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
@@ -547,6 +554,7 @@ impl SentinelRuntime {
             None => plan_without_github(now, observed.findings, &tracked, coverage),
         };
         input.study = study;
+        input.over = over;
         let committed = pool
             .write(async move |connection| {
                 features::sentinel::commit_plan(connection, &input).await
@@ -731,6 +739,25 @@ async fn find_flaky_tests(
     Ok(seen.findings)
 }
 
+async fn settle_restarts(
+    pool: &database::Pool,
+    planner: &Planner<'_>,
+    findings: &mut Vec<sentinel::finding::Finding>,
+    now: time::OffsetDateTime,
+) -> Result<Vec<sentinel::finding::Finding>, database::Error> {
+    let known = features::sentinel::restarts::known(pool, findings).await?;
+    let config = &planner.config;
+    let of_this_config = |known: &sentinel::restarts::Known| {
+        config.metric_probes().iter().any(|probe| probe.name() == known.finding.probe())
+    };
+    let known: Vec<_> = known.into_iter().filter(of_this_config).collect();
+    let restarting = findings.iter().chain(known.iter().map(|known| &known.finding));
+    let grafana = &planner.configured.grafana;
+    let facts = crate::sentinel::sweep::restart_facts(config, grafana, restarting, now).await;
+    let services = config.shared_services();
+    Ok(sentinel::restarts::settle(findings, known, facts.as_ref(), services, now))
+}
+
 fn plan_without_github(
     now: time::OffsetDateTime,
     findings: Vec<sentinel::finding::Finding>,
@@ -770,6 +797,7 @@ fn plan_without_github(
         },
         withdraw_after: time::Duration::hours(i64::from(sentinel::config::DEFAULT_WITHDRAW_HOURS)),
         quiet_after: time::Duration::DAY,
+        over: Vec::new(),
         study: None,
     }
 }

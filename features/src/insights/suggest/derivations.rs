@@ -243,18 +243,23 @@ impl BuildFindings {
 
     pub(super) fn describe(&self, check: &str) -> String {
         if let Some((name, shared)) = self.shared_by(check) {
-            return format!("{name} takes most of its time. {} need it.", shared.jobs_label());
+            let name = crate::insights::wording::name(name);
+            return format!(
+                "Building {name} takes most of its time, and {} need it.",
+                shared.jobs_label()
+            );
         }
         self.own.get(check).map_or_else(
             || {
-                "The sampled logs cannot show whether another check needs the derivation that \
-                 takes most of its time."
+                "The logs that garimpo read don't show whether another check needs the build \
+                 that takes most of its time."
                     .to_owned()
             },
             |name| {
+                let name = crate::insights::wording::name(name);
                 format!(
-                    "{name} takes most of its time. The sampled logs show no other check that \
-                     needs it."
+                    "Building {name} takes most of its time. The logs that garimpo read show no \
+                     other check that needs it."
                 )
             },
         )
@@ -314,16 +319,8 @@ impl SharedDerivation {
     }
 
     pub(super) fn jobs_label(&self) -> String {
-        let listed: Vec<_> =
-            self.needed_by.iter().take(LISTED_JOBS_MAX).map(String::as_str).collect();
-        let hidden = self.needed_by.len() - listed.len();
-        if hidden > 0 {
-            return format!("{} and {hidden} more", listed.join(", "));
-        }
-        match listed.split_last() {
-            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-            _ => listed.join(", "),
-        }
+        let names: Vec<_> = self.needed_by.iter().map(String::as_str).collect();
+        crate::insights::wording::listed(&names, LISTED_JOBS_MAX)
     }
 }
 
@@ -401,10 +398,15 @@ mod tests {
         assert_eq!(cards.len(), 1);
         let card = &cards[0];
         assert_eq!(card.fingerprint.as_str(), "metrics:shared-derivation:app-tested-0.1.0");
-        assert_eq!(card.title.as_str(), "Building app-tested-0.1.0 holds up image and package");
-        assert!(card.action.as_str().contains("image and package need the same derivation"));
+        crate::insights::suggest::reading_tests::assert_card_reads_well(
+            card,
+            "app-tested-0.1.0",
+            "garimpo",
+            "Building app-tested-0.1.0 holds up image and package of garimpo",
+        );
+        assert!(card.action.as_str().contains("image and package need the same build"));
         assert!((card.rank_score.get() - 16.0 * 303.0 / 60.0).abs() < 1e-9);
-        assert!(card.summary.as_str().contains("Finished last in 16 of 16 runs"));
+        assert!(card.summary.as_str().contains("They finished last in 16 of 16 runs"));
 
         let findings = super::BuildFindings::of(&inputs);
         let (_, confirmed) = crate::insights::suggest::ranked_suggestions(&inputs, &findings);
@@ -421,7 +423,7 @@ mod tests {
                     &inputs, &findings, &confirmed, &replaced
                 ),
                 database::queries::insights::RecheckVerdict::Expire(reason)
-                    if reason.contains("shared derivation")
+                    if reason.contains("the build that this check shares")
             ));
         }
     }
@@ -454,8 +456,8 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].fingerprint.as_str(), "metrics:slowest-check:image");
         let details = cards[0].evidence.details();
-        let expected = "app-tested-0.1.0 takes most of its time. image and package need it.";
-        assert!(details.iter().any(|line| line == expected), "{details:?}");
+        let expected = "takes most of its time, and image and package need it.";
+        assert!(details.iter().any(|line| line.ends_with(expected)), "{details:?}");
     }
 
     #[test]
@@ -475,7 +477,7 @@ mod tests {
         assert_eq!(cards[0].fingerprint.as_str(), "metrics:slowest-check:image");
         let details = cards[0].evidence.details();
         assert!(
-            details.iter().any(|line| line.starts_with("app-tested-0.1.0 takes most of its time")),
+            details.iter().any(|line| line.ends_with("no other check that needs it.")),
             "{details:?}"
         );
     }
@@ -486,7 +488,7 @@ mod tests {
         let inputs = crate::insights::suggest::tests::inputs_for(runs(8), scans);
         let findings = super::BuildFindings::of(&inputs);
         assert_eq!(findings, super::BuildFindings::default());
-        assert!(findings.describe("package").contains("cannot show"));
+        assert!(findings.describe("package").contains("don't show"));
     }
 
     #[test]

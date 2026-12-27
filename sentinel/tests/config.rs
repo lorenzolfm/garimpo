@@ -1058,3 +1058,27 @@ name = "alerts"
 "#;
     assert!(rejects_only(port_only_url, "sentinel.garimpo_url"));
 }
+
+#[test]
+fn a_shared_service_names_where_it_runs_and_who_uses_it() {
+    let service = |fields: &str| format!("{MINIMAL}\n[[shared_service]]\n{fields}\n");
+    let good = "name = \"Postgres\"\nnamespace = \"data\"\nworkload = \"postgres-1\"\n\
+                used_by = [\"shop\", \"blog-*\"]";
+    let config = sentinel::config::parse(&service(good)).unwrap();
+    let [postgres] = config.shared_services() else { panic!("one shared service") };
+    let place = [postgres.name(), postgres.namespace(), postgres.workload()];
+    assert_eq!(place, ["Postgres", "data", "postgres-1"]);
+    let used = ["shop", "blog-web", "wiki"].map(|app| postgres.is_used_by(app));
+    assert_eq!(used, [true, true, false]);
+    for (from, to, path) in [
+        ("\"Postgres\"", "\" \"", "shared_service[0].name"),
+        ("\"data\"", "\"data\\\"}\"", "shared_service[0].namespace"),
+        ("\"postgres-1\"", "\"\"", "shared_service[0].workload"),
+        ("[\"shop\", \"blog-*\"]", "[]", "shared_service[0].used_by"),
+        ("\"blog-*\"", "\"\"", "shared_service[0].used_by[1]"),
+    ] {
+        assert!(rejects_only(&service(&good.replacen(from, to, 1)), path), "{path}");
+    }
+    let twice = format!("{}\n[[shared_service]]\n{good}\n", service(good));
+    assert!(rejects_only(&twice, "shared_service[1].name"));
+}

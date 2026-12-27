@@ -293,13 +293,14 @@ describe("Learning.svelte SSR rendering", () => {
     const plain = body.replaceAll(/<!--[^>]*-->/g, "").replaceAll(/\s+/g, " ");
 
     assert.match(plain, /<h3 id="scorecard"[^>]*>Is Sentinel worth your attention\?<\/h3>/);
-    assert.match(plain, /<h3 id="outcomes-by-probe"[^>]*>Outcomes by probe<\/h3>/);
+    assert.match(plain, /<h3 id="outcomes-by-check"[^>]*>Outcomes by check<\/h3>/);
     assert.match(plain, /<h3 id="suggested"[^>]*>Suggested changes<\/h3>/);
     assert.match(plain, /<h3 id="accepted"[^>]*>Accepted changes<\/h3>/);
     assert.match(plain, /<h3 id="past"[^>]*>Rejected and reverted<\/h3>/);
 
     assert.match(plain, /Suggested <time[^>]*datetime="2026-12-24T10:00:00\.000Z"/);
     assert.match(plain, /Affected findings \(2\)/);
+    assert.match(plain, /<span title="stale-lockfile">Stale lockfile<\/span>/);
     assert.match(plain, /Copy config/);
     assert.match(plain, /role="status"[^>]*aria-live="polite"/);
 

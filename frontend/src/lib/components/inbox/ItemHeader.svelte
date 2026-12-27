@@ -1,7 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import Timestamp from "$lib/components/Timestamp.svelte";
   import {
     Button,
     ChoiceInput,
@@ -15,7 +14,6 @@
     COMEBACKS_WINDOW,
     INBOX_GRADES,
     INBOX_KINDS,
-    activityText,
     comebacksText,
     itemHref,
     labelIn,
@@ -33,14 +31,16 @@
   } from "$lib/inbox-item";
   import { SNOOZE_LENGTHS } from "$lib/sentinel";
   import GradeLabel from "./GradeLabel.svelte";
+  import ItemAnswers from "./ItemAnswers.svelte";
 
   interface Props {
     item: ItemView;
     now: number;
     onsource: (id: string) => void;
+    onsolution: (index: number) => void;
   }
 
-  let { item, now, onsource }: Props = $props();
+  let { item, now, onsource, onsolution }: Props = $props();
 
   const uid = $props.id();
   let isArchiving = $state(false);
@@ -48,14 +48,11 @@
   let reason = $state<ArchiveReasonName | null>(null);
 
   const member = $derived(item.member);
-  const place = $derived(
-    placeText({ ...member, sharesCause: false, startedAt: null, problems: 1, members: [member] }),
-  );
-  const sources = $derived(new Map(item.sources.map((source) => [source.id, source])));
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const place = $derived(placeText({ members: [member] }));
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const arrow =
     "inline-flex min-h-11 min-w-11 items-center justify-center rounded-control border " +
-    "border-border-default text-fg-secondary sm:min-h-9 sm:min-w-9";
+    "border-border-control text-fg-secondary sm:min-h-9 sm:min-w-9";
 
   function submitting() {
     isPending = true;
@@ -76,7 +73,7 @@
       href={itemHref(found)}
       aria-label={`${name}: ${found.title}`}
       title={`${name} (${key}): ${found.title}`}
-      class={[arrow, "hover:border-border-strong hover:text-fg-primary"]}
+      class={[arrow, "hover:border-fg-secondary hover:text-fg-primary"]}
     >
       <span aria-hidden="true">{sign}</span>
     </a>
@@ -108,51 +105,32 @@
     <StatusBadge tone="neutral" label={stateText(member)} size="sm" live={false} />
     {#if place}<span class="font-mono wrap-anywhere">{place}</span>{/if}
     {#if member.startedAt}
-      <span>Issued <Timestamp iso={member.startedAt} /></span>
+      <span>found <RelativeTime iso={member.startedAt} {now} /></span>
     {/if}
     {#if member.changedAt}
-      <span>last activity <RelativeTime iso={member.changedAt} {now} text={activityText} /></span>
+      <span>last activity <RelativeTime iso={member.changedAt} {now} /></span>
     {/if}
     {#if member.stoppedAt}
-      <span>stopped <RelativeTime iso={member.stoppedAt} {now} text={activityText} /></span>
+      <span>stopped <RelativeTime iso={member.stoppedAt} {now} /></span>
     {/if}
     {#if member.comebacks > 0}
       <span>{comebacksText(member.comebacks)} {COMEBACKS_WINDOW}</span>
     {/if}
   </div>
 
-  <div class="space-y-3">
+  <div class="space-y-4">
     <h1
       id="page-title"
       class="text-xl font-semibold tracking-tight wrap-anywhere text-fg-primary sm:text-2xl"
     >
       {member.title}
     </h1>
-    <div class="max-w-3xl space-y-2 leading-relaxed">
-      {#each item.claims as claim}
-        <p class="whitespace-pre-wrap wrap-anywhere">
-          {claim.text}
-          {#each claim.sourceIds as id (id)}
-            {@const source = sources.get(id)}
-            {#if source}
-              <Button
-                variant="plain"
-                aria-label={`Source: ${source.label}`}
-                onclick={() => onsource(id)}
-                class="ml-1 inline-flex min-h-6 items-center rounded-full border
-                       border-border-default px-2 align-baseline text-xs text-accent
-                       hover:border-accent"
-              >
-                {source.label}
-              </Button>
-            {/if}
-          {/each}
-        </p>
-      {/each}
-    </div>
-    <p class="text-sm text-fg-secondary">
-      {labelIn(INBOX_GRADES, member.grade)} because {member.reason}
-    </p>
+    <ItemAnswers {item} {onsource} {onsolution} />
+    {#if member.reason !== item.whyItMatters}
+      <p class="text-sm text-fg-secondary">
+        {labelIn(INBOX_GRADES, member.grade)} priority: {member.reason}
+      </p>
+    {/if}
   </div>
 
   <div class="flex flex-wrap items-center gap-2 sm:justify-end">

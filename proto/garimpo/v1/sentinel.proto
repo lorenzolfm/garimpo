@@ -1,6 +1,7 @@
 syntax = "proto3";
 package garimpo.v1;
 
+import "garimpo/v1/loops.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
@@ -392,6 +393,7 @@ message SentinelFinding {
   google.protobuf.Timestamp updated_at = 20;
   optional google.protobuf.Timestamp snoozed_until = 21;
   optional SentinelActionKind suggested = 22;
+  optional InboxGrade grade = 23;
 }
 
 message SentinelSighting {

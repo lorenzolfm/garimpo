@@ -119,7 +119,7 @@ fn metric_breaches_become_findings_with_label_titles() {
     let found = stuck_findings(&config);
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].subject().as_str(), "garimpo-web");
-    assert_eq!(found[0].title(), "stuck in ImagePullBackOff for 30 of the last 30 minutes");
+    assert_eq!(found[0].title(), "garimpo-web can't download its image");
     assert_eq!(found[0].kind(), sentinel::finding::ProbeKind::Metric);
     assert_ne!(found[0].fingerprint(), found[1].fingerprint());
 }
@@ -142,7 +142,7 @@ fn fingerprints_ignore_values_and_label_order() {
     let first = sentinel::detect::metric(probe, &[sample(3.0, "elo-signet-1")]);
     let second = sentinel::detect::metric(probe, &[sample(9.0, "elo-signet-2")]);
     assert_eq!(first[0].fingerprint(), second[0].fingerprint());
-    assert_eq!(first[0].title(), "restarted 3 times in the last hour");
+    assert_eq!(first[0].title(), "elo-signet restarted 3 times in an hour");
 }
 
 #[test]
@@ -216,11 +216,7 @@ fn a_log_finding_carries_templates_and_both_queries() {
           ["1","ERROR atlas_server::error: Database error: Connection pool timed out"]]}]}}"#;
     let lines = sentinel::sources::parse_streams(body).unwrap();
     let finding = sentinel::detect::log_finding(probe, &flags[0], &lines);
-    assert_eq!(
-        finding.title(),
-        "started logging errors: ERROR atlas_server::error: Database error: Connection pool timed \
-         out"
-    );
+    assert_eq!(finding.title(), "atlas gets no database connection");
     let sentinel::finding::Evidence::Logs(logs) = finding.evidence() else {
         panic!("a log finding has log evidence");
     };
@@ -255,7 +251,7 @@ fn alerts_respect_state_age_and_severity_labels() {
     let alerts = sentinel::sources::parse_alerts(body).unwrap();
     let found = sentinel::detect::alerts(&config.alert_probes()[0], &alerts, now());
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].title(), "old");
+    assert_eq!(found[0].title(), "elo: old");
     assert_eq!(found[0].subject().as_str(), "elo");
     assert_eq!(found[0].severity(), sentinel::finding::Severity::Critical);
 }
@@ -352,7 +348,7 @@ fn budgets_hold_the_overflow_and_criticals_go_first() {
     let plan = sentinel::triage::plan(&found, &[], &config, now());
     assert_eq!(plan.tally().opened, 3);
     assert_eq!(plan.tally().held, 3);
-    assert_eq!(plan.items()[0].finding.title(), "the-critical-one");
+    assert_eq!(plan.items()[0].finding.alert().unwrap().alertname(), "the-critical-one");
     assert!(matches!(plan.items()[0].decision, sentinel::triage::Decision::Open { .. }));
     assert_eq!(
         plan.items()[5].decision,
@@ -402,13 +398,10 @@ fn a_rendered_issue_carries_title_labels_links_and_a_parseable_marker() {
             now: now(),
         },
     );
-    assert_eq!(
-        draft.title,
-        "[sentinel] garimpo-web: stuck in ImagePullBackOff for 30 of the last 30 minutes"
-    );
+    assert_eq!(draft.title, "[sentinel] garimpo-web can't download its image");
     assert_eq!(draft.labels, ["sentinel", "sentinel:warning", "sentinel:metric", "ops"]);
     assert!(draft.body.contains("https://grafana.lorenzo.sh/explore?schemaVersion=1"));
-    assert!(draft.body.contains("kubectl -n <namespace> describe pod"));
+    assert!(draft.body.contains("kubectl -n default describe pod"));
     assert!(draft.body.contains("not planned"));
     let (fingerprint, probe) = sentinel::ledger::parse_marker(&draft.body).unwrap();
     assert_eq!(fingerprint, found[0].fingerprint());

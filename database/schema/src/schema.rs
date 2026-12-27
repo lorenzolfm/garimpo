@@ -1933,6 +1933,7 @@ diesel::table! {
         concurrency_group -> Nullable<Text>,
         concurrency_limit -> Nullable<PositiveSmallint>,
         cancel_in_progress -> Nullable<Bool>,
+        reserved_cores_millicores -> Nullable<PositiveInteger>,
     }
 }
 

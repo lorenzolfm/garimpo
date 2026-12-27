@@ -270,7 +270,7 @@ export const actions: Actions = {
     }
     const severity = parseSeverity(readFormString(form, "severity").trim());
     if (severity === null) {
-      const problem = "Severity must be info, warning, high, or critical.";
+      const problem = "Priority must be Low, Medium, High, or Critical.";
       return reviewFailure(400, proposalPublicId, problem);
     }
     const edited = readReviewedProbe(form);
@@ -484,7 +484,7 @@ export const actions: Actions = {
     const severity = parseSeverity(severityRaw);
     if (!severity) {
       return fail(400, {
-        probeError: "Severity must be info, warning, high, or critical.",
+        probeError: "Priority must be Low, Medium, High, or Critical.",
         probeValues,
       });
     }

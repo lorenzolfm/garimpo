@@ -178,7 +178,7 @@ describe("dispatch inputs helpers and modal", () => {
     assert.match(body, /\*<\/span>\s*Required/);
     assert.match(
       body,
-      /Branch(?:<!--[^>]*-->|\s)*<span aria-hidden="true" class="text-accent">\*<\/span>/,
+      /Branch(?:<!--[^>]*-->|\s)*<span aria-hidden="true" class="text-fg-primary">\*<\/span>/,
     );
     assert.doesNotMatch(body, /\bw-28\b/);
     assert.doesNotMatch(body, /<button[^>]*type="submit"[^>]*\sdisabled=""/);

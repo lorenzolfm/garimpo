@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import LoopForm from "$lib/components/loops/LoopForm.svelte";
   import {
     AlertBanner,
@@ -38,7 +38,7 @@
   const areas = $derived(templatesByArea(data.templates));
   const templateGalleryOpen = $derived(data.loops.length === 0 || data.isChoosing);
 
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
   async function closeRemoval(itemId: string) {
     removal = null;
@@ -102,7 +102,7 @@
                 <span aria-hidden="true">·</span>
                 {#if loop.lastRun}
                   {@const badge = analysisStateBadge(loop.lastRun.state)}
-                  <span>Last run <Timestamp iso={loop.lastRun.requestedAt} /></span>
+                  <span>Last run <RelativeTime iso={loop.lastRun.requestedAt} /></span>
                   <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
                 {:else}
                   <span>Never ran</span>
@@ -168,7 +168,7 @@
                     <a
                       href={`?template=${encodeURIComponent(template.slug)}#new-loop`}
                       class="surface-card block h-full space-y-1 rounded-control border
-                             border-border-subtle p-4 transition-colors hover:border-border-strong"
+                             border-border-control p-4 transition-colors hover:border-fg-secondary"
                     >
                       <span class="block font-medium">{template.settings.name}</span>
                       <span class="block text-sm text-fg-secondary">{template.purpose}</span>

@@ -1,15 +1,12 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
+  import GradeLabel from "$lib/components/inbox/GradeLabel.svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { kindHref } from "$lib/inbox";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
-  import {
-    findingSeverityTone,
-    slotStatusTone,
-    type BriefingViewState,
-  } from "$lib/morning-briefing";
+  import { slotStatusTone, type BriefingViewState } from "$lib/morning-briefing";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
 
   interface Props {
@@ -30,13 +27,13 @@
   );
   const linkClass =
     "inline-flex min-h-9 shrink-0 items-center gap-1 rounded-control px-2 -mx-2 py-1.5 text-xs " +
-    "font-medium whitespace-nowrap text-accent transition-colors hover:bg-surface-subtle " +
-    "hover:text-accent-hover";
+    "font-medium whitespace-nowrap text-fg-primary underline underline-offset-4 " +
+    "transition-colors hover:bg-surface-subtle hover:decoration-2";
   const rowLinkClass =
-    "group flex items-start justify-between gap-3 rounded-control border border-border-subtle " +
-    "bg-surface-subtle px-3 py-2.5 transition-colors hover:border-border-strong " +
+    "group flex items-start justify-between gap-3 rounded-control border border-border-control " +
+    "bg-surface-subtle px-3 py-2.5 transition-colors hover:border-fg-secondary " +
     "hover:bg-surface-elevated";
-  const rowTitleClass = "truncate text-sm font-medium text-fg-primary group-hover:text-accent";
+  const rowTitleClass = "truncate text-sm font-medium text-fg-primary group-hover:underline";
 
   function failureBadgeLabel(count: number): string {
     return `${count} recent ${count === 1 ? "failure" : "failures"}`;
@@ -61,9 +58,9 @@
           onclick={onRetry}
           disabled={retrying}
           aria-label={retryLabel}
-          class="inline-flex min-h-9 items-center rounded-control border border-border-default
+          class="inline-flex min-h-9 items-center rounded-control border border-border-control
                  bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg-primary
-                 transition-colors hover:border-border-strong hover:bg-surface
+                 transition-colors hover:border-fg-secondary hover:bg-surface
                  disabled:cursor-wait disabled:opacity-70"
         >
           {retrying ? "Retrying…" : "Retry"}
@@ -368,7 +365,7 @@
                       </p>
                     </div>
                     <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                      <Timestamp iso={item.finishedAt ?? item.createdAt} />
+                      <RelativeTime iso={item.finishedAt ?? item.createdAt} />
                     </span>
                   </a>
                 </li>
@@ -377,15 +374,15 @@
                 <li>
                   <a
                     href={item.href}
-                    class="group flex flex-col gap-1 rounded-control border border-border-subtle
+                    class="group flex flex-col gap-1 rounded-control border border-border-control
                            bg-surface-subtle px-3 py-2.5 transition-colors
-                           hover:border-border-strong hover:bg-surface-elevated"
+                           hover:border-fg-secondary hover:bg-surface-elevated"
                   >
                     <div class="flex items-baseline justify-between gap-2">
                       <p class={rowTitleClass}>{item.projectSlug}</p>
                       {#if item.errorAt}
                         <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                          <Timestamp iso={item.errorAt} />
+                          <RelativeTime iso={item.errorAt} />
                         </span>
                       {/if}
                     </div>
@@ -513,12 +510,9 @@
                             {finding.subject}
                           </p>
                         </div>
-                        <StatusBadge
-                          size="sm"
-                          live={false}
-                          tone={findingSeverityTone(finding.severity)}
-                          label={finding.severity}
-                        />
+                        {#if finding.grade}
+                          <GradeLabel grade={finding.grade} />
+                        {/if}
                       </a>
                     </li>
                   {/each}
@@ -598,7 +592,7 @@
                         </span>
                       </p>
                       <p class="truncate font-mono text-xs text-fg-secondary">
-                        <Timestamp iso={slot.startsAt} />
+                        <RelativeTime iso={slot.startsAt} />
                       </p>
                     </div>
                     <StatusBadge

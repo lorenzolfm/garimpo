@@ -46,7 +46,7 @@
             covered
               ? "border-status-ok-dot/60 bg-status-ok-bg"
               : "border-border-default bg-surface-subtle",
-            isNext && "ring-1 ring-accent ring-offset-1 ring-offset-surface",
+            isNext && "ring-1 ring-fg-primary ring-offset-1 ring-offset-surface",
           ]}
         ></span>
       {/each}
@@ -77,7 +77,7 @@
             covered
               ? "border-status-ok-border bg-status-ok-bg text-status-ok-text"
               : "border-border-default bg-surface-subtle text-fg-muted",
-            isNext && "ring-1 ring-accent ring-offset-1 ring-offset-surface",
+            isNext && "ring-1 ring-fg-primary ring-offset-1 ring-offset-surface",
           ]}
         >
           {index}

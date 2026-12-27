@@ -212,7 +212,7 @@
             href={report.commitUrl}
             rel="noreferrer"
             target="_blank"
-            class="text-accent hover:text-accent-hover hover:underline"
+            class="text-fg-primary underline underline-offset-2 hover:decoration-2"
           >
             {shortCommit(report.commitSha)}
           </a>
@@ -223,7 +223,7 @@
         <dd class="mt-1 font-mono">
           <a
             href={`/runs/${report.runId}#job-${report.jobId}`}
-            class="text-accent hover:text-accent-hover hover:underline"
+            class="text-fg-primary underline underline-offset-2 hover:decoration-2"
           >
             Run #{report.runId} · Job #{report.jobId}
           </a>
@@ -356,7 +356,7 @@
         No stack trace was captured for this crash. Check the
         <a
           href={`/runs/${report.runId}#job-${report.jobId}`}
-          class="text-accent underline underline-offset-2 hover:text-accent-hover"
+          class="text-fg-primary underline underline-offset-2 hover:decoration-2"
         >
           full job log
         </a>.
@@ -448,7 +448,7 @@
           <td class="px-4 py-2.5 font-mono text-xs">
             <a
               href={`/runs/${occurrence.runId}#job-${occurrence.jobId}`}
-              class="font-medium text-accent hover:text-accent-hover hover:underline"
+              class="font-medium text-fg-primary underline underline-offset-2 hover:decoration-2"
             >
               Run #{occurrence.runId}
             </a>

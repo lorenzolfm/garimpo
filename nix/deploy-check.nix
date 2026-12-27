@@ -143,29 +143,30 @@ let
     in
     lib.concatStringsSep " " step.secrets;
 in
-pkgs.runCommand "garimpo-deploy-check"
-  (
-    inputs
-    // {
-      nativeBuildInputs = [
-        cachix
-        migrationsOnlyGrow
-        pkgs.git
-        pkgs.python3
-        pkgs.util-linux
-        skopeo
-      ];
-      DEPLOY = pkgs.writeText "deploy.sh" scripts.deploy;
-      DEPLOY_IMAGES = fakes "fake-images" images;
-      DEPLOY_PACKAGES = fakes "fake-public-packages" publicPackages;
-      DEPLOY_SECRETS = secretsOf "deploy";
-      PUBLISH = pkgs.writeText "publish-batch-images.sh" scripts.publish-batch-images;
-      PUBLISH_IMAGES = fakes "fake-batch-images" batchImages;
-      PUBLISH_SECRETS = secretsOf "publish-batch-images";
-    }
-  )
-  ''
+{
+  tools = [
+    cachix
+    migrationsOnlyGrow
+    pkgs.bash
+    pkgs.coreutils
+    pkgs.git
+    pkgs.gnugrep
+    pkgs.gnused
+    pkgs.python3
+    pkgs.util-linux
+    skopeo
+  ];
+  env = inputs // {
+    DEPLOY = pkgs.writeText "deploy.sh" scripts.deploy;
+    DEPLOY_IMAGES = fakes "fake-images" images;
+    DEPLOY_PACKAGES = fakes "fake-public-packages" publicPackages;
+    DEPLOY_SECRETS = secretsOf "deploy";
+    PUBLISH = pkgs.writeText "publish-batch-images.sh" scripts.publish-batch-images;
+    PUBLISH_IMAGES = fakes "fake-batch-images" batchImages;
+    PUBLISH_SECRETS = secretsOf "publish-batch-images";
+  };
+  text = ''
     bash ${./deploy-check.sh} ${imageDeploy}
     PATH="${nix}/bin:$PATH" bash ${./evaluate-first-check.sh} ${../scripts/evaluate-first.sh}
-    touch "$out"
-  ''
+  '';
+}

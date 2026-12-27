@@ -43,8 +43,8 @@
     {...rest}
     bind:value
     class={[
-      "w-full rounded-control border border-border-default bg-canvas text-fg-primary",
-      "placeholder:text-fg-muted transition-colors focus:border-accent/60",
+      "w-full rounded-control border border-border-control bg-canvas text-fg-primary",
+      "placeholder:text-fg-muted transition-colors focus:border-fg-primary",
       "disabled:cursor-not-allowed disabled:opacity-60",
       sizeClasses[size],
       mono && "font-mono",

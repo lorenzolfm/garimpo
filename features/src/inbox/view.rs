@@ -16,6 +16,9 @@ pub struct Row {
     pub reason: String,
     pub started_at: time::OffsetDateTime,
     pub members: Vec<crate::inbox::item::Item>,
+    pub fix: Option<String>,
+    pub note: Option<String>,
+    pub is_event: bool,
 }
 
 impl Row {
@@ -30,6 +33,10 @@ impl Row {
             grade: head.grade,
             reason: head.reason.clone(),
             started_at: cluster.map_or(head.started_at, |cluster| cluster.started_at),
+            fix: cluster.map_or_else(|| first.fix(), |cluster| cluster.fix.clone()),
+            note: cluster.and_then(|cluster| cluster.note.clone()),
+            is_event: cluster
+                .is_some_and(|cluster| cluster.cause == sentinel::cause::Cause::Restarts),
             members: problems.into_iter().flat_map(|problem| problem.0).collect(),
         }
     }
@@ -61,7 +68,8 @@ impl Row {
         self.members
             .iter()
             .filter(|item| item.state == crate::inbox::item::State::Stopped)
-            .find_map(|item| item.stopped_at)
+            .filter_map(|item| item.stopped_at)
+            .max()
     }
 
     fn matches(&self, filter: &Filter) -> bool {
@@ -99,6 +107,20 @@ impl Row {
                 let text = text();
                 words.iter().all(|word| text.contains(word.as_str()))
             })
+    }
+
+    pub(super) fn recommend(
+        &mut self,
+        fixes: &std::collections::BTreeMap<crate::inbox::item::ItemId, String>,
+    ) {
+        for member in &mut self.members {
+            if let Some(fix) = fixes.get(&member.id) {
+                member.fix = Some(fix.clone());
+            }
+        }
+        if !self.shares_cause {
+            self.fix = fix_of(&self.members);
+        }
     }
 
     pub(super) fn has(&self, wanted: impl Fn(&crate::inbox::item::Item) -> bool) -> bool {
@@ -141,6 +163,11 @@ fn compare_rows(left: &Row, right: &Row) -> std::cmp::Ordering {
         .then_with(|| first.id.cmp(&second.id))
 }
 
+fn fix_of(members: &[crate::inbox::item::Item]) -> Option<String> {
+    let finding = members.iter().find(|item| item.signal.is_some());
+    finding.or_else(|| members.first()).and_then(|item| item.fix.clone())
+}
+
 #[derive(Debug)]
 struct Problem(Vec<crate::inbox::item::Item>);
 
@@ -153,6 +180,10 @@ impl Problem {
         let is_finding =
             |item: &&crate::inbox::item::Item| item.id.kind() == crate::inbox::item::Kind::Finding;
         &self.0.iter().find(is_finding).unwrap_or_else(|| self.head()).title
+    }
+
+    fn fix(&self) -> Option<String> {
+        fix_of(&self.0)
     }
 
     fn signal(&self) -> Option<&crate::inbox::item::Signal> {
@@ -265,9 +296,9 @@ pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
     for (tray, problems) in crate::inbox::item::Tray::ALL.into_iter().zip(trays) {
         let mut signals = Vec::new();
         for (index, problem) in problems.iter().enumerate() {
-            if let Some(signal) = problem.signal()
-                && tray != crate::inbox::item::Tray::Done
-            {
+            let can_join = tray != crate::inbox::item::Tray::Done
+                || problem.head().state == crate::inbox::item::State::Stopped;
+            if let Some(signal) = problem.signal().filter(|_| can_join) {
                 signals.push((index, signal));
             }
         }
@@ -276,6 +307,7 @@ pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
             .map(|(_, signal)| sentinel::cause::Candidate {
                 finding: &signal.finding,
                 started_at: signal.started_at,
+                is_now: signal.is_now,
             })
             .collect();
         let clusters = sentinel::cause::clusters(&candidates);
@@ -414,6 +446,13 @@ pub struct View {
     pub stopped_total: u32,
     pub cards: Vec<Card>,
     pub projects: Vec<String>,
+}
+
+impl View {
+    pub(super) fn rows_mut(&mut self) -> Vec<&mut Row> {
+        let cards = self.cards.iter_mut().flat_map(|card| &mut card.rows);
+        self.act_now.iter_mut().chain(&mut self.stopped).chain(cards).collect()
+    }
 }
 
 fn count(length: usize) -> u32 {
@@ -571,6 +610,12 @@ pub struct Listed {
     pub groups: Vec<ListedGroup>,
     pub rows: Vec<(Group, Row)>,
     pub next_skip: Option<usize>,
+}
+
+impl Listed {
+    pub(super) fn rows_mut(&mut self) -> Vec<&mut Row> {
+        self.act_now.iter_mut().chain(self.rows.iter_mut().map(|(_, row)| row)).collect()
+    }
 }
 
 #[must_use]

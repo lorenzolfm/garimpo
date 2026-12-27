@@ -155,7 +155,7 @@ describe("native control semantics", () => {
       props: {
         id: "expiry-group",
         label: "Expiry",
-        tone: "accent",
+        tone: "strong",
         value: "7d",
         options: [
           { value: "never", label: "Never" },

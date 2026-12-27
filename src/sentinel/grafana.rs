@@ -252,9 +252,20 @@ impl Grafana {
         step: std::num::NonZeroU32,
         limit: u32,
     ) -> Result<Vec<sentinel::sources::Series>, Error> {
+        self.prometheus_range(uid, scoped.as_str(), range, step, limit).await
+    }
+
+    pub async fn prometheus_range(
+        &self,
+        uid: &sentinel::config::DatasourceUid,
+        promql: &str,
+        range: Range,
+        step: std::num::NonZeroU32,
+        limit: u32,
+    ) -> Result<Vec<sentinel::sources::Series>, Error> {
         let (start, end) = range.rfc3339()?;
         let query = crate::sentinel::http::query(&[
-            ("query", scoped.as_str()),
+            ("query", promql),
             ("start", &start),
             ("end", &end),
             ("step", &step.to_string()),

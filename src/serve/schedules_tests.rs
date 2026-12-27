@@ -821,6 +821,43 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
     assert_eq!(recovered_last.run_id, second_run.id);
     assert_eq!(recovered_last.state, i32::from(crate::proto::RunState::Succeeded));
     assert_eq!(recovered_last.failure_reason, None);
+
+    let historical_slot = schedules
+        .get_slot(crate::proto::GetSlotRequest {
+            public_id: created.materialized_slots[0].public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    assert_eq!(historical_slot.failure_reason.as_deref(), Some(refusal));
+
+    let succeeded_slot = schedules
+        .get_slot(crate::proto::GetSlotRequest {
+            public_id: created.materialized_slots[1].public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    assert_eq!(succeeded_slot.failure_reason, None);
+
+    let listed_slots = schedules
+        .list_slots(crate::proto::ListSlotsRequest {
+            range_start: historical_slot.starts_at,
+            range_end: succeeded_slot.ends_at,
+            project_public_id: Some(project.public_id.clone()),
+            capacity_unit: None,
+            exclude_cancelled: false,
+            limit: Some(10),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slots;
+    assert_eq!(listed_slots, [historical_slot, succeeded_slot]);
 }
 
 #[tokio::test]

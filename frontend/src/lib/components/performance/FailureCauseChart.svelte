@@ -99,12 +99,7 @@
   }
 </script>
 
-<SurfaceCard
-  as="section"
-  padding="sm"
-  ariaLabelledby={headingId}
-  class="always-dark min-w-0 wrap-anywhere"
->
+<SurfaceCard as="section" padding="sm" ariaLabelledby={headingId} class="min-w-0 wrap-anywhere">
   <div class="flex min-w-0 flex-col gap-3">
     <div class="flex flex-wrap items-start justify-between gap-3">
       <div>
@@ -226,7 +221,8 @@
                text-[11px] tabular-nums text-fg-secondary"
           data-chart-readout
         >
-          <span class={activeIndex === -1 ? "" : "font-medium text-accent"}>{readoutTitle}</span>
+          <span class={activeIndex === -1 ? "" : "font-medium text-fg-primary"}>{readoutTitle}</span
+          >
           <span class="text-fg-muted" aria-hidden="true">·</span>
           {summary(readout)}
         </p>

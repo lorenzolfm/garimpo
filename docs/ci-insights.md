@@ -13,6 +13,16 @@ so their order compares the same thing. See [Time that a check costs](#time-that
 When the duration of a check or the queue delay changed clearly within those 7 days, the estimate
 uses only the runs since the change. See [Recent changes](#recent-changes).
 
+Each card is about one thing. Its title names the check, the target, the build or the function, and
+says what is wrong with it. It offers two or three options, the recommended one first, and rates
+each by impact, scope and risk. A card that says "at most" has no better estimate than an upper
+bound. Texts round numbers for people, such as "about 39 h lost a week". The metric, the query and
+the raw values are in the technical detail of the evidence, which the page folds.
+
+The sweep writes the text of an open card again each time that it confirms the card. A card that has
+an issue, or that no sweep confirms, keeps its stored text. The inbox still shows an older title and
+estimate in the current words. It shows older options as they are, without a risk.
+
 The evidence names the dates that its numbers cover. The metric beside it is the value that
 the card was raised on, with its own dates, and follow-up compares against it.
 
@@ -25,10 +35,10 @@ the card was raised on, with its own dates, and follow-up compares against it.
   saturation.
 - **Slow checks** have a median above five minutes over the runs that did work. The estimate is
   the time that the check alone held runs open. The card shows how often the check finished last,
-  its uncached median and its cached share. It compares the first and last daily p95 with
-  samples, and names the longest timed Cargo step found in sampled logs or identifies missing
-  timing data. Fuzz and mutation runs never count as slow checks, because they use all the time that
-  their slot gives them.
+  how long a typical run takes, and how many runs had nothing to build. It compares the first and
+  last daily p95 with samples, and names the longest timed Cargo step found in sampled logs or
+  identifies missing timing data. Fuzz and mutation runs never count as slow checks, because they
+  use all the time that their slot gives them.
 - **Shared derivations** replace the cards of slow checks that spend most of their time on one
   derivation that another job in the run also needs. See
   [Shared derivations](#shared-derivations).
@@ -137,19 +147,20 @@ of the rebuilds from the first of these that applies:
 The estimate sums the costs of a run, up to the time that the check held the run open. It counts
 zero for scans without misses, and projects the result over the uncached successful runs of the
 check. Measured and estimated costs decide the rank. When they stay under ten minutes per week and
-the upper bounds raise the total above it, the card says "At most" and ranks below every CI card
+the upper bounds raise the total above it, the card says "at most" and ranks below every CI card
 with a measured or estimated cost.
 
 The recommended option depends on how the commands that rebuilt differ from the commands of the
 same derivation that rebuilt nothing:
 
 - Another package or target selection with the same profile, target platform and configuration:
-  run those selections in the deps derivation. Each selection resolves its own features. Misses
-  from several selections get the same advice when no command reused the cache.
-- Another profile, target platform, configuration or set of features: align them with the deps
-  derivation.
-- Only another subcommand, or nothing to compare with: run the same commands in the deps
-  derivation.
+  prepare the dependencies for these packages too, in the deps derivation. Each selection resolves
+  its own features. Misses from several selections get the same advice when no command reused the
+  cache.
+- Another profile, target platform, configuration or set of features: use the build settings of the
+  deps derivation.
+- Only another subcommand, or nothing to compare with: prepare the dependencies for these commands
+  too, in the deps derivation.
 
 A command with the same profile, target platform and configuration counts as reusing the cache
 only when it ran before the rebuild, because a later one can reuse what the rebuild produced.

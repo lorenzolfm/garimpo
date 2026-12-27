@@ -97,6 +97,9 @@ fails for a path that refers to an upstream one.
 
 Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
 
+If the connection drops partway through a download, Nix continues from where it stopped.
+Its `download-attempts` setting limits how many times it tries.
+
 ### Upstream caches
 
 Workers don't upload a path that an upstream cache already signs. By default, the only
@@ -789,7 +792,8 @@ wait up to 15 seconds for a better one
 
 ## Budget-based build leasing
 
-By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots. An operator can
+By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots, as long as their
+[measured cores](#cores-reserved-on-each-worker) fit the worker. An operator can
 switch any non-deploy worker to budget-based leasing so small builds run alongside long builds
 within a CPU and memory budget bounded by fresh live headroom (see
 [008-placement.md](design/008-placement.md#step-2-530--implemented-budget-based-leasing-on-one-worker)):
@@ -816,6 +820,54 @@ fixed slots and budget leasing, changes the budget, and clears it. For freshly p
 server adjusts the worker's active build-lane concurrency via `HeartbeatResponse` and passes
 per-build `--cores` in each lease; deploy workers, older workers, and workers with stale or unknown
 headroom stay on fixed slots.
+
+### Cores reserved on each worker
+
+Each build reserves the cores that it used in its last runs on the default branch. When the next build
+in line needs more cores than are left, it waits until one ends. A worker with a budget reserves out of
+the budget. One with fixed slots reserves out of the cores that it reports, which with
+`--nix-daemon-observer` is the CPU limit of the Nix daemon's pod
+([the rules](design/008-placement.md#step-8-740--implemented-cores-reserved-on-fixed-slots)).
+
+This shows the average number of reserved cores in each hour of the last 3 days, next to the cores that
+the worker has now:
+
+```sql
+WITH hours AS (
+  SELECT h AS start, h + interval '1 hour' AS stop
+  FROM generate_series(
+    date_trunc('hour', now() - interval '3 days'),
+    date_trunc('hour', now()) - interval '1 hour',
+    interval '1 hour'
+  ) AS h
+)
+SELECT
+  hours.start AS hour,
+  w.name AS worker,
+  round(coalesce(sum(
+    j.reserved_cores_millicores / 1000.0 * extract(
+      epoch FROM least(coalesce(j.finished_at, now()), hours.stop)
+        - greatest(j.started_at, hours.start)
+    ) / 3600
+  ), 0), 1) AS reserved_cores,
+  CASE
+    WHEN w.budget_leasing_enabled THEN round(w.budget_cores_millicores / 1000.0, 1)
+    ELSE w.cpu_cores
+  END AS available_cores
+FROM hours
+CROSS JOIN workers AS w
+LEFT JOIN jobs AS j
+  ON j.worker_id = w.id
+  AND j.reserved_cores_millicores IS NOT NULL
+  AND j.started_at < hours.stop
+  AND coalesce(j.finished_at, now()) > hours.start
+WHERE w.revoked_at IS NULL AND NOT 'deploy' = ANY (w.labels)
+GROUP BY hours.start, w.id
+ORDER BY worker, hour;
+```
+
+A worker with fixed slots can go above its cores for a while: evaluations never wait, and a build that
+is larger than the worker runs when no other build does.
 
 ### Size a budget for a shared node
 
@@ -977,7 +1029,7 @@ Every file shipped by the image lives outside `/nix/store` (`includeStorePaths =
 
 The `nix` client binary itself is not baked into the image; it comes from the shared Nix daemon's `/nix/var/nix/profiles/default/bin` mounted alongside `/nix/store` (read-only), matching the daemon's Nix protocol version.
 
-`checks.<system>.workerImage` enforces an exact allowlist of image files and required directories (including `/tmp` mode `1777`), verifies that all shipped binaries are valid statically linked ELF executables (no `PT_INTERP` or `DT_NEEDED`), checks that zero `/nix/store/...` entries or absolute/escaping symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, smoke-tests relocated `git` fetch/checkout and `git-remote-https` dispatch, and negatively tests that injecting `/nix/store/...` paths, extra binaries, non-ELF scripts, or absolute/escaping symlinks fails verification.
+`checks.<system>.server.workerImage` enforces an exact allowlist of image files and required directories (including `/tmp` mode `1777`), verifies that all shipped binaries are valid statically linked ELF executables (no `PT_INTERP` or `DT_NEEDED`), checks that zero `/nix/store/...` entries or absolute/escaping symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, smoke-tests relocated `git` fetch/checkout and `git-remote-https` dispatch, and negatively tests that injecting `/nix/store/...` paths, extra binaries, non-ELF scripts, or absolute/escaping symlinks fails verification.
 
 ## Kubernetes pod shape (`homelab-2`)
 

@@ -91,7 +91,7 @@ fn holds_explain_themselves_in_one_line() {
     let cases = [
         (
             sentinel::triage::Hold::Muted { reason: "noisy".to_owned() },
-            "muted in sentinel.toml: noisy",
+            "muted in Sentinel's settings: noisy",
         ),
         (
             sentinel::triage::Hold::MutedByHuman { repo: "acme/ops".to_owned(), number: 7 },
@@ -113,10 +113,7 @@ fn holds_explain_themselves_in_one_line() {
             sentinel::triage::Hold::RepoDayBudget { repo: "acme/ops".to_owned() },
             "today's suggestions for acme/ops are used up",
         ),
-        (
-            sentinel::triage::Hold::NoGithub,
-            "Sentinel has no sentinel.toml, so it can't file issues",
-        ),
+        (sentinel::triage::Hold::NoGithub, "Sentinel isn't set up here, so it can't file issues"),
         (
             sentinel::triage::Hold::MutedByChange { change: "mute web".to_owned() },
             "muted by a change someone accepted: mute web",
@@ -429,7 +426,9 @@ fn the_highest_grade_gets_the_budget_first_and_critical_passes_a_spent_day() {
         sentinel::triage::plan_with_history(&found, history, &[], &config, now())
             .items()
             .iter()
-            .map(|item| (item.finding.title().to_owned(), item.decision.verb()))
+            .map(|item| {
+                (item.finding.alert().unwrap().alertname().to_owned(), item.decision.verb())
+            })
             .collect::<Vec<_>>()
     };
     let order = |verbs: [&'static str; 4]| {
@@ -467,7 +466,7 @@ fn a_waiting_suggestion_spends_no_budget_and_new_ones_stop_at_the_day_budget() {
     let tally = plan.tally();
     assert_eq!((tally.opened, tally.held, tally.waiting), (1, 1, 1));
     for item in plan.items() {
-        let waits = item.finding.title() == "waits";
+        let waits = item.finding.alert().unwrap().alertname() == "waits";
         assert_eq!(item.waiting, waits);
         if waits {
             assert_eq!(item.decision.verb(), "open");
@@ -555,7 +554,7 @@ fn non_adjacent_duplicate_fingerprints_keep_only_the_highest_severity() {
     let plan = sentinel::triage::plan(&findings, &[], &config, now());
     assert_eq!(plan.items().len(), 2);
     assert_eq!(plan.tally().opened, 2);
-    let disk = plan.items().iter().find(|item| item.finding.title() == "disk-full").unwrap();
+    let disk = plan.items().iter().find(|item| item.finding.title() == "Disk full").unwrap();
     assert_eq!(disk.finding.severity(), sentinel::finding::Severity::Critical);
 }
 
@@ -686,7 +685,7 @@ fn triage_index_matches_ledger_best_across_duplicates_and_ties() {
 
     for item in plan.items() {
         let expected = sentinel::ledger::best(&ledger, item.finding.fingerprint()).unwrap();
-        match item.finding.title() {
+        match item.finding.alert().unwrap().alertname() {
             "open-beats-closed" => {
                 assert_eq!(expected.number(), 10);
                 assert!(matches!(

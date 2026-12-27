@@ -83,8 +83,8 @@
     aria-haspopup="dialog"
     aria-label={`+${group.hiddenCount} more overlapping ${slotNoun} on ${header.fullLabel}`}
     onclick={() => (open = !open)}
-    class="rounded-control border border-border-default bg-surface-elevated px-2 py-0.5 font-mono
-           text-[11px] font-medium text-fg-primary shadow-sm hover:border-border-strong"
+    class="rounded-control border border-border-control bg-surface-elevated px-2 py-0.5 font-mono
+           text-[11px] font-medium text-fg-primary shadow-sm hover:border-fg-secondary"
   >
     +{group.hiddenCount} more
   </Button>
@@ -130,9 +130,9 @@
               aria-label={segmentAriaLabel(segment, browserTimeZone)}
               onclick={selectSlot}
               class={[
-                "block rounded-md border border-border-default bg-surface p-2",
-                "transition-colors hover:border-border-strong",
-                selected && "ring-2 ring-accent",
+                "block rounded-md border border-border-control bg-surface p-2",
+                "transition-colors hover:border-fg-secondary",
+                selected && "ring-2 ring-fg-primary",
               ]}
             >
               <div class="flex flex-wrap items-center justify-between gap-1.5">

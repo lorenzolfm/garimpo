@@ -28,6 +28,7 @@
     missingTargetsNotice,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
+    slotRunProblem,
     type ProjectScheduleOption,
     type ScheduleView,
     type SlotDetailView,
@@ -80,6 +81,7 @@
   const jobs = $derived(detail.jobs);
   const displayState = $derived(slotDisplayState(slot));
   const visual = $derived(SLOT_STATE_VISUALS[displayState]);
+  const problem = $derived(slotRunProblem(detail));
   const slotDurationSeconds = $derived(computeSlotDurationSeconds(slot.startsAt, slot.endsAt));
   const projectOption = $derived(
     projects.find((candidate) => candidate.publicId === slot.projectPublicId),
@@ -169,14 +171,14 @@
         <a
           href="/machines"
           class="text-fg-primary underline decoration-border-strong underline-offset-2
-                 hover:text-accent-hover"
+                 hover:decoration-2"
         >
           {slot.capacityUnit}
         </a>
       </p>
 
       {#if showScheduleTz && effectiveScheduleTz}
-        <p class="font-mono text-xs text-accent-hover">
+        <p class="font-mono text-xs text-fg-secondary">
           Schedule time zone: {formatSlotTimeRange(slot.startsAt, slot.endsAt, effectiveScheduleTz)}
           ({effectiveScheduleTz})
         </p>
@@ -218,13 +220,34 @@
           onClose();
         }
       }}
-      class="inline-flex min-h-9 items-center rounded-control border border-border-default
+      class="inline-flex min-h-9 items-center rounded-control border border-border-control
              bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
-             hover:border-border-strong hover:text-fg-primary"
+             hover:border-fg-secondary hover:text-fg-primary"
     >
       Close
     </a>
   </div>
+
+  {#if problem}
+    <AlertBanner tone="error" title={problem.title}>
+      {#if problem.reason}
+        <p class="font-mono text-xs wrap-anywhere">{problem.reason}</p>
+      {:else}
+        <p class="text-xs">
+          No reason was recorded.
+          {#if runIdForLinks}
+            <a
+              href={`/runs/${runIdForLinks}`}
+              class="ml-1 font-mono font-medium text-fg-primary underline underline-offset-2
+                     hover:decoration-2"
+            >
+              Open run #{runIdForLinks}
+            </a>
+          {/if}
+        </p>
+      {/if}
+    </AlertBanner>
+  {/if}
 
   <nav aria-label="Related views" class="flex flex-wrap items-center gap-2">
     <Button href={projectHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
@@ -241,7 +264,7 @@
         href={`/runs/${runIdForLinks}`}
         variant="secondary"
         size="sm"
-        class="min-h-9 font-mono text-accent hover:text-accent-hover"
+        class="min-h-9 font-mono"
       >
         Open run #{runIdForLinks}
       </Button>
@@ -445,8 +468,8 @@
                 <a
                   href={`/runs/${runIdForLinks}#job-${job.id}`}
                   aria-label={`Live log for ${job.targetName}`}
-                  class="font-mono text-xs font-medium text-accent underline underline-offset-2
-                         hover:text-accent-hover"
+                  class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
+                         hover:decoration-2"
                 >
                   {slot.status === "active" ? "Live log" : "View log"}
                 </a>
