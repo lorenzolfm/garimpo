@@ -293,8 +293,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::OBSERVABILITY_SERVICE,
-            "SetObservability",
+            crate::grpc::audited::method!(Observability, "SetObservability"),
             &audit_body,
             || async {
                 let lookup = match req.lookup {
@@ -410,8 +409,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::OBSERVABILITY_SERVICE,
-            "UpsertProbe",
+            crate::grpc::audited::method!(Observability, "UpsertProbe"),
             &audit_body,
             || async {
                 let lookup = match req.lookup {
@@ -535,8 +533,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::OBSERVABILITY_SERVICE,
-            "SetProbeEnabled",
+            crate::grpc::audited::method!(Observability, "SetProbeEnabled"),
             &audit_body,
             || async {
                 let public_id =
@@ -575,8 +572,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::OBSERVABILITY_SERVICE,
-            "DeleteProbe",
+            crate::grpc::audited::method!(Observability, "DeleteProbe"),
             &audit_body,
             || async {
                 let public_id =

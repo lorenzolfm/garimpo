@@ -592,8 +592,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            "CreateSchedule",
+            crate::grpc::audited::method!(Schedules, "CreateSchedule"),
             &audit_body,
             || async {
                 let project_public_id =
@@ -663,8 +662,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            "UpdateSchedule",
+            crate::grpc::audited::method!(Schedules, "UpdateSchedule"),
             &audit_body,
             || async {
                 let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
@@ -729,8 +727,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            "SetScheduleEnabled",
+            crate::grpc::audited::method!(Schedules, "SetScheduleEnabled"),
             &audit_body,
             || async {
                 let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
@@ -854,8 +851,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            "BookSlot",
+            crate::grpc::audited::method!(Schedules, "BookSlot"),
             &audit_body,
             || async {
                 let project_public_id =
@@ -919,8 +915,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            "UpdateSlot",
+            crate::grpc::audited::method!(Schedules, "UpdateSlot"),
             &audit_body,
             || async {
                 let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
@@ -979,8 +974,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            "CancelSlot",
+            crate::grpc::audited::method!(Schedules, "CancelSlot"),
             &audit_body,
             || async {
                 let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
@@ -1015,8 +1009,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            "StartSlotNow",
+            crate::grpc::audited::method!(Schedules, "StartSlotNow"),
             &audit_body,
             || async {
                 let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;

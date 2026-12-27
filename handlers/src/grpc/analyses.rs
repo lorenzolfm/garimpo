@@ -710,8 +710,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            "SetAnalysisEnabled",
+            crate::grpc::audited::method!(ProjectAnalysis, "SetAnalysisEnabled"),
             &audit_body,
             || async {
                 let lookup = parse_project(&req.project_public_id)?;
@@ -752,8 +751,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            "RequestAnalysis",
+            crate::grpc::audited::method!(ProjectAnalysis, "RequestAnalysis"),
             &audit_body,
             || async {
                 let lookup = parse_project(&req.project_public_id)?;
@@ -808,8 +806,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            "TryProbe",
+            crate::grpc::audited::method!(ProjectAnalysis, "TryProbe"),
             &audit_body,
             || async {
                 let id =
@@ -852,8 +849,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            "AcceptProbe",
+            crate::grpc::audited::method!(ProjectAnalysis, "AcceptProbe"),
             &audit_body,
             || async {
                 let id =
@@ -893,8 +889,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            "RejectProbe",
+            crate::grpc::audited::method!(ProjectAnalysis, "RejectProbe"),
             &audit_body,
             || async {
                 let id =
@@ -958,8 +953,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            "FileAnalystInsight",
+            crate::grpc::audited::method!(ProjectAnalysis, "FileAnalystInsight"),
             &audit_body,
             || async {
                 let id =
@@ -1000,8 +994,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            "DismissAnalystInsight",
+            crate::grpc::audited::method!(ProjectAnalysis, "DismissAnalystInsight"),
             &audit_body,
             || async {
                 let id =

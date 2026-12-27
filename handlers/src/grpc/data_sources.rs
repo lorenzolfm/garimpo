@@ -167,8 +167,7 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::DATA_SOURCES_SERVICE,
-            "Connect",
+            crate::grpc::audited::method!(DataSources, "Connect"),
             &audit_body,
             || async {
             let token = zeroize::Zeroizing::new(req.token);
@@ -235,8 +234,7 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::DATA_SOURCES_SERVICE,
-            "Check",
+            crate::grpc::audited::method!(DataSources, "Check"),
             &audit_body,
             || async {
                 let outcome = features::data_sources::check(
@@ -276,8 +274,7 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::DATA_SOURCES_SERVICE,
-            "Update",
+            crate::grpc::audited::method!(DataSources, "Update"),
             &audit_body,
             || async {
                 let token = req.token.map(zeroize::Zeroizing::new);
@@ -320,8 +317,7 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::DATA_SOURCES_SERVICE,
-            "Disconnect",
+            crate::grpc::audited::method!(DataSources, "Disconnect"),
             &audit_body,
             || async {
                 let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;

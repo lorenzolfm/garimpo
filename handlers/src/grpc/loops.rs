@@ -1081,8 +1081,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "SetInboxGrade",
+            crate::grpc::audited::method!(Loops, "SetInboxGrade"),
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
@@ -1148,8 +1147,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "StartInboxItem",
+            crate::grpc::audited::method!(Loops, "StartInboxItem"),
             &audit_body,
             |by| self.start_item(body, by),
         )
@@ -1169,8 +1167,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "ArchiveInboxItem",
+            crate::grpc::audited::method!(Loops, "ArchiveInboxItem"),
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
@@ -1199,8 +1196,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "SetInboxHeart",
+            crate::grpc::audited::method!(Loops, "SetInboxHeart"),
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
@@ -1228,8 +1224,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "SnoozeInboxItem",
+            crate::grpc::audited::method!(Loops, "SnoozeInboxItem"),
             &audit_body,
             |by| async move {
                 let features::inbox::item::ItemId::Finding(fingerprint) =
@@ -1258,8 +1253,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "UnmuteInboxItem",
+            crate::grpc::audited::method!(Loops, "UnmuteInboxItem"),
             &audit_body,
             |by| async move {
                 let features::inbox::item::ItemId::Finding(fingerprint) =
@@ -1290,8 +1284,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "CheckFixNow",
+            crate::grpc::audited::method!(Loops, "CheckFixNow"),
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
@@ -1319,8 +1312,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "OverruleFix",
+            crate::grpc::audited::method!(Loops, "OverruleFix"),
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
@@ -1348,8 +1340,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "AnswerFixIssue",
+            crate::grpc::audited::method!(Loops, "AnswerFixIssue"),
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
@@ -1455,8 +1446,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "AddContextItem",
+            crate::grpc::audited::method!(Loops, "AddContextItem"),
             &audit_body,
             || async {
                 let lookup = parse_project(&req.project_public_id)?;
@@ -1489,8 +1479,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "RemoveContextItem",
+            crate::grpc::audited::method!(Loops, "RemoveContextItem"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid("item_public_id", &req.item_public_id)?;
@@ -1522,8 +1511,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "CreateLoop",
+            crate::grpc::audited::method!(Loops, "CreateLoop"),
             &audit_body,
             || async {
                 let lookup = parse_project(&req.project_public_id)?;
@@ -1550,8 +1538,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "UpdateLoop",
+            crate::grpc::audited::method!(Loops, "UpdateLoop"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
@@ -1576,8 +1563,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "SetLoopPaused",
+            crate::grpc::audited::method!(Loops, "SetLoopPaused"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
@@ -1606,8 +1592,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "RunLoop",
+            crate::grpc::audited::method!(Loops, "RunLoop"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
@@ -1642,8 +1627,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write_as(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "StartSuggestion",
+            crate::grpc::audited::method!(Loops, "StartSuggestion"),
             &audit_body,
             |by| async move {
                 let id = crate::grpc::domain::parse_uuid(
@@ -1692,8 +1676,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "DismissSuggestion",
+            crate::grpc::audited::method!(Loops, "DismissSuggestion"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid(
@@ -1724,8 +1707,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "ReflectSuggestion",
+            crate::grpc::audited::method!(Loops, "ReflectSuggestion"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid(
@@ -1794,8 +1776,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "CommentOnDesign",
+            crate::grpc::audited::method!(Loops, "CommentOnDesign"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid(
@@ -1834,8 +1815,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "RemoveDesignComment",
+            crate::grpc::audited::method!(Loops, "RemoveDesignComment"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid(
@@ -1866,8 +1846,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         crate::grpc::audited::write(
             &self.state,
             &metadata,
-            database::queries::admin_logs::LOOPS_SERVICE,
-            "ReviseDesign",
+            crate::grpc::audited::method!(Loops, "ReviseDesign"),
             &audit_body,
             || async {
                 let id = crate::grpc::domain::parse_uuid(
