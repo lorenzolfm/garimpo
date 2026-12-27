@@ -399,11 +399,18 @@ fn scan_prefixed_symlinks(
     dir: &std::path::Path,
     prefix: &str,
     candidates: &mut Vec<std::path::PathBuf>,
-) {
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
     assert_ne!(prefix, "");
+    if shutdown.is_cancelled() {
+        return Err("cancelled by worker shutdown".to_owned());
+    }
     let dashed_prefix = format!("{prefix}-");
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.take(DIR_ENTRIES_MAX).flatten() {
+            if shutdown.is_cancelled() {
+                return Err("cancelled by worker shutdown".to_owned());
+            }
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -413,9 +420,17 @@ fn scan_prefixed_symlinks(
             }
         }
     }
+    Ok(())
 }
 
-fn collect_result_symlinks(source: &std::path::Path, extra_link: Option<&str>) -> Vec<String> {
+fn collect_result_symlinks(
+    source: &std::path::Path,
+    extra_link: Option<&str>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<String>, String> {
+    if shutdown.is_cancelled() {
+        return Err("cancelled by worker shutdown".to_owned());
+    }
     let mut found = Vec::new();
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
 
@@ -427,15 +442,18 @@ fn collect_result_symlinks(source: &std::path::Path, extra_link: Option<&str>) -
             (full_link.parent(), full_link.file_name().and_then(std::ffi::OsStr::to_str))
             && !link_name.is_empty()
         {
-            scan_prefixed_symlinks(parent, link_name, &mut candidates);
+            scan_prefixed_symlinks(parent, link_name, &mut candidates, shutdown)?;
         } else {
             candidates.push(full_link);
         }
     }
 
-    scan_prefixed_symlinks(source, "result", &mut candidates);
+    scan_prefixed_symlinks(source, "result", &mut candidates, shutdown)?;
 
     for candidate in candidates {
+        if shutdown.is_cancelled() {
+            return Err("cancelled by worker shutdown".to_owned());
+        }
         if found.len() >= CACHE_PUSH_ROOT_PATHS_MAX {
             break;
         }
@@ -455,7 +473,22 @@ fn collect_result_symlinks(source: &std::path::Path, extra_link: Option<&str>) -
     found.sort();
     found.dedup();
     assert!(found.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
-    found
+    Ok(found)
+}
+
+async fn collect_result_symlinks_async(
+    source: &std::path::Path,
+    extra_link: Option<&str>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<String>, String> {
+    let source = source.to_path_buf();
+    let extra_link = extra_link.map(str::to_owned);
+    let shutdown = shutdown.clone();
+    tokio::task::spawn_blocking(move || {
+        collect_result_symlinks(&source, extra_link.as_deref(), &shutdown)
+    })
+    .await
+    .map_err(|error| format!("scanning result symlinks: {error}"))?
 }
 
 async fn kill_and_reap(child: &mut tokio::process::Child, group: Option<rustix::process::Pid>) {
@@ -558,8 +591,13 @@ pub async fn discover_output_paths(
             if *no_build {
                 return Ok(Outputs { invocation, roots: Vec::new(), absent });
             }
-            if !source.join(crate::config::FLAKE_FILE_NAME).is_file() && flake_ref == "." {
-                return Ok(Outputs { invocation, roots: Vec::new(), absent });
+            if flake_ref == "." {
+                let has_flake = tokio::fs::metadata(source.join(crate::config::FLAKE_FILE_NAME))
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file());
+                if !has_flake {
+                    return Ok(Outputs { invocation, roots: Vec::new(), absent });
+                }
             }
             let target_system =
                 invocation.system_override.as_deref().unwrap_or(nix_system.as_str());
@@ -612,25 +650,44 @@ pub async fn discover_output_paths(
                     .filter(|path| is_valid_store_path(path))
                     .take(CACHE_PUSH_ROOT_PATHS_MAX)
                     .collect();
-                let present: std::collections::BTreeSet<String> = if uses_custom_store {
+                if uses_custom_store {
                     let store = invocation.store_uri.as_deref();
                     let binary = &invocation.nix_binary;
-                    query_available(binary, source, env, store, &checks, timeout, shutdown)
-                        .await?
-                        .into_iter()
-                        .collect()
+                    let present: std::collections::BTreeSet<String> =
+                        query_available(binary, source, env, store, &checks, timeout, shutdown)
+                            .await?
+                            .into_iter()
+                            .collect();
+                    (paths, absent) = checks.into_iter().partition(|path| present.contains(path));
                 } else {
-                    let exists = |path: &&String| std::fs::symlink_metadata(path).is_ok();
-                    checks.iter().filter(exists).cloned().collect()
-                };
-                (paths, absent) = checks.into_iter().partition(|path| present.contains(path));
+                    let shutdown = shutdown.clone();
+                    (paths, absent) = tokio::task::spawn_blocking(move || {
+                        let mut present = Vec::new();
+                        let mut missing = Vec::new();
+                        for path in checks {
+                            if shutdown.is_cancelled() {
+                                return Err("cancelled by worker shutdown".to_owned());
+                            }
+                            if std::fs::symlink_metadata(&path).is_ok() {
+                                present.push(path);
+                            } else {
+                                missing.push(path);
+                            }
+                        }
+                        Ok((present, missing))
+                    })
+                    .await
+                    .map_err(|error| format!("checking local store outputs: {error}"))??;
+                }
             } else if !stderr.contains("does not provide attribute") {
                 return Err(format!("nix eval checks outputs failed ({status}): {stderr}"));
             }
         },
         NixCommandKind::Build { installables, out_link, no_link } => {
             if !*no_link {
-                paths.extend(collect_result_symlinks(source, out_link.as_deref()));
+                paths.extend(
+                    collect_result_symlinks_async(source, out_link.as_deref(), shutdown).await?,
+                );
             }
             if paths.is_empty() && !installables.is_empty() {
                 let mut args = vec![
@@ -673,7 +730,7 @@ pub async fn discover_output_paths(
             }
         },
         NixCommandKind::Other => {
-            paths.extend(collect_result_symlinks(source, None));
+            paths.extend(collect_result_symlinks_async(source, None, shutdown).await?);
         },
     }
 
@@ -2485,7 +2542,9 @@ mod tests {
         std::os::unix::fs::symlink(out_path, root.join("custom")).unwrap();
         std::os::unix::fs::symlink(dev_path, root.join("custom-dev")).unwrap();
 
-        let found = crate::cache_push::collect_result_symlinks(&root, Some("custom"));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let found =
+            crate::cache_push::collect_result_symlinks(&root, Some("custom"), &shutdown).unwrap();
         assert_eq!(found, vec![out_path, dev_path]);
 
         drop(std::fs::remove_dir_all(&root));
@@ -3139,5 +3198,125 @@ mod tests {
 
         assert_eq!(job.max_concurrency(), crate::cache_push::CACHE_PUSH_CONCURRENCY_MAX);
         assert_eq!(machine.max_concurrency(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discover_output_paths_does_not_block_executor_during_scans() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root =
+            std::env::temp_dir().join(format!("garimpo-worker-nonblock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let count = crate::cache_push::CACHE_PUSH_ROOT_PATHS_MAX;
+        let mut expected_paths = Vec::with_capacity(count);
+        for idx in 0..count {
+            let store_path = format!("/nix/store/{idx:032}-out");
+            std::os::unix::fs::symlink(&store_path, root.join(format!("result-{idx:04}"))).unwrap();
+            expected_paths.push(store_path);
+        }
+        expected_paths.sort();
+        expected_paths.dedup();
+
+        let spawn_ticker = |stop: tokio_util::sync::CancellationToken| {
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                let mut ticks = 0_u64;
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => break,
+                        _ = ticker.tick() => {
+                            ticks = ticks.saturating_add(1);
+                        },
+                    }
+                }
+                ticks
+            })
+        };
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let command = vec!["custom-build".to_owned()];
+
+        let stop_scan = tokio_util::sync::CancellationToken::new();
+        let scan_ticker = spawn_ticker(stop_scan.clone());
+        tokio::task::yield_now().await;
+        let outputs = crate::cache_push::discover_output_paths(
+            &root,
+            &command,
+            &[],
+            crate::NixSystem::X86_64Linux,
+            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        stop_scan.cancel();
+        let scan_ticks = scan_ticker.await.unwrap();
+        assert_eq!(outputs.roots, expected_paths);
+        assert_eq!(outputs.absent, Vec::<String>::new());
+
+        let missing_flake_cmd =
+            vec!["/nonexistent/nix".to_owned(), "flake".to_owned(), "check".to_owned()];
+        let missing_flake = crate::cache_push::discover_output_paths(
+            &root,
+            &missing_flake_cmd,
+            &[],
+            crate::NixSystem::X86_64Linux,
+            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_flake.roots, Vec::<String>::new());
+        assert_eq!(missing_flake.absent, Vec::<String>::new());
+
+        std::fs::write(root.join(crate::config::FLAKE_FILE_NAME), "{}").unwrap();
+        let json_payload = serde_json::to_string(&expected_paths).unwrap();
+        let json_file = root.join("eval-output.json");
+        std::fs::write(&json_file, &json_payload).unwrap();
+        let fake_nix = root.join("nix");
+        std::fs::write(&fake_nix, format!("#!/bin/sh\n/bin/cat \"{}\"\n", json_file.display()))
+            .unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let flake_cmd =
+            vec![fake_nix.to_string_lossy().into_owned(), "flake".to_owned(), "check".to_owned()];
+        let stop_meta = tokio_util::sync::CancellationToken::new();
+        let meta_ticker = spawn_ticker(stop_meta.clone());
+        tokio::task::yield_now().await;
+        let flake_outputs = crate::cache_push::discover_output_paths(
+            &root,
+            &flake_cmd,
+            &[],
+            crate::NixSystem::X86_64Linux,
+            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        stop_meta.cancel();
+        let meta_ticks = meta_ticker.await.unwrap();
+        assert_eq!(flake_outputs.roots, Vec::<String>::new());
+        assert_eq!(flake_outputs.absent, expected_paths);
+
+        assert!(scan_ticks > 0, "expected timer ticks during 4096-entry symlink scan");
+        assert!(meta_ticks > 0, "expected timer ticks during 4096-entry local-store metadata scan");
+
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let cancelled_err = crate::cache_push::discover_output_paths(
+            &root,
+            &command,
+            &[],
+            crate::NixSystem::X86_64Linux,
+            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cancelled_err, "cancelled by worker shutdown");
+
+        drop(std::fs::remove_dir_all(&root));
     }
 }
