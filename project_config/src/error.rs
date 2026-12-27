@@ -70,7 +70,7 @@ pub enum ValidationError {
     InvalidTriggerScheduleBranch { path: String, value: String },
     InvalidTriggerScheduleTimeZone { path: String, value: String },
     DuplicateTriggerSchedule { path: String },
-    NoTargets,
+    NoTargetsOrSchedules,
     TooManyTargets { count: usize, max: usize },
     DuplicateTargetName { path: String, name: String },
     InvalidTargetName { path: String, value: String },
@@ -190,8 +190,9 @@ impl std::fmt::Display for ValidationError {
                 formatter,
                 "{path} duplicates an earlier schedule with the same cron, branch, and time_zone",
             ),
-            Self::NoTargets => formatter.write_str(
-                "config must declare at least one fuzz_targets or mutation_targets entry",
+            Self::NoTargetsOrSchedules => formatter.write_str(
+                "config must declare at least one fuzz_targets, mutation_targets or \
+                 triggers.schedules entry",
             ),
             Self::TooManyTargets { count, max } => {
                 write!(formatter, "config declares {count} targets, exceeding maximum {max}")
