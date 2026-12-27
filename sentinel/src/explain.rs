@@ -990,9 +990,11 @@ fn rewrite_markdown_links_once(text: &str, allowed_hosts: &AllowedHosts) -> Stri
         let is_link = bytes[index] == b'[';
         if is_image || is_link {
             let bracket_open = if is_image { index + 1 } else { index };
-            if let Some((label, after_bracket)) = parse_bracket_span(text, bracket_open)
+            if let Some((label, after_bracket)) =
+                parse_delimited_span(text, bracket_open, b'[', b']')
                 && bytes.get(after_bracket) == Some(&b'(')
-                && let Some((target, after_paren)) = parse_paren_span(text, after_bracket)
+                && let Some((target, after_paren)) =
+                    parse_delimited_span(text, after_bracket, b'(', b')')
             {
                 if is_image {
                     out.push(' ');
@@ -1030,8 +1032,18 @@ fn rewrite_markdown_links_once(text: &str, allowed_hosts: &AllowedHosts) -> Stri
     out
 }
 
-fn parse_bracket_span(text: &str, open: usize) -> Option<(&str, usize)> {
-    assert_eq!(text.as_bytes()[open], b'[');
+fn parse_delimited_span(
+    text: &str,
+    open: usize,
+    open_delim: u8,
+    close_delim: u8,
+) -> Option<(&str, usize)> {
+    assert!(open_delim.is_ascii());
+    assert!(close_delim.is_ascii());
+    assert_ne!(open_delim, close_delim);
+    assert_eq!(text.as_bytes()[open], open_delim);
+    let open_char = char::from(open_delim);
+    let close_char = char::from(close_delim);
     let max_end = text.len().min(open.saturating_add(crate::config::URL_MAX_LEN * 4));
     let mut depth = 0_usize;
     let mut escaped = false;
@@ -1053,45 +1065,9 @@ fn parse_bracket_span(text: &str, open: usize) -> Option<(&str, usize)> {
             escaped = false;
         } else if character == '\\' {
             escaped = true;
-        } else if character == '[' {
+        } else if character == open_char {
             depth += 1;
-        } else if character == ']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((&text[open + 1..index], index + 1));
-            }
-        }
-        index += character.len_utf8();
-    }
-    None
-}
-
-fn parse_paren_span(text: &str, open: usize) -> Option<(&str, usize)> {
-    assert_eq!(text.as_bytes()[open], b'(');
-    let max_end = text.len().min(open.saturating_add(crate::config::URL_MAX_LEN * 4));
-    let mut depth = 0_usize;
-    let mut escaped = false;
-    let mut prev_newline = false;
-    let mut index = open;
-    while index < max_end {
-        let character = text[index..].chars().next()?;
-        if character == '\n' {
-            if prev_newline {
-                return None;
-            }
-            prev_newline = true;
-            escaped = false;
-            index += 1;
-            continue;
-        }
-        prev_newline = false;
-        if escaped {
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if character == '(' {
-            depth += 1;
-        } else if character == ')' {
+        } else if character == close_char {
             depth -= 1;
             if depth == 0 {
                 return Some((&text[open + 1..index], index + 1));

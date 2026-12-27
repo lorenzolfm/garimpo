@@ -570,6 +570,52 @@ fn sanitizer_blocks_cross_pass_reconstruction_multiline_images_italic_mentions_a
 }
 
 #[test]
+fn sanitizer_delimited_spans_handle_nesting_escapes_blank_lines_and_length_bound() {
+    let hosts = allowed_hosts().unwrap();
+
+    let nested_and_escaped = concat!(
+        "[outer [inner] label](https://github.com/lorenzolfm/garimpo/issues/1) ",
+        "[wiki](https://github.com/lorenzolfm/garimpo/issues/3 \"note (nested)\") ",
+        "[phish](https://evil.example/path_(nested)) ",
+        r"[a \] b](https://github.com/lorenzolfm/garimpo/issues/2) ",
+        r"[drop](https://evil.example/a\)b) ",
+        "![escape-nl\\\n](https://github.com/lorenzolfm/garimpo/pixel.png)",
+    );
+    let clean = sentinel::explain::sanitize_text(nested_and_escaped, &hosts, 2_000);
+    assert!(
+        clean.contains("[outer [inner] label](https://github.com/lorenzolfm/garimpo/issues/1)"),
+        "{clean}"
+    );
+    assert!(clean.contains("[wiki](https://github.com/lorenzolfm/garimpo/issues/3)"), "{clean}");
+    assert!(clean.contains(r"[a \] b](https://github.com/lorenzolfm/garimpo/issues/2)"), "{clean}");
+    assert!(clean.contains("phish"), "{clean}");
+    assert!(clean.contains("drop"), "{clean}");
+    for forbidden in ["evil.example", "note", "nested)", "a\\)b", "escape-nl", "pixel.png"] {
+        assert!(!clean.contains(forbidden), "found {forbidden:?} in {clean:?}");
+    }
+
+    let blank_line_bracket = "![first\n\nsecond](https://github.com/lorenzolfm/garimpo/img1.png)";
+    let clean_bracket = sentinel::explain::sanitize_text(blank_line_bracket, &hosts, 2_000);
+    assert!(clean_bracket.contains("![first"), "{clean_bracket}");
+    assert!(clean_bracket.contains("second]"), "{clean_bracket}");
+
+    let blank_line_paren = "![label](https://github.com/lorenzolfm/garimpo\n\n/img2.png)";
+    let clean_paren = sentinel::explain::sanitize_text(blank_line_paren, &hosts, 2_000);
+    assert!(clean_paren.contains("![label]("), "{clean_paren}");
+
+    let overlong_fill = "a".repeat(sentinel::config::URL_MAX_LEN * 4);
+    let overlong_bracket =
+        format!("![{overlong_fill}](https://github.com/lorenzolfm/garimpo/img3.png)");
+    let clean_overlong_bracket = sentinel::explain::sanitize_text(&overlong_bracket, &hosts, 4_000);
+    assert!(clean_overlong_bracket.starts_with("![aaaa"), "{clean_overlong_bracket}");
+
+    let overlong_paren =
+        format!("![img](https://github.com/lorenzolfm/garimpo/img4.png {overlong_fill})");
+    let clean_overlong_paren = sentinel::explain::sanitize_text(&overlong_paren, &hosts, 4_000);
+    assert!(clean_overlong_paren.starts_with("![img]("), "{clean_overlong_paren}");
+}
+
+#[test]
 fn evidence_packet_escapes_prompt_delimiters_and_bounds_alert_annotations() {
     let config = sentinel::config::parse(CONFIG).unwrap();
     let probe = &config.alert_probes()[0];
