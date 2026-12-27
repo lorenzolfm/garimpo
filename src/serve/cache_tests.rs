@@ -3949,6 +3949,80 @@ async fn cache_retention_preserves_victim_reuploaded_between_prune_and_unlink() 
 }
 
 #[tokio::test]
+async fn cache_retention_skips_when_another_collection_is_active() {
+    let database = database::testing::test_database().await;
+    let (pool, closer, _client) = pool_of(&database).await;
+    let dir = temp_cache_dir("retention-serialized");
+    let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
+    store.ensure_ready().unwrap();
+    let name = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let cache = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &seal::testing::cipher(), &name),
+    )
+    .await
+    .unwrap();
+
+    let raw = b"victim-protected-while-other-collector-holds-lock".to_vec();
+    let hash = sha256(&raw);
+    let compressed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+    store.write_compressed_nar_bytes(&hash, &compressed).unwrap();
+    let recorded = database::within(
+        database::Budget::of(1),
+        features::nix_cache::record_narinfo(
+            &pool,
+            database::queries::nix_cache::RecordNarinfoInput {
+                cache_id: cache.id,
+                store_path: database::types::nix_cache::NixStorePath::parse(
+                    "/nix/store/00000000000000000000000000009994-serialized",
+                )
+                .unwrap(),
+                nar_sha256: hash,
+                nar_size: database::types::PositiveBigint::try_from(
+                    i64::try_from(raw.len()).unwrap(),
+                )
+                .unwrap(),
+                file_sha256: sha256(&compressed),
+                file_size: database::types::PositiveBigint::try_from(
+                    i64::try_from(compressed.len()).unwrap(),
+                )
+                .unwrap(),
+                compression: database::types::nix_cache::NixNarCompression::Zstd,
+                deriver: None,
+                references_basenames: database::types::nix_cache::NixReferences::empty(),
+                signatures: database::types::nix_cache::NixSignatures::empty(),
+                ca: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded, features::nix_cache::RecordNarinfoOutcome::Inserted);
+
+    let active_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("nar/.retention.lock"))
+        .unwrap();
+    active_lock.try_lock().unwrap();
+
+    let policy = retention_policy(14, 1, 0);
+    let skipped = garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap();
+    assert_eq!(skipped, 0);
+    assert!(store.nar_exists(&hash).unwrap());
+
+    drop(active_lock);
+    let removed = garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(!store.nar_exists(&hash).unwrap());
+
+    drop(closer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 #[ignore = "benchmark"]
 async fn bench_collect_concurrent_upload_and_read_latency() {
     use features::nix_cache::NarWriter as _;

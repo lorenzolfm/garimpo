@@ -12,6 +12,12 @@ const FILE_LOCK_ATTEMPTS_MAX: u16 = 2000;
 const FILE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
 const PLACE_ATTEMPTS_MAX: u32 = 16;
 
+const _: () = assert!(LOCK_ATTEMPTS_MAX > 0);
+const _: () = assert!(!LOCK_RETRY.is_zero());
+const _: () = assert!(FILE_LOCK_ATTEMPTS_MAX > 0);
+const _: () = assert!(!FILE_LOCK_RETRY.is_zero());
+const _: () = assert!(PLACE_ATTEMPTS_MAX > 0);
+
 #[derive(Clone, Copy)]
 pub(super) enum LockMode {
     Shared,
@@ -67,18 +73,18 @@ impl LocalNarStore {
             .map_err(|error| format!("CACHE_DIR={}: {error}", self.root.display()))
     }
 
-    fn lock_file(&self) -> std::io::Result<std::fs::File> {
+    fn open_lock_file(&self, relative_path: &str) -> std::io::Result<std::fs::File> {
         std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.root.join("nar/.lock"))
+            .open(self.root.join(relative_path))
     }
 
     pub(super) async fn lock(&self, mode: LockMode) -> std::io::Result<std::fs::File> {
         let store = self.clone();
-        let file = tokio::task::spawn_blocking(move || store.lock_file()).await??;
+        let file = tokio::task::spawn_blocking(move || store.open_lock_file("nar/.lock")).await??;
         for _ in 0..LOCK_ATTEMPTS_MAX {
             let result = match mode {
                 LockMode::Shared => file.try_lock_shared(),
@@ -93,6 +99,23 @@ impl LocalNarStore {
             }
         }
         Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out locking the NAR store"))
+    }
+
+    pub(super) async fn wait_for_readers(&self) -> std::io::Result<()> {
+        let lock = self.lock(LockMode::Exclusive).await?;
+        drop(lock);
+        Ok(())
+    }
+
+    pub(super) async fn try_lock_retention(&self) -> std::io::Result<Option<std::fs::File>> {
+        let store = self.clone();
+        let file = tokio::task::spawn_blocking(move || store.open_lock_file("nar/.retention.lock"))
+            .await??;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 
     pub fn nar_exists(
@@ -132,46 +155,54 @@ impl LocalNarStore {
         ))
     }
 
-    fn place_locked_nar_from_temp(
+    pub(super) fn lock_existing_nar(
         &self,
-        mut temp: TempFileGuard,
+        nar_sha256: &database::types::Sha256Digest,
+    ) -> Result<Option<std::fs::File>, std::io::Error> {
+        let final_path = self.nar_path(nar_sha256);
+        for _ in 0..PLACE_ATTEMPTS_MAX {
+            match std::fs::symlink_metadata(&final_path) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "NAR path is not a regular file",
+                    ));
+                },
+                Ok(_) => {},
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            if let Some(existing) = open_and_lock_existing_nar(&final_path)? {
+                return Ok(Some(existing));
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to lock existing NAR file after retries",
+        ))
+    }
+
+    pub(super) fn place_locked_nar_from_temp(
+        &self,
+        verified: VerifiedTempNar,
         nar_sha256: &database::types::Sha256Digest,
     ) -> Result<(PlacedNar, std::fs::File), std::io::Error> {
         let final_path = self.nar_path(nar_sha256);
-        if let Some(parent) = final_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temp_file = temp.take_file();
-        let temp_path = temp.path();
+        let Some(parent) = final_path.parent() else {
+            unreachable!("nar_path always has a fanout parent directory");
+        };
+        std::fs::create_dir_all(parent)?;
+        let VerifiedTempNar { file: temp_file, temp } = verified;
         for _ in 0..PLACE_ATTEMPTS_MAX {
-            match std::fs::hard_link(temp_path, &final_path) {
+            match std::fs::hard_link(temp.path(), &final_path) {
                 Ok(()) => {
                     drop(temp);
                     return Ok((PlacedNar::PlacedNew, temp_file));
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let mut existing = match std::fs::File::open(&final_path) {
-                        Ok(file) => file,
-                        Err(open_error) if open_error.kind() == std::io::ErrorKind::NotFound => {
-                            continue;
-                        },
-                        Err(open_error) => return Err(open_error),
-                    };
-                    lock_file_shared_blocking(&existing)?;
-                    let file_meta = existing.metadata()?;
-                    let path_meta = match std::fs::symlink_metadata(&final_path) {
-                        Ok(meta) => meta,
-                        Err(meta_error) if meta_error.kind() == std::io::ErrorKind::NotFound => {
-                            continue;
-                        },
-                        Err(meta_error) => return Err(meta_error),
-                    };
-                    if !path_meta.is_file()
-                        || path_meta.dev() != file_meta.dev()
-                        || path_meta.ino() != file_meta.ino()
-                    {
+                    let Some(mut existing) = open_and_lock_existing_nar(&final_path)? else {
                         continue;
-                    }
+                    };
                     let (file_sha256, file_size) =
                         hash_nar_file(&mut existing, features::nix_cache::CACHE_NAR_BYTES_MAX)?;
                     drop(temp);
@@ -184,31 +215,6 @@ impl LocalNarStore {
             std::io::ErrorKind::AlreadyExists,
             "failed to place and lock NAR file after retries",
         ))
-    }
-
-    pub fn place_compressed_nar_from_temp(
-        &self,
-        temp_path: &std::path::Path,
-        nar_sha256: &database::types::Sha256Digest,
-    ) -> Result<PlacedNar, std::io::Error> {
-        let final_path = self.nar_path(nar_sha256);
-        if let Some(parent) = final_path.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            drop(std::fs::remove_file(temp_path));
-            return Err(error);
-        }
-        let link_result = std::fs::hard_link(temp_path, &final_path);
-        drop(std::fs::remove_file(temp_path));
-        match link_result {
-            Ok(()) => Ok(PlacedNar::PlacedNew),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let (file_sha256, file_size) =
-                    hash_existing_nar_file(&final_path, features::nix_cache::CACHE_NAR_BYTES_MAX)?;
-                Ok(PlacedNar::AlreadyExisted { file_sha256, file_size })
-            },
-            Err(error) => Err(error),
-        }
     }
 
     pub fn write_compressed_nar_bytes(
@@ -230,16 +236,48 @@ impl LocalNarStore {
             ));
         }
         let (temp_path, mut temp_file) = self.allocate_temp_file()?;
-        if let Err(error) =
-            temp_file.write_all(compressed_bytes).and_then(|()| temp_file.sync_all())
-        {
-            drop(temp_file);
-            drop(std::fs::remove_file(&temp_path));
-            return Err(error);
-        }
-        drop(temp_file);
-        self.place_compressed_nar_from_temp(&temp_path, nar_sha256)
+        let temp = TempFileGuard::new(temp_path);
+        temp_file.write_all(compressed_bytes).and_then(|()| temp_file.sync_all())?;
+        let verified = VerifiedTempNar::lock(temp, temp_file)?;
+        let (placed, guard) = self.place_locked_nar_from_temp(verified, nar_sha256)?;
+        drop(guard);
+        Ok(placed)
     }
+}
+
+fn open_and_lock_existing_nar(
+    final_path: &std::path::Path,
+) -> Result<Option<std::fs::File>, std::io::Error> {
+    let initial_meta = match std::fs::symlink_metadata(final_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !initial_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "NAR path is not a regular file",
+        ));
+    }
+    let existing = match std::fs::File::open(final_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    lock_file_shared_blocking(&existing)?;
+    let file_meta = existing.metadata()?;
+    let path_meta = match std::fs::symlink_metadata(final_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !path_meta.is_file()
+        || path_meta.dev() != file_meta.dev()
+        || path_meta.ino() != file_meta.ino()
+    {
+        return Ok(None);
+    }
+    Ok(Some(existing))
 }
 
 fn lock_file_shared_blocking(file: &std::fs::File) -> std::io::Result<()> {
@@ -268,18 +306,11 @@ async fn lock_file_shared_async(file: &std::fs::File) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out locking NAR file"))
 }
 
-fn hash_existing_nar_file(
-    path: &std::path::Path,
-    max_bytes: u64,
-) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint), std::io::Error> {
-    let mut file = std::fs::File::open(path)?;
-    hash_nar_file(&mut file, max_bytes)
-}
-
 fn hash_nar_file(
     file: &mut std::fs::File,
     max_bytes: u64,
 ) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint), std::io::Error> {
+    assert!(max_bytes > 0);
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::new(
@@ -325,6 +356,7 @@ fn hash_nar_file(
         }
         hasher.update(&buffer[..read]);
     }
+    assert!(total <= max_bytes);
     let total_i64 = i64::try_from(total).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "existing NAR size overflows i64")
     })?;
@@ -558,36 +590,35 @@ async fn stream_nar_file(
     }
 }
 
-struct TempFileGuard {
-    path: Option<std::path::PathBuf>,
-    file: Option<std::fs::File>,
+pub(super) struct TempFileGuard {
+    path: std::path::PathBuf,
 }
 
 impl TempFileGuard {
-    fn new(path: std::path::PathBuf) -> Self {
-        Self { path: Some(path), file: None }
-    }
-
-    fn attach(&mut self, file: std::fs::File) {
-        assert!(self.file.is_none());
-        self.file = Some(file);
+    pub(super) fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
     }
 
     fn path(&self) -> &std::path::Path {
-        self.path.as_deref().unwrap_or_else(|| unreachable!("TempFileGuard has no path"))
-    }
-
-    fn take_file(&mut self) -> std::fs::File {
-        self.file.take().unwrap_or_else(|| unreachable!("TempFileGuard has no attached file"))
+        &self.path
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        drop(self.file.take());
-        if let Some(path) = self.path.take() {
-            drop(std::fs::remove_file(path));
-        }
+        drop(std::fs::remove_file(&self.path));
+    }
+}
+
+pub(super) struct VerifiedTempNar {
+    file: std::fs::File,
+    temp: TempFileGuard,
+}
+
+impl VerifiedTempNar {
+    pub(super) fn lock(temp: TempFileGuard, file: std::fs::File) -> std::io::Result<Self> {
+        file.lock_shared()?;
+        Ok(Self { file, temp })
     }
 }
 
@@ -996,7 +1027,8 @@ fn receive_verified_nar(
     expected_file_sha256: database::types::Sha256Digest,
     expected_file_size: database::types::PositiveBigint,
     chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
-) -> Result<(TempFileGuard, features::nix_cache::NarTimings), features::nix_cache::NarWriteError> {
+) -> Result<(VerifiedTempNar, features::nix_cache::NarTimings), features::nix_cache::NarWriteError>
+{
     let expected_nar_size_u64 = u64::try_from(*expected_nar_size)
         .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
     let expected_file_size_u64 = u64::try_from(*expected_file_size)
@@ -1020,7 +1052,7 @@ fn receive_verified_nar(
     let (temp_path, temp_file) = store
         .allocate_temp_file()
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-    let mut guard = TempFileGuard::new(temp_path);
+    let guard = TempFileGuard::new(temp_path);
     let allocation_elapsed = allocation.elapsed();
 
     let verify_init = std::time::Instant::now();
@@ -1093,13 +1125,11 @@ fn receive_verified_nar(
     })?;
 
     let lock = std::time::Instant::now();
-    temp_file
-        .lock_shared()
+    let locked_temp = VerifiedTempNar::lock(guard, temp_file)
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-    guard.attach(temp_file);
     let storage = storage + lock.elapsed();
 
-    Ok((guard, features::nix_cache::NarTimings { storage, verification }))
+    Ok((locked_temp, features::nix_cache::NarTimings { storage, verification }))
 }
 
 impl features::nix_cache::NarWriter for LocalNarStore {
@@ -1259,7 +1289,7 @@ mod tests {
         expected_file_size: database::types::PositiveBigint,
         chunks: Vec<Vec<u8>>,
     ) -> Result<
-        (super::TempFileGuard, features::nix_cache::NarTimings),
+        (super::VerifiedTempNar, features::nix_cache::NarTimings),
         features::nix_cache::NarWriteError,
     > {
         let (tx, rx) = tokio::sync::mpsc::channel(chunks.len() + 2);
@@ -1795,6 +1825,77 @@ mod tests {
         probe.try_lock().unwrap();
         drop(probe);
         assert_tmp_dir_empty(&root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn place_locked_nar_rejects_symlink_without_following_it() {
+        use features::nix_cache::NarWriter as _;
+
+        let root = std::env::temp_dir().join(format!("cache-symlink-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let raw = b"payload colliding with symlink";
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let nar_sha256 = sha256_digest(raw);
+        let file_sha256 = sha256_digest(&compressed);
+
+        let target = root.join("outside-target");
+        std::fs::write(&target, b"do-not-follow").unwrap();
+        let path = store.nar_path(&nar_sha256);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(features::nix_cache::NarUploadChunk::Data(compressed.clone())).await.unwrap();
+        tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+        drop(tx);
+        let err = store
+            .receive_and_store_nar(
+                nar_sha256,
+                positive_len(raw.len()),
+                file_sha256,
+                positive_len(compressed.len()),
+                rx,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, features::nix_cache::NarWriteError::Io(_)));
+        assert_tmp_dir_empty(&root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lock_existing_nar_locks_present_file_and_handles_concurrent_unlink() {
+        let root =
+            std::env::temp_dir().join(format!("cache-lock-existing-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let raw = b"payload for lock_existing_nar";
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let nar_sha256 = sha256_digest(raw);
+        assert!(store.lock_existing_nar(&nar_sha256).unwrap().is_none());
+
+        store.write_compressed_nar_bytes(&nar_sha256, &compressed).unwrap();
+        let guard = store.lock_existing_nar(&nar_sha256).unwrap().unwrap();
+        let path = store.nar_path(&nar_sha256);
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(guard);
+
+        probe.try_lock().unwrap();
+        let unlink_path = path.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::fs::remove_file(&unlink_path).unwrap();
+            drop(probe);
+        });
+        assert!(store.lock_existing_nar(&nar_sha256).unwrap().is_none());
+        remover.join().unwrap();
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }
