@@ -696,9 +696,13 @@ cron = "0 4 * * *"
 "#;
         let prepared = super::prepare_config_sync(schedule_only).unwrap();
         assert_eq!(prepared.slug, "sched-only");
+        assert_eq!(prepared.config_toml.as_str(), schedule_only);
         assert_eq!(prepared.targets, []);
         assert_eq!(prepared.ci_schedules.len(), 1);
         assert_eq!(prepared.ci_schedules[0].name.as_deref(), Some("nightly"));
+        assert_eq!(&*prepared.ci_schedules[0].cron_expression, "0 4 * * *");
+        assert_eq!(prepared.ci_schedules[0].ref_name.as_str(), "refs/heads/main");
+        assert_eq!(prepared.ci_schedules[0].time_zone.as_str(), "UTC");
 
         let empty = r#"
 [project]

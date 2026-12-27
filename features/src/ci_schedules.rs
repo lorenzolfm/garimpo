@@ -1117,9 +1117,11 @@ cron = "0 6 * * 1"
                     .await
                     .unwrap();
             match transitioned {
-                crate::projects::SyncProjectConfigOutcome::Synced { targets, .. } => {
+                crate::projects::SyncProjectConfigOutcome::Synced { project, targets } => {
                     assert_eq!(targets.len(), 1);
                     assert!(!targets[0].enabled);
+                    assert_eq!(project.synced_config_toml.as_deref(), Some(without_targets));
+                    assert_eq!(project.config_sync_error, None);
                 },
                 other => panic!("expected Synced after removing targets, got {other:?}"),
             }
@@ -1148,8 +1150,10 @@ cron = "0 6 * * 1"
 
             let (client, connection) =
                 tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
-            tokio::spawn(connection);
+            let connection_task = tokio::spawn(connection);
             client.batch_execute("DELETE FROM outbox").await.unwrap();
+            drop(client);
+            connection_task.await.unwrap().unwrap();
 
             let needing = pool
                 .read(async move |connection| {
