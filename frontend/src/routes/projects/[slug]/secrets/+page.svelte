@@ -421,7 +421,7 @@
       {/if}
     </SurfaceCard>
   {:else if secrets.length > 0}
-    <DataTable caption={`Secrets for ${data.project.slug}`} {columns}>
+    <DataTable caption={`Secrets for ${data.project.slug}`} {columns} stickyLastColumn>
       {#each secrets as secret (secret.id)}
         {@const isConfirmingDelete = panel.mode === "delete" && panel.secretId === secret.id}
         {@const deletePanelId = `delete-secret-${secret.id}`}

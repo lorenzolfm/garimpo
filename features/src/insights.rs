@@ -618,13 +618,12 @@ fn escape_markdown_link_label(label: &str) -> String {
 
 fn format_evidence_reference(link: &str, label: &str, details_base_url: Option<&str>) -> String {
     let resolved = if link.starts_with('/') {
-        let Some(base) = details_base_url.map(|raw| raw.trim_end_matches('/')) else {
+        let Some(console) =
+            details_base_url.and_then(|raw| sentinel::config::ConsoleUrl::parse(raw).ok())
+        else {
             return format!("- Reference: `{link}`");
         };
-        if !base.starts_with("https://") && !base.starts_with("http://") {
-            return format!("- Reference: `{link}`");
-        }
-        format!("{base}{link}")
+        console.join(link)
     } else {
         link.to_owned()
     };

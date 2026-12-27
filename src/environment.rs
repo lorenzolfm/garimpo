@@ -20,7 +20,6 @@ pub(crate) struct GithubAppSettings {
     pub(crate) app_id: database::types::PositiveBigint,
     pub(crate) private_key: Secret<garimpo::github::AppPrivateKey>,
     pub(crate) api_base_url: garimpo::github::ApiBaseUrl,
-    pub(crate) details_base_url: garimpo::github::DetailsBaseUrl,
     pub(crate) ca_cert_file: Option<std::path::PathBuf>,
 }
 
@@ -49,6 +48,8 @@ pub(crate) struct Settings {
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
     pub(crate) relying_party: webauthn::RelyingParty,
+    pub(crate) console_url: sentinel::config::ConsoleUrl,
+    pub(crate) skip_console_probe: bool,
     pub(crate) login: features::admin_login::Login,
     pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) cipher: seal::Cipher,
@@ -82,11 +83,30 @@ impl Settings {
         let admin_error_floor = sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?;
         let trusted_proxies = sources.parse("TRUSTED_PROXIES")?;
         let relying_party = sources.relying_party()?;
+        let console_url =
+            match sources.maybe_parse::<sentinel::config::ConsoleUrl>("GARIMPO_CONSOLE_URL")? {
+                Some(url) => url,
+                None => relying_party.origin().parse().map_err(|error| {
+                    format!("WEBAUTHN_ORIGIN={}: {error}", relying_party.origin())
+                })?,
+            };
+        let skip_console_probe = match sources.optional_text("GARIMPO_SKIP_CONSOLE_PROBE")? {
+            None => false,
+            Some(raw) => match raw.as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                other => {
+                    return Err(format!(
+                        "GARIMPO_SKIP_CONSOLE_PROBE={other}: expected 1, 0, true, or false"
+                    ));
+                },
+            },
+        };
         let login = sources.login()?;
         let webhook = sources.webhook()?;
         let cache = sources.cache()?;
         let ca_cert_file = sources.ca_cert_file()?;
-        let github_app = sources.github_app(relying_party.origin(), ca_cert_file.clone())?;
+        let github_app = sources.github_app(ca_cert_file.clone())?;
         let projects_file = sources.maybe_path("PROJECTS_FILE")?;
         let integrations_dir = sources.maybe_path("INTEGRATIONS_DIR")?;
         let sentinel = sources.sentinel(ca_cert_file.clone())?;
@@ -115,6 +135,8 @@ impl Settings {
             admin_error_floor,
             trusted_proxies,
             relying_party,
+            console_url,
+            skip_console_probe,
             login,
             database_url: sources.secret("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
@@ -382,7 +404,7 @@ impl Public for features::github::TrustedSenders {}
 impl Public for database::types::Uuidv7 {}
 impl Public for LoginMode {}
 impl Public for garimpo::github::ApiBaseUrl {}
-impl Public for garimpo::github::DetailsBaseUrl {}
+impl Public for sentinel::config::ConsoleUrl {}
 
 #[derive(Clone, Copy)]
 enum LoginMode {
@@ -425,6 +447,8 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             admin_error_floor: _,
             trusted_proxies: _,
             relying_party: _,
+            console_url: _,
+            skip_console_probe: _,
             login: _,
             database_url,
             cipher,
@@ -448,13 +472,8 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             ca_cert_file: _,
         } = settings;
         let WebhookSettings { socket: _, secret: webhook_secret, trusted_senders: _ } = webhook;
-        let GithubAppSettings {
-            app_id: _,
-            private_key: _,
-            api_base_url: _,
-            details_base_url: _,
-            ca_cert_file: _,
-        } = github_app;
+        let GithubAppSettings { app_id: _, private_key: _, api_base_url: _, ca_cert_file: _ } =
+            github_app;
         let Entry { value, file: _ } = entry;
         wipes(database_url);
         wipes(cipher);
@@ -622,7 +641,6 @@ impl<P: Process> Sources<P> {
 
     fn github_app(
         &mut self,
-        default_origin: &str,
         ca_cert_file: Option<std::path::PathBuf>,
     ) -> Result<Option<GithubAppSettings>, String> {
         let raw_app_id = self.maybe_take("GITHUB_APP_ID")?;
@@ -630,17 +648,10 @@ impl<P: Process> Sources<P> {
             self.maybe_secret::<garimpo::github::AppPrivateKey>("GITHUB_APP_PRIVATE_KEY")?;
         let api_base_url =
             self.maybe_parse::<garimpo::github::ApiBaseUrl>("GITHUB_API_BASE_URL")?;
-        let details_base_url =
-            self.maybe_parse::<garimpo::github::DetailsBaseUrl>("GITHUB_DETAILS_BASE_URL")?;
         match (raw_app_id, private_key) {
             (None, None) => {
                 if api_base_url.is_some() {
                     return Err("GITHUB_API_BASE_URL: set, and GITHUB_APP_ID is not set".to_owned());
-                }
-                if details_base_url.is_some() {
-                    return Err(
-                        "GITHUB_DETAILS_BASE_URL: set, and GITHUB_APP_ID is not set".to_owned()
-                    );
                 }
                 Ok(None)
             },
@@ -658,18 +669,11 @@ impl<P: Process> Sources<P> {
                     database::types::PositiveBigint::try_from(parsed_id).map_err(|_| {
                         format!("GITHUB_APP_ID={}: must be positive", raw_app_id.as_str())
                     })?;
-                let details_base_url = match details_base_url {
-                    Some(url) => url,
-                    None => default_origin
-                        .parse()
-                        .map_err(|error| format!("WEBAUTHN_ORIGIN={default_origin}: {error}"))?,
-                };
                 Ok(Some(GithubAppSettings {
                     app_id,
                     private_key,
                     api_base_url: api_base_url
                         .unwrap_or_else(garimpo::github::ApiBaseUrl::default_github),
-                    details_base_url,
                     ca_cert_file,
                 }))
             },

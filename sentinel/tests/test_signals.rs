@@ -68,7 +68,7 @@ fn crash_identity_ignores_the_reproducer_and_preserves_the_project_route() {
         route,
         sentinel::render::Context {
             grafana_url: None,
-            garimpo_url: None,
+            console_url: None,
             evidence: route.evidence,
             audience: sentinel::render::Audience::Private,
             now,
@@ -107,7 +107,7 @@ fn changing_survivors_updates_one_function_and_lists_the_reproduction_command() 
         route,
         sentinel::render::Context {
             grafana_url: None,
-            garimpo_url: None,
+            console_url: None,
             audience: sentinel::render::Audience::Private,
             evidence: route.evidence,
             now: time::OffsetDateTime::UNIX_EPOCH,

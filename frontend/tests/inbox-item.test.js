@@ -111,7 +111,7 @@ before(async () => {
     filing: { oneofKind: filing, [filing]: {} },
   }));
   register(proto.LoopsService, (method, request) => {
-    if (method === "CountActNow") return {};
+    if (method === "CountActNow" || method === "GetInboxSummary") return {};
     calls.push({ method, request });
     if (method === "StartInboxItem") {
       return { outcome: { oneofKind: "queuedActionId", queuedActionId: 99n } };

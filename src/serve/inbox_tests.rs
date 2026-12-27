@@ -209,7 +209,7 @@ async fn a_person_changes_a_grade_and_the_scorecard_counts_it() {
     assert_eq!(count(&bench).await, (2, false));
 
     let config = "[sentinel]\ndefault_repo = \"acme/ops\"\ndefault_visibility = \"private\"\n\
-                  garimpo_url = \"https://garimpo.test\"\n\
+                  console_url = \"https://garimpo.test\"\n\
                   [[alert_probe]]\nname = \"grafana-alerts\"\n";
     let config = std::sync::Arc::new(sentinel::config::parse(config).unwrap());
     let studying = features::sentinel::learning::study(bench.pool(), config, Vec::new());

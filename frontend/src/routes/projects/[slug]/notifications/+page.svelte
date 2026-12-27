@@ -617,7 +617,7 @@
       {/if}
     </SurfaceCard>
   {:else if channels.length > 0}
-    <DataTable caption="Project notification channels" {columns}>
+    <DataTable caption="Project notification channels" {columns} stickyLastColumn>
       {#each channels as channel (channel.id)}
         {@const events = formatSubscribedEvents(channel)}
         {@const isConfirmingDelete = panel.mode === "delete" && panel.channelId === channel.id}

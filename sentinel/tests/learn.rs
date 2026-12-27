@@ -6,7 +6,7 @@ const CONFIG: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
 default_visibility = "private"
-garimpo_url = "https://garimpo.example"
+console_url = "https://garimpo.example"
 
 [[metric_probe]]
 name = "restarts"
@@ -549,7 +549,7 @@ fn digest(audience: sentinel::render::Audience) -> (String, sentinel::finding::F
     let config = config();
     let context = sentinel::render::Context {
         grafana_url: None,
-        garimpo_url: config.policy().garimpo_url(),
+        console_url: config.policy().console_url(),
         evidence: sentinel::config::EvidencePolicy::Templates,
         audience,
         now: now(),

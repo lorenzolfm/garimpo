@@ -10,7 +10,7 @@ import {
 } from "$lib/inbox";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { checkSources } from "$lib/server/checks";
-import { listInbox, setInboxGrade } from "$lib/server/inbox";
+import { listInbox, setInboxGrade, tryGetInboxSummary } from "$lib/server/inbox";
 import { loopsProblem } from "$lib/server/loops";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -22,7 +22,11 @@ export const load: PageServerLoad = async ({ locals, url, cookies }) => {
   const query = parseInboxQuery(url.searchParams);
   const grouping = parseGrouping(cookies.get(GROUPING_COOKIE)) ?? "goal";
   try {
-    return { query, grouping, now: Date.now(), ...(await listInbox(token, query, grouping)) };
+    const [inbox, summary] = await Promise.all([
+      listInbox(token, query, grouping),
+      tryGetInboxSummary(token),
+    ]);
+    return { query, grouping, now: Date.now(), ...inbox, summary };
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);

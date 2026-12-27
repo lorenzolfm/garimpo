@@ -2,7 +2,7 @@ const CONFIG: &str = r#"
 [sentinel]
 default_repo = "lorenzolfm/garimpo"
 grafana_url = "https://grafana.lorenzo.sh"
-garimpo_url = "https://garimpo.lorenzo.sh"
+console_url = "https://garimpo.lorenzo.sh"
 max_model_calls_per_day = 5
 
 [[log_probe]]
@@ -78,7 +78,7 @@ fn sample_mcp_context() -> sentinel::explain::McpContext {
 fn context(config: &sentinel::config::Config) -> sentinel::render::Context<'_> {
     sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
-        garimpo_url: config.policy().garimpo_url(),
+        console_url: config.policy().console_url(),
         audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
@@ -472,7 +472,7 @@ fn rendered_issue_and_comments_embed_ai_triage_and_preserve_marker_rules() {
     let explanation = read(&answer(what, &[solution("Add a worker")])).unwrap();
     let context = sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
-        garimpo_url: None,
+        console_url: None,
         audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),

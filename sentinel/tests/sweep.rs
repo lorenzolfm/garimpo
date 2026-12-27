@@ -392,7 +392,7 @@ fn a_rendered_issue_carries_title_labels_links_and_a_parseable_marker() {
         route,
         sentinel::render::Context {
             grafana_url: config.policy().grafana_url(),
-            garimpo_url: None,
+            console_url: None,
             audience: sentinel::render::Audience::Private,
             evidence: route.evidence,
             now: now(),
@@ -430,7 +430,7 @@ fn raw_lines_reach_only_private_routes_that_allow_them_and_never_with_a_secret()
             config.route_for(finding.subject()),
             sentinel::render::Context {
                 grafana_url: None,
-                garimpo_url: None,
+                console_url: None,
                 evidence,
                 audience,
                 now: now(),
@@ -466,7 +466,7 @@ fn comments_carry_no_marker_so_they_never_enter_the_ledger() {
     let found = stuck_findings(&config);
     let context = sentinel::render::Context {
         grafana_url: None,
-        garimpo_url: None,
+        console_url: None,
         audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
@@ -549,7 +549,7 @@ proptest::proptest! {
             config.route_for(finding.subject()),
             sentinel::render::Context {
                 grafana_url: config.policy().grafana_url(),
-                garimpo_url: None,
+                console_url: None,
                 audience: sentinel::render::Audience::Private,
                 evidence: sentinel::config::EvidencePolicy::Raw,
                 now: now(),
@@ -568,7 +568,7 @@ fn a_public_repository_gets_a_finding_that_no_route_claims_without_its_details()
         r#"
 [sentinel]
 default_repo = "acme/public"
-garimpo_url = "https://garimpo.example"
+console_url = "https://garimpo.example"
 
 [[route]]
 subjects = ["web"]
@@ -611,7 +611,7 @@ title = "load is {value}"
     let finding = find("payroll");
     let context = sentinel::render::Context {
         grafana_url: None,
-        garimpo_url: config.policy().garimpo_url(),
+        console_url: config.policy().console_url(),
         evidence: sentinel::config::EvidencePolicy::Raw,
         audience: sentinel::render::Audience::PublicUnclaimed,
         now: now(),

@@ -10,6 +10,7 @@ import "google/protobuf/timestamp.proto";
 service LoopsService {
   rpc ListInbox(ListInboxRequest) returns (ListInboxResponse);
   rpc CountActNow(CountActNowRequest) returns (CountActNowResponse);
+  rpc GetInboxSummary(GetInboxSummaryRequest) returns (GetInboxSummaryResponse);
   rpc SetInboxGrade(SetInboxGradeRequest) returns (SetInboxGradeResponse);
   rpc GetInboxItem(GetInboxItemRequest) returns (GetInboxItemResponse);
   rpc StartInboxItem(StartInboxItemRequest) returns (StartInboxItemResponse);
@@ -461,6 +462,7 @@ message InboxGroup {
   repeated uint32 new_by_day = 6;
   uint32 rows_total = 7;
   repeated InboxRow rows = 8;
+  uint32 held = 9;
 }
 
 message ListInboxRequest {
@@ -516,6 +518,27 @@ message CountActNowRequest {}
 message CountActNowResponse {
   uint32 problems = 1;
   bool is_partial = 2;
+}
+
+message GetInboxSummaryRequest {}
+
+message InboxKindCounts {
+  uint32 findings = 1;
+  uint32 insights = 2;
+  uint32 suggestions = 3;
+}
+
+message GetInboxSummaryResponse {
+  uint32 act_now = 1;
+  uint32 needs_you = 2;
+  uint32 in_flight = 3;
+  uint32 snoozed = 4;
+  uint32 done = 5;
+  InboxKindCounts pending_by_kind = 6;
+  bool is_partial = 7;
+  repeated InboxKind missing = 8;
+  bool is_cut = 9;
+  bool sentinel_paused = 10;
 }
 
 message SetInboxGradeRequest {

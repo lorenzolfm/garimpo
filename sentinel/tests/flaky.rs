@@ -234,7 +234,7 @@ fn a_flake_becomes_one_finding_for_each_test_in_its_repository() {
     .expect("a valid config");
     let context = sentinel::render::Context {
         grafana_url: None,
-        garimpo_url: None,
+        console_url: None,
         evidence: sentinel::config::EvidencePolicy::Templates,
         audience: sentinel::render::Audience::Private,
         now: START,

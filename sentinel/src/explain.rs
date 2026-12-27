@@ -166,9 +166,9 @@ impl McpContext {
 
     fn sources(
         &self,
-        garimpo_url: Option<&crate::config::GarimpoUrl>,
+        console_url: Option<&crate::config::ConsoleUrl>,
     ) -> Vec<crate::solution::Source> {
-        let run_url = |id: &str| garimpo_url.map(|url| format!("{}/runs/{id}", url.as_str()));
+        let run_url = |id: &str| console_url.map(|url| url.run(id));
         let runs = self.runs.iter().enumerate().map(|(index, run)| {
             let failed: Vec<String> = run
                 .jobs
@@ -329,7 +329,7 @@ pub struct EvidencePacket {
     runbook: Option<String>,
     evidence: PacketEvidence,
     grafana_links: Vec<String>,
-    garimpo_url: Option<String>,
+    console_url: Option<String>,
     mcp: McpContext,
 }
 
@@ -341,11 +341,11 @@ impl EvidencePacket {
         context: crate::render::Context<'_>,
         mcp: &McpContext,
     ) -> Self {
-        let crate::render::Context { grafana_url, garimpo_url, now, .. } = context;
+        let crate::render::Context { grafana_url, console_url, now, .. } = context;
         let grafana_url = grafana_url.filter(|_| !finding.evidence().is_from_project_probe());
         let mcp = mcp.clone().bounded();
         let mut evidence_to_cite = crate::solution::sources(finding, context);
-        evidence_to_cite.extend(mcp.sources(garimpo_url));
+        evidence_to_cite.extend(mcp.sources(console_url));
         let from = now - time::Duration::HOUR * 6;
         let mut grafana_links = Vec::new();
         let evidence = match finding.evidence() {
@@ -462,7 +462,7 @@ impl EvidencePacket {
                 .map(|text| crate::finding::bounded_text(text, crate::config::RUNBOOK_MAX_CHARS)),
             evidence,
             grafana_links,
-            garimpo_url: garimpo_url.map(|url| url.as_str().to_owned()),
+            console_url: console_url.map(|url| url.as_str().to_owned()),
             mcp,
         }
     }
@@ -555,21 +555,21 @@ pub struct AllowedHosts {
 impl AllowedHosts {
     #[must_use]
     pub fn from_policy(policy: &crate::config::Policy) -> Self {
-        Self::new(policy.grafana_url(), policy.garimpo_url())
+        Self::new(policy.grafana_url(), policy.console_url())
     }
 
     #[must_use]
     pub fn new(
         grafana_url: Option<&crate::config::GrafanaUrl>,
-        garimpo_url: Option<&crate::config::GarimpoUrl>,
+        console_url: Option<&crate::config::ConsoleUrl>,
     ) -> Self {
         let mut hosts =
             vec![AllowedHost { scheme: UrlScheme::Https, authority: GITHUB_HOST.to_owned() }];
         if let Some(grafana) = grafana_url {
             push_normalized_host(&mut hosts, grafana.as_str());
         }
-        if let Some(garimpo) = garimpo_url {
-            push_normalized_host(&mut hosts, garimpo.as_str());
+        if let Some(console) = console_url {
+            push_normalized_host(&mut hosts, console.as_str());
         }
         assert!(hosts.iter().any(|host| host.authority == GITHUB_HOST));
         Self { hosts }

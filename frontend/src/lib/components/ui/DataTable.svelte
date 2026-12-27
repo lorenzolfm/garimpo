@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { horizontalScrollFades, NO_SCROLL_FADES, type ScrollFades } from "$lib/scroll-fades";
   import SurfaceCard from "./SurfaceCard.svelte";
 
   export type DataTableAlign = "left" | "right";
@@ -28,6 +29,7 @@
     columns: DataTableColumns;
     density?: DataTableDensity;
     variant?: DataTableVariant;
+    stickyLastColumn?: boolean;
     class?: string;
     header?: Snippet;
     children: Snippet;
@@ -41,10 +43,42 @@
     columns,
     density = "default",
     variant = "card",
+    stickyLastColumn = false,
     class: className = "",
     header,
     children,
   }: Props = $props();
+
+  let scrollEl: HTMLDivElement | undefined = $state();
+  let fades = $state<ScrollFades>(NO_SCROLL_FADES);
+
+  function syncScrollFades() {
+    if (!scrollEl) {
+      fades = NO_SCROLL_FADES;
+      return;
+    }
+    fades = horizontalScrollFades(scrollEl);
+  }
+
+  $effect(() => {
+    const container = scrollEl;
+    if (!container) {
+      fades = NO_SCROLL_FADES;
+      return;
+    }
+    syncScrollFades();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      syncScrollFades();
+    });
+    observer.observe(container);
+    if (container.firstElementChild) {
+      observer.observe(container.firstElementChild);
+    }
+    return () => observer.disconnect();
+  });
 
   const densityStyles: Record<DataTableDensity, DataTableDensityStyle> = {
     default: {
@@ -142,33 +176,58 @@
   {#if header}
     {@render header()}
   {/if}
-  <div class="overflow-x-auto">
-    <table class="w-full border-collapse text-left text-sm">
-      <caption
-        class={captionVisible
-          ? "border-b border-border-subtle bg-surface-header/50 px-4 py-2.5 text-left text-xs " +
-            "font-medium text-fg-secondary"
-          : "sr-only"}
-      >
-        {caption}
-      </caption>
-      <thead class={resolved.style.thead}>
-        <tr>
-          {#each columns as column}
-            <th
-              scope="col"
-              title={column.title}
-              class={[resolved.style.headerCell, resolveAlignClass(column.align), column.class]}
-            >
-              {column.label}
-            </th>
-          {/each}
-        </tr>
-      </thead>
-      <tbody class={resolved.style.tbody}>
-        {@render children()}
-      </tbody>
-    </table>
+  <div
+    class="data-table-frame relative"
+    data-sticky-last-column={stickyLastColumn ? "true" : undefined}
+    data-scroll-start={fades.showStartFade ? "true" : undefined}
+    data-scroll-end={fades.showEndFade ? "true" : undefined}
+  >
+    <div
+      aria-hidden="true"
+      class={[
+        "pointer-events-none absolute inset-y-0 left-0 z-20 w-6",
+        "bg-gradient-to-r from-surface to-transparent transition-opacity duration-150",
+        fades.showStartFade ? "opacity-100" : "opacity-0",
+      ]}
+    ></div>
+    {#if !stickyLastColumn}
+      <div
+        aria-hidden="true"
+        class={[
+          "pointer-events-none absolute inset-y-0 right-0 z-20 w-6",
+          "bg-gradient-to-l from-surface to-transparent transition-opacity duration-150",
+          fades.showEndFade ? "opacity-100" : "opacity-0",
+        ]}
+      ></div>
+    {/if}
+    <div bind:this={scrollEl} onscroll={syncScrollFades} class="overflow-x-auto">
+      <table class="w-full border-collapse text-left text-sm">
+        <caption
+          class={captionVisible
+            ? "border-b border-border-subtle bg-surface-header/50 px-4 py-2.5 text-left text-xs " +
+              "font-medium text-fg-secondary"
+            : "sr-only"}
+        >
+          {caption}
+        </caption>
+        <thead class={resolved.style.thead}>
+          <tr>
+            {#each columns as column}
+              <th
+                scope="col"
+                title={column.title}
+                class={[resolved.style.headerCell, resolveAlignClass(column.align), column.class]}
+              >
+                {column.label}
+              </th>
+            {/each}
+          </tr>
+        </thead>
+        <tbody class={resolved.style.tbody}>
+          {@render children()}
+        </tbody>
+      </table>
+    </div>
   </div>
 {/snippet}
 
@@ -181,3 +240,37 @@
     {@render tableContent()}
   </SurfaceCard>
 {/if}
+
+<style>
+  .data-table-frame[data-sticky-last-column="true"] thead th:last-child,
+  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr > td:last-child) {
+    position: sticky;
+    right: 0;
+    border-left: 1px solid var(--color-border-subtle);
+  }
+
+  .data-table-frame[data-sticky-last-column="true"] thead th:last-child {
+    z-index: 15;
+    background-color: var(--color-surface-header);
+  }
+
+  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr > td:last-child) {
+    z-index: 10;
+    background-color: var(--color-surface);
+  }
+
+  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr:hover > td:last-child) {
+    background-color: color-mix(in srgb, var(--color-surface) 95%, var(--color-fg-primary));
+  }
+
+  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr > td:last-child:focus-within) {
+    z-index: 20;
+  }
+
+  .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"] thead th:last-child,
+  .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"]
+    tbody
+    :global(tr > td:last-child) {
+    box-shadow: -8px 0 14px -8px light-dark(rgb(9 10 13 / 0.24), rgb(0 0 0 / 0.75));
+  }
+</style>
