@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
+
+const EXTRACTED_BUTTONS_MAX = 64;
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -10,8 +10,8 @@ let vite;
 let render;
 /** @type {import("svelte").Component<any>} */
 let FixPlan;
-
-const fixPlanPath = resolve(import.meta.dirname, "../src/lib/components/inbox/FixPlan.svelte");
+/** @type {typeof import("../src/lib/fix-check")} */
+let fixCheck;
 
 /** @type {import("../src/lib/fix-check").PlanView} */
 const basePlan = {
@@ -65,6 +65,17 @@ const baseEdit = {
   ],
 };
 
+/** @param {string} html */
+function extractButtons(html) {
+  assert.ok(html.length > 0, "expected non-empty HTML when extracting buttons");
+  const buttons = [...html.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map((match) => match[0]);
+  assert.ok(
+    buttons.length <= EXTRACTED_BUTTONS_MAX,
+    `extracted button count ${buttons.length} exceeded ${EXTRACTED_BUTTONS_MAX}`,
+  );
+  return buttons;
+}
+
 before(async () => {
   vite = await createServer({
     logLevel: "error",
@@ -73,6 +84,9 @@ before(async () => {
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   FixPlan = (await vite.ssrLoadModule("/src/lib/components/inbox/FixPlan.svelte")).default;
+  fixCheck = /** @type {typeof import("../src/lib/fix-check")} */ (
+    await vite.ssrLoadModule("/src/lib/fix-check.ts")
+  );
 });
 
 after(async () => {
@@ -97,17 +111,29 @@ describe("FixPlan", () => {
     const { body } = render(FixPlan, {
       props: { plan: basePlan, edit: baseEdit, onedit: () => {} },
     });
-    const [toggle] = body.match(/<button\b[^>]*>[\s\S]*?Edit the checks[\s\S]*?<\/button>/) ?? [];
-    assert.ok(toggle, "expected Edit the checks button");
-    assert.match(toggle, /\baria-expanded="false"/);
-    assert.doesNotMatch(toggle, /\baria-pressed=/);
+    const matches = extractButtons(body).filter((button) => /Edit the checks/.test(button));
+    assert.equal(matches.length, 1, "expected exactly one Edit the checks button");
+    assert.match(matches[0], /\baria-expanded="false"/);
+    assert.doesNotMatch(matches[0], /\baria-pressed=/);
   });
 
-  it("marks the missing-problem warning with role='alert' when no problem check remains", () => {
-    const withProblem = render(FixPlan, {
+  it("marks missing-problem warning with role='alert' only when no problem check remains", () => {
+    const withKeptProblem = render(FixPlan, {
       props: { plan: basePlan, edit: baseEdit, onedit: () => {} },
     });
-    assert.doesNotMatch(withProblem.body, /Keep at least one check/);
+    assert.doesNotMatch(withKeptProblem.body, /Keep at least one check/);
+
+    const withAddedProblemOnly = render(FixPlan, {
+      props: {
+        plan: basePlan,
+        edit: {
+          ...baseEdit,
+          kept: [{ position: 1, comparison: "below", threshold: 10 }],
+        },
+        onedit: () => {},
+      },
+    });
+    assert.doesNotMatch(withAddedProblemOnly.body, /Keep at least one check/);
 
     const withoutProblem = render(FixPlan, {
       props: {
@@ -127,23 +153,146 @@ describe("FixPlan", () => {
     assert.match(withoutProblem.body, warningPattern);
   });
 
-  it("restores focus via await tick() after add() and drop()", () => {
-    const source = readFileSync(fixPlanPath, "utf8");
-    assert.match(source, /import \{ tick \} from "svelte";/);
-    assert.match(source, /bind:element=\{editToggleButton\}/);
-    assert.match(source, /bind:element=\{draftNameInput\}/);
-    assert.match(source, /bind:element=\{removeButtons\[at\]\}/);
-    const addFocusPattern = new RegExp(
-      "async function add\\(\\) \\{[\\s\\S]*?await tick\\(\\);[\\s\\S]*?" +
-        "draftNameInput\\.focus\\(\\);[\\s\\S]*?editToggleButton\\?\\.focus\\(\\);[\\s\\S]*?\\}",
+  it("validates custom check additions and removals without mutating the source edit", () => {
+    /** @type {import("../src/lib/fix-check").ProposalView} */
+    const validDraft = {
+      title: "  Error spike  ",
+      source: "metrics",
+      query: "rate(http_errors[5m])",
+      comparison: "above",
+      threshold: 2,
+    };
+
+    const added = fixCheck.addCustomCheck(baseEdit, validDraft, basePlan.checksMax);
+    assert.ok(added !== null);
+    assert.equal(added.added.length, 2);
+    assert.equal(added.added[1].title, "Error spike");
+    assert.equal(baseEdit.added.length, 1);
+
+    assert.equal(
+      fixCheck.addCustomCheck(baseEdit, { ...validDraft, title: "   " }, basePlan.checksMax),
+      null,
     );
-    const dropFocusPattern = new RegExp(
-      "async function drop\\(at: number\\) \\{[\\s\\S]*?await tick\\(\\);[\\s\\S]*?" +
-        "Math\\.min\\(at, remaining - 1\\)[\\s\\S]*?" +
-        "\\(nextRemove \\?\\? draftNameInput \\?\\? editToggleButton\\)\\?\\.focus\\(\\);" +
-        "[\\s\\S]*?\\}",
+    assert.equal(
+      fixCheck.addCustomCheck(baseEdit, { ...validDraft, query: "   " }, basePlan.checksMax),
+      null,
     );
-    assert.match(source, addFocusPattern);
-    assert.match(source, dropFocusPattern);
+    assert.equal(fixCheck.addCustomCheck(added, validDraft, basePlan.checksMax), null);
+
+    const droppedFirst = fixCheck.dropCustomCheck(added, 0);
+    assert.ok(droppedFirst !== null);
+    assert.deepEqual(
+      droppedFirst.added.map((check) => check.title),
+      ["Error spike"],
+    );
+
+    const droppedLast = fixCheck.dropCustomCheck(added, 1);
+    assert.ok(droppedLast !== null);
+    assert.deepEqual(
+      droppedLast.added.map((check) => check.title),
+      ["Queue lag"],
+    );
+
+    assert.equal(fixCheck.dropCustomCheck(baseEdit, -1), null);
+    assert.equal(fixCheck.dropCustomCheck(baseEdit, 1), null);
+
+    assert.throws(() => fixCheck.addCustomCheck(baseEdit, validDraft, -1), /Invariant violation/);
+    assert.throws(() => fixCheck.dropCustomCheck(baseEdit, 0.5), /Invariant violation/);
+  });
+
+  it("resolves focus targets after adding and dropping custom checks", () => {
+    assert.deepEqual(fixCheck.focusTargetAfterAdd({ isEditing: true, count: 3, checksMax: 4 }), {
+      kind: "draft-name",
+    });
+    assert.deepEqual(fixCheck.focusTargetAfterAdd({ isEditing: true, count: 4, checksMax: 4 }), {
+      kind: "edit-toggle",
+    });
+    assert.deepEqual(fixCheck.focusTargetAfterAdd({ isEditing: false, count: 3, checksMax: 4 }), {
+      kind: "none",
+    });
+
+    assert.deepEqual(
+      fixCheck.focusTargetAfterDrop({
+        isEditing: true,
+        removedIndex: 0,
+        remainingAddedCount: 2,
+        count: 3,
+        checksMax: 4,
+      }),
+      { kind: "remove", index: 0 },
+    );
+    assert.deepEqual(
+      fixCheck.focusTargetAfterDrop({
+        isEditing: true,
+        removedIndex: 1,
+        remainingAddedCount: 2,
+        count: 3,
+        checksMax: 4,
+      }),
+      { kind: "remove", index: 1 },
+    );
+    assert.deepEqual(
+      fixCheck.focusTargetAfterDrop({
+        isEditing: true,
+        removedIndex: 2,
+        remainingAddedCount: 2,
+        count: 3,
+        checksMax: 4,
+      }),
+      { kind: "remove", index: 1 },
+    );
+    assert.deepEqual(
+      fixCheck.focusTargetAfterDrop({
+        isEditing: true,
+        removedIndex: 0,
+        remainingAddedCount: 0,
+        count: 3,
+        checksMax: 4,
+      }),
+      { kind: "draft-name" },
+    );
+    assert.deepEqual(
+      fixCheck.focusTargetAfterDrop({
+        isEditing: true,
+        removedIndex: 0,
+        remainingAddedCount: 0,
+        count: 4,
+        checksMax: 4,
+      }),
+      { kind: "edit-toggle" },
+    );
+    assert.deepEqual(
+      fixCheck.focusTargetAfterDrop({
+        isEditing: false,
+        removedIndex: 0,
+        remainingAddedCount: 1,
+        count: 2,
+        checksMax: 4,
+      }),
+      { kind: "none" },
+    );
+
+    assert.throws(
+      () =>
+        fixCheck.focusTargetAfterDrop({
+          isEditing: true,
+          removedIndex: -1,
+          remainingAddedCount: 0,
+          count: 1,
+          checksMax: 4,
+        }),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        fixCheck.focusTargetAfterDrop({
+          isEditing: true,
+          removedIndex: 0,
+          remainingAddedCount: 3,
+          count: 2,
+          checksMax: 4,
+        }),
+      /Invariant violation/,
+    );
   });
 });

@@ -6,13 +6,20 @@
     CHECK_SOURCES,
     CHECK_TITLE_MAX_LENGTH,
     COMPARISONS,
+    addCustomCheck,
+    canAddCustomCheck,
+    dropCustomCheck,
     durationText,
+    focusTargetAfterAdd,
+    focusTargetAfterDrop,
     limitText,
     roleText,
     type PlanEdit,
+    type PlanFocusTarget,
     type PlanView,
     type ProposalView,
   } from "$lib/fix-check";
+  import { assertNever } from "$lib/invariant";
   import { formatPoint } from "$lib/loops";
   import NumberField from "./NumberField.svelte";
 
@@ -44,9 +51,33 @@
     edit.added.length > 0 ||
       edit.kept.some(({ position }) => plan.checks[position]?.role === "problem"),
   );
-  const canAdd = $derived(
-    draft.title.trim() !== "" && draft.query.trim() !== "" && count < plan.checksMax,
-  );
+  const canAdd = $derived(canAddCustomCheck(draft, count, plan.checksMax));
+
+  function connectedElement<T extends HTMLElement>(element: T | null | undefined): T | undefined {
+    return element != null && element.isConnected ? element : undefined;
+  }
+
+  function applyFocusTarget(target: PlanFocusTarget) {
+    switch (target.kind) {
+      case "none":
+        return;
+      case "remove":
+        (
+          connectedElement(removeButtons[target.index]) ??
+          connectedElement(draftNameInput) ??
+          connectedElement(editToggleButton)
+        )?.focus();
+        return;
+      case "draft-name":
+        (connectedElement(draftNameInput) ?? connectedElement(editToggleButton))?.focus();
+        return;
+      case "edit-toggle":
+        connectedElement(editToggleButton)?.focus();
+        return;
+      default:
+        assertNever(target, "PlanFocusTarget");
+    }
+  }
 
   function change(position: number, next: Partial<PlanEdit["kept"][number]>) {
     onedit({
@@ -64,22 +95,38 @@
   }
 
   async function add() {
-    onedit({ ...edit, added: [...edit.added, { ...draft, title: draft.title.trim() }] });
+    if (!isEditing) {
+      return;
+    }
+    const next = addCustomCheck(edit, draft, plan.checksMax);
+    if (next === null) {
+      return;
+    }
+    onedit(next);
     draft = { ...blank };
     await tick();
-    if (count < plan.checksMax && draftNameInput) {
-      draftNameInput.focus();
-    } else {
-      editToggleButton?.focus();
-    }
+    applyFocusTarget(focusTargetAfterAdd({ isEditing, count, checksMax: plan.checksMax }));
   }
 
-  async function drop(at: number) {
-    onedit({ ...edit, added: edit.added.filter((_, index) => index !== at) });
+  async function drop(removedIndex: number) {
+    if (!isEditing) {
+      return;
+    }
+    const next = dropCustomCheck(edit, removedIndex);
+    if (next === null) {
+      return;
+    }
+    onedit(next);
     await tick();
-    const remaining = edit.added.length;
-    const nextRemove = remaining > 0 ? removeButtons[Math.min(at, remaining - 1)] : undefined;
-    (nextRemove ?? draftNameInput ?? editToggleButton)?.focus();
+    applyFocusTarget(
+      focusTargetAfterDrop({
+        isEditing,
+        removedIndex,
+        remainingAddedCount: edit.added.length,
+        count,
+        checksMax: plan.checksMax,
+      }),
+    );
   }
 </script>
 
