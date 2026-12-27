@@ -300,7 +300,21 @@ fn slot_run_and_target_state_transitions() {
         scheduler::TargetState::Running.transition(scheduler::TargetState::Preempted),
         Ok(scheduler::TargetState::Preempted)
     );
-    assert!(scheduler::TargetState::Crashed.transition(scheduler::TargetState::Running).is_err());
+    for remaining in [scheduler::TargetState::Pending, scheduler::TargetState::Running] {
+        assert!(remaining.is_remaining());
+        assert!(!remaining.is_terminal());
+    }
+    for terminal in [
+        scheduler::TargetState::Completed,
+        scheduler::TargetState::Crashed,
+        scheduler::TargetState::Preempted,
+        scheduler::TargetState::Skipped,
+        scheduler::TargetState::Failed,
+    ] {
+        assert!(terminal.is_terminal());
+        assert!(!terminal.is_remaining());
+        assert!(terminal.transition(scheduler::TargetState::Running).is_err());
+    }
 }
 
 #[test]
