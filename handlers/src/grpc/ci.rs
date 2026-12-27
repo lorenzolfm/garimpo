@@ -2837,6 +2837,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag => Err(
                     tonic::Status::invalid_argument("reported jobs form an invalid or cyclic DAG"),
                 ),
+                database::queries::ci_runs::ReportEvalJobsOutcome::DifferentJobs(difference) => {
+                    Err(tonic::Status::invalid_argument(format!(
+                        "reported jobs differ from those that the run already has: {difference}"
+                    )))
+                },
             }
         }
         .instrument(span)
