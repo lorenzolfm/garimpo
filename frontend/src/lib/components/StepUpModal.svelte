@@ -38,6 +38,7 @@
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
   import { AlertBanner, Button, SelectInput, TextInput } from "$lib/components/ui";
   import { trapDialogTabKey } from "$lib/focus-trap";
+  import { assertInvariant } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import { shortRpcName } from "$lib/permissions";
   import {
@@ -86,17 +87,24 @@
   const secondFactorCodeId = `${uid}-2fa-code`;
   const stepUpGroupId = `${uid}-step-up-method`;
 
+  interface StepUpModalError {
+    readonly message: string;
+    readonly requiredPermission: string | null;
+    readonly sequence: number;
+  }
+
   let webauthnSupport = $state<WebAuthnSupport>("checking");
   let chosenMethod = $state<StepUpMethod | null>(null);
   let password = $state("");
   let selectedSecondFactor = $state<"totp" | "recovery">("totp");
   let secondFactorCode = $state("");
   let submitting = $state(false);
-  let errorMessage = $state<string | null>(null);
-  let requiredPermission = $state<string | null>(null);
+  let submitError = $state<StepUpModalError | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
+  let errorBannerEl = $state<HTMLDivElement | null>(null);
   let wasOpen = false;
   let previouslyFocused: HTMLElement | null = null;
+  let errorSequence = 0;
 
   const resolution = $derived(
     resolveStepUp(webauthnSupport, passkeyEnrollment, totpEnabled, chosenMethod ?? initialMethod),
@@ -110,6 +118,19 @@
     secondFactorCode = "";
   }
 
+  function reportSubmitError(message: string, permission: string | null = null) {
+    const trimmed = message.trim();
+    assertInvariant(trimmed.length > 0, "step-up error message must be non-empty");
+    const normalizedPermission = permission?.trim() || null;
+    errorSequence += 1;
+    assertInvariant(errorSequence > 0, "step-up error sequence must stay positive");
+    submitError = {
+      message: trimmed,
+      requiredPermission: normalizedPermission,
+      sequence: errorSequence,
+    };
+  }
+
   onMount(() => {
     webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
@@ -118,8 +139,7 @@
     if (open && !wasOpen) {
       clearSecrets();
       selectedSecondFactor = "totp";
-      errorMessage = null;
-      requiredPermission = null;
+      submitError = null;
       submitting = false;
       chosenMethod = null;
       if (typeof document !== "undefined") {
@@ -132,8 +152,7 @@
     } else if (!open && wasOpen) {
       clearSecrets();
       selectedSecondFactor = "totp";
-      errorMessage = null;
-      requiredPermission = null;
+      submitError = null;
       chosenMethod = null;
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus();
@@ -141,6 +160,13 @@
       previouslyFocused = null;
     }
     wasOpen = open;
+  });
+
+  $effect(() => {
+    if (open && submitError !== null) {
+      void submitError.sequence;
+      errorBannerEl?.scrollIntoView?.({ block: "nearest" });
+    }
   });
 
   function handleKeydown(event: KeyboardEvent) {
@@ -163,8 +189,7 @@
     if (nextMethod === "passkey") {
       clearSecrets();
     }
-    errorMessage = null;
-    requiredPermission = null;
+    submitError = null;
   }
 
   async function handleSubmit(event: SubmitEvent) {
@@ -177,8 +202,7 @@
       return;
     }
 
-    errorMessage = null;
-    requiredPermission = null;
+    submitError = null;
 
     const activeSecondFactor = secondFactorKind;
     if (active.method === "password") {
@@ -186,14 +210,15 @@
         throw new Error("Invariant violation: password step-up submitted while disabled");
       }
       if (!password) {
-        errorMessage = "Enter your current password to continue.";
+        reportSubmitError("Enter your current password to continue.");
         return;
       }
       if (activeSecondFactor !== "none" && !secondFactorCode.trim()) {
-        errorMessage =
+        reportSubmitError(
           activeSecondFactor === "totp"
             ? "Enter your 6-digit TOTP code to continue."
-            : "Enter a recovery code to continue.";
+            : "Enter a recovery code to continue.",
+        );
         return;
       }
     } else if (!active.passkeyEnabled) {
@@ -231,10 +256,13 @@
       }
     } catch (caught) {
       if (caught instanceof StepUpActionError) {
-        errorMessage = caught.message;
-        requiredPermission = caught.requiredPermission ?? null;
+        reportSubmitError(
+          caught.message.trim() || "Step-up verification failed.",
+          caught.requiredPermission ?? null,
+        );
       } else {
-        errorMessage = caught instanceof Error ? caught.message : String(caught);
+        const rawMessage = caught instanceof Error ? caught.message : String(caught);
+        reportSubmitError(rawMessage.trim() || "Step-up verification failed.");
       }
     } finally {
       submitting = false;
@@ -278,6 +306,7 @@
           {/if}
         </div>
         <Button
+          type="button"
           variant="secondary"
           size="sm"
           class="shrink-0"
@@ -314,24 +343,26 @@
             </dl>
           {/if}
 
-          {#if errorMessage}
-            <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">
-              <p>{errorMessage}</p>
-              {#if requiredPermission}
-                <p class="mt-1.5">
-                  Missing permission:
-                  <span class="font-medium text-fg-primary">
-                    {permissionLabel(requiredPermission)}
-                  </span>
-                  (<code
-                    class="rounded-control border border-status-error-border bg-canvas px-1.5
-                           py-0.5 font-mono text-[11px]"
-                  >
-                    {shortRpcName(requiredPermission)}
-                  </code>)
-                </p>
-              {/if}
-            </AlertBanner>
+          {#if submitError}
+            <div bind:this={errorBannerEl}>
+              <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">
+                <p>{submitError.message}</p>
+                {#if submitError.requiredPermission}
+                  <p class="mt-1.5">
+                    Missing permission:
+                    <span class="font-medium text-fg-primary">
+                      {permissionLabel(submitError.requiredPermission)}
+                    </span>
+                    (<code
+                      class="rounded-control border border-status-error-border bg-canvas px-1.5
+                             py-0.5 font-mono text-[11px]"
+                    >
+                      {shortRpcName(submitError.requiredPermission)}
+                    </code>)
+                  </p>
+                {/if}
+              </AlertBanner>
+            </div>
           {/if}
 
           <StepUpMethodToggle
@@ -398,7 +429,13 @@
           class="flex shrink-0 items-center justify-end gap-2.5 border-t border-border-subtle
                  bg-surface-subtle/60 px-6 py-4"
         >
-          <Button variant="secondary" size="sm" disabled={submitting} onclick={onClose}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={submitting}
+            onclick={onClose}
+          >
             Cancel
           </Button>
           <Button
