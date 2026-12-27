@@ -73,7 +73,7 @@
       href={itemHref(found)}
       aria-label={`${name}: ${found.title}`}
       title={`${name} (${key}): ${found.title}`}
-      class={[arrow, "hover:border-border-strong hover:text-fg-primary"]}
+      class={[arrow, "hover:border-fg-secondary hover:text-fg-primary"]}
     >
       <span aria-hidden="true">{sign}</span>
     </a>

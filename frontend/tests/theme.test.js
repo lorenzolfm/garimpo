@@ -276,6 +276,15 @@ describe("theme", () => {
     let checked = 0;
     for (const { name, content } of await sources()) {
       if (!name.endsWith(".svelte")) continue;
+      const { fragment, instance } = parse(content, { modern: true });
+      /** @type {Map<string, string>} */
+      const constants = new Map();
+      for (const { type, declarations } of /** @type {any[]} */ (instance?.content.body ?? [])) {
+        if (type !== "VariableDeclaration") continue;
+        for (const { id, start, end } of declarations) {
+          if (id.type === "Identifier") constants.set(id.name, content.slice(start, end));
+        }
+      }
       /** @param {any} node */
       const visit = (node) => {
         if (node === null || typeof node !== "object") return;
@@ -284,8 +293,12 @@ describe("theme", () => {
           for (const attribute of node.attributes) {
             if (attribute.type !== "Attribute" || attribute.name !== "class") continue;
             checked += 1;
-            const classes = content.slice(attribute.start, attribute.end);
-            if (/(?<![\w:-])border-border-(?:default|strong)(?![\w-])/.test(classes)) {
+            const written = content.slice(attribute.start, attribute.end);
+            const named = written.match(/\w+/g)?.map((word) => constants.get(word) ?? "") ?? [];
+            const classes = [written, ...named].join(" ");
+            const dividesOnly = /(?<![\w-])border-[trblxy](?![\w-])/.test(classes);
+            const isFaint = /(?<![\w-])border-border-(?:subtle|default|strong)(?![\w-])/;
+            if (!dividesOnly && isFaint.test(classes)) {
               const line = content.slice(0, attribute.start).split("\n").length;
               problems.push(`${name}:${line}: <${node.name}> needs border-border-control`);
             }
@@ -293,10 +306,21 @@ describe("theme", () => {
         }
         for (const [key, child] of Object.entries(node)) if (key !== "loc") visit(child);
       };
-      visit(parse(content, { modern: true }).fragment);
+      visit(fragment);
     }
     assert.ok(checked > 200, `only ${checked} controls with classes`);
     assert.deepEqual(problems, []);
+  });
+
+  it("names only colors that app.css has", async () => {
+    const names = (await sources()).flatMap(({ name, content }) =>
+      [...content.matchAll(/var\((--color-[\w-]+)/g)].map(([, token]) => ({ name, token })),
+    );
+    assert.ok(names.length > 20, `only ${names.length} colors by name`);
+    assert.deepEqual(
+      names.filter(({ token }) => !tokens.has(token)),
+      [],
+    );
   });
 
   it("keeps yellow for the primary button and the logo", async () => {

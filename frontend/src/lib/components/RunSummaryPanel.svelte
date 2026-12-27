@@ -269,8 +269,8 @@
                     "text-[11px] font-medium tabular-nums",
                   effectiveStyleFilter === filter
                     ? "border-fg-primary bg-surface-elevated text-fg-primary"
-                    : "border-border-subtle bg-canvas/70 text-fg-secondary " +
-                      "hover:border-border-default hover:text-fg-primary",
+                    : "border-border-control bg-canvas/70 text-fg-secondary " +
+                      "hover:border-fg-secondary hover:text-fg-primary",
                 ]}
               >
                 {STYLE_FILTER_LABELS[filter]} ({filter === "all"

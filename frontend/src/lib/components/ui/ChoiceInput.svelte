@@ -38,8 +38,8 @@
             ? tone === "info"
               ? "border-status-info-border bg-status-info-bg"
               : "border-fg-primary bg-surface-elevated"
-            : "border-border-subtle bg-canvas " +
-              (disabled ? "" : "hover:border-border-default hover:bg-surface-subtle"),
+            : "border-border-control bg-canvas " +
+              (disabled ? "" : "hover:border-fg-secondary hover:bg-surface-subtle"),
         ]
       : [
           "inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-control",

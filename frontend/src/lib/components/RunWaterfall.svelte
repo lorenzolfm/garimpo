@@ -281,7 +281,7 @@
               ? "border-fg-primary bg-surface-elevated ring-1 ring-fg-primary"
               : isCritical
                 ? "border-fg-secondary bg-surface hover:bg-surface-elevated"
-                : "border-border-subtle bg-surface/60 hover:border-border-default " +
+                : "border-border-control bg-surface/60 hover:border-fg-secondary " +
                   "hover:bg-surface-elevated",
           ]
         : [selected && "ring-1 ring-fg-primary", isCritical && "border-fg-secondary"]}
@@ -400,7 +400,7 @@
                     "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
                     groupCritical
                       ? "border-fg-secondary bg-surface hover:bg-surface-elevated"
-                      : "border-border-subtle bg-surface/60 hover:border-border-default " +
+                      : "border-border-control bg-surface/60 hover:border-fg-secondary " +
                         "hover:bg-surface-elevated",
                   ]
                 : [groupCritical && "border-fg-secondary"]}
