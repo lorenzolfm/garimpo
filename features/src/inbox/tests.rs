@@ -1227,7 +1227,10 @@ mod database_tests {
         let candidates = crate::inbox::load_act_now(&pool).await.unwrap();
         assert_eq!(candidates.items.len(), 6, "active-candidate load skips finished bulk pages");
 
-        client.batch_execute("SELECT pg_stat_reset();").await.unwrap();
+        for skipped_table in ["projects", "issue_pull_requests", "loops"] {
+            let sql = format!("ALTER TABLE {skipped_table} RENAME TO {skipped_table}_gone");
+            client.batch_execute(&sql).await.unwrap();
+        }
         let act_now_before = count_selects();
         let actual = crate::inbox::count_act_now(&pool).await.unwrap();
         let act_now_queries = count_selects() - act_now_before;
@@ -1237,20 +1240,6 @@ mod database_tests {
             act_now_queries < full_queries,
             "expected fewer SQL queries ({act_now_queries} < {full_queries})",
         );
-
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        client.batch_execute("SELECT pg_stat_clear_snapshot();").await.unwrap();
-        for skipped_table in ["projects", "issue_pull_requests", "loops"] {
-            let scans: i64 = client
-            .query_one(
-                "SELECT (seq_scan + idx_scan)::bigint FROM pg_stat_user_tables WHERE relname = $1",
-                &[&skipped_table],
-            )
-            .await
-            .unwrap()
-            .get(0);
-            assert_eq!(scans, 0, "count_act_now must not scan {skipped_table}");
-        }
     }
 
     #[tokio::test]
