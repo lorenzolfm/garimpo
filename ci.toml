@@ -30,6 +30,7 @@ paths = [
   "flake.nix",
   "nix/crate-dirs.nix",
   "nix/files.nix",
+  "nix/side-by-side.nix",
   "rust-toolchain.toml",
 ]
 
