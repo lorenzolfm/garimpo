@@ -530,6 +530,164 @@
 
           gatedClippy = run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings";
 
+          clippyIsolatedWorkersMax = 4;
+
+          clippyIsolated =
+            assert pkgs.lib.assertMsg (
+              builtins.isInt clippyIsolatedWorkersMax && clippyIsolatedWorkersMax >= 1
+            ) "clippyIsolatedWorkersMax must be a positive integer";
+            ''
+              (
+                set -o pipefail
+                build_cores="''${NIX_BUILD_CORES:-}"
+                if [[ ! "$build_cores" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "NIX_BUILD_CORES is not a positive integer: '$build_cores'" >&2
+                  exit 1
+                fi
+
+                crates=(${pkgs.lib.escapeShellArgs isolatedCrates})
+                crate_count="''${#crates[@]}"
+                if [ "$crate_count" -lt 1 ]; then
+                  echo "clippyIsolated has no crates to check" >&2
+                  exit 1
+                fi
+
+                workers_max=${toString clippyIsolatedWorkersMax}
+                worker_count="$build_cores"
+                if [ "$worker_count" -gt "$workers_max" ]; then
+                  worker_count="$workers_max"
+                fi
+                if [ "$worker_count" -gt "$crate_count" ]; then
+                  worker_count="$crate_count"
+                fi
+                worker_jobs=$((build_cores / worker_count))
+
+                if [ "$worker_count" -lt 1 ]; then
+                  echo "worker_count ($worker_count) must be at least 1" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt "$workers_max" ]; then
+                  echo "worker_count ($worker_count) exceeds workers_max ($workers_max)" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt "$crate_count" ]; then
+                  echo "worker_count ($worker_count) exceeds crate_count ($crate_count)" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt "$build_cores" ]; then
+                  echo "worker_count ($worker_count) exceeds build_cores ($build_cores)" >&2
+                  exit 1
+                fi
+                if [ "$worker_jobs" -lt 1 ]; then
+                  echo "worker_jobs ($worker_jobs) must be at least 1" >&2
+                  exit 1
+                fi
+                if [ $((worker_count * worker_jobs)) -gt "$build_cores" ]; then
+                  echo "worker_count * worker_jobs exceeds build_cores ($build_cores)" >&2
+                  exit 1
+                fi
+
+                base_target="''${CARGO_TARGET_DIR:-target}"
+                if [ ! -d "$base_target" ]; then
+                  echo "clippyIsolated base_target '$base_target' is not a directory" >&2
+                  exit 1
+                fi
+                if [ -L "$base_target" ]; then
+                  echo "clippyIsolated base_target '$base_target' must not be a symlink" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt 1 ]; then
+                  if [ -z "''${NIX_BUILD_TOP:-}" ]; then
+                    echo "clippyIsolated requires NIX_BUILD_TOP to be set" >&2
+                    exit 1
+                  fi
+                  if [ ! -d "$NIX_BUILD_TOP" ]; then
+                    echo "clippyIsolated NIX_BUILD_TOP '$NIX_BUILD_TOP' is not a directory" >&2
+                    exit 1
+                  fi
+                fi
+
+                worker_root=""
+
+                ${import ./nix/side-by-side.nix}
+
+                cleanup_clippy_isolated() {
+                  local pid
+                  stop_the_rest
+                  for pid in "''${pids[@]}"; do
+                    wait "$pid" 2>/dev/null || true
+                  done
+                  if [ -n "$worker_root" ]; then
+                    rm -rf -- "$worker_root"
+                  fi
+                }
+                trap cleanup_clippy_isolated EXIT
+
+                if [ "$worker_count" -gt 1 ]; then
+                  worker_root="$(
+                    mktemp --directory --tmpdir="$NIX_BUILD_TOP" clippy-isolated.XXXXXX
+                  )"
+                  for ((worker_index = 1; worker_index < worker_count; worker_index++)); do
+                    target_dir="$worker_root/target-$worker_index"
+                    cp --archive --reflink=auto -- "$base_target" "$target_dir"
+                  done
+                fi
+
+                run_worker() {
+                  if [ "$#" -lt 2 ]; then
+                    echo "run_worker requires a target_dir and at least one crate" >&2
+                    exit 1
+                  fi
+                  local target_dir="$1"
+                  shift
+                  if [ ! -d "$target_dir" ]; then
+                    echo "run_worker target_dir '$target_dir' is not a directory" >&2
+                    exit 1
+                  fi
+                  if [[ ! "''${worker_jobs:-}" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "run_worker worker_jobs is not a positive integer" >&2
+                    exit 1
+                  fi
+                  local crate
+                  clippy_log=""
+                  trap 'if [ -n "''${clippy_log:-}" ]; then rm -f -- "$clippy_log"; fi' EXIT
+                  export CARGO_TARGET_DIR="$target_dir"
+                  export CARGO_BUILD_JOBS="$worker_jobs"
+                  for crate in "$@"; do
+                    ${gatedClippy ''-p "$crate" --lib''}
+                  done
+                }
+
+                dispatched_crate_count=0
+                for ((worker_index = 0; worker_index < worker_count; worker_index++)); do
+                  shard=()
+                  crate_index="$worker_index"
+                  while [ "$crate_index" -lt "$crate_count" ]; do
+                    shard+=("''${crates[crate_index]}")
+                    crate_index=$((crate_index + worker_count))
+                  done
+                  if [ "''${#shard[@]}" -lt 1 ]; then
+                    echo "worker-$worker_index received an empty crate shard" >&2
+                    exit 1
+                  fi
+                  dispatched_crate_count=$((dispatched_crate_count + ''${#shard[@]}))
+                  if [ "$worker_index" -eq 0 ]; then
+                    target_dir="$base_target"
+                  else
+                    target_dir="$worker_root/target-$worker_index"
+                  fi
+                  start "worker-$worker_index" run_worker "$target_dir" "''${shard[@]}"
+                done
+
+                if [ "$dispatched_crate_count" -ne "$crate_count" ]; then
+                  echo "dispatched $dispatched_crate_count crates, expected $crate_count" >&2
+                  exit 1
+                fi
+
+                finish "these clippyIsolated workers failed"
+              )
+            '';
+
           testOnlyQueriesRun = "--package garimpo --lib --bins";
 
           checkedDeps = craneLib.buildDepsOnly (
@@ -549,6 +707,7 @@
             let
               part = pkgs.lib.toLower (pkgs.lib.removePrefix "clippy" name);
               from = if name == "clippyFuzz" then onlyCratesOf "fuzz" else src: { inherit src; };
+              command = if name == "clippyIsolated" then clippyIsolated else run gatedClippy;
             in
             craneLib.cargoClippy (
               common
@@ -559,7 +718,7 @@
                 buildPhase = ''
                   runHook preBuild
                   ${pkgs.lib.optionalString (files.reads.${name} ? tests) seesEveryTest}
-                  ${run gatedClippy}
+                  ${command}
                   runHook postBuild
                 '';
                 doCheck = false;
@@ -1358,6 +1517,7 @@
               clippyRun
               clippyFuzzRun
               clippyGated
+              clippyIsolatedWorkersMax
               isolatedCrates
               testRun
               doctestLimit
