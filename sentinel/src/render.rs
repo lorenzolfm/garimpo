@@ -90,6 +90,7 @@ pub fn issue_with_explanation(
     body.push_str(&details(finding, context, explanation));
     if let Some(runbook) = crate::problem::runbook(finding)
         && context.audience != Audience::PublicUnclaimed
+        && !crate::problem::leads_with_its_runbook(finding)
     {
         body.push_str("\n#### Runbook\n\n");
         body.push_str(&fenced(&context.audience.clean(&runbook), "text"));
@@ -180,32 +181,44 @@ fn details(
 ) -> String {
     let mut out = String::new();
     if context.audience != Audience::PublicUnclaimed {
-        out.push_str(&advice(&crate::problem::of(finding), context.audience));
+        out.push_str(&advice(finding, context.audience));
         out.push_str("\n#### Evidence\n\n");
         out.push_str(&evidence(finding, context));
         if let Some(explanation) = explanation {
-            out.push_str(&context.audience.clean(&triage_section(explanation)));
+            out.push_str(&context.audience.clean(&triage_section(finding, explanation)));
         }
     }
     out.push_str(&links(finding, context));
     out
 }
 
-fn advice(problem: &crate::problem::Problem, audience: Audience) -> String {
+fn advice(finding: &crate::finding::Finding, audience: Audience) -> String {
+    let problem = crate::problem::of(finding);
     let shown = |text: &str| prose(&audience.clean(text));
-    let mut out = format!("\n#### Why it matters\n\n{}\n", shown(&problem.matters));
-    if let Some(cause) = &problem.cause {
-        out.push_str("\n#### Likely cause\n\n");
-        out.push_str(&shown(cause));
-        out.push('\n');
+    let mut out = String::new();
+    for (heading, text) in [("Why it matters", &problem.matters), ("Likely cause", &problem.cause)]
+    {
+        if let Some(text) = text {
+            let part = format!("\n#### {heading}\n\n{}\n", shown(text));
+            out.push_str(&part);
+        }
     }
     out.push_str("\n#### What to do\n\n");
-    if let Some(unknown) = problem.no_recommendation() {
+    let runbook = crate::problem::runbook(finding)
+        .filter(|_| crate::problem::leads_with_its_runbook(finding))
+        .map(|runbook| fenced(&audience.clean(&runbook), "text"));
+    if let Some(runbook) = &runbook {
+        out.push_str("Follow the runbook (recommended):\n\n");
+        out.push_str(runbook);
+        if !problem.fixes.is_empty() {
+            out.push_str("\nOr, if it doesn't help:\n\n");
+        }
+    } else if let Some(unknown) = problem.no_recommendation() {
         out.push_str(&shown(&unknown));
         out.push('\n');
     }
     for (index, fix) in problem.fixes.iter().enumerate() {
-        let recommended = if index == 0 { " (recommended)" } else { "" };
+        let recommended = if index == 0 && runbook.is_none() { " (recommended)" } else { "" };
         let title = shown(&fix.title);
         let summary = shown(&fix.summary);
         let place = index + 1;
@@ -378,13 +391,17 @@ pub fn with_investigation(body: &str, investigation: &Investigation, audience: A
     full
 }
 
-fn triage_section(explanation: &crate::explain::Explanation) -> String {
+fn triage_section(
+    finding: &crate::finding::Finding,
+    explanation: &crate::explain::Explanation,
+) -> String {
+    let found = explanation
+        .facts_about(finding)
+        .map_or_else(String::new, |facts| format!("**What we think is happening**\n\n{facts}\n\n"));
     format!(
-        "\n#### AI triage\n\n\
-         **What we think is happening**\n\n{}\n\n\
+        "\n#### AI triage\n\n{found}\
          **Suspected component**\n\n{}\n\n\
          **Next diagnostic step**\n\n{}\n",
-        explanation.what_is_happening(),
         explanation.suspected_component(),
         explanation.next_diagnostic_step(),
     )

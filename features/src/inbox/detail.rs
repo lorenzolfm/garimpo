@@ -43,6 +43,7 @@ pub struct Offer {
     pub impact: Rating,
     pub scope: Rating,
     pub risk: Rating,
+    pub is_runbook: bool,
     pub draft: crate::loops::brief::Draft,
     pub checks: Vec<sentinel::check::Proposal>,
 }
@@ -52,6 +53,7 @@ pub enum Origin {
     Investigation,
     Model,
     Runbook,
+    Evidence,
     Rules,
     Loop,
 }
@@ -140,7 +142,7 @@ impl Event {
 #[derive(Debug, Clone, PartialEq)]
 struct Found {
     wrong: String,
-    matters: String,
+    matters: Option<String>,
     no_recommendation: Option<String>,
     claims: Vec<sentinel::solution::Claim>,
     sources: Vec<Source>,
@@ -174,7 +176,7 @@ pub struct Detail {
     pub item: crate::inbox::item::Item,
     pub goal: String,
     pub wrong: String,
-    pub matters: String,
+    pub matters: Option<String>,
     pub no_recommendation: Option<String>,
     pub claims: Vec<sentinel::solution::Claim>,
     pub sources: Vec<Source>,

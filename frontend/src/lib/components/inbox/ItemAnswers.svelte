@@ -1,7 +1,7 @@
 <script lang="ts">
   import InlineCode from "$lib/components/InlineCode.svelte";
   import { Button } from "$lib/components/ui";
-  import { headerClaims, solutionToShow, type ItemView } from "$lib/inbox-item";
+  import { headerClaims, runbookOpening, solutionToShow, type ItemView } from "$lib/inbox-item";
 
   interface Props {
     item: ItemView;
@@ -15,6 +15,7 @@
   const claims = $derived(headerClaims(item));
   const solution = $derived(solutionToShow(item));
   const index = $derived(item.solutions.indexOf(solution));
+  const summary = $derived((solution.isRunbook && runbookOpening(item)) || solution.summary);
   const heading = "text-xs font-semibold text-fg-secondary";
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 </script>
@@ -73,9 +74,9 @@
     {:else}
       <dd class="space-y-1 wrap-anywhere">
         <p class="font-medium">{@render jump(solution.title)}</p>
-        {#if solution.summary}
+        {#if summary}
           <p class="line-clamp-4 text-sm text-fg-secondary">
-            <InlineCode text={solution.summary} />
+            <InlineCode text={summary} />
           </p>
         {/if}
       </dd>

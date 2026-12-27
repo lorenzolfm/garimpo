@@ -344,6 +344,28 @@ describe("inbox page", () => {
     assert.match(body, /2 together[^]*?Add a second disk|Add a second disk[^]*?2 together/);
   });
 
+  it("says why programs restarted together under the title of their row", async () => {
+    const members = ["api", "blog", "cart"].map((subject, index) =>
+      member({
+        item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) },
+        title: `${subject} restarted 4 times in the last hour`,
+        subject,
+      }),
+    );
+    const note = "node-1 restarted at 09:12 UTC, just before these programs did.";
+    const title = "3 programs restarted at the same time";
+    inbox.groups = [
+      group("reliability", "Reliability", [
+        row(members, { title, sharesCause: true, isEvent: true, problems: 3, note }),
+      ]),
+    ];
+    const { body } = await visit("/inbox");
+    assert.match(body, /restarted at the same time\s*<\/span>/, "an event has no since");
+    const [found = ""] = body.match(/restarted at the same time\s*<\/span>[^]*?<\/li>/) ?? [];
+    assert.match(found, /<p title="node-1 restarted[^>]*>\s*node-1 restarted at 09:12 UTC, just/);
+    assert.doesNotMatch(found, /Fix:/);
+  });
+
   it("counts a finding and the insight made from it as one problem", async () => {
     const pair = row([
       member({ grade: proto.InboxGrade.CRITICAL, state: proto.InboxState.FILED }),

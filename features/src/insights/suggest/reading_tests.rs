@@ -1,7 +1,7 @@
-const VERBS: [&str; 24] = [
-    "Add", "Check", "Clean", "Compare", "Exclude", "Find", "Fix", "Generate", "Give", "Limit",
-    "Merge", "Pause", "Prepare", "Reject", "Remove", "Reuse", "Run", "Set", "Shorten", "Speed",
-    "Split", "Use", "Look", "Raise",
+const VERBS: [&str; 22] = [
+    "Add", "Clean", "Correct", "Exclude", "Fix", "Generate", "Give", "Limit", "Make", "Merge",
+    "Pause", "Prepare", "Raise", "Reject", "Remove", "Reuse", "Run", "Set", "Shorten", "Speed",
+    "Split", "Use",
 ];
 const UNREADABLE: [&str; 20] = [
     "<num>",
@@ -53,6 +53,8 @@ fn assert_reads_well(
     for option in options {
         let verb = option.title().split(' ').next().unwrap();
         assert!(VERBS.contains(&verb), "{}", option.title());
+        let says_nothing = sentinel::solution::vague::says_nothing(option.title());
+        assert!(!says_nothing, "{} names nothing to change", option.title());
         assert!(!option.title().ends_with('.'), "{}", option.title());
         assert!((2..=3).contains(&sentences(option.tradeoffs())), "{}", option.tradeoffs());
         assert!(option.ratings().is_some(), "{}", option.title());

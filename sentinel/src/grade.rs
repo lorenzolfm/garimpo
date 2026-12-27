@@ -327,7 +327,8 @@ fn serious(course: Course, reason: &str) -> Graded {
 #[must_use]
 pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
     let traits = Traits::of(finding);
-    let matters = || crate::problem::of(finding).matters;
+    let matters =
+        |other: &str| crate::problem::of(finding).matters.unwrap_or_else(|| other.to_owned());
     match finding.kind() {
         crate::finding::ProbeKind::Crash => {
             return Graded::new(Grade::High, "Fuzzing found an input that crashes the code.");
@@ -382,7 +383,8 @@ pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
         }
     }
     if finding.severity() == crate::finding::Severity::Critical {
-        return at_its_worst(course, matters().trim_end_matches('.'));
+        let reason = matters("It was set up as critical");
+        return at_its_worst(course, reason.trim_end_matches('.'));
     }
     if course.came_back {
         return Graded::new(Grade::High, "It came back after its issue was closed as completed.");
@@ -397,6 +399,8 @@ pub fn finding(finding: &crate::finding::Finding, course: Course) -> Graded {
         Some(Symptom::Storage) => serious(course, "A disk is running low"),
         Some(Symptom::PublicSiteDown | Symptom::Down) => serious(course, "Something is down"),
         Some(Symptom::Unhealthy) => serious(course, "Something isn't ready or healthy"),
-        Some(Symptom::Backup) | None => Graded::new(Grade::Medium, matters()),
+        Some(Symptom::Backup) | None => {
+            Graded::new(Grade::Medium, matters("Nothing says that it is urgent."))
+        },
     }
 }
