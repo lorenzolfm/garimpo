@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
+  import { resolveLoginError, resolveLoginPasskeyCard, type PendingLoginAuth } from "$lib/auth-ui";
   import {
     AlertBanner,
     Button,
@@ -24,10 +25,13 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let secondFactorKind = $state<"none" | "totp" | "recovery">("none");
-  let submitting = $state(false);
-  let passkeySupport = $state<WebAuthnSupport>("checking");
-  let passkeyBusy = $state(false);
+  let pendingAuth = $state<PendingLoginAuth>("idle");
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
+  let dismissedForm = $state.raw<ActionData>(null);
   let passkeyError = $state<string | null>(null);
+
+  const loginError = $derived(resolveLoginError(form, dismissedForm, passkeyError));
+  const passkeyCard = $derived(resolveLoginPasskeyCard(webauthnSupport, pendingAuth));
 
   $effect(() => {
     if (form?.secondFactorKind) {
@@ -36,12 +40,16 @@
   });
 
   onMount(() => {
-    passkeySupport = isWebAuthnSupported() ? "supported" : "unsupported";
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function handlePasskeySignIn() {
+    if (webauthnSupport !== "supported" || pendingAuth !== "idle") {
+      return;
+    }
+    dismissedForm = form;
     passkeyError = null;
-    passkeyBusy = true;
+    pendingAuth = "passkey";
     try {
       const beginRes = await fetch("/login/passkey/begin", {
         method: "POST",
@@ -73,9 +81,10 @@
           : "/";
       await goto(redirectTo, { invalidateAll: true });
     } catch (caught) {
-      passkeyError = caught instanceof Error ? caught.message : String(caught);
+      const message = caught instanceof Error ? caught.message : String(caught);
+      passkeyError = message || "Passkey sign-in failed.";
     } finally {
-      passkeyBusy = false;
+      pendingAuth = "idle";
     }
   }
 </script>
@@ -91,23 +100,27 @@
     </code>.
   </PageHeader>
 
-  {#if form?.error}
-    <AlertBanner tone="error">{form.error}</AlertBanner>
-  {/if}
-
-  {#if passkeyError}
-    <AlertBanner tone="error">{passkeyError}</AlertBanner>
+  {#if loginError.kind !== "none"}
+    <AlertBanner tone="error">{loginError.message}</AlertBanner>
   {/if}
 
   <SurfaceCard as="section" padding="md">
     <form
       method="POST"
-      use:enhance={() => {
+      use:enhance={({ cancel }) => {
+        if (pendingAuth !== "idle") {
+          cancel();
+          return;
+        }
+        dismissedForm = form;
         passkeyError = null;
-        submitting = true;
+        pendingAuth = "password";
         return async ({ update }) => {
-          submitting = false;
-          await update();
+          try {
+            await update();
+          } finally {
+            pendingAuth = "idle";
+          }
         };
       }}
       class="space-y-4"
@@ -165,40 +178,28 @@
         {/if}
       </div>
 
-      <Button type="submit" variant="primary" fullWidth disabled={submitting || passkeyBusy}>
-        {submitting ? "Signing in..." : "Sign in"}
+      <Button type="submit" variant="primary" fullWidth disabled={pendingAuth !== "idle"}>
+        {pendingAuth === "password" ? "Signing in..." : "Sign in"}
       </Button>
     </form>
   </SurfaceCard>
 
-  {#if passkeySupport !== "unsupported"}
+  {#if passkeyCard.visible}
     <SurfaceCard as="section" padding="sm">
       <div class="flex flex-wrap items-center justify-between gap-4">
         <div class="space-y-1">
           <SectionHeading title="Passkey" level="h2" />
-          <p class="text-xs text-fg-secondary">
-            {#if passkeySupport === "checking"}
-              Checking browser passkey support...
-            {:else}
-              Authenticate directly with a registered security key.
-            {/if}
-          </p>
+          <p class="text-xs text-fg-secondary">{passkeyCard.description}</p>
         </div>
         <Button
           type="button"
           variant="secondary"
           size="sm"
           onclick={handlePasskeySignIn}
-          disabled={passkeySupport !== "supported" || passkeyBusy || submitting}
+          disabled={passkeyCard.buttonDisabled}
           class="shrink-0"
         >
-          {#if passkeySupport === "checking"}
-            Checking...
-          {:else if passkeyBusy}
-            Waiting...
-          {:else}
-            Sign in with passkey
-          {/if}
+          {passkeyCard.buttonLabel}
         </Button>
       </div>
     </SurfaceCard>

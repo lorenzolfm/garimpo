@@ -12,6 +12,7 @@
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
+  import { resolvePasskeyRemoveState, type RemoveDisclosureOverride } from "$lib/auth-ui";
   import { shortId } from "$lib/format";
   import type { WebAuthnSupport } from "$lib/step-up";
   import {
@@ -46,29 +47,15 @@
   let addError = $state<string | null>(null);
   let addSuccess = $state<string | null>(null);
 
-  type RemoveDisclosureOverride =
-    | { readonly forForm: ActionData; readonly state: "closed" }
-    | { readonly forForm: ActionData; readonly state: "open"; readonly credentialId: string };
-
-  let removeOverride = $state.raw<RemoveDisclosureOverride | null>(null);
-  const activeRemoveId = $derived.by((): string | null => {
-    if (removeOverride !== null && removeOverride.forForm === form) {
-      return removeOverride.state === "open" ? removeOverride.credentialId : null;
-    }
-    if (form?.removed) {
-      return null;
-    }
-    const serverCredentialId = form?.removeCredentialId;
-    return serverCredentialId ? serverCredentialId : null;
-  });
-  const hasInlineRemoveErrorRow = $derived(
-    Boolean(
-      form?.removeError &&
-      form.removeCredentialId &&
-      data.passkeys.ok &&
-      data.passkeys.items.some((passkey) => passkey.credentialId === form.removeCredentialId),
-    ),
+  let removeOverride = $state.raw<RemoveDisclosureOverride<ActionData> | null>(null);
+  const passkeyIds = $derived(
+    data.passkeys.ok
+      ? new Set(data.passkeys.items.map((passkey) => passkey.credentialId))
+      : new Set<string>(),
   );
+  const removeState = $derived(resolvePasskeyRemoveState(form, removeOverride, passkeyIds));
+  const activeRemoveId = $derived(removeState.activeRemoveId);
+  const removeError = $derived(removeState.errorPlacement);
   let removeSecondFactorKind = $derived<"totp" | "recovery">(
     form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
   );
@@ -193,8 +180,8 @@
       <AlertBanner tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
-    {#if form?.removeError && !hasInlineRemoveErrorRow}
-      <AlertBanner tone="error">{form.removeError}</AlertBanner>
+    {#if removeError.kind === "banner"}
+      <AlertBanner tone="error">{removeError.message}</AlertBanner>
     {/if}
 
     {#if !data.passkeys.ok}
@@ -209,6 +196,10 @@
           {#each data.passkeys.items as passkey (passkey.credentialId)}
             {@const isRemoveOpen = activeRemoveId === passkey.credentialId}
             {@const removeFormId = `rm-form-${passkey.credentialId}`}
+            {@const inlineError =
+              removeError.kind === "inline" && removeError.credentialId === passkey.credentialId
+                ? removeError.message
+                : null}
             <li id={`rm-row-${passkey.credentialId}`} class="space-y-3 p-5">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -257,8 +248,8 @@
                 >
                   <input type="hidden" name="credentialId" value={passkey.credentialId} />
 
-                  {#if form?.removeError && form.removeCredentialId === passkey.credentialId}
-                    <AlertBanner tone="error">{form.removeError}</AlertBanner>
+                  {#if inlineError}
+                    <AlertBanner tone="error">{inlineError}</AlertBanner>
                   {/if}
 
                   <FormField
@@ -350,7 +341,7 @@
       <p class="text-sm text-fg-secondary">
         WebAuthn passkeys are not supported in this browser context.
       </p>
-    {:else}
+    {:else if webauthnSupport === "supported"}
       {#if addError}
         <AlertBanner tone="error">{addError}</AlertBanner>
       {/if}
