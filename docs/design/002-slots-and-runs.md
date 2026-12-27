@@ -247,7 +247,10 @@ long builds:
   `ci.toml` `step` jobs.
   - In **fixed-slot mode** (the default, and always used for deploy workers, older workers, or
     workers with unknown/stale headroom), concurrency is `max_concurrency`, reduced by
-    `blocked_ci_slots` during a heavy batch job (minimum `1`).
+    `blocked_ci_slots` during a heavy batch job (minimum `1`). Except on deploy workers, a build also
+    needs its measured cores to be unreserved. If the first in line has to wait for them, no other
+    build passes it
+    ([008-placement.md](008-placement.md#step-8-740--implemented-cores-reserved-on-fixed-slots)).
   - In both modes, the jobs together stay within
     [the memory of the worker's Nix daemon](008-placement.md#step-7-723--implemented-the-memory-of-the-nix-daemon)
     when the worker reports its limit. A job that must wait for that memory holds back the jobs behind

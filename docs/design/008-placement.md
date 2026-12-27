@@ -64,10 +64,12 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 5 | #533 | Mutation runs on the desktop batch lane | **Implemented** |
 | 6 | #609 | Budgets on shared nodes: memory, pressure and a limit per node | **Implemented** |
 | 7 | #723 | The memory of the Nix daemon: no plan exceeds it, on fixed slots too | **Implemented** |
+| 8 | #740 | Cores reserved from measured use on workers with fixed slots | **Implemented** |
 
 After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
-workers with stale or unknown headroom remain on fixed slots.
+workers with stale or unknown headroom remain on fixed slots. Since Step 8 (#740), fixed slots also
+[reserve cores](#step-8-740--implemented-cores-reserved-on-fixed-slots), except on deploy workers.
 
 ---
 
@@ -98,7 +100,8 @@ An older worker that omits `headroom` continues to work; its headroom reads as u
      non-Garimpo builds such as GitHub runner jobs, with `VmRSS` fallback or cgroup v2 when
      `--daemon-cgroup` is set). The daemon container's memory limit is supplied via the
      Kubernetes Downward API (`resourceFieldRef` targeting `nix-daemon`), requiring no host
-     `/sys` or cgroup mounts.
+     `/sys` or cgroup mounts. The worker also reports that pod's CPU limit as its number of cores
+     ([Step 8](#2-how-many-cores-a-worker-has)).
   Reporting against the tightest limit ensures containerized workers such as `homelab-2`
   (Kubernetes pod `resources.limits.memory` for both the worker and the Nix daemon pod) and
   cgroup-limited Nix daemons never report the host node's unreserved total as free.
@@ -380,7 +383,8 @@ Budget leasing activates on the `build` lane only when **all** of the following 
    omit this field and continue using fixed slots unchanged).
 3. The worker's live headroom is **fresh** (`<= 30s` old) and includes both
    `cores_free_millicores` and `memory_available_mib`. If headroom is unknown or stale, leasing
-   falls back to fixed slots (`max_concurrency`, reduced by `blocked_ci_slots`).
+   falls back to fixed slots (`max_concurrency`, reduced by `blocked_ci_slots`), which still can't
+   reserve more cores than the budget has (Step 8).
 
 When a job is leased under budget mode, its resolved `(leased_expected_memory_mib,
 leased_expected_cores_millicores)` is snapshotted on the `jobs` row (and cleared on requeue/rerun).
@@ -601,6 +605,7 @@ lease order, aging, and budget reservations.
   take it within 15 s`.
 - Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
   `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
+  `no able worker has 6.0 cores that no other job has reserved`,
   `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or
   `offered to desktop for up to 15 s`.
 - Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as
@@ -848,8 +853,8 @@ no new job, then gives back one job at a time.
 - **The floor moves the limits:** a hold starts at least 2048 MiB above `budget_memory_floor_mib`, so
   the worker stops on its own before the server's floor does. The heartbeat's answer carries the
   floor.
-- **Only by budget:** with fixed slots the worker ignores these signals, so `--fixed-slots` is still a
-  full way back. The worker learns it from the next heartbeat, within 10 seconds.
+- **Only by budget:** with fixed slots the worker ignores these signals, so `--fixed-slots` still turns
+  all of this off. The worker learns it from the next heartbeat, within 10 seconds.
 - **Unreadable signals count as pressure.** A kernel without PSI can't lease by budget at all: the
   worker reports `supports_budget_leasing = false`.
 
@@ -961,3 +966,79 @@ The attempt runs again like after any [infrastructure failure](../worker.md#auto
 The four large sizes were measured on 2026-12-26: `test`, `server`, `clippy` and `quickstartFlags`. No
 plan leases more than the room, and `test` never starts there. Another test gives `homelab-2` and the
 desktop one run, and `test` goes to the desktop.
+
+---
+
+## Step 8 (#740 — Implemented): Cores Reserved on Fixed Slots
+
+Step 2 reserves CPU and memory for each build, but only on a worker with a budget. A worker with fixed
+slots counted jobs and, since Step 7, the memory of its Nix daemon, but not cores. So four builds that
+each use 6 cores could start on 8 cores. Now such a worker reserves the measured cores of each job too.
+
+### 1. What a Job Reserves
+
+The server writes `jobs.reserved_cores_millicores` when it leases a job, and clears it when the job
+goes back to the queue. The column is set only for jobs that count against the cores of their worker:
+
+| Lane | Fixed slots | Budget |
+| --- | --- | --- |
+| Build | Expected cores | Expected cores, as `leased_expected_cores_millicores` |
+| Evaluation | Expected cores | Nothing: live free cores show it |
+| Cached build | Nothing | Nothing |
+| Batch | The target's `cpu_millicores` | The same with the owner's budget, else nothing |
+
+- **Expected cores** come from [Step 1](#3-expected-job-size-rule-and-anti-gaming): the p90 of up to 20
+  attempts on the default branch, raised by the latest one, by
+  [full builds](#3-a-build-that-compiled-nothing) and by earlier attempts of the same job.
+- **A job without measurements** counts as 2.0 cores, or as one slot's share of the cores if that is
+  less. So builds that nobody has measured still fill every slot of a small worker.
+- A deploy worker reserves nothing. A worker so old that it asks for any kind of job in one request
+  reserves only the cores of its batch jobs.
+
+### 2. How Many Cores a Worker Has
+
+It is the `cpu_cores` of its heartbeat, or the budget's cores while a worker with a budget is on fixed
+slots because its headroom is unknown.
+
+With `--nix-daemon-observer`, the builds run in the Nix daemon's pod and not in the worker's. So the
+worker reports the CPU limit of that pod, but never more CPUs than the node has. Before, `homelab-2`
+reported the 8 cores of its own pod, which run no build. The worker keeps the last limit when the
+observer doesn't answer.
+
+### 3. When a Build Waits
+
+A build starts on a free slot when its expected cores fit into what is left, or when no other build
+runs on the worker. The second rule lets a build that is larger than the worker run, and it means that
+evaluations and batch jobs can never keep every build out. In both cases, the build also has to fit in
+[the memory of the Nix daemon](#2-the-rule).
+
+- **No build passes another.** If the first build in line doesn't fit, the worker starts none until
+  one ends. A large build can't starve behind small ones, and the
+  [aging bounds](002-slots-and-runs.md#budget-based-build-leasing-and-skipping) for fixed slots stay
+  as they were.
+- **Evaluations and cached builds never wait** for cores. An evaluation reserves its own, so fewer
+  builds start beside it.
+- **Batch jobs** don't take the cores that a waiting build needs: while one waits for cores, no batch
+  job starts. A build that waits only for the Nix daemon's memory doesn't stop them.
+- **Offers:** a better worker without enough unreserved cores has no room, so nobody waits for it.
+- **`--cores` stays unset.** The reservation decides when a build starts, and `/etc/nix/nix.conf` still
+  decides how many threads it gets.
+- **Memory** is reserved only out of the Nix daemon's limit (Step 7). The rest still takes a budget.
+
+### 4. Seeing It
+
+A waiting build says `no able worker has 6.0 cores that no other job has reserved`. If it lacks both the
+Nix daemon's memory and cores on a worker, it names the memory.
+[worker.md](../worker.md#cores-reserved-on-each-worker) has a query for the reserved and the available
+cores of each worker.
+
+### 5. Going Back
+
+There is no switch. A worker that should start more builds needs more cores: a higher CPU limit on its
+Nix daemon, or a budget. A server from before this step ignores the column, so rolling back is safe.
+
+### 6. Tests
+
+`database/tests/placement.rs` covers builds that wait for cores, a build larger than the worker,
+evaluations, batch jobs, unmeasured builds, a budget without headroom, offers, and a worker that also
+has a limit on its Nix daemon's memory.
