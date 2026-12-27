@@ -3,7 +3,6 @@ use std::io::Read as _;
 use std::io::Write as _;
 
 pub const IMPORT_INPUT_PATHS_MAX: usize = 256;
-pub const IMPORT_CLOSURE_PATHS_MAX: usize = nix_cache_core::CLOSURE_PATHS_MAX;
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const DUMP_BUFFER_BYTES: usize = 64 * 1024;
