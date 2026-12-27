@@ -145,36 +145,6 @@ fn used_by(users: &[database::queries::data_sources::FeedUser]) -> tonic::Status
     ))
 }
 
-impl DataSources {
-    async fn write<R, F, Fut>(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-        rpc_name: &'static str,
-        audit_body: &serde_json::Value,
-        action: F,
-    ) -> Result<tonic::Response<R>, tonic::Status>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
-    {
-        let method = crate::grpc::audited::method(
-            database::queries::admin_logs::DATA_SOURCES_SERVICE,
-            rpc_name,
-        );
-        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
-    }
-
-    async fn require_admin(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-    ) -> Result<(), tonic::Status> {
-        let token = crate::grpc::audited::bearer_token(metadata)
-            .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
-        crate::grpc::admin::full_session(&self.state.database, &token).await?;
-        Ok(())
-    }
-}
-
 #[tonic::async_trait]
 impl crate::grpc::whole::public::DataSourcesService for DataSources {
     const CONNECT_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -194,7 +164,13 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
             "base_url": req.base_url,
             "allow_plain_http": req.allow_plain_http,
         });
-        self.write(&metadata, "Connect", &audit_body, || async {
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::DATA_SOURCES_SERVICE,
+            "Connect",
+            &audit_body,
+            || async {
             let token = zeroize::Zeroizing::new(req.token);
             let base_url = features::data_sources::parse_base_url(&req.base_url)
                 .map_err(|error| tonic::Status::invalid_argument(format!("base_url: {error}")))?;
@@ -241,7 +217,7 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
         &self,
         request: tonic::Request<crate::grpc::whole::public::DataSourcesServiceListRequest>,
     ) -> Result<tonic::Response<crate::proto::DataSourcesServiceListResponse>, tonic::Status> {
-        self.require_admin(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let listed = features::data_sources::list(&self.state.database)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
@@ -256,25 +232,32 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
     ) -> Result<tonic::Response<crate::proto::DataSourcesServiceCheckResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
         let audit_body = serde_json::json!({ "public_id": req.public_id });
-        self.write(&metadata, "Check", &audit_body, || async {
-            let outcome = features::data_sources::check(
-                &self.state.database,
-                &self.state.cipher,
-                &*self.state.data_source_connector,
-                crate::grpc::domain::parse_uuid("public_id", &req.public_id)?,
-            )
-            .await
-            .map_err(|error| error_status(&error))?;
-            match outcome {
-                features::data_sources::CheckOutcome::Checked { view, failure } => {
-                    Ok(crate::proto::DataSourcesServiceCheckResponse {
-                        data_source: Some(proto_data_source(*view)),
-                        failure: failure.map(|failure| failure.to_string()),
-                    })
-                },
-                features::data_sources::CheckOutcome::NotFound => Err(not_found()),
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::DATA_SOURCES_SERVICE,
+            "Check",
+            &audit_body,
+            || async {
+                let outcome = features::data_sources::check(
+                    &self.state.database,
+                    &self.state.cipher,
+                    &*self.state.data_source_connector,
+                    crate::grpc::domain::parse_uuid("public_id", &req.public_id)?,
+                )
+                .await
+                .map_err(|error| error_status(&error))?;
+                match outcome {
+                    features::data_sources::CheckOutcome::Checked { view, failure } => {
+                        Ok(crate::proto::DataSourcesServiceCheckResponse {
+                            data_source: Some(proto_data_source(*view)),
+                            failure: failure.map(|failure| failure.to_string()),
+                        })
+                    },
+                    features::data_sources::CheckOutcome::NotFound => Err(not_found()),
+                }
+            },
+        )
         .await
     }
 
@@ -290,34 +273,41 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
             "enabled": req.enabled,
             "replaces_token": req.token.is_some(),
         });
-        self.write(&metadata, "Update", &audit_body, || async {
-            let token = req.token.map(zeroize::Zeroizing::new);
-            let outcome = features::data_sources::update(
-                &self.state.database,
-                &self.state.cipher,
-                &*self.state.data_source_connector,
-                features::data_sources::UpdateRequest {
-                    public_id: crate::grpc::domain::parse_uuid("public_id", &req.public_id)?,
-                    name: parse_name(&req.name)?,
-                    enabled: req.enabled,
-                    token: token.as_deref().map(|raw| parse_token(raw)).transpose()?,
-                },
-            )
-            .await
-            .map_err(|error| error_status(&error))?;
-            match outcome {
-                features::data_sources::UpdateOutcome::Updated(view) => {
-                    Ok(crate::proto::DataSourcesServiceUpdateResponse {
-                        data_source: Some(proto_data_source(*view)),
-                    })
-                },
-                features::data_sources::UpdateOutcome::Failed(failure) => {
-                    Err(failure_status(&failure))
-                },
-                features::data_sources::UpdateOutcome::NameTaken => Err(name_taken()),
-                features::data_sources::UpdateOutcome::NotFound => Err(not_found()),
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::DATA_SOURCES_SERVICE,
+            "Update",
+            &audit_body,
+            || async {
+                let token = req.token.map(zeroize::Zeroizing::new);
+                let outcome = features::data_sources::update(
+                    &self.state.database,
+                    &self.state.cipher,
+                    &*self.state.data_source_connector,
+                    features::data_sources::UpdateRequest {
+                        public_id: crate::grpc::domain::parse_uuid("public_id", &req.public_id)?,
+                        name: parse_name(&req.name)?,
+                        enabled: req.enabled,
+                        token: token.as_deref().map(|raw| parse_token(raw)).transpose()?,
+                    },
+                )
+                .await
+                .map_err(|error| error_status(&error))?;
+                match outcome {
+                    features::data_sources::UpdateOutcome::Updated(view) => {
+                        Ok(crate::proto::DataSourcesServiceUpdateResponse {
+                            data_source: Some(proto_data_source(*view)),
+                        })
+                    },
+                    features::data_sources::UpdateOutcome::Failed(failure) => {
+                        Err(failure_status(&failure))
+                    },
+                    features::data_sources::UpdateOutcome::NameTaken => Err(name_taken()),
+                    features::data_sources::UpdateOutcome::NotFound => Err(not_found()),
+                }
+            },
+        )
         .await
     }
 
@@ -327,21 +317,28 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
     ) -> Result<tonic::Response<crate::proto::DisconnectResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
         let audit_body = serde_json::json!({ "public_id": req.public_id });
-        self.write(&metadata, "Disconnect", &audit_body, || async {
-            let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-            let outcome = features::data_sources::disconnect(&self.state.database, public_id)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::data_sources::DisconnectOutcome::Disconnected => {
-                    Ok(crate::proto::DisconnectResponse {})
-                },
-                features::data_sources::DisconnectOutcome::UsedByProbes(users) => {
-                    Err(used_by(&users))
-                },
-                features::data_sources::DisconnectOutcome::NotFound => Err(not_found()),
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::DATA_SOURCES_SERVICE,
+            "Disconnect",
+            &audit_body,
+            || async {
+                let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+                let outcome = features::data_sources::disconnect(&self.state.database, public_id)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::data_sources::DisconnectOutcome::Disconnected => {
+                        Ok(crate::proto::DisconnectResponse {})
+                    },
+                    features::data_sources::DisconnectOutcome::UsedByProbes(users) => {
+                        Err(used_by(&users))
+                    },
+                    features::data_sources::DisconnectOutcome::NotFound => Err(not_found()),
+                }
+            },
+        )
         .await
     }
 
@@ -349,7 +346,7 @@ impl crate::grpc::whole::public::DataSourcesService for DataSources {
         &self,
         request: tonic::Request<crate::grpc::whole::public::SuggestMappingRequest>,
     ) -> Result<tonic::Response<crate::proto::SuggestMappingResponse>, tonic::Status> {
-        self.require_admin(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let req = request.into_inner();
         let max = features::data_sources::SUGGESTION_FEEDS_MAX;
         if req.feed_public_ids.is_empty() || req.feed_public_ids.len() > max {

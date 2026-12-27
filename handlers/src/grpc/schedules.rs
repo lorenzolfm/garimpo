@@ -440,26 +440,6 @@ fn window_error_status(error: features::schedules::TimeWindowError) -> tonic::St
     tonic::Status::invalid_argument(error.to_string())
 }
 
-impl Schedules {
-    async fn run_admin_write<R, F, Fut>(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-        rpc_name: &'static str,
-        audit_body: &serde_json::Value,
-        action: F,
-    ) -> Result<tonic::Response<R>, tonic::Status>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
-    {
-        let method = crate::grpc::audited::method(
-            database::queries::admin_logs::SCHEDULES_SERVICE,
-            rpc_name,
-        );
-        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
-    }
-}
-
 #[tonic::async_trait]
 impl crate::grpc::whole::public::SchedulesService for Schedules {
     const LIST_SCHEDULES_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -609,50 +589,57 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             &ScheduleTarget::Project { public_id: &req.project_public_id },
             &fields,
         );
-        self.run_admin_write(&metadata, "CreateSchedule", &audit_body, || async {
-            let project_public_id =
-                crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
-            let parsed = parse_schedule_fields(&fields)?;
-            let outcome = features::schedules::create_schedule(
-                &self.state.database,
-                features::schedules::CreateScheduleRequest {
-                    project_public_id,
-                    kind: parsed.kind,
-                    capacity_unit: parsed.capacity_unit,
-                    days_of_week: parsed.days_of_week,
-                    start_minute_of_day: parsed.start_minute_of_day,
-                    time_zone: parsed.time_zone,
-                    duration_seconds: parsed.duration_seconds,
-                    enabled: req.enabled,
-                },
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::schedules::CreateScheduleOutcome::Created {
-                    schedule,
-                    materialized_slots,
-                } => Ok(crate::proto::CreateScheduleResponse {
-                    schedule: Some(proto_schedule(&schedule)),
-                    materialized_slots: materialized_slots.iter().map(proto_slot).collect(),
-                }),
-                features::schedules::CreateScheduleOutcome::ProjectNotFound => {
-                    Err(tonic::Status::not_found("project not found"))
-                },
-                features::schedules::CreateScheduleOutcome::ProjectDisabled => {
-                    Err(tonic::Status::failed_precondition("project is disabled"))
-                },
-                features::schedules::CreateScheduleOutcome::InvalidTimeZone => {
-                    Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
-                },
-                features::schedules::CreateScheduleOutcome::TargetExceedsBatchLane(reason) => {
-                    Err(tonic::Status::failed_precondition(reason))
-                },
-                features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
-                    Err(conflict_status(&conflict))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            "CreateSchedule",
+            &audit_body,
+            || async {
+                let project_public_id =
+                    crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
+                let parsed = parse_schedule_fields(&fields)?;
+                let outcome = features::schedules::create_schedule(
+                    &self.state.database,
+                    features::schedules::CreateScheduleRequest {
+                        project_public_id,
+                        kind: parsed.kind,
+                        capacity_unit: parsed.capacity_unit,
+                        days_of_week: parsed.days_of_week,
+                        start_minute_of_day: parsed.start_minute_of_day,
+                        time_zone: parsed.time_zone,
+                        duration_seconds: parsed.duration_seconds,
+                        enabled: req.enabled,
+                    },
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::schedules::CreateScheduleOutcome::Created {
+                        schedule,
+                        materialized_slots,
+                    } => Ok(crate::proto::CreateScheduleResponse {
+                        schedule: Some(proto_schedule(&schedule)),
+                        materialized_slots: materialized_slots.iter().map(proto_slot).collect(),
+                    }),
+                    features::schedules::CreateScheduleOutcome::ProjectNotFound => {
+                        Err(tonic::Status::not_found("project not found"))
+                    },
+                    features::schedules::CreateScheduleOutcome::ProjectDisabled => {
+                        Err(tonic::Status::failed_precondition("project is disabled"))
+                    },
+                    features::schedules::CreateScheduleOutcome::InvalidTimeZone => {
+                        Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
+                    },
+                    features::schedules::CreateScheduleOutcome::TargetExceedsBatchLane(reason) => {
+                        Err(tonic::Status::failed_precondition(reason))
+                    },
+                    features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
+                        Err(conflict_status(&conflict))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -673,49 +660,56 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         };
         let audit_body =
             schedule_audit_body(&ScheduleTarget::Schedule { public_id: &req.public_id }, &fields);
-        self.run_admin_write(&metadata, "UpdateSchedule", &audit_body, || async {
-            let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-            let parsed = parse_schedule_fields(&fields)?;
-            let outcome = features::schedules::update_schedule(
-                &self.state.database,
-                features::schedules::UpdateScheduleRequest {
-                    public_id,
-                    kind: parsed.kind,
-                    capacity_unit: parsed.capacity_unit,
-                    days_of_week: parsed.days_of_week,
-                    start_minute_of_day: parsed.start_minute_of_day,
-                    time_zone: parsed.time_zone,
-                    duration_seconds: parsed.duration_seconds,
-                    enabled: req.enabled,
-                },
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::schedules::UpdateScheduleOutcome::Updated {
-                    schedule,
-                    materialized_slots,
-                } => Ok(crate::proto::UpdateScheduleResponse {
-                    schedule: Some(proto_schedule(&schedule)),
-                    materialized_slots: materialized_slots.iter().map(proto_slot).collect(),
-                }),
-                features::schedules::UpdateScheduleOutcome::NotFound => {
-                    Err(tonic::Status::not_found("schedule not found"))
-                },
-                features::schedules::UpdateScheduleOutcome::ProjectDisabled => {
-                    Err(tonic::Status::failed_precondition("project is disabled"))
-                },
-                features::schedules::UpdateScheduleOutcome::InvalidTimeZone => {
-                    Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
-                },
-                features::schedules::UpdateScheduleOutcome::TargetExceedsBatchLane(reason) => {
-                    Err(tonic::Status::failed_precondition(reason))
-                },
-                features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
-                    Err(conflict_status(&conflict))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            "UpdateSchedule",
+            &audit_body,
+            || async {
+                let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+                let parsed = parse_schedule_fields(&fields)?;
+                let outcome = features::schedules::update_schedule(
+                    &self.state.database,
+                    features::schedules::UpdateScheduleRequest {
+                        public_id,
+                        kind: parsed.kind,
+                        capacity_unit: parsed.capacity_unit,
+                        days_of_week: parsed.days_of_week,
+                        start_minute_of_day: parsed.start_minute_of_day,
+                        time_zone: parsed.time_zone,
+                        duration_seconds: parsed.duration_seconds,
+                        enabled: req.enabled,
+                    },
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::schedules::UpdateScheduleOutcome::Updated {
+                        schedule,
+                        materialized_slots,
+                    } => Ok(crate::proto::UpdateScheduleResponse {
+                        schedule: Some(proto_schedule(&schedule)),
+                        materialized_slots: materialized_slots.iter().map(proto_slot).collect(),
+                    }),
+                    features::schedules::UpdateScheduleOutcome::NotFound => {
+                        Err(tonic::Status::not_found("schedule not found"))
+                    },
+                    features::schedules::UpdateScheduleOutcome::ProjectDisabled => {
+                        Err(tonic::Status::failed_precondition("project is disabled"))
+                    },
+                    features::schedules::UpdateScheduleOutcome::InvalidTimeZone => {
+                        Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
+                    },
+                    features::schedules::UpdateScheduleOutcome::TargetExceedsBatchLane(reason) => {
+                        Err(tonic::Status::failed_precondition(reason))
+                    },
+                    features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
+                        Err(conflict_status(&conflict))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -732,32 +726,42 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             "public_id": req.public_id,
             "enabled": enabled,
         });
-        self.run_admin_write(&metadata, "SetScheduleEnabled", &audit_body, || async {
-            let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-            let outcome =
-                features::schedules::set_schedule_enabled(&self.state.database, public_id, enabled)
-                    .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::schedules::SetScheduleEnabledOutcome::Updated(view) => {
-                    Ok(crate::proto::SetScheduleEnabledResponse {
-                        schedule: Some(proto_schedule(&view)),
-                    })
-                },
-                features::schedules::SetScheduleEnabledOutcome::NotFound => {
-                    Err(tonic::Status::not_found("schedule not found"))
-                },
-                features::schedules::SetScheduleEnabledOutcome::ProjectDisabled => {
-                    Err(tonic::Status::failed_precondition("project is disabled"))
-                },
-                features::schedules::SetScheduleEnabledOutcome::TargetExceedsBatchLane(reason) => {
-                    Err(tonic::Status::failed_precondition(reason))
-                },
-                features::schedules::SetScheduleEnabledOutcome::Conflict(conflict) => {
-                    Err(conflict_status(&conflict))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            "SetScheduleEnabled",
+            &audit_body,
+            || async {
+                let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+                let outcome = features::schedules::set_schedule_enabled(
+                    &self.state.database,
+                    public_id,
+                    enabled,
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::schedules::SetScheduleEnabledOutcome::Updated(view) => {
+                        Ok(crate::proto::SetScheduleEnabledResponse {
+                            schedule: Some(proto_schedule(&view)),
+                        })
+                    },
+                    features::schedules::SetScheduleEnabledOutcome::NotFound => {
+                        Err(tonic::Status::not_found("schedule not found"))
+                    },
+                    features::schedules::SetScheduleEnabledOutcome::ProjectDisabled => {
+                        Err(tonic::Status::failed_precondition("project is disabled"))
+                    },
+                    features::schedules::SetScheduleEnabledOutcome::TargetExceedsBatchLane(
+                        reason,
+                    ) => Err(tonic::Status::failed_precondition(reason)),
+                    features::schedules::SetScheduleEnabledOutcome::Conflict(conflict) => {
+                        Err(conflict_status(&conflict))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -847,48 +851,55 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             "starts_at_seconds": req.starts_at.seconds,
             "ends_at_seconds": req.ends_at.seconds,
         });
-        self.run_admin_write(&metadata, "BookSlot", &audit_body, || async {
-            let project_public_id =
-                crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
-            let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
-            let starts_at = crate::grpc::parse_timestamp("starts_at", req.starts_at)?;
-            let ends_at = crate::grpc::parse_timestamp("ends_at", req.ends_at)?;
-            let outcome = features::schedules::book_slot(
-                &self.state.database,
-                features::schedules::BookSlotRequest {
-                    project_public_id,
-                    kind,
-                    capacity_unit,
-                    starts_at,
-                    ends_at,
-                },
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::schedules::BookSlotOutcome::Booked(view) => {
-                    Ok(crate::proto::BookSlotResponse { slot: Some(proto_slot(&view)) })
-                },
-                features::schedules::BookSlotOutcome::ProjectNotFound => {
-                    Err(tonic::Status::not_found("project not found"))
-                },
-                features::schedules::BookSlotOutcome::ProjectDisabled => {
-                    Err(tonic::Status::failed_precondition("project is disabled"))
-                },
-                features::schedules::BookSlotOutcome::InvalidWindow(error) => {
-                    Err(window_error_status(error))
-                },
-                features::schedules::BookSlotOutcome::WindowInPast => {
-                    Err(tonic::Status::invalid_argument("ends_at: slot window is in the past"))
-                },
-                features::schedules::BookSlotOutcome::TargetExceedsBatchLane(reason) => {
-                    Err(tonic::Status::failed_precondition(reason))
-                },
-                features::schedules::BookSlotOutcome::Conflict(conflict) => {
-                    Err(conflict_status(&conflict))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            "BookSlot",
+            &audit_body,
+            || async {
+                let project_public_id =
+                    crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
+                let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
+                let starts_at = crate::grpc::parse_timestamp("starts_at", req.starts_at)?;
+                let ends_at = crate::grpc::parse_timestamp("ends_at", req.ends_at)?;
+                let outcome = features::schedules::book_slot(
+                    &self.state.database,
+                    features::schedules::BookSlotRequest {
+                        project_public_id,
+                        kind,
+                        capacity_unit,
+                        starts_at,
+                        ends_at,
+                    },
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::schedules::BookSlotOutcome::Booked(view) => {
+                        Ok(crate::proto::BookSlotResponse { slot: Some(proto_slot(&view)) })
+                    },
+                    features::schedules::BookSlotOutcome::ProjectNotFound => {
+                        Err(tonic::Status::not_found("project not found"))
+                    },
+                    features::schedules::BookSlotOutcome::ProjectDisabled => {
+                        Err(tonic::Status::failed_precondition("project is disabled"))
+                    },
+                    features::schedules::BookSlotOutcome::InvalidWindow(error) => {
+                        Err(window_error_status(error))
+                    },
+                    features::schedules::BookSlotOutcome::WindowInPast => {
+                        Err(tonic::Status::invalid_argument("ends_at: slot window is in the past"))
+                    },
+                    features::schedules::BookSlotOutcome::TargetExceedsBatchLane(reason) => {
+                        Err(tonic::Status::failed_precondition(reason))
+                    },
+                    features::schedules::BookSlotOutcome::Conflict(conflict) => {
+                        Err(conflict_status(&conflict))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -905,50 +916,57 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             "starts_at_seconds": req.starts_at.seconds,
             "ends_at_seconds": req.ends_at.seconds,
         });
-        self.run_admin_write(&metadata, "UpdateSlot", &audit_body, || async {
-            let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-            let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
-            let starts_at = crate::grpc::parse_timestamp("starts_at", req.starts_at)?;
-            let ends_at = crate::grpc::parse_timestamp("ends_at", req.ends_at)?;
-            let outcome = features::schedules::update_slot(
-                &self.state.database,
-                features::schedules::UpdateSlotRequest {
-                    public_id,
-                    kind,
-                    capacity_unit,
-                    starts_at,
-                    ends_at,
-                },
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::schedules::UpdateSlotOutcome::Updated(view) => {
-                    Ok(crate::proto::UpdateSlotResponse { slot: Some(proto_slot(&view)) })
-                },
-                features::schedules::UpdateSlotOutcome::NotFound => {
-                    Err(tonic::Status::not_found("slot not found"))
-                },
-                features::schedules::UpdateSlotOutcome::NotScheduled(status) => {
-                    Err(tonic::Status::failed_precondition(format!(
-                        "slot cannot be edited while in status {}",
-                        status.as_str(),
-                    )))
-                },
-                features::schedules::UpdateSlotOutcome::InvalidWindow(error) => {
-                    Err(window_error_status(error))
-                },
-                features::schedules::UpdateSlotOutcome::WindowInPast => {
-                    Err(tonic::Status::invalid_argument("ends_at: slot window is in the past"))
-                },
-                features::schedules::UpdateSlotOutcome::TargetExceedsBatchLane(reason) => {
-                    Err(tonic::Status::failed_precondition(reason))
-                },
-                features::schedules::UpdateSlotOutcome::Conflict(conflict) => {
-                    Err(conflict_status(&conflict))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            "UpdateSlot",
+            &audit_body,
+            || async {
+                let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+                let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
+                let starts_at = crate::grpc::parse_timestamp("starts_at", req.starts_at)?;
+                let ends_at = crate::grpc::parse_timestamp("ends_at", req.ends_at)?;
+                let outcome = features::schedules::update_slot(
+                    &self.state.database,
+                    features::schedules::UpdateSlotRequest {
+                        public_id,
+                        kind,
+                        capacity_unit,
+                        starts_at,
+                        ends_at,
+                    },
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::schedules::UpdateSlotOutcome::Updated(view) => {
+                        Ok(crate::proto::UpdateSlotResponse { slot: Some(proto_slot(&view)) })
+                    },
+                    features::schedules::UpdateSlotOutcome::NotFound => {
+                        Err(tonic::Status::not_found("slot not found"))
+                    },
+                    features::schedules::UpdateSlotOutcome::NotScheduled(status) => {
+                        Err(tonic::Status::failed_precondition(format!(
+                            "slot cannot be edited while in status {}",
+                            status.as_str(),
+                        )))
+                    },
+                    features::schedules::UpdateSlotOutcome::InvalidWindow(error) => {
+                        Err(window_error_status(error))
+                    },
+                    features::schedules::UpdateSlotOutcome::WindowInPast => {
+                        Err(tonic::Status::invalid_argument("ends_at: slot window is in the past"))
+                    },
+                    features::schedules::UpdateSlotOutcome::TargetExceedsBatchLane(reason) => {
+                        Err(tonic::Status::failed_precondition(reason))
+                    },
+                    features::schedules::UpdateSlotOutcome::Conflict(conflict) => {
+                        Err(conflict_status(&conflict))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -958,26 +976,33 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
     ) -> Result<tonic::Response<crate::proto::CancelSlotResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
         let audit_body = serde_json::json!({ "public_id": req.public_id });
-        self.run_admin_write(&metadata, "CancelSlot", &audit_body, || async {
-            let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-            let outcome = features::schedules::cancel_slot(&self.state.database, public_id)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::schedules::CancelSlotOutcome::Cancelled(view) => {
-                    Ok(crate::proto::CancelSlotResponse { slot: Some(proto_slot(&view)) })
-                },
-                features::schedules::CancelSlotOutcome::AlreadyTerminal(view) => {
-                    Err(tonic::Status::failed_precondition(format!(
-                        "slot is already terminal ({})",
-                        view.slot.status.as_str(),
-                    )))
-                },
-                features::schedules::CancelSlotOutcome::NotFound => {
-                    Err(tonic::Status::not_found("slot not found"))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            "CancelSlot",
+            &audit_body,
+            || async {
+                let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+                let outcome = features::schedules::cancel_slot(&self.state.database, public_id)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::schedules::CancelSlotOutcome::Cancelled(view) => {
+                        Ok(crate::proto::CancelSlotResponse { slot: Some(proto_slot(&view)) })
+                    },
+                    features::schedules::CancelSlotOutcome::AlreadyTerminal(view) => {
+                        Err(tonic::Status::failed_precondition(format!(
+                            "slot is already terminal ({})",
+                            view.slot.status.as_str(),
+                        )))
+                    },
+                    features::schedules::CancelSlotOutcome::NotFound => {
+                        Err(tonic::Status::not_found("slot not found"))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -987,45 +1012,52 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
     ) -> Result<tonic::Response<crate::proto::StartSlotNowResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
         let audit_body = serde_json::json!({ "public_id": req.public_id });
-        self.run_admin_write(&metadata, "StartSlotNow", &audit_body, || async {
-            let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-            let outcome = features::schedules::start_slot_now(&self.state.database, public_id)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::schedules::StartSlotNowOutcome::Started { slot, run, jobs } => {
-                    let project_public_id = slot.project_public_id;
-                    Ok(crate::proto::StartSlotNowResponse {
-                        slot: Some(proto_slot(&slot)),
-                        run: Some(crate::grpc::domain::proto_run(project_public_id, &run)),
-                        jobs: jobs.iter().map(crate::grpc::domain::proto_job).collect(),
-                    })
-                },
-                features::schedules::StartSlotNowOutcome::NotFound => {
-                    Err(tonic::Status::not_found("slot not found"))
-                },
-                features::schedules::StartSlotNowOutcome::NotScheduled(status) => {
-                    Err(tonic::Status::failed_precondition(format!(
-                        "slot cannot be started while in status {}",
-                        status.as_str(),
-                    )))
-                },
-                features::schedules::StartSlotNowOutcome::WindowEnded => {
-                    Err(tonic::Status::failed_precondition("slot window has already ended"))
-                },
-                features::schedules::StartSlotNowOutcome::ProjectDisabled => {
-                    Err(tonic::Status::failed_precondition("project is disabled"))
-                },
-                features::schedules::StartSlotNowOutcome::NoEnabledTargets => {
-                    Err(tonic::Status::failed_precondition(
-                        "project has no enabled targets for this batch kind",
-                    ))
-                },
-                features::schedules::StartSlotNowOutcome::Conflict(conflict) => {
-                    Err(conflict_status(&conflict))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            "StartSlotNow",
+            &audit_body,
+            || async {
+                let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+                let outcome = features::schedules::start_slot_now(&self.state.database, public_id)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::schedules::StartSlotNowOutcome::Started { slot, run, jobs } => {
+                        let project_public_id = slot.project_public_id;
+                        Ok(crate::proto::StartSlotNowResponse {
+                            slot: Some(proto_slot(&slot)),
+                            run: Some(crate::grpc::domain::proto_run(project_public_id, &run)),
+                            jobs: jobs.iter().map(crate::grpc::domain::proto_job).collect(),
+                        })
+                    },
+                    features::schedules::StartSlotNowOutcome::NotFound => {
+                        Err(tonic::Status::not_found("slot not found"))
+                    },
+                    features::schedules::StartSlotNowOutcome::NotScheduled(status) => {
+                        Err(tonic::Status::failed_precondition(format!(
+                            "slot cannot be started while in status {}",
+                            status.as_str(),
+                        )))
+                    },
+                    features::schedules::StartSlotNowOutcome::WindowEnded => {
+                        Err(tonic::Status::failed_precondition("slot window has already ended"))
+                    },
+                    features::schedules::StartSlotNowOutcome::ProjectDisabled => {
+                        Err(tonic::Status::failed_precondition("project is disabled"))
+                    },
+                    features::schedules::StartSlotNowOutcome::NoEnabledTargets => {
+                        Err(tonic::Status::failed_precondition(
+                            "project has no enabled targets for this batch kind",
+                        ))
+                    },
+                    features::schedules::StartSlotNowOutcome::Conflict(conflict) => {
+                        Err(conflict_status(&conflict))
+                    },
+                }
+            },
+        )
         .await
     }
 }

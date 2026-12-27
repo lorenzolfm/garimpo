@@ -1,4 +1,4 @@
-pub(super) fn bearer_token(
+fn bearer_token(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Option<features::admin_sessions::Token> {
     metadata
@@ -8,12 +8,19 @@ pub(super) fn bearer_token(
         .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
 }
 
-pub(super) fn method(
-    service: &'static str,
-    rpc_name: &'static str,
-) -> database::queries::admin_logs::Method {
+fn method(service: &'static str, rpc_name: &'static str) -> database::queries::admin_logs::Method {
     database::queries::admin_logs::Method::new(service, rpc_name)
         .unwrap_or_else(|error| unreachable!("static {service} method is valid: {error}"))
+}
+
+pub(super) async fn authorize(
+    state: &crate::state::AppState,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<(), tonic::Status> {
+    let token = bearer_token(metadata)
+        .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
+    crate::grpc::admin::full_session(&state.database, &token).await?;
+    Ok(())
 }
 
 fn serialize_body(value: &serde_json::Value) -> Vec<u8> {
@@ -35,7 +42,8 @@ fn serialize_body(value: &serde_json::Value) -> Vec<u8> {
 pub(super) async fn write<R, F, Fut>(
     state: &crate::state::AppState,
     metadata: &tonic::metadata::MetadataMap,
-    method: database::queries::admin_logs::Method,
+    service: &'static str,
+    rpc_name: &'static str,
     audit_body: &serde_json::Value,
     action: F,
 ) -> Result<tonic::Response<R>, tonic::Status>
@@ -43,13 +51,14 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<R, tonic::Status>>,
 {
-    write_as(state, metadata, method, audit_body, |_| action()).await
+    write_as(state, metadata, service, rpc_name, audit_body, |_| action()).await
 }
 
 pub(super) async fn write_as<R, F, Fut>(
     state: &crate::state::AppState,
     metadata: &tonic::metadata::MetadataMap,
-    method: database::queries::admin_logs::Method,
+    service: &'static str,
+    rpc_name: &'static str,
     audit_body: &serde_json::Value,
     action: F,
 ) -> Result<tonic::Response<R>, tonic::Status>
@@ -57,6 +66,7 @@ where
     F: FnOnce(database::types::Uuidv7) -> Fut,
     Fut: std::future::Future<Output = Result<R, tonic::Status>>,
 {
+    let method = method(service, rpc_name);
     let token = bearer_token(metadata);
     let body = serialize_body(audit_body);
     let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
