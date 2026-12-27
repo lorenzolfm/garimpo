@@ -173,10 +173,13 @@ async fn a_long_job_comes_with_the_durations_of_its_own_uncached_successes() -> 
     let running = ci.run(garimpo, ("push", "main", "running"), 130).await?;
     let step = |state| ("step", "{}", state);
     ci.job(running, "runnerEntrypoint", step("running"), (130, 0)).await?;
+    ci.job(running, "busyCheck", step("running"), (120, 0)).await?;
+    ci.job(running, "noHistory", step("running"), (110, 0)).await?;
     ci.job(running, "clippy", step("running"), (3, 0)).await?;
     ci.job(running, "fuzz", ("fuzz", "{}", "running"), (120, 0)).await?;
     let earlier = ci.run(garimpo, ("push", "main", "succeeded"), 600).await?;
     let done = ci.job(earlier, "runnerEntrypoint", step("succeeded"), (600, 2)).await?;
+    let busy_done = ci.job(earlier, "busyCheck", step("succeeded"), (600, 2)).await?;
     ci.client
         .execute(
             "INSERT INTO job_attempt_resources (
@@ -184,34 +187,55 @@ async fn a_long_job_comes_with_the_durations_of_its_own_uncached_successes() -> 
                is_default_branch, from_cache, wall_time_ms, recorded_at
              ) SELECT
                $1, listed.attempt, $2, listed.name, 'x86_64', 'step', $3, listed.outcome::job_state,
-               FALSE, listed.cached, listed.millis, now() - INTERVAL '1 hour'
+               FALSE, listed.cached, listed.millis, now() - make_interval(days => listed.days_ago)
+                 - INTERVAL '1 hour'
              FROM (VALUES
-               (1, 'runnerEntrypoint', 'succeeded', FALSE, 120000),
-               (2, 'runnerEntrypoint', 'succeeded', TRUE, 1000),
-               (3, 'runnerEntrypoint', 'failed', FALSE, 9000),
-               (4, 'clippy', 'succeeded', FALSE, 7000)
-             ) AS listed (attempt, name, outcome, cached, millis)",
+               (1, 'runnerEntrypoint', 'succeeded', FALSE, 120000::bigint, 0),
+               (2, 'runnerEntrypoint', 'succeeded', TRUE, 1000::bigint, 0),
+               (3, 'runnerEntrypoint', 'failed', FALSE, 9000::bigint, 0),
+               (4, 'clippy', 'succeeded', FALSE, 7000::bigint, 0),
+               (5, 'runnerEntrypoint', 'succeeded', FALSE, NULL::bigint, 0),
+               (6, 'runnerEntrypoint', 'succeeded', FALSE, 50000::bigint, 31)
+             ) AS listed (attempt, name, outcome, cached, millis, days_ago)",
             &[&done, &garimpo, &ci.worker],
         )
         .await?;
+    ci.client
+        .execute(
+            "INSERT INTO job_attempt_resources (
+               job_id, attempt, project_id, job_name, required_arch, job_kind, worker_id, outcome,
+               is_default_branch, from_cache, wall_time_ms, recorded_at
+             ) SELECT
+               $1, n::smallint, $2, 'busyCheck', 'x86_64', 'step', $3, 'succeeded'::job_state,
+               FALSE, FALSE, (n * 1000)::bigint, now() - make_interval(mins => 200 - n)
+             FROM generate_series(1, 105) AS n",
+            &[&busy_done, &garimpo, &ci.worker],
+        )
+        .await?;
 
-    let (jobs, durations) = ci
+    let (empty, jobs, durations) = ci
         .read(async |connection| {
+            let empty = database::queries::delivery::list_recent_durations(connection, &[]).await?;
             let before = connection.now().get() - time::Duration::minutes(10);
             let jobs =
                 database::queries::delivery::list_long_running_jobs(connection, before).await?;
-            let mut durations = Vec::new();
-            for job in &jobs {
-                durations.push(
-                    database::queries::delivery::list_recent_durations(connection, job).await?,
-                );
-            }
-            Ok((jobs, durations))
+            let durations =
+                database::queries::delivery::list_recent_durations(connection, &jobs).await?;
+            Ok((empty, jobs, durations))
         })
         .await?;
+    assert!(empty.is_empty());
     let names: Vec<&str> = jobs.iter().map(|job| job.name.as_str()).collect();
-    assert_eq!(names, ["runnerEntrypoint"]);
-    assert_eq!(durations, [vec![std::time::Duration::from_mins(2)]]);
+    assert_eq!(names, ["runnerEntrypoint", "busyCheck", "noHistory"]);
+    assert_eq!(
+        durations.get(&jobs[0].duration_key()),
+        Some(&vec![std::time::Duration::from_mins(2)])
+    );
+    let busy = durations.get(&jobs[1].duration_key()).ok_or("busyCheck key present")?;
+    assert_eq!(busy.len(), usize::from(database::queries::delivery::DURATION_SAMPLES_MAX.get()));
+    assert_eq!(busy.first(), Some(&std::time::Duration::from_secs(105)));
+    assert_eq!(busy.last(), Some(&std::time::Duration::from_secs(6)));
+    assert_eq!(durations.get(&jobs[2].duration_key()), Some(&Vec::new()));
     Ok(())
 }
 

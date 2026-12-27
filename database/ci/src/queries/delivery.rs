@@ -71,42 +71,72 @@ pub async fn list_long_running_jobs(
         .await
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_attempt_resources)]
-struct AttemptDurationRow {
-    wall_time_ms: Option<crate::types::PositiveBigint>,
+impl LongRunningJob {
+    #[must_use]
+    pub fn duration_key(&self) -> RecentDurationKey {
+        (self.project_id, self.name.clone(), self.required_arch)
+    }
 }
+
+pub type RecentDurationKey =
+    (crate::types::ProjectId, crate::types::JobName, crate::types::WorkerArch);
+pub type RecentDurations = std::collections::BTreeMap<RecentDurationKey, Vec<std::time::Duration>>;
 
 pub async fn list_recent_durations(
     connection: &mut crate::ReadConnection<'_>,
-    job: &LongRunningJob,
-) -> Result<Vec<std::time::Duration>, crate::Error> {
-    let since = connection.now().get() - time::Duration::days(DURATION_SAMPLE_DAYS);
-    let rows: Vec<AttemptDurationRow> = crate::schema::job_attempt_resources::table
-        .filter(crate::schema::job_attempt_resources::project_id.eq(job.project_id))
-        .filter(crate::schema::job_attempt_resources::job_name.eq(&job.name))
-        .filter(crate::schema::job_attempt_resources::required_arch.eq(job.required_arch))
-        .filter(crate::schema::job_attempt_resources::outcome.eq(crate::types::JobState::Succeeded))
-        .filter(crate::schema::job_attempt_resources::from_cache.eq(false))
-        .filter(crate::schema::job_attempt_resources::wall_time_ms.is_not_null())
-        .filter(crate::schema::job_attempt_resources::recorded_at.ge(since))
-        .select(AttemptDurationRow::as_select())
-        .order((
-            crate::schema::job_attempt_resources::recorded_at.desc(),
-            crate::schema::job_attempt_resources::job_id.desc(),
-            crate::schema::job_attempt_resources::attempt.desc(),
-        ))
-        .load_up_to(connection, DURATION_SAMPLES_MAX)
-        .await?;
-    Ok(rows
+    jobs: &[LongRunningJob],
+) -> Result<RecentDurations, crate::Error> {
+    if jobs.is_empty() {
+        return Ok(RecentDurations::new());
+    }
+    let unique: Vec<RecentDurationKey> = jobs
+        .iter()
+        .map(LongRunningJob::duration_key)
+        .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .filter_map(|row| row.wall_time_ms)
-        .map(|millis| {
-            std::time::Duration::from_millis(
-                u64::try_from(*millis).unwrap_or_else(|_| unreachable!("PositiveBigint > 0")),
-            )
-        })
-        .collect())
+        .collect();
+    assert!(
+        unique.len() <= usize::from(LONG_RUNNING_JOBS_MAX.get()),
+        "list_recent_durations exceeded LONG_RUNNING_JOBS_MAX: {}",
+        unique.len()
+    );
+    let project_ids: Vec<crate::types::ProjectId> = unique.iter().map(|(id, _, _)| *id).collect();
+    let job_names: Vec<&crate::types::JobName> = unique.iter().map(|(_, name, _)| name).collect();
+    let required_arches: Vec<crate::types::WorkerArch> =
+        unique.iter().map(|(_, _, arch)| *arch).collect();
+    let since = connection.now().get() - time::Duration::days(DURATION_SAMPLE_DAYS);
+    let raw: Vec<i64> = diesel::select(database_schema::sql_functions::recent_job_durations_batch(
+        &project_ids,
+        &job_names,
+        &required_arches,
+        since,
+        i32::from(DURATION_SAMPLES_MAX.get()),
+    ))
+    .load_one(connection)
+    .await?;
+    let (pairs, remainder) = raw.as_chunks::<2>();
+    assert!(
+        remainder.is_empty(),
+        "recent_job_durations_batch must return (ord, wall_time_ms) pairs"
+    );
+    let mut by_index: Vec<Vec<std::time::Duration>> = vec![Vec::new(); unique.len()];
+    for &[ord, millis] in pairs {
+        let index = ord
+            .checked_sub(1)
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|&i| i < unique.len())
+            .unwrap_or_else(|| unreachable!("ord out of bounds: {ord}"));
+        let millis = u64::try_from(millis)
+            .ok()
+            .filter(|&ms| ms > 0)
+            .unwrap_or_else(|| unreachable!("PositiveBigint > 0: {millis}"));
+        by_index[index].push(std::time::Duration::from_millis(millis));
+        assert!(
+            by_index[index].len() <= usize::from(DURATION_SAMPLES_MAX.get()),
+            "recent_job_durations_batch exceeded DURATION_SAMPLES_MAX"
+        );
+    }
+    Ok(unique.into_iter().zip(by_index).collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

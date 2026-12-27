@@ -190,21 +190,20 @@ async fn read_long_running_jobs(
     let jobs =
         database::queries::delivery::list_long_running_jobs(connection, started_before).await?;
     let mut seen = std::collections::BTreeSet::new();
+    let unique_jobs: Vec<database::queries::delivery::LongRunningJob> =
+        jobs.into_iter().filter(|job| seen.insert((job.project_id, job.name.clone()))).collect();
+    let durations_by_key =
+        database::queries::delivery::list_recent_durations(connection, &unique_jobs).await?;
     let mut readings = Vec::new();
-    for job in jobs {
-        if !seen.insert((job.project_id, job.name.clone())) {
-            continue;
-        }
+    for job in unique_jobs {
         let labels = vec![
             (crate::metrics::ATTR_PROJECT_SLUG, (*job.project_slug).to_owned()),
             (crate::metrics::ATTR_CHECK_NAME, (*job.name).to_owned()),
         ];
-        let durations: Vec<f64> =
-            database::queries::delivery::list_recent_durations(connection, &job)
-                .await?
-                .iter()
-                .map(std::time::Duration::as_secs_f64)
-                .collect();
+        let key = job.duration_key();
+        let durations: Vec<f64> = durations_by_key.get(&key).map_or_default(|samples| {
+            samples.iter().map(std::time::Duration::as_secs_f64).collect()
+        });
         if durations.len() >= P95_SAMPLES_MIN
             && let Some(p95) = crate::performance::percentile(&durations, P95)
         {

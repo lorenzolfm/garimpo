@@ -241,6 +241,17 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    #[sql_name = "recent_job_durations_batch"]
+    fn recent_job_durations_batch(
+        target_project_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        target_job_names: diesel::sql_types::Array<crate::schema::sql_types::JobName>,
+        target_required_arches: diesel::sql_types::Array<crate::schema::sql_types::WorkerArch>,
+        cutoff: diesel::sql_types::Timestamptz,
+        sample_limit: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::Array<diesel::sql_types::BigInt>;
+}
+
+diesel::define_sql_function! {
     fn jobs_too_large_for_nix_daemon(
         room_mib: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveInteger>,
         only_job_id: diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
