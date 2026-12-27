@@ -81,7 +81,12 @@ time_zone = "America/New_York"
 
 Only `cron` is required. It takes five fields and must leave at least 5 minutes between runs.
 `branch` defaults to the project's default branch and `time_zone` to `UTC`. A local time that a
-clock change skips does not run, and one that it repeats runs twice.
+clock change skips does not run, and one that it repeats runs twice. A `garimpo.toml` with a schedule
+needs no `[[fuzz_targets]]` or `[[mutation_targets]]`.
+
+**Upgrade the server and every worker, including the MacBook, before a repository adds a
+`garimpo.toml` that has schedules but no targets.** An older server doesn't store its schedules, and
+an older worker fails every run of a commit with that file, also on a push or pull request.
 
 The run uses the branch's last commit that garimpo accepted from a push or a same-repository PR.
 Until there is one, the schedule is skipped with a warning in the server log, so a branch other

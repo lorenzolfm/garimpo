@@ -94,8 +94,9 @@ pub(crate) fn validate(
     validate_triggers(&raw.triggers, &raw.project.default_branch, &mut errors);
 
     let total_targets = raw.fuzz_targets.len().saturating_add(raw.mutation_targets.len());
-    if total_targets == 0 {
-        errors.push(crate::error::ValidationError::NoTargets);
+    let declares_schedule = !raw.triggers.schedules.is_empty();
+    if total_targets == 0 && !declares_schedule {
+        errors.push(crate::error::ValidationError::NoTargetsOrSchedules);
     } else if total_targets > TARGETS_MAX {
         errors.push(crate::error::ValidationError::TooManyTargets {
             count: total_targets,
@@ -127,7 +128,7 @@ pub(crate) fn validate(
     }
 
     assert_eq!(errors.len(), 0);
-    assert!(total_targets >= 1);
+    assert!(total_targets >= 1 || declares_schedule);
     assert!(total_targets <= TARGETS_MAX);
     assert_eq!(seen_names.len(), total_targets);
     assert!(raw.triggers.branches.len() <= TRIGGER_BRANCHES_MAX);
