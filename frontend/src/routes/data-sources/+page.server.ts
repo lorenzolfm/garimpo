@@ -3,6 +3,7 @@ import {
   isValidDataSourceName,
   isValidDataSourceToken,
   type ConnectFormValues,
+  type DataSourceProblemTarget,
 } from "$lib/data-sources";
 import { isValidUuid } from "$lib/observability";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
@@ -70,17 +71,17 @@ export const actions = {
     const session = requireAuthenticatedSession(locals);
     const publicId = readFormString(await request.formData(), "publicId");
     if (!isValidUuid(publicId)) {
-      return fail(400, { problem: UNKNOWN_SOURCE });
+      return fail(400, { problem: UNKNOWN_SOURCE, problemTarget: null });
     }
     try {
       const { source, failure } = await checkDataSource(session.token, publicId);
       // A failed check is saved too. Only a successful action reloads the page's data.
       return failure === null
         ? { message: `${source.name} is healthy.` }
-        : { problem: `${source.name}: ${failure}.` };
+        : { problem: `${source.name}: ${failure}.`, problemTarget: null };
     } catch (caught) {
       const { status, message } = dataSourcesProblem(caught);
-      return fail(status, { problem: message });
+      return fail(status, { problem: message, problemTarget: null });
     }
   },
 
@@ -91,14 +92,22 @@ export const actions = {
     const name = readFormString(form, "name").trim();
     const token = readFormString(form, "token").trim();
     const enabled = readFormString(form, "enabled");
-    if (!isValidUuid(publicId) || (enabled !== "true" && enabled !== "false")) {
-      return fail(400, { problem: UNKNOWN_SOURCE });
+    const intent = readFormString(form, "intent");
+    if (
+      !isValidUuid(publicId) ||
+      (enabled !== "true" && enabled !== "false") ||
+      (intent !== "" && intent !== "edit" && intent !== "pause") ||
+      (intent === "pause" && token.length > 0)
+    ) {
+      return fail(400, { problem: UNKNOWN_SOURCE, problemTarget: null });
     }
+    const problemTarget: DataSourceProblemTarget | null =
+      intent === "pause" ? null : { kind: "edit", publicId };
     if (!isValidDataSourceName(name)) {
-      return fail(400, { problem: NAME_PROBLEM, problemSourceId: publicId });
+      return fail(400, { problem: NAME_PROBLEM, problemTarget });
     }
     if (token.length > 0 && !isValidDataSourceToken(token)) {
-      return fail(400, { problem: TOKEN_PROBLEM, problemSourceId: publicId });
+      return fail(400, { problem: TOKEN_PROBLEM, problemTarget });
     }
     try {
       const source = await updateDataSource(session.token, {
@@ -111,7 +120,7 @@ export const actions = {
       return { message: `${what} ${source.name}.` };
     } catch (caught) {
       const { status, message } = dataSourcesProblem(caught);
-      return fail(status, { problem: message, problemSourceId: publicId });
+      return fail(status, { problem: message, problemTarget });
     }
   },
 
@@ -119,14 +128,15 @@ export const actions = {
     const session = requireAuthenticatedSession(locals);
     const publicId = readFormString(await request.formData(), "publicId");
     if (!isValidUuid(publicId)) {
-      return fail(400, { problem: UNKNOWN_SOURCE });
+      return fail(400, { problem: UNKNOWN_SOURCE, problemTarget: null });
     }
     try {
       await disconnectDataSource(session.token, publicId);
       return { message: "Disconnected. garimpo no longer holds its token." };
     } catch (caught) {
       const { status, message } = dataSourcesProblem(caught);
-      return fail(status, { problem: message, problemSourceId: publicId });
+      const problemTarget: DataSourceProblemTarget = { kind: "disconnect", publicId };
+      return fail(status, { problem: message, problemTarget });
     }
   },
 } satisfies Actions;

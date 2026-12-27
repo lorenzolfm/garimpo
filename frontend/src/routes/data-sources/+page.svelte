@@ -17,30 +17,47 @@
     CHECK_OUTCOMES,
     DATA_SOURCES_MAX,
     FEED_TYPE_LABELS,
+    isProblemShownInline,
+    panelContainerId,
+    panelFocusTargetId,
+    panelTriggerId,
+    shouldClosePanelOnEscape,
     type ConnectFormValues,
+    type DataSourcePanel,
+    type DataSourcePanelKind,
+    type DataSourceProblemTarget,
   } from "$lib/data-sources";
   import { tick } from "svelte";
   import type { PageProps, SubmitFunction } from "./$types";
 
   let { data, form }: PageProps = $props();
 
-  type PanelKind = "edit" | "disconnect";
-  type Panel = { kind: "none" } | { kind: PanelKind; publicId: string };
-
-  let panel = $state<Panel>({ kind: "none" });
+  let panel = $state<DataSourcePanel>({ kind: "none" });
   let pending = $state<string | null>(null);
+  let dismissedForm = $state<PageProps["form"]>(null);
 
-  const connectProblem = $derived(form && "connectProblem" in form ? form.connectProblem : null);
-  const problem = $derived(form && "problem" in form ? form.problem : null);
-  const problemSourceId = $derived(form && "problemSourceId" in form ? form.problemSourceId : null);
-  const problemShownInline = $derived(
-    problem !== null &&
-      problemSourceId !== null &&
-      panel.kind !== "none" &&
-      panel.publicId === problemSourceId &&
-      data.sources.some((source) => source.publicId === problemSourceId),
+  const activeForm = $derived(form === dismissedForm ? null : form);
+  const connectProblem = $derived(
+    activeForm && "connectProblem" in activeForm ? (activeForm.connectProblem ?? null) : null,
   );
-  const message = $derived(form && "message" in form ? form.message : null);
+  const problem = $derived(
+    activeForm && "problem" in activeForm ? (activeForm.problem ?? null) : null,
+  );
+  const problemTarget = $derived<DataSourceProblemTarget | null>(
+    activeForm && "problemTarget" in activeForm ? (activeForm.problemTarget ?? null) : null,
+  );
+  const sourcePublicIds = $derived(data.sources.map((source) => source.publicId));
+  const problemShownInline = $derived(
+    isProblemShownInline({
+      problem,
+      target: problemTarget,
+      panel,
+      sourcePublicIds,
+    }),
+  );
+  const message = $derived(
+    activeForm && "message" in activeForm ? (activeForm.message ?? null) : null,
+  );
   const values = $derived<ConnectFormValues>(
     form && "values" in form && form.values
       ? form.values
@@ -48,22 +65,58 @@
   );
   const atLimit = $derived(data.sources.length >= DATA_SOURCES_MAX);
 
-  async function openPanel(kind: PanelKind, publicId: string) {
+  function dismissInlineProblem() {
+    if (problemShownInline) {
+      dismissedForm = form;
+    }
+  }
+
+  function focusFallback() {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const first = data.sources[0];
+    const firstAction = first
+      ? document.getElementById(`source-card-${first.publicId}`)?.querySelector("button")
+      : null;
+    (firstAction ?? document.getElementById("connect-name"))?.focus();
+  }
+
+  async function openPanel(kind: DataSourcePanelKind, publicId: string) {
+    if (pending !== null) {
+      return;
+    }
+    dismissInlineProblem();
     panel = { kind, publicId };
     await tick();
-    const targetId = kind === "edit" ? `name-${publicId}` : `disconnect-confirm-${publicId}`;
-    document.getElementById(targetId)?.focus();
+    if (!isOpen(kind, publicId) || typeof document === "undefined") {
+      return;
+    }
+    document.getElementById(panelFocusTargetId(kind, publicId))?.focus();
   }
 
-  async function closePanel(kind: PanelKind, publicId: string) {
+  async function closePanel(kind: DataSourcePanelKind, publicId: string) {
+    if (pending !== null || !isOpen(kind, publicId)) {
+      return;
+    }
+    dismissInlineProblem();
     panel = { kind: "none" };
     await tick();
-    const triggerId =
-      kind === "edit" ? `edit-trigger-${publicId}` : `disconnect-trigger-${publicId}`;
-    document.getElementById(triggerId)?.focus();
+    if (panel.kind !== "none" || typeof document === "undefined") {
+      return;
+    }
+    const trigger = document.getElementById(panelTriggerId(kind, publicId));
+    if (trigger) {
+      trigger.focus();
+    } else {
+      focusFallback();
+    }
   }
 
-  function toggle(kind: PanelKind, publicId: string) {
+  function toggle(kind: DataSourcePanelKind, publicId: string) {
+    if (pending !== null) {
+      return;
+    }
     if (isOpen(kind, publicId)) {
       void closePanel(kind, publicId);
     } else {
@@ -71,53 +124,76 @@
     }
   }
 
-  function isOpen(kind: PanelKind, publicId: string): boolean {
+  function isOpen(kind: DataSourcePanelKind, publicId: string): boolean {
     return panel.kind === kind && panel.publicId === publicId;
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (
-      panel.kind === "none" ||
-      event.key !== "Escape" ||
-      event.isComposing ||
-      event.defaultPrevented
-    ) {
+    if (panel.kind === "none" || typeof document === "undefined") {
       return;
     }
     const card = document.getElementById(`source-card-${panel.publicId}`);
-    if (card?.contains(document.activeElement)) {
-      event.preventDefault();
-      void closePanel(panel.kind, panel.publicId);
+    const focusInsideCard = card?.contains(document.activeElement) ?? false;
+    if (
+      !shouldClosePanelOnEscape({
+        panel,
+        pending,
+        key: event.key,
+        isComposing: event.isComposing,
+        defaultPrevented: event.defaultPrevented,
+        focusInsideCard,
+      })
+    ) {
+      return;
     }
+    event.preventDefault();
+    void closePanel(panel.kind, panel.publicId);
   }
 
-  function submitting(
-    key: string,
-    afterSuccess?: { kind: PanelKind; publicId: string },
-  ): SubmitFunction {
-    return () => {
+  function submitting(key: string, panelContext?: DataSourceProblemTarget): SubmitFunction {
+    return ({ cancel }) => {
+      if (pending !== null) {
+        cancel();
+        return;
+      }
       pending = key;
       return async ({ result, update }) => {
-        let focusAfter: { kind: PanelKind; publicId: string } | null = null;
+        let outcome: "success" | "other" = "other";
         try {
           await update({ reset: result.type === "success" });
           if (result.type === "success") {
             panel = { kind: "none" };
-            focusAfter = afterSuccess ?? null;
+            outcome = "success";
           }
         } finally {
-          pending = null;
+          if (pending === key) {
+            pending = null;
+          }
         }
-        if (focusAfter !== null) {
-          await tick();
-          if (focusAfter.kind === "edit") {
-            document.getElementById(`edit-trigger-${focusAfter.publicId}`)?.focus();
+        if (panelContext === undefined || typeof document === "undefined") {
+          return;
+        }
+        await tick();
+        if (outcome === "success") {
+          if (panel.kind !== "none") {
+            return;
+          }
+          if (panelContext.kind === "edit") {
+            const trigger = document.getElementById(panelTriggerId("edit", panelContext.publicId));
+            if (trigger) {
+              trigger.focus();
+            } else {
+              focusFallback();
+            }
           } else {
-            const first = data.sources[0];
-            const firstAction = first
-              ? document.getElementById(`source-card-${first.publicId}`)?.querySelector("button")
-              : null;
-            (firstAction ?? document.getElementById("connect-name"))?.focus();
+            focusFallback();
+          }
+        } else if (isOpen(panelContext.kind, panelContext.publicId)) {
+          const card = document.getElementById(`source-card-${panelContext.publicId}`);
+          if (!card?.contains(document.activeElement)) {
+            document
+              .getElementById(panelFocusTargetId(panelContext.kind, panelContext.publicId))
+              ?.focus();
           }
         }
       };
@@ -161,11 +237,12 @@
     {@const outcome = CHECK_OUTCOMES[source.lastCheckOutcome]}
     {@const cardId = `source-card-${source.publicId}`}
     {@const headingId = `data-source-${source.publicId}`}
-    {@const editId = `edit-${source.publicId}`}
-    {@const editTriggerId = `edit-trigger-${source.publicId}`}
-    {@const disconnectId = `disconnect-${source.publicId}`}
-    {@const disconnectTriggerId = `disconnect-trigger-${source.publicId}`}
-    {@const disconnectConfirmId = `disconnect-confirm-${source.publicId}`}
+    {@const editId = panelContainerId("edit", source.publicId)}
+    {@const editTriggerId = panelTriggerId("edit", source.publicId)}
+    {@const editNameId = panelFocusTargetId("edit", source.publicId)}
+    {@const disconnectId = panelContainerId("disconnect", source.publicId)}
+    {@const disconnectTriggerId = panelTriggerId("disconnect", source.publicId)}
+    {@const disconnectConfirmId = panelFocusTargetId("disconnect", source.publicId)}
     <SurfaceCard as="section" id={cardId} class="space-y-4" ariaLabelledby={headingId}>
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="min-w-0 space-y-1">
@@ -217,150 +294,152 @@
         </ul>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <form method="POST" action="?/check" use:enhance={submitting(`check-${source.publicId}`)}>
-          <HiddenInput name="publicId" value={source.publicId} />
-          <Button
-            type="submit"
-            variant="secondary"
-            size="sm"
-            aria-label={`Check ${source.name} again`}
-            disabled={pending !== null}
-          >
-            {pending === `check-${source.publicId}` ? "Checking..." : "Check again"}
-          </Button>
-        </form>
-        <form method="POST" action="?/update" use:enhance={submitting(`pause-${source.publicId}`)}>
-          <HiddenInput name="publicId" value={source.publicId} />
-          <HiddenInput name="name" value={source.name} />
-          <HiddenInput name="enabled" value={String(!source.enabled)} />
-          <Button
-            type="submit"
-            variant="secondary"
-            size="sm"
-            aria-label={source.enabled ? `Pause ${source.name}` : `Resume ${source.name}`}
-            disabled={pending !== null}
-          >
-            {pending === `pause-${source.publicId}`
-              ? source.enabled
-                ? "Pausing..."
-                : "Resuming..."
-              : source.enabled
-                ? "Pause"
-                : "Resume"}
-          </Button>
-        </form>
-        <Button
-          id={editTriggerId}
-          variant="secondary"
-          size="sm"
-          aria-expanded={isOpen("edit", source.publicId)}
-          aria-controls={editId}
-          aria-label={isOpen("edit", source.publicId)
-            ? `Cancel editing ${source.name}`
-            : `Replace token or rename ${source.name}`}
-          disabled={pending !== null}
-          onclick={() => toggle("edit", source.publicId)}
-        >
-          {isOpen("edit", source.publicId) ? "Cancel" : "Replace token or rename"}
-        </Button>
-        <Button
-          id={disconnectTriggerId}
-          variant={isOpen("disconnect", source.publicId) ? "secondary" : "danger"}
-          size="sm"
-          aria-expanded={isOpen("disconnect", source.publicId)}
-          aria-controls={disconnectId}
-          aria-label={isOpen("disconnect", source.publicId)
-            ? `Keep ${source.name}`
-            : `Disconnect ${source.name}`}
-          disabled={pending !== null}
-          onclick={() => toggle("disconnect", source.publicId)}
-        >
-          {isOpen("disconnect", source.publicId) ? "Keep" : "Disconnect"}
-        </Button>
-      </div>
-
-      <div id={editId}>
-        {#if isOpen("edit", source.publicId)}
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <form method="POST" action="?/check" use:enhance={submitting(`check-${source.publicId}`)}>
+            <HiddenInput name="publicId" value={source.publicId} />
+            <Button
+              type="submit"
+              variant="secondary"
+              size="sm"
+              aria-label={`Check again for ${source.name}`}
+              disabled={pending !== null}
+            >
+              {pending === `check-${source.publicId}` ? "Checking..." : "Check again"}
+            </Button>
+          </form>
           <form
             method="POST"
             action="?/update"
-            class="space-y-4"
-            use:enhance={submitting(`edit-${source.publicId}`, {
-              kind: "edit",
-              publicId: source.publicId,
-            })}
+            use:enhance={submitting(`pause-${source.publicId}`)}
           >
-            {#if problem && problemSourceId === source.publicId}
-              <AlertBanner tone="error">{problem}</AlertBanner>
-            {/if}
             <HiddenInput name="publicId" value={source.publicId} />
-            <HiddenInput name="enabled" value={String(source.enabled)} />
-            <div class="grid gap-4 sm:grid-cols-2">
-              <FormField for={`name-${source.publicId}`} label="Name">
-                <TextInput
-                  id={`name-${source.publicId}`}
-                  name="name"
-                  mono
-                  required
-                  value={source.name}
-                />
-              </FormField>
-              <FormField for={`token-${source.publicId}`} label="New token (empty keeps it)">
-                <TextInput
-                  id={`token-${source.publicId}`}
-                  name="token"
-                  type="password"
-                  mono
-                  autocomplete="off"
-                />
-              </FormField>
-            </div>
+            <HiddenInput name="name" value={source.name} />
+            <HiddenInput name="enabled" value={String(!source.enabled)} />
+            <HiddenInput name="intent" value="pause" />
             <Button
               type="submit"
+              variant="secondary"
               size="sm"
-              aria-label={`Save ${source.name}`}
+              aria-label={source.enabled ? `Pause ${source.name}` : `Resume ${source.name}`}
               disabled={pending !== null}
             >
-              {pending === `edit-${source.publicId}` ? "Saving..." : "Save"}
+              {pending === `pause-${source.publicId}`
+                ? source.enabled
+                  ? "Pausing..."
+                  : "Resuming..."
+                : source.enabled
+                  ? "Pause"
+                  : "Resume"}
             </Button>
           </form>
-        {/if}
-      </div>
+          <Button
+            id={editTriggerId}
+            variant="secondary"
+            size="sm"
+            aria-expanded={isOpen("edit", source.publicId)}
+            aria-controls={editId}
+            aria-label={isOpen("edit", source.publicId)
+              ? `Cancel editing ${source.name}`
+              : `Replace token or rename ${source.name}`}
+            disabled={pending !== null}
+            onclick={() => toggle("edit", source.publicId)}
+          >
+            {isOpen("edit", source.publicId) ? "Cancel" : "Replace token or rename"}
+          </Button>
+          <Button
+            id={disconnectTriggerId}
+            variant={isOpen("disconnect", source.publicId) ? "secondary" : "danger"}
+            size="sm"
+            aria-expanded={isOpen("disconnect", source.publicId)}
+            aria-controls={disconnectId}
+            aria-label={isOpen("disconnect", source.publicId)
+              ? `Keep ${source.name}`
+              : `Disconnect ${source.name}`}
+            disabled={pending !== null}
+            onclick={() => toggle("disconnect", source.publicId)}
+          >
+            {isOpen("disconnect", source.publicId) ? "Keep" : "Disconnect"}
+          </Button>
+        </div>
 
-      <div id={disconnectId}>
-        {#if isOpen("disconnect", source.publicId)}
-          <div class="space-y-3">
-            {#if problem && problemSourceId === source.publicId}
-              <AlertBanner tone="error">{problem}</AlertBanner>
-            {/if}
+        <div id={editId} hidden={!isOpen("edit", source.publicId)} class="mt-4">
+          {#if isOpen("edit", source.publicId)}
             <form
               method="POST"
-              action="?/disconnect"
-              class="flex flex-wrap items-center justify-between gap-3"
-              use:enhance={submitting(`disconnect-${source.publicId}`, {
-                kind: "disconnect",
+              action="?/update"
+              class="space-y-4"
+              use:enhance={submitting(`edit-${source.publicId}`, {
+                kind: "edit",
                 publicId: source.publicId,
               })}
             >
+              {#if problemShownInline}
+                <AlertBanner tone="error">{problem}</AlertBanner>
+              {/if}
               <HiddenInput name="publicId" value={source.publicId} />
-              <p class="text-sm text-fg-secondary">
-                garimpo deletes the token and the feeds. It refuses while probes still use them.
-              </p>
+              <HiddenInput name="enabled" value={String(source.enabled)} />
+              <HiddenInput name="intent" value="edit" />
+              <div class="grid gap-4 sm:grid-cols-2">
+                <FormField for={editNameId} label="Name">
+                  <TextInput id={editNameId} name="name" mono required value={source.name} />
+                </FormField>
+                <FormField for={`token-${source.publicId}`} label="New token (empty keeps it)">
+                  <TextInput
+                    id={`token-${source.publicId}`}
+                    name="token"
+                    type="password"
+                    mono
+                    autocomplete="off"
+                  />
+                </FormField>
+              </div>
               <Button
-                id={disconnectConfirmId}
                 type="submit"
-                variant="destructive"
                 size="sm"
+                aria-label={`Save ${source.name}`}
                 disabled={pending !== null}
               >
-                {pending === `disconnect-${source.publicId}`
-                  ? `Disconnecting ${source.name}...`
-                  : `Disconnect ${source.name}`}
+                {pending === `edit-${source.publicId}` ? "Saving..." : "Save"}
               </Button>
             </form>
-          </div>
-        {/if}
+          {/if}
+        </div>
+
+        <div id={disconnectId} hidden={!isOpen("disconnect", source.publicId)} class="mt-4">
+          {#if isOpen("disconnect", source.publicId)}
+            <div class="space-y-3">
+              {#if problemShownInline}
+                <AlertBanner tone="error">{problem}</AlertBanner>
+              {/if}
+              <form
+                method="POST"
+                action="?/disconnect"
+                class="flex flex-wrap items-center justify-between gap-3"
+                use:enhance={submitting(`disconnect-${source.publicId}`, {
+                  kind: "disconnect",
+                  publicId: source.publicId,
+                })}
+              >
+                <HiddenInput name="publicId" value={source.publicId} />
+                <p class="text-sm text-fg-secondary">
+                  garimpo deletes the token and the feeds. It refuses while probes still use them.
+                </p>
+                <Button
+                  id={disconnectConfirmId}
+                  type="submit"
+                  variant="destructive"
+                  size="sm"
+                  disabled={pending !== null}
+                >
+                  {pending === `disconnect-${source.publicId}`
+                    ? `Disconnecting ${source.name}...`
+                    : `Disconnect ${source.name}`}
+                </Button>
+              </form>
+            </div>
+          {/if}
+        </div>
       </div>
     </SurfaceCard>
   {/each}
