@@ -33,6 +33,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test link-preview checker
+        run: python3 site/test-check-link-preview.py
+
       - name: Check link-preview metadata
         run: python3 site/check-link-preview.py
 
