@@ -14,6 +14,7 @@ pub const MCP_LABELS_MAX: usize = 16;
 
 const SANITIZE_PASSES_MAX: usize = 4;
 const LINK_REWRITE_PASSES_MAX: usize = 4;
+const SPAN_BYTES_MAX: usize = crate::config::URL_MAX_LEN * 4;
 const STATE_VERSION: u32 = 1;
 const GITHUB_HOST: &str = "github.com";
 
@@ -27,6 +28,7 @@ const _: () = assert!(EXPLANATION_MAX_CHARS <= crate::render::BODY_MAX_CHARS / 1
 const _: () = assert!(RAW_RESPONSE_MAX_CHARS >= EXPLANATION_MAX_CHARS);
 const _: () = assert!(SANITIZE_PASSES_MAX > 0);
 const _: () = assert!(LINK_REWRITE_PASSES_MAX > 0);
+const _: () = assert!(SPAN_BYTES_MAX > 0);
 
 pub const SYSTEM_PROMPT: &str = "\
 You are a read-only triage assistant for garimpo Sentinel.
@@ -991,10 +993,10 @@ fn rewrite_markdown_links_once(text: &str, allowed_hosts: &AllowedHosts) -> Stri
         if is_image || is_link {
             let bracket_open = if is_image { index + 1 } else { index };
             if let Some((label, after_bracket)) =
-                parse_delimited_span(text, bracket_open, b'[', b']')
+                parse_delimited_span(text, bracket_open, SpanDelimiter::Brackets)
                 && bytes.get(after_bracket) == Some(&b'(')
                 && let Some((target, after_paren)) =
-                    parse_delimited_span(text, after_bracket, b'(', b')')
+                    parse_delimited_span(text, after_bracket, SpanDelimiter::Parentheses)
             {
                 if is_image {
                     out.push(' ');
@@ -1032,48 +1034,65 @@ fn rewrite_markdown_links_once(text: &str, allowed_hosts: &AllowedHosts) -> Stri
     out
 }
 
+#[derive(Clone, Copy)]
+enum SpanDelimiter {
+    Brackets,
+    Parentheses,
+}
+
+impl SpanDelimiter {
+    const fn bytes(self) -> (u8, u8) {
+        match self {
+            Self::Brackets => (b'[', b']'),
+            Self::Parentheses => (b'(', b')'),
+        }
+    }
+}
+
+enum SpanScanState {
+    Normal,
+    Escaped,
+    AfterNewline,
+}
+
 fn parse_delimited_span(
     text: &str,
     open: usize,
-    open_delim: u8,
-    close_delim: u8,
+    delimiter: SpanDelimiter,
 ) -> Option<(&str, usize)> {
-    assert!(open_delim.is_ascii());
-    assert!(close_delim.is_ascii());
-    assert_ne!(open_delim, close_delim);
-    assert_eq!(text.as_bytes()[open], open_delim);
-    let open_char = char::from(open_delim);
-    let close_char = char::from(close_delim);
-    let max_end = text.len().min(open.saturating_add(crate::config::URL_MAX_LEN * 4));
+    let (open_byte, close_byte) = delimiter.bytes();
+    assert!(open < text.len());
+    assert_eq!(text.as_bytes()[open], open_byte);
+    let open_char = char::from(open_byte);
+    let close_char = char::from(close_byte);
     let mut depth = 0_usize;
-    let mut escaped = false;
-    let mut prev_newline = false;
-    let mut index = open;
-    while index < max_end {
-        let character = text[index..].chars().next()?;
-        if character == '\n' {
-            if prev_newline {
-                return None;
-            }
-            prev_newline = true;
-            escaped = false;
-            index += 1;
-            continue;
-        }
-        prev_newline = false;
-        if escaped {
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if character == open_char {
-            depth += 1;
-        } else if character == close_char {
-            depth -= 1;
-            if depth == 0 {
-                return Some((&text[open + 1..index], index + 1));
-            }
-        }
-        index += character.len_utf8();
+    let mut state = SpanScanState::Normal;
+    for (offset, character) in
+        text[open..].char_indices().take_while(|&(offset, _)| offset < SPAN_BYTES_MAX)
+    {
+        state = match (state, character) {
+            (SpanScanState::AfterNewline, '\n') => return None,
+            (_, '\n') => SpanScanState::AfterNewline,
+            (SpanScanState::Escaped, _) => SpanScanState::Normal,
+            (_, '\\') => SpanScanState::Escaped,
+            (_, current) if current == open_char => {
+                depth += 1;
+                SpanScanState::Normal
+            },
+            (_, current) if current == close_char => {
+                assert!(depth > 0);
+                depth -= 1;
+                if depth == 0 {
+                    let end = open + offset;
+                    let after = end + 1;
+                    assert!(end > open);
+                    assert!(after <= text.len());
+                    return Some((&text[open + 1..end], after));
+                }
+                SpanScanState::Normal
+            },
+            _ => SpanScanState::Normal,
+        };
     }
     None
 }
