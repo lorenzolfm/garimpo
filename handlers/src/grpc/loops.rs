@@ -1061,7 +1061,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetInboxSummaryRequest>,
     ) -> Result<tonic::Response<crate::proto::GetInboxSummaryResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let found = features::inbox::summary(&self.state.database)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
