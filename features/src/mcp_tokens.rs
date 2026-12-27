@@ -28,20 +28,28 @@ impl From<database::Error> for Error {
 
 const ENCODED_TOKEN_BODY_BYTES: usize = 43;
 
+const _: () = assert!(database::types::mcp::MCP_TOKEN_BYTES == database::types::ci::CI_TOKEN_BYTES);
 const _: () = assert!(
     TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES <= database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX
 );
 
-pub(crate) fn generate_token()
--> Result<(zeroize::Zeroizing<String>, database::types::mcp::McpTokenDigest), Error> {
+pub(crate) fn generate_random_token(prefix: &str) -> Result<zeroize::Zeroizing<String>, Error> {
     let mut raw = zeroize::Zeroizing::new([0_u8; database::types::mcp::MCP_TOKEN_BYTES]);
     getrandom::fill(&mut *raw).map_err(Error::Random)?;
-    let capacity = TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES;
+    let capacity = prefix.len() + ENCODED_TOKEN_BODY_BYTES;
     let mut full = zeroize::Zeroizing::new(String::with_capacity(capacity));
-    full.push_str(TOKEN_PREFIX);
+    full.push_str(prefix);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(*raw, &mut full);
-    assert!(full.starts_with(TOKEN_PREFIX));
+    assert!(full.starts_with(prefix));
     assert_eq!(full.len(), capacity);
+    Ok(full)
+}
+
+pub(crate) fn generate_token()
+-> Result<(zeroize::Zeroizing<String>, database::types::mcp::McpTokenDigest), Error> {
+    let full = generate_random_token(TOKEN_PREFIX)?;
+    assert!(full.starts_with(TOKEN_PREFIX));
+    assert_eq!(full.len(), TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES);
     assert!(full.len() <= database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX);
     let digest = database::types::mcp::McpTokenDigest::from_token_bytes(full.as_bytes());
     Ok((full, digest))
@@ -200,4 +208,36 @@ pub async fn revoke_by_name(
         },
         database::queries::mcp_tokens::RevokeMcpTokenOutcome::NotFound => RevokeOutcome::NotFound,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENCODED_TOKEN_BODY_BYTES, Error, TOKEN_PREFIX, generate_random_token};
+
+    #[test]
+    fn generate_random_token_handles_empty_prefix() {
+        let first = generate_random_token("").unwrap();
+        let second = generate_random_token("").unwrap();
+        assert_eq!(first.len(), ENCODED_TOKEN_BODY_BYTES);
+        assert_eq!(second.len(), ENCODED_TOKEN_BODY_BYTES);
+        assert_ne!(first.as_str(), second.as_str());
+    }
+
+    #[test]
+    fn generate_random_token_preserves_prefix() {
+        let first = generate_random_token(TOKEN_PREFIX).unwrap();
+        let second = generate_random_token(TOKEN_PREFIX).unwrap();
+        assert!(first.starts_with(TOKEN_PREFIX));
+        assert!(second.starts_with(TOKEN_PREFIX));
+        assert_eq!(first.len(), TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES);
+        assert_eq!(second.len(), TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES);
+        assert_ne!(first.as_str(), second.as_str());
+    }
+
+    #[test]
+    fn error_display_formats_random_variant() {
+        let inner = getrandom::Error::UNEXPECTED;
+        let error = Error::Random(inner);
+        assert_eq!(error.to_string(), format!("failed to generate random token: {inner}"));
+    }
 }

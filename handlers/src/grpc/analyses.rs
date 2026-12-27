@@ -449,15 +449,7 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         };
         let leased = features::analyses::lease(&self.state.database, analyst_id, renders)
             .await
-            .map_err(|error| match error {
-                features::mcp_tokens::Error::Database(error) => {
-                    crate::grpc::database_status(&error)
-                },
-                features::mcp_tokens::Error::Random(error) => {
-                    tracing::error!(%error, "token randomness error");
-                    tonic::Status::internal("internal error")
-                },
-            })?;
+            .map_err(|error| token_status(&error))?;
         let assignment = match leased {
             features::analyses::LeaseOutcome::QueueEmpty => None,
             features::analyses::LeaseOutcome::Leased(assignment) => {

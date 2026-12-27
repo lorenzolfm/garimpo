@@ -6,8 +6,6 @@ pub mod reflect;
 pub mod review;
 pub mod verify;
 
-use base64::Engine as _;
-
 pub const LEASE: time::Duration = time::Duration::seconds(60);
 pub const RENEW_EVERY: time::Duration = time::Duration::seconds(20);
 pub const RUN_MAX: time::Duration = time::Duration::minutes(20);
@@ -34,37 +32,12 @@ const _: () = assert!(LEASE.whole_seconds() < RUN_MAX.whole_seconds());
 const _: () = assert!(VERIFY_MAX.as_secs() < VERIFY_LEASE.whole_seconds().unsigned_abs());
 const _: () = assert!(PER_PROJECT_PER_DAY_MAX <= PER_DAY_MAX);
 
-#[derive(Debug)]
-pub enum Error {
-    Database(database::Error),
-    Random(getrandom::Error),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Random(error) => write!(formatter, "failed to generate random token: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<database::Error> for Error {
-    fn from(error: database::Error) -> Self {
-        Self::Database(error)
-    }
-}
+pub type Error = crate::mcp_tokens::Error;
 
 fn generate_token(
     prefix: &str,
 ) -> Result<(zeroize::Zeroizing<String>, database::types::ci::CiTokenDigest), Error> {
-    let mut raw = zeroize::Zeroizing::new([0_u8; database::types::ci::CI_TOKEN_BYTES]);
-    getrandom::fill(&mut *raw).map_err(Error::Random)?;
-    let encoded =
-        zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*raw));
-    let token = zeroize::Zeroizing::new(format!("{prefix}{}", encoded.as_str()));
+    let token = crate::mcp_tokens::generate_random_token(prefix)?;
     let digest = database::types::ci::CiTokenDigest::from_token_bytes(token.as_bytes());
     Ok((token, digest))
 }
