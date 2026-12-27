@@ -2,15 +2,15 @@
   import { afterNavigate } from "$app/navigation";
   import MutationReport from "$lib/components/MutationReport.svelte";
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
+  import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
-  import { AlertBanner, Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { AlertBanner, Button } from "$lib/components/ui";
   import { itemHref, kindHref } from "$lib/inbox";
   import {
     buildClusterInsightDraft,
     type MutantClusterView,
     type MutationClusterInsightDraft,
   } from "$lib/mutants";
-  import { formatDaysOfWeekSummary, formatMinuteOfDay, formatSliceDuration } from "$lib/schedule";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
@@ -36,69 +36,19 @@
 </script>
 
 <div class="space-y-6">
-  {#if data.schedules.length > 0}
-    <section aria-labelledby="shard-coverage-heading" class="space-y-3">
-      <div class="flex flex-wrap items-baseline justify-between gap-2">
-        <h2 id="shard-coverage-heading" class="text-lg font-semibold">
-          Mutation shard rotation &amp; cycle coverage
-        </h2>
-        <a
-          href={manageMutationScheduleHref}
-          class="font-mono text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
-        >
-          Manage schedule →
-        </a>
-      </div>
-      <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
-        {#each data.schedules as schedule (schedule.publicId)}
-          <SurfaceCard as="div" class="space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
-                <span class="font-mono font-semibold text-fg-primary">
-                  {schedule.capacityUnit}
-                </span>
-                <span>· {formatDaysOfWeekSummary(schedule.daysOfWeek)}</span>
-                <span class="font-mono">
-                  at {formatMinuteOfDay(schedule.startMinuteOfDay)} ({schedule.timeZone})
-                </span>
-                <span class="font-mono">· {formatSliceDuration(schedule.durationSeconds)}</span>
-              </div>
-              <StatusBadge
-                tone={schedule.enabled ? "ok" : "neutral"}
-                label={schedule.enabled ? "Active" : "Paused"}
-                live={false}
-                size="sm"
-              />
-            </div>
-            {#if schedule.shardCoverage}
-              <ShardCoverageBar coverage={schedule.shardCoverage} />
-            {/if}
-            {#if schedule.lastRun && schedule.lastRun.state === "failed"}
-              <div
-                class="rounded-control border border-status-error-border bg-status-error-bg px-3
-                       py-2 text-xs text-status-error-text"
-              >
-                <div class="flex flex-wrap items-center justify-between gap-2 font-mono">
-                  <span class="font-semibold">Last scheduled run failed</span>
-                  <a
-                    href={`/runs/${schedule.lastRun.runId}`}
-                    class="text-fg-primary underline underline-offset-2 hover:decoration-2"
-                  >
-                    Run #{schedule.lastRun.runId} →
-                  </a>
-                </div>
-                {#if schedule.lastRun.failureReason}
-                  <p class="mt-1 wrap-anywhere text-fg-primary">
-                    {schedule.lastRun.failureReason}
-                  </p>
-                {/if}
-              </div>
-            {/if}
-          </SurfaceCard>
-        {/each}
-      </div>
-    </section>
-  {/if}
+  <ScheduledRunsSection
+    schedules={data.schedules}
+    heading="Mutation shard rotation & cycle coverage"
+    headingId="shard-coverage-heading"
+    headingClass="text-lg font-semibold"
+    manageHref={manageMutationScheduleHref}
+  >
+    {#snippet cardBody(schedule)}
+      {#if schedule.shardCoverage}
+        <ShardCoverageBar coverage={schedule.shardCoverage} />
+      {/if}
+    {/snippet}
+  </ScheduledRunsSection>
 
   <div class="space-y-4">
     <div class="flex flex-wrap items-baseline justify-between gap-2">
