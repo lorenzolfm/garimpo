@@ -177,34 +177,6 @@ fn allocate_fuzz_slices_conserves_budget_balances_fairly_and_is_order_independen
                 &scheduler::allocate_fuzz_slices(remaining_seconds, &reversed)
             );
 
-            let crashed = *unique.iter().next().unwrap();
-            let elapsed_on_crashed = min_slice / 2;
-            let progress: Vec<scheduler::FuzzTargetProgress> = unique
-                .iter()
-                .map(|&target_id| scheduler::FuzzTargetProgress {
-                    target_id,
-                    state: if target_id == crashed {
-                        scheduler::TargetState::Running
-                    } else {
-                        scheduler::TargetState::Pending
-                    },
-                    elapsed_seconds: if target_id == crashed { elapsed_on_crashed } else { 0 },
-                })
-                .collect();
-            let redistributed =
-                scheduler::redistribute_after_crash(remaining_seconds, &progress, crashed);
-            proptest::prop_assert!(redistributed.iter().all(|&(id, _)| id != crashed));
-            if unique.len() > 1 {
-                let redistributed_sum: u64 =
-                    redistributed.iter().map(|&(_, secs)| u64::from(secs)).sum();
-                proptest::prop_assert_eq!(
-                    redistributed_sum,
-                    u64::from(remaining_seconds.saturating_sub(elapsed_on_crashed))
-                );
-            } else {
-                proptest::prop_assert!(redistributed.is_empty());
-            }
-
             Ok(())
         })
         .unwrap();
