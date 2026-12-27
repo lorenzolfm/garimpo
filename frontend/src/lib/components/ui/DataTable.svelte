@@ -29,6 +29,8 @@
     columns: DataTableColumns;
     density?: DataTableDensity;
     variant?: DataTableVariant;
+    stickyHeader?: boolean;
+    scrollClass?: string;
     stickyLastColumn?: boolean;
     class?: string;
     header?: Snippet;
@@ -43,6 +45,8 @@
     columns,
     density = "default",
     variant = "card",
+    stickyHeader = false,
+    scrollClass = "",
     stickyLastColumn = false,
     class: className = "",
     header,
@@ -200,7 +204,7 @@
         ]}
       ></div>
     {/if}
-    <div bind:this={scrollEl} onscroll={syncScrollFades} class="overflow-x-auto">
+    <div bind:this={scrollEl} onscroll={syncScrollFades} class={["overflow-x-auto", scrollClass]}>
       <table class="w-full border-collapse text-left text-sm">
         <caption
           class={captionVisible
@@ -216,7 +220,14 @@
               <th
                 scope="col"
                 title={column.title}
-                class={[resolved.style.headerCell, resolveAlignClass(column.align), column.class]}
+                class={[
+                  resolved.style.headerCell,
+                  resolveAlignClass(column.align),
+                  stickyHeader &&
+                    "sticky top-0 z-10 bg-surface-header " +
+                      "shadow-[inset_0_-1px_0_var(--color-border-subtle)]",
+                  column.class,
+                ]}
               >
                 {column.label}
               </th>

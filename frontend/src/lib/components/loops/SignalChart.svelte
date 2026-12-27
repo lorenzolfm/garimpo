@@ -2,7 +2,16 @@
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { DataTable } from "$lib/components/ui";
-  import { chartOf, formatPoint, type ChartPointView } from "$lib/loops";
+  import { formatTimestamp, utcTitle } from "$lib/format";
+  import {
+    chartOf,
+    formatChartAxisBounds,
+    formatPoint,
+    nearestChartPointIndex,
+    stepChartPointIndex,
+    type ChartPointView,
+  } from "$lib/loops";
+  import { viewerZone } from "$lib/viewer-zone";
 
   interface Props {
     label: string;
@@ -20,27 +29,119 @@
   );
   const chart = $derived(chartOf(points, WIDTH, HEIGHT, line?.value ?? null));
   let active = $state<number | null>(null);
-  const shown = $derived(active === null ? null : (chart?.placed[active] ?? null));
+  let plotElement = $state<HTMLDivElement | null>(null);
+
+  const activeIndex = $derived.by(() => {
+    if (chart === null) {
+      return 0;
+    }
+    if (active !== null && active >= 0 && active < chart.placed.length) {
+      return active;
+    }
+    return chart.placed.length - 1;
+  });
+
+  const shown = $derived(
+    active !== null && chart !== null && active >= 0 && active < chart.placed.length
+      ? chart.placed[active]
+      : null,
+  );
+
+  const axisBounds = $derived(
+    chart === null
+      ? null
+      : formatChartAxisBounds(
+          chart.placed[0].at,
+          chart.placed[chart.placed.length - 1].at,
+          $viewerZone,
+        ),
+  );
+
+  function safeUtcTitle(iso: string): string | undefined {
+    return Number.isFinite(Date.parse(iso)) ? utcTitle(iso) : undefined;
+  }
 
   function follow(event: PointerEvent & { currentTarget: HTMLElement }) {
     if (chart === null) {
       return;
     }
-    const box = event.currentTarget.getBoundingClientRect();
-    const x = ((event.clientX - box.left) / box.width) * WIDTH;
-    const distances = chart.placed.map((point) => Math.abs(point.x - x));
-    active = distances.indexOf(Math.min(...distances));
+    const target = plotElement ?? event.currentTarget;
+    const box = target.getBoundingClientRect();
+    const index = nearestChartPointIndex(chart.placed, event.clientX, box.left, box.width, WIDTH);
+    if (index !== null) {
+      active = index;
+    }
+  }
+
+  function leave(event: PointerEvent & { currentTarget: HTMLElement }) {
+    if (typeof document !== "undefined" && document.activeElement === event.currentTarget) {
+      return;
+    }
+    active = null;
+  }
+
+  function step(event: KeyboardEvent) {
+    if (chart === null) {
+      return;
+    }
+    const next = stepChartPointIndex(event.key, activeIndex, chart.placed.length);
+    if (next === null) {
+      return;
+    }
+    event.preventDefault();
+    active = next;
   }
 </script>
 
+{#snippet valuesTable()}
+  <details class="text-xs text-fg-secondary">
+    <summary class="min-h-7 cursor-pointer py-1.5 leading-4">
+      Values ({points.length})
+    </summary>
+    <div class="mt-2">
+      <DataTable
+        caption={`Values of ${label}`}
+        columns={[{ label: "Time" }, { label: "Value", align: "right" }]}
+        density="compact"
+        variant="embedded"
+        stickyHeader={true}
+        scrollClass="max-h-64 overflow-y-auto"
+      >
+        {#each points as point}
+          <tr>
+            <td class="px-4 py-1.5"><Timestamp iso={point.at} /></td>
+            <td class="px-4 py-1.5 text-right font-mono tabular-nums">
+              {formatPoint(point.value)}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    </div>
+  </details>
+{/snippet}
+
 {#if chart}
+  {@const first = chart.placed[0]}
   {@const last = chart.placed[chart.placed.length - 1]}
   {@const marked = shown ?? last}
+  {@const markedTime = formatTimestamp(marked.at, $viewerZone)}
   <figure class="space-y-2">
-    <figcaption class="flex flex-wrap items-baseline gap-x-2 text-xs text-fg-secondary">
-      <span class="text-sm font-semibold text-fg-primary">{formatPoint(marked.value)}</span>
-      <RelativeTime iso={marked.at} />
-      {#if shown === null}<span>(latest)</span>{/if}
+    <figcaption
+      class="flex flex-wrap items-baseline justify-between gap-2 text-xs text-fg-secondary"
+    >
+      <div class="flex flex-wrap items-baseline gap-x-2" aria-live="polite" aria-atomic="true">
+        <span class="text-sm font-semibold tabular-nums text-fg-primary">
+          {formatPoint(marked.value)}
+        </span>
+        <RelativeTime iso={marked.at} />
+        {#if shown === null}
+          <span>(latest)</span>
+        {:else}
+          <span class="font-mono text-[11px] tabular-nums">
+            Point {activeIndex + 1} of {points.length}
+          </span>
+        {/if}
+      </div>
       {#if line}
         <span class="inline-flex items-center gap-1.5">
           <span aria-hidden="true" class="w-4 border-t-2 border-dashed border-status-warning-dot"
@@ -50,95 +151,126 @@
       {/if}
     </figcaption>
     <div class="grid grid-cols-[auto_1fr] gap-x-2 font-mono text-[11px] text-fg-secondary">
-      <div class="flex flex-col justify-between text-right leading-none" aria-hidden="true">
+      <div
+        class="flex flex-col justify-between py-2 text-right leading-none tabular-nums"
+        aria-hidden="true"
+      >
         <span>{formatPoint(chart.high)}</span>
         <span>{formatPoint(chart.low)}</span>
       </div>
       <div
-        class="relative h-24"
-        role="img"
-        aria-label={`Chart of ${label}: from ${formatPoint(chart.placed[0].value)} to ` +
+        class="relative h-28 cursor-crosshair touch-none rounded-control border border-border-subtle
+          bg-surface px-2 py-2"
+        role="slider"
+        tabindex="0"
+        aria-label={`Chart of ${label}: from ${formatPoint(first.value)} to ` +
           `${formatPoint(last.value)}, ${points.length} points${lineText}. ` +
           "The table below has each value."}
+        aria-valuemin={1}
+        aria-valuemax={points.length}
+        aria-valuenow={activeIndex + 1}
+        aria-valuetext={`${formatPoint(marked.value)} at ${markedTime}, ` +
+          `point ${activeIndex + 1} of ${points.length}`}
         onpointermove={follow}
         onpointerdown={follow}
-        onpointerleave={() => (active = null)}
+        onpointerleave={leave}
+        onkeydown={step}
+        onblur={() => (active = null)}
       >
-        <svg
-          aria-hidden="true"
-          viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-          preserveAspectRatio="none"
-          class="h-full w-full overflow-visible"
-          fill="none"
-        >
-          {#each [0, chart.zeroY] as y}
-            <line
-              x1="0"
-              x2={WIDTH}
-              y1={y}
-              y2={y}
-              class="stroke-border-subtle"
-              vector-effect="non-scaling-stroke"
-            />
-          {/each}
-          {#if chart.lineY !== null}
-            <line
-              x1="0"
-              x2={WIDTH}
-              y1={chart.lineY}
-              y2={chart.lineY}
-              class="stroke-status-warning-dot"
+        <div bind:this={plotElement} class="relative h-full w-full">
+          <svg
+            aria-hidden="true"
+            viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
+            preserveAspectRatio="none"
+            class="h-full w-full overflow-visible"
+            fill="none"
+          >
+            {#each [0, chart.zeroY] as y}
+              <line
+                x1="0"
+                x2={WIDTH}
+                y1={y}
+                y2={y}
+                class="stroke-border-subtle"
+                vector-effect="non-scaling-stroke"
+              />
+            {/each}
+            {#if chart.lineY !== null}
+              <line
+                x1="0"
+                x2={WIDTH}
+                y1={chart.lineY}
+                y2={chart.lineY}
+                class="stroke-status-warning-dot"
+                stroke-width="2"
+                stroke-dasharray="6 4"
+                vector-effect="non-scaling-stroke"
+              />
+            {/if}
+            {#if shown}
+              <line
+                x1={shown.x}
+                x2={shown.x}
+                y1="0"
+                y2={HEIGHT}
+                class="stroke-border-strong"
+                vector-effect="non-scaling-stroke"
+              />
+            {/if}
+            <path
+              d={chart.path}
+              class="stroke-status-info-dot"
               stroke-width="2"
-              stroke-dasharray="6 4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
               vector-effect="non-scaling-stroke"
             />
-          {/if}
-          {#if shown}
-            <line
-              x1={shown.x}
-              x2={shown.x}
-              y1="0"
-              y2={HEIGHT}
-              class="stroke-border-strong"
-              vector-effect="non-scaling-stroke"
-            />
-          {/if}
-          <path
-            d={chart.path}
-            class="stroke-status-info-dot"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            vector-effect="non-scaling-stroke"
-          />
-        </svg>
-        <span
+          </svg>
+          <span
+            aria-hidden="true"
+            class="pointer-events-none absolute size-2 -translate-1/2 rounded-full
+              bg-status-info-dot ring-2 ring-surface"
+            style:left={`${(marked.x / WIDTH) * 100}%`}
+            style:top={`${(marked.y / HEIGHT) * 100}%`}
+          ></span>
+        </div>
+      </div>
+      {#if axisBounds}
+        <div
+          class="col-start-2 mt-1 flex items-center justify-between gap-2 tabular-nums"
           aria-hidden="true"
-          class="absolute size-2 -translate-1/2 rounded-full bg-status-info-dot ring-2 ring-surface"
-          style:left={`${(marked.x / WIDTH) * 100}%`}
-          style:top={`${(marked.y / HEIGHT) * 100}%`}
-        ></span>
-      </div>
-    </div>
-    <details class="text-xs text-fg-secondary">
-      <summary class="cursor-pointer py-1">Values</summary>
-      <div class="mt-2 max-h-64 overflow-y-auto">
-        <DataTable
-          caption={`Values of ${label}`}
-          columns={[{ label: "Time" }, { label: "Value", align: "right" }]}
-          density="compact"
-          variant="embedded"
         >
-          {#each points as point}
-            <tr>
-              <td class="px-4 py-1.5"><Timestamp iso={point.at} /></td>
-              <td class="px-4 py-1.5 text-right font-mono tabular-nums">
-                {formatPoint(point.value)}
-              </td>
-            </tr>
-          {/each}
-        </DataTable>
+          <time datetime={first.at} title={safeUtcTitle(first.at)}>{axisBounds[0]}</time>
+          <time datetime={last.at} title={safeUtcTitle(last.at)}>{axisBounds[1]}</time>
+        </div>
+      {/if}
+    </div>
+    {@render valuesTable()}
+  </figure>
+{:else if points.length === 1}
+  {@const single = points[0]}
+  <figure class="space-y-2">
+    <figcaption
+      class="flex flex-wrap items-baseline justify-between gap-2 rounded-control border
+        border-border-subtle bg-surface px-3 py-2 text-xs text-fg-secondary"
+    >
+      <div class="flex flex-wrap items-baseline gap-x-2">
+        <span class="text-sm font-semibold tabular-nums text-fg-primary">
+          {formatPoint(single.value)}
+        </span>
+        <RelativeTime iso={single.at} />
+        <span class="font-mono text-[11px] tabular-nums">
+          <Timestamp iso={single.at} />
+        </span>
       </div>
-    </details>
+      {#if line}
+        <span class="inline-flex items-center gap-1.5">
+          <span aria-hidden="true" class="w-4 border-t-2 border-dashed border-status-warning-dot"
+          ></span>
+          {line.label} ({formatPoint(line.value)})
+        </span>
+      {/if}
+    </figcaption>
+    {@render valuesTable()}
   </figure>
 {/if}

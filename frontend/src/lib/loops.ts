@@ -5,6 +5,7 @@ import type {
   AnalysisTriggerName,
 } from "$lib/analyses";
 import type { DesignScreenView, DesignView } from "$lib/design-canvas";
+import { formatTimestamp } from "$lib/format";
 
 export const LOOP_NAME_MAX_LENGTH = 80;
 export const PROSE_MAX_LENGTH = 2000;
@@ -432,6 +433,82 @@ export function chartOf(
     .join("");
   const lineY = line === null ? null : height - ((line - low) / span) * height;
   return { placed, path, low, high, zeroY: height + (low / span) * height, lineY };
+}
+
+export function nearestChartPointIndex(
+  placed: readonly { x: number }[],
+  clientX: number,
+  boxLeft: number,
+  boxWidth: number,
+  chartWidth: number,
+): number | null {
+  if (
+    placed.length === 0 ||
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(boxLeft) ||
+    !Number.isFinite(boxWidth) ||
+    boxWidth <= 0 ||
+    !Number.isFinite(chartWidth) ||
+    chartWidth <= 0
+  ) {
+    return null;
+  }
+  const x = ((clientX - boxLeft) / boxWidth) * chartWidth;
+  let closest = 0;
+  let best = Math.abs(placed[0].x - x);
+  for (let index = 1; index < placed.length; index += 1) {
+    const distance = Math.abs(placed[index].x - x);
+    if (distance < best) {
+      best = distance;
+      closest = index;
+    }
+  }
+  return closest;
+}
+
+export function stepChartPointIndex(key: string, current: number, count: number): number | null {
+  if (count <= 0) {
+    return null;
+  }
+  const last = count - 1;
+  const clamped = Math.max(0, Math.min(last, current));
+  switch (key) {
+    case "ArrowLeft":
+      return Math.max(0, clamped - 1);
+    case "ArrowRight":
+      return Math.min(last, clamped + 1);
+    case "Home":
+      return 0;
+    case "End":
+      return last;
+    default:
+      return null;
+  }
+}
+
+export function formatChartAxisBounds(
+  firstIso: string,
+  lastIso: string,
+  zone: string,
+): [string, string] {
+  const firstFull = formatTimestamp(firstIso, zone, "full");
+  const lastFull = formatTimestamp(lastIso, zone, "full");
+  if (firstFull === "—" || lastFull === "—") {
+    return [firstFull, lastFull];
+  }
+  const [firstDate, firstClock] = firstFull.split(" ");
+  const [lastDate, lastClock] = lastFull.split(" ");
+  const firstHm = firstClock.slice(0, 5);
+  const lastHm = lastClock.slice(0, 5);
+  if (firstDate === lastDate) {
+    const showSeconds =
+      firstHm === lastHm || firstClock.slice(6, 8) !== "00" || lastClock.slice(6, 8) !== "00";
+    return showSeconds ? [firstClock, lastClock] : [firstHm, lastHm];
+  }
+  if (firstDate.slice(0, 4) === lastDate.slice(0, 4)) {
+    return [`${firstDate.slice(5)} ${firstHm}`, `${lastDate.slice(5)} ${lastHm}`];
+  }
+  return [`${firstDate} ${firstHm}`, `${lastDate} ${lastHm}`];
 }
 
 type Tone = "ok" | "error" | "warning" | "info" | "neutral";
