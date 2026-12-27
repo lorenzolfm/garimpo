@@ -708,7 +708,6 @@ fn normalizes_repo_urls_consistently_and_rejects_invalid_ones() {
         ("https://GITHUB.COM/lorenzolfm/elo.git", "https://github.com/lorenzolfm/elo"),
         ("HTTPS://GitHub.Com:443/lorenzolfm/elo.git", "https://github.com/lorenzolfm/elo"),
         ("https://Git.Example.Com:8443/Team/Repo.git", "https://git.example.com:8443/Team/Repo"),
-        ("https://github.com/lorenzolfm/elo.git.git", "https://github.com/lorenzolfm/elo.git"),
         (max_url.as_str(), max_url.as_str()),
     ] {
         assert_eq!(
@@ -732,6 +731,7 @@ fn normalizes_repo_urls_consistently_and_rejects_invalid_ones() {
         "https://-bad.com/lorenzolfm/elo",
         "https://github.com/lorenzolfm/elo/",
         "https://github.com/lorenzolfm/.git",
+        "https://github.com/lorenzolfm/elo.git.git",
         "https://github.com/lorenzolfm/..git",
         "https://github.com/lorenzolfm/...git",
         "https://github.com/lorenzolfm/elo?token=1",
