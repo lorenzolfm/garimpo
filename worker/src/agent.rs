@@ -530,8 +530,7 @@ async fn memory_mib() -> Result<u32, std::io::Error> {
 }
 
 pub(crate) fn disk_free_mib(path: &std::path::Path) -> Result<u64, std::io::Error> {
-    let stat = rustix::fs::statvfs(path)?;
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)
+    Ok(crate::nix_gc::DiskUsage::for_path(path)?.available_mib())
 }
 
 async fn hardware(
