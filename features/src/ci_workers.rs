@@ -2,11 +2,18 @@ pub const LIST_LIMIT_DEFAULT: u16 = 100;
 pub const LIST_LIMIT_MAX: u16 = 500;
 pub const PAIRING_TOKEN_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
 
+const _: () = assert!(
+    crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES <= database::types::ci::CI_TOKEN_TEXT_BYTES_MAX
+);
+
 pub type Error = crate::mcp_tokens::Error;
 
 fn generate_token()
 -> Result<(zeroize::Zeroizing<String>, database::types::ci::CiTokenDigest), Error> {
-    let token = crate::mcp_tokens::generate_random_token("")?;
+    let token = crate::mcp_tokens::generate_random_token(None)?;
+    assert!(!token.is_empty());
+    assert_eq!(token.len(), crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES);
+    assert!(token.len() <= database::types::ci::CI_TOKEN_TEXT_BYTES_MAX);
     let digest = database::types::ci::CiTokenDigest::from_token_bytes(token.as_bytes());
     Ok((token, digest))
 }
