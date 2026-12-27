@@ -1,6 +1,44 @@
+<script module lang="ts">
+  import { horizontalScrollFades } from "$lib/scroll-fades";
+
+  export interface TableScrollState {
+    readonly canScroll: boolean;
+    readonly showStartFade: boolean;
+    readonly showEndFade: boolean;
+  }
+
+  export const NO_TABLE_SCROLL_STATE: TableScrollState = Object.freeze({
+    canScroll: false,
+    showStartFade: false,
+    showEndFade: false,
+  });
+
+  const OVERFLOW_EPSILON_PX = 1;
+
+  type HorizontalScrollMetrics = Pick<HTMLElement, "scrollLeft" | "clientWidth" | "scrollWidth">;
+
+  export function measureTableScroll(metrics: HorizontalScrollMetrics): TableScrollState {
+    const { clientWidth, scrollWidth } = metrics;
+    if (
+      !Number.isFinite(clientWidth) ||
+      !Number.isFinite(scrollWidth) ||
+      clientWidth <= 0 ||
+      scrollWidth <= clientWidth + OVERFLOW_EPSILON_PX
+    ) {
+      return NO_TABLE_SCROLL_STATE;
+    }
+
+    const fades = horizontalScrollFades(metrics);
+    return {
+      canScroll: true,
+      showStartFade: fades.showStartFade,
+      showEndFade: fades.showEndFade,
+    };
+  }
+</script>
+
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { horizontalScrollFades, NO_SCROLL_FADES, type ScrollFades } from "$lib/scroll-fades";
   import SurfaceCard from "./SurfaceCard.svelte";
 
   export type DataTableAlign = "left" | "right";
@@ -58,36 +96,17 @@
     children,
   }: Props = $props();
 
-  let scrollEl: HTMLDivElement | undefined = $state();
-  let fades = $state<ScrollFades>(NO_SCROLL_FADES);
+  const uid = $props.id();
 
-  function syncScrollFades() {
-    if (!scrollEl) {
-      fades = NO_SCROLL_FADES;
-      return;
-    }
-    fades = horizontalScrollFades(scrollEl);
-  }
+  let scrollContainerEl = $state<HTMLDivElement | undefined>(undefined);
+  let tableEl = $state<HTMLTableElement | undefined>(undefined);
+  let scrollState = $state.raw<TableScrollState>(NO_TABLE_SCROLL_STATE);
 
-  $effect(() => {
-    const container = scrollEl;
-    if (!container) {
-      fades = NO_SCROLL_FADES;
-      return;
-    }
-    syncScrollFades();
-    if (typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const observer = new ResizeObserver(() => {
-      syncScrollFades();
-    });
-    observer.observe(container);
-    if (container.firstElementChild) {
-      observer.observe(container.firstElementChild);
-    }
-    return () => observer.disconnect();
-  });
+  let focusedTooltipIndex = $state<number | null>(null);
+  let hoveredTooltipIndex = $state<number | null>(null);
+  let toggledTooltipIndex = $state<number | null>(null);
+  let dismissedTooltipIndex = $state<number | null>(null);
+  let pointerFocusedTooltip = false;
 
   const densityStyles: Record<DataTableDensity, DataTableDensityStyle> = {
     default: {
@@ -187,6 +206,143 @@
     }
   }
 
+  function updateScrollState() {
+    if (!scrollContainerEl) {
+      scrollState = NO_TABLE_SCROLL_STATE;
+      return;
+    }
+    const next = measureTableScroll(scrollContainerEl);
+    if (
+      next.canScroll !== scrollState.canScroll ||
+      next.showStartFade !== scrollState.showStartFade ||
+      next.showEndFade !== scrollState.showEndFade
+    ) {
+      scrollState = next;
+    }
+  }
+
+  $effect(() => {
+    const scroller = scrollContainerEl;
+    const table = tableEl;
+    void columns;
+    if (!scroller) {
+      scrollState = NO_TABLE_SCROLL_STATE;
+      return;
+    }
+
+    updateScrollState();
+    scroller.addEventListener("scroll", updateScrollState, { passive: true });
+
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(() => {
+        updateScrollState();
+      });
+      observer.observe(scroller);
+      if (table) {
+        observer.observe(table);
+      }
+      return () => {
+        scroller.removeEventListener("scroll", updateScrollState);
+        observer.disconnect();
+      };
+    }
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", updateScrollState);
+      return () => {
+        scroller.removeEventListener("scroll", updateScrollState);
+        window.removeEventListener("resize", updateScrollState);
+      };
+    }
+
+    return () => {
+      scroller.removeEventListener("scroll", updateScrollState);
+    };
+  });
+
+  function isTooltipOpen(index: number): boolean {
+    return (
+      dismissedTooltipIndex !== index &&
+      (focusedTooltipIndex === index ||
+        hoveredTooltipIndex === index ||
+        toggledTooltipIndex === index)
+    );
+  }
+
+  function handleTooltipPointerDown() {
+    pointerFocusedTooltip = true;
+  }
+
+  function handleTooltipFocus(index: number) {
+    if (pointerFocusedTooltip) {
+      return;
+    }
+    focusedTooltipIndex = index;
+    if (dismissedTooltipIndex === index) {
+      dismissedTooltipIndex = null;
+    }
+  }
+
+  function handleTooltipBlur(index: number) {
+    pointerFocusedTooltip = false;
+    if (focusedTooltipIndex === index) {
+      focusedTooltipIndex = null;
+    }
+    if (toggledTooltipIndex === index) {
+      toggledTooltipIndex = null;
+    }
+    if (dismissedTooltipIndex === index) {
+      dismissedTooltipIndex = null;
+    }
+  }
+
+  function handleTooltipClick(index: number) {
+    pointerFocusedTooltip = false;
+    if (toggledTooltipIndex === index) {
+      toggledTooltipIndex = null;
+      if (focusedTooltipIndex === index) {
+        focusedTooltipIndex = null;
+      }
+      if (hoveredTooltipIndex === index) {
+        hoveredTooltipIndex = null;
+      }
+    } else {
+      toggledTooltipIndex = index;
+      if (dismissedTooltipIndex === index) {
+        dismissedTooltipIndex = null;
+      }
+    }
+  }
+
+  function handleTooltipKeydown(event: KeyboardEvent, index: number) {
+    if (event.key === "Escape" && isTooltipOpen(index)) {
+      event.stopPropagation();
+      dismissedTooltipIndex = index;
+      if (focusedTooltipIndex === index) {
+        focusedTooltipIndex = null;
+      }
+      if (hoveredTooltipIndex === index) {
+        hoveredTooltipIndex = null;
+      }
+      if (toggledTooltipIndex === index) {
+        toggledTooltipIndex = null;
+      }
+    }
+  }
+
+  function handleTooltipMouseEnter(index: number) {
+    hoveredTooltipIndex = index;
+    if (dismissedTooltipIndex === index) {
+      dismissedTooltipIndex = null;
+    }
+  }
+
+  function handleTooltipMouseLeave(index: number) {
+    if (hoveredTooltipIndex === index) {
+      hoveredTooltipIndex = null;
+    }
+  }
+
   const containerClass = $derived(className ? `overflow-hidden ${className}` : "overflow-hidden");
 
   const resolved = $derived.by(() => {
@@ -208,40 +364,24 @@
     {@render header()}
   {/if}
   <div
-    class="data-table-frame relative"
+    class={["data-table-frame relative", header ? "rounded-b-[inherit]" : "rounded-[inherit]"]}
     data-sticky-header={stickyHeader ? "true" : undefined}
     data-sticky-last-column={stickyLastColumn ? "true" : undefined}
-    data-scroll-start={fades.showStartFade ? "true" : undefined}
-    data-scroll-end={fades.showEndFade ? "true" : undefined}
+    data-scroll-start={scrollState.showStartFade ? "true" : undefined}
+    data-scroll-end={scrollState.showEndFade ? "true" : undefined}
   >
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll the table here.) -->
     <div
-      aria-hidden="true"
+      bind:this={scrollContainerEl}
+      tabindex={scrollState.canScroll || resolved.maxHeightClass ? 0 : undefined}
+      role="region"
+      aria-label={caption}
       class={[
-        "pointer-events-none absolute inset-y-0 left-0 z-20 w-6",
-        "bg-gradient-to-r from-surface to-transparent transition-opacity duration-150",
-        fades.showStartFade ? "opacity-100" : "opacity-0",
+        "overflow-x-auto rounded-[inherit] focus-visible:-outline-offset-2",
+        resolved.maxHeightClass,
       ]}
-    ></div>
-    {#if !stickyLastColumn}
-      <div
-        aria-hidden="true"
-        class={[
-          "pointer-events-none absolute inset-y-0 right-0 z-20 w-6",
-          "bg-gradient-to-l from-surface to-transparent transition-opacity duration-150",
-          fades.showEndFade ? "opacity-100" : "opacity-0",
-        ]}
-      ></div>
-    {/if}
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <div
-      bind:this={scrollEl}
-      onscroll={syncScrollFades}
-      tabindex={resolved.maxHeightClass ? 0 : undefined}
-      role={resolved.maxHeightClass ? "region" : undefined}
-      aria-label={resolved.maxHeightClass ? caption : undefined}
-      class={["overflow-x-auto", resolved.maxHeightClass]}
     >
-      <table class="w-full border-collapse text-left text-sm">
+      <table bind:this={tableEl} class="w-full border-collapse text-left text-sm">
         <caption
           class={captionVisible
             ? "border-b border-border-subtle bg-surface-header/50 px-4 py-2.5 text-left text-xs " +
@@ -252,21 +392,95 @@
         </caption>
         <thead class={resolved.style.thead}>
           <tr>
-            {#each columns as column}
-              <th
-                scope="col"
-                title={column.title}
-                class={[
-                  resolved.style.headerCell,
-                  resolveAlignClass(column.align),
-                  stickyHeader &&
-                    "sticky top-0 z-10 bg-surface-header " +
-                      "shadow-[inset_0_-1px_0_var(--color-border-subtle)]",
-                  column.class,
-                ]}
-              >
-                {column.label}
-              </th>
+            {#each columns as column, index}
+              {#if column.title !== undefined}
+                {@const tooltipId = `${uid}-col-tip-${index}`}
+                {@const open = isTooltipOpen(index)}
+                <th
+                  scope="col"
+                  title={column.title}
+                  class={[
+                    resolved.style.headerCell,
+                    resolveAlignClass(column.align),
+                    stickyHeader &&
+                      "sticky top-0 z-10 bg-surface-header " +
+                        "shadow-[inset_0_-1px_0_var(--color-border-subtle)]",
+                    column.class,
+                  ]}
+                >
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <span
+                    class={[
+                      "relative inline-flex items-center gap-1.5",
+                      column.align === "right" && "justify-end",
+                    ]}
+                    onmouseenter={() => handleTooltipMouseEnter(index)}
+                    onmouseleave={() => handleTooltipMouseLeave(index)}
+                  >
+                    <span>{column.label}</span>
+                    <button
+                      type="button"
+                      aria-label={`${column.label} info`}
+                      aria-describedby={tooltipId}
+                      aria-expanded={open ? "true" : "false"}
+                      onpointerdown={handleTooltipPointerDown}
+                      onfocus={() => handleTooltipFocus(index)}
+                      onblur={() => handleTooltipBlur(index)}
+                      onclick={() => handleTooltipClick(index)}
+                      onkeydown={(event) => handleTooltipKeydown(event, index)}
+                      class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full
+                             text-fg-muted transition-colors hover:text-fg-primary
+                             focus-visible:text-fg-primary"
+                    >
+                      <svg
+                        aria-hidden="true"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        class="h-3.5 w-3.5"
+                      >
+                        <circle cx="8" cy="8" r="6.25" />
+                        <path d="M8 7.25v3.5" stroke-linecap="round" />
+                        <circle cx="8" cy="5" r="0.6" fill="currentColor" stroke="none" />
+                      </svg>
+                    </button>
+                    <span
+                      id={tooltipId}
+                      role="tooltip"
+                      data-visible={open ? "true" : "false"}
+                      class={[
+                        "absolute top-full z-30 w-56 pt-1.5 text-left font-sans text-xs " +
+                          "font-normal tracking-normal normal-case whitespace-normal " +
+                          "transition-opacity duration-150",
+                        column.align === "right" ? "right-0" : "left-0",
+                        open ? "opacity-100" : "pointer-events-none opacity-0",
+                      ]}
+                    >
+                      <span
+                        class="block rounded-control border border-border-default bg-surface
+                               px-2.5 py-1.5 text-fg-primary shadow-sm"
+                      >
+                        {column.title}
+                      </span>
+                    </span>
+                  </span>
+                </th>
+              {:else}
+                <th
+                  scope="col"
+                  class={[
+                    resolved.style.headerCell,
+                    resolveAlignClass(column.align),
+                    stickyHeader &&
+                      "sticky top-0 z-10 bg-surface-header " +
+                        "shadow-[inset_0_-1px_0_var(--color-border-subtle)]",
+                    column.class,
+                  ]}
+                >
+                  {column.label}
+                </th>
+              {/if}
             {/each}
           </tr>
         </thead>
@@ -275,6 +489,22 @@
         </tbody>
       </table>
     </div>
+    {#if scrollState.showStartFade}
+      <div
+        aria-hidden="true"
+        data-table-scroll-fade="start"
+        class="pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-linear-to-r from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if !stickyLastColumn && scrollState.showEndFade}
+      <div
+        aria-hidden="true"
+        data-table-scroll-fade="end"
+        class="pointer-events-none absolute inset-y-0 right-0 z-10 w-8 bg-linear-to-l from-surface
+               to-transparent"
+      ></div>
+    {/if}
   </div>
 {/snippet}
 

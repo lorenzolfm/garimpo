@@ -27,6 +27,8 @@ let runsPage;
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
 let dataTable;
+/** @type {typeof import("../src/lib/components/ui/DataTable.svelte").measureTableScroll} */
+let measureTableScroll;
 /** @type {import("svelte").Component<any>} */
 let statusBadge;
 
@@ -43,7 +45,9 @@ before(async () => {
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
-  dataTable = (await vite.ssrLoadModule("/src/lib/components/ui/DataTable.svelte")).default;
+  const dataTableModule = await vite.ssrLoadModule("/src/lib/components/ui/DataTable.svelte");
+  dataTable = dataTableModule.default;
+  measureTableScroll = dataTableModule.measureTableScroll;
   statusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
 });
 
@@ -332,6 +336,98 @@ describe("DataTable semantics", () => {
       /<th[^>]*scope="col"[^>]*title="Median of up to three earlier main runs"[^>]*>/,
     );
     assert.match(body, /<tbody[^>]*class="[^"]*\bdivide-y\b[^"]*\bdivide-border-subtle\b[^"]*"/);
+  });
+
+  it("exposes region semantics without extra tab stops or edge fades when non-overflowing", () => {
+    const rows = createRawSnippet(() => ({
+      render: () => "<tr><td>alpha</td><td>ok</td></tr>",
+    }));
+    const { body } = render(dataTable, {
+      props: {
+        caption: "Operational Runs",
+        columns: [{ label: "Name" }, { label: "State" }],
+        children: rows,
+      },
+    });
+
+    assert.match(
+      body,
+      new RegExp(
+        `<div[^>]*role="region"[^>]*aria-label="Operational Runs"[^>]*` +
+          `class="[^"]*\\boverflow-x-auto\\b[^"]*"[^>]*>`,
+      ),
+    );
+    assert.doesNotMatch(body, /role="region"[^>]*tabindex=/);
+    assert.doesNotMatch(body, /data-table-scroll-fade=/);
+  });
+
+  it("computes horizontal overflow and edge fade state across scroll boundaries", () => {
+    /** @type {[number, number, number, boolean, boolean, boolean][]} */
+    const cases = [
+      [0, 800, 640, false, false, false],
+      [0, 342, 343, false, false, false],
+      [0, 342, 680, true, false, true],
+      [120, 342, 680, true, true, true],
+      [338, 342, 680, true, true, false],
+      [1, 342, 344, true, false, false],
+      [0, 0, 0, false, false, false],
+      [Number.NaN, 342, 680, true, false, false],
+      [0, Number.NaN, 680, false, false, false],
+    ];
+
+    for (const [
+      scrollLeft,
+      clientWidth,
+      scrollWidth,
+      canScroll,
+      showStartFade,
+      showEndFade,
+    ] of cases) {
+      assert.deepEqual(measureTableScroll({ scrollLeft, clientWidth, scrollWidth }), {
+        canScroll,
+        showStartFade,
+        showEndFade,
+      });
+    }
+  });
+
+  it("exposes keyboard-focusable info tooltips only for columns with title descriptions", () => {
+    const rows = createRawSnippet(() => ({
+      render: () => "<tr><td>alpha</td><td class='text-right'>+0.5s</td></tr>",
+    }));
+    const { body } = render(dataTable, {
+      props: {
+        caption: "Slowest tests",
+        variant: "embedded",
+        density: "compact",
+        columns: [
+          { label: "Test" },
+          {
+            label: "Change from main median",
+            align: "right",
+            title: "Median of up to three earlier main runs",
+          },
+        ],
+        children: rows,
+      },
+    });
+
+    const buttons = extractElements(body, "button");
+    assert.equal(buttons.length, 1, "expected info button only on column with title");
+    assert.match(buttons[0], /\btype="button"/);
+    assert.match(buttons[0], /\baria-label="Change from main median info"/);
+    assert.match(buttons[0], /\baria-expanded="false"/);
+    const describedByMatch = /\baria-describedby="([^"]+)"/.exec(buttons[0]);
+    assert.ok(describedByMatch !== null, "expected aria-describedby on column info button");
+
+    const tooltipId = describedByMatch[1];
+    assert.match(
+      body,
+      new RegExp(
+        `<span[^>]*\\bid="${escapeRegExp(tooltipId)}"[^>]*\\brole="tooltip"[^>]*>` +
+          `[\\s\\S]*?Median of up to three earlier main runs[\\s\\S]*?<\\/span>`,
+      ),
+    );
   });
 });
 
