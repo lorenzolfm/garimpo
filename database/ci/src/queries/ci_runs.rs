@@ -6415,6 +6415,7 @@ fn reported_before(
     eval: &JobRow,
     reported: &std::collections::BTreeSet<&str>,
 ) -> std::collections::BTreeSet<crate::types::JobId> {
+    assert_eq!(eval.kind, crate::types::JobKind::NixEval);
     let is_named = |job: &JobRow| job.id != eval.id && reported.contains(job.name.as_str());
     let is_only_evaluation =
         stored.iter().filter(|job| job.kind == crate::types::JobKind::NixEval).count() == 1;
@@ -6424,11 +6425,13 @@ fn reported_before(
         .filter(|job| is_only_evaluation || is_named(job))
         .map(|job| job.created_at)
         .collect();
-    stored
+    let before: std::collections::BTreeSet<crate::types::JobId> = stored
         .iter()
         .filter(|job| is_named(job) || earlier_reports.contains(&job.created_at))
         .map(|job| job.id)
-        .collect()
+        .collect();
+    assert!(!before.contains(&eval.id), "an evaluation doesn't report itself");
+    before
 }
 
 enum EarlierReport {
@@ -6444,9 +6447,9 @@ fn compare_with_earlier_report(
 ) -> Result<EarlierReport, crate::Error> {
     let names: std::collections::BTreeSet<&str> =
         reported.iter().map(|job| job.name.as_str()).collect();
+    assert_eq!(names.len(), reported.len(), "the caller refuses duplicate names");
     let before = reported_before(&stored, eval, &names);
-    let has_duplicates = names.len() < reported.len();
-    if before.is_empty() || has_duplicates {
+    if before.is_empty() {
         return Ok(EarlierReport::None(stored));
     }
     let mut unmatched: std::collections::BTreeMap<crate::types::JobName, JobRow> = stored
@@ -6637,6 +6640,11 @@ pub async fn report_eval_jobs(
         job.required_labels = labels;
     }
     let new_jobs = labelled_jobs.as_slice();
+    let names: std::collections::BTreeSet<&crate::types::JobName> =
+        new_jobs.iter().map(|job| &job.name).collect();
+    if names.len() < new_jobs.len() {
+        return Ok(ReportEvalJobsOutcome::InvalidDag);
+    }
     let existing_rows = match compare_with_earlier_report(existing_rows, &eval_row, new_jobs)? {
         EarlierReport::None(existing_rows) => existing_rows,
         EarlierReport::Same(jobs) => {
