@@ -44,11 +44,11 @@
   const place = $derived(row.sharesCause ? "" : placeText(row));
   const title =
     "block w-full py-3 text-left text-sm font-medium text-fg-primary " +
-    "hover:text-accent-hover sm:py-2";
+    "underline-offset-2 hover:underline sm:py-2";
   const clamp = "line-clamp-2 sm:block sm:truncate";
   const startLink =
-    "inline-flex min-h-11 items-center rounded-control border border-border-strong px-3 " +
-    "text-xs font-semibold text-accent transition-opacity hover:border-accent sm:min-h-8";
+    "inline-flex min-h-11 items-center rounded-control border border-border-control px-3 " +
+    "text-xs font-semibold text-fg-primary transition-opacity hover:border-fg-primary sm:min-h-8";
 </script>
 
 {#snippet stateIcon(item: InboxMemberView)}
@@ -70,7 +70,7 @@
       {/if}
       {#if item.issueUrl}
         <a
-          class="ml-1 text-accent underline underline-offset-2 hover:text-accent-hover"
+          class="ml-1 text-fg-primary underline underline-offset-2 hover:decoration-2"
           href={item.issueUrl}
           rel="noopener noreferrer"
         >
@@ -246,7 +246,7 @@
                   data-row
                   href={itemHref(item)}
                   class="min-w-0 flex-1 text-sm font-medium wrap-anywhere text-fg-primary
-                         hover:text-accent-hover"
+                         underline-offset-2 hover:underline"
                 >
                   {item.title}
                 </a>

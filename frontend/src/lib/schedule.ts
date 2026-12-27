@@ -768,7 +768,7 @@ export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
     tone: "warning",
     blockClass:
       "border-status-missed-border bg-status-missed-bg text-status-missed-text " +
-      "hover:border-status-missed-dot/70",
+      "hover:border-status-missed-text",
     dotClass: "bg-status-missed-dot",
   },
   cancelled: {

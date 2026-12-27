@@ -8,7 +8,7 @@
   let { detail }: { detail: SuggestionDetailView } = $props();
 
   const suggestion = $derived(detail.item.suggestion);
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
 
 <div class="space-y-5">

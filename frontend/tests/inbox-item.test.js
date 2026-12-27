@@ -370,7 +370,8 @@ describe("item page", () => {
     const card = cardOf(body);
     assert.match(card, /Where to start/);
     assert.match(card, /aria-label="Start solution A: Find the cause"/);
-    assert.doesNotMatch(card, /border-accent\/60/);
+    assert.match(card, /border-border-subtle/);
+    assert.doesNotMatch(card, /border-fg-primary/);
     assert.match(body, /No model wrote this\. It is the evidence/);
   });
 

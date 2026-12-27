@@ -212,7 +212,7 @@
       <div
         class={[
           "relative border-l border-border-subtle",
-          isToday && "bg-accent/[0.03]",
+          isToday && "bg-fg-primary/[0.03]",
           isLastBand && dayIndex === days.length - 1 && "rounded-br-lg",
         ]}
         style={`height: ${bandHeightPx}px;`}
@@ -235,7 +235,7 @@
               onSelectOpenSlot(dateKey, startMinute, event.currentTarget)}
             class={[
               "absolute inset-x-0 z-10 cursor-pointer border-t text-left",
-              "hover:bg-accent/10 focus-visible:z-30 focus-visible:bg-accent/12",
+              "hover:bg-fg-primary/10 focus-visible:z-30 focus-visible:bg-fg-primary/12",
               hour % 2 === 0 ? "border-border-subtle/70" : "border-border-subtle/25",
             ]}
             style={`top: ${rowIndex * HOUR_HEIGHT_PX}px; height: ${HOUR_HEIGHT_PX}px;`}
@@ -245,12 +245,12 @@
         {#if showNowLine}
           <div
             aria-hidden="true"
-            class="pointer-events-none absolute inset-x-0 z-[15] border-t border-accent"
+            class="pointer-events-none absolute inset-x-0 z-[15] border-t border-fg-primary"
             style={`top: ${(((nowMinuteOfDay - bandStartMinute) / 60) * HOUR_HEIGHT_PX).toFixed(
               1,
             )}px;`}
           >
-            <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-accent"></span>
+            <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-fg-primary"></span>
           </div>
         {/if}
 
@@ -289,7 +289,7 @@
               !segment.continuesToNextDay && "rounded-b-md",
               (segment.continuesFromPreviousDay || segment.continuesToNextDay) && "border-dashed",
               visual.blockClass,
-              selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
+              selected && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
             ]}
           >
             <div class="min-w-0">
@@ -334,7 +334,7 @@
                   {/if}
                 </p>
                 {#if showBlockTz && segment.slot.scheduleTimeZone}
-                  <p class="truncate font-mono text-[10px] text-accent-hover">
+                  <p class="truncate font-mono text-[10px]">
                     {formatSlotTimeRange(
                       segment.slot.startsAt,
                       segment.slot.endsAt,
@@ -398,12 +398,12 @@
       {#each days as dateKey (dateKey)}
         {@const header = formatDayHeader(dateKey)}
         {@const isToday = dateKey === todayDateKey}
-        <div class={["border-l border-border-subtle px-2.5 py-2.5", isToday && "bg-accent/8"]}>
+        <div class={["border-l border-border-subtle px-2.5 py-2.5", isToday && "bg-fg-primary/8"]}>
           <div class="flex items-center justify-between gap-1">
             <span
               class={[
                 "font-mono text-xs font-semibold uppercase tracking-wider",
-                isToday ? "text-accent" : "text-fg-secondary",
+                isToday ? "text-fg-primary" : "text-fg-secondary",
               ]}
             >
               {header.weekdayShort}
@@ -431,7 +431,9 @@
         </div>
         {#each days as dateKey (dateKey)}
           {@const isToday = dateKey === todayDateKey}
-          <div class={["min-w-0 border-l border-border-subtle p-1", isToday && "bg-accent/[0.03]"]}>
+          <div
+            class={["min-w-0 border-l border-border-subtle p-1", isToday && "bg-fg-primary/[0.03]"]}
+          >
             {#if ciEntriesByDay[dateKey].length > 0}
               {@const dayLabel = formatDayHeader(dateKey).fullLabel}
               <ul class="space-y-1" aria-label={`CI schedules on ${dayLabel}`}>
@@ -490,7 +492,7 @@
         aria-label={header.fullLabel}
         class={[
           "rounded-lg border bg-surface p-3.5",
-          isToday ? "border-accent/45" : "border-border-default",
+          isToday ? "border-fg-secondary" : "border-border-default",
         ]}
       >
         <div class="flex items-center justify-between gap-2">
@@ -506,7 +508,7 @@
             aria-label={`Book slot on ${header.fullLabel}`}
             onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
               onSelectOpenSlot(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
-            class="min-h-9 bg-surface-elevated px-2.5 hover:border-accent/60 hover:text-accent"
+            class="min-h-9 bg-surface-elevated px-2.5 hover:border-fg-primary"
           >
             + Book
           </Button>
@@ -537,7 +539,7 @@
                   class={[
                     "block min-h-11 rounded-md border px-3 py-2.5 transition-colors",
                     visual.blockClass,
-                    selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
+                    selected && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
                   ]}
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">

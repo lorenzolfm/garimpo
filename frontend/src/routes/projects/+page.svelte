@@ -329,7 +329,7 @@
           rel="noreferrer"
           target="_blank"
           class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
-                 hover:text-accent"
+                 hover:decoration-2"
         >
           Open GitHub App settings
         </a>
@@ -350,7 +350,7 @@
           <a
             href={`/projects/${project.slug}`}
             class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
-                   hover:text-accent"
+                   hover:decoration-2"
           >
             Inspect {project.slug}
           </a>
@@ -390,7 +390,7 @@
                   <a
                     href={`/projects/${project.slug}`}
                     class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
-                         transition-colors hover:text-accent hover:underline"
+                         transition-colors hover:underline"
                   >
                     {project.slug}
                   </a>
@@ -403,7 +403,7 @@
                       href={`/runs/${defaultBranchRun.id}`}
                       aria-label={runAriaLabel}
                       class="inline-flex flex-wrap items-center gap-1.5 rounded-control text-xs
-                             text-fg-secondary transition-colors hover:text-accent"
+                             text-fg-secondary transition-colors hover:text-fg-primary"
                     >
                       <StatusBadge
                         tone={stateTone(defaultBranchRun.state)}
@@ -474,7 +474,7 @@
                       rel="noreferrer"
                       target="_blank"
                       class="ml-1 font-medium text-fg-primary underline underline-offset-2
-                             transition-colors hover:text-accent"
+                             transition-colors hover:decoration-2"
                     >
                       GitHub App settings
                     </a>
@@ -488,7 +488,7 @@
                       href="#starter-ci-config"
                       onclick={openStarterCiConfig}
                       class="ml-1 font-medium text-fg-primary underline underline-offset-2
-                             transition-colors hover:text-accent"
+                             transition-colors hover:decoration-2"
                     >
                       Add a starter ci.toml
                     </a>
@@ -505,7 +505,7 @@
                     <a
                       href={`/projects/${project.slug}`}
                       class="shrink-0 font-medium text-fg-primary underline underline-offset-2
-                             transition-colors hover:text-accent"
+                             transition-colors hover:decoration-2"
                     >
                       View details
                     </a>
@@ -557,7 +557,7 @@
               rel="noreferrer"
               target="_blank"
               class="font-medium text-fg-primary underline underline-offset-2 transition-colors
-                     hover:text-accent"
+                     hover:decoration-2"
             >
               GitHub App settings
             </a>.
@@ -667,8 +667,8 @@
                   <div class="flex flex-wrap items-center gap-2">
                     <a
                       href={`https://github.com/${repo.repository}`}
-                      class="font-mono text-sm font-medium text-fg-primary transition-colors
-                             hover:text-accent"
+                      class="font-mono text-sm font-medium text-fg-primary underline-offset-2
+                             hover:underline"
                       rel="noreferrer"
                       target="_blank">{repo.repository}</a
                     >
@@ -826,12 +826,7 @@
               checked={modeValue === "gate"}
               onchange={() => (modeValue = "gate")}
             >
-              <span
-                class={[
-                  "block font-mono text-xs font-semibold",
-                  modeValue === "gate" ? "text-accent" : "text-fg-primary",
-                ]}
-              >
+              <span class="block font-mono text-xs font-semibold text-fg-primary">
                 Gate (default)
               </span>
               <span class="mt-1 block text-xs text-fg-secondary">

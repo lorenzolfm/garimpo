@@ -1,6 +1,7 @@
 <script lang="ts">
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { page } from "$app/state";
+  import BrandMark from "$lib/components/BrandMark.svelte";
   import { Button, TextInput } from "$lib/components/ui";
   import { ACT_NOW_KEY, ACT_NOW_REFRESH_MS, actNowText, isAway } from "$lib/inbox";
   import { assertNever } from "$lib/invariant";
@@ -509,7 +510,7 @@
 
 {#snippet sectionIcon(icon: NavSectionIcon, active: boolean)}
   <svg
-    class={`h-4 w-4 shrink-0 ${active ? "text-accent" : "text-current"}`}
+    class={`h-4 w-4 shrink-0 ${active ? "text-fg-primary" : "text-current"}`}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
@@ -560,7 +561,7 @@
   <a
     href="#main-content"
     class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
-           focus:inline-flex focus:items-center focus:rounded-control focus:bg-accent
+           focus:inline-flex focus:items-center focus:rounded-control focus:bg-fg-primary
            focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
            focus:text-canvas focus:shadow-lg focus:ring-2 focus:ring-canvas
            focus:outline-2 focus:outline-offset-2 focus:outline-fg-primary"
@@ -579,9 +580,10 @@
         <a
           href="/"
           onclick={() => closeMobileMenu(false)}
-          class="inline-flex min-h-11 items-center rounded-sm font-mono text-lg font-semibold
-                 tracking-tight text-accent transition-colors hover:text-accent-hover"
+          class="inline-flex min-h-11 items-center gap-2 rounded-sm font-mono text-lg font-semibold
+                 tracking-tight text-fg-primary"
         >
+          <BrandMark class="h-6 w-6" />
           garimpo
         </a>
         <span
@@ -608,8 +610,8 @@
                        focus-visible:-outline-offset-2 aria-[current=page]:text-fg-primary
                        aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-1.5
                        aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-                       aria-[current=page]:after:rounded-full aria-[current=page]:after:bg-accent
-                       xl:-mx-2.5 xl:px-2.5"
+                       aria-[current=page]:after:rounded-full
+                       aria-[current=page]:after:bg-fg-primary xl:-mx-2.5 xl:px-2.5"
               >
                 {section.label}
                 {#if section.href === "/inbox"}
@@ -637,7 +639,7 @@
                        focus-visible:-outline-offset-2 data-[active=true]:text-fg-primary
                        data-[active=true]:after:absolute data-[active=true]:after:inset-x-1.5
                        data-[active=true]:after:bottom-0 data-[active=true]:after:h-0.5
-                       data-[active=true]:after:rounded-full data-[active=true]:after:bg-accent
+                       data-[active=true]:after:rounded-full data-[active=true]:after:bg-fg-primary
                        xl:-mx-2.5 xl:px-2.5"
               >
                 <span>{activeSecondarySection?.label ?? "More"}</span>
@@ -814,8 +816,9 @@
       {:else if data.admin?.status === "must_change_password"}
         <div class="flex items-center gap-4">
           <span
-            class="hidden rounded-control border border-accent/40 bg-accent/10 px-2.5 py-1 font-mono
-                   text-xs whitespace-nowrap text-accent-hover sm:inline-flex"
+            class="hidden rounded-control border border-status-warning-border
+                   bg-status-warning-bg px-2.5 py-1 font-mono text-xs whitespace-nowrap
+                   text-status-warning-text sm:inline-flex"
           >
             Password change required
           </span>
@@ -845,7 +848,7 @@
                 class="flex min-h-12 items-center gap-3 rounded-control border-l-2
                        border-transparent px-3 text-sm font-medium text-fg-secondary
                        transition-colors hover:bg-surface-subtle hover:text-fg-primary
-                       aria-[current=page]:border-accent aria-[current=page]:bg-surface-elevated
+                       aria-[current=page]:border-fg-primary aria-[current=page]:bg-surface-elevated
                        aria-[current=page]:text-fg-primary"
               >
                 {@render sectionIcon(section.icon, active)}
@@ -931,8 +934,10 @@
         </nav>
       {/if}
     {:else if data.admin?.status === "must_change_password"}
-      <div class="border-t border-accent/25 bg-accent/10 px-4 py-2 sm:hidden">
-        <p class="font-mono text-xs font-medium text-accent-hover">Password change required</p>
+      <div class="border-t border-status-warning-border bg-status-warning-bg px-4 py-2 sm:hidden">
+        <p class="font-mono text-xs font-medium text-status-warning-text">
+          Password change required
+        </p>
       </div>
     {:else if data.admin !== null}
       {assertNever(data.admin)}

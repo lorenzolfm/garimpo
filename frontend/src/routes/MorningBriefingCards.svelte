@@ -27,13 +27,13 @@
   );
   const linkClass =
     "inline-flex min-h-9 shrink-0 items-center gap-1 rounded-control px-2 -mx-2 py-1.5 text-xs " +
-    "font-medium whitespace-nowrap text-accent transition-colors hover:bg-surface-subtle " +
-    "hover:text-accent-hover";
+    "font-medium whitespace-nowrap text-fg-primary underline underline-offset-4 " +
+    "transition-colors hover:bg-surface-subtle hover:decoration-2";
   const rowLinkClass =
-    "group flex items-start justify-between gap-3 rounded-control border border-border-subtle " +
-    "bg-surface-subtle px-3 py-2.5 transition-colors hover:border-border-strong " +
+    "group flex items-start justify-between gap-3 rounded-control border border-border-control " +
+    "bg-surface-subtle px-3 py-2.5 transition-colors hover:border-fg-secondary " +
     "hover:bg-surface-elevated";
-  const rowTitleClass = "truncate text-sm font-medium text-fg-primary group-hover:text-accent";
+  const rowTitleClass = "truncate text-sm font-medium text-fg-primary group-hover:underline";
 
   function failureBadgeLabel(count: number): string {
     return `${count} recent ${count === 1 ? "failure" : "failures"}`;
@@ -58,9 +58,9 @@
           onclick={onRetry}
           disabled={retrying}
           aria-label={retryLabel}
-          class="inline-flex min-h-9 items-center rounded-control border border-border-default
+          class="inline-flex min-h-9 items-center rounded-control border border-border-control
                  bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg-primary
-                 transition-colors hover:border-border-strong hover:bg-surface
+                 transition-colors hover:border-fg-secondary hover:bg-surface
                  disabled:cursor-wait disabled:opacity-70"
         >
           {retrying ? "Retrying…" : "Retry"}
@@ -374,9 +374,9 @@
                 <li>
                   <a
                     href={item.href}
-                    class="group flex flex-col gap-1 rounded-control border border-border-subtle
+                    class="group flex flex-col gap-1 rounded-control border border-border-control
                            bg-surface-subtle px-3 py-2.5 transition-colors
-                           hover:border-border-strong hover:bg-surface-elevated"
+                           hover:border-fg-secondary hover:bg-surface-elevated"
                   >
                     <div class="flex items-baseline justify-between gap-2">
                       <p class={rowTitleClass}>{item.projectSlug}</p>

@@ -62,6 +62,7 @@ let
   };
 
   frontend = fileset.maybeMissing (at "frontend");
+  siteFavicon = at "site/favicon.svg";
 
   text = {
     devLint.files = root;
@@ -113,7 +114,7 @@ let
     };
     testOnlyQueries = package "garimpo";
     webCheck = {
-      inherit frontend proto;
+      inherit frontend proto siteFavicon;
     };
   };
 
@@ -178,7 +179,7 @@ let
     "scripts/publish.py"
     "sgconfig.yml"
     "site"
-  ]) readByNix;
+  ]) (fileset.union readByNix siteFavicon);
 
   allLists = lib.attrValues (reads // programs // others);
   claimed = lib.concatMap lib.attrValues allLists;

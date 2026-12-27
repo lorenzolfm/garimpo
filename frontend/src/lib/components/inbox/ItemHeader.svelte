@@ -49,10 +49,10 @@
 
   const member = $derived(item.member);
   const place = $derived(placeText({ members: [member] }));
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const arrow =
     "inline-flex min-h-11 min-w-11 items-center justify-center rounded-control border " +
-    "border-border-default text-fg-secondary sm:min-h-9 sm:min-w-9";
+    "border-border-control text-fg-secondary sm:min-h-9 sm:min-w-9";
 
   function submitting() {
     isPending = true;
@@ -73,7 +73,7 @@
       href={itemHref(found)}
       aria-label={`${name}: ${found.title}`}
       title={`${name} (${key}): ${found.title}`}
-      class={[arrow, "hover:border-border-strong hover:text-fg-primary"]}
+      class={[arrow, "hover:border-fg-secondary hover:text-fg-primary"]}
     >
       <span aria-hidden="true">{sign}</span>
     </a>

@@ -1028,7 +1028,7 @@
       {#if data.project}
         <a
           href={`https://github.com/${data.project.repository}/commit/${run.headSha}`}
-          class="rounded-sm text-accent transition-colors hover:text-accent-hover"
+          class="rounded-sm text-fg-primary underline underline-offset-2 hover:decoration-2"
           rel="noreferrer"
           target="_blank">{shortSha(run.headSha)}</a
         >
@@ -1069,8 +1069,8 @@
           {#if run.supersededByRunId}
             <a
               href={`/runs/${run.supersededByRunId}`}
-              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
-                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium
+                     text-fg-primary underline underline-offset-2 hover:decoration-2"
             >
               Superseded by #{run.supersededByRunId} →
             </a>
@@ -1078,8 +1078,8 @@
             {@const branch = run.refName.replace(/^refs\/heads\//, "")}
             <a
               href={buildRunsUrl({ projectId: run.projectId, branch })}
-              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
-                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium
+                     text-fg-primary underline underline-offset-2 hover:decoration-2"
             >
               View newer runs on {branch} →
             </a>
@@ -1488,9 +1488,9 @@
                         "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control " +
                           "border px-2.5 font-mono text-xs font-medium",
                         active
-                          ? "border-accent bg-surface-elevated text-fg-primary"
+                          ? "border-fg-primary bg-surface-elevated text-fg-primary"
                           : "border-status-error-border bg-surface/80 text-status-error-text " +
-                            "hover:border-accent/60 hover:bg-surface-elevated " +
+                            "hover:border-fg-primary hover:bg-surface-elevated " +
                             "hover:text-fg-primary",
                       ]}
                     >
@@ -1518,9 +1518,9 @@
                   "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
                     "font-mono text-xs font-medium",
                   active
-                    ? "border-accent bg-surface-elevated text-fg-primary"
+                    ? "border-fg-primary bg-surface-elevated text-fg-primary"
                     : "border-status-error-border bg-surface/80 text-status-error-text " +
-                      "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
+                      "hover:border-fg-primary hover:bg-surface-elevated hover:text-fg-primary",
                 ]}
               >
                 <span class="truncate">{entry.job.name}</span>
@@ -1547,9 +1547,9 @@
                 "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
                   "font-mono text-xs font-medium",
                 active
-                  ? "border-accent bg-surface-elevated text-fg-primary"
+                  ? "border-fg-primary bg-surface-elevated text-fg-primary"
                   : "border-status-error-border bg-surface/80 text-status-error-text " +
-                    "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
+                    "hover:border-fg-primary hover:bg-surface-elevated hover:text-fg-primary",
               ]}
             >
               <span class="truncate">{job.name}</span>
@@ -1610,7 +1610,7 @@
       <div
         role="group"
         aria-label="Filter jobs"
-        class="grid w-full grid-cols-2 rounded-control border border-border-default bg-surface
+        class="grid w-full grid-cols-2 rounded-control border border-border-control bg-surface
                p-0.5"
       >
         <Button
@@ -1622,7 +1622,7 @@
             "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
               "text-xs font-medium",
             jobFilter === "all"
-              ? "border-accent/60 bg-surface-elevated text-fg-primary"
+              ? "border-fg-primary bg-surface-elevated text-fg-primary"
               : "border-transparent text-fg-secondary hover:text-fg-primary",
           ]}
         >
@@ -1637,7 +1637,7 @@
             "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
               "text-xs font-medium",
             jobFilter === "failed"
-              ? "border-accent/60 bg-surface-elevated text-fg-primary"
+              ? "border-fg-primary bg-surface-elevated text-fg-primary"
               : "border-transparent text-fg-secondary hover:text-fg-primary",
           ]}
         >
@@ -1671,7 +1671,7 @@
         "flex min-h-11 flex-col gap-1.5 border-l-2 py-2.5 pr-3.5 text-left",
         indented ? "pl-7" : "pl-3.5",
         active
-          ? "border-l-accent bg-surface-elevated text-fg-primary"
+          ? "border-l-fg-primary bg-surface-elevated text-fg-primary"
           : "border-l-transparent text-fg-secondary hover:bg-surface-subtle " +
             "hover:text-fg-primary",
       ]}
@@ -2200,14 +2200,16 @@
           {/if}
           {#if selectedJob.replacedByRunId}
             <a
-              class="block px-4 py-3 text-xs text-accent hover:underline"
+              class="block px-4 py-3 text-xs text-fg-primary underline underline-offset-2
+                     hover:decoration-2"
               href={`/runs/${selectedJob.replacedByRunId}`}
             >
               Replaced by run #{selectedJob.replacedByRunId} →
             </a>
           {:else if selectedJob.reusedFromRunId}
             <a
-              class="block px-4 py-3 text-xs text-accent hover:underline"
+              class="block px-4 py-3 text-xs text-fg-primary underline underline-offset-2
+                     hover:decoration-2"
               href={`/runs/${selectedJob.reusedFromRunId}`}
             >
               Reused from run #{selectedJob.reusedFromRunId}, which passed on the same tree →

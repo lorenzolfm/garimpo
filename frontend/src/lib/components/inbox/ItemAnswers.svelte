@@ -17,7 +17,7 @@
   const index = $derived(item.solutions.indexOf(solution));
   const summary = $derived((solution.isRunbook && runbookOpening(item)) || solution.summary);
   const heading = "text-xs font-semibold text-fg-secondary";
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
 
 {#snippet chips(ids: string[])}
@@ -28,8 +28,8 @@
         variant="plain"
         aria-label={`Source: ${source.label}`}
         onclick={() => onsource(id)}
-        class="mr-1 inline-flex min-h-6 items-center rounded-full border border-border-default px-2
-               align-baseline text-xs text-accent hover:border-accent"
+        class="mr-1 inline-flex min-h-6 items-center rounded-full border border-border-control px-2
+               align-baseline text-xs text-fg-primary hover:border-fg-primary"
       >
         {source.label}
       </Button>

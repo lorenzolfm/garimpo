@@ -104,8 +104,8 @@
           "inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono " +
             "text-xs transition-colors",
           criticalPathActive
-            ? "border-accent/60 bg-status-warning-bg text-status-warning-text"
-            : "border-border-default bg-surface text-fg-secondary hover:border-border-strong " +
+            ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
+            : "border-border-control bg-surface text-fg-secondary hover:border-fg-secondary " +
               "hover:text-fg-primary",
         ]}
       >
@@ -113,7 +113,7 @@
           aria-hidden="true"
           class={[
             "h-1.5 w-1.5 shrink-0 rounded-full",
-            criticalPathActive ? "bg-accent" : "bg-fg-muted",
+            criticalPathActive ? "bg-fg-primary" : "bg-fg-muted",
           ]}
         ></span>
         <span>Critical path · {dagOverlay.criticalPathLabel}</span>

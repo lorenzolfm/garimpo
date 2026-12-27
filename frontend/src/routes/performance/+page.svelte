@@ -141,11 +141,12 @@
             {#each windowOptions() as days (days)}
               <Button
                 type="button"
-                variant={data.windowDays === days ? "primary" : "secondary"}
+                variant="secondary"
                 size="sm"
                 onclick={() => selectWindow(days)}
                 aria-pressed={data.windowDays === days}
-                class="font-mono"
+                class="font-mono aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
+                       aria-pressed:font-semibold"
               >
                 {days}d
               </Button>

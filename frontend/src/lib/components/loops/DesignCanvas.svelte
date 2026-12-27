@@ -119,7 +119,7 @@
   const news = $derived(revisionNews(design));
   const isRevising = $derived(design.revision !== null && isOpen(design.revision.state));
   const storageKey = $derived(`garimpo:design:${suggestionId}`);
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
   onMount(() => {
     try {
@@ -436,12 +436,13 @@
   {@const highlighted = pin !== null && isCommentHighlighted(pin.commentId)}
   <div
     class={[
-      "pointer-events-none absolute border-accent",
+      "pointer-events-none absolute border-fg-primary outline outline-canvas",
       pin === null ? "border-dashed" : "border-solid",
-      highlighted ? "bg-accent/30" : "bg-accent/15",
+      highlighted ? "bg-fg-primary/30" : "bg-fg-primary/15",
     ]}
     style={boxStyle(box)}
     style:border-width={highlighted ? "calc(3px * var(--unit))" : "calc(2px * var(--unit))"}
+    style:outline-width="calc(1px * var(--unit))"
   >
     {#if pin !== null}
       {@const { boardId, commentId, label } = pin}
@@ -453,9 +454,7 @@
         class={[
           "pointer-events-auto absolute top-0 left-0 origin-top-left rounded-sm px-1.5 font-mono",
           "text-xs font-semibold text-canvas",
-          highlighted
-            ? "bg-accent-hover ring-2 ring-fg-primary"
-            : "bg-accent hover:bg-accent-hover",
+          highlighted ? "bg-fg-primary ring-2 ring-canvas" : "bg-fg-primary hover:bg-fg-secondary",
         ]}
         style="transform: scale(var(--unit))"
         onclick={() => focusComment(boardId, commentId)}
@@ -522,9 +521,9 @@
           class={[
             "rounded-control border px-2.5 py-1.5 text-xs font-medium",
             isSelected
-              ? "border-accent/60 bg-accent/15 text-accent"
-              : "border-border-default bg-surface-subtle text-fg-secondary " +
-                "hover:border-border-strong hover:bg-surface-elevated hover:text-fg-primary",
+              ? "border-fg-primary bg-surface-elevated text-fg-primary"
+              : "border-border-control bg-surface-subtle text-fg-secondary " +
+                "hover:border-fg-secondary hover:bg-surface-elevated hover:text-fg-primary",
           ]}
           onclick={() => show(board.id)}
         >
@@ -612,8 +611,8 @@
                   class={[
                     "block max-w-full truncate rounded-control px-2 py-1 text-xs font-medium",
                     isSelected
-                      ? "bg-accent text-canvas"
-                      : "bg-surface-elevated text-fg-primary hover:text-accent",
+                      ? "bg-fg-primary text-canvas"
+                      : "bg-surface-elevated text-fg-primary hover:underline",
                   ]}
                   onclick={() => select(board.id)}
                   onfocus={() => revealFocused(board)}
@@ -633,7 +632,7 @@
                     data-screen={screen.viewport}
                     class={[
                       "relative shrink-0 bg-fg-primary",
-                      isSelected ? "outline-accent" : "outline-border-strong",
+                      isSelected ? "outline-fg-primary" : "outline-border-strong",
                     ]}
                     style:width={`${screen.width}px`}
                     style:height={`${screen.height}px`}
@@ -758,7 +757,7 @@
                 class={[
                   "space-y-1 rounded-control border p-3 transition-colors",
                   highlighted
-                    ? "border-accent bg-surface-elevated"
+                    ? "border-fg-primary bg-surface-elevated"
                     : "border-border-subtle hover:border-border-strong",
                 ]}
                 onmouseenter={() => (hoveredCommentId = note.publicId)}
@@ -772,7 +771,7 @@
                   onfocus={() => (hoveredCommentId = note.publicId)}
                   onblur={() => leaveComment(note.publicId)}
                 >
-                  <span class="font-mono text-accent">{index + 1}</span>
+                  <span class="font-mono text-fg-secondary">{index + 1}</span>
                   {labelOf(VIEWPORT_IDS, note.viewport)}{note.region === null
                     ? ", the whole screen"
                     : ", the marked part"}
@@ -828,7 +827,8 @@
                 {#if region !== null}
                   <Button
                     variant="plain"
-                    class="text-xs font-medium text-accent hover:text-accent-hover hover:underline"
+                    class="text-xs font-medium text-fg-primary underline underline-offset-2
+                           hover:decoration-2"
                     onclick={() => (region = null)}
                   >
                     Clear selection
