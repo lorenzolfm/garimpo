@@ -257,11 +257,13 @@ impl GateController {
     }
 
     pub(crate) fn set_hold(&self, hold: Option<GateVeto>) -> bool {
+        let kind = hold.as_ref().map(|veto| veto.kind);
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.hold == hold {
+        let is_same_kind = guard.hold.as_ref().map(|veto| veto.kind) == kind;
+        guard.hold = hold;
+        if is_same_kind {
             return false;
         }
-        guard.hold = hold;
         let is_open = guard.veto().is_none();
         drop(guard);
         if is_open {
@@ -525,7 +527,7 @@ fn infer_gate_kind(reason: &str) -> crate::proto::WorkerGateKind {
     }
 }
 
-fn sanitize_reason(raw: &str) -> String {
+pub(crate) fn sanitize_reason(raw: &str) -> String {
     let cleaned: String = raw.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
     let trimmed = cleaned.trim();
     if trimmed.len() <= GATE_REASON_BYTES_MAX {

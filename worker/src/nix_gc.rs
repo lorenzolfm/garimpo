@@ -1,6 +1,7 @@
 use tokio::io::AsyncReadExt as _;
 
 pub const NIX_GC_COOLDOWN: std::time::Duration = std::time::Duration::from_mins(5);
+pub(crate) const NIX_STORE: &str = "/nix/store";
 const NIX_GC_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const NIX_GC_MIN_FREED_BYTES: u64 = 1024 * 1024 * 1024;
 const NIX_GC_STDERR_CAPTURE_BYTES_MAX: usize = 4_096;
@@ -60,6 +61,11 @@ impl DiskUsage {
         let used = total.saturating_sub(free);
         let available = stat.f_bavail.saturating_mul(frsize);
         Ok(Self::from_counts(used, available))
+    }
+
+    #[must_use]
+    pub const fn available_mib(self) -> u64 {
+        self.available_bytes / (1024 * 1024)
     }
 }
 
@@ -133,7 +139,7 @@ impl NixGc {
         {
             return false;
         }
-        let store_path = std::path::Path::new("/nix/store");
+        let store_path = std::path::Path::new(NIX_STORE);
         let usage = DiskUsage::for_path(store_path).or_else(|_| DiskUsage::for_path(probe_path));
         let before = match usage {
             Ok(before) => before,

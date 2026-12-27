@@ -66,6 +66,17 @@ impl Signal {
         }
     }
 
+    const fn resume_after(self) -> std::time::Duration {
+        match self {
+            Self::DiskUsed => std::time::Duration::ZERO,
+            Self::MemoryAvailable
+            | Self::CpuStall
+            | Self::MemoryStall
+            | Self::IoStall
+            | Self::Load => RESUME_AFTER,
+        }
+    }
+
     fn describe(self, value: u32, limit: u32) -> String {
         match self {
             Self::MemoryAvailable => format!("{value} MiB of memory available, limit {limit} MiB"),
@@ -78,6 +89,17 @@ impl Signal {
             },
             Self::IoStall => format!("every task waited for I/O {value}% of 10 s, limit {limit}%"),
             Self::Load => format!("load at {value}% of the cores, limit {limit}%"),
+        }
+    }
+
+    fn describe_clear(self, clear: u32) -> String {
+        let calm = RESUME_AFTER.as_secs();
+        match self {
+            Self::MemoryAvailable => format!("jobs again after {calm} s with {clear} MiB"),
+            Self::DiskUsed => format!("jobs again below {clear}%"),
+            Self::CpuStall | Self::MemoryStall | Self::IoStall | Self::Load => {
+                format!("jobs again after {calm} s below {clear}%")
+            },
         }
     }
 }
@@ -178,18 +200,50 @@ impl Thresholds {
     }
 }
 
-pub type Readings = std::collections::BTreeMap<Signal, u32>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub value: u32,
+    pub path: Option<std::path::PathBuf>,
+}
+
+impl From<u32> for Reading {
+    fn from(value: u32) -> Self {
+        Self { value, path: None }
+    }
+}
+
+impl Reading {
+    fn veto(&self, signal: Signal, state: &str) -> crate::gate::GateVeto {
+        let reason = self.path.as_ref().map_or_else(
+            || state.to_owned(),
+            |path| crate::gate::sanitize_reason(&format!("{state} ({})", path.display())),
+        );
+        crate::gate::GateVeto { kind: signal.kind(), reason }
+    }
+}
+
+pub type Readings = std::collections::BTreeMap<Signal, Reading>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Held {
-    veto: crate::gate::GateVeto,
-    signal: Signal,
+struct Hold {
+    opened_with: u32,
+    last: Reading,
     clear_since: Option<tokio::time::Instant>,
+}
+
+impl Hold {
+    fn veto(&self, signal: Signal, limits: Limits) -> crate::gate::GateVeto {
+        let mut state = signal.describe(self.last.value, limits.hold());
+        if limits.level(signal, self.last.value) < Level::Hold {
+            state = format!("{state}, {}", signal.describe_clear(limits.clear(signal)));
+        }
+        self.last.veto(signal, &state)
+    }
 }
 
 pub struct Watch {
     thresholds: Thresholds,
-    held: Option<Held>,
+    holds: std::collections::BTreeMap<Signal, Hold>,
     shed_checks: u8,
     last_shed: Option<tokio::time::Instant>,
 }
@@ -197,16 +251,76 @@ pub struct Watch {
 impl Watch {
     #[must_use]
     pub const fn new(thresholds: Thresholds) -> Self {
-        Self { thresholds, held: None, shed_checks: 0, last_shed: None }
+        let holds = std::collections::BTreeMap::new();
+        Self { thresholds, holds, shed_checks: 0, last_shed: None }
     }
 
     #[must_use]
     pub fn hold(&self) -> Option<crate::gate::GateVeto> {
-        self.held.as_ref().map(|held| held.veto.clone())
+        self.holds
+            .iter()
+            .map(|(&signal, hold)| (signal, hold, self.thresholds.get(signal)))
+            .max_by_key(|&(signal, hold, limits)| {
+                (limits.level(signal, hold.last.value), std::cmp::Reverse(signal))
+            })
+            .map(|(signal, hold, limits)| hold.veto(signal, limits))
     }
 
     pub fn set_limits(&mut self, signal: Signal, limits: Limits) {
         self.thresholds.set(signal, limits);
+    }
+
+    fn open_hold(&mut self, signal: Signal, reading: &Reading) {
+        let limits = self.thresholds.get(signal);
+        tracing::info!(
+            signal = signal.flag_name(),
+            opened_with = reading.value,
+            limit = limits.hold(),
+            clear = limits.clear(signal),
+            "a pressure hold opened"
+        );
+        let hold = Hold { opened_with: reading.value, last: reading.clone(), clear_since: None };
+        assert!(self.holds.insert(signal, hold).is_none(), "a signal has one hold at a time");
+    }
+
+    fn end_hold(&mut self, signal: Signal) {
+        let limits = self.thresholds.get(signal);
+        let ended = self.holds.remove(&signal);
+        let Some(hold) = ended else { unreachable!("only a hold that is open can end") };
+        tracing::info!(
+            signal = signal.flag_name(),
+            opened_with = hold.opened_with,
+            now = hold.last.value,
+            limit = limits.hold(),
+            clear = limits.clear(signal),
+            "a pressure hold ended"
+        );
+    }
+
+    fn follow(&mut self, now: tokio::time::Instant, signal: Signal, reading: Option<&Reading>) {
+        let limits = self.thresholds.get(signal);
+        let level = reading.map(|reading| limits.level(signal, reading.value));
+        let Some(hold) = self.holds.get_mut(&signal) else {
+            if let Some(reading) = reading.filter(|_| level >= Some(Level::Hold)) {
+                self.open_hold(signal, reading);
+            }
+            return;
+        };
+        if let Some(reading) = reading {
+            hold.last = reading.clone();
+        }
+        let resume_after = match level {
+            Some(Level::Near | Level::Hold | Level::Shed) => {
+                hold.clear_since = None;
+                return;
+            },
+            Some(Level::Clear) => signal.resume_after(),
+            None => RESUME_AFTER,
+        };
+        let since = *hold.clear_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= resume_after {
+            self.end_hold(signal);
+        }
     }
 
     pub fn see(
@@ -215,54 +329,33 @@ impl Watch {
         readings: &Readings,
         is_stopping_one: bool,
     ) -> Option<crate::gate::GateVeto> {
+        for signal in Signal::ALL {
+            self.follow(now, signal, readings.get(&signal));
+        }
         let worst = readings
             .iter()
-            .map(|(&signal, &value)| {
-                (self.thresholds.get(signal).level(signal, value), signal, value)
+            .map(|(&signal, reading)| {
+                (self.thresholds.get(signal).level(signal, reading.value), signal, reading)
             })
             .max_by_key(|&(level, signal, _)| (level, std::cmp::Reverse(signal)));
-        let Some((level, signal, value)) = worst else {
-            self.held = None;
+        let Some((Level::Shed, signal, reading)) = worst else {
             self.shed_checks = 0;
             return None;
         };
-        let limits = self.thresholds.get(signal);
-        match (level, &mut self.held) {
-            (Level::Hold | Level::Shed, Some(held)) if held.signal == signal => {
-                held.clear_since = None;
-            },
-            (Level::Hold | Level::Shed, held) => {
-                let reason = signal.describe(value, limits.hold());
-                *held = Some(Held {
-                    veto: crate::gate::GateVeto { kind: signal.kind(), reason },
-                    signal,
-                    clear_since: None,
-                });
-            },
-            (Level::Near, Some(held)) => held.clear_since = None,
-            (Level::Clear, Some(held)) => {
-                let since = *held.clear_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= RESUME_AFTER {
-                    self.held = None;
-                }
-            },
-            (Level::Clear | Level::Near, None) => {},
-        }
-        if level != Level::Shed {
-            self.shed_checks = 0;
-            return None;
-        }
         self.shed_checks = self.shed_checks.saturating_add(1);
         let settled =
             self.last_shed.is_none_or(|at| now.saturating_duration_since(at) >= SETTLE_AFTER_SHED);
         if self.shed_checks < SHED_AFTER_CHECKS || !settled || is_stopping_one {
             return None;
         }
-        assert!(self.held.is_some(), "a worker that gives a job back takes no new one");
+        assert!(
+            self.holds.contains_key(&signal),
+            "a worker that gives a job back takes no new one"
+        );
         self.shed_checks = 0;
         self.last_shed = Some(now);
-        let reason = signal.describe(value, limits.shed());
-        Some(crate::gate::GateVeto { kind: signal.kind(), reason })
+        let limit = self.thresholds.get(signal).shed();
+        Some(reading.veto(signal, &signal.describe(reading.value, limit)))
     }
 }
 
@@ -293,6 +386,15 @@ mod tests {
             let clear = limits.clear(signal);
             assert!(if signal.is_worse_when_low() { clear > hold } else { clear < hold });
         }
+    }
+
+    #[test]
+    fn a_reason_with_any_path_is_one_that_garimpo_accepts() {
+        let path = format!("/state\ndir/{}", "\u{e9}".repeat(300));
+        let reading = crate::pressure::Reading { value: 83, path: Some(path.into()) };
+        let reason = reading.veto(crate::pressure::Signal::DiskUsed, "disk 83% full").reason;
+        assert!(reason.starts_with("disk 83% full (/state dir/\u{e9}"), "{reason}");
+        assert!(reason.len() <= 256, "{}", reason.len());
     }
 
     #[test]
