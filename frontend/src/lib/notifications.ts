@@ -1,3 +1,5 @@
+import { assertInvariant, assertNever } from "./invariant.ts";
+
 export const NOTIFICATION_CHANNELS_PER_PROJECT_MAX = 20;
 export const CHANNEL_NAME_MAX_LENGTH = 80;
 export const WEBHOOK_URL_MAX_BYTES = 2048;
@@ -5,6 +7,12 @@ export const TELEGRAM_BOT_TOKEN_MAX_BYTES = 256;
 export const SIGNING_SECRET_MAX_BYTES = 4096;
 
 export type NotificationChannelKindView = "telegram" | "webhook";
+export type NotificationEditorMode = "create" | "edit";
+export type NotificationPendingAction =
+  | { kind: "create" }
+  | { kind: "edit" }
+  | { kind: "test"; channelId: string }
+  | { kind: "delete"; channelId: string };
 export type NotificationDeliveryStatusView = "succeeded" | "failed";
 export type TriggerEventFilterView = "push" | "pull_request" | "schedule" | "idle" | "manual";
 
@@ -176,6 +184,85 @@ export function parseTriggerEvents(entries: FormDataEntryValue[]): TriggerEventF
   return TRIGGER_EVENT_OPTIONS.map((option) => option.value).filter((value) =>
     entries.includes(value),
   );
+}
+
+export interface NotificationEscapeKeyEvent {
+  readonly key: string;
+  readonly altKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly shiftKey: boolean;
+  readonly isComposing: boolean;
+  readonly defaultPrevented: boolean;
+}
+
+export interface NotificationEscapeDismissContext {
+  readonly panelOpen: boolean;
+  readonly hasPendingAction: boolean;
+  readonly hasExternalOpenDialog: boolean;
+}
+
+export function shouldDismissNotificationPanelOnKeydown(
+  event: NotificationEscapeKeyEvent,
+  context: NotificationEscapeDismissContext,
+): boolean {
+  assertInvariant(typeof event.key === "string", "keydown event.key must be a string");
+  assertInvariant(
+    typeof context.panelOpen === "boolean",
+    "escape dismiss context.panelOpen must be a boolean",
+  );
+  assertInvariant(
+    typeof context.hasPendingAction === "boolean",
+    "escape dismiss context.hasPendingAction must be a boolean",
+  );
+  assertInvariant(
+    typeof context.hasExternalOpenDialog === "boolean",
+    "escape dismiss context.hasExternalOpenDialog must be a boolean",
+  );
+
+  if (!context.panelOpen) {
+    return false;
+  }
+  if (context.hasPendingAction || context.hasExternalOpenDialog) {
+    return false;
+  }
+  if (event.key !== "Escape") {
+    return false;
+  }
+  if (event.isComposing || event.defaultPrevented) {
+    return false;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return false;
+  }
+  return true;
+}
+
+export function editorSubmitLabel(
+  mode: NotificationEditorMode,
+  pending: NotificationPendingAction | null,
+): string {
+  assertInvariant(
+    mode === "create" || mode === "edit",
+    `unknown notification editor mode: ${String(mode)}`,
+  );
+  if (pending !== null) {
+    assertInvariant(
+      pending.kind === "create" ||
+        pending.kind === "edit" ||
+        pending.kind === "test" ||
+        pending.kind === "delete",
+      `unknown notification pending action: ${String((pending as { kind?: unknown }).kind)}`,
+    );
+  }
+  switch (mode) {
+    case "edit":
+      return pending?.kind === "edit" ? "Saving..." : "Save changes";
+    case "create":
+      return pending?.kind === "create" ? "Creating..." : "Create channel";
+    default:
+      return assertNever(mode, "NotificationEditorMode");
+  }
 }
 
 export function formatSubscribedEvents(channel: ProjectNotificationChannelView): string[] {

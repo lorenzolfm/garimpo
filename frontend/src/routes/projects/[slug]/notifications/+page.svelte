@@ -16,11 +16,15 @@
     TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
     CHANNEL_NAME_MAX_LENGTH,
     TRIGGER_EVENT_OPTIONS,
+    editorSubmitLabel,
     formatSubscribedEvents,
+    shouldDismissNotificationPanelOnKeydown,
     type NotificationChannelKindView,
+    type NotificationPendingAction,
     type ProjectNotificationChannelView,
     type TriggerEventFilterView,
   } from "$lib/notifications";
@@ -112,7 +116,7 @@
   }
 
   let panel = $derived(panelFor(form, data.project.id));
-  let pending = $state<string | null>(null);
+  let pending = $state<NotificationPendingAction | null>(null);
   let addChannelButton = $state<HTMLButtonElement | undefined>(undefined);
   let addFirstChannelButton = $state<HTMLButtonElement | undefined>(undefined);
   let channelNameInput = $state<HTMLInputElement | undefined>(undefined);
@@ -184,6 +188,9 @@
   }
 
   async function closeForm() {
+    if (panel.mode === "closed") {
+      return;
+    }
     const previous = panel;
     panel = { mode: "closed" };
     await tick();
@@ -213,12 +220,13 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    const hasModalOpen = typeof document !== "undefined" && hasExternalOpenDialog(document, null);
     if (
-      panel.mode === "closed" ||
-      pending !== null ||
-      event.key !== "Escape" ||
-      event.isComposing ||
-      event.defaultPrevented
+      !shouldDismissNotificationPanelOnKeydown(event, {
+        panelOpen: panel.mode !== "closed",
+        hasPendingAction: pending !== null,
+        hasExternalOpenDialog: hasModalOpen,
+      })
     ) {
       return;
     }
@@ -380,9 +388,13 @@
           method="POST"
           action={panel.mode === "edit" ? "?/update" : "?/create"}
           class="space-y-5"
-          use:enhance={() => {
+          use:enhance={({ cancel }) => {
+            if (pending !== null || (panel.mode !== "create" && panel.mode !== "edit")) {
+              cancel();
+              return;
+            }
             const source = panel.mode === "create" ? panel.source : undefined;
-            pending = panel.mode;
+            pending = { kind: panel.mode };
             return async ({ update }) => {
               try {
                 await update({ reset: false });
@@ -614,11 +626,7 @@
               Cancel
             </Button>
             <Button type="submit" variant="primary" size="sm" disabled={pending !== null}>
-              {#if panel.mode === "edit"}
-                {pending === "edit" ? "Saving..." : "Save changes"}
-              {:else}
-                {pending === "create" ? "Creating..." : "Create channel"}
-              {/if}
+              {editorSubmitLabel(panel.mode, pending)}
             </Button>
           </div>
         </form>
@@ -653,6 +661,8 @@
       {#each channels as channel (channel.id)}
         {@const events = formatSubscribedEvents(channel)}
         {@const isConfirmingDelete = panel.mode === "delete" && panel.channelId === channel.id}
+        {@const isTestingChannel = pending?.kind === "test" && pending.channelId === channel.id}
+        {@const isDeletingChannel = pending?.kind === "delete" && pending.channelId === channel.id}
         {@const deletePanelId = `delete-channel-${channel.id}`}
         <tr class="border-t border-border-subtle align-top hover:bg-surface-subtle/40">
           <td class="px-4 py-3">
@@ -745,8 +755,12 @@
               <form
                 method="POST"
                 action="?/test"
-                use:enhance={() => {
-                  pending = `test:${channel.id}`;
+                use:enhance={({ cancel }) => {
+                  if (pending !== null) {
+                    cancel();
+                    return;
+                  }
+                  pending = { kind: "test", channelId: channel.id };
                   return async ({ update }) => {
                     try {
                       await update({ reset: false });
@@ -763,12 +777,12 @@
                   type="submit"
                   variant="secondary"
                   size="sm"
-                  aria-label={pending === `test:${channel.id}`
+                  aria-label={isTestingChannel
                     ? `Testing notification to ${channel.name}`
                     : `Send test notification to ${channel.name}`}
                   disabled={pending !== null}
                 >
-                  {pending === `test:${channel.id}` ? "Testing…" : "Send test"}
+                  {isTestingChannel ? "Testing…" : "Send test"}
                 </Button>
               </form>
 
@@ -812,8 +826,12 @@
                 method="POST"
                 action="?/delete"
                 class="flex flex-wrap items-center justify-between gap-3"
-                use:enhance={() => {
-                  pending = `delete:${channel.id}`;
+                use:enhance={({ cancel }) => {
+                  if (pending !== null) {
+                    cancel();
+                    return;
+                  }
+                  pending = { kind: "delete", channelId: channel.id };
                   return async ({ update }) => {
                     try {
                       await update({ reset: false });
@@ -841,7 +859,7 @@
                     Keep channel
                   </Button>
                   <Button type="submit" variant="danger" size="sm" disabled={pending !== null}>
-                    {pending === `delete:${channel.id}` ? "Deleting..." : "Confirm delete"}
+                    {isDeletingChannel ? "Deleting..." : "Confirm delete"}
                   </Button>
                 </div>
               </form>
