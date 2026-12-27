@@ -1,4 +1,4 @@
-const CHANNEL_BUFFER: usize = 4;
+const CHANNEL_BUFFER: usize = 16;
 const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) trait NarChunks {

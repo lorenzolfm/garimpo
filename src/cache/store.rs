@@ -17,6 +17,7 @@ pub(super) enum LockMode {
 const TEMP_ATTEMPTS_MAX: u32 = 16;
 const TEMP_NONCE_BYTES: usize = 8;
 const CHANNEL_BUFFER_CHUNKS: usize = 4;
+const VERIFIER_CHANNEL_CHUNKS: usize = 16;
 const HASH_READ_BUFFER_BYTES: usize = 64 * 1024;
 const EINTR_RETRIES_MAX: u32 = 16;
 
@@ -595,6 +596,57 @@ impl StreamingZstdVerifier {
     }
 }
 
+enum VerifyMessage {
+    Chunk(std::sync::Arc<Vec<u8>>),
+    Finish,
+}
+
+enum NextUploadChunk {
+    Item(features::nix_cache::NarUploadChunk),
+    Closed,
+    VerifierFailed,
+}
+
+enum WriterOutcome {
+    Completed(std::time::Duration),
+    StoppedForVerifier,
+}
+
+struct ThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn recv_chunk_or_abort(
+    chunks: &mut tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
+    waker: &std::task::Waker,
+    verifier_failed: &std::sync::atomic::AtomicBool,
+) -> NextUploadChunk {
+    let mut context = std::task::Context::from_waker(waker);
+    loop {
+        if verifier_failed.load(std::sync::atomic::Ordering::Acquire) {
+            return NextUploadChunk::VerifierFailed;
+        }
+        match chunks.poll_recv(&mut context) {
+            std::task::Poll::Ready(Some(item)) => return NextUploadChunk::Item(item),
+            std::task::Poll::Ready(None) => return NextUploadChunk::Closed,
+            std::task::Poll::Pending => {
+                if verifier_failed.load(std::sync::atomic::Ordering::Acquire) {
+                    return NextUploadChunk::VerifierFailed;
+                }
+                std::thread::park();
+            },
+        }
+    }
+}
+
 fn receive_verified_nar(
     store: &LocalNarStore,
     nar_sha256: database::types::Sha256Digest,
@@ -634,88 +686,154 @@ fn receive_verified_nar(
         expected_nar_size_u64,
         features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX,
     )?;
-    let mut verification = verify_init.elapsed();
+    let verify_init_elapsed = verify_init.elapsed();
 
-    let mut file_hasher = sha2::Sha256::new();
-    let mut chunks_received: u32 = 0;
-    let mut total_compressed: u64 = 0;
-    let mut finished = false;
-    while let Some(item) = chunks.blocking_recv() {
-        match item {
-            features::nix_cache::NarUploadChunk::Data(chunk) => {
-                if chunks_received >= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX {
-                    return Err(features::nix_cache::NarWriteError::InvalidData(
-                        "upload exceeded maximum chunk count".to_owned(),
-                    ));
-                }
-                if chunk.is_empty() || chunk.len() > features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX
-                {
-                    return Err(features::nix_cache::NarWriteError::InvalidData(
-                        "upload chunk size out of bounds".to_owned(),
-                    ));
-                }
-                let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-                total_compressed = total_compressed.saturating_add(chunk_len);
-                if total_compressed > features::nix_cache::CACHE_NAR_BYTES_MAX {
-                    return Err(features::nix_cache::NarWriteError::TooLarge {
-                        size_bytes: total_compressed,
-                        max_bytes: features::nix_cache::CACHE_NAR_BYTES_MAX,
-                    });
-                }
-                if total_compressed > expected_file_size_u64 {
-                    return Err(features::nix_cache::NarWriteError::InvalidData(
-                        "uploaded bytes exceed declared file_size".to_owned(),
-                    ));
-                }
-                chunks_received += 1;
-                let write = std::time::Instant::now();
-                temp_file
-                    .write_all(&chunk)
-                    .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-                file_hasher.update(&chunk);
-                storage += write.elapsed();
+    let writer_thread = std::thread::current();
+    let waker = std::task::Waker::from(std::sync::Arc::new(ThreadWaker(writer_thread.clone())));
+    let verifier_failed = std::sync::atomic::AtomicBool::new(false);
 
-                let verify = std::time::Instant::now();
-                verifier.push_chunk(&chunk)?;
-                verification += verify.elapsed();
-            },
-            features::nix_cache::NarUploadChunk::Finish => {
-                finished = true;
-                break;
-            },
-        }
-    }
-    if !finished {
-        return Err(features::nix_cache::NarWriteError::Io(
-            "upload stream closed before completion".to_owned(),
-        ));
-    }
-    if total_compressed != expected_file_size_u64 {
-        return Err(features::nix_cache::NarWriteError::InvalidData(format!(
-            "uploaded {total_compressed} bytes, expected file_size {expected_file_size_u64}"
-        )));
-    }
-    assert_eq!(total_compressed, expected_file_size_u64);
-    assert!(chunks_received <= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX);
-    let file_finalize = std::time::Instant::now();
-    let file_digest: [u8; database::types::SHA256_BYTES] = file_hasher.finalize().into();
-    storage += file_finalize.elapsed();
-    if database::types::Sha256Digest::from(file_digest) != expected_file_sha256 {
-        return Err(features::nix_cache::NarWriteError::InvalidData(
-            "uploaded compressed NAR SHA-256 does not match declared file_sha256".to_owned(),
-        ));
-    }
+    let (storage, verification) = std::thread::scope(|scope| {
+        let (verify_tx, verify_rx) =
+            std::sync::mpsc::sync_channel::<VerifyMessage>(VERIFIER_CHANNEL_CHUNKS);
+        let verifier_failed_ref = &verifier_failed;
+        let verifier_handle = scope.spawn(move || {
+            let mut verification = verify_init_elapsed;
+            let mut finish_requested = false;
+            while let Ok(message) = verify_rx.recv() {
+                match message {
+                    VerifyMessage::Chunk(chunk) => {
+                        let verify = std::time::Instant::now();
+                        let result = verifier.push_chunk(&chunk);
+                        verification += verify.elapsed();
+                        if let Err(error) = result {
+                            drop(verify_rx);
+                            verifier_failed_ref.store(true, std::sync::atomic::Ordering::Release);
+                            writer_thread.unpark();
+                            return Err(error);
+                        }
+                    },
+                    VerifyMessage::Finish => {
+                        finish_requested = true;
+                        break;
+                    },
+                }
+            }
+            if !finish_requested {
+                return Ok(verification);
+            }
+            let verify_finalize = std::time::Instant::now();
+            let result = verifier.finish(nar_sha256);
+            verification += verify_finalize.elapsed();
+            result?;
+            Ok(verification)
+        });
 
-    let verify_finalize = std::time::Instant::now();
-    verifier.finish(nar_sha256)?;
-    verification += verify_finalize.elapsed();
+        let writer_result: Result<WriterOutcome, features::nix_cache::NarWriteError> = (|| {
+            let mut file_hasher = sha2::Sha256::new();
+            let mut chunks_received: u32 = 0;
+            let mut total_compressed: u64 = 0;
+            let mut finished = false;
+            loop {
+                let item = match recv_chunk_or_abort(&mut chunks, &waker, &verifier_failed) {
+                    NextUploadChunk::Item(item) => item,
+                    NextUploadChunk::Closed => break,
+                    NextUploadChunk::VerifierFailed => {
+                        drop(chunks);
+                        return Ok(WriterOutcome::StoppedForVerifier);
+                    },
+                };
+                match item {
+                    features::nix_cache::NarUploadChunk::Data(chunk) => {
+                        if chunks_received >= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX {
+                            return Err(features::nix_cache::NarWriteError::InvalidData(
+                                "upload exceeded maximum chunk count".to_owned(),
+                            ));
+                        }
+                        if chunk.is_empty()
+                            || chunk.len() > features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX
+                        {
+                            return Err(features::nix_cache::NarWriteError::InvalidData(
+                                "upload chunk size out of bounds".to_owned(),
+                            ));
+                        }
+                        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                        total_compressed = total_compressed.saturating_add(chunk_len);
+                        if total_compressed > features::nix_cache::CACHE_NAR_BYTES_MAX {
+                            return Err(features::nix_cache::NarWriteError::TooLarge {
+                                size_bytes: total_compressed,
+                                max_bytes: features::nix_cache::CACHE_NAR_BYTES_MAX,
+                            });
+                        }
+                        if total_compressed > expected_file_size_u64 {
+                            return Err(features::nix_cache::NarWriteError::InvalidData(
+                                "uploaded bytes exceed declared file_size".to_owned(),
+                            ));
+                        }
+                        chunks_received += 1;
+                        let shared_chunk = std::sync::Arc::new(chunk);
+                        if verify_tx
+                            .send(VerifyMessage::Chunk(std::sync::Arc::clone(&shared_chunk)))
+                            .is_err()
+                        {
+                            drop(chunks);
+                            return Ok(WriterOutcome::StoppedForVerifier);
+                        }
+                        let write = std::time::Instant::now();
+                        temp_file.write_all(&shared_chunk).map_err(|error| {
+                            features::nix_cache::NarWriteError::Io(error.to_string())
+                        })?;
+                        file_hasher.update(shared_chunk.as_slice());
+                        storage += write.elapsed();
+                    },
+                    features::nix_cache::NarUploadChunk::Finish => {
+                        finished = true;
+                        break;
+                    },
+                }
+            }
+            if !finished {
+                return Err(features::nix_cache::NarWriteError::Io(
+                    "upload stream closed before completion".to_owned(),
+                ));
+            }
+            if total_compressed != expected_file_size_u64 {
+                return Err(features::nix_cache::NarWriteError::InvalidData(format!(
+                    "uploaded {total_compressed} bytes, expected file_size \
+                     {expected_file_size_u64}"
+                )));
+            }
+            assert_eq!(total_compressed, expected_file_size_u64);
+            assert!(chunks_received <= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX);
+            if verify_tx.send(VerifyMessage::Finish).is_err() {
+                drop(chunks);
+                return Ok(WriterOutcome::StoppedForVerifier);
+            }
+            let file_finalize = std::time::Instant::now();
+            let file_digest: [u8; database::types::SHA256_BYTES] = file_hasher.finalize().into();
+            drop(temp_file);
+            storage += file_finalize.elapsed();
+            if database::types::Sha256Digest::from(file_digest) != expected_file_sha256 {
+                return Err(features::nix_cache::NarWriteError::InvalidData(
+                    "uploaded compressed NAR SHA-256 does not match declared file_sha256"
+                        .to_owned(),
+                ));
+            }
+            Ok(WriterOutcome::Completed(storage))
+        })();
 
-    let sync = std::time::Instant::now();
-    temp_file
-        .sync_all()
-        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-    drop(temp_file);
-    storage += sync.elapsed();
+        drop(verify_tx);
+        let verification_result = verifier_handle.join().unwrap_or_else(|_| {
+            Err(features::nix_cache::NarWriteError::Io("NAR verifier thread panicked".to_owned()))
+        });
+        let writer_outcome = writer_result?;
+        let verification = verification_result?;
+        let WriterOutcome::Completed(storage) = writer_outcome else {
+            return Err(features::nix_cache::NarWriteError::Io(
+                "NAR verifier exited before completion".to_owned(),
+            ));
+        };
+        Ok((storage, verification))
+    })?;
 
     Ok((guard, features::nix_cache::NarTimings { storage, verification }))
 }
@@ -975,6 +1093,40 @@ mod tests {
         });
 
         tx.send(features::nix_cache::NarUploadChunk::Data(bad_payload.to_vec())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tx.closed()).await.unwrap();
+        let result = writer.await.unwrap();
+        assert!(matches!(result, Err(features::nix_cache::NarWriteError::InvalidData(_))));
+        assert_tmp_dir_empty(&root);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_verified_nar_rejects_mid_stream_corruption_closes_channel_and_cleans_temp() {
+        let root = std::env::temp_dir().join(format!("cache-mid-corrupt-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let valid_raw = b"valid-prefix-payload-".repeat(8 * 1024);
+        let valid_frame = zstd::stream::encode_all(valid_raw.as_slice(), 3).unwrap();
+        let corrupt_chunk = b"corrupt-zstd-frame-bytes-mid-stream".repeat(16);
+        let tail_chunk = b"unreached-tail-bytes".to_vec();
+        let declared_file_len = valid_frame.len() + corrupt_chunk.len() + tail_chunk.len();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let writer = tokio::task::spawn_blocking(move || {
+            super::receive_verified_nar(
+                &store,
+                sha256_digest(&valid_raw),
+                positive_len(valid_raw.len() + 64),
+                sha256_digest(b"declared-file-digest"),
+                positive_len(declared_file_len),
+                rx,
+            )
+        });
+
+        tx.send(features::nix_cache::NarUploadChunk::Data(valid_frame)).await.unwrap();
+        tx.send(features::nix_cache::NarUploadChunk::Data(corrupt_chunk)).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), tx.closed()).await.unwrap();
         let result = writer.await.unwrap();
         assert!(matches!(result, Err(features::nix_cache::NarWriteError::InvalidData(_))));
