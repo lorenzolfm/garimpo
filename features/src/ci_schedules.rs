@@ -1050,6 +1050,130 @@ cron = "0 6 * * 1"
     }
 
     #[tokio::test]
+    async fn sync_config_accepts_schedule_only_manifest_and_requeues_errored_projects_at_boot() {
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        Box::pin(database::within(database::Budget::of(32), async {
+            let schedule_only = insert_project(&pool, "sched-only", 9011, true).await;
+            let schedule_only_toml = r#"
+[project]
+slug = "sched-only"
+repo_url = "https://github.com/lorenzolfm/sched-only"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "nightly"
+cron = "0 4 * * *"
+"#;
+            let outcome =
+                crate::projects::sync_config(&pool, schedule_only.slug.clone(), schedule_only_toml)
+                    .await
+                    .unwrap();
+            match outcome {
+                crate::projects::SyncProjectConfigOutcome::Synced { project, targets } => {
+                    assert_eq!(targets, []);
+                    assert_eq!(project.synced_config_toml.as_deref(), Some(schedule_only_toml));
+                    assert_eq!(project.config_sync_error, None);
+                },
+                other => panic!("expected Synced for schedule-only manifest, got {other:?}"),
+            }
+            let stored = pool
+                .read(async move |connection| {
+                    database::queries::ci_schedules::list_for_project(connection, schedule_only.id)
+                        .await
+                })
+                .await
+                .unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].name.as_deref(), Some("nightly"));
+
+            let was_targeted = insert_project(&pool, "was-targeted", 9012, true).await;
+            let with_target = sample_config(
+                "was-targeted",
+                r#"
+[[triggers.schedules]]
+name = "weekly"
+cron = "0 6 * * 1"
+"#,
+            );
+            let initial =
+                crate::projects::sync_config(&pool, was_targeted.slug.clone(), &with_target)
+                    .await
+                    .unwrap();
+            assert!(matches!(initial, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+            let without_targets = r#"
+[project]
+slug = "was-targeted"
+repo_url = "https://github.com/lorenzolfm/was-targeted"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "weekly"
+cron = "0 6 * * 1"
+"#;
+            let transitioned =
+                crate::projects::sync_config(&pool, was_targeted.slug.clone(), without_targets)
+                    .await
+                    .unwrap();
+            match transitioned {
+                crate::projects::SyncProjectConfigOutcome::Synced { project, targets } => {
+                    assert_eq!(targets.len(), 1);
+                    assert!(!targets[0].enabled);
+                    assert_eq!(project.synced_config_toml.as_deref(), Some(without_targets));
+                    assert_eq!(project.config_sync_error, None);
+                },
+                other => panic!("expected Synced after removing targets, got {other:?}"),
+            }
+            let kept_schedules = pool
+                .read(async move |connection| {
+                    database::queries::ci_schedules::list_for_project(connection, was_targeted.id)
+                        .await
+                })
+                .await
+                .unwrap();
+            assert_eq!(kept_schedules.len(), 1);
+            assert_eq!(kept_schedules[0].name.as_deref(), Some("weekly"));
+
+            pool.write(async move |connection| {
+                database::queries::projects::record_config_sync_error(
+                    connection,
+                    was_targeted.id,
+                    "previous parse failure",
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+            let never_synced = insert_project(&pool, "never-synced", 9013, true).await;
+
+            let (client, connection) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            let connection_task = tokio::spawn(connection);
+            client.batch_execute("DELETE FROM outbox").await.unwrap();
+            drop(client);
+            connection_task.await.unwrap().unwrap();
+
+            let needing = pool
+                .read(async move |connection| {
+                    database::queries::projects::list_projects_needing_config_sync(connection).await
+                })
+                .await
+                .unwrap();
+            assert_eq!(needing.rows(), &[was_targeted.id, never_synced.id]);
+
+            let enqueued = crate::projects::enqueue_unsynced_config_syncs(&pool).await.unwrap();
+            assert_eq!(enqueued, 2);
+
+            let enqueued_again =
+                crate::projects::enqueue_unsynced_config_syncs(&pool).await.unwrap();
+            assert_eq!(enqueued_again, 0);
+        }))
+        .await;
+    }
+
+    #[tokio::test]
     async fn tick_dispatches_once_per_minute_respects_timezone_and_skips_disabled_or_headless() {
         let test_db = database::testing::test_database().await;
         let pool = test_pool(&test_db);
