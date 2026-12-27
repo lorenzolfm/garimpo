@@ -297,6 +297,28 @@ requested lane in `LeaseJobRequest` continue leasing all supported CI kinds into
 `max_concurrency` build slots, and new workers only activate dedicated lanes once the server
 advertises `dedicated_lanes` in `HeartbeatResponse`.
 
+### Repeated Evaluations
+
+A `nix_eval` job can report its jobs more than once per run: after a retry on another worker, a lost
+response or a rerun. The run keeps the jobs of the first report, and `ReportEvalJobs` accepts a
+later one only if it has the same jobs. The order of jobs, dependencies and labels doesn't matter.
+
+Three things may differ, and the server ignores what the later report says about them:
+
+- **`cache_status`** depends on the store and the caches of the worker that evaluates. It only picks
+  the first lane, and a build that the cached-build lane can't fetch moves to a build slot. The jobs
+  keep the status of the first report, because the database doesn't let the `spec_json` of a build
+  change and the performance page reads the status from finished builds.
+- **`reuse_key`** can depend on the version of the worker, and is immutable too.
+- **`max_attempts`** may be lower than the stored one, because retries and reruns raise that.
+
+The size that a job is expected to need isn't in the report. The server derives it from earlier
+runs. See [008-placement.md](008-placement.md).
+
+The server refuses every other difference, such as a new or missing job, another dependency, label,
+architecture or `drv_path`. The error names the first one, for example "`release` no longer depends
+on `test`". The run then fails, because its jobs may not be the ones that the commit needs.
+
 ### Nix Roots
 
 Each worker keeps temporary Nix garbage-collection roots for at most 64 evaluated runs whose

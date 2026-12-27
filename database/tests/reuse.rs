@@ -554,7 +554,10 @@ async fn rerunning_all_jobs_repeats_the_reused_ones() -> TestResult {
     )?;
     let reported = bench.report(&eval, Some(&tree(1)?), &now_built).await?;
     assert!(
-        !matches!(reported, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag),
+        matches!(
+            reported,
+            database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { .. }
+        ),
         "got {reported:?}"
     );
     bench.succeed(&eval).await?;
