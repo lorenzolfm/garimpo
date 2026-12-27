@@ -431,6 +431,77 @@ export function resolveActiveCheck(
   return series[0];
 }
 
+export const DEFAULT_RETRY_ERROR_MESSAGE = "Retry request failed.";
+
+export type SyncSelectedCheckQueryOptions<TState> = {
+  checkName: string;
+  checkDurationSeries: readonly Pick<CheckDurationView, "checkName">[] | null;
+  selectedCheckName: string | null;
+  currentUrlHref: string;
+  pageState: TState;
+  onSelect: (checkName: string) => void;
+  replaceState: (url: URL, state: TState) => void;
+  onError?: (caught: unknown) => void;
+};
+
+export function syncSelectedCheckQuery<TState>(
+  options: SyncSelectedCheckQueryOptions<TState>,
+): boolean {
+  if (options.checkDurationSeries === null) return false;
+  if (!options.checkDurationSeries.some((item) => item.checkName === options.checkName)) {
+    return false;
+  }
+  if (options.selectedCheckName === options.checkName) return false;
+  options.onSelect(options.checkName);
+  const nextUrl = new URL(options.currentUrlHref);
+  nextUrl.searchParams.set("check", options.checkName);
+  try {
+    options.replaceState(nextUrl, options.pageState);
+  } catch (caught) {
+    if (options.onError) {
+      options.onError(caught);
+    } else {
+      console.error("Failed to sync selected check to URL:", caught);
+    }
+  }
+  return true;
+}
+
+export type RunRetryInvalidationOptions = {
+  isPending: boolean;
+  dependency: string;
+  errorLabel: string;
+  invalidate: (dependency: string) => Promise<void>;
+  setRetrying: (retrying: boolean) => void;
+  clearFailure: () => void;
+  onFailure: (message: string) => void;
+  onError?: (label: string, caught: unknown) => void;
+};
+
+export async function runRetryInvalidation(options: RunRetryInvalidationOptions): Promise<boolean> {
+  if (options.isPending) return false;
+  options.setRetrying(true);
+  options.clearFailure();
+  try {
+    await options.invalidate(options.dependency);
+    return true;
+  } catch (caught) {
+    if (options.onError) {
+      options.onError(options.errorLabel, caught);
+    } else {
+      console.error(options.errorLabel, caught);
+    }
+    const message =
+      caught instanceof Error && caught.message.trim().length > 0
+        ? caught.message.trim()
+        : DEFAULT_RETRY_ERROR_MESSAGE;
+    options.onFailure(message);
+    return false;
+  } finally {
+    options.setRetrying(false);
+  }
+}
+
 export function isRatioMetric(metric: InsightMetricName): boolean {
   return (
     metric === "worker_utilisation" ||

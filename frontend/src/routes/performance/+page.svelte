@@ -5,7 +5,13 @@
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
   import { AlertBanner, Button, PageHeader, SelectInput, SurfaceCard } from "$lib/components/ui";
   import { writeFailureTrendFilter, type FailureTrendFilter } from "$lib/failures";
-  import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
+  import {
+    resolveActiveCheck,
+    runRetryInvalidation,
+    syncSelectedCheckQuery,
+    windowOptions,
+    type WindowDays,
+  } from "$lib/performance";
   import type { PageData } from "./$types";
 
   let { data }: { data: PageData } = $props();
@@ -76,35 +82,35 @@
   }
 
   function selectCheck(checkName: string): void {
-    if (readyPerformance === null) return;
-    if (!readyPerformance.checkDurationSeries.some((item) => item.checkName === checkName)) return;
-    if (selectedCheckName === checkName) return;
-    localCheckSelection = checkName;
-    const nextUrl = new URL(page.url.href);
-    nextUrl.searchParams.set("check", checkName);
-    try {
-      replaceState(nextUrl, page.state);
-    } catch (caught) {
-      console.error("Failed to sync selected check to URL:", caught);
-    }
+    syncSelectedCheckQuery({
+      checkName,
+      checkDurationSeries: readyPerformance?.checkDurationSeries ?? null,
+      selectedCheckName,
+      currentUrlHref: page.url.href,
+      pageState: page.state,
+      onSelect: (nextCheck) => {
+        localCheckSelection = nextCheck;
+      },
+      replaceState,
+    });
   }
 
   async function retry(): Promise<void> {
-    if (isPending) return;
-    retrying = true;
-    retryFailure = null;
-    try {
-      await invalidate("garimpo:performance");
-    } catch (caught) {
-      console.error("Retry performance load failed:", caught);
-      const message =
-        caught instanceof Error && caught.message.trim().length > 0
-          ? caught.message.trim()
-          : "Retry request failed.";
-      retryFailure = { data, message };
-    } finally {
-      retrying = false;
-    }
+    await runRetryInvalidation({
+      isPending,
+      dependency: "garimpo:performance",
+      errorLabel: "Retry performance load failed:",
+      invalidate,
+      setRetrying: (value) => {
+        retrying = value;
+      },
+      clearFailure: () => {
+        retryFailure = null;
+      },
+      onFailure: (message) => {
+        retryFailure = { data, message };
+      },
+    });
   }
 </script>
 

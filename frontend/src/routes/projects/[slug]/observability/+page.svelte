@@ -42,7 +42,13 @@
   } from "$lib/observability";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { itemHref, severityLabel } from "$lib/inbox";
-  import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
+  import {
+    resolveActiveCheck,
+    runRetryInvalidation,
+    syncSelectedCheckQuery,
+    windowOptions,
+    type WindowDays,
+  } from "$lib/performance";
   import { tick, untrack } from "svelte";
   import type { PageData, PageProps } from "./$types";
 
@@ -118,35 +124,35 @@
   }
 
   function selectCheck(checkName: string): void {
-    if (readyPerformance === null) return;
-    if (!readyPerformance.checkDurationSeries.some((item) => item.checkName === checkName)) return;
-    if (selectedCheckName === checkName) return;
-    localCheckSelection = checkName;
-    const nextUrl = new URL(page.url.href);
-    nextUrl.searchParams.set("check", checkName);
-    try {
-      replaceState(nextUrl, page.state);
-    } catch (caught) {
-      console.error("Failed to sync selected check to URL:", caught);
-    }
+    syncSelectedCheckQuery({
+      checkName,
+      checkDurationSeries: readyPerformance?.checkDurationSeries ?? null,
+      selectedCheckName,
+      currentUrlHref: page.url.href,
+      pageState: page.state,
+      onSelect: (nextCheck) => {
+        localCheckSelection = nextCheck;
+      },
+      replaceState,
+    });
   }
 
   async function retry(): Promise<void> {
-    if (isPending) return;
-    retrying = true;
-    retryFailure = null;
-    try {
-      await invalidate("garimpo:project-observability");
-    } catch (caught) {
-      console.error("Retry observability load failed:", caught);
-      const message =
-        caught instanceof Error && caught.message.trim().length > 0
-          ? caught.message.trim()
-          : "Retry request failed.";
-      retryFailure = { data, message };
-    } finally {
-      retrying = false;
-    }
+    await runRetryInvalidation({
+      isPending,
+      dependency: "garimpo:project-observability",
+      errorLabel: "Retry observability load failed:",
+      invalidate,
+      setRetrying: (value) => {
+        retrying = value;
+      },
+      clearFailure: () => {
+        retryFailure = null;
+      },
+      onFailure: (message) => {
+        retryFailure = { data, message };
+      },
+    });
   }
 
   type InPlaceFormMutation = "suggestScope" | "saveScope" | "saveProbe";
