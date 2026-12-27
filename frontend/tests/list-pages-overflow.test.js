@@ -52,6 +52,7 @@ describe("1,280 px list-page overflow containment and sticky action columns", ()
     assert.match(source, /right:\s*0;/);
     assert.match(source, /background-color:\s*var\(--color-surface\);/);
     assert.match(source, /background-color:\s*var\(--color-surface-header\);/);
+    assert.match(source, /:not\(\[colspan\]\)/);
     assert.match(source, /:focus-within\)\s*\{\s*z-index:\s*20;/);
     assert.match(source, /data-scroll-end="true"/);
     assert.match(source, /horizontalScrollFades/);

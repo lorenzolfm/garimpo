@@ -200,6 +200,13 @@ export const handle: Handle = async ({ event, resolve }) => {
       const target = event.url.pathname + event.url.search;
       const loginUrl =
         target && target !== "/" ? `/login?next=${encodeURIComponent(target)}` : "/login";
+      if (event.isDataRequest || event.request.headers.has("x-sveltekit-action")) {
+        event.setHeaders({
+          "cache-control": "no-store",
+          [CONSOLE_HEADER]: CONSOLE_HEADER_VALUE,
+        });
+        redirect(303, loginUrl);
+      }
       return consoleRedirect(loginUrl);
     }
     return withNoStore(await resolve(event));

@@ -74,7 +74,7 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
     assert_eq!(config.policy().default_evidence(), sentinel::config::EvidencePolicy::Templates);
     assert_eq!(
         config.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
-        Some("https://garimpo.lorenzo.sh")
+        Some("https://garimpo.tail174781.ts.net")
     );
     assert_eq!(config.policy().limits().per_hour, 5);
     assert_eq!(config.policy().limits().per_day, 20);
@@ -1057,6 +1057,31 @@ console_url = "https://:443"
 name = "alerts"
 "#;
     assert!(rejects_only(port_only_url, "sentinel.console_url"));
+
+    let legacy_key = r#"
+[sentinel]
+default_repo = "a/b"
+garimpo_url = "https://garimpo.tail174781.ts.net/"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    let parsed_legacy = sentinel::config::parse(legacy_key).unwrap();
+    assert_eq!(
+        parsed_legacy.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
+        Some("https://garimpo.tail174781.ts.net")
+    );
+
+    let duplicate_keys = r#"
+[sentinel]
+default_repo = "a/b"
+console_url = "https://a.example"
+garimpo_url = "https://b.example"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert!(sentinel::config::parse(duplicate_keys).is_err());
 }
 
 #[test]

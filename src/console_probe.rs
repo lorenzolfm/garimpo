@@ -15,6 +15,7 @@ pub enum ProbeError {
     InvalidUrl { url: String, reason: String },
     Transport { url: String, source: crate::github::client::TransportError },
     NotFound { url: String },
+    ClientError { url: String, status: http::StatusCode },
     ServerError { url: String, status: http::StatusCode },
     NotConsole { url: String, status: http::StatusCode },
 }
@@ -35,7 +36,7 @@ impl std::fmt::Display for ProbeError {
                      GARIMPO_CONSOLE_URL must point to the console host, not the public site"
                 )
             },
-            Self::ServerError { url, status } => {
+            Self::ClientError { url, status } | Self::ServerError { url, status } => {
                 write!(formatter, "console probe GET {url} returned {status}")
             },
             Self::NotConsole { url, status } => {
@@ -63,6 +64,7 @@ pub async fn verify_with_timeout(
     ca_cert_file: Option<&std::path::Path>,
     timeout: std::time::Duration,
 ) -> Result<(), ProbeError> {
+    assert!(!timeout.is_zero());
     let target = console_url.inbox_probe();
     let base_url: crate::github::ApiBaseUrl = console_url
         .as_str()
@@ -93,6 +95,9 @@ pub async fn verify_with_timeout(
     if response.status.is_server_error() {
         return Err(ProbeError::ServerError { url: target, status: response.status });
     }
+    if !response.status.is_success() && !response.status.is_redirection() {
+        return Err(ProbeError::ClientError { url: target, status: response.status });
+    }
     let marker = response.headers.get(CONSOLE_HEADER).and_then(|value| value.to_str().ok());
     if marker != Some(CONSOLE_HEADER_VALUE) {
         return Err(ProbeError::NotConsole { url: target, status: response.status });
@@ -102,7 +107,8 @@ pub async fn verify_with_timeout(
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
 
     async fn spawn_once(
         response: &'static str,
@@ -165,6 +171,16 @@ mod tests {
         .await;
         let error = super::verify(&url, None).await.unwrap_err();
         assert!(matches!(error, super::ProbeError::NotConsole { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rejects_4xx_client_error_even_with_console_marker() {
+        let (url, _request_rx) = spawn_once(
+            "HTTP/1.1 403 Forbidden\r\nx-garimpo-console: 1\r\nContent-Length: 9\r\n\r\nforbidden",
+        )
+        .await;
+        let error = super::verify(&url, None).await.unwrap_err();
+        assert!(matches!(error, super::ProbeError::ClientError { .. }), "{error}");
     }
 
     #[tokio::test]

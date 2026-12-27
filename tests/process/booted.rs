@@ -215,9 +215,7 @@ fn command(
         crate::BLIND_INDEX,
         ("SERVICE_VERSION", VERSION),
     ];
-    for default in
-        [crate::LOG, crate::DRAIN, crate::MIGRATE_WAIT, crate::COMMIT, crate::SKIP_CONSOLE_PROBE]
-    {
+    for default in [crate::LOG, crate::DRAIN, crate::MIGRATE_WAIT, crate::COMMIT] {
         if !environment.iter().any(|(key, _)| *key == default.0) {
             all.push(default);
         }

@@ -243,7 +243,9 @@
 
 <style>
   .data-table-frame[data-sticky-last-column="true"] thead th:last-child,
-  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr > td:last-child) {
+  .data-table-frame[data-sticky-last-column="true"]
+    tbody
+    :global(tr > td:last-child:not([colspan]):not(:first-child)) {
     position: sticky;
     right: 0;
     border-left: 1px solid var(--color-border-subtle);
@@ -254,23 +256,29 @@
     background-color: var(--color-surface-header);
   }
 
-  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr > td:last-child) {
+  .data-table-frame[data-sticky-last-column="true"]
+    tbody
+    :global(tr > td:last-child:not([colspan]):not(:first-child)) {
     z-index: 10;
     background-color: var(--color-surface);
   }
 
-  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr:hover > td:last-child) {
+  .data-table-frame[data-sticky-last-column="true"]
+    tbody
+    :global(tr:hover > td:last-child:not([colspan]):not(:first-child)) {
     background-color: color-mix(in srgb, var(--color-surface) 95%, var(--color-fg-primary));
   }
 
-  .data-table-frame[data-sticky-last-column="true"] tbody :global(tr > td:last-child:focus-within) {
+  .data-table-frame[data-sticky-last-column="true"]
+    tbody
+    :global(tr > td:last-child:not([colspan]):not(:first-child):focus-within) {
     z-index: 20;
   }
 
   .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"] thead th:last-child,
   .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"]
     tbody
-    :global(tr > td:last-child) {
+    :global(tr > td:last-child:not([colspan]):not(:first-child)) {
     box-shadow: -8px 0 14px -8px light-dark(rgb(9 10 13 / 0.24), rgb(0 0 0 / 0.75));
   }
 </style>

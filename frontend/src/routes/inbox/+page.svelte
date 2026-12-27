@@ -67,8 +67,8 @@
   const trayCounts = $derived(
     isFiltered(query) || !data.summary ? data.counts : data.summary.counts,
   );
-  const activeTrayCount = $derived(
-    data.summary ? data.summary.counts[query.tray] : data.counts[query.tray],
+  const needsYouCount = $derived(
+    data.summary ? data.summary.counts["needs-you"] : data.counts["needs-you"],
   );
   const isLoading = $derived(navigating.to?.route.id === "/inbox");
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
@@ -217,7 +217,7 @@
       <h2 id="act-now" class="sr-only">Act now</h2>
       {#if !findingsMissing && !data.sentinelPaused}
         <p class="text-sm text-fg-secondary">
-          {activeTrayCount === 0 ? "Nothing to act on now." : "Nothing critical."}
+          {needsYouCount === 0 ? "Nothing to act on now." : "Nothing critical."}
         </p>
       {/if}
     {/if}

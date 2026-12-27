@@ -6,7 +6,8 @@ import { Server, ServerCredentials } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
 const token = "consistency-admin-token";
-const fingerprint = "b".repeat(64);
+const fingerprint = "b".repeat(16);
+const inFlightFingerprint = "c".repeat(16);
 const rpc = new Server();
 
 /** @type {import("vite").ViteDevServer} */
@@ -17,6 +18,9 @@ let http;
 let origin;
 /** @type {string[]} */
 let rpcCalls = [];
+
+/** @type {boolean} */
+let includeInFlightActNow = false;
 
 /** @type {{
  *   actNow: number;
@@ -132,12 +136,48 @@ before(async () => {
       };
     }
     if (method === "ListInbox") {
+      const actNowRows = includeInFlightActNow
+        ? [
+            {
+              title: "Critical in-flight finding",
+              sharesCause: false,
+              grade: loops.InboxGrade.CRITICAL,
+              reason: "already filed",
+              startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
+              problems: 1,
+              members: [
+                {
+                  item: { kind: loops.InboxKind.FINDING, id: inFlightFingerprint },
+                  title: "Critical in-flight finding",
+                  subject: "api",
+                  probe: "http-errors",
+                  projectSlug: "garimpo",
+                  loopName: "",
+                  state: loops.InboxState.FILED,
+                  note: "",
+                  grade: loops.InboxGrade.CRITICAL,
+                  reason: "already filed",
+                  ruledGrade: loops.InboxGrade.CRITICAL,
+                  chosenGrade: loops.InboxGrade.UNSPECIFIED,
+                  startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
+                  changedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 60), nanos: 0 },
+                  issueUrl: "",
+                  comebacks: 0,
+                  recommendedFix: "",
+                },
+              ],
+              recommendedFix: "",
+              note: "",
+              isEvent: false,
+            },
+          ]
+        : [];
       return {
         needsYou: summaryState.needsYou,
         inFlight: summaryState.inFlight,
         snoozed: summaryState.snoozed,
         done: summaryState.done,
-        actNow: [],
+        actNow: actNowRows,
         actNowTotal: summaryState.actNow,
         stopped: [],
         stoppedTotal: 0,
@@ -244,9 +284,25 @@ describe("GetInboxSummary consistency across Home, Inbox, and nav badge", () => 
       summaryState.findings,
       "Home pending findings count must match GetInboxSummary.pendingByKind.findings",
     );
+    assert.equal(
+      briefing.alerts.findings.data.hasMore,
+      false,
+      "Home must not append '+' when summary.isCut is false",
+    );
+    assert.equal(
+      briefing.alerts.findings.data.items[0]?.href,
+      `/inbox/finding/${fingerprint}`,
+      "Home finding link must point to /inbox/finding/<fingerprint>",
+    );
 
+    rpcCalls = [];
     const inboxPage = await visit("/inbox");
     assert.equal(inboxPage.status, 200);
+    assert.equal(
+      rpcCalls.filter((name) => name === "garimpo.v1.LoopsService/GetInboxSummary").length,
+      1,
+      "Inbox navigation must reuse layout GetInboxSummary instead of calling it twice",
+    );
 
     assert.match(
       inboxPage.body,
@@ -274,6 +330,14 @@ describe("GetInboxSummary consistency across Home, Inbox, and nav badge", () => 
       "Inbox shows non-contradictory quiet line when no critical items exist",
     );
 
+    const snoozedWithNeedsYou = await visit("/inbox?tray=snoozed");
+    assert.equal(snoozedWithNeedsYou.status, 200);
+    assert.match(
+      snoozedWithNeedsYou.body,
+      /Nothing critical\./,
+      "Quiet Act now line checks Needs you count even when viewing another tray",
+    );
+
     assert.ok(
       rpcCalls.includes("garimpo.v1.LoopsService/GetInboxSummary"),
       "GetInboxSummary must be called",
@@ -286,5 +350,46 @@ describe("GetInboxSummary consistency across Home, Inbox, and nav badge", () => 
       !rpcCalls.includes("garimpo.v1.SentinelService/ListFindings"),
       "ListFindings must not be called by Home",
     );
+  });
+
+  it("ignores in-flight critical actNow findings on Home", async () => {
+    const previous = { ...summaryState };
+    includeInFlightActNow = true;
+    summaryState = {
+      ...summaryState,
+      actNow: 1,
+      needsYou: 1,
+      inFlight: 1,
+      findings: 1,
+      insights: 0,
+      suggestions: 0,
+    };
+    try {
+      const { load: loadHome } = await vite.ssrLoadModule("/src/routes/+page.server.ts");
+      const homeResult = loadHome({
+        depends: () => {},
+        locals: {
+          session: {
+            status: "authenticated",
+            token,
+            publicId: "admin",
+            totpEnabled: true,
+            withoutLogin: false,
+          },
+        },
+      });
+      const briefing = await homeResult.briefing;
+      assert.equal(briefing.alerts.findings.status, "ok");
+      assert.equal(briefing.alerts.findings.data.openCount, 1);
+      assert.deepEqual(
+        briefing.alerts.findings.data.items.map(
+          (/** @type {{ fingerprint: string }} */ item) => item.fingerprint,
+        ),
+        [fingerprint],
+      );
+    } finally {
+      includeInFlightActNow = false;
+      summaryState = previous;
+    }
   });
 });

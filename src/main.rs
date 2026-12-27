@@ -173,7 +173,7 @@ async fn serve(
         trusted_proxies,
         relying_party,
         console_url,
-        skip_console_probe,
+        console_probe,
         login,
         database_url,
         cipher,
@@ -186,7 +186,7 @@ async fn serve(
         telemetry,
         ca_cert_file,
     } = settings;
-    if !skip_console_probe {
+    if console_probe == crate::environment::ConsoleProbe::Verify {
         garimpo::console_probe::verify(&console_url, ca_cert_file.as_deref())
             .await
             .map_err(|error| format!("console probe failed: {error}"))?;
@@ -196,21 +196,23 @@ async fn serve(
         .as_ref()
         .and_then(|app| app.ca_cert_file.clone())
         .or_else(|| ca_cert_file.clone());
-    let github_details_base_url: garimpo::github::DetailsBaseUrl = console_url
-        .as_str()
-        .parse()
-        .map_err(|error| format!("GARIMPO_CONSOLE_URL={console_url}: {error}"))?;
     let github_client = match github_app {
-        Some(app) => Some(std::sync::Arc::new(
-            garimpo::github::Client::new(
-                app.app_id,
-                app.private_key.into_exposed(),
-                app.api_base_url,
-                github_details_base_url,
-                app.ca_cert_file.as_deref(),
-            )
-            .map_err(|error| format!("github: {error}"))?,
-        )),
+        Some(app) => {
+            let github_details_base_url: garimpo::github::DetailsBaseUrl = console_url
+                .as_str()
+                .parse()
+                .map_err(|error| format!("GARIMPO_CONSOLE_URL={console_url}: {error}"))?;
+            Some(std::sync::Arc::new(
+                garimpo::github::Client::new(
+                    app.app_id,
+                    app.private_key.into_exposed(),
+                    app.api_base_url,
+                    github_details_base_url,
+                    app.ca_cert_file.as_deref(),
+                )
+                .map_err(|error| format!("github: {error}"))?,
+            ))
+        },
         None => None,
     };
     let notification_client = match garimpo::notifications::Client::from_system_roots(

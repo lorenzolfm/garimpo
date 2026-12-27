@@ -331,6 +331,9 @@ export async function getInboxSummary(
     {},
     { metadata: authMetadata(token), timeoutMs: options?.timeoutMs },
   );
+  if (!response.pendingByKind) {
+    throw new InvalidResponseError("The inbox summary has no kind counts");
+  }
   return {
     actNow: response.actNow,
     counts: {
@@ -340,9 +343,9 @@ export async function getInboxSummary(
       done: response.done,
     },
     pendingByKind: {
-      findings: response.pendingByKind?.findings ?? 0,
-      insights: response.pendingByKind?.insights ?? 0,
-      suggestions: response.pendingByKind?.suggestions ?? 0,
+      findings: response.pendingByKind.findings,
+      insights: response.pendingByKind.insights,
+      suggestions: response.pendingByKind.suggestions,
     },
     isPartial: response.isPartial,
     missing: response.missing.map((kind) => nameOf(KINDS, kind)),

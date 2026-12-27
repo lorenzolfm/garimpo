@@ -1,5 +1,5 @@
+import { INBOX_STATES, type InboxStateName } from "$lib/inbox";
 import {
-  BRIEFING_FINDINGS_MAX,
   BRIEFING_FINDINGS_MAX_INPUT,
   BRIEFING_INSIGHTS_LIMIT,
   BRIEFING_PROJECTS_MAX,
@@ -51,6 +51,10 @@ export interface MorningBriefingLoaderDeps {
   readonly listSlots: (now: Date) => Promise<SlotView[]>;
   readonly listOpenFindings: () => Promise<BriefingFindingsPayload>;
 }
+
+const NEEDS_YOU_STATES: ReadonlySet<InboxStateName> = new Set(
+  INBOX_STATES.filter((state) => state.tray === "needs-you").map((state) => state.id),
+);
 
 function defaultBriefingDeps(token: string): MorningBriefingLoaderDeps {
   return {
@@ -127,12 +131,19 @@ function defaultBriefingDeps(token: string): MorningBriefingLoaderDeps {
           "goal",
         ),
       ]);
+      if (summary.missing.includes("finding") || inbox.missing.includes("finding")) {
+        throw new Error("Sentinel findings didn't load.");
+      }
       const seen = new Set<string>();
       const findings: BriefingFinding[] = [];
       const rows = [...inbox.actNow, ...inbox.groups.flatMap((group) => group.rows)];
       for (const row of rows) {
         for (const member of row.members) {
-          if (member.kind !== "finding" || seen.has(member.id)) {
+          if (
+            member.kind !== "finding" ||
+            !NEEDS_YOU_STATES.has(member.state) ||
+            seen.has(member.id)
+          ) {
             continue;
           }
           seen.add(member.id);
@@ -156,7 +167,7 @@ function defaultBriefingDeps(token: string): MorningBriefingLoaderDeps {
       return {
         findings,
         pendingCount,
-        hasMore: summary.isCut || pendingCount > Math.max(findings.length, BRIEFING_FINDINGS_MAX),
+        hasMore: summary.isCut,
       };
     },
   };

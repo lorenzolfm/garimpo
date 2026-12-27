@@ -10,23 +10,23 @@ import {
 } from "$lib/inbox";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { checkSources } from "$lib/server/checks";
-import { listInbox, setInboxGrade, tryGetInboxSummary } from "$lib/server/inbox";
+import { listInbox, setInboxGrade } from "$lib/server/inbox";
 import { loopsProblem } from "$lib/server/loops";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 const YEAR_SECONDS = 31_536_000;
 
-export const load: PageServerLoad = async ({ locals, url, cookies }) => {
+export const load: PageServerLoad = async ({ locals, url, cookies, parent }) => {
   const { token } = requireAuthenticatedSession(locals);
   const query = parseInboxQuery(url.searchParams);
   const grouping = parseGrouping(cookies.get(GROUPING_COOKIE)) ?? "goal";
   try {
-    const [inbox, summary] = await Promise.all([
+    const [inbox, { inboxSummary }] = await Promise.all([
       listInbox(token, query, grouping),
-      tryGetInboxSummary(token),
+      parent(),
     ]);
-    return { query, grouping, now: Date.now(), ...inbox, summary };
+    return { query, grouping, now: Date.now(), ...inbox, summary: inboxSummary };
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);

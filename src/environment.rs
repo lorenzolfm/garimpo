@@ -31,6 +31,12 @@ pub(crate) struct CacheSettings {
     pub(crate) dir: std::path::PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsoleProbe {
+    Skip,
+    Verify,
+}
+
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
@@ -49,7 +55,7 @@ pub(crate) struct Settings {
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
     pub(crate) relying_party: webauthn::RelyingParty,
     pub(crate) console_url: sentinel::config::ConsoleUrl,
-    pub(crate) skip_console_probe: bool,
+    pub(crate) console_probe: ConsoleProbe,
     pub(crate) login: features::admin_login::Login,
     pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) cipher: seal::Cipher,
@@ -83,18 +89,27 @@ impl Settings {
         let admin_error_floor = sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?;
         let trusted_proxies = sources.parse("TRUSTED_PROXIES")?;
         let relying_party = sources.relying_party()?;
-        let console_url =
+        let (console_url, console_url_is_explicit) =
             match sources.maybe_parse::<sentinel::config::ConsoleUrl>("GARIMPO_CONSOLE_URL")? {
-                Some(url) => url,
-                None => relying_party.origin().parse().map_err(|error| {
-                    format!("WEBAUTHN_ORIGIN={}: {error}", relying_party.origin())
-                })?,
+                Some(url) => (url, true),
+                None => (
+                    relying_party.origin().parse().map_err(|error| {
+                        format!("WEBAUTHN_ORIGIN={}: {error}", relying_party.origin())
+                    })?,
+                    false,
+                ),
             };
-        let skip_console_probe = match sources.optional_text("GARIMPO_SKIP_CONSOLE_PROBE")? {
-            None => false,
+        drop(console_url.as_str().parse::<garimpo::github::DetailsBaseUrl>().map_err(|error| {
+            let name =
+                if console_url_is_explicit { "GARIMPO_CONSOLE_URL" } else { "WEBAUTHN_ORIGIN" };
+            format!("{name}={console_url}: {error}")
+        })?);
+        let console_probe = match sources.maybe_take("GARIMPO_SKIP_CONSOLE_PROBE")? {
+            None if console_url_is_explicit => ConsoleProbe::Verify,
+            None => ConsoleProbe::Skip,
             Some(raw) => match raw.as_str() {
-                "1" | "true" => true,
-                "0" | "false" => false,
+                "1" | "true" => ConsoleProbe::Skip,
+                "0" | "false" => ConsoleProbe::Verify,
                 other => {
                     return Err(format!(
                         "GARIMPO_SKIP_CONSOLE_PROBE={other}: expected 1, 0, true, or false"
@@ -136,7 +151,7 @@ impl Settings {
             trusted_proxies,
             relying_party,
             console_url,
-            skip_console_probe,
+            console_probe,
             login,
             database_url: sources.secret("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
@@ -448,7 +463,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             trusted_proxies: _,
             relying_party: _,
             console_url: _,
-            skip_console_probe: _,
+            console_probe: _,
             login: _,
             database_url,
             cipher,
@@ -1979,5 +1994,69 @@ D=postgres://host/db?options=-c%20x=y
         .unwrap();
         assert!(complete.sentinel.is_some());
         assert_eq!(complete.grafana_webhook_secret.unwrap().expose().expose(), b"test-key");
+    }
+
+    #[test]
+    fn console_url_defaults_to_origin_without_probe_and_probes_when_explicit() {
+        let base_files = || files(include_str!("../.env"));
+        let db = ("DATABASE_URL", "postgres://localhost/garimpo");
+
+        let defaulted = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[db]),
+        })
+        .unwrap();
+        assert_eq!(defaulted.console_url.as_str(), "http://localhost");
+        assert_eq!(defaulted.console_probe, crate::environment::ConsoleProbe::Skip);
+
+        let explicit = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[db, ("GARIMPO_CONSOLE_URL", "https://garimpo.tail174781.ts.net/")]),
+        })
+        .unwrap();
+        assert_eq!(explicit.console_url.as_str(), "https://garimpo.tail174781.ts.net");
+        assert_eq!(explicit.console_probe, crate::environment::ConsoleProbe::Verify);
+
+        let skipped = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[
+                db,
+                ("GARIMPO_CONSOLE_URL", "https://garimpo.tail174781.ts.net"),
+                ("GARIMPO_SKIP_CONSOLE_PROBE", "1"),
+            ]),
+        })
+        .unwrap();
+        assert_eq!(skipped.console_probe, crate::environment::ConsoleProbe::Skip);
+
+        let forced = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[db, ("GARIMPO_SKIP_CONSOLE_PROBE", "false")]),
+        })
+        .unwrap();
+        assert_eq!(forced.console_probe, crate::environment::ConsoleProbe::Verify);
+
+        let bad_port = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[db, ("GARIMPO_CONSOLE_URL", "https://garimpo.example:99999")]),
+        })
+        .err()
+        .unwrap();
+        assert!(bad_port.starts_with("GARIMPO_CONSOLE_URL="), "{bad_port}");
+
+        let bad_flag = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[db, ("GARIMPO_SKIP_CONSOLE_PROBE", "maybe")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(bad_flag, "GARIMPO_SKIP_CONSOLE_PROBE=maybe: expected 1, 0, true, or false");
+
+        let empty_flag = crate::environment::Settings::from_sources(crate::environment::Sources {
+            files: base_files(),
+            process: process(&[db, ("GARIMPO_SKIP_CONSOLE_PROBE", "")]),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(empty_flag, "GARIMPO_SKIP_CONSOLE_PROBE: empty");
     }
 }

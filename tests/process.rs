@@ -71,7 +71,6 @@ const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
 const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
 const RELYING_PARTY_ID: (&str, &str) = ("WEBAUTHN_RELYING_PARTY_ID", "localhost");
 const ORIGIN: (&str, &str) = ("WEBAUTHN_ORIGIN", "http://localhost");
-const SKIP_CONSOLE_PROBE: (&str, &str) = ("GARIMPO_SKIP_CONSOLE_PROBE", "1");
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
@@ -442,21 +441,9 @@ fn sockets() -> String {
 }
 
 fn others() -> String {
-    [
-        SENSITIVE,
-        REGULAR,
-        TOTP,
-        ADMIN_LOG,
-        BLIND_INDEX,
-        LOG,
-        VERSION,
-        COMMIT,
-        DRAIN,
-        MIGRATE_WAIT,
-        SKIP_CONSOLE_PROBE,
-    ]
-    .map(|(key, value)| format!("{key}={value}\n"))
-    .concat()
+    [SENSITIVE, REGULAR, TOTP, ADMIN_LOG, BLIND_INDEX, LOG, VERSION, COMMIT, DRAIN, MIGRATE_WAIT]
+        .map(|(key, value)| format!("{key}={value}\n"))
+        .concat()
 }
 
 fn settings() -> String {

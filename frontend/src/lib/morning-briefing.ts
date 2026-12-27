@@ -656,7 +656,13 @@ function deriveFindings(
       return parseIsoMs(right.lastSeen) - parseIsoMs(left.lastSeen);
     });
 
-  const items = waitingFindings.slice(0, BRIEFING_FINDINGS_MAX).map((finding) => ({
+  const openCount = findingsSource.data.pendingCount ?? waitingFindings.length;
+  assertInvariant(
+    Number.isSafeInteger(openCount) && openCount >= 0,
+    "finding pendingCount must be a non-negative safe integer",
+  );
+  const displayLimit = Math.min(BRIEFING_FINDINGS_MAX, openCount);
+  const items = waitingFindings.slice(0, displayLimit).map((finding) => ({
     fingerprint: finding.fingerprint,
     title: finding.title,
     subject: finding.subject,
@@ -665,11 +671,6 @@ function deriveFindings(
     href: findingHref(finding.fingerprint),
   }));
 
-  const openCount = findingsSource.data.pendingCount ?? waitingFindings.length;
-  assertInvariant(
-    Number.isSafeInteger(openCount) && openCount >= 0,
-    "finding pendingCount must be a non-negative safe integer",
-  );
   assertInvariant(
     items.length <= BRIEFING_FINDINGS_MAX,
     "finding items exceeded BRIEFING_FINDINGS_MAX",
