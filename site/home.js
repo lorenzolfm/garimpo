@@ -55,7 +55,7 @@
     const nuggets = [...document.querySelectorAll(".nugget")];
     const grip = $(".grip");
     const heroWords = $(".hero .words");
-    const heroHead = $(".hero header");
+    const heroHead = $("body > header");
     const layers = [[".land .hills", 0.18], [".sun", -0.12], [".birds", -0.3], [".land .bank", 0.62],
       [".land .cactus", 0.66], [".land .cactus.far", 0.5], [".land .person", 0.95]]
       .map(([selector, depth]) => [$(selector), depth]);
@@ -242,6 +242,9 @@
         heroWords.style.pointerEvents = gone > 0.5 ? "none" : "";
         heroHead.style.pointerEvents = gone > 0.5 ? "none" : "";
         move(heroWords, 0, -gone * H * 0.12);
+      } else {
+        heroHead.style.opacity = "0";
+        heroHead.style.pointerEvents = "none";
       }
 
       let [, x, y, d, tilt, rot] = at(Math.min(t, 5));
@@ -336,9 +339,11 @@
       before = -1;
       ask();
     };
-    $(".hero").addEventListener("focusin", (event) => {
+    const showHero = (event) => {
       if (event.target.matches(":focus-visible") && time() > 0.1) scrollTo({ top: 0, behavior: "instant" });
-    });
+    };
+    heroHead.addEventListener("focusin", showHero);
+    $(".hero").addEventListener("focusin", showHero);
     addEventListener("scroll", ask, { passive: true });
     addEventListener("resize", settle);
     addEventListener("load", settle);
