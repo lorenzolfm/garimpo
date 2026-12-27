@@ -31,20 +31,27 @@
   ];
 
   let { timings }: { timings: CargoTiming[] } = $props();
-  let detailsOpen = $state<boolean | null>(null);
+  let detailsOpenOverride = $state<boolean | null>(null);
   let cacheMissesOnly = $state(false);
-  let selectedSort = $state<CargoTimingSort | null>(null);
+  let sortOverride = $state<CargoTimingSort | null>(null);
 
   const rebuilds = $derived(timings.filter(hasCacheMiss));
+  const hasCacheMisses = $derived(rebuilds.length > 0);
   const count = $derived(rebuilds.reduce((sum, timing) => sum + timing.external, 0));
-  const isOpen = $derived(detailsOpen ?? count > 0);
-  const effectiveCacheMissesOnly = $derived(cacheMissesOnly && rebuilds.length > 0);
+  const isOpen = $derived(detailsOpenOverride ?? hasCacheMisses);
+  const effectiveCacheMissesOnly = $derived(cacheMissesOnly && hasCacheMisses);
   const sortOrder = $derived<CargoTimingSort>(
-    selectedSort ?? (count > 0 ? "rebuilds" : "original"),
+    sortOverride ?? (hasCacheMisses ? "rebuilds" : "original"),
   );
   const visibleTimings = $derived(
     sortCargoTimings(filterCargoTimings(timings, effectiveCacheMissesOnly), sortOrder),
   );
+
+  $effect(() => {
+    if (!hasCacheMisses && cacheMissesOnly) {
+      cacheMissesOnly = false;
+    }
+  });
   const seconds = $derived(
     rebuilds.reduce<number | null>(
       (sum, timing) => (sum === null || timing.seconds === null ? null : sum + timing.seconds),
@@ -67,7 +74,7 @@
   function handleDetailsToggle(event: Event & { currentTarget: HTMLDetailsElement }) {
     const nextOpen = event.currentTarget.open;
     if (nextOpen !== isOpen) {
-      detailsOpen = nextOpen;
+      detailsOpenOverride = nextOpen;
     }
   }
 
@@ -94,7 +101,7 @@
 </script>
 
 <section class="space-y-2 border-b border-border-subtle px-5 py-3 text-sm">
-  {#if count}
+  {#if hasCacheMisses}
     <AlertBanner tone="warning" title="Possible dependency cache miss">
       <p>
         After restoring cached dependencies, Cargo ran {externalWork(count)}.{#if seconds !== null}
@@ -130,8 +137,13 @@
     <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
       <CheckboxInput
         label="Cache misses only"
-        bind:checked={cacheMissesOnly}
-        disabled={rebuilds.length === 0}
+        bind:checked={
+          () => effectiveCacheMissesOnly,
+          (next) => {
+            cacheMissesOnly = next && hasCacheMisses;
+          }
+        }
+        disabled={!hasCacheMisses}
         class="w-fit py-1.5"
       />
       <SegmentedToggle
@@ -141,7 +153,7 @@
         options={sortOptions}
         value={sortOrder}
         onchange={(next) => {
-          selectedSort = next;
+          sortOverride = next;
         }}
       />
     </div>

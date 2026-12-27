@@ -566,6 +566,46 @@ it("filters and sorts Cargo timings without mutating the input", () => {
   );
 });
 
+it("rejects invalid sort modes, non-finite durations, and oversized Cargo timing lists", () => {
+  /** @type {import("../src/lib/cargo-log").CargoTiming} */
+  const validTiming = {
+    derivation: "garimpo-clippy",
+    command: "cargo clippy",
+    seconds: 1.5,
+    external: 1,
+    restoreId: 1,
+    status: "finished",
+    crates: ["serde"],
+  };
+
+  assert.throws(
+    () =>
+      sortCargoTimings(
+        [validTiming],
+        /** @type {import("../src/lib/cargo-log").CargoTimingSort} */ ("unknown"),
+      ),
+    /CargoTimingSort/,
+  );
+
+  for (const badSeconds of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () => sortCargoTimings([{ ...validTiming, seconds: badSeconds }], "slowest"),
+      /CargoTiming\.seconds/,
+    );
+  }
+
+  for (const badExternal of [-1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => sortCargoTimings([{ ...validTiming, external: badExternal }], "rebuilds"),
+      /CargoTiming\.external/,
+    );
+  }
+
+  const oversized = Array.from({ length: 257 }, () => validTiming);
+  assert.throws(() => filterCargoTimings(oversized, true), /MAX_COMMANDS/);
+  assert.throws(() => sortCargoTimings(oversized, "original"), /MAX_COMMANDS/);
+});
+
 describe("CargoTimings component SSR", () => {
   /** @type {import("vite").ViteDevServer} */
   let vite;

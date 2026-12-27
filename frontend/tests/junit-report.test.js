@@ -159,6 +159,24 @@ describe("test-report helpers", () => {
       [0, 2],
     );
     assert.deepEqual(testReport.filterJunitFailures(failures, "nonexistent"), []);
+
+    const oversized = Array.from({ length: testReport.JUNIT_FAILURES_PER_JOB_MAX + 1 }, () =>
+      makeFailure(),
+    );
+    assert.throws(
+      () => testReport.filterJunitFailures(oversized, ""),
+      /JUNIT_FAILURES_PER_JOB_MAX/,
+    );
+  });
+
+  it("formats failure count summaries across filtered and truncated states", () => {
+    assert.equal(testReport.formatFailureCountSummary(3, 3, 0, false), "3");
+    assert.equal(testReport.formatFailureCountSummary(3, 3, 5, false), "3 of 8");
+    assert.equal(testReport.formatFailureCountSummary(1, 3, 0, true), "1 of 3");
+    assert.equal(testReport.formatFailureCountSummary(1, 3, 5, true), "1 of 3 shown; 8 total");
+    assert.equal(testReport.formatFailureCountSummary(0, 3, 5, true), "0 of 3 shown; 8 total");
+    assert.throws(() => testReport.formatFailureCountSummary(4, 3, 0, true), /cannot exceed/);
+    assert.throws(() => testReport.formatFailureCountSummary(-1, 3, 0, true), /shownCount/);
   });
 });
 
@@ -227,9 +245,45 @@ describe("TestReport component SSR", () => {
     assert.match(searchInput, /aria-label="Filter failing tests"/);
     assert.match(body, /aria-label="Copy test name auth::session::rejects_expired_token"/);
     assert.match(body, /aria-label="Copy test name tests\.test_billing::test_invoice_rounding"/);
+    const disclosureButtons = [
+      ...body.matchAll(/<button\b[^>]*aria-expanded="false"[^>]*aria-controls="([^"]+)"[^>]*>/g),
+    ];
+    assert.equal(
+      disclosureButtons.length,
+      2,
+      "expected one non-nested disclosure button per failing test",
+    );
+    for (const [, summaryHtml] of body.matchAll(/<summary\b[^>]*>([\s\S]*?)<\/summary>/g)) {
+      assert.doesNotMatch(
+        summaryHtml,
+        /<button\b/,
+        "interactive button must not be nested inside a <summary>",
+      );
+    }
+    for (const [, buttonHtml] of body.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/g)) {
+      assert.doesNotMatch(
+        buttonHtml,
+        /<button\b/,
+        "interactive button must not be nested inside a <button>",
+      );
+    }
     assert.match(body, /Failing tests \(2 of 6\)/);
     assert.match(body, /\+4 more failing/);
     assert.match(body, /Skipped malformed JUnit XML/);
+  });
+
+  it("omits Copy name button when a failing test has an empty display name", async () => {
+    const { render } = await vite.ssrLoadModule("svelte/server");
+    const { default: TestReport } = await vite.ssrLoadModule(
+      "/src/lib/components/TestReport.svelte",
+    );
+    const report = makeReport({
+      failed: 1,
+      failures: [makeFailure({ classname: undefined, name: "   ", message: "boom" })],
+    });
+    const { body } = render(TestReport, { props: { report } });
+    assert.doesNotMatch(body, /Copy name/);
+    assert.doesNotMatch(body, /Copy test name/);
   });
 
   it("renders all-passing confirmation without a failing tests section", async () => {

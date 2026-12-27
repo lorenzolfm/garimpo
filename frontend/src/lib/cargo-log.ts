@@ -1,4 +1,5 @@
 import type { LogSegment } from "$lib/run-log";
+import { assertInvariant, assertNever } from "./invariant.ts";
 
 export type CargoTiming = {
   derivation: string;
@@ -57,14 +58,53 @@ export function hasCacheMiss(timing: CargoTiming): boolean {
   return timing.restoreId !== null && timing.external > 0;
 }
 
+function assertCargoTimingsBudget(timings: readonly CargoTiming[]): void {
+  assertInvariant(
+    timings.length <= MAX_COMMANDS,
+    `Cargo timings count ${timings.length} exceeds MAX_COMMANDS (${MAX_COMMANDS})`,
+  );
+}
+
+function assertValidTimingMetrics(timing: CargoTiming): void {
+  assertInvariant(
+    Number.isInteger(timing.external) && timing.external >= 0,
+    `CargoTiming.external must be a non-negative integer, got ${timing.external}`,
+  );
+  if (timing.seconds !== null) {
+    assertInvariant(
+      Number.isFinite(timing.seconds) && timing.seconds >= 0,
+      `CargoTiming.seconds must be finite and non-negative, got ${timing.seconds}`,
+    );
+  }
+}
+
 export function filterCargoTimings(
   timings: readonly CargoTiming[],
   cacheMissesOnly: boolean,
 ): CargoTiming[] {
-  return cacheMissesOnly ? timings.filter(hasCacheMiss) : [...timings];
+  assertCargoTimingsBudget(timings);
+  assertInvariant(typeof cacheMissesOnly === "boolean", "cacheMissesOnly must be a boolean");
+  const filtered = cacheMissesOnly ? timings.filter(hasCacheMiss) : [...timings];
+  assertInvariant(
+    filtered.length <= timings.length,
+    "filtered Cargo timings cannot exceed input length",
+  );
+  if (!cacheMissesOnly) {
+    assertInvariant(
+      filtered.length === timings.length,
+      "unfiltered Cargo timings must preserve input length",
+    );
+  }
+  return filtered;
 }
 
 function compareSecondsDesc(a: number | null, b: number | null): number {
+  if (a !== null) {
+    assertInvariant(Number.isFinite(a) && a >= 0, `invalid duration ${a}`);
+  }
+  if (b !== null) {
+    assertInvariant(Number.isFinite(b) && b >= 0, `invalid duration ${b}`);
+  }
   if (a === b) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
@@ -75,21 +115,36 @@ export function sortCargoTimings(
   timings: readonly CargoTiming[],
   sort: CargoTimingSort,
 ): CargoTiming[] {
+  assertCargoTimingsBudget(timings);
+  for (const timing of timings) {
+    assertValidTimingMetrics(timing);
+  }
   const copy = [...timings];
+  let sorted: CargoTiming[];
   switch (sort) {
     case "original":
-      return copy;
+      sorted = copy;
+      break;
     case "slowest":
-      return copy.sort((a, b) => compareSecondsDesc(a.seconds, b.seconds));
+      sorted = copy.sort((a, b) => compareSecondsDesc(a.seconds, b.seconds));
+      break;
     case "rebuilds":
-      return copy.sort((a, b) => {
+      sorted = copy.sort((a, b) => {
         const missDiff = Number(hasCacheMiss(b)) - Number(hasCacheMiss(a));
         if (missDiff !== 0) return missDiff;
         const externalDiff = b.external - a.external;
         if (externalDiff !== 0) return externalDiff;
         return compareSecondsDesc(a.seconds, b.seconds);
       });
+      break;
+    default:
+      return assertNever(sort, "CargoTimingSort");
   }
+  assertInvariant(
+    sorted.length === timings.length,
+    "sorted Cargo timings must preserve input length",
+  );
+  return sorted;
 }
 
 type PackageGroup = {

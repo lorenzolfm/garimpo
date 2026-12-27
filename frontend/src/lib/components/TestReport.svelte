@@ -9,9 +9,11 @@
     type DataTableColumns,
   } from "$lib/components/ui";
   import type { JunitTestReport } from "$lib/proto/garimpo/v1/control";
+  import { assertInvariant } from "$lib/invariant";
   import {
     failureKindLabel,
     filterJunitFailures,
+    formatFailureCountSummary,
     formatFailureDisplayName,
     formatTestDuration,
     totalTestCount,
@@ -20,6 +22,8 @@
   interface Props {
     report: JunitTestReport;
   }
+
+  const panelPrefix = $props.id();
 
   let { report }: Props = $props();
 
@@ -30,8 +34,19 @@
   const totalDuration = $derived(formatTestDuration(report.durationMs));
   const totalBroken = $derived(report.failed + report.errored);
   const filteredFailures = $derived(filterJunitFailures(report.failures, failureQuery));
-  const hasFailureQuery = $derived(failureQuery.trim().length > 0);
-  const totalKnownFailures = $derived(report.failures.length + report.truncatedFailures);
+  const trimmedFailureQuery = $derived(failureQuery.trim());
+  const hasFailureQuery = $derived(trimmedFailureQuery.length > 0);
+  const emptyFilterPrefix = $derived(
+    report.truncatedFailures > 0 ? "No shown failing tests" : "No failing tests",
+  );
+  const failureCountSummary = $derived(
+    formatFailureCountSummary(
+      filteredFailures.length,
+      report.failures.length,
+      report.truncatedFailures,
+      hasFailureQuery,
+    ),
+  );
   const allExpanded = $derived(
     filteredFailures.length > 0 &&
       filteredFailures.every(({ index }) => expandedIndices.has(index)),
@@ -48,6 +63,10 @@
   ];
 
   function toggleFailure(index: number) {
+    assertInvariant(
+      Number.isInteger(index) && index >= 0 && index < report.failures.length,
+      `failure index ${index} out of bounds for ${report.failures.length} failures`,
+    );
     const next = new Set(expandedIndices);
     if (next.has(index)) {
       next.delete(index);
@@ -55,14 +74,6 @@
       next.add(index);
     }
     expandedIndices = next;
-  }
-
-  function handleSummaryClick(event: MouseEvent, index: number) {
-    event.preventDefault();
-    if (event.target instanceof Element && event.target.closest("button")) {
-      return;
-    }
-    toggleFailure(index);
   }
 
   function toggleAllFailures() {
@@ -181,11 +192,7 @@
     <div class="space-y-2.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h4 class="font-mono text-xs font-semibold text-status-error-text">
-          Failing tests ({hasFailureQuery
-            ? `${filteredFailures.length} of ${totalKnownFailures}`
-            : `${report.failures.length}${
-                report.truncatedFailures > 0 ? ` of ${totalKnownFailures}` : ""
-              }`})
+          Failing tests ({failureCountSummary})
         </h4>
         <div class="flex flex-wrap items-center gap-2">
           <TextInput
@@ -217,7 +224,7 @@
                  border-border-subtle bg-surface-elevated/30 px-3.5 py-2.5"
         >
           <p class="font-mono text-xs text-fg-secondary">
-            No failing tests match "{failureQuery.trim()}".
+            {emptyFilterPrefix} match "{trimmedFailureQuery}".
           </p>
           <Button
             variant="secondary"
@@ -236,79 +243,91 @@
             {@const isExpanded = expandedIndices.has(index)}
             {@const duration = formatTestDuration(failure.durationMs)}
             {@const displayName = formatFailureDisplayName(failure)}
+            {@const panelId = `${panelPrefix}-failure-${index}`}
             <li>
-              <details
-                open={isExpanded}
+              <div
                 class="overflow-hidden rounded-control border border-border-subtle
                        bg-surface-elevated/40"
               >
-                <summary
-                  onclick={(event) => handleSummaryClick(event, index)}
-                  class="flex cursor-pointer list-none items-start justify-between gap-3 px-3.5
-                         py-2.5 text-left transition-colors select-none hover:bg-surface-elevated/80
-                         [&::-webkit-details-marker]:hidden"
+                <div
+                  class="flex items-start justify-between gap-2 px-3.5 py-2.5 transition-colors
+                         hover:bg-surface-elevated/80"
                 >
-                  <div class="flex min-w-0 flex-1 items-start gap-2.5">
-                    <svg
-                      aria-hidden="true"
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.75"
-                      class={`mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-muted transition-transform ${
-                        isExpanded ? "rotate-90" : ""
-                      }`}
-                    >
-                      <path
-                        d="M6 3.5L10.5 8L6 12.5"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                    <div class="min-w-0 flex-1 space-y-1">
-                      <div class="flex flex-wrap items-center gap-2">
-                        <StatusBadge
-                          tone="error"
-                          label={failureKindLabel(failure.kind)}
-                          size="sm"
-                          live={false}
+                  <Button
+                    variant="plain"
+                    aria-expanded={isExpanded}
+                    aria-controls={panelId}
+                    onclick={() => toggleFailure(index)}
+                    class="flex min-w-0 flex-1 cursor-pointer items-start justify-between gap-3
+                           text-left"
+                  >
+                    <span class="flex min-w-0 flex-1 items-start gap-2.5">
+                      <svg
+                        aria-hidden="true"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.75"
+                        class={`mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-muted transition-transform ${
+                          isExpanded ? "rotate-90" : ""
+                        }`}
+                      >
+                        <path
+                          d="M6 3.5L10.5 8L6 12.5"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
                         />
-                        <span class="font-mono text-xs font-medium wrap-anywhere text-fg-primary">
-                          {displayName}
+                      </svg>
+                      <span class="block min-w-0 flex-1 space-y-1">
+                        <span class="flex flex-wrap items-center gap-2">
+                          <StatusBadge
+                            tone="error"
+                            label={failureKindLabel(failure.kind)}
+                            size="sm"
+                            live={false}
+                          />
+                          <span class="font-mono text-xs font-medium wrap-anywhere text-fg-primary">
+                            {displayName}
+                          </span>
                         </span>
-                      </div>
-                      {#if failure.suite}
-                        <div class="font-mono text-[11px] text-fg-muted">
-                          suite: {failure.suite}
-                        </div>
-                      {/if}
-                      {#if !isExpanded && failure.message}
-                        <p class="truncate font-mono text-xs text-fg-secondary">
-                          {failure.message}
-                        </p>
-                      {/if}
-                    </div>
-                  </div>
-                  <div class="flex shrink-0 items-center gap-2">
+                        {#if failure.suite}
+                          <span class="block font-mono text-[11px] text-fg-muted">
+                            suite: {failure.suite}
+                          </span>
+                        {/if}
+                        {#if !isExpanded && failure.message}
+                          <span class="block truncate font-mono text-xs text-fg-secondary">
+                            {failure.message}
+                          </span>
+                        {/if}
+                      </span>
+                    </span>
                     {#if duration !== null}
-                      <span class="font-mono text-xs text-fg-muted">{duration}</span>
+                      <span class="shrink-0 font-mono text-xs text-fg-muted">{duration}</span>
                     {/if}
-                    <CopyButton
-                      value={displayName}
-                      label="Copy name"
-                      copiedLabel="Copied"
-                      ariaLabels={{
-                        idle: `Copy test name ${displayName}`,
-                        copied: `Copied test name ${displayName}`,
-                        failed: `Copy failed for test name ${displayName}`,
-                      }}
-                      class="font-mono"
-                    />
-                  </div>
-                </summary>
+                  </Button>
+                  {#if displayName.length > 0}
+                    <div class="flex shrink-0 items-center">
+                      <CopyButton
+                        value={displayName}
+                        label="Copy name"
+                        copiedLabel="Copied"
+                        ariaLabels={{
+                          idle: `Copy test name ${displayName}`,
+                          copied: `Copied test name ${displayName}`,
+                          failed: `Copy failed for test name ${displayName}`,
+                        }}
+                        class="font-mono"
+                      />
+                    </div>
+                  {/if}
+                </div>
 
                 {#if isExpanded}
-                  <div class="space-y-2.5 border-t border-border-subtle bg-canvas/70 px-4 py-3">
+                  <div
+                    id={panelId}
+                    class="space-y-2.5 border-t border-border-subtle bg-canvas/70 px-4 py-3"
+                  >
                     {#if failure.message || failure.trace}
                       <div class="flex flex-wrap items-start justify-between gap-2">
                         {#if failure.message}
@@ -322,15 +341,23 @@
                           <span class="font-mono text-xs text-fg-muted">Failure trace</span>
                         {/if}
                         {#if failure.trace}
+                          {@const traceAriaLabels =
+                            displayName.length > 0
+                              ? {
+                                  idle: `Copy failure trace for ${displayName}`,
+                                  copied: `Copied failure trace for ${displayName}`,
+                                  failed: `Copy failed for ${displayName} trace`,
+                                }
+                              : {
+                                  idle: "Copy failure trace",
+                                  copied: "Copied failure trace",
+                                  failed: "Copy failed for failure trace",
+                                }}
                           <CopyButton
                             value={failure.trace}
                             label="Copy trace"
                             copiedLabel="Copied"
-                            ariaLabels={{
-                              idle: `Copy failure trace for ${displayName}`,
-                              copied: `Copied failure trace for ${displayName}`,
-                              failed: `Copy failed for ${displayName} trace`,
-                            }}
+                            ariaLabels={traceAriaLabels}
                             class="shrink-0 font-mono"
                           />
                         {/if}
@@ -360,7 +387,7 @@
                     {/if}
                   </div>
                 {/if}
-              </details>
+              </div>
             </li>
           {/each}
         </ul>
