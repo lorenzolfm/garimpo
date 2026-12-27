@@ -11,9 +11,6 @@ pub const PULL_REQUEST_TOP_AUTHORS_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(8).unwrap();
 pub const PULL_REQUEST_OTHER_AUTHOR: &str = "other";
 
-const PULL_REQUEST_STATE_COUNT_MAX: u16 = 3;
-const TOP_AUTHOR_STATE_ROWS_MAX: u16 =
-    PULL_REQUEST_TOP_AUTHORS_MAX.get() * PULL_REQUEST_STATE_COUNT_MAX;
 #[expect(
     clippy::as_conversions,
     reason = "widening u16 in const arithmetic where From is not const"
@@ -30,12 +27,6 @@ const _: () = assert!(UPSERT_RECORDS_MAX >= UPSERT_BATCH_MAX);
     reason = "widening u16 in const assert against usize where From is not const"
 )]
 const _: () = assert!(UPSERT_BATCH_MAX * 6 < u16::MAX as usize);
-#[expect(
-    clippy::as_conversions,
-    reason = "widening u16 in const assert against slice len where From is not const"
-)]
-const _: () =
-    assert!((PULL_REQUEST_STATE_COUNT_MAX as usize) == crate::types::PullRequestState::ALL.len());
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PullRequestAuthorLabel(PullRequestAuthorLabelInner);
@@ -134,38 +125,6 @@ struct EnabledProjectWithSyncRow {
     project: EnabledProjectRow,
     #[diesel(embed)]
     sync: Option<SyncStateRow>,
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects)]
-struct SyncedProjectRow {
-    id: crate::types::ProjectId,
-    slug: crate::types::ProjectSlug,
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_pull_requests)]
-struct TopAuthorRow {
-    author: crate::types::PullRequestAuthor,
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_pull_requests)]
-struct AuthorStateCountRow {
-    author: crate::types::PullRequestAuthor,
-    state: crate::types::PullRequestState,
-    #[diesel(select_expression = diesel::dsl::count_star())]
-    #[diesel(select_expression_type = diesel::dsl::count_star)]
-    pull_requests: i64,
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_pull_requests)]
-struct StateCountRow {
-    state: crate::types::PullRequestState,
-    #[diesel(select_expression = diesel::dsl::count_star())]
-    #[diesel(select_expression_type = diesel::dsl::count_star)]
-    pull_requests: i64,
 }
 
 pub async fn list_enabled_projects_with_sync(
@@ -330,101 +289,74 @@ pub async fn record_project_pull_request_sync(
 pub async fn count_pull_requests_by_author(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<PullRequestAuthorCount>, crate::Error> {
-    let projects: Vec<SyncedProjectRow> = crate::schema::projects::table
-        .inner_join(crate::schema::project_pull_request_syncs::table.on(
-            crate::schema::projects::id.eq(crate::schema::project_pull_request_syncs::project_id),
+    let raw: serde_json::Value =
+        diesel::select(database_schema::sql_functions::count_pull_requests_by_author_batch(
+            i32::from(crate::queries::ci_projects::DECLARED_PROJECTS_MAX),
+            i32::from(PULL_REQUEST_TOP_AUTHORS_MAX.get()),
+            PULL_REQUEST_OTHER_AUTHOR,
         ))
-        .filter(crate::schema::projects::enabled.eq(true))
-        .select(SyncedProjectRow::as_select())
-        .order(crate::schema::projects::slug.asc())
-        .load_at_most(connection, crate::queries::ci_projects::DECLARED_PROJECTS_MAX)
+        .load_one(connection)
         .await?;
-    assert!(projects.len() <= usize::from(crate::queries::ci_projects::DECLARED_PROJECTS_MAX));
-    let mut counts = Vec::new();
-    for project in projects {
-        let top_page: crate::Page<TopAuthorRow> = crate::schema::project_pull_requests::table
-            .filter(crate::schema::project_pull_requests::project_id.eq(project.id))
-            .group_by(crate::schema::project_pull_requests::author)
-            .select(TopAuthorRow::as_select())
-            .order((
-                diesel::dsl::count_star().desc(),
-                crate::schema::project_pull_requests::author.asc(),
-            ))
-            .load_page(connection, PULL_REQUEST_TOP_AUTHORS_MAX)
-            .await?;
-        let has_other = top_page.more_after().is_some();
-        let top_authors: Vec<crate::types::PullRequestAuthor> =
-            top_page.into_rows().into_iter().map(|row| row.author).collect();
-        if top_authors.is_empty() {
-            assert!(!has_other);
-            continue;
-        }
-        assert!(top_authors.len() <= usize::from(PULL_REQUEST_TOP_AUTHORS_MAX.get()));
-        let top_rows: Vec<AuthorStateCountRow> = crate::schema::project_pull_requests::table
-            .filter(crate::schema::project_pull_requests::project_id.eq(project.id))
-            .filter(crate::schema::project_pull_requests::author.eq_any(&top_authors))
-            .group_by((
-                crate::schema::project_pull_requests::author,
-                crate::schema::project_pull_requests::state,
-            ))
-            .select(AuthorStateCountRow::as_select())
-            .order((
-                crate::schema::project_pull_requests::author.asc(),
-                crate::schema::project_pull_requests::state.asc(),
-            ))
-            .load_at_most(connection, TOP_AUTHOR_STATE_ROWS_MAX)
-            .await?;
-        assert_ne!(top_rows.len(), 0);
+    let rows = raw.as_array().unwrap_or_else(|| {
+        unreachable!("count_pull_requests_by_author_batch returns a JSON array")
+    });
+    assert!(rows.len() <= COUNTED_PULL_REQUEST_ROWS_MAX);
 
-        let mut per_project: std::collections::BTreeMap<
-            (PullRequestAuthorLabel, crate::types::PullRequestState),
-            u64,
-        > = std::collections::BTreeMap::new();
-        for author in &top_authors {
-            let label = PullRequestAuthorLabel::from_author(author.clone());
-            for &state in crate::types::PullRequestState::ALL {
-                per_project.entry((label.clone(), state)).or_insert(0);
-            }
-        }
-        for row in top_rows {
-            let pull_requests = u64::try_from(row.pull_requests)
-                .unwrap_or_else(|_| unreachable!("{}", row.pull_requests));
-            assert!(pull_requests > 0, "GROUP BY count_star is always positive");
-            let label = PullRequestAuthorLabel::from_author(row.author);
-            *per_project.entry((label, row.state)).or_insert(0) += pull_requests;
-        }
-        if has_other {
-            let other_rows: Vec<StateCountRow> = crate::schema::project_pull_requests::table
-                .filter(crate::schema::project_pull_requests::project_id.eq(project.id))
-                .filter(diesel::dsl::not(
-                    crate::schema::project_pull_requests::author.eq_any(&top_authors),
-                ))
-                .group_by(crate::schema::project_pull_requests::state)
-                .select(StateCountRow::as_select())
-                .order(crate::schema::project_pull_requests::state.asc())
-                .load_at_most(connection, PULL_REQUEST_STATE_COUNT_MAX)
-                .await?;
-            assert_ne!(other_rows.len(), 0);
-            for &state in crate::types::PullRequestState::ALL {
-                per_project.entry((PullRequestAuthorLabel::other(), state)).or_insert(0);
-            }
-            for row in other_rows {
-                let pull_requests = u64::try_from(row.pull_requests)
-                    .unwrap_or_else(|_| unreachable!("{}", row.pull_requests));
-                assert!(pull_requests > 0, "GROUP BY count_star is always positive");
-                *per_project.entry((PullRequestAuthorLabel::other(), row.state)).or_insert(0) +=
-                    pull_requests;
-            }
-        }
-        for ((author, state), pull_requests) in per_project {
-            counts.push(PullRequestAuthorCount {
-                project_slug: project.slug.clone(),
-                author,
-                state,
-                pull_requests,
+    let mut grouped: std::collections::BTreeMap<
+        (crate::types::ProjectSlug, PullRequestAuthorLabel, crate::types::PullRequestState),
+        u64,
+    > = std::collections::BTreeMap::new();
+    for entry in rows {
+        let project_slug_str = entry
+            .get("project_slug")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| unreachable!("missing project_slug in batch row: {entry}"));
+        let project_slug =
+            crate::types::ProjectSlug::try_from(project_slug_str).unwrap_or_else(|error| {
+                unreachable!("invalid project_slug {project_slug_str}: {error}")
             });
+        let author_str = entry
+            .get("author")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| unreachable!("missing author in batch row: {entry}"));
+        let author = if author_str == PULL_REQUEST_OTHER_AUTHOR {
+            PullRequestAuthorLabel::other()
+        } else {
+            let parsed = crate::types::PullRequestAuthor::try_from(author_str)
+                .unwrap_or_else(|error| unreachable!("invalid author {author_str}: {error}"));
+            PullRequestAuthorLabel::from_author(parsed)
+        };
+        let state_str = entry
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| unreachable!("missing state in batch row: {entry}"));
+        let state = match state_str {
+            "open" => crate::types::PullRequestState::Open,
+            "merged" => crate::types::PullRequestState::Merged,
+            "closed" => crate::types::PullRequestState::Closed,
+            other => unreachable!("invalid pull request state {other}"),
+        };
+        let pull_requests = entry
+            .get("pull_requests")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| unreachable!("missing pull_requests in batch row: {entry}"));
+        assert!(pull_requests > 0, "GROUP BY count_star is always positive");
+
+        for &all_state in crate::types::PullRequestState::ALL {
+            grouped.entry((project_slug.clone(), author.clone(), all_state)).or_insert(0);
         }
+        *grouped.entry((project_slug, author, state)).or_insert(0) += pull_requests;
     }
+
+    let counts: Vec<PullRequestAuthorCount> = grouped
+        .into_iter()
+        .map(|((project_slug, author, state), pull_requests)| PullRequestAuthorCount {
+            project_slug,
+            author,
+            state,
+            pull_requests,
+        })
+        .collect();
     assert!(counts.len() <= COUNTED_PULL_REQUEST_ROWS_MAX);
     Ok(counts)
 }

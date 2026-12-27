@@ -293,3 +293,12 @@ diesel::define_sql_function! {
         offered_at: diesel::sql_types::Timestamptz,
     ) -> diesel::sql_types::Integer;
 }
+
+diesel::define_sql_function! {
+    #[sql_name = "count_pull_requests_by_author_batch"]
+    fn count_pull_requests_by_author_batch(
+        projects_max: diesel::sql_types::Integer,
+        top_authors_max: diesel::sql_types::Integer,
+        other_author: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Jsonb;
+}

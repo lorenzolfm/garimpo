@@ -31,5 +31,6 @@ shapes_of_one_value!(
     diesel::sql_types::Timestamptz,
     diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>,
     diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
-    diesel::sql_types::Uuid
+    diesel::sql_types::Uuid,
+    diesel::sql_types::Jsonb
 );
