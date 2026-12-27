@@ -19,10 +19,18 @@ containing compiled libFuzzer binaries or a `cargo-mutants` workspace. Rather th
 `SIGTERM` forwarding in every repository, project flakes embed `garimpo`'s `.#runnerEntrypoint`
 package and set `garimpo-job-run` as the container `Entrypoint`.
 
-`garimpo-job-run` requires only `bash`, `coreutils`, `findutils`, and `gnugrep` (all bundled in its
-Nix closure via `writeShellApplication`), keeps `readOnlyRootFilesystem: true` compatibility by
-writing exclusively under `$TMPDIR` (`/tmp`) and `$GARIMPO_DATA_DIR` (`/data`), and uses `umask 077`
-for every file and directory it creates.
+`garimpo-job-run` bundles Bash, coreutils, findutils, gnugrep and, on Linux, the ACL tools.
+It uses `umask 077` and writes only under `$TMPDIR` and `$GARIMPO_DATA_DIR`.
+
+When the Kubernetes worker and Job have different UIDs, the worker sets `GARIMPO_WORKER_UID`.
+Before each atomic rename the entrypoint sets a POSIX ACL on the temporary file. The owner
+can read and write, the worker can read, and the owning group and others have no access.
+This covers crash inputs, `mutants.json`, `outcomes.json` and diffs, including snapshots.
+The worker can traverse newly created diff directories. It only counts corpus files and reads
+their sizes, so corpus contents and `missed.txt` get no extra permissions.
+
+See [runner isolation](005-runner-and-isolation.md) for volume setup. Rebuild project images
+with the updated entrypoint. Older images ignore the UID and can leave private files behind.
 
 ## 2. Environment Variable Contract
 
@@ -40,6 +48,7 @@ segment **before** touching `/data` or spawning the target executable.
 | `GARIMPO_DATA_DIR` | No | `/data` | Abs path (`<=4096` B), not `/`, disjoint from `TMPDIR`. |
 | `GARIMPO_TIME_BUDGET_SECONDS` | Fuzz only | - | Positive integer (`^[1-9][0-9]*$`, <= 9 digits). |
 | `GARIMPO_SEED_CORPUS_DIR` | No | - | Optional baked-in seed corpus dir; normalized abs path. |
+| `GARIMPO_WORKER_UID` | Kubernetes only | - | Worker UID in decimal, 1 through 4294967294. |
 | `TMPDIR` | No | `/tmp` | Writable ephemeral abs path, disjoint from data dir. |
 
 \*If `GARIMPO_COMMIT_SHA` is unset or empty, `garimpo-job-run` falls back to `GARIMPO_COMMIT_REF`
@@ -242,3 +251,6 @@ libFuzzer and `cargo-mutants` executables, verifying:
   invalid kinds, non-hex fuzz commits, overlong crash names, empty or overlapping directories,
   zero budgets, missing/empty/flag commands, and `-max_total_time`/`-artifact_prefix`/`--output`
   overrides, plus exit `1` rejection of symlinked mutation outputs.
+
+The Linux `nixosWorkstationBatch` VM also runs the entrypoint as UID 65532 and checks that
+UID 1001 can read the crash payload and mutation results without write access to the files.

@@ -52,6 +52,22 @@ namespace, ServiceAccount, or network policy:
   (`garimpo-data` -> `/mnt/data/garimpo`, `type: Directory`, owned by `65532:65532`), which works
   cleanly because both Pods are pinned to `homelab-2`.
 
+A Kubernetes batch worker can run as a different UID from the Job. For example, the Nix daemon
+on `homelab-2` accepts worker UID 1001 and the Job runs as 65532. Use a volume that supports POSIX
+ACLs and maps the same numeric IDs in both pods. Give the worker and Job access to the batch
+directory and its descendants. For a new directory owned by the worker, install the ACL before
+either pod creates subdirectories.
+
+```sh
+install -d -o 1001 -g 1001 -m 700 /mnt/data/garimpo-batch
+setfacl -m u:65532:rwx,d:u:1001:rwx,d:u:65532:rwx,d:g::---,d:o::--- /mnt/data/garimpo-batch
+```
+
+The worker creates the run directories and passes its effective UID to the
+[entrypoint](006-job-entrypoint.md). A private source file can mask inherited ACL entries
+when copied. The Job therefore grants the worker read access to each crash and mutation
+result before publishing it. Keep the worker credentials outside this volume.
+
 The `runner::Runner` trait (`submit`, `poll`, `cancel`, `read_logs`) isolates the control plane from
 the execution backend. If additional amd64 nodes join the cluster later, scheduling across nodes is
 a runner configuration change rather than a domain or scheduler rewrite.

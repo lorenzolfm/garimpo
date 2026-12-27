@@ -9,7 +9,9 @@ let
       pkgs.coreutils
       pkgs.findutils
       pkgs.gnugrep
-    ];
+    ]
+    ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.acl;
+    passthru = { inherit mockFuzz mockMutants; };
     excludeShellChecks = [ "SC2329" ];
     text = ''
       umask 077
@@ -179,6 +181,21 @@ let
         done
       }
 
+      ensure_output_dir() {
+        local dir="$1"
+        [ -n "$dir" ] || die 1 "empty output directory"
+        if [ -L "$dir" ]; then
+          die 1 "refusing symlink output directory: $dir"
+        fi
+        if [ ! -d "$dir" ]; then
+          ensure_output_dir "''${dir%/*}"
+          mkdir -- "$dir"
+          if [ -n "$worker_uid" ]; then
+            setfacl -P --set "u::rwx,u:$worker_uid:--x,g::---,o::---" -- "$dir"
+          fi
+        fi
+      }
+
       ATOMIC_COPY_SEQ=0
 
       atomic_copy() {
@@ -193,9 +210,7 @@ let
           die 1 "refusing to overwrite symlink or directory destination: $dst"
         fi
         dst_dir="''${dst%/*}"
-        if [ ! -d "$dst_dir" ]; then
-          mkdir --parents -- "$dst_dir"
-        fi
+        ensure_output_dir "$dst_dir"
         ATOMIC_COPY_SEQ=$((ATOMIC_COPY_SEQ + 1))
         tmp_dst="$dst_dir/.tmp.$$.$ATOMIC_COPY_SEQ"
         if [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
@@ -208,6 +223,12 @@ let
         if [ -L "$tmp_dst" ] || [ ! -f "$tmp_dst" ]; then
           rm --force -- "$tmp_dst"
           die 1 "refusing symlink or non-regular file after copy: $src"
+        fi
+        if [ -n "$worker_uid" ] && [ "''${3:-}" = worker ]; then
+          if ! setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" -- "$tmp_dst"; then
+            rm --force -- "$tmp_dst"
+            die 1 "cannot grant worker read access to $dst"
+          fi
         fi
         if ! mv --force --no-target-directory -- "$tmp_dst" "$dst"; then
           rm --force -- "$tmp_dst"
@@ -308,7 +329,7 @@ let
               die 1 "destination path is not a regular file: $dest_path"
             fi
             if [ ! -f "$dest_path" ]; then
-              atomic_copy "$artifact" "$dest_path"
+              atomic_copy "$artifact" "$dest_path" worker
             fi
           done < "$hashes_file"
         fi
@@ -387,7 +408,7 @@ let
           die 1 "refusing symlink mutation inventory: $src_dir/mutants.json"
         fi
         if [ -f "$src_dir/mutants.json" ]; then
-          atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json"
+          atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json" worker
         fi
         if [ -L "$src_dir/diff" ]; then
           die 1 "refusing symlink mutation diff directory: $src_dir/diff"
@@ -408,7 +429,7 @@ let
               [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
               die 1 "internal invariant: unsafe diff relative path: $rel_path"
             fi
-            atomic_copy "$diff_file" "$report_dir/$rel_path"
+            atomic_copy "$diff_file" "$report_dir/$rel_path" worker
           done < "$list_file"
           rm --force -- "$list_file"
         fi
@@ -427,7 +448,7 @@ let
             [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
             die 1 "internal invariant: unsafe top-level diff path: $rel_path"
           fi
-          atomic_copy "$diff_file" "$report_dir/$rel_path"
+          atomic_copy "$diff_file" "$report_dir/$rel_path" worker
         done < "$list_file"
         rm --force -- "$list_file"
 
@@ -441,7 +462,7 @@ let
           die 1 "refusing symlink mutation output: $src_dir/outcomes.json"
         fi
         if [ -f "$src_dir/outcomes.json" ]; then
-          atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+          atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json" worker
         fi
       }
 
@@ -453,7 +474,7 @@ let
         cp --no-dereference -- "$src" "$staged"
         if tail --lines=1 -- "$staged" \
           | grep --text --quiet --extended-regexp '^([[{].*)?[]}]$'; then
-          atomic_copy "$staged" "$dst"
+          atomic_copy "$staged" "$dst" worker
         fi
         rm --force -- "$staged"
       }
@@ -476,7 +497,7 @@ let
               break
             fi
             if [ ! -e "$report_dir/diff/''${diff_file##*/}" ]; then
-              atomic_copy "$diff_file" "$report_dir/diff/''${diff_file##*/}"
+              atomic_copy "$diff_file" "$report_dir/diff/''${diff_file##*/}" worker
             fi
           done < "$list_file"
           rm --force -- "$list_file"
@@ -504,6 +525,16 @@ let
       commit_raw="''${GARIMPO_COMMIT_SHA:-''${GARIMPO_COMMIT_REF:-}}"
       budget="''${GARIMPO_TIME_BUDGET_SECONDS:-}"
       seed_corpus_raw="''${GARIMPO_SEED_CORPUS_DIR:-}"
+
+      worker_uid="''${GARIMPO_WORKER_UID:-}"
+      if [ -n "$worker_uid" ]; then
+        if [[ ! "$worker_uid" =~ ^[1-9][0-9]{0,9}$ ]] || ((worker_uid >= 4294967295)); then
+          die 64 "invalid GARIMPO_WORKER_UID"
+        fi
+        if [ "$worker_uid" = "$EUID" ]; then
+          worker_uid=""
+        fi
+      fi
 
       validate_segment "GARIMPO_RUN_ID" "$run_id"
       validate_segment "GARIMPO_PROJECT" "$project"
@@ -1757,6 +1788,8 @@ let
             "GARIMPO_TIME_BUDGET_SECONDS=30"
           )
 
+          expect_rejected "worker-uid" "''${base[@]}" "GARIMPO_WORKER_UID=1:rwx" \
+            garimpo-job-run ${mockFuzz}
           expect_rejected "dotdot-project" "''${base[@]}" "GARIMPO_PROJECT=../etc" \
             garimpo-job-run ${mockFuzz}
           expect_rejected "slash-project" "''${base[@]}" "GARIMPO_PROJECT=a/b" \
