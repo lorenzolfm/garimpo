@@ -358,6 +358,13 @@ describe("/projects/[slug]/notifications route", () => {
           '[^>]*aria-label="Delete channel ops-pager"',
       ),
     );
+
+    assert.equal(html.includes('role="status"'), false);
+    const errorParagraph = html.match(/<p[^>]*>\s*bad gateway\s*<\/p>/)?.[0] ?? "";
+    assert.match(errorParagraph, /\bwhitespace-normal\b/);
+    assert.match(errorParagraph, /\bbreak-words\b/);
+    assert.equal(/\btruncate\b/.test(errorParagraph), false);
+    assert.equal(/\btitle=/.test(errorParagraph), false);
   });
 
   it("renders empty-state Add channel button when no channels exist", async () => {
@@ -397,6 +404,59 @@ describe("/projects/[slug]/notifications route", () => {
     assert.match(html, /Branch pattern must start with refs\/heads\/ or refs\/tags\//);
     assert.match(html, /<input[^>]*id="notify-name"[^>]*value="draft-alerts"/);
     assert.equal(html.includes(botToken), false);
+
+    assert.match(html, /<fieldset[^>]*>\s*<legend[^>]*>\s*Event subscriptions\s*<\/legend>/);
+    assert.match(
+      html,
+      new RegExp(
+        '<fieldset[^>]*aria-describedby="notify-trigger-events-hint"[^>]*>' +
+          "\\s*<legend[^>]*>\\s*Trigger filter \\(optional\\)\\s*</legend>",
+      ),
+    );
+    assert.match(html, /<p[^>]*id="notify-trigger-events-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-telegram-token"[^>]*aria-describedby="notify-telegram-token-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-telegram-token-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-telegram-chat-id"[^>]*aria-describedby="notify-telegram-chat-id-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-telegram-chat-id-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-branch-pattern"[^>]*aria-describedby="notify-branch-pattern-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-branch-pattern-hint"[^>]*>/);
+  });
+
+  it("links webhook editor field hints with aria-describedby on rejected draft", async () => {
+    const response = await fetch(`${origin}/projects/${slug}/notifications?/create`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+      body: new URLSearchParams({
+        projectId: "7",
+        kind: "webhook",
+        name: "draft-webhook",
+        webhookUrl: "https://hooks.example.com/ci",
+        branchPattern: "main",
+        notifyOnFailure: "on",
+      }),
+    });
+    assert.equal(response.status, 400);
+    const html = await response.text();
+
+    assert.match(
+      html,
+      /<input[^>]*id="notify-webhook-url"[^>]*aria-describedby="notify-webhook-url-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-webhook-url-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-signing-secret"[^>]*aria-describedby="notify-signing-secret-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-signing-secret-hint"[^>]*>/);
   });
 
   it("does not offer the empty state when channels fail to load", async () => {
