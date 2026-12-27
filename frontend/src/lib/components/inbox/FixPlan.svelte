@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { Button, SelectInput, SurfaceCard, TextInput, TextareaInput } from "$lib/components/ui";
   import {
     CHECK_QUERY_MAX_LENGTH,
@@ -33,6 +34,9 @@
   };
   let isEditing = $state(false);
   let draft = $state<ProposalView>({ ...blank });
+  let editToggleButton = $state<HTMLButtonElement | undefined>(undefined);
+  let draftNameInput = $state<HTMLInputElement | undefined>(undefined);
+  let removeButtons = $state<(HTMLButtonElement | undefined)[]>([]);
 
   const kept = $derived(new Map(edit.kept.map((check) => [check.position, check])));
   const count = $derived(edit.kept.length + edit.added.length);
@@ -59,13 +63,23 @@
     onedit({ ...edit, kept: next.toSorted((left, right) => left.position - right.position) });
   }
 
-  function add() {
+  async function add() {
     onedit({ ...edit, added: [...edit.added, { ...draft, title: draft.title.trim() }] });
     draft = { ...blank };
+    await tick();
+    if (count < plan.checksMax && draftNameInput) {
+      draftNameInput.focus();
+    } else {
+      editToggleButton?.focus();
+    }
   }
 
-  function drop(at: number) {
+  async function drop(at: number) {
     onedit({ ...edit, added: edit.added.filter((_, index) => index !== at) });
+    await tick();
+    const remaining = edit.added.length;
+    const nextRemove = remaining > 0 ? removeButtons[Math.min(at, remaining - 1)] : undefined;
+    (nextRemove ?? draftNameInput ?? editToggleButton)?.focus();
   }
 </script>
 
@@ -81,10 +95,11 @@
       </p>
     </div>
     <Button
+      bind:element={editToggleButton}
       variant="secondary"
       size="sm"
       class="min-h-11 sm:min-h-9"
-      aria-pressed={isEditing}
+      aria-expanded={isEditing}
       onclick={() => (isEditing = !isEditing)}
     >
       {isEditing ? "Done" : "Edit the checks"}
@@ -156,21 +171,24 @@
           </p>
           <pre class="font-mono text-xs whitespace-pre-wrap wrap-anywhere">{check.query}</pre>
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          class="min-h-11 sm:min-h-9"
-          aria-label={`Remove: ${check.title}`}
-          onclick={() => drop(at)}
-        >
-          Remove
-        </Button>
+        {#if isEditing}
+          <Button
+            bind:element={removeButtons[at]}
+            variant="secondary"
+            size="sm"
+            class="min-h-11 sm:min-h-9"
+            aria-label={`Remove: ${check.title}`}
+            onclick={() => drop(at)}
+          >
+            Remove
+          </Button>
+        {/if}
       </li>
     {/each}
   </ul>
 
   {#if !hasProblem}
-    <p class="text-sm text-status-warning-text">
+    <p role="alert" class="text-sm text-status-warning-text">
       Keep at least one check that says if the problem is gone.
     </p>
   {/if}
@@ -189,6 +207,7 @@
       <fieldset class="space-y-3 rounded-control border border-border-subtle p-4">
         <legend class="px-1 text-sm font-medium">Add a check</legend>
         <TextInput
+          bind:element={draftNameInput}
           label="Name"
           size="sm"
           maxlength={CHECK_TITLE_MAX_LENGTH}
