@@ -42,7 +42,7 @@
            py-3 hover:bg-surface-subtle [&::-webkit-details-marker]:hidden"
   >
     <span class="flex min-w-0 items-center gap-2.5">
-      <InboxIcon name={icon} class="h-5 w-5 text-accent" />
+      <InboxIcon name={icon} class="h-5 w-5 text-fg-primary" />
       <h2 class="min-w-0 truncate text-base font-semibold text-fg-primary">{group.name}</h2>
     </span>
     <span
@@ -51,7 +51,7 @@
     >
       <svg
         viewBox={`-2 -2 ${CHART.width + 4} ${CHART.height + 4}`}
-        class="h-5 w-19 shrink-0 text-accent"
+        class="h-5 w-19 shrink-0 text-fg-primary"
         aria-hidden="true"
       >
         <path d={line.path} fill="none" stroke="currentColor" stroke-width="1.5" />
@@ -64,6 +64,9 @@
     </span>
     <span class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-secondary sm:ml-auto">
       <span>Suggestions <b class="font-mono text-fg-primary">{group.suggested}</b></span>
+      {#if group.held > 0}
+        <span>Held <b class="font-mono text-fg-primary">{group.held}</b></span>
+      {/if}
       <span>In progress <b class="font-mono text-fg-primary">{group.inProgress}</b></span>
       <span>Ready for review <b class="font-mono text-fg-primary">{group.readyForReview}</b></span>
     </span>
@@ -83,8 +86,8 @@
     <p class="border-t border-border-subtle px-4 py-2 text-sm">
       <a
         href={showAllHref}
-        class="inline-flex min-h-11 items-center text-accent underline underline-offset-2
-               hover:text-accent-hover sm:min-h-8"
+        class="inline-flex min-h-11 items-center text-fg-primary underline underline-offset-2
+               hover:decoration-2 sm:min-h-8"
       >
         Show all {group.rowsTotal}
         <span class="sr-only">in {group.name}</span>

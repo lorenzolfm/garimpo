@@ -34,14 +34,14 @@
     formatWindowSeconds,
     missingSetupStep,
     parseServiceNamesInput,
-    severityTone,
     validateProbeDraft,
     type ProbeFeedView,
     type ProjectProbeKindName,
     type ProjectProbeSeverityName,
     type ProjectProbeView,
   } from "$lib/observability";
-  import { itemHref } from "$lib/inbox";
+  import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
+  import { itemHref, severityLabel } from "$lib/inbox";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
   import { tick, untrack } from "svelte";
   import type { PageData, PageProps } from "./$types";
@@ -346,7 +346,7 @@
           { label: "Signal" },
           { label: "Query" },
           { label: "Threshold / Window" },
-          { label: "Severity" },
+          { label: "Priority" },
           { label: "Status" },
           { label: "Actions", align: "right" },
         ]
@@ -355,7 +355,7 @@
           { label: "Signal" },
           { label: "Query" },
           { label: "Threshold / Window" },
-          { label: "Severity" },
+          { label: "Priority" },
           { label: "Status" },
         ],
   );
@@ -484,11 +484,12 @@
           {#each windowOptions() as days (days)}
             <Button
               type="button"
-              variant={windowDays === days ? "primary" : "secondary"}
+              variant="secondary"
               size="sm"
               onclick={() => selectWindow(days)}
               aria-pressed={windowDays === days}
-              class="font-mono"
+              class="font-mono aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
+                     aria-pressed:font-semibold"
             >
               {days}d
             </Button>
@@ -535,8 +536,7 @@
   <div class="space-y-6">
     {#if !canManage}
       <AlertBanner tone="status" title="Read-only view">
-        <a href="/login" class="font-medium text-accent underline hover:text-accent-hover"
-          >Sign in</a
+        <a href="/login" class="font-medium text-fg-primary underline hover:decoration-2">Sign in</a
         >
         to edit this project's Loki, Prometheus, and Tempo observability scope or manage probes.
       </AlertBanner>
@@ -551,7 +551,7 @@
     {#if missingStep === "data-source"}
       <AlertBanner tone="status" title="Step 1 of 3: no data source is connected">
         Probes read a Grafana.
-        <a href="/data-sources" class="font-medium text-accent underline hover:text-accent-hover">
+        <a href="/data-sources" class="font-medium text-fg-primary underline hover:decoration-2">
           Connect one under Data sources
         </a>
         first.
@@ -803,12 +803,7 @@
                 </div>
               </td>
               <td class="px-4 py-3 whitespace-nowrap">
-                <StatusBadge
-                  tone={severityTone(probe.severity)}
-                  label={probe.severity}
-                  live={false}
-                  size="sm"
-                />
+                <SeverityLabel severity={probe.severity} />
               </td>
               <td class="px-4 py-3 whitespace-nowrap">
                 <StatusBadge
@@ -1129,7 +1124,7 @@
             />
           </FormField>
 
-          <FormField for="probe-severity" label="Severity">
+          <FormField for="probe-severity" label="Priority">
             <SelectInput
               id="probe-severity"
               name="severity"
@@ -1137,7 +1132,7 @@
               bind:value={probeSeverity}
             >
               {#each SEVERITY_OPTIONS as sev (sev)}
-                <option value={sev}>{sev}</option>
+                <option value={sev}>{severityLabel(sev)}</option>
               {/each}
             </SelectInput>
           </FormField>

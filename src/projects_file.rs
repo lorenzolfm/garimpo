@@ -970,8 +970,8 @@ pub(crate) async fn watch_tick(
                 enqueue_remaining_unsynced_configs(
                     &pool,
                     path,
-                    "queued initial config syncs after projects.toml reload",
-                    "failed to enqueue initial config syncs after projects.toml reload",
+                    "queued project config syncs after projects.toml reload",
+                    "failed to enqueue project config syncs after projects.toml reload",
                 )
                 .await;
             }

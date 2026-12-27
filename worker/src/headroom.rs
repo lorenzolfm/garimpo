@@ -3,6 +3,7 @@ const CGROUP_ANCESTOR_DEPTH_MAX: usize = 32;
 const CGROUP_CPU_STATE_ENTRIES_MAX: usize = (CGROUP_ANCESTOR_DEPTH_MAX * 2) + 2;
 pub(crate) const CORES_MILLICORES_MAX: u32 = 256_000;
 pub(crate) const MEMORY_MIB_MAX: u32 = 16_777_216;
+const NIX_DAEMON_LIMIT_MIB_MIN: u32 = 512;
 const OWNER_IDLE_THRESHOLD_SECS: u64 = 300;
 const OWNER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DEFAULT_NIX_DAEMON_CGROUP: &str = "/sys/fs/cgroup/system.slice/nix-daemon.service";
@@ -30,6 +31,7 @@ struct CgroupCpuSample {
 struct SamplerState {
     prev_host_cpu: Option<CpuTicksSample>,
     prev_cgroup_cpu: std::collections::BTreeMap<std::path::PathBuf, CgroupCpuSample>,
+    remote_daemon_cores: Option<std::num::NonZeroU32>,
 }
 
 pub struct HeadroomSampler {
@@ -38,6 +40,22 @@ pub struct HeadroomSampler {
     nix_daemon_observer: Option<std::path::PathBuf>,
     owner_active_cmd: Option<std::path::PathBuf>,
     state: std::sync::Arc<std::sync::Mutex<SamplerState>>,
+    nix_daemon_limit: std::sync::Mutex<NixDaemonLimit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NixDaemonLimit {
+    NeverRead,
+    Absent,
+    Mib(u32),
+}
+
+impl NixDaemonLimit {
+    fn from_snapshot(limit_mib: Option<u32>) -> Self {
+        limit_mib.map_or(Self::Absent, |limit| {
+            Self::Mib(limit.clamp(NIX_DAEMON_LIMIT_MIB_MIN, MEMORY_MIB_MAX))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +87,7 @@ impl HeadroomSampler {
             nix_daemon_observer: None,
             owner_active_cmd,
             state: std::sync::Arc::new(std::sync::Mutex::new(SamplerState::default())),
+            nix_daemon_limit: std::sync::Mutex::new(NixDaemonLimit::NeverRead),
         }
     }
 
@@ -90,6 +109,38 @@ impl HeadroomSampler {
     #[must_use]
     pub fn nix_daemon_observer(&self) -> Option<&std::path::Path> {
         self.nix_daemon_observer.as_deref()
+    }
+
+    #[must_use]
+    pub fn nix_daemon_limit_mib(&self) -> Option<u32> {
+        match self.last_nix_daemon_limit() {
+            NixDaemonLimit::Mib(limit) => Some(limit),
+            NixDaemonLimit::NeverRead | NixDaemonLimit::Absent => None,
+        }
+    }
+
+    #[must_use]
+    pub fn nix_daemon_memory(&self) -> Option<crate::proto::NixDaemonMemoryReport> {
+        self.nix_daemon_observer.as_ref()?;
+        let limit = match self.last_nix_daemon_limit() {
+            NixDaemonLimit::NeverRead => {
+                crate::proto::nix_daemon_memory_report::Limit::Unreadable(())
+            },
+            NixDaemonLimit::Absent => return None,
+            NixDaemonLimit::Mib(limit) => {
+                crate::proto::nix_daemon_memory_report::Limit::LimitMib(limit)
+            },
+        };
+        Some(crate::proto::NixDaemonMemoryReport { limit: Some(limit) })
+    }
+
+    fn last_nix_daemon_limit(&self) -> NixDaemonLimit {
+        *self.nix_daemon_limit.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn remote_daemon_cores(&self) -> Option<std::num::NonZeroU32> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remote_daemon_cores
     }
 
     pub async fn owner_active(&self) -> Option<bool> {
@@ -116,16 +167,10 @@ impl HeadroomSampler {
             self.nix_daemon_cgroup.as_deref(),
         );
         if let Some(percent) = owner_cpu_stall {
-            readings.insert(crate::pressure::Signal::CpuStall, percent);
+            readings.insert(crate::pressure::Signal::CpuStall, percent.into());
         }
-        let disk_used = [std::path::Path::new("/nix/store"), state_dir]
-            .into_iter()
-            .filter_map(|path| crate::nix_gc::DiskUsage::for_path(path).ok())
-            .map(|usage| u32::from(usage.used_percent))
-            .max();
-        if let Some(percent) = disk_used {
-            readings.insert(crate::pressure::Signal::DiskUsed, percent);
-        }
+        let disk_used = fuller_disk(state_dir, crate::nix_gc::DiskUsage::for_path);
+        readings.extend(disk_used.map(|disk| (crate::pressure::Signal::DiskUsed, disk)));
         readings
     }
 
@@ -194,7 +239,19 @@ impl HeadroomSampler {
             )
             .await
             {
-                Ok(snapshot) => apply_remote_daemon_headroom(&mut report, snapshot.headroom),
+                Ok(snapshot) => {
+                    *self
+                        .nix_daemon_limit
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        NixDaemonLimit::from_snapshot(snapshot.headroom.memory_limit_mib);
+                    apply_remote_daemon_headroom(&mut report, snapshot.headroom);
+                    let node_cpus = read_node_cpus(std::path::Path::new("/proc"));
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remote_daemon_cores = daemon_cores(snapshot.headroom, node_cpus);
+                },
                 Err(error) => {
                     tracing::debug!(
                         socket = %observer_socket.display(),
@@ -239,9 +296,18 @@ async fn run_owner_active_cmd(command: &std::path::Path) -> Option<bool> {
     }
 }
 
-fn statvfs_free_mib(path: &std::path::Path) -> Option<u64> {
-    let stat = rustix::fs::statvfs(path).ok()?;
-    Some(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)
+pub(crate) fn fuller_disk(
+    state_dir: &std::path::Path,
+    measure: impl Fn(&std::path::Path) -> Result<crate::nix_gc::DiskUsage, std::io::Error>,
+) -> Option<crate::pressure::Reading> {
+    [state_dir, std::path::Path::new(crate::nix_gc::NIX_STORE)]
+        .into_iter()
+        .filter_map(|path| Some((path, measure(path).ok()?.used_percent)))
+        .max_by_key(|&(_, used_percent)| used_percent)
+        .map(|(path, used_percent)| crate::pressure::Reading {
+            value: u32::from(used_percent),
+            path: Some(path.to_path_buf()),
+        })
 }
 
 #[expect(
@@ -281,10 +347,9 @@ fn sample_linux_with_roots(
     let cores_free_millicores = min_option_u32([host_cores_free, self_cores_free, nix_cores_free])
         .map(|mc| mc.min(CORES_MILLICORES_MAX));
 
-    let root_disk_free_mib = statvfs_free_mib(std::path::Path::new("/"));
-    let nix_store_path = std::path::Path::new("/nix/store");
+    let root_disk_free_mib = crate::agent::disk_free_mib(std::path::Path::new("/")).ok();
     let nix_store_disk_free_mib =
-        nix_store_path.exists().then(|| statvfs_free_mib(nix_store_path)).flatten();
+        crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok();
 
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
@@ -307,6 +372,23 @@ fn min_option_u64<const N: usize>(values: [Option<u64>; N]) -> Option<u64> {
 
 fn min_option_u32<const N: usize>(values: [Option<u32>; N]) -> Option<u32> {
     values.into_iter().flatten().min()
+}
+
+fn daemon_cores(
+    daemon: crate::daemon_observer::DaemonHeadroomSnapshot,
+    node_cpus: Option<std::num::NonZeroU32>,
+) -> Option<std::num::NonZeroU32> {
+    let limit = daemon.cpu_limit_millicores?.min(CORES_MILLICORES_MAX) / 1_000;
+    let limit = std::num::NonZeroU32::new(limit).unwrap_or(std::num::NonZeroU32::MIN);
+    Some(node_cpus.map_or(limit, |cpus| cpus.min(limit)))
+}
+
+fn read_node_cpus(proc_root: &std::path::Path) -> Option<std::num::NonZeroU32> {
+    let stat = std::fs::read_to_string(proc_root.join("stat")).ok()?;
+    let is_cpu = |line: &&str| {
+        line.strip_prefix("cpu").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    u32::try_from(stat.lines().filter(is_cpu).count()).ok().and_then(std::num::NonZeroU32::new)
 }
 
 pub(crate) fn apply_remote_daemon_headroom(
@@ -431,6 +513,7 @@ pub(crate) fn linux_pressure(proc_root: &std::path::Path) -> crate::pressure::Re
         .into_iter()
         .filter_map(|(signal, value)| Some((signal, whole_percent(value?, 100))))
         .chain(memory_available_mib.map(|mib| (crate::pressure::Signal::MemoryAvailable, mib)))
+        .map(|(signal, value)| (signal, value.into()))
         .collect()
 }
 
@@ -739,7 +822,7 @@ async fn macos_pressure(host_cores: u32) -> crate::pressure::Readings {
         (crate::pressure::Signal::Load, load),
     ]
     .into_iter()
-    .filter_map(|(signal, value)| Some((signal, value?)))
+    .filter_map(|(signal, value)| Some((signal, value?.into())))
     .collect()
 }
 
@@ -750,10 +833,9 @@ async fn sample_macos(
 ) -> crate::proto::WorkerHeadroomReport {
     let memory_available_mib = macos_memory_available_mib().await;
     let cores_free_millicores = macos_cores_free_millicores(host_cores).await;
-    let root_disk_free_mib = statvfs_free_mib(std::path::Path::new("/"));
-    let nix_store_path = std::path::Path::new("/nix/store");
+    let root_disk_free_mib = crate::agent::disk_free_mib(std::path::Path::new("/")).ok();
     let nix_store_disk_free_mib =
-        nix_store_path.exists().then(|| statvfs_free_mib(nix_store_path)).flatten();
+        crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok();
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
         OwnerPresenceOverride::Auto if gate_idle => Some(true),
@@ -1116,6 +1198,35 @@ Pages speculative:                         2768.
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_remote_daemon_builds_on_its_own_cpu_limit_but_never_on_more_than_the_node_has() {
+        let root = unique_temp_dir("node-cpus");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(super::read_node_cpus(&root), None);
+        std::fs::write(root.join("stat"), "cpu  9 0 9 9\ncpu0 1 0 1 1\ncpu1 1 0 1 1\nctxt 5\n")
+            .unwrap();
+        assert_eq!(super::read_node_cpus(&root).map(std::num::NonZeroU32::get), Some(2));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let cores = |limit: Option<u32>, node_cpus: Option<u32>| {
+            let daemon = crate::daemon_observer::DaemonHeadroomSnapshot {
+                memory_limit_mib: None,
+                memory_used_mib: None,
+                memory_available_mib: None,
+                cpu_limit_millicores: limit,
+                cpu_used_millicores: None,
+                cores_free_millicores: None,
+            };
+            super::daemon_cores(daemon, node_cpus.and_then(std::num::NonZeroU32::new))
+                .map(std::num::NonZeroU32::get)
+        };
+        assert_eq!(cores(Some(18_000), Some(24)), Some(18));
+        assert_eq!(cores(Some(18_000), Some(12)), Some(12));
+        assert_eq!(cores(Some(18_000), None), Some(18));
+        assert_eq!(cores(Some(500), Some(12)), Some(1));
+        assert_eq!(cores(None, Some(12)), None);
+    }
+
     #[tokio::test]
     async fn remote_daemon_headroom_clamps_to_tightest_of_node_worker_and_daemon() {
         use tokio::io::AsyncWriteExt as _;
@@ -1189,12 +1300,83 @@ Pages speculative:                         2768.
         });
         let sampler =
             super::HeadroomSampler::new(8, true, None, None).with_nix_daemon_observer(Some(sock));
+        assert_eq!(sampler.remote_daemon_cores(), None);
         let result = sampler.sample(None).await.unwrap();
         server.await.unwrap();
         assert!(result.memory_available_mib.unwrap() <= 384);
         assert!(result.cores_free_millicores.unwrap() <= 500);
+        let daemon_cores = sampler.remote_daemon_cores();
+        assert!(daemon_cores.is_some_and(|cores| cores.get() <= 18));
+        assert!(sampler.sample(None).await.is_some(), "the observer is gone");
+        assert_eq!(sampler.remote_daemon_cores(), daemon_cores, "a limit outlives one lost query");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_sampler_reports_the_memory_limit_of_the_daemon_it_last_reached() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let own_daemon = super::HeadroomSampler::new(8, true, None, None);
+        assert_eq!(own_daemon.nix_daemon_memory(), None, "no observer, so no limit to report");
+
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let dir = std::env::temp_dir().join(format!("hr-lim-{}", &id[..10]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("obs.sock");
+        let sampler = super::HeadroomSampler::new(8, true, None, None)
+            .with_nix_daemon_observer(Some(sock.clone()));
+        let report = |limit| Some(crate::proto::NixDaemonMemoryReport { limit: Some(limit) });
+        let reported = |mib| report(crate::proto::nix_daemon_memory_report::Limit::LimitMib(mib));
+
+        sampler.sample(None).await.unwrap();
+        assert_eq!(
+            sampler.nix_daemon_memory(),
+            report(crate::proto::nix_daemon_memory_report::Limit::Unreadable(())),
+            "it can't say that there is none"
+        );
+        assert_eq!(sampler.nix_daemon_limit_mib(), None);
+
+        for (limit, expected) in [
+            (Some(10_240), reported(10_240)),
+            (Some(100), reported(512)),
+            (None, None),
+            (Some(10_240), reported(10_240)),
+        ] {
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let payload = serde_json::to_vec(&crate::daemon_observer::ObserverSnapshot {
+                version: crate::daemon_observer::PROTOCOL_VERSION,
+                instance_id: std::num::NonZeroU64::MIN,
+                now_ms: 500,
+                headroom: crate::daemon_observer::DaemonHeadroomSnapshot {
+                    memory_limit_mib: limit,
+                    memory_used_mib: None,
+                    memory_available_mib: None,
+                    cpu_limit_millicores: None,
+                    cpu_used_millicores: None,
+                    cores_free_millicores: None,
+                },
+                handlers: Vec::new(),
+            })
+            .unwrap();
+            let server = tokio::spawn(async move {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                connection.write_all(&payload).await.unwrap();
+            });
+            sampler.sample(None).await.unwrap();
+            server.await.unwrap();
+            std::fs::remove_file(&sock).unwrap();
+            assert_eq!(sampler.nix_daemon_memory(), expected);
+        }
+
+        sampler.sample(None).await.unwrap();
+        assert_eq!(
+            sampler.nix_daemon_memory(),
+            reported(10_240),
+            "a daemon that restarts still has its limit"
+        );
+        assert_eq!(sampler.nix_daemon_limit_mib(), Some(10_240));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1219,10 +1401,10 @@ Pages speculative:                         2768.
             std::fs::write(cgroup_root.join(slice).join("cpu.pressure"), stall(some, 0)).unwrap();
         }
         let node = crate::headroom::linux_pressure(&proc_root);
-        assert_eq!(node[&crate::pressure::Signal::CpuStall], 95, "a node counts CI too");
-        assert_eq!(node[&crate::pressure::Signal::MemoryStall], 7);
-        assert_eq!(node[&crate::pressure::Signal::IoStall], 25);
-        assert_eq!(node[&crate::pressure::Signal::MemoryAvailable], 4_096);
+        assert_eq!(node[&crate::pressure::Signal::CpuStall].value, 95, "a node counts CI too");
+        assert_eq!(node[&crate::pressure::Signal::MemoryStall].value, 7);
+        assert_eq!(node[&crate::pressure::Signal::IoStall].value, 25);
+        assert_eq!(node[&crate::pressure::Signal::MemoryAvailable].value, 4_096);
         let owner = |cgroup_root: &std::path::Path, daemon: Option<&std::path::Path>| {
             crate::headroom::linux_owner_cpu_stall(&proc_root, cgroup_root, daemon)
         };
@@ -1231,6 +1413,25 @@ Pages speculative:                         2768.
         assert_eq!(owner(&cgroup_root, Some(&host_daemon)), Some(12));
         assert_eq!(owner(&dir.join("a-pod-has-no-slices"), None), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fuller_disk_of_the_store_and_the_state_directory_counts() {
+        let state_dir = std::path::Path::new("/var/lib/garimpo-worker");
+        let fuller = |store: Option<u64>, state: Option<u64>| {
+            let disk = crate::headroom::fuller_disk(state_dir, |path| {
+                let used = if path == state_dir { state } else { store };
+                let used = used.ok_or(std::io::ErrorKind::NotFound)?;
+                Ok(crate::nix_gc::DiskUsage::from_counts(used, 100 - used))
+            })?;
+            Some((disk.value, disk.path?.to_str()?.to_owned()))
+        };
+        let disk = |used, path: &str| Some((used, path.to_owned()));
+        assert_eq!(fuller(Some(83), Some(40)), disk(83, "/nix/store"));
+        assert_eq!(fuller(Some(40), Some(83)), disk(83, "/var/lib/garimpo-worker"));
+        assert_eq!(fuller(Some(65), Some(65)), disk(65, "/nix/store"));
+        assert_eq!(fuller(None, Some(65)), disk(65, "/var/lib/garimpo-worker"));
+        assert_eq!(fuller(None, None), None);
     }
 
     #[test]

@@ -3,6 +3,9 @@ pub const PROBES_MAX: usize = 64;
 pub const ROUTES_MAX: usize = 64;
 pub const MUTES_MAX: usize = 256;
 pub const SUBJECT_PATTERNS_MAX: usize = 64;
+pub const SHARED_SERVICES_MAX: usize = 32;
+pub const SHARED_NAME_MAX_CHARS: usize = 48;
+pub const KUBERNETES_NAME_MAX_LEN: usize = 63;
 pub const LABELS_PER_ROUTE_MAX: usize = 8;
 pub const IDENTITY_LABELS_MAX: usize = 16;
 pub const MATCHERS_MAX: usize = 16;
@@ -167,8 +170,47 @@ pub struct Config {
     pub(crate) metric_probes: Vec<MetricProbe>,
     pub(crate) log_probes: Vec<LogProbe>,
     pub(crate) alert_probes: Vec<AlertProbe>,
+    pub(crate) shared_services: Vec<SharedService>,
     test_probes: Vec<TestProbe>,
     pub(crate) mutes: Vec<Mute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SharedService {
+    name: String,
+    namespace: String,
+    workload: String,
+    used_by: Vec<SubjectPattern>,
+}
+
+impl SharedService {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    #[must_use]
+    pub fn workload(&self) -> &str {
+        &self.workload
+    }
+
+    #[must_use]
+    pub fn is_used_by(&self, app: &str) -> bool {
+        self.used_by.iter().any(|pattern| pattern.matches(app))
+    }
+}
+
+fn kubernetes_name(name: String) -> Result<String, &'static str> {
+    let is_plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    if name.is_empty() || name.len() > KUBERNETES_NAME_MAX_LEN || !name.bytes().all(is_plain) {
+        return Err("a name in the cluster is 1..=63 lowercase letters, digits and '-'");
+    }
+    Ok(name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -196,6 +238,12 @@ impl TestProbe {
 }
 
 impl Config {
+    #[must_use]
+    pub fn with_console_url(mut self, url: ConsoleUrl) -> Self {
+        self.policy.console_url = Some(url);
+        self
+    }
+
     #[must_use]
     pub fn with_changes(&self, changes: &[crate::learn::Change]) -> Self {
         let mut tuned = self.clone();
@@ -377,6 +425,11 @@ impl Config {
     }
 
     #[must_use]
+    pub fn shared_services(&self) -> &[SharedService] {
+        &self.shared_services
+    }
+
+    #[must_use]
     pub fn mutes(&self) -> &[Mute] {
         &self.mutes
     }
@@ -494,7 +547,7 @@ pub struct Policy {
     pub(crate) default_evidence: EvidencePolicy,
     pub(crate) default_visibility: RepoVisibility,
     pub(crate) grafana_url: Option<GrafanaUrl>,
-    pub(crate) garimpo_url: Option<GarimpoUrl>,
+    pub(crate) console_url: Option<ConsoleUrl>,
     pub(crate) min_severity: crate::finding::Severity,
     pub(crate) limits: crate::budget::Limits,
     pub(crate) max_model_calls_per_day: u32,
@@ -522,8 +575,8 @@ impl Policy {
     }
 
     #[must_use]
-    pub const fn garimpo_url(&self) -> Option<&GarimpoUrl> {
-        self.garimpo_url.as_ref()
+    pub const fn console_url(&self) -> Option<&ConsoleUrl> {
+        self.console_url.as_ref()
     }
 
     #[must_use]
@@ -1448,16 +1501,16 @@ impl GrafanaUrl {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(transparent)]
-pub struct GarimpoUrl(String);
+pub struct ConsoleUrl(String);
 
-impl GarimpoUrl {
+impl ConsoleUrl {
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         parse_service_url(
             value,
-            "a garimpo URL is at most 512 bytes",
-            "a garimpo URL starts with https:// or http://",
-            "a garimpo URL names a host",
-            "a garimpo URL holds no query, fragment, credentials or spaces",
+            "a console URL is at most 512 bytes",
+            "a console URL starts with https:// or http://",
+            "a console URL names a host",
+            "a console URL holds no query, fragment, credentials or spaces",
         )
         .map(Self)
     }
@@ -1470,6 +1523,73 @@ impl GarimpoUrl {
     #[must_use]
     pub fn authority(&self) -> &str {
         url_authority(&self.0)
+    }
+
+    #[must_use]
+    pub fn join(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            format!("{}{path}", self.0)
+        } else {
+            format!("{}/{path}", self.0)
+        }
+    }
+
+    #[must_use]
+    pub fn finding(&self, fingerprint: impl std::fmt::Display) -> String {
+        format!("{}/inbox/finding/{fingerprint}", self.0)
+    }
+
+    #[must_use]
+    pub fn suggestion(&self, id: impl std::fmt::Display) -> String {
+        format!("{}/inbox/suggestion/{id}", self.0)
+    }
+
+    #[must_use]
+    pub fn suggestion_screen(
+        &self,
+        suggestion_id: impl std::fmt::Display,
+        screen_id: impl std::fmt::Display,
+    ) -> String {
+        format!("{}/suggestions/{suggestion_id}/screens/{screen_id}", self.0)
+    }
+
+    #[must_use]
+    pub fn run(&self, run_id: impl std::fmt::Display) -> String {
+        format!("{}/runs/{run_id}", self.0)
+    }
+
+    #[must_use]
+    pub fn insight(&self, project: impl std::fmt::Display, id: impl std::fmt::Display) -> String {
+        format!("{}/projects/{project}/observability/insights/{id}", self.0)
+    }
+
+    #[must_use]
+    pub fn machines(&self) -> String {
+        format!("{}/machines", self.0)
+    }
+
+    #[must_use]
+    pub fn learning(&self) -> String {
+        format!("{}/inbox/checks#learning", self.0)
+    }
+
+    #[must_use]
+    pub fn inbox_probe(&self) -> String {
+        format!("{}/inbox", self.0)
+    }
+}
+
+impl std::fmt::Display for ConsoleUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for ConsoleUrl {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
     }
 }
 
@@ -1623,6 +1743,8 @@ struct RawConfig {
     #[serde(default)]
     alert_probe: Vec<RawAlertProbe>,
     #[serde(default)]
+    shared_service: Vec<RawSharedService>,
+    #[serde(default)]
     test_probe: Vec<RawTestProbe>,
     #[serde(default)]
     mute: Vec<RawMute>,
@@ -1643,7 +1765,8 @@ struct RawPolicy {
     default_evidence: Option<EvidencePolicy>,
     default_visibility: Option<RepoVisibility>,
     grafana_url: Option<String>,
-    garimpo_url: Option<String>,
+    #[serde(alias = "garimpo_url")]
+    console_url: Option<String>,
     min_severity: Option<String>,
     max_suggestions_per_hour: Option<u32>,
     max_suggestions_per_day: Option<u32>,
@@ -1717,6 +1840,15 @@ struct RawAlertProbe {
     identity_labels: Option<Vec<String>>,
     subject_labels: Option<Vec<String>>,
     default_severity: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSharedService {
+    name: String,
+    namespace: String,
+    workload: String,
+    used_by: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1953,8 +2085,18 @@ impl Errors {
             .enumerate()
             .filter_map(|(index, mute)| self.mute(index, mute, &declared_names))
             .collect();
+        let shared_services = self.shared_services(raw.shared_service);
         let policy = policy?;
-        Some(Config { policy, routes, metric_probes, log_probes, alert_probes, test_probes, mutes })
+        Some(Config {
+            policy,
+            routes,
+            metric_probes,
+            log_probes,
+            alert_probes,
+            shared_services,
+            test_probes,
+            mutes,
+        })
     }
 
     fn policy(&mut self, raw: &RawPolicy) -> Option<Policy> {
@@ -1964,8 +2106,8 @@ impl Errors {
             Some(url) => self.check(|| "sentinel.grafana_url".to_owned(), GrafanaUrl::parse(url)),
             None => None,
         };
-        let garimpo_url = match raw.garimpo_url.as_deref() {
-            Some(url) => self.check(|| "sentinel.garimpo_url".to_owned(), GarimpoUrl::parse(url)),
+        let console_url = match raw.console_url.as_deref() {
+            Some(url) => self.check(|| "sentinel.console_url".to_owned(), ConsoleUrl::parse(url)),
             None => None,
         };
         let min_severity = self.severity("sentinel.min_severity", raw.min_severity.as_deref());
@@ -2036,7 +2178,7 @@ impl Errors {
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
             default_visibility: raw.default_visibility.unwrap_or(RepoVisibility::Public),
             grafana_url,
-            garimpo_url,
+            console_url,
             min_severity,
             limits,
             max_model_calls_per_day,
@@ -2084,6 +2226,44 @@ impl Errors {
             evidence: raw.evidence.unwrap_or(EvidencePolicy::Templates),
             visibility: raw.visibility.unwrap_or(RepoVisibility::Public),
         })
+    }
+
+    fn shared_services(&mut self, raw: Vec<RawSharedService>) -> Vec<SharedService> {
+        self.count("shared_service", raw.len(), SHARED_SERVICES_MAX);
+        let mut services: Vec<SharedService> = Vec::new();
+        for (index, raw) in raw.into_iter().take(SHARED_SERVICES_MAX).enumerate() {
+            let path = format!("shared_service[{index}]");
+            let name = self.text(&format!("{path}.name"), Some(raw.name), SHARED_NAME_MAX_CHARS);
+            let namespace =
+                self.check(|| format!("{path}.namespace"), kubernetes_name(raw.namespace));
+            let workload = self.check(|| format!("{path}.workload"), kubernetes_name(raw.workload));
+            if raw.used_by.is_empty() {
+                self.list.push(ValidationError::Invalid {
+                    path: format!("{path}.used_by"),
+                    reason: "a shared service names at least one app that uses it",
+                });
+            }
+            self.count(&format!("{path}.used_by"), raw.used_by.len(), SUBJECT_PATTERNS_MAX);
+            let used_by = raw
+                .used_by
+                .iter()
+                .take(SUBJECT_PATTERNS_MAX)
+                .enumerate()
+                .filter_map(|(at, app)| {
+                    self.check(|| format!("{path}.used_by[{at}]"), SubjectPattern::parse(app))
+                })
+                .collect();
+            let (Some(name), Some(namespace), Some(workload)) = (name, namespace, workload) else {
+                continue;
+            };
+            if services.iter().any(|other| other.name == name) {
+                self.list
+                    .push(ValidationError::Duplicate { path: format!("{path}.name"), value: name });
+                continue;
+            }
+            services.push(SharedService { name, namespace, workload, used_by });
+        }
+        services
     }
 
     fn metric_query(

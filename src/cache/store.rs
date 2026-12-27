@@ -2,6 +2,7 @@ use sha2::Digest as _;
 use std::io::Read as _;
 use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
+use tokio::io::AsyncSeekExt as _;
 use zstd::stream::raw::Operation as _;
 
 const LOCK_ATTEMPTS_MAX: u16 = 500;
@@ -16,8 +17,11 @@ pub(super) enum LockMode {
 const TEMP_ATTEMPTS_MAX: u32 = 16;
 const TEMP_NONCE_BYTES: usize = 8;
 const CHANNEL_BUFFER_CHUNKS: usize = 4;
+const VERIFIER_CHANNEL_CHUNKS: usize = 16;
 const HASH_READ_BUFFER_BYTES: usize = 64 * 1024;
 const EINTR_RETRIES_MAX: u32 = 16;
+
+const _: () = assert!(VERIFIER_CHANNEL_CHUNKS > 0);
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -323,17 +327,23 @@ impl features::nix_cache::NarReader for LocalNarStore {
             }
             let body = match mode {
                 features::nix_cache::NarReadMode::Head => features::nix_cache::NarBody::Empty,
-                features::nix_cache::NarReadMode::Get => {
+                features::nix_cache::NarReadMode::Get { offset } => {
+                    assert!(offset < expected_size_bytes);
                     let guard = file.into_std().await;
                     guard.try_lock_shared().map_err(|error| {
                         features::nix_cache::NarStoreError::Io(error.to_string())
                     })?;
-                    let file = tokio::fs::File::from_std(guard.try_clone().map_err(|error| {
+                    let mut file =
+                        tokio::fs::File::from_std(guard.try_clone().map_err(|error| {
+                            features::nix_cache::NarStoreError::Io(error.to_string())
+                        })?);
+                    file.seek(std::io::SeekFrom::Start(offset)).await.map_err(|error| {
                         features::nix_cache::NarStoreError::Io(error.to_string())
-                    })?);
+                    })?;
                     let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_CHUNKS);
-                    tokio::spawn(stream_nar_file(file, expected_size_bytes, sender));
+                    tokio::spawn(stream_nar_file(file, expected_size_bytes - offset, sender));
                     features::nix_cache::NarBody::Stream {
+                        offset,
                         chunks: receiver,
                         guard: Box::new(guard),
                     }
@@ -361,15 +371,15 @@ async fn send_stream_error(
 
 async fn stream_nar_file(
     mut file: tokio::fs::File,
-    expected_size_bytes: u64,
+    length_bytes: u64,
     sender: tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
 ) {
-    assert!(expected_size_bytes > 0);
+    assert!(length_bytes > 0);
     let deadline = tokio::time::Instant::now() + features::nix_cache::CACHE_NAR_TRANSFER_TIMEOUT;
-    let mut remaining = expected_size_bytes;
+    let mut remaining = length_bytes;
     let mut buffer = vec![0_u8; features::nix_cache::CACHE_NAR_CHUNK_BYTES];
     while remaining > 0 {
-        assert!(remaining <= expected_size_bytes);
+        assert!(remaining <= length_bytes);
         let now = tokio::time::Instant::now();
         if now >= deadline {
             send_stream_error(
@@ -489,6 +499,12 @@ struct StreamingZstdVerifier {
     finished_frame: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushChunkOutcome {
+    Continued,
+    Aborted,
+}
+
 impl StreamingZstdVerifier {
     fn new(
         expected_nar_size: u64,
@@ -510,11 +526,18 @@ impl StreamingZstdVerifier {
         })
     }
 
-    fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), features::nix_cache::NarWriteError> {
+    fn push_chunk(
+        &mut self,
+        chunk: &[u8],
+        aborted: &std::sync::atomic::AtomicBool,
+    ) -> Result<PushChunkOutcome, features::nix_cache::NarWriteError> {
         assert_ne!(chunk, b"");
         assert!(chunk.len() <= features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX);
         let mut input = zstd::stream::raw::InBuffer::around(chunk);
         loop {
+            if aborted.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(PushChunkOutcome::Aborted);
+            }
             if self.finished_frame {
                 self.decoder.reinit().map_err(|error| {
                     features::nix_cache::NarWriteError::InvalidData(format!(
@@ -559,7 +582,7 @@ impl StreamingZstdVerifier {
                 ));
             }
         }
-        Ok(())
+        Ok(PushChunkOutcome::Continued)
     }
 
     fn finish(
@@ -588,52 +611,211 @@ impl StreamingZstdVerifier {
     }
 }
 
-fn receive_verified_nar(
-    store: &LocalNarStore,
+enum VerifyMessage {
+    Chunk(std::sync::Arc<Vec<u8>>),
+    Finish { chunks_sent: u32 },
+}
+
+enum NextUploadChunk {
+    Item(features::nix_cache::NarUploadChunk),
+    Closed,
+    VerifierFailed,
+}
+
+enum WriterOutcome {
+    Completed(std::time::Duration),
+    StoppedForVerifier,
+}
+
+enum VerifierOutcome {
+    Verified(std::time::Duration),
+    Aborted,
+}
+
+struct ThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+struct VerifierFailureSignal<'a> {
+    verifier_failed: &'a std::sync::atomic::AtomicBool,
+    writer_thread: std::thread::Thread,
+    armed: bool,
+}
+
+impl<'a> VerifierFailureSignal<'a> {
+    fn new(
+        verifier_failed: &'a std::sync::atomic::AtomicBool,
+        writer_thread: std::thread::Thread,
+    ) -> Self {
+        Self { verifier_failed, writer_thread, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        assert!(self.armed);
+        self.armed = false;
+    }
+}
+
+impl Drop for VerifierFailureSignal<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.verifier_failed.store(true, std::sync::atomic::Ordering::Release);
+            self.writer_thread.unpark();
+        }
+    }
+}
+
+struct WriterAbortSignal<'a> {
+    writer_aborted: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl<'a> WriterAbortSignal<'a> {
+    fn new(writer_aborted: &'a std::sync::atomic::AtomicBool) -> Self {
+        Self { writer_aborted, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        assert!(self.armed);
+        self.armed = false;
+    }
+}
+
+impl Drop for WriterAbortSignal<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.writer_aborted.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn recv_chunk_or_abort(
+    chunks: &mut tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
+    waker: &std::task::Waker,
+    verifier_failed: &std::sync::atomic::AtomicBool,
+) -> NextUploadChunk {
+    let mut context = std::task::Context::from_waker(waker);
+    loop {
+        if verifier_failed.load(std::sync::atomic::Ordering::Acquire) {
+            return NextUploadChunk::VerifierFailed;
+        }
+        match chunks.try_recv() {
+            Ok(item) => return NextUploadChunk::Item(item),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                return NextUploadChunk::Closed;
+            },
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {},
+        }
+        assert!(tokio::task::coop::has_budget_remaining());
+        match chunks.poll_recv(&mut context) {
+            std::task::Poll::Ready(Some(item)) => return NextUploadChunk::Item(item),
+            std::task::Poll::Ready(None) => return NextUploadChunk::Closed,
+            std::task::Poll::Pending => {
+                if verifier_failed.load(std::sync::atomic::Ordering::Acquire) {
+                    return NextUploadChunk::VerifierFailed;
+                }
+                std::thread::park();
+            },
+        }
+    }
+}
+
+fn run_verifier_thread(
+    mut verifier: StreamingZstdVerifier,
     nar_sha256: database::types::Sha256Digest,
-    expected_nar_size: database::types::PositiveBigint,
-    expected_file_sha256: database::types::Sha256Digest,
-    expected_file_size: database::types::PositiveBigint,
+    verify_init_elapsed: std::time::Duration,
+    verify_rx: std::sync::mpsc::Receiver<VerifyMessage>,
+    writer_thread: std::thread::Thread,
+    verifier_failed: &std::sync::atomic::AtomicBool,
+    writer_aborted: &std::sync::atomic::AtomicBool,
+) -> Result<VerifierOutcome, features::nix_cache::NarWriteError> {
+    let mut failure_signal = VerifierFailureSignal::new(verifier_failed, writer_thread);
+    let verify_rx = verify_rx;
+    let mut verification = verify_init_elapsed;
+    let mut chunks_verified: u32 = 0;
+    loop {
+        if writer_aborted.load(std::sync::atomic::Ordering::Acquire) {
+            failure_signal.disarm();
+            return Ok(VerifierOutcome::Aborted);
+        }
+        match verify_rx.recv() {
+            Ok(VerifyMessage::Chunk(chunk)) => {
+                assert!(chunks_verified < features::nix_cache::UPLOAD_NAR_CHUNKS_MAX);
+                chunks_verified += 1;
+                let verify = std::time::Instant::now();
+                let outcome = verifier.push_chunk(&chunk, writer_aborted);
+                verification += verify.elapsed();
+                match outcome? {
+                    PushChunkOutcome::Continued => {},
+                    PushChunkOutcome::Aborted => {
+                        failure_signal.disarm();
+                        return Ok(VerifierOutcome::Aborted);
+                    },
+                }
+            },
+            Ok(VerifyMessage::Finish { chunks_sent }) => {
+                if writer_aborted.load(std::sync::atomic::Ordering::Acquire) {
+                    failure_signal.disarm();
+                    return Ok(VerifierOutcome::Aborted);
+                }
+                assert!(chunks_sent > 0);
+                assert_eq!(chunks_verified, chunks_sent);
+                assert!(chunks_verified <= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX);
+                let verify_finalize = std::time::Instant::now();
+                let result = verifier.finish(nar_sha256);
+                verification += verify_finalize.elapsed();
+                result?;
+                failure_signal.disarm();
+                return Ok(VerifierOutcome::Verified(verification));
+            },
+            Err(_) => {
+                failure_signal.disarm();
+                return Ok(VerifierOutcome::Aborted);
+            },
+        }
+    }
+}
+
+fn run_writer_loop(
     mut chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
-) -> Result<(TempFileGuard, features::nix_cache::NarTimings), features::nix_cache::NarWriteError> {
-    let expected_nar_size_u64 = u64::try_from(*expected_nar_size)
-        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
-    let expected_file_size_u64 = u64::try_from(*expected_file_size)
-        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
-    assert!(expected_nar_size_u64 > 0);
+    mut temp_file: std::fs::File,
+    expected_file_sha256: database::types::Sha256Digest,
+    expected_file_size_u64: u64,
+    allocation_elapsed: std::time::Duration,
+    verify_tx: std::sync::mpsc::SyncSender<VerifyMessage>,
+    waker: &std::task::Waker,
+    verifier_failed: &std::sync::atomic::AtomicBool,
+    writer_aborted: &std::sync::atomic::AtomicBool,
+) -> Result<WriterOutcome, features::nix_cache::NarWriteError> {
     assert!(expected_file_size_u64 > 0);
-    if expected_file_size_u64 > features::nix_cache::CACHE_NAR_BYTES_MAX {
-        return Err(features::nix_cache::NarWriteError::TooLarge {
-            size_bytes: expected_file_size_u64,
-            max_bytes: features::nix_cache::CACHE_NAR_BYTES_MAX,
-        });
-    }
-    if expected_nar_size_u64 > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
-        return Err(features::nix_cache::NarWriteError::TooLarge {
-            size_bytes: expected_nar_size_u64,
-            max_bytes: features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX,
-        });
-    }
-
-    let allocation = std::time::Instant::now();
-    let (temp_path, mut temp_file) = store
-        .allocate_temp_file()
-        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-    let guard = TempFileGuard::new(temp_path);
-    let mut storage = allocation.elapsed();
-
-    let verify_init = std::time::Instant::now();
-    let mut verifier = StreamingZstdVerifier::new(
-        expected_nar_size_u64,
-        features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX,
-    )?;
-    let mut verification = verify_init.elapsed();
-
+    assert!(expected_file_size_u64 <= features::nix_cache::CACHE_NAR_BYTES_MAX);
+    let verify_tx = verify_tx;
+    let mut abort_signal = WriterAbortSignal::new(writer_aborted);
+    let mut storage = allocation_elapsed;
     let mut file_hasher = sha2::Sha256::new();
     let mut chunks_received: u32 = 0;
     let mut total_compressed: u64 = 0;
-    let mut finished = false;
-    while let Some(item) = chunks.blocking_recv() {
+    loop {
+        let item = match recv_chunk_or_abort(&mut chunks, waker, verifier_failed) {
+            NextUploadChunk::Item(item) => item,
+            NextUploadChunk::Closed => {
+                return Err(features::nix_cache::NarWriteError::Io(
+                    "upload stream closed before completion".to_owned(),
+                ));
+            },
+            NextUploadChunk::VerifierFailed => {
+                abort_signal.disarm();
+                return Ok(WriterOutcome::StoppedForVerifier);
+            },
+        };
         match item {
             features::nix_cache::NarUploadChunk::Data(chunk) => {
                 if chunks_received >= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX {
@@ -661,27 +843,25 @@ fn receive_verified_nar(
                     ));
                 }
                 chunks_received += 1;
+                let shared_chunk = std::sync::Arc::new(chunk);
+                if verify_tx
+                    .send(VerifyMessage::Chunk(std::sync::Arc::clone(&shared_chunk)))
+                    .is_err()
+                {
+                    abort_signal.disarm();
+                    return Ok(WriterOutcome::StoppedForVerifier);
+                }
                 let write = std::time::Instant::now();
                 temp_file
-                    .write_all(&chunk)
+                    .write_all(&shared_chunk)
                     .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-                file_hasher.update(&chunk);
+                file_hasher.update(shared_chunk.as_slice());
                 storage += write.elapsed();
-
-                let verify = std::time::Instant::now();
-                verifier.push_chunk(&chunk)?;
-                verification += verify.elapsed();
             },
             features::nix_cache::NarUploadChunk::Finish => {
-                finished = true;
                 break;
             },
         }
-    }
-    if !finished {
-        return Err(features::nix_cache::NarWriteError::Io(
-            "upload stream closed before completion".to_owned(),
-        ));
     }
     if total_compressed != expected_file_size_u64 {
         return Err(features::nix_cache::NarWriteError::InvalidData(format!(
@@ -689,26 +869,128 @@ fn receive_verified_nar(
         )));
     }
     assert_eq!(total_compressed, expected_file_size_u64);
+    assert!(chunks_received > 0);
     assert!(chunks_received <= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX);
+    if verify_tx.send(VerifyMessage::Finish { chunks_sent: chunks_received }).is_err() {
+        abort_signal.disarm();
+        return Ok(WriterOutcome::StoppedForVerifier);
+    }
     let file_finalize = std::time::Instant::now();
     let file_digest: [u8; database::types::SHA256_BYTES] = file_hasher.finalize().into();
+    drop(temp_file);
     storage += file_finalize.elapsed();
     if database::types::Sha256Digest::from(file_digest) != expected_file_sha256 {
         return Err(features::nix_cache::NarWriteError::InvalidData(
             "uploaded compressed NAR SHA-256 does not match declared file_sha256".to_owned(),
         ));
     }
+    abort_signal.disarm();
+    Ok(WriterOutcome::Completed(storage))
+}
 
-    let verify_finalize = std::time::Instant::now();
-    verifier.finish(nar_sha256)?;
-    verification += verify_finalize.elapsed();
+fn receive_verified_nar(
+    store: &LocalNarStore,
+    nar_sha256: database::types::Sha256Digest,
+    expected_nar_size: database::types::PositiveBigint,
+    expected_file_sha256: database::types::Sha256Digest,
+    expected_file_size: database::types::PositiveBigint,
+    chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
+) -> Result<(TempFileGuard, features::nix_cache::NarTimings), features::nix_cache::NarWriteError> {
+    let expected_nar_size_u64 = u64::try_from(*expected_nar_size)
+        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
+    let expected_file_size_u64 = u64::try_from(*expected_file_size)
+        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
+    assert!(expected_nar_size_u64 > 0);
+    assert!(expected_file_size_u64 > 0);
+    if expected_file_size_u64 > features::nix_cache::CACHE_NAR_BYTES_MAX {
+        return Err(features::nix_cache::NarWriteError::TooLarge {
+            size_bytes: expected_file_size_u64,
+            max_bytes: features::nix_cache::CACHE_NAR_BYTES_MAX,
+        });
+    }
+    if expected_nar_size_u64 > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
+        return Err(features::nix_cache::NarWriteError::TooLarge {
+            size_bytes: expected_nar_size_u64,
+            max_bytes: features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX,
+        });
+    }
 
-    let sync = std::time::Instant::now();
-    temp_file
-        .sync_all()
+    let allocation = std::time::Instant::now();
+    let (temp_path, temp_file) = store
+        .allocate_temp_file()
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-    drop(temp_file);
-    storage += sync.elapsed();
+    let guard = TempFileGuard::new(temp_path);
+    let temp_file = temp_file;
+    let allocation_elapsed = allocation.elapsed();
+
+    let verify_init = std::time::Instant::now();
+    let verifier = StreamingZstdVerifier::new(
+        expected_nar_size_u64,
+        features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX,
+    )?;
+    let verify_init_elapsed = verify_init.elapsed();
+
+    let writer_thread = std::thread::current();
+    let waker = std::task::Waker::from(std::sync::Arc::new(ThreadWaker(writer_thread.clone())));
+    let verifier_failed = std::sync::atomic::AtomicBool::new(false);
+    let writer_aborted = std::sync::atomic::AtomicBool::new(false);
+
+    let (storage, verification) = std::thread::scope(|scope| {
+        let (verify_tx, verify_rx) =
+            std::sync::mpsc::sync_channel::<VerifyMessage>(VERIFIER_CHANNEL_CHUNKS);
+        let verifier_failed_ref = &verifier_failed;
+        let writer_aborted_ref = &writer_aborted;
+        let verifier_handle = std::thread::Builder::new()
+            .name("nar-verifier".to_owned())
+            .spawn_scoped(scope, move || {
+                run_verifier_thread(
+                    verifier,
+                    nar_sha256,
+                    verify_init_elapsed,
+                    verify_rx,
+                    writer_thread,
+                    verifier_failed_ref,
+                    writer_aborted_ref,
+                )
+            })
+            .map_err(|error| {
+                features::nix_cache::NarWriteError::Io(format!(
+                    "spawning NAR verifier thread: {error}"
+                ))
+            })?;
+
+        let writer_result = run_writer_loop(
+            chunks,
+            temp_file,
+            expected_file_sha256,
+            expected_file_size_u64,
+            allocation_elapsed,
+            verify_tx,
+            &waker,
+            &verifier_failed,
+            &writer_aborted,
+        );
+
+        let verification_result = verifier_handle.join().unwrap_or_else(|_| {
+            Err(features::nix_cache::NarWriteError::Io("NAR verifier thread panicked".to_owned()))
+        });
+        match (writer_result, verification_result) {
+            (
+                Ok(WriterOutcome::Completed(storage)),
+                Ok(VerifierOutcome::Verified(verification)),
+            ) => Ok((storage, verification)),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (
+                Ok(WriterOutcome::StoppedForVerifier),
+                Ok(VerifierOutcome::Verified(_) | VerifierOutcome::Aborted),
+            ) => {
+                unreachable!("writer stops for verifier only after verifier fails")
+            },
+            (Ok(WriterOutcome::Completed(_)), Ok(VerifierOutcome::Aborted)) => {
+                unreachable!("verifier cannot abort after writer completes without aborting")
+            },
+        }
+    })?;
 
     Ok((guard, features::nix_cache::NarTimings { storage, verification }))
 }
@@ -976,6 +1258,119 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test]
+    async fn receive_verified_nar_rejects_mid_stream_corruption_closes_channel_and_cleans_temp() {
+        let root = std::env::temp_dir().join(format!("cache-mid-corrupt-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let valid_raw = b"valid-prefix-payload-".repeat(8 * 1024);
+        let valid_frame = zstd::stream::encode_all(valid_raw.as_slice(), 3).unwrap();
+        let corrupt_chunk = b"corrupt-zstd-frame-bytes-mid-stream".repeat(16);
+        let tail_chunk = b"unreached-tail-bytes".to_vec();
+        let declared_file_len = valid_frame.len() + corrupt_chunk.len() + tail_chunk.len();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let writer = tokio::task::spawn_blocking(move || {
+            super::receive_verified_nar(
+                &store,
+                sha256_digest(&valid_raw),
+                positive_len(valid_raw.len() + 64),
+                sha256_digest(b"declared-file-digest"),
+                positive_len(declared_file_len),
+                rx,
+            )
+        });
+
+        tx.send(features::nix_cache::NarUploadChunk::Data(valid_frame)).await.unwrap();
+        tx.send(features::nix_cache::NarUploadChunk::Data(corrupt_chunk)).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tx.closed()).await.unwrap();
+        let result = writer.await.unwrap();
+        assert!(matches!(result, Err(features::nix_cache::NarWriteError::InvalidData(_))));
+        assert_tmp_dir_empty(&root);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_verified_nar_aborts_verifier_on_early_close_and_handles_backpressure() {
+        let root = std::env::temp_dir().join(format!("cache-abort-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+
+        let raw = vec![b'z'; 512 * 1024];
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let mut verifier =
+            super::StreamingZstdVerifier::new(u64::try_from(raw.len()).unwrap(), u64::MAX).unwrap();
+        let aborted = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            verifier.push_chunk(&compressed, &aborted).unwrap(),
+            super::PushChunkOutcome::Aborted
+        );
+
+        let chunk_count = super::VERIFIER_CHANNEL_CHUNKS + 8;
+        let frame_raw = b"chunk-frame-data-".repeat(256);
+        let frame = zstd::stream::encode_all(frame_raw.as_slice(), 3).unwrap();
+        let declared_file_len = frame.len() * (chunk_count + 2);
+        let declared_nar_len = frame_raw.len() * (chunk_count + 2);
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let store_clone = store.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            super::receive_verified_nar(
+                &store_clone,
+                sha256_digest(b"unused-nar"),
+                positive_len(declared_nar_len),
+                sha256_digest(b"unused-file"),
+                positive_len(declared_file_len),
+                rx,
+            )
+        });
+        for _ in 0..chunk_count {
+            tx.send(features::nix_cache::NarUploadChunk::Data(frame.clone())).await.unwrap();
+        }
+        drop(tx);
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), writer).await.unwrap().unwrap();
+        assert!(matches!(result, Err(features::nix_cache::NarWriteError::Io(_))));
+        assert_tmp_dir_empty(&root);
+
+        let total_raw = frame_raw.repeat(chunk_count);
+        let total_compressed = frame.repeat(chunk_count);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let store_clone = store.clone();
+        let expected_nar = sha256_digest(&total_raw);
+        let expected_file = sha256_digest(&total_compressed);
+        let expected_nar_size = positive_len(total_raw.len());
+        let expected_file_size = positive_len(total_compressed.len());
+        let writer = tokio::task::spawn_blocking(move || {
+            super::receive_verified_nar(
+                &store_clone,
+                expected_nar,
+                expected_nar_size,
+                expected_file,
+                expected_file_size,
+                rx,
+            )
+        });
+        for _ in 0..chunk_count {
+            tx.send(features::nix_cache::NarUploadChunk::Data(frame.clone())).await.unwrap();
+        }
+        tx.send(features::nix_cache::NarUploadChunk::Finish).await.unwrap();
+        drop(tx);
+        let (guard, timings) = tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(timings.storage > std::time::Duration::ZERO);
+        assert!(timings.verification > std::time::Duration::ZERO);
+        drop(guard);
+        assert_tmp_dir_empty(&root);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn receive_verified_nar_rejects_truncated_frame_even_when_uncompressed_size_matches() {
         let root = std::env::temp_dir().join(format!("cache-trunc-{}", uuid::Uuid::new_v4()));
@@ -1064,7 +1459,8 @@ mod tests {
         let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
         let limit = u64::try_from(raw.len() - 1).unwrap();
         let mut verifier = super::StreamingZstdVerifier::new(limit, limit).unwrap();
-        let verifier_err = verifier.push_chunk(&compressed).unwrap_err();
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let verifier_err = verifier.push_chunk(&compressed, &aborted).unwrap_err();
         assert!(matches!(
             verifier_err,
             features::nix_cache::NarWriteError::TooLarge { max_bytes, .. } if max_bytes == limit

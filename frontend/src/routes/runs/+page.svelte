@@ -323,9 +323,9 @@
           "inline-flex min-h-9 items-center rounded-control border px-3 font-mono text-xs " +
             "font-medium",
           active
-            ? "border-accent/60 bg-surface-elevated text-fg-primary"
-            : "border-border-default bg-surface-subtle text-fg-secondary " +
-              "hover:border-border-strong hover:text-fg-primary",
+            ? "border-fg-primary bg-surface-elevated text-fg-primary"
+            : "border-border-control bg-surface-subtle text-fg-secondary " +
+              "hover:border-fg-secondary hover:text-fg-primary",
         ]}
       >
         {preset.label}
@@ -387,7 +387,7 @@
         size="sm"
         mono
         wrapperClass="w-44"
-        class={pendingText.branch ? "min-h-9 border-accent!" : "min-h-9"}
+        class={pendingText.branch ? "min-h-9 border-fg-primary!" : "min-h-9"}
         aria-describedby={pendingText.branch ? "branch-draft" : undefined}
         bind:value={branchInput}
       >
@@ -395,7 +395,9 @@
           <span class="flex items-center justify-between gap-2">
             <span>Branch</span>
             {#if pendingText.branch}
-              <span id="branch-draft" class="font-mono text-[10px] text-accent">draft</span>
+              <span id="branch-draft" class="font-mono text-[10px] font-semibold text-fg-primary"
+                >draft</span
+              >
             {/if}
           </span>
         {/snippet}
@@ -407,7 +409,7 @@
         size="sm"
         mono
         wrapperClass="w-36"
-        class={pendingText.actor ? "min-h-9 border-accent!" : "min-h-9"}
+        class={pendingText.actor ? "min-h-9 border-fg-primary!" : "min-h-9"}
         aria-describedby={pendingText.actor ? "actor-draft" : undefined}
         bind:value={actorInput}
       >
@@ -415,7 +417,9 @@
           <span class="flex items-center justify-between gap-2">
             <span>Actor</span>
             {#if pendingText.actor}
-              <span id="actor-draft" class="font-mono text-[10px] text-accent">draft</span>
+              <span id="actor-draft" class="font-mono text-[10px] font-semibold text-fg-primary"
+                >draft</span
+              >
             {/if}
           </span>
         {/snippet}
@@ -427,7 +431,7 @@
         size="sm"
         mono
         wrapperClass="w-32"
-        class={pendingText.sha ? "min-h-9 border-accent!" : "min-h-9"}
+        class={pendingText.sha ? "min-h-9 border-fg-primary!" : "min-h-9"}
         aria-describedby={pendingText.sha ? "sha-draft" : undefined}
         bind:value={shaInput}
       >
@@ -435,7 +439,9 @@
           <span class="flex items-center justify-between gap-2">
             <span>Commit</span>
             {#if pendingText.sha}
-              <span id="sha-draft" class="font-mono text-[10px] text-accent">draft</span>
+              <span id="sha-draft" class="font-mono text-[10px] font-semibold text-fg-primary"
+                >draft</span
+              >
             {/if}
           </span>
         {/snippet}
@@ -485,7 +491,7 @@
       {/if}
       <a
         href={`/runs/${encodeURIComponent(startedRunId)}`}
-        class="ml-1.5 font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
+        class="ml-1.5 font-medium text-fg-primary underline underline-offset-4 hover:decoration-2"
       >
         View run #{startedRunId}
       </a>
@@ -530,7 +536,7 @@
       </p>
     </SurfaceCard>
   {:else}
-    <DataTable caption="Runs" columns={runColumns} density="compact">
+    <DataTable caption="Runs" columns={runColumns} density="compact" stickyLastColumn>
       {#each data.runs as run (run.id)}
         {@const project = data.projectSummaries[run.projectId]}
         {@const refLabel = run.refName.replace(/^refs\/heads\//, "")}
@@ -542,8 +548,8 @@
           <td class="px-4 py-3 font-mono text-xs">
             <a
               href={`/runs/${run.id}`}
-              class="inline-flex min-h-7 min-w-7 items-center rounded-sm py-1 font-medium
-                     text-accent transition-colors hover:text-accent-hover"
+              class="inline-flex min-h-7 min-w-7 items-center rounded-sm py-1 font-semibold
+                     text-fg-primary underline-offset-2 hover:underline"
             >
               #{run.id}
             </a>
@@ -578,7 +584,7 @@
               <a
                 href={buildRunsUrl({ ...currentFilters, projectId: run.projectId })}
                 title={`Filter by project ${project?.slug ?? run.projectId}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
               >
                 {project?.slug ?? run.projectId}
@@ -608,7 +614,7 @@
               <a
                 href={buildRunsUrl({ ...currentFilters, branch: refLabel })}
                 title={`Filter by ref ${refLabel}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
               >
                 {refLabel}
@@ -622,7 +628,7 @@
               <a
                 href={buildRunsUrl({ ...currentFilters, sha: commitFilter })}
                 title={`Filter by commit ${commitShort}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
               >
                 {commitShort}
@@ -636,7 +642,7 @@
               <a
                 href={buildRunsUrl({ ...currentFilters, trigger: parsedTrigger })}
                 title={`Filter by trigger ${runTriggerLabel(run.trigger)}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
               >
                 {runTriggerLabel(run.trigger)}
@@ -649,7 +655,7 @@
               <a
                 href={buildRunsUrl({ ...currentFilters, actor: run.actor })}
                 title={`Filter by actor ${run.actor}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
               >
                 {run.actor}

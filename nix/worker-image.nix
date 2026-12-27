@@ -4,6 +4,7 @@
   toolchain,
   version,
   src,
+  onlyWorker,
   revision,
   homepage,
   meta,
@@ -42,10 +43,16 @@ let
     doCheck = false;
   };
 
-  staticWorkerDeps = staticCraneLib.buildDepsOnly staticWorkerCommon;
+  staticWorkerDeps = staticCraneLib.buildDepsOnly (
+    staticWorkerCommon
+    // {
+      buildPhaseCargoCommand = "cargoWithProfile build ${staticWorkerCommon.cargoExtraArgs}";
+    }
+  );
 
   staticWorker = staticCraneLib.buildPackage (
     staticWorkerCommon
+    // onlyWorker
     // {
       pname = "garimpo-worker";
       cargoArtifacts = staticWorkerDeps;

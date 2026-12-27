@@ -3,8 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::mcp_run_actions::table, crate::schema::mcp_tokens::table);
-
 pub async fn active_writer(
     connection: &mut crate::ReadConnection<'_>,
     id: crate::types::McpTokenId,

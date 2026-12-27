@@ -1466,8 +1466,10 @@ pub fn run_check_run_output(
 
 #[must_use]
 pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    format!("{trimmed}/runs/{}", *run_id)
+    sentinel::config::ConsoleUrl::parse(base_url).map_or_else(
+        |_| format!("{}/runs/{}", base_url.trim_end_matches('/'), *run_id),
+        |console| console.run(*run_id),
+    )
 }
 
 fn format_terminal_summary(

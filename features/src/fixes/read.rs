@@ -371,7 +371,7 @@ impl Reader<'_> {
                     return Ok(found(if absent { 0.0 } else { 1.0 }));
                 };
                 if !is_probe_kept(connection, config.as_ref(), &row).await? {
-                    return Ok(unreadable("the probe that found it was removed"));
+                    return Ok(unreadable("the check that found it was removed"));
                 }
                 let from = deployed_at + window + SWEEP_MARGIN;
                 if row.last_seen >= from {

@@ -59,7 +59,9 @@ impl Hold {
 impl std::fmt::Display for Hold {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Muted { reason } => write!(formatter, "muted in sentinel.toml: {reason}"),
+            Self::Muted { reason } => {
+                write!(formatter, "muted in Sentinel's settings: {reason}")
+            },
             Self::MutedByChange { change } => {
                 write!(formatter, "muted by a change someone accepted: {change}")
             },
@@ -85,7 +87,7 @@ impl std::fmt::Display for Hold {
                 write!(formatter, "today's suggestions for {repo} are used up")
             },
             Self::NoGithub => {
-                formatter.write_str("Sentinel has no sentinel.toml, so it can't file issues")
+                formatter.write_str("Sentinel isn't set up here, so it can't file issues")
             },
         }
     }

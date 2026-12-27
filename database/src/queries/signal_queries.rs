@@ -3,10 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::signal_queries::table, crate::schema::data_source_feeds::table);
-
-diesel::joinable!(crate::schema::signal_queries -> crate::schema::data_source_feeds (feed_id));
-
 pub const KEPT: time::Duration = time::Duration::days(90);
 pub const LOGS_REREAD_MAX: u16 = 512;
 const PRUNED_PER_RECORD_MAX: u16 = 100;

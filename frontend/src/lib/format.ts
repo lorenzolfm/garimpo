@@ -78,6 +78,12 @@ export function formatTimestamp(
   return `${year}-${month}-${day} ${clock} ${suffix}`;
 }
 
+export const EXACT_ZONE = "America/Sao_Paulo";
+
+export function exactTime(iso: string): string {
+  return formatTimestamp(iso, EXACT_ZONE);
+}
+
 export function utcTitle(iso: string): string {
   return new Date(iso)
     .toISOString()

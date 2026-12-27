@@ -61,21 +61,12 @@
     type ScheduleFilters,
     type GridBookingPrefill,
     type ScheduleView,
-    type SlotDisplayState,
     type SlotView,
   } from "$lib/schedule";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
   const CLOCK_TICK_MS = 1_000;
-  const LEGEND_STATES: readonly SlotDisplayState[] = [
-    "booked",
-    "running",
-    "done",
-    "crashed",
-    "missed",
-    "cancelled",
-  ];
 
   const scheduleColumns: DataTableColumns = [
     { label: "Project" },
@@ -871,7 +862,7 @@
                    hover:border-status-warning-dot/70"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="font-mono text-xs font-semibold text-accent-hover">
+              <span class="font-mono text-xs font-semibold text-status-warning-text">
                 Next up · {formatCountdown(upcoming.startsAt, now.getTime())}
               </span>
               <span class="font-mono text-xs text-fg-secondary">on {upcoming.capacityUnit}</span>
@@ -992,8 +983,7 @@
           {formatWeekRangeLabel(data.weekStart)}
         </h2>
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          {#each LEGEND_STATES as state (state)}
-            {@const visual = SLOT_STATE_VISUALS[state]}
+          {#each Object.entries(SLOT_STATE_VISUALS) as [state, visual] (state)}
             <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
               <span aria-hidden="true" class={["h-2 w-2 rounded-full", visual.dotClass]}></span>
               {visual.label}
@@ -1082,18 +1072,18 @@
             href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, -7) })}
             data-sveltekit-reset="false"
             aria-label="Previous week"
-            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+            class="inline-flex min-h-9 items-center rounded-control border border-border-control
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
-                   hover:border-border-strong"
+                   hover:border-fg-secondary"
           >
             ← Prev
           </a>
           <a
             href={buildScheduleUrl({ week: todayWeekStart })}
             data-sveltekit-reset="false"
-            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+            class="inline-flex min-h-9 items-center rounded-control border border-border-control
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
-                   hover:border-border-strong"
+                   hover:border-fg-secondary"
           >
             This week
           </a>
@@ -1101,9 +1091,9 @@
             href={buildScheduleUrl({ week: addDaysToDateKey(data.weekStart, 7) })}
             data-sveltekit-reset="false"
             aria-label="Next week"
-            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+            class="inline-flex min-h-9 items-center rounded-control border border-border-control
                    bg-surface-elevated px-3 text-xs font-medium text-fg-primary transition-colors
-                   hover:border-border-strong"
+                   hover:border-fg-secondary"
           >
             Next →
           </a>
@@ -1175,7 +1165,11 @@
         <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
       </SurfaceCard>
     {:else}
-      <DataTable caption="Recurring fuzzing and mutation schedules" columns={scheduleColumns}>
+      <DataTable
+        caption="Recurring fuzzing and mutation schedules"
+        columns={scheduleColumns}
+        stickyLastColumn
+      >
         {#each filteredSchedules as schedule (schedule.publicId)}
           {@const browserWindow = formatScheduleStartInBrowser(schedule)}
           {@const busy = togglingScheduleId === schedule.publicId}
@@ -1185,7 +1179,7 @@
               <div>
                 <a
                   href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
-                  class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
+                  class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
                 >
                   {schedule.projectSlug}
                 </a>
@@ -1221,7 +1215,7 @@
             <td class="px-4 py-3 align-top font-mono text-xs text-fg-secondary">
               <a
                 href="/machines"
-                class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                class="text-fg-primary underline underline-offset-4 hover:decoration-2"
               >
                 {schedule.capacityUnit}
               </a>
@@ -1239,8 +1233,8 @@
                     />
                     <a
                       href={`/runs/${lastRun.runId}`}
-                      class="font-mono text-xs text-accent underline underline-offset-4
-                             hover:text-accent-hover"
+                      class="font-mono text-xs text-fg-primary underline underline-offset-4
+                             hover:decoration-2"
                     >
                       #{lastRun.runId}
                     </a>
@@ -1265,8 +1259,8 @@
                           ? `Show less for ${schedule.projectSlug} ${schedule.kind} failure`
                           : `Show full reason for ${schedule.projectSlug} ${schedule.kind} failure`}
                         onclick={() => toggleFailureReason(schedule.publicId)}
-                        class="rounded-sm font-mono text-[11px] text-accent underline
-                               underline-offset-2 hover:text-accent-hover"
+                        class="rounded-sm font-mono text-[11px] text-fg-primary underline
+                               underline-offset-2 hover:decoration-2"
                       >
                         {isFailureExpanded ? "Show less" : "Show full reason"}
                       </Button>
@@ -1380,13 +1374,17 @@
         <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
       </SurfaceCard>
     {:else}
-      <DataTable caption="Declarative CI schedules from garimpo.toml" columns={ciScheduleColumns}>
+      <DataTable
+        caption="Declarative CI schedules from garimpo.toml"
+        columns={ciScheduleColumns}
+        stickyLastColumn
+      >
         {#each filteredCiSchedules as schedule (schedule.publicId)}
           <tr class="hover:bg-surface-subtle">
             <td class="whitespace-nowrap px-3 py-3 font-medium text-fg-primary">
               <a
                 href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
-                class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
+                class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
               >
                 {schedule.projectSlug}
               </a>
@@ -1410,7 +1408,7 @@
               {#if schedule.lastRun}
                 <a
                   href={`/runs/${schedule.lastRun.runId}`}
-                  class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                  class="text-fg-primary underline underline-offset-4 hover:decoration-2"
                 >
                   <Timestamp iso={schedule.lastRun.scheduledAt} />
                 </a>
@@ -1431,7 +1429,7 @@
             <td class="whitespace-nowrap px-3 py-3 text-right font-mono text-xs">
               <a
                 href={`/runs?project=${encodeURIComponent(schedule.projectSlug)}&trigger=schedule`}
-                class="font-medium text-accent hover:text-accent-hover hover:underline"
+                class="font-medium text-fg-primary underline underline-offset-2 hover:decoration-2"
               >
                 View runs
               </a>

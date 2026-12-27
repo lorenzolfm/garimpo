@@ -40,6 +40,7 @@ const fn proto_origin(origin: features::inbox::detail::Origin) -> crate::proto::
         features::inbox::detail::Origin::Runbook => crate::proto::InboxOrigin::Runbook,
         features::inbox::detail::Origin::Rules => crate::proto::InboxOrigin::Rules,
         features::inbox::detail::Origin::Loop => crate::proto::InboxOrigin::Loop,
+        features::inbox::detail::Origin::Evidence => crate::proto::InboxOrigin::Evidence,
     }
 }
 
@@ -79,6 +80,7 @@ fn proto_solution(offer: features::inbox::detail::Offer) -> crate::proto::InboxS
         risk: Some(proto_rating(offer.risk)),
         text: Some(crate::proto::InboxText { title: offer.draft.title, body: offer.draft.body }),
         checks: offer.checks.into_iter().map(crate::grpc::inbox::fix::proto_proposal).collect(),
+        is_runbook: offer.is_runbook,
     }
 }
 
@@ -119,6 +121,7 @@ fn proto_source(source: features::inbox::detail::Source) -> crate::proto::InboxS
         text: source.text,
         url: source.url,
         at: source.at.map(crate::grpc::timestamp),
+        technical_detail: source.detail.unwrap_or_default(),
     }
 }
 
@@ -195,5 +198,8 @@ pub(in crate::grpc) fn proto_detail(
         covering_fingerprint: detail
             .covered_by
             .map(database::types::sentinel::SentinelFingerprint::into_string),
+        what_is_wrong: detail.wrong,
+        why_it_matters: detail.matters.unwrap_or_default(),
+        no_recommendation: detail.no_recommendation.unwrap_or_default(),
     }
 }

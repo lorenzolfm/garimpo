@@ -7,6 +7,7 @@ pub const RUNS: &str = "garimpo.runs";
 pub const JOBS_LEASES_OVERDUE: &str = "garimpo.jobs.leases.overdue";
 pub const WORKERS: &str = "garimpo.workers";
 pub const JOBS_COMPLETED: &str = "garimpo.jobs.completed";
+pub const JOBS_OUT_OF_MEMORY: &str = "garimpo.jobs.out_of_memory";
 pub const JOB_QUEUE_WAIT: &str = "garimpo.job.queue.wait";
 pub const JOB_RUN_DURATION: &str = "garimpo.job.run.duration";
 pub const GITHUB_WEBHOOKS: &str = "garimpo.github.webhooks";
@@ -452,6 +453,7 @@ struct Instruments {
     nar_upload_duration: opentelemetry::metrics::Histogram<f64>,
     nar_upload_throughput: opentelemetry::metrics::Histogram<f64>,
     jobs_completed: opentelemetry::metrics::Counter<u64>,
+    jobs_out_of_memory: opentelemetry::metrics::Counter<u64>,
     job_queue_wait: opentelemetry::metrics::Histogram<f64>,
     job_run_duration: opentelemetry::metrics::Histogram<f64>,
     github_webhooks: opentelemetry::metrics::Counter<u64>,
@@ -494,6 +496,11 @@ fn instruments() -> &'static Instruments {
             .with_description(
                 "Jobs that reached a terminal state, by project, check, worker, and final state",
             )
+            .with_unit("{job}")
+            .build();
+        let jobs_out_of_memory = meter
+            .u64_counter(JOBS_OUT_OF_MEMORY)
+            .with_description("Job attempts whose Nix daemon the kernel killed for its memory")
             .with_unit("{job}")
             .build();
         let job_queue_wait = meter
@@ -604,6 +611,7 @@ fn instruments() -> &'static Instruments {
             nar_upload_duration,
             nar_upload_throughput,
             jobs_completed,
+            jobs_out_of_memory,
             job_queue_wait,
             job_run_duration,
             github_webhooks,
@@ -995,6 +1003,17 @@ pub fn record_job_terminal(job: TerminalJob<'_>) {
         attributes.push(opentelemetry::KeyValue::new(ATTR_JOB_RETRIED, retried.as_str()));
     }
     metrics.jobs_completed.add(1, &attributes);
+}
+
+pub fn record_job_out_of_memory(
+    worker_name: &database::types::WorkerName,
+    check_name: &database::types::JobName,
+) {
+    let attributes = [
+        opentelemetry::KeyValue::new(ATTR_WORKER_NAME, worker_name.as_str().to_owned()),
+        opentelemetry::KeyValue::new(ATTR_CHECK_NAME, check_name.as_str().to_owned()),
+    ];
+    instruments().jobs_out_of_memory.add(1, &attributes);
 }
 
 fn webhook_attributes(

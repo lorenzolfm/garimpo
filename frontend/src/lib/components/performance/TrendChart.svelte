@@ -346,7 +346,7 @@
     height={active ? 10 : 7}
     viewBox="0 0 10 10"
     fill={item.color}
-    stroke={active ? "#090a0d" : "none"}
+    stroke={active ? "var(--color-canvas)" : "none"}
     stroke-width="1.5"
     class="absolute -translate-x-1/2 -translate-y-1/2"
     style={`left:${indexXPct(index).toFixed(2)}%;top:${tickYPct(value).toFixed(2)}%`}
@@ -355,12 +355,7 @@
   </svg>
 {/snippet}
 
-<SurfaceCard
-  as="section"
-  padding="sm"
-  ariaLabelledby={headingId}
-  class="always-dark min-w-0 wrap-anywhere"
->
+<SurfaceCard as="section" padding="sm" ariaLabelledby={headingId} class="min-w-0 wrap-anywhere">
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="flex min-w-0 flex-col gap-3" onkeydown={handleCardKeydown}>
     <div class="flex flex-wrap items-start justify-between gap-2">
@@ -390,7 +385,12 @@
                 stroke-width="2"
                 stroke-dasharray={dash}
               />
-              <g transform="translate(6 1)" fill={item.color} stroke="#111318" stroke-width="1">
+              <g
+                transform="translate(6 1)"
+                fill={item.color}
+                stroke="var(--color-surface)"
+                stroke-width="1"
+              >
                 {@render markerGlyph(item.markerShape ?? "circle")}
               </g>
             </svg>
@@ -436,9 +436,9 @@
               "inline-flex min-h-9 min-w-12 items-center justify-center rounded-control border",
               "px-3 py-1.5 font-mono text-[11px]",
               view.kind === "table"
-                ? "border-accent bg-accent/15 text-accent"
+                ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
                 : [
-                    "border-border-default bg-surface-elevated",
+                    "border-border-control bg-surface-elevated",
                     "text-fg-secondary hover:text-fg-primary",
                   ],
             ]}
@@ -529,14 +529,14 @@
              bg-canvas/80 px-3 py-1.5 font-mono text-[11px] tabular-nums"
         data-chart-readout
       >
-        <span class={activeIndex !== null ? "font-medium text-accent" : "text-fg-secondary"}>
+        <span class={activeIndex !== null ? "font-medium text-fg-primary" : "text-fg-secondary"}>
           {readoutDate}
         </span>
         {#each series as item (item.key ?? item.label)}
           <span class="text-fg-muted" aria-hidden="true">·</span>
           <span class="text-fg-secondary">
             {item.label}
-            <span style={`color:${item.color}`}>
+            <span class="font-medium text-fg-primary">
               {formatValue(item.values[effectiveIndex] ?? null)}
             </span>
           </span>
@@ -587,7 +587,7 @@
                   class={`flex max-w-full min-h-9 min-w-9 items-center gap-1 rounded border
                         bg-surface-elevated px-2.5 py-1 font-mono text-[11px] font-medium
                         leading-none whitespace-nowrap ${
-                          isOpen ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : ""
+                          isOpen ? "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface" : ""
                         }`}
                 >
                   <span class="truncate">{encoding.prefix} {anchor.label}</span>
@@ -646,7 +646,7 @@
                 onclick={closeDetails}
                 aria-label="Close insight details"
                 class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center
-                     rounded-control border border-border-default bg-surface px-2 font-mono
+                     rounded-control border border-border-control bg-surface px-2 font-mono
                      text-xs text-fg-secondary hover:text-fg-primary"
               >
                 ×
@@ -687,7 +687,7 @@
                   x2={PLOT_W}
                   y1={y}
                   y2={y}
-                  stroke="rgba(255,255,255,0.08)"
+                  stroke="var(--color-border-subtle)"
                   stroke-width="1"
                   vector-effect="non-scaling-stroke"
                 />
@@ -717,7 +717,7 @@
                   x2={scrubX}
                   y1="0"
                   y2={PLOT_H}
-                  stroke="#f59e0b"
+                  stroke="var(--color-fg-primary)"
                   stroke-width="1.5"
                   vector-effect="non-scaling-stroke"
                 />
@@ -791,7 +791,7 @@
                     : tick.index === dates.length - 1
                       ? "-translate-x-full"
                       : "-translate-x-1/2"
-              } ${activeIndex === tick.index ? "font-medium text-accent" : ""}`}
+              } ${activeIndex === tick.index ? "font-medium text-fg-primary" : ""}`}
             >
               {tick.label}
             </span>

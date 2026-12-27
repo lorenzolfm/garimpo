@@ -47,6 +47,7 @@ doctest_macros::doctests! {
     positive_integer_column_compared_with_an_integer: fails E0277,
     positive_smallint_built_by_hand: fails E0423,
     positive_smallint_column_compared_with_an_integer: fails E0277,
+    raw_sql_as_a_writable_cte: fails E0117,
     recorded_sign_in_used_twice: fails E0382,
     regular_column_read_as_sensitive: fails E0277,
     regular_column_set_to_sensitive: fails E0277,

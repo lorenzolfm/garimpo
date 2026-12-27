@@ -4,8 +4,8 @@ A **merge queue** is one line per project. Pull requests that are ready to land 
 whichever machine they come from. garimpo takes up to 4 of them, has them tested together with one
 CI run, and they land together.
 
-This is a proposal ([#705](https://github.com/lorenzolfm/garimpo/issues/705)). Nothing here is
-built.
+This is a proposal ([#705](https://github.com/lorenzolfm/garimpo/issues/705)). Only
+[the rules](#the-rules-in-code) are built, and nothing uses them yet.
 
 ## Decisions for the Owner
 
@@ -166,10 +166,15 @@ The page shows the cause.
 | `main` got another tree than the tested one | A person resumes it |
 | `main` moved under three batches in a row | A person resumes it |
 | The ruleset lacks a rule that the line needs | garimpo sees the rule again |
-| [`main` is red](#when-main-is-red), and a batch of one failed | `main` is green, or a person resumes it |
+| [`main` is red](#when-main-is-red), and the first entry of a batch failed | `main` is green, or a person resumes it |
 
 The fourth cause is a limit. Without it, merges outside the line could cost run after run while
-nothing in the line lands.
+nothing in the line lands. The count starts again when a batch ends for another reason, and when the
+line goes on after a pause.
+
+A paused line has one cause. The first one stays, with one exception: a cause that only a person can
+end replaces one that can end without them. Otherwise a green `main` could resume a line that needs
+a person.
 
 ## A Batch
 
@@ -258,6 +263,10 @@ that pull requests also run, batches have one entry. If it passes, it lands, whi
 in. If it fails, it stays, and the line pauses until `main` is green or a person resumes it. A
 failed deploy doesn't count, because pull requests don't run it.
 
+`main` can also turn red while a larger batch is open. The search goes on, but it can't blame the
+first entry, because only `main` is below it. That entry stays too, and the line pauses. A later
+entry can still leave, because the commit before it passed.
+
 ## Three Ways to Land
 
 garimpo's GitHub App has these permissions today: **Checks: write**, and **Contents**, **Pull
@@ -328,6 +337,26 @@ batch. Step 7 adds the work items with their leases.
 - A batch ends once, as landed or given up, and never opens again.
 - An entry that has left has one reason and never comes back. Joining again makes a new one.
 
+## The Rules in Code
+
+The `merge_queue` crate holds the rules of the line as pure functions, without I/O or a clock:
+
+| Function | What it answers |
+| --- | --- |
+| `form_batch` | Which entries are the next batch, or which one lands without a run. A paused line gets none |
+| `Batch::combine` | After the client's merges: what is left of the batch, who leaves for a conflict with `main`, and who stays for the next batch |
+| `Batch::next_step` | Which commit to test next, whether to run the failed jobs again, or how the batch ends |
+| `LineState::after` | Whether the line runs or is paused after an event, and why |
+
+`next_step` takes all finished runs of the batch in order, so garimpo can ask again after a restart.
+`Batch::new` makes the batch again from its entries, and `MainMoves::new` the count of a running
+line. A run that was cancelled or lost its worker isn't a finished one. A merge that GitHub refuses
+because `main` moved is the event `BatchGivenUp(MainMoved)`, not a failed try.
+
+`MainPassed` and `RulesComplete` change only a line that is paused for that cause. garimpo sends
+them each time it sees a green `main` or all the rules, not only when that changes. Otherwise a
+`main` that turned green just before the line paused would leave it paused.
+
 ## What It Should Save
 
 The 279 landings took at least 466 runs: one each, and a second one for 187. With a line, each pull
@@ -360,7 +389,7 @@ request in homelab for that.
 | # | Where | What | Needs |
 | --- | --- | --- | --- |
 | 1 | None | Try the merge in a scratch repository, as listed below, and correct this document | |
-| 2 | garimpo | The rules as pure functions without I/O, like the `scheduler` crate: form a batch, search, pause. Property tests for the limit on extra runs, and that nothing lands without a passed run | |
+| 2 | garimpo | **Built:** [the rules](#the-rules-in-code) as pure functions without I/O, like the `scheduler` crate: form a batch, search, pause. Property tests for the limit on extra runs, and that nothing lands without a passed run | |
 | 3 | garimpo | The tables, their constraints and queries | 2 |
 | 4 | garimpo | The project setting with `"off"` and `"observe"`, the check of the ruleset, the `queue` scope, and `QueueService` to join, leave, list and watch. The `garimpo / queue` check. Metrics: length of the line, how many are ready at once, why entries leave. **Batches don't exist yet** | 3 |
 | 5 | garimpo-cli | `queue join`, `leave` and `list` | 4 |

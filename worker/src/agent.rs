@@ -530,8 +530,7 @@ async fn memory_mib() -> Result<u32, std::io::Error> {
 }
 
 pub(crate) fn disk_free_mib(path: &std::path::Path) -> Result<u64, std::io::Error> {
-    let stat = rustix::fs::statvfs(path)?;
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)
+    Ok(crate::nix_gc::DiskUsage::for_path(path)?.available_mib())
 }
 
 async fn hardware(
@@ -790,7 +789,7 @@ async fn credential(
 }
 
 async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::Status> {
-    let hardware = hardware(probe, &context.options.state_dir)
+    let mut hardware = hardware(probe, &context.options.state_dir)
         .await
         .map_err(|error| tonic::Status::internal(error.to_string()))?;
     let mut capabilities = probe.capabilities();
@@ -811,6 +810,9 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
             context.headroom.sample_for_known_owner(veto.as_ref(), is_present).await
         },
     };
+    if let Some(cores) = context.headroom.remote_daemon_cores() {
+        hardware.cpu_cores = cores.get();
+    }
     let (owner_budget, budget_limit) = match &context.machine_watch {
         MachineWatch::Nothing => (None, None),
         MachineWatch::Workstation(workstation) => (Some(workstation.budget_report()), None),
@@ -834,6 +836,7 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         owner_budget,
         build: crate::BUILD.map(str::to_owned),
         budget_limit,
+        nix_daemon_memory: context.headroom.nix_daemon_memory(),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();

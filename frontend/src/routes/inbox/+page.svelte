@@ -64,8 +64,14 @@
 
   const now = $derived(Math.max(data.now, clock));
   const query = $derived(data.query);
+  const trayCounts = $derived(
+    isFiltered(query) || !data.summary ? data.counts : data.summary.counts,
+  );
+  const needsYouCount = $derived(
+    data.summary ? data.summary.counts["needs-you"] : data.counts["needs-you"],
+  );
   const isLoading = $derived(navigating.to?.route.id === "/inbox");
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const here = $derived(inboxHref(query, { group: query.group, skip: query.skip }));
   const actionQuery = $derived(here.includes("?") ? `&${here.split("?")[1]}` : "");
   const gradeAction = $derived(`?/grade${actionQuery}`);
@@ -210,7 +216,9 @@
     {:else}
       <h2 id="act-now" class="sr-only">Act now</h2>
       {#if !findingsMissing && !data.sentinelPaused}
-        <p class="text-sm text-fg-secondary">Nothing to act on now.</p>
+        <p class="text-sm text-fg-secondary">
+          {needsYouCount === 0 ? "Nothing to act on now." : "Nothing critical."}
+        </p>
       {/if}
     {/if}
     {#if findingsMissing}
@@ -230,13 +238,13 @@
       <a
         href={inboxHref(query, { tray: tray.id, state: null })}
         aria-current={tray.id === query.tray ? "page" : undefined}
-        class="inline-flex min-h-11 items-center gap-2 rounded-control border border-border-default
+        class="inline-flex min-h-11 items-center gap-2 rounded-control border border-border-control
                bg-surface-subtle px-4 text-sm font-medium text-fg-secondary transition-colors
-               hover:border-border-strong hover:text-fg-primary aria-[current=page]:border-accent
-               aria-[current=page]:text-fg-primary"
+               hover:border-fg-secondary hover:text-fg-primary aria-[current=page]:border-fg-primary
+               aria-[current=page]:font-semibold aria-[current=page]:text-fg-primary"
       >
         {tray.label}
-        <span class="font-mono text-xs">{data.counts[tray.id]}</span>
+        <span class="font-mono text-xs">{trayCounts[tray.id]}</span>
       </a>
     {/each}
   </nav>
@@ -316,7 +324,7 @@
           variant="plain"
           aria-pressed={grouping.id === data.grouping}
           class="min-h-11 rounded-control border border-transparent px-3 font-medium
-                 hover:text-fg-primary aria-pressed:border-border-strong
+                 hover:text-fg-primary aria-pressed:border-border-control
                  aria-pressed:bg-surface-elevated aria-pressed:text-fg-primary sm:min-h-9"
         >
           {grouping.label}

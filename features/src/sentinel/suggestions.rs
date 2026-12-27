@@ -93,7 +93,9 @@ impl Explained {
         audience: sentinel::render::Audience,
     ) -> Option<sentinel::explain::Explanation> {
         match <Self as serde::Deserialize>::deserialize(stored) {
-            Ok(explained) => (explained.audience == audience).then_some(explained.explanation),
+            Ok(explained) => {
+                (explained.audience == audience).then(|| explained.explanation.telling())
+            },
             Err(error) => {
                 tracing::error!(%error, "a stored explanation of a finding is invalid");
                 None
@@ -320,7 +322,7 @@ pub fn render_context<'c>(
 ) -> sentinel::render::Context<'c> {
     sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
-        garimpo_url: config.policy().garimpo_url(),
+        console_url: config.policy().console_url(),
         evidence: config.evidence_for_repo(repo),
         audience: config.audience(finding, repo, visibilities.of(repo)),
         now,

@@ -39,13 +39,13 @@ const CAUSE_DESCRIPTIONS: Record<FailureCauseName, string> = {
 };
 
 const CAUSE_COLORS: Record<FailureCauseName, string> = {
-  code: "#338ced",
-  deploy: "#e76624",
-  infrastructure: "#00a888",
-  network: "#d28e05",
-  timeout: "#e24d8b",
-  dependency: "#0aac23",
-  unknown: "#8b909d",
+  code: "var(--color-chart-blue)",
+  deploy: "var(--color-chart-orange)",
+  infrastructure: "var(--color-chart-aqua)",
+  network: "var(--color-chart-violet)",
+  timeout: "var(--color-chart-pink)",
+  dependency: "var(--color-chart-green)",
+  unknown: "var(--color-chart-neutral)",
 };
 
 const TREND_RUNS_LABELS: Record<FailureTrendRunsName, string> = {

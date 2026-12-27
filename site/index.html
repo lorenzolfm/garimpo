@@ -4,12 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Garimpo, self-hosted CI for Rust and Nix</title>
-    <meta name="description" content="Garimpo tests pushes and pull requests on your own machines, then
-      spends the night fuzzing and mutating your code. For repositories with a Nix flake." />
+    <meta name="description" content="Garimpo tests pushes and pull requests on your own machines, then spends the night fuzzing and mutating your code. For repositories with a Nix flake." />
     <meta name="theme-color" content="#f7c93d" />
     <meta property="og:title" content="Garimpo, self-hosted CI for Rust and Nix" />
-    <meta property="og:description" content="Checks pull requests on your own machines. Fuzzes and
-      mutates the code overnight and shows what to fix next." />
+    <meta property="og:description" content="Checks pull requests on your own machines. Fuzzes and mutates the code overnight and shows what to fix next." />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="garimpo" />
     <meta property="og:url" content="https://garimpo.lorenzo.sh/" />
@@ -29,6 +27,13 @@
   </head>
   <body id="top">
     <a class="skip" href="#main">Skip to content</a>
+    <header class="over">
+      <a class="brand" href="/" aria-label="Garimpo home">garimpo</a>
+      <nav aria-label="Primary">
+        <a href="/docs/">Docs</a>
+        <a href="https://github.com/lorenzolfm/garimpo">GitHub</a>
+      </nav>
+    </header>
     <div class="wash" aria-hidden="true">
       <div class="pan"><img src="assets/bateia.svg" alt="" /></div>
       <div class="pan big"><img src="assets/bateia.svg" alt="" /></div>
@@ -39,13 +44,6 @@
     <main id="main" tabindex="-1">
       <section class="hero" data-beat>
         <div class="stage">
-          <header class="over">
-            <a class="brand" href="/" aria-label="Garimpo home">garimpo</a>
-            <nav aria-label="Primary">
-              <a href="/docs/">Docs</a>
-              <a href="https://github.com/lorenzolfm/garimpo">GitHub</a>
-            </nav>
-          </header>
           <div class="words over">
             <h1>CI that pans your code for bugs</h1>
             <p class="lede">Garimpo is self-hosted CI for Rust and Nix. It tests pushes and pull requests on

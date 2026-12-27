@@ -913,7 +913,7 @@ describe("machines page", () => {
     assert.match(drainHtml, /aria-label="Cancel drain confirmation for homelab-2"/);
     assert.match(drainHtml, /id="edit-btn-1"/);
     assert.match(drainHtml, /id="revoke-btn-1"/);
-    assert.match(drainHtml, /id="confirm-drain-1"[^>]*class="[^"]*border-status-warning-border/);
+    assert.match(drainHtml, /id="confirm-drain-1"[^>]*class="[^"]*border-status-warning-dot/);
 
     const revokeHtml = render(machinesPage, {
       props: {
@@ -936,7 +936,7 @@ describe("machines page", () => {
     assert.match(revokeHtml, /Running jobs will be interrupted/);
     assert.match(revokeHtml, /id="drain-btn-1"/);
     assert.match(revokeHtml, /id="edit-btn-1"/);
-    assert.match(revokeHtml, /id="confirm-revoke-1"[^>]*class="[^"]*border-status-error-border/);
+    assert.match(revokeHtml, /id="confirm-revoke-1"[^>]*class="[^"]*border-status-error-dot/);
   });
 
   it("renders an inline Pair machine button in the empty state when closed", () => {
@@ -2962,6 +2962,7 @@ describe("machines page", () => {
               },
               supportsBudgetLeasing: true,
               budgetLimit: { coresMillicores: 13000, memoryMib: 13312 },
+              nixDaemonMemory: { limitMib: 10240, roomMib: 9216 },
               os: "linux",
               arch: "x86_64",
               cpuCores: 8,
@@ -2984,6 +2985,7 @@ describe("machines page", () => {
       /Budget leasing active: up to 12\.0 cores, 12\.0 GiB memory, max 8 jobs, 2\.0 GiB floor/,
     );
     assert.match(body, /Largest budget its node can spare: 13\.0 cores, 13\.0 GiB memory/);
+    assert.match(body, /Its Nix daemon is limited to 10\.0 GiB, and builds share 9\.0 GiB of it/);
     assert.doesNotMatch(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Fallback: fixed slots \(missing headroom\)/);
   });

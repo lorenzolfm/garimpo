@@ -1,5 +1,5 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { invalidate } from "$app/navigation";
   import {
     type BackendStatus,
@@ -164,9 +164,9 @@
           type="button"
           onclick={retry}
           aria-disabled={overview.checking}
-          class="shrink-0 rounded-control border border-border-default bg-surface-elevated
+          class="shrink-0 rounded-control border border-border-control bg-surface-elevated
                  px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-border-strong hover:bg-surface aria-disabled:cursor-wait
+                 hover:border-fg-secondary hover:bg-surface aria-disabled:cursor-wait
                  aria-disabled:opacity-70"
         >
           {overview.checking ? "Checking…" : "Retry connection"}
@@ -189,7 +189,7 @@
     </div>
     <p class="shrink-0 font-mono text-xs text-fg-secondary">
       Last checked
-      <Timestamp iso={overview.status.checkedAt} />
+      <RelativeTime iso={overview.status.checkedAt} />
     </p>
   </AlertBanner>
 {/if}

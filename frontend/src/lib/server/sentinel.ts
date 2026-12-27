@@ -4,7 +4,6 @@ import {
   SentinelDecided,
   SentinelFindingState,
   SentinelProbeKind,
-  SentinelSeverity,
   type SentinelChange,
   type SentinelOpinions,
   type SentinelRegrades,
@@ -14,6 +13,7 @@ import {
   type SentinelTally,
 } from "$lib/proto/garimpo/v1/sentinel";
 import { parseId } from "$lib/server/ci";
+import { gradeName } from "$lib/server/inbox";
 import { timestampToIso } from "$lib/server/auth";
 import {
   describeGrpcError,
@@ -84,7 +84,7 @@ export async function listOpenFindings() {
       fingerprint: finding.fingerprint,
       title: finding.title,
       subject: finding.subject,
-      severity: label(SentinelSeverity[finding.severity]),
+      grade: gradeName(finding.grade),
       state: label(SentinelFindingState[finding.state]),
       lastSeen: timestampToIso(finding.lastSeen),
     })),
@@ -126,6 +126,9 @@ export async function hasFilingFailed(fingerprint: string, actionId: string) {
 function talliesView(tallies?: SentinelTallies) {
   if (!tallies) throw new InvalidResponseError("Missing Sentinel tallies");
   const { raised, acted, dismissed, ignored, undecided, precision, minutesToAction } = tallies;
+  if (precision !== undefined && !(precision >= 0 && precision <= 1)) {
+    throw new InvalidResponseError("Sentinel precision must be between 0 and 1");
+  }
   return {
     raised,
     acted,

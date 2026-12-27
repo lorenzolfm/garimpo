@@ -1029,6 +1029,13 @@ export function workerView(worker: Worker): WorkerView {
             coresMillicores: worker.budgetLimit.coresMillicores,
             memoryMib: worker.budgetLimit.memoryMib,
           },
+    nixDaemonMemory:
+      worker.nixDaemonMemory === undefined
+        ? null
+        : {
+            limitMib: worker.nixDaemonMemory.limitMib,
+            roomMib: worker.nixDaemonMemory.roomMib,
+          },
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),

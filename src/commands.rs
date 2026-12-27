@@ -1457,8 +1457,12 @@ fn read_sentinel_config(path: &std::path::Path) -> Result<sentinel::config::Conf
 
 pub(crate) fn build_configured_sentinel(
     settings: &crate::environment::SentinelSettings,
+    console_url: Option<&sentinel::config::ConsoleUrl>,
 ) -> Result<garimpo::sentinel::service::Configured, String> {
-    let config = read_sentinel_config(&settings.config)?;
+    let mut config = read_sentinel_config(&settings.config)?;
+    if let Some(url) = console_url {
+        config = config.with_console_url(url.clone());
+    }
     let mut tls = garimpo::github::client::SharedTls::new(settings.ca_cert_file.as_deref());
     let grafana = garimpo::sentinel::http::Client::new_with_tls(
         settings.grafana_url.clone(),
@@ -2042,9 +2046,12 @@ async fn worker_list(
         let limit = worker.budget_limit.map_or_else(String::new, |limit| {
             format!("\tbudget limit {}", budget_limit_text(limit))
         });
+        let daemon = worker.nix_daemon_memory.map_or_else(String::new, |daemon| {
+            format!("\tNix daemon {}MiB, builds {}MiB", daemon.limit_mib(), daemon.room_mib())
+        });
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}{limit}",
+            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}{limit}{daemon}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),

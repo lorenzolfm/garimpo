@@ -176,7 +176,7 @@ pull_request_priority = "high"
   keep the priority they have, also when they run again.
 - The run page says `high priority (project setting)`. In the API and in the MCP tools,
   `priority_reason` is `project_setting`.
-- Jobs of other projects that have waited for more than an hour still get their turn. See
+- Jobs of other projects that have waited for more than 45 minutes still get their turn. See
   [Lease Order](design/002-slots-and-runs.md#lease-order).
 
 The first server version that accepts this key is the merge of
@@ -522,6 +522,13 @@ checks homelab again, so nothing is lost:
 - If it was cut off before the merge, homelab's pull request may still be open with auto-merge on,
   and can merge without the step. A rerun or the next push replaces it.
 
+Argo CD takes about 3 minutes to replace the worker, and once took 14. If the worker's pin moves, the
+step tells the old worker to [wait for the new one](worker.md#deploys-that-replace-their-own-worker),
+so other projects' deploys stay queued until the new worker runs them. If Argo CD doesn't replace it
+within 15 minutes, the old worker takes jobs again. Look at the sync of the `garimpo` app then,
+because a later replacement cuts off the deploy that runs at that moment. The worker also waits if the
+step fails before it moves the pin. To end the wait early, delete the pod of the deploy worker.
+
 The step links the images under `/nix/var/nix/gcroots/deploy` before it opens the pull request, not
 after the merge, because it may not get that far. The links keep the build, so the next deploy
 doesn't start from nothing.
@@ -535,7 +542,9 @@ build parallelism. So a deploy takes as long as what the push changed takes to b
 | The push changes | The deploy builds |
 | --- | --- |
 | Only `frontend/` | The web app, then the four image archives. It compiles no Rust |
-| Rust sources, migrations, `proto/` or `.env` | The server, the analyst, the static worker and the public cache's worker, then the image archives. Also the web app if `proto/` changed |
+| The code of a crate | Each program that includes the crate, then the image archives. `nix_cache_core` is in the server and in both workers, and `runner` only in the workers |
+| `migrations/` or `.env` | The server, then the image archives |
+| `proto/` | The server, the analyst, both workers and the web app, then the image archives |
 | `Cargo.toml` or `Cargo.lock` | The dependencies too, before the three binaries |
 | Only docs, `ci.toml` or workflows | The four image archives |
 
@@ -544,10 +553,14 @@ step's `GARIMPO_PREPARE` in `ci.toml` builds `.#deploy`, whose closure has the f
 public packages. It pushes and publishes nothing. The step's log starts with how that went. If it
 failed or was stopped, the step builds the rest itself.
 
+Both build with `scripts/evaluate-first.sh`. It evaluates `.#deploy` in a process that exits, and
+then builds the derivation by its path. With `nix run .#deploy`, the evaluator would keep its 3 GiB
+next to the compilers until the build ends, because the deploy worker has no Nix daemon.
+
 The image archives change with each commit, because each image names its commit in a label and in
 its environment. The binaries don't: the server reads its commit from `GARIMPO_COMMIT` when it
-starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit
-or with `frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
+starts, and the `jobs-ignore-commit` step fails if a Rust derivation changes with the commit or with
+`frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
 start. A build of no commit, like a local one, sets `none`, as `.env` does.
 
 ### The public cache
@@ -576,8 +589,8 @@ either image. A failed build or smoke test marks the run as failed.
 - Its only secrets are `GHCR_USERNAME` and `GHCR_TOKEN`. It can't change homelab.
 - It runs on the deploy worker, which takes one job at a time. A scheduled run has low priority, so
   a deploy that already waits goes first, unless this step has been ready for
-  [over an hour](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs waits
-  for it to end.
+  [over 45 minutes](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs
+  waits for it to end.
 - It links its two images under `/nix/var/nix/gcroots/deploy` too, so the next run builds only what
   changed. The deploy's links and its own don't replace each other.
 - To run it by hand, start a manual run of the `main` branch: **Run…** on the Projects page, or

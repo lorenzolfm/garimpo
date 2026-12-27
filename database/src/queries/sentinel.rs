@@ -6,8 +6,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::sentinel_findings::table, crate::schema::sentinel_actions::table);
-
 pub const TRACKED_FINDINGS_MAX: u16 = 5_000;
 pub const LIST_LIMIT_DEFAULT: u16 = 100;
 pub const LIST_LIMIT_MAX: u16 = 256;
@@ -372,6 +370,37 @@ pub async fn findings_by_fingerprint(
         .await
 }
 
+pub async fn metric_findings_to_settle(
+    connection: &mut crate::ReadConnection<'_>,
+    observed: &[crate::types::sentinel::SentinelFingerprint],
+) -> Result<Vec<SentinelFinding>, crate::Error> {
+    let limit = std::num::NonZeroU16::new(TRACKED_FINDINGS_MAX)
+        .unwrap_or_else(|| unreachable!("TRACKED_FINDINGS_MAX is positive"));
+    let waits_for_someone = crate::schema::sentinel_findings::stopped.eq(false).and(
+        crate::schema::sentinel_findings::state.eq_any([
+            crate::types::sentinel::SentinelFindingState::Held,
+            crate::types::sentinel::SentinelFindingState::ClosedCompleted,
+        ]),
+    );
+    crate::schema::sentinel_findings::table
+        .filter(
+            crate::schema::sentinel_findings::kind
+                .eq(crate::types::sentinel::SentinelProbeKind::Metric)
+                .and(
+                    crate::schema::sentinel_findings::fingerprint
+                        .eq_any(observed)
+                        .or(waits_for_someone),
+                ),
+        )
+        .order((
+            crate::schema::sentinel_findings::last_seen.desc(),
+            crate::schema::sentinel_findings::fingerprint.asc(),
+        ))
+        .select(SentinelFinding::as_select())
+        .load_up_to(connection, limit)
+        .await
+}
+
 pub async fn list_sightings_for_finding(
     connection: &mut crate::ReadConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -624,7 +653,7 @@ pub async fn withdraw_suggestion(
     id: crate::types::SentinelActionId,
     reason: &crate::types::NonEmptyText,
 ) -> Result<Option<SentinelAction>, crate::Error> {
-    let completed_at = crate::queries::sql_functions::greatest_timestamptz(
+    let completed_at = database_schema::sql_functions::greatest_timestamptz(
         crate::schema::sentinel_actions::created_at,
         connection.now().get(),
     )
@@ -970,7 +999,7 @@ async fn upsert_finding(
     let issue_url = observed.issue.as_ref().map(|link| &link.reference.url);
     let issue_created_at = observed.issue.as_ref().map(|link| link.created_at);
     let issue_updated_at = observed.issue.as_ref().map(|link| link.updated_at);
-    let monotonic_last_seen = crate::queries::sql_functions::greatest_timestamptz(
+    let monotonic_last_seen = database_schema::sql_functions::greatest_timestamptz(
         crate::schema::sentinel_findings::last_seen,
         observed.seen_at,
     );
@@ -1083,6 +1112,28 @@ pub async fn increment_absent_sweeps(
     Ok(updated)
 }
 
+pub async fn stop_finding(
+    connection: &mut crate::WriteConnection<'_>,
+    row: SentinelFinding,
+    evidence_json: &serde_json::Value,
+) -> Result<SentinelFinding, crate::Error> {
+    if row.stopped {
+        return Ok(row);
+    }
+    let one = crate::types::NonNegativeInteger::try_from(1)
+        .unwrap_or_else(|_| unreachable!("1 is non-negative"));
+    diesel::update(crate::schema::sentinel_findings::table.find(&row.fingerprint))
+        .set((
+            crate::schema::sentinel_findings::evidence_json.eq(evidence_json),
+            crate::schema::sentinel_findings::absent_sweeps.eq(row.absent_sweeps.max(one)),
+            crate::schema::sentinel_findings::stopped.eq(true),
+            crate::schema::sentinel_findings::updated_at.eq(connection.now().get()),
+        ))
+        .returning(SentinelFinding::as_returning())
+        .get_one(connection)
+        .await
+}
+
 pub async fn insert_sighting_bounded(
     connection: &mut crate::WriteConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -1191,7 +1242,7 @@ pub async fn mark_action_succeeded(
     issue: &IssueRef,
     completed_at: time::OffsetDateTime,
 ) -> Result<Option<SentinelAction>, crate::Error> {
-    let monotonic_completed_at = crate::queries::sql_functions::greatest_timestamptz(
+    let monotonic_completed_at = database_schema::sql_functions::greatest_timestamptz(
         crate::schema::sentinel_actions::created_at,
         completed_at,
     )
@@ -1223,7 +1274,7 @@ pub async fn record_action_error(
     let message = crate::types::NonEmptyText::try_from(crate::queries::cut(error_text, 1024))
         .unwrap_or_else(|_| unreachable!("cut always produces non-empty text without NUL"));
     if permanent {
-        let monotonic_completed_at = crate::queries::sql_functions::greatest_timestamptz(
+        let monotonic_completed_at = database_schema::sql_functions::greatest_timestamptz(
             crate::schema::sentinel_actions::created_at,
             now,
         )

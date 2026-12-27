@@ -3,10 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::suggestion_pages::table, crate::schema::suggestions::table);
-pair_not_equal!(crate::schema::tour_screens::table, crate::schema::suggestions::table);
-pair_not_equal!(crate::schema::tour_screens::table, crate::schema::suggestion_pages::table);
-
 const CITED_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(crate::queries::suggestions::EVIDENCE_PER_SUGGESTION_MAX).unwrap();
 

@@ -123,8 +123,15 @@ run() {
   fi
 }
 
+worker_pins() {
+  git -C "$work/homelab.git" show main:apps/garimpo/worker.yaml
+}
+
 deploy() {
-  run "$DEPLOY" "$DEPLOY_IMAGES" "$DEPLOY_SECRETS" "$@" PACKAGES="$DEPLOY_PACKAGES"
+  worker_before="$(worker_pins)"
+  rm -f -- "$FAKES/replaces-worker"
+  run "$DEPLOY" "$DEPLOY_IMAGES" "$DEPLOY_SECRETS" "$1" PACKAGES="$DEPLOY_PACKAGES" \
+    GARIMPO_REPLACES_WORKER="$FAKES/replaces-worker" "${@:2}"
 }
 
 publish() {
@@ -142,6 +149,19 @@ fail() {
   exit 1
 }
 
+expect_wait_for_new_worker() {
+  local moved=no waits=no
+  if [ "$(worker_pins)" != "$worker_before" ]; then
+    moved=yes
+  fi
+  if [ -e "$FAKES/replaces-worker" ]; then
+    waits=yes
+  fi
+  if [ "$waits" != "$moved" ]; then
+    fail "the worker's pin moved: $moved, the worker waits for a new one: $waits"
+  fi
+}
+
 expect() {
   local found expected
   found="$(
@@ -155,6 +175,7 @@ expect() {
   if [ "$status" -ne 0 ] || [ "$found" != "$expected" ]; then
     fail "status $status, expected $expected and found $found"
   fi
+  expect_wait_for_new_worker
 }
 
 expect_merges() {
@@ -355,6 +376,14 @@ echo 'image: nix-daemon:latest' >"$work/homelab/$OBSERVER"
 save
 deploy runner LEGACY_HOMELAB=1
 expect runner runner old
+expect_merges 1
+
+current="the worker is too old to wait for a new one"
+homelab migration old old
+deploy runner GARIMPO_REPLACES_WORKER=
+if [ "$status" -ne 0 ]; then
+  fail "it failed"
+fi
 expect_merges 1
 
 current="the analyst changed"

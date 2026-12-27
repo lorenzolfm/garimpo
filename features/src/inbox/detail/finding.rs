@@ -17,149 +17,110 @@ struct Known {
     explanation: Option<(sentinel::explain::Explanation, time::OffsetDateTime)>,
 }
 
-fn offers(
-    solutions: &[sentinel::solution::Solution],
+fn shown(
+    plain: sentinel::solution::Plain,
     title: &str,
-    prompt: impl Fn(&sentinel::solution::Solution) -> String,
-) -> Vec<crate::inbox::detail::Offer> {
-    solutions
-        .iter()
+    seen_at: time::OffsetDateTime,
+    found_at: Option<time::OffsetDateTime>,
+    by_model: crate::inbox::detail::Origin,
+) -> Explained {
+    let sentinel::solution::Plain { claims, sources, measured, offers, author } = plain;
+    let sources = sources
+        .into_iter()
         .enumerate()
-        .map(|(option, solution)| crate::inbox::detail::Offer {
-            option,
-            title: solution.title.clone(),
-            summary: solution.summary.clone(),
-            impact: crate::inbox::detail::Rating::of(solution.impact),
-            scope: crate::inbox::detail::Rating::of(solution.scope),
-            risk: crate::inbox::detail::Rating::of(solution.risk),
-            draft: crate::loops::brief::Draft { title: title.to_owned(), body: prompt(solution) },
-            checks: crate::fixes::plan::valid_proposals(&solution.checks),
+        .map(|(index, source)| {
+            let at = found_at.filter(|_| index >= measured).unwrap_or(seen_at);
+            crate::inbox::detail::Source::at(source, at)
         })
-        .collect()
+        .collect();
+    let offers = offers
+        .into_iter()
+        .enumerate()
+        .map(|(option, offer)| {
+            let rating = |of: fn(sentinel::solution::Ratings) -> sentinel::solution::Level| {
+                offer.ratings.map_or(crate::inbox::detail::Rating::UNRATED, |ratings| {
+                    crate::inbox::detail::Rating::of(of(ratings))
+                })
+            };
+            crate::inbox::detail::Offer {
+                option,
+                impact: rating(|ratings| ratings.impact),
+                scope: rating(|ratings| ratings.scope),
+                risk: rating(|ratings| ratings.risk),
+                title: offer.title,
+                summary: offer.summary,
+                is_runbook: offer.is_runbook,
+                draft: crate::loops::brief::Draft { title: title.to_owned(), body: offer.prompt },
+                checks: crate::fixes::plan::valid_proposals(&offer.checks),
+            }
+        })
+        .collect();
+    let origin = match author {
+        sentinel::solution::Author::Model => by_model,
+        sentinel::solution::Author::Rules => crate::inbox::detail::Origin::Rules,
+        sentinel::solution::Author::Runbook => crate::inbox::detail::Origin::Runbook,
+        sentinel::solution::Author::Nobody => crate::inbox::detail::Origin::Evidence,
+    };
+    Explained { claims, sources, offers, origin }
 }
 
 fn investigated(
     investigation: &crate::sentinel::investigation::Investigation,
+    solutions: &[sentinel::solution::Solution],
     row: &database::queries::sentinel::SentinelFinding,
     finding: &sentinel::finding::Finding,
     context: sentinel::render::Context<'_>,
 ) -> Explained {
-    let audience = context.audience;
-    let measured = sentinel::solution::sources(finding, context);
-    let title = sentinel::render::public_title(finding, audience);
-    let is_private = audience == sentinel::render::Audience::Private;
-    let offers = offers(&investigation.solutions, &title, |solution| {
-        let cited = investigation
-            .sources
-            .iter()
-            .filter(|cited| solution.evidence.contains(&cited.source.id))
-            .filter(|cited| is_private || !cited.is_from_database)
-            .map(|cited| &cited.source);
-        let evidence: Vec<_> = measured.iter().chain(cited).collect();
-        sentinel::solution::prompt(audience, &investigation.claims, &evidence, &solution.plan)
-    });
-    let mut sources: Vec<_> = measured
-        .into_iter()
-        .map(|source| crate::inbox::detail::Source::at(source, row.last_seen))
+    let is_private = context.audience == sentinel::render::Audience::Private;
+    let sources: Vec<_> = investigation.sources.iter().map(|cited| cited.source.clone()).collect();
+    let hidden: Vec<_> = investigation
+        .sources
+        .iter()
+        .filter(|cited| cited.is_from_database && !is_private)
+        .map(|cited| cited.source.id.clone())
         .collect();
-    sources.extend(investigation.sources.iter().map(|cited| {
-        crate::inbox::detail::Source::at(cited.source.clone(), investigation.finished_at)
-    }));
-    let claims = investigation.claims.clone();
-    Explained { claims, sources, offers, origin: crate::inbox::detail::Origin::Investigation }
+    let idea = investigation.text.fix.as_ref().filter(|_| solutions.is_empty()).and_then(|fix| {
+        let idea = format!("The analyst's idea for a small fix: {}. {}", fix.title, fix.brief);
+        crate::sentinel::investigation::claim(&idea, Vec::new())
+    });
+    let found = sentinel::solution::Investigated {
+        claims: &investigation.claims,
+        sources: &sources,
+        hidden: &hidden,
+        solutions,
+        idea: idea.as_ref().map(|idea| idea.text.as_str()),
+    };
+    shown(
+        sentinel::solution::plain(finding, context, found),
+        &sentinel::render::public_title(finding, context.audience),
+        row.last_seen,
+        Some(investigation.finished_at),
+        crate::inbox::detail::Origin::Investigation,
+    )
 }
 
 fn explained(
-    explanation: &sentinel::explain::Explanation,
-    at: time::OffsetDateTime,
-    finding: &sentinel::finding::Finding,
-    context: sentinel::render::Context<'_>,
-) -> Explained {
-    let audience = context.audience;
-    let title = sentinel::render::public_title(finding, audience);
-    let offers = offers(explanation.solutions(), &title, |solution| {
-        let is_claimed =
-            |id: &String| explanation.claims().iter().any(|claim| claim.sources.contains(id));
-        let evidence: Vec<_> = explanation
-            .sources()
-            .iter()
-            .filter(|source| solution.evidence.contains(&source.id) || is_claimed(&source.id))
-            .collect();
-        sentinel::solution::prompt(audience, explanation.claims(), &evidence, &solution.plan)
-    });
-    Explained {
-        claims: explanation.claims().to_vec(),
-        sources: explanation
-            .sources()
-            .iter()
-            .map(|source| crate::inbox::detail::Source::at(source.clone(), at))
-            .collect(),
-        offers,
-        origin: crate::inbox::detail::Origin::Model,
-    }
-}
-
-const fn severity(finding: &sentinel::finding::Finding) -> sentinel::solution::Level {
-    match finding.severity() {
-        sentinel::finding::Severity::Info => sentinel::solution::Level::Low,
-        sentinel::finding::Severity::Warning => sentinel::solution::Level::Medium,
-        sentinel::finding::Severity::Critical => sentinel::solution::Level::High,
-    }
-}
-
-fn plain(
-    investigation: Option<&crate::sentinel::investigation::Investigation>,
+    explanation: Option<&(sentinel::explain::Explanation, time::OffsetDateTime)>,
     row: &database::queries::sentinel::SentinelFinding,
     finding: &sentinel::finding::Finding,
     context: sentinel::render::Context<'_>,
 ) -> Explained {
-    let audience = context.audience;
-    let is_private = audience == sentinel::render::Audience::Private;
-    let found = investigation.filter(|_| audience.explained());
-    let sources: Vec<_> = found
-        .into_iter()
-        .flat_map(|found| &found.sources)
-        .filter(|cited| is_private || !cited.is_from_database)
-        .map(|cited| cited.source.clone())
-        .collect();
-    let mut claims = found.map_or_else(Vec::new, |found| found.claims.clone());
-    for claim in &mut claims {
-        claim.sources.retain(|id| sources.iter().any(|source| source.id == *id));
-    }
-    if let Some(fix) = found.and_then(|found| found.text.fix.as_ref()) {
-        let idea = format!("The analyst's idea for a small fix: {}. {}", fix.title, fix.brief);
-        claims.extend(crate::sentinel::investigation::claim(&idea, Vec::new()));
-    }
-    let investigated = sentinel::solution::Investigated { claims: &claims, sources: &sources };
-    let plain = sentinel::solution::plain(finding, context, investigated);
-    let sources = plain
-        .sources
-        .into_iter()
-        .map(|source| {
-            let is_cited = sources.iter().any(|cited| cited.id == source.id);
-            let at = found.filter(|_| is_cited).map_or(row.last_seen, |found| found.finished_at);
-            crate::inbox::detail::Source::at(source, at)
-        })
-        .collect();
-    let offer = crate::inbox::detail::Offer {
-        option: 0,
-        title: plain.title.to_owned(),
-        summary: plain.summary.to_owned(),
-        impact: crate::inbox::detail::Rating::of(severity(finding)),
-        scope: crate::inbox::detail::Rating::UNRATED,
-        risk: crate::inbox::detail::Rating::UNRATED,
-        draft: crate::loops::brief::Draft {
-            title: sentinel::render::public_title(finding, audience),
-            body: plain.prompt,
-        },
-        checks: Vec::new(),
-    };
-    Explained {
-        claims: plain.claims,
-        sources,
-        offers: vec![offer],
-        origin: crate::inbox::detail::Origin::Runbook,
-    }
+    let found =
+        explanation.map_or_else(sentinel::solution::Investigated::default, |(explanation, _)| {
+            sentinel::solution::Investigated {
+                claims: explanation.claims(),
+                sources: explanation.sources(),
+                solutions: explanation.solutions(),
+                ..sentinel::solution::Investigated::default()
+            }
+        });
+    shown(
+        sentinel::solution::plain(finding, context, found),
+        &sentinel::render::public_title(finding, context.audience),
+        row.last_seen,
+        explanation.map(|(_, at)| *at),
+        crate::inbox::detail::Origin::Model,
+    )
 }
 
 fn explain(
@@ -169,21 +130,27 @@ fn explain(
     context: sentinel::render::Context<'_>,
 ) -> Explained {
     let investigation = known.investigation.as_ref();
-    if !context.audience.explained() {
-        return plain(None, row, finding, context);
-    }
     let solved = investigation.filter(|found| !found.solutions.is_empty());
-    let current = solved.filter(|found| found.finished_at >= row.active_since);
-    if let Some(found) = current {
-        return investigated(found, row, finding, context);
+    let explanation =
+        known.explanation.as_ref().filter(|(explanation, _)| !explanation.solutions().is_empty());
+    let best = crate::inbox::fixes::Best::of(
+        context.audience,
+        row.active_since,
+        solved.map(|found| found.finished_at),
+        explanation.is_some(),
+    );
+    match (best, investigation) {
+        (crate::inbox::fixes::Best::Investigation, Some(found)) => {
+            investigated(found, &found.solutions, row, finding, context)
+        },
+        (crate::inbox::fixes::Best::Rules, Some(found)) => {
+            investigated(found, &[], row, finding, context)
+        },
+        (crate::inbox::fixes::Best::Explanation, _) => {
+            explained(explanation, row, finding, context)
+        },
+        (_, None) => explained(known.explanation.as_ref(), row, finding, context),
     }
-    if let Some((explanation, at)) = &known.explanation {
-        return explained(explanation, *at, finding, context);
-    }
-    if let Some(found) = solved {
-        return investigated(found, row, finding, context);
-    }
-    plain(investigation, row, finding, context)
 }
 
 fn chart(
@@ -202,26 +169,21 @@ fn chart(
     if points.is_empty() {
         return None;
     }
-    let threshold =
-        |comparison: sentinel::config::Comparison, value: f64| crate::inbox::detail::Line {
-            label: format!(
-                "reported when {} {}",
-                comparison.as_str(),
-                sentinel::config::format_value(value)
-            ),
-            value,
-        };
+    let threshold = |value: f64| crate::inbox::detail::Line {
+        label: format!("limit: {}", sentinel::problem::words::number(value)),
+        value,
+    };
     let (label, line) = match finding.evidence() {
         sentinel::finding::Evidence::Metric(metric) => {
-            ("Value in each sweep", Some(threshold(metric.comparison(), metric.threshold())))
+            ("Value in each check", Some(threshold(metric.threshold())))
         },
         sentinel::finding::Evidence::Traces(traces) => {
-            ("Value in each sweep", Some(threshold(traces.comparison(), traces.threshold())))
+            ("Value in each check", Some(threshold(traces.threshold())))
         },
         sentinel::finding::Evidence::Logs(logs) => {
             let label = format!("{} hours earlier", logs.baseline_offset_hours());
             (
-                "Error lines in each sweep",
+                "Error lines in each check",
                 Some(crate::inbox::detail::Line { label, value: logs.baseline() }),
             )
         },
@@ -329,7 +291,10 @@ fn acted(action: &database::queries::sentinel::SentinelAction) -> Vec<crate::inb
     events
 }
 
-fn looked_into(known: &Known) -> Vec<crate::inbox::detail::Event> {
+fn looked_into(
+    known: &Known,
+    finding: &sentinel::finding::Finding,
+) -> Vec<crate::inbox::detail::Event> {
     let mut events = Vec::new();
     if let Some(found) = &known.investigation {
         let title = "The analyst looked into it";
@@ -339,17 +304,14 @@ fn looked_into(known: &Known) -> Vec<crate::inbox::detail::Event> {
             .text
             .causes
             .iter()
-            .flat_map(|cause| {
-                let checked = cause.evidence.iter().chain(&cause.database_evidence);
-                std::iter::once(format!("Found: {}", cause.title))
-                    .chain(checked.map(|evidence| format!("Checked: {evidence}")))
-            })
+            .map(|cause| format!("Found: {}", cause.title))
+            .chain(found.sources.iter().map(|cited| format!("Checked: {}", cited.source.text)))
             .collect();
         events.push(event);
     }
     if let Some((explanation, at)) = &known.explanation {
-        let mut event = crate::inbox::detail::Event::new(*at, "A model explained it")
-            .text(explanation.what_is_happening());
+        let mut event = crate::inbox::detail::Event::new(*at, "A model explained it");
+        event.text = explanation.facts_about(finding);
         event.points = vec![
             format!("Suspected: {}", explanation.suspected_component()),
             format!("Look next: {}", explanation.next_diagnostic_step()),
@@ -366,15 +328,15 @@ fn activity(
 ) -> String {
     let max = usize::from(database::queries::sentinel::SIGHTINGS_PER_FINDING_MAX);
     let mut text = match sightings {
-        0 => "Sentinel hasn't seen it in a full sweep yet.".to_owned(),
-        1 => "Sentinel saw it in one sweep.".to_owned(),
-        count if count >= max => format!("Sentinel saw it in {max} sweeps or more."),
-        count => format!("Sentinel saw it in {count} sweeps."),
+        0 => "Sentinel hasn't seen it in a full check yet.".to_owned(),
+        1 => "Sentinel saw it in one check.".to_owned(),
+        count if count >= max => format!("Sentinel saw it in {max} checks or more."),
+        count => format!("Sentinel saw it in {count} checks."),
     };
     if row.stopped {
         text.push_str(" It stopped.");
     } else if *row.absent_sweeps > 0 {
-        text.push_str(" The newest sweep didn't see it.");
+        text.push_str(" The newest check didn't see it.");
     }
     text.push_str(match (&known.investigation, &known.explanation) {
         (Some(_), _) => " The analyst looked into it.",
@@ -476,7 +438,7 @@ pub(super) async fn read(
         None => {
             let context = sentinel::render::Context {
                 grafana_url: None,
-                garimpo_url: None,
+                console_url: None,
                 evidence: sentinel::config::EvidencePolicy::Templates,
                 audience: sentinel::render::Audience::Public,
                 now: row.last_seen,
@@ -518,19 +480,28 @@ pub(super) async fn read(
         database::queries::sentinel::list_actions_for_finding(connection, fingerprint).await?;
     let Explained { claims, mut sources, offers, origin } =
         explain(&known, &row, &finding, context);
-    if let Some(runbook) = &row.runbook {
+    let problem = sentinel::problem::of(&finding);
+    let clean = |text: &str| context.audience.clean(text);
+    let no_recommendation = (origin == crate::inbox::detail::Origin::Evidence)
+        .then(|| offers.first().map(|offer| offer.summary.clone()))
+        .flatten();
+    if let Some(runbook) = sentinel::problem::runbook(&finding) {
         sources.push(crate::inbox::detail::Source {
             id: "runbook".to_owned(),
             label: "Runbook".to_owned(),
-            text: (**runbook).to_owned(),
+            text: runbook,
+            detail: None,
             url: None,
             at: None,
         });
     }
     let mut events = seen(&row, &sightings);
     events.extend(actions.iter().flat_map(acted));
-    events.extend(looked_into(&known));
+    events.extend(looked_into(&known, &finding));
     Ok(Some(crate::inbox::detail::Found {
+        wrong: clean(&problem.what_is_wrong()),
+        matters: problem.matters.as_deref().map(clean),
+        no_recommendation,
         activity: activity(&row, sightings.len(), &known),
         issue: issue(connection, &row).await?,
         chart: chart(&finding, &sightings),

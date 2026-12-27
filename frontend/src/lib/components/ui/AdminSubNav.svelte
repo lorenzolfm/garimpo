@@ -58,8 +58,8 @@
       aria-current={current === section.href ? "page" : undefined}
       class="rounded-control border border-transparent px-3 py-1.5 font-mono text-xs
              font-medium text-fg-secondary transition-colors hover:text-fg-primary
-             aria-[current=page]:border-accent/35 aria-[current=page]:bg-accent/15
-             aria-[current=page]:text-accent"
+             aria-[current=page]:border-fg-primary aria-[current=page]:bg-surface-elevated
+             aria-[current=page]:font-semibold aria-[current=page]:text-fg-primary"
     >
       {section.label}
     </a>

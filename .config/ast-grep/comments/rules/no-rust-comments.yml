@@ -4,7 +4,7 @@ severity: error
 message: >-
   No comments. Say it in the code: a name, a type, a test.
 ignores:
-  - database/src/schema.rs
+  - database/schema/src/schema.rs
 rule:
   any:
     - kind: line_comment

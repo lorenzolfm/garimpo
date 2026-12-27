@@ -100,6 +100,20 @@ before(async () => {
   register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
   register(proto.LoopsService, (method, request) => {
     if (method === "CountActNow") return actNow;
+    if (method === "GetInboxSummary") {
+      return {
+        actNow: actNow.problems,
+        needsYou: inbox.needsYou,
+        inFlight: inbox.inFlight,
+        snoozed: inbox.snoozed,
+        done: inbox.done,
+        pendingByKind: { findings: 1, insights: 1, suggestions: 0 },
+        isPartial: actNow.isPartial,
+        missing: inbox.missing,
+        isCut: inbox.isCut,
+        sentinelPaused: inbox.sentinelPaused,
+      };
+    }
     calls.push({ method, request });
     switch (method) {
       case "ListInbox":
@@ -284,11 +298,19 @@ describe("inbox page", () => {
   });
 
   it("is one quiet line when nothing is critical, and claims it only when it knows", async () => {
-    assert.match((await visit("/inbox")).body, /Nothing to act on now/);
+    const withWaiting = (await visit("/inbox")).body;
+    assert.match(withWaiting, /Nothing critical\./);
+    assert.doesNotMatch(withWaiting, /Nothing to act on now\./);
+
+    inbox.needsYou = 0;
+    inbox.groups = [];
+    assert.match((await visit("/inbox")).body, /Nothing to act on now\./);
+
     inbox.sentinelPaused = true;
     const paused = (await visit("/inbox")).body;
     assert.match(paused, /Sentinel is paused/);
     assert.doesNotMatch(paused, /Nothing to act on now/);
+    assert.doesNotMatch(paused, /Nothing critical/);
   });
 
   it("still shows the other sources when one is missing, and names it", async () => {
@@ -321,6 +343,49 @@ describe("inbox page", () => {
     );
     assert.match(body, /2 together/);
     assert.doesNotMatch(body, /aria-label="Start: 2 services/);
+  });
+
+  it("names the recommended fix under the title, and leaves the line out without one", async () => {
+    const fixed = member({ recommendedFix: "Delete <old> images" });
+    const shared = ["bazarr", "sonarr"].map((subject, index) =>
+      member({ item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) }, subject }),
+    );
+    inbox.groups = [
+      group("reliability", "Reliability", [
+        row([fixed], { recommendedFix: "Delete <old> images" }),
+        row(shared, { sharesCause: true, problems: 2, recommendedFix: "Add a second disk" }),
+        row([insight()]),
+      ]),
+    ];
+    const { body } = await visit("/inbox");
+    const fixes = [...body.matchAll(/<span[^>]*>Fix:<\/span>\s*([^<]*?(?:&lt;[^<]*)?)\s*<\/p>/g)];
+    assert.deepEqual(
+      fixes.map(([, fix]) => fix),
+      ["Delete &lt;old> images", "Add a second disk"],
+    );
+    assert.match(body, /2 together[^]*?Add a second disk|Add a second disk[^]*?2 together/);
+  });
+
+  it("says why programs restarted together under the title of their row", async () => {
+    const members = ["api", "blog", "cart"].map((subject, index) =>
+      member({
+        item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) },
+        title: `${subject} restarted 4 times in the last hour`,
+        subject,
+      }),
+    );
+    const note = "node-1 restarted at 09:12 UTC, just before these programs did.";
+    const title = "3 programs restarted at the same time";
+    inbox.groups = [
+      group("reliability", "Reliability", [
+        row(members, { title, sharesCause: true, isEvent: true, problems: 3, note }),
+      ]),
+    ];
+    const { body } = await visit("/inbox");
+    assert.match(body, /restarted at the same time\s*<\/span>/, "an event has no since");
+    const [found = ""] = body.match(/restarted at the same time\s*<\/span>[^]*?<\/li>/) ?? [];
+    assert.match(found, /<p title="node-1 restarted[^>]*>\s*node-1 restarted at 09:12 UTC, just/);
+    assert.doesNotMatch(found, /Fix:/);
   });
 
   it("counts a finding and the insight made from it as one problem", async () => {
@@ -372,8 +437,8 @@ describe("inbox page", () => {
     assert.doesNotMatch(group, /^<details[^>]*\sopen/, "it is closed");
     assert.match(group, /<h2[^>]*>Stopped on its own<\/h2>\s*<span[^>]*>1</);
     assert.match(group, new RegExp(`href="/inbox/finding/${fingerprint}"[^>]*>\\s*Pool was empty`));
-    assert.match(group, /started\s*<time datetime="2026-12-20T03:10:00[^"]*">Dec 20, 03:10</);
-    assert.match(group, /stopped\s*<time datetime="2026-12-20T04:25:00[^"]*">Dec 20, 04:25</);
+    assert.match(group, /started\s*<time datetime="2026-12-20T03:10:00[^>]*>Dec 20, 00:10</);
+    assert.match(group, /stopped\s*<time[^>]*title="2026-12-20 01:25:00 GMT-3">Dec 20, 01:25</);
     assert.match(group, /came back once/);
     assert.doesNotMatch(group, /Start:|See everything/);
     assert.ok(body.indexOf("The lint check is slow") < body.indexOf(group));
@@ -549,7 +614,7 @@ describe("Act now in the navigation", () => {
   });
 
   it("never breaks a page when the count fails", async () => {
-    refusals.CountActNow = { code: status.UNAVAILABLE, message: "down" };
+    refusals.GetInboxSummary = { code: status.UNAVAILABLE, message: "down" };
     const { status: code, body } = await visit("/inbox");
     assert.equal(code, 200);
     assert.doesNotMatch(body, /data-act-now/);
@@ -582,6 +647,10 @@ describe("inbox helpers", () => {
     const now = Date.parse("2026-12-24T12:00:00Z");
     assert.equal(lib.activityText("2026-12-24T11:59:30Z", now), "just now");
     assert.equal(lib.activityText("2026-12-24T09:00:00Z", now), "3 h ago");
+    assert.equal(lib.activityText("2026-12-24T12:00:30Z", now), "just now");
+    assert.equal(lib.activityText("2026-12-24T18:00:00Z", now), "in 6 h");
+    assert.equal(lib.dueText("2026-12-26T12:00:00Z", now), "in 2 d");
+    assert.equal(lib.dueText("2026-12-24T09:00:00Z", now), "due now");
   });
 
   it("takes a person as away after five minutes without input", () => {
@@ -589,11 +658,22 @@ describe("inbox helpers", () => {
     assert.equal(lib.isAway(0, lib.AWAY_AFTER_MS), true);
   });
 
-  it("says since when in the viewer's zone, with the day when it isn't today", () => {
+  it("says since when in one zone, with the day when it isn't today", () => {
     const now = Date.parse("2026-12-24T01:00:00Z");
     assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "America/Sao_Paulo"), "since 20:05");
     assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "UTC"), "since Dec 23, 23:05");
     assert.equal(lib.momentText("2026-12-24T00:05:00Z", now, "UTC"), "00:05");
+  });
+
+  it("turns each severity into the grade word that the inbox shows", () => {
+    const words = ["critical", "high", "warning", "info", "unknown"].map(lib.severityLabel);
+    assert.deepEqual(words, ["Critical", "High", "Medium", "Low", "Not graded"]);
+    assert.equal(lib.gradeOfSeverity("toString"), null);
+  });
+
+  it("names a check in words", () => {
+    assert.equal(lib.checkName("container-restarts"), "Container restarts");
+    assert.equal(lib.checkName("p95_latency"), "P95 latency");
   });
 
   it("counts the times that a finding came back in words", () => {

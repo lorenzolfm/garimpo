@@ -4,7 +4,7 @@ type Shown = crate::proto::get_inbox_item_response::Start;
 pub(super) const PRIVATE: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
-garimpo_url = "https://garimpo.test"
+console_url = "https://garimpo.test"
 default_visibility = "private"
 
 [[alert_probe]]
@@ -15,7 +15,7 @@ min_active_minutes = 0
 const PUBLIC: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
-garimpo_url = "https://garimpo.test"
+console_url = "https://garimpo.test"
 
 [[alert_probe]]
 name = "alerts"
@@ -104,29 +104,38 @@ impl Item {
     }
 }
 
+#[test]
+fn the_answers_of_the_stub_name_what_to_change() {
+    for solution in explanation(3)["solutions"].as_array().unwrap() {
+        let title = solution["title"].as_str().unwrap();
+        assert!(!sentinel::solution::vague::says_nothing(title), "{title}");
+    }
+}
+
+pub(super) fn solution(title: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": title,
+        "summary": "The pool runs out. This gives it room.",
+        "impact": "high",
+        "scope": "low",
+        "risk": "medium",
+        "where_to_look": "The pool settings.",
+        "what_to_change": "Raise the maximum.",
+        "how_to_know_it_worked": "The alert stops firing after the deploy.",
+        "what_not_to_touch": "The alert.",
+        "evidence": ["e1"],
+    })
+}
+
 fn explanation(solutions: usize) -> serde_json::Value {
     let given = [sentinel::solution::Source {
         id: "e1".to_owned(),
         label: "Alert".to_owned(),
         text: "`PoolEmpty` has been firing".to_owned(),
+        detail: None,
         url: None,
     }];
-    let solutions: Vec<_> = (1..=solutions)
-        .map(|way| {
-            serde_json::json!({
-                "title": format!("Way {way}"),
-                "summary": "The pool runs out. This gives it room.",
-                "impact": "high",
-                "scope": "low",
-                "risk": "medium",
-                "where_to_look": "The pool settings.",
-                "what_to_change": "Raise the maximum.",
-                "how_to_know_it_worked": "The alert stops firing after the deploy.",
-                "what_not_to_touch": "The alert.",
-                "evidence": ["e1"],
-            })
-        })
-        .collect();
+    let solutions: Vec<_> = (1..=solutions).map(|way| solution(&format!("Way {way}"))).collect();
     let answer = serde_json::json!({
         "claims": [{ "text": "The model says that the pool is empty.", "evidence": ["e1"] }],
         "suspected_component": "The payroll pool",
@@ -159,7 +168,7 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
         last_seen = '2026-12-01 10:05+00'";
     item.harness.sql().await.execute(quiet_since, &[]).await.unwrap();
     let shown = item.get().await;
-    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Runbook);
+    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Evidence);
     let [solution] = &shown.solutions[..] else { panic!("{:?}", shown.solutions) };
     let (title, body) = text(solution);
     assert!(title.contains("payroll"), "{title}");
@@ -173,17 +182,15 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
     ] {
         assert!(body.contains(section), "{section} is missing from {body}");
     }
-    assert!(body.contains("At 2026-12-01 10:05 UTC, "), "it says when it last happened: {body}");
-    assert_eq!(
-        solution.impact.as_ref().unwrap().level(),
-        crate::proto::SuggestionLevel::High,
-        "a critical finding hurts"
-    );
-    assert_eq!(
-        solution.risk.as_ref().unwrap().level(),
-        crate::proto::SuggestionLevel::Unspecified,
-        "nobody rated the risk"
-    );
+    let seen = "Last seen at 2026-12-01 10:05 UTC.";
+    assert!(body.contains(seen), "it says when it last happened: {body}");
+    for tag in [&solution.impact, &solution.scope, &solution.risk] {
+        let unrated = crate::proto::SuggestionLevel::Unspecified;
+        assert_eq!(tag.as_ref().unwrap().level(), unrated, "it isn't a recommendation");
+    }
+    assert!(shown.no_recommendation.starts_with("garimpo has no fix for this one. "), "{shown:?}");
+    assert_eq!(shown.what_is_wrong, "The alert “Pool empty” is firing.");
+    assert_eq!(shown.why_it_matters, "PoolEmpty on payroll.");
     let ready = ready(shown.start);
     assert_eq!(
         (ready.verb(), ready.repository.as_str()),
@@ -212,7 +219,7 @@ async fn a_finding_shows_one_two_or_three_solutions_and_drops_text_for_another_a
         let (_, body) = text(&shown.solutions[0]);
         assert!(body.contains("Raise the maximum."), "{body}");
         assert!(body.contains("The model says"), "{body}");
-        assert!(body.contains("`PoolEmpty` has been firing"), "{body}");
+        assert!(body.contains("The alert “Pool empty” has been firing"), "{body}");
     }
     for stored in [
         serde_json::json!({ "audience": "public", "explanation": explanation(2) }),
@@ -220,7 +227,7 @@ async fn a_finding_shows_one_two_or_three_solutions_and_drops_text_for_another_a
     ] {
         item.store(stored).await;
         let shown = item.get().await;
-        assert_eq!(shown.origin(), crate::proto::InboxOrigin::Runbook);
+        assert_eq!(shown.origin(), crate::proto::InboxOrigin::Evidence);
         assert_eq!(shown.solutions.len(), 1, "it never shows an empty tab");
     }
     item.harness.stop().await;
@@ -231,7 +238,7 @@ async fn a_public_repository_gets_no_details_and_no_model_text_in_a_prompt() {
     let item = Item::start(PUBLIC, "PoolEmpty").await;
     item.explain("private", 3).await;
     let shown = item.get().await;
-    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Runbook);
+    assert_eq!(shown.origin(), crate::proto::InboxOrigin::Evidence);
     let [solution] = &shown.solutions[..] else { panic!("{:?}", shown.solutions) };
     let (title, body) = text(solution);
     for leaked in ["payroll", "PoolEmpty", "The model says", "Raise the maximum"] {
@@ -239,7 +246,8 @@ async fn a_public_repository_gets_no_details_and_no_model_text_in_a_prompt() {
     }
     let page = format!("https://garimpo.test/inbox/finding/{}", item.fingerprint);
     assert!(body.contains(&page), "{body}");
-    assert!(shown.sources[0].text.contains("PoolEmpty"), "the page itself is private");
+    let detail = &shown.sources[0].technical_detail;
+    assert!(detail.contains("PoolEmpty"), "the page itself is private");
     item.harness.stop().await;
 }
 
@@ -632,6 +640,43 @@ async fn the_option_that_was_started_stays_on_the_page_of_an_insight() {
     let titles: Vec<_> = shown.offers.iter().map(|offer| offer.title.as_str()).collect();
     assert_eq!(titles, ["Way 1", "Way 4", "Way 0"]);
     assert_eq!(shown.chosen, Some(4));
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn an_option_that_nobody_saw_is_not_recorded_as_the_one_that_was_started() {
+    let bench = Box::pin(crate::serve::loops_tests::Bench::start()).await;
+    let fingerprint = "metrics:slowest-check:clippy";
+    let raw = crate::serve::inbox_tests::add_insight(&bench, "Slow clippy", fingerprint).await;
+    let insight: database::types::InsightId = raw.parse::<i64>().unwrap().try_into().unwrap();
+    let empty = "Investigate and fix the root cause of the slowness";
+    let options = serde_json::json!([{
+        "title": empty,
+        "tradeoffs": "It costs an afternoon.",
+        "effort": "low",
+        "recommended": true,
+    }]);
+    let store = "UPDATE insights SET options_json = $2::text::jsonb WHERE id = $1";
+    bench.client().execute(store, &[&*insight, &options.to_string()]).await.unwrap();
+    let id = features::inbox::item::ItemId::Insight(insight);
+    let shown = read(&bench, id.clone()).await;
+    assert!(shown.no_recommendation.is_some());
+    let [offer] = &shown.offers[..] else { panic!("{:?}", shown.offers) };
+    assert_ne!(offer.title, empty);
+
+    let opener = Opener::default();
+    let draft = Some(&offer.draft);
+    let option = Some(offer.option);
+    let starting =
+        features::insights::handoff(bench.pool(), Some(&opener), insight, option, draft, None);
+    let started = database::within(database::Budget::of(2), starting).await.unwrap();
+    assert!(
+        matches!(started, features::insights::HandoffInsightOutcome::Filed { .. }),
+        "{started:?}"
+    );
+    let shown = read(&bench, id).await;
+    assert_eq!(shown.chosen, None);
+    assert!(shown.offers.iter().all(|offer| offer.title != empty), "{:?}", shown.offers);
     bench.analyses.signals.closer.close();
 }
 

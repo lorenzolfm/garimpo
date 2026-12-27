@@ -121,7 +121,7 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> 
     let config_toml = database::types::ConfigToml::try_from(raw_toml.to_owned())
         .map_err(|error| error.to_string())?;
     let total_targets = parsed.fuzz_targets().len() + parsed.mutation_targets().len();
-    assert!(total_targets >= 1);
+    assert!(total_targets >= 1 || !parsed.triggers().schedules().is_empty());
     assert!(total_targets <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX));
 
     let mut targets = Vec::with_capacity(total_targets);
@@ -310,8 +310,7 @@ pub async fn enqueue_unsynced_config_syncs(
         if page.more_after().is_some() {
             tracing::warn!(
                 limit = database::queries::projects::CONFIG_SYNC_SCAN_MAX.get(),
-                "more unsynced projects exist than one config sync scan batch; deferring remaining \
-                 projects"
+                "more projects need a config sync than one scan batch; deferring remaining projects"
             );
         }
         let mut enqueued: usize = 0;
@@ -334,7 +333,7 @@ async fn write_synced_config(
     (database::queries::projects::ProjectRow, Vec<database::queries::projects::TargetRow>),
     database::Error,
 > {
-    assert_ne!(prepared.targets.len(), 0);
+    assert!(!prepared.targets.is_empty() || !prepared.ci_schedules.is_empty());
     let project = database::queries::projects::save_synced_config(
         connection,
         project_id,

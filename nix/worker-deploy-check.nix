@@ -4,7 +4,7 @@
 }:
 let
   inherit (pkgs) lib;
-  crateDirsOf = import ./crate-dirs.nix { inherit lib root; };
+  inherit (import ./crate-dirs.nix { inherit lib root; }) crateDirsOf;
   workerCrateDirs = crateDirsOf "worker" "garimpo-worker";
   analystCrateDirs = crateDirsOf "analyst" "garimpo-analyst";
   ghStub = pkgs.writeShellScript "gh" ''
@@ -250,7 +250,7 @@ pkgs.runCommand "garimpo-worker-deploy-check"
       frontend/src/App.svelte \
       src/main.rs \
       handlers/src/grpc/ci.rs \
-      database/src/queries/ci_runs.rs \
+      database/ci/src/queries/ci_runs.rs \
       docs/worker.md \
       AGENTS.md; do
       assert_case "non-worker-$non_worker" "$sha_b" "$sha_b" "$sha_b" \

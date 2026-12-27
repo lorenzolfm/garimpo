@@ -2,11 +2,12 @@ id: no-outside-calls-in-database
 language: rust
 severity: error
 message: >-
-  The `database` crate holds queries, types and the pool facade, and reaches nothing outside the
+  The `database` crates hold queries, types and the pool facade, and reach nothing outside the
   process: no `database_runtime::Database`, `lock`, `listen::Listener`, socket, process or file.
 note: |
-  Checked: every source file under `database/src/**`, except generated `database/src/schema.rs`,
-  `#[cfg(test)]` modules and compile-fail doctest snippets under `database/src/doctests/**`.
+  Checked: every source file under `database/src/**`, `database/ci/src/**` and
+  `database/schema/src/**`, except generated `database/schema/src/schema.rs`, `#[cfg(test)]`
+  modules and compile-fail doctest snippets under `database/src/doctests/**`.
   Under allowed crates, a path is refused that reaches:
   std::env, std::fs, std::os, std::path and std::process;
   std::io::stdin, std::io::stdout, std::io::stderr and std::io::pipe;
@@ -19,7 +20,8 @@ utils:
       - regex: ^(alloc|core|std)$
       - regex: ^(bool|char|f32|f64|i8|i16|i32|i64|i128|isize|str|u8|u16|u32|u64|u128|usize)$
       - regex: ^(clippy|rustfmt)$
-      - regex: ^(blind_index|database_runtime|diesel|doctest_macros|nix_cache_core|password)$
+      - regex: ^(blind_index|database_ci|database_runtime|database_schema)$
+      - regex: ^(diesel|doctest_macros|nix_cache_core|password)$
       - regex: ^(scheduler|seal|serde_json|sha2|time|totp|uuid|webauthn|zeroize)$
   std-forbidden-module:
     regex: ^(env|fs|os|path|process)$
@@ -122,8 +124,10 @@ utils:
       stopBy: end
 files:
   - database/src/**
+  - database/ci/src/**
+  - database/schema/src/**
 ignores:
-  - database/src/schema.rs
+  - database/schema/src/schema.rs
   - database/src/doctests/**
 rule:
   all:

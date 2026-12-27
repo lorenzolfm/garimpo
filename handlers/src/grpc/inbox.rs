@@ -192,6 +192,7 @@ fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember 
         issue_url: item.issue_url.unwrap_or_default(),
         stopped_at: item.stopped_at.map(crate::grpc::timestamp),
         comebacks: item.comebacks,
+        recommended_fix: item.fix.unwrap_or_default(),
     }
 }
 
@@ -204,6 +205,9 @@ fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
         started_at: Some(crate::grpc::timestamp(row.started_at)),
         members: row.members.into_iter().map(proto_member).collect(),
         problems: row.problems,
+        recommended_fix: row.fix.unwrap_or_default(),
+        note: row.note.unwrap_or_default(),
+        is_event: row.is_event,
     }
 }
 
@@ -232,6 +236,29 @@ fn proto_group(card: features::inbox::view::Card) -> crate::proto::InboxGroup {
         new_by_day: card.new_by_day.to_vec(),
         rows_total: card.rows_total,
         rows: card.rows.into_iter().map(proto_row).collect(),
+        held: card.held,
+    }
+}
+
+pub(super) fn proto_summary(
+    inbox: features::inbox::InboxSummary,
+) -> crate::proto::GetInboxSummaryResponse {
+    let summary = inbox.summary;
+    crate::proto::GetInboxSummaryResponse {
+        act_now: summary.act_now,
+        needs_you: summary.needs_you,
+        in_flight: summary.in_flight,
+        snoozed: summary.snoozed,
+        done: summary.done,
+        pending_by_kind: Some(crate::proto::InboxKindCounts {
+            findings: summary.findings,
+            insights: summary.insights,
+            suggestions: summary.suggestions,
+        }),
+        is_partial: !inbox.missing.is_empty(),
+        missing: inbox.missing.into_iter().map(|kind| proto_kind(kind).into()).collect(),
+        is_cut: inbox.is_cut,
+        sentinel_paused: inbox.paused,
     }
 }
 

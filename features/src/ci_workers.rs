@@ -234,6 +234,7 @@ pub async fn heartbeat(
         gate,
         headroom,
         database::queries::ci_workers::WorkerBudgetReport::Unsupported,
+        database::queries::ci_workers::NixDaemonMemoryReport::Unlimited,
         None,
     )
     .await
@@ -254,6 +255,7 @@ pub async fn heartbeat_with_budget(
     gate: Option<database::queries::ci_workers::WorkerGateReport>,
     headroom: Option<database::queries::ci_workers::WorkerHeadroom>,
     budget_report: database::queries::ci_workers::WorkerBudgetReport,
+    nix_daemon_memory: database::queries::ci_workers::NixDaemonMemoryReport,
     build: Option<database::types::WorkerBuild>,
 ) -> Result<
     (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
@@ -270,6 +272,7 @@ pub async fn heartbeat_with_budget(
             gate.as_ref(),
             headroom.as_ref(),
             budget_report,
+            nix_daemon_memory,
             build.as_ref(),
         )
         .await?;

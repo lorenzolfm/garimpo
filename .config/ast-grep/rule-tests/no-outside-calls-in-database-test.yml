@@ -7,6 +7,8 @@ valid:
       pub use database_runtime::testing;
   - 'fn channel(c: database_runtime::listen::Channel) -> &str { c.name() }'
   - 'fn runs(c: &mut crate::ReadConnection) {}'
+  - 'pub use database_ci::queries::ci_runs;'
+  - 'fn day() { database_schema::sql_functions::utc_day(at); }'
   - 'doctest_macros::doctests! { sample: runs, }'
   - 'fn hash(text: &str) -> bool { nix_cache_core::is_store_hash(text) }'
   - 'macro_rules! id { ($s:ident) => { diesel::sql_types::$s }; }'

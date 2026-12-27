@@ -217,20 +217,40 @@ pub fn build_podman_run_args(
     Ok(args)
 }
 
+fn spawn_merged_logs(
+    binary: &std::path::Path,
+    args: &[&str],
+) -> std::io::Result<(tokio::process::Child, tokio::net::unix::pipe::Receiver)> {
+    let (reader, writer) = std::io::pipe()?;
+    let child = tokio::process::Command::new(binary)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(writer.try_clone()?)
+        .stdout(writer)
+        .kill_on_drop(true)
+        .spawn()?;
+    let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
+    Ok((child, reader))
+}
+
 #[derive(Clone, Debug)]
 pub struct PodmanRunner {
     config: PodmanRunnerConfig,
     submit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     log_cache: crate::log_cache::TerminalLogCache,
+    live_logs: crate::live_logs::LiveLogs,
 }
 
 impl PodmanRunner {
     pub fn new(config: PodmanRunnerConfig) -> Result<Self, crate::error::RunnerError> {
         config.validate()?;
+        let streams_max =
+            usize::try_from(config.budget.max_concurrent_jobs.get()).unwrap_or(usize::MAX);
         Ok(Self {
             config,
             submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             log_cache: crate::log_cache::TerminalLogCache::new(),
+            live_logs: crate::live_logs::LiveLogs::new(streams_max, MAX_LOGS_OUTPUT_BYTES),
         })
     }
 
@@ -300,16 +320,8 @@ impl PodmanRunner {
 
         let context = "read podman job logs";
         let io = |source| crate::error::RunnerError::Io { context, source };
-        let (reader, writer) = std::io::pipe().map_err(io)?;
-        let mut child = tokio::process::Command::new(&self.config.binary)
-            .args(["logs", handle.as_str()])
-            .stdin(std::process::Stdio::null())
-            .stderr(writer.try_clone().map_err(io)?)
-            .stdout(writer)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(io)?;
-        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).map_err(io)?;
+        let (mut child, reader) =
+            spawn_merged_logs(&self.config.binary, &["logs", handle.as_str()]).map_err(io)?;
         let cap = u64::try_from(MAX_LOGS_OUTPUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
         let read = async move {
             let mut output = Vec::new();
@@ -570,7 +582,11 @@ impl crate::spec::Runner for PodmanRunner {
             });
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_inspect_state(&stdout)
+        let state = parse_inspect_state(&stdout)?;
+        if state.is_terminal() {
+            self.live_logs.stop(handle);
+        }
+        Ok(state)
     }
 
     async fn cancel(
@@ -604,6 +620,7 @@ impl crate::spec::Runner for PodmanRunner {
                 message: format!("podman stop exited with {}: {stderr}", output.status),
             });
         }
+        self.live_logs.stop(handle);
         Ok(())
     }
 
@@ -617,9 +634,25 @@ impl crate::spec::Runner for PodmanRunner {
             return Ok(crate::spec::slice_log_buffer(&cached, offset, max_bytes, true));
         }
 
-        let state = self.poll(handle).await?;
+        let stream_ended = match self.live_logs.read(handle, offset, max_bytes) {
+            crate::live_logs::LiveRead::Chunk(chunk) => return Ok(chunk),
+            crate::live_logs::LiveRead::Ended => true,
+            crate::live_logs::LiveRead::NotFollowed => false,
+        };
+
+        let is_terminal = self.poll(handle).await?.is_terminal();
+        if !is_terminal && !stream_ended {
+            let args = ["logs", "--follow", handle.as_str()];
+            self.live_logs
+                .follow(handle, || spawn_merged_logs(&self.config.binary, &args))
+                .map_err(|source| crate::error::RunnerError::Io {
+                    context: "follow podman job logs",
+                    source,
+                })?;
+            return Ok(crate::spec::slice_log_buffer(&[], offset, max_bytes, false));
+        }
+
         let payload = bytes::Bytes::from(self.read_merged_logs(handle).await?);
-        let is_terminal = state.is_terminal();
         if is_terminal {
             self.log_cache.insert(handle.clone(), payload.clone());
         }

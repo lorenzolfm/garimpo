@@ -1,4 +1,5 @@
 pub mod suggest;
+pub(crate) mod wording;
 
 pub const BASELINE_DAYS_DEFAULT: u16 = 30;
 pub const BASELINE_DAYS_MAX: u16 = 365;
@@ -617,13 +618,12 @@ fn escape_markdown_link_label(label: &str) -> String {
 
 fn format_evidence_reference(link: &str, label: &str, details_base_url: Option<&str>) -> String {
     let resolved = if link.starts_with('/') {
-        let Some(base) = details_base_url.map(|raw| raw.trim_end_matches('/')) else {
+        let Some(console) =
+            details_base_url.and_then(|raw| sentinel::config::ConsoleUrl::parse(raw).ok())
+        else {
             return format!("- Reference: `{link}`");
         };
-        if !base.starts_with("https://") && !base.starts_with("http://") {
-            return format!("- Reference: `{link}`");
-        }
-        format!("{base}{link}")
+        console.join(link)
     } else {
         link.to_owned()
     };
@@ -647,6 +647,26 @@ pub(crate) fn public_action(insight: &database::queries::insights::Insight) -> &
     }
 }
 
+pub(crate) fn useful_options(
+    insight: &database::queries::insights::Insight,
+) -> Vec<(usize, &database::types::insights::InsightOption)> {
+    let chosen =
+        insight.chosen_option.as_ref().map(database::types::insights::InsightTitle::as_str);
+    let is_useful = |option: &database::types::insights::InsightOption| {
+        chosen == Some(option.title()) || !sentinel::solution::vague::says_nothing(option.title())
+    };
+    let options = insight.options.as_slice().iter().enumerate();
+    options.filter(|(_, option)| is_useful(option)).collect()
+}
+
+pub(crate) fn recommended_option(
+    insight: &database::queries::insights::Insight,
+) -> Option<(usize, &database::types::insights::InsightOption)> {
+    let useful = useful_options(insight);
+    let recommended = useful.iter().find(|(_, option)| option.recommended());
+    recommended.or_else(|| useful.first()).copied()
+}
+
 pub(crate) fn issue_labels(insight: &database::queries::insights::Insight) -> Vec<String> {
     vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())]
 }
@@ -664,6 +684,11 @@ pub(crate) fn audience(
 }
 
 #[must_use]
+pub fn shown_title(project: &database::types::ProjectSlug, stored: &str) -> String {
+    wording::shown_title(project.as_str(), stored)
+}
+
+#[must_use]
 pub fn render_handoff_issue(
     insight: &database::queries::insights::Insight,
     project_slug: &database::types::ProjectSlug,
@@ -673,7 +698,7 @@ pub fn render_handoff_issue(
     let fleet = is_about_the_fleet(insight);
     let action = public_action(insight);
     let scope = if fleet { "fleet".to_owned() } else { insight.target.scope().to_string() };
-    let title = insight.title.as_str().to_owned();
+    let title = wording::title(project_slug.as_str(), insight);
     assert_ne!(title, "");
     let mut lines: Vec<String> = Vec::new();
     lines.push("## Why".to_owned());
@@ -826,10 +851,9 @@ pub async fn handoff(
             if loaded.insight.is_copy() {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             }
-            let options = loaded.insight.options.as_slice();
-            let option_index =
-                option_index.filter(|idx| *idx > 0 || !is_written || !options.is_empty());
-            if option_index.is_some_and(|idx| idx >= options.len()) {
+            let has_offers = !useful_options(&loaded.insight).is_empty();
+            let option_index = option_index.filter(|idx| *idx > 0 || !is_written || has_offers);
+            if option_index.is_some_and(|idx| idx >= loaded.insight.options.as_slice().len()) {
                 return Ok(Err(HandoffInsightOutcome::InvalidOptionIndex));
             }
             let Some(until) =
@@ -837,18 +861,16 @@ pub async fn handoff(
             else {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             };
-            Ok(Ok((loaded, until)))
+            Ok(Ok((loaded, option_index, until)))
         })
         .await?;
-    let (loaded, until) = match reservation {
-        Ok(pair) => pair,
+    let (loaded, option_index, until) = match reservation {
+        Ok(reserved) => reserved,
         Err(outcome) => return Ok(outcome),
     };
-    let options = loaded.insight.options.as_slice();
     let chosen = option_index
-        .and_then(|idx| options.get(idx))
-        .or_else(|| options.iter().find(|opt| opt.recommended()))
-        .or_else(|| options.first());
+        .and_then(|idx| loaded.insight.options.as_slice().get(idx))
+        .or_else(|| recommended_option(&loaded.insight).map(|(_, option)| option));
 
     let (title, body, labels) = match written {
         Some(draft) => (draft.title.clone(), draft.body.clone(), issue_labels(&loaded.insight)),

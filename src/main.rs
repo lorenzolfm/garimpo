@@ -172,6 +172,8 @@ async fn serve(
         admin_error_floor,
         trusted_proxies,
         relying_party,
+        console_url,
+        console_probe,
         login,
         database_url,
         cipher,
@@ -184,20 +186,33 @@ async fn serve(
         telemetry,
         ca_cert_file,
     } = settings;
-    let notification_details_base_url =
-        github_app.as_ref().map(|app| app.details_base_url.to_string());
-    let notification_ca_cert_file = github_app.as_ref().and_then(|app| app.ca_cert_file.clone());
+    if console_probe == crate::environment::ConsoleProbe::Verify {
+        garimpo::console_probe::verify(&console_url, ca_cert_file.as_deref())
+            .await
+            .map_err(|error| format!("console probe failed: {error}"))?;
+    }
+    let notification_details_base_url = Some(console_url.to_string());
+    let notification_ca_cert_file = github_app
+        .as_ref()
+        .and_then(|app| app.ca_cert_file.clone())
+        .or_else(|| ca_cert_file.clone());
     let github_client = match github_app {
-        Some(app) => Some(std::sync::Arc::new(
-            garimpo::github::Client::new(
-                app.app_id,
-                app.private_key.into_exposed(),
-                app.api_base_url,
-                app.details_base_url,
-                app.ca_cert_file.as_deref(),
-            )
-            .map_err(|error| format!("github: {error}"))?,
-        )),
+        Some(app) => {
+            let github_details_base_url: garimpo::github::DetailsBaseUrl = console_url
+                .as_str()
+                .parse()
+                .map_err(|error| format!("GARIMPO_CONSOLE_URL={console_url}: {error}"))?;
+            Some(std::sync::Arc::new(
+                garimpo::github::Client::new(
+                    app.app_id,
+                    app.private_key.into_exposed(),
+                    app.api_base_url,
+                    github_details_base_url,
+                    app.ca_cert_file.as_deref(),
+                )
+                .map_err(|error| format!("github: {error}"))?,
+            ))
+        },
         None => None,
     };
     let notification_client = match garimpo::notifications::Client::from_system_roots(
@@ -212,7 +227,7 @@ async fn serve(
     };
     let configured_sentinel = match sentinel {
         Some(sentinel_settings) => Some(
-            crate::commands::build_configured_sentinel(&sentinel_settings)
+            crate::commands::build_configured_sentinel(&sentinel_settings, Some(&console_url))
                 .map_err(|error| format!("sentinel: {error}"))?,
         ),
         None => None,
@@ -260,6 +275,7 @@ async fn serve(
     let run_watch = watches.hub::<features::ci_watch::RunWatch>();
     let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
     let watches = watches.build();
+    let (job_logs, log_waker) = features::job_logs::new();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
@@ -312,9 +328,7 @@ async fn serve(
         .with_integrations(integration_source.clone())
         .with_inbox(features::inbox::detail::Surroundings {
             config: sentinel_config.clone(),
-            base_url: issue_opener
-                .as_ref()
-                .and_then(|opener| opener.details_base_url().map(str::to_owned)),
+            base_url: Some(console_url.as_str().to_owned()),
             can_file: issue_opener.is_some(),
         });
     let cache_cipher = std::sync::Arc::clone(&cipher);
@@ -384,6 +398,7 @@ async fn serve(
         commit,
         run_watch,
         job_logs_watch,
+        job_logs,
         clone_token_minter,
         accessible_repo_lister,
         repo_file_fetcher,
@@ -531,10 +546,12 @@ async fn serve(
             match queued {
                 Ok(enqueued) => {
                     if enqueued > 0 {
-                        tracing::info!(enqueued, "queued initial project config syncs");
+                        tracing::info!(enqueued, "queued project config syncs");
                     }
                 },
-                Err(error) => break 'ran failed(&format!("initial project config sync: {error}")),
+                Err(error) => {
+                    break 'ran failed(&format!("queueing project config syncs: {error}"));
+                },
             }
         }
         let bind_all = async {
@@ -652,6 +669,8 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
+        let log_waker_database = databases.public.pool();
+        tasks.spawn("log waker", |stop| log_waker.run(log_waker_database, stop));
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));

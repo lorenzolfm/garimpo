@@ -112,6 +112,7 @@ before(async () => {
   }));
   register(proto.LoopsService, (method, request) => {
     if (method === "CountActNow") return {};
+    if (method === "GetInboxSummary") return { pendingByKind: {} };
     calls.push({ method, request });
     if (method === "StartInboxItem") {
       return { outcome: { oneofKind: "queuedActionId", queuedActionId: 99n } };
@@ -299,18 +300,167 @@ describe("item page", () => {
   it("shows the text that Start files and says what Start does", async () => {
     const { body } = await visit(path);
     const card = cardOf(body);
-    assert.match(card, /<pre[^>]*>## Problem\n\nWay 0 &lt;b>here/);
+    assert.match(card, /<h4[^>]*>Problem<\/h4>\s*<p[^>]*>Way 0 &lt;b>here/);
     assert.match(card, /name="body"[^>]*value="## Problem\n\nWay 0 &lt;b>here&lt;\/b>"/);
     assert.match(card, new RegExp(`name="digest"[^>]*value="${digest}"`));
     assert.match(card, /Filed by garimpo\./);
-    assert.match(body, /Start opens an issue in acme\/ops with the text you see\./);
+    assert.match(body, /Start opens an issue in acme\/ops with the brief below\./);
     assert.match(body, /Nothing is sent before that\./);
     assert.equal(calls.length, 1);
   });
 
+  it("keeps the full brief folded, and renders its Markdown", async () => {
+    const [first, second] = [solution(0), solution(1)];
+    assert.ok(first.text);
+    first.text.body =
+      "## Evidence\n\n| What | Value |\n| --- | --- |\n| Disk | **91%** |\n\n```sh\ndf -h\n```";
+    item.solutions = [first, second];
+    const { body } = await visit(path);
+    const [card] = cardsOf(body);
+    const [brief = ""] = card.match(/<details[^]*?<\/details>/) ?? [];
+    assert.doesNotMatch(brief, /^<details[^>]*\sopen/);
+    assert.match(brief, /<summary[^]*?Show the full brief/);
+    assert.match(brief, /<th[^>]*>What<\/th>/);
+    assert.match(brief, /<strong[^>]*>91%<\/strong>/);
+    assert.match(brief, /<pre[^>]*><code>df -h<\/code><\/pre>/);
+    assert.doesNotMatch(brief, /## Evidence|\*\*91|```/);
+    for (const button of ["Edit the prompt of", "Copy the prompt of", "Start"]) {
+      assert.ok(card.replace(brief, "").includes(`aria-label="${button} solution A`), button);
+    }
+  });
+
+  it("answers what is wrong, why it matters and what to do, above the tabs", async () => {
+    Object.assign(item, {
+      whatIsWrong: "One payment in ten fails.",
+      whyItMatters: "People can't pay with `card`.",
+    });
+    const { body } = await visit(path);
+    const header = body.slice(body.indexOf("<h1"), body.indexOf('role="tablist"'));
+    const text = header.replaceAll(/<[^>]*>/g, " ").replaceAll(/\s+/g, " ");
+    assert.match(
+      text,
+      /What is wrong One payment in ten fails\. Metric Why it matters People can't pay with card/,
+    );
+    assert.match(text, /What to do Way 0 The pool runs out\. This gives it room\./);
+    assert.match(text, /What garimpo found The pool has 5 connections\. Metric Failed run/);
+    assert.equal(text.match(/One payment in ten fails/g)?.length, 1, "it isn't repeated");
+    assert.match(header, /<code[^>]*>card<\/code>/);
+    assert.match(header, /href="#solution-1"[^>]*>Way 0</);
+    assert.equal(header.match(/aria-label="Source: /g)?.length, 3);
+  });
+
+  it("leaves out the answers that an older server doesn't give", async () => {
+    const { body } = await visit(path);
+    assert.doesNotMatch(body, /What is wrong|Why it matters/);
+    assert.match(body, /What to do/);
+    assert.match(body, /What garimpo found[^]*One payment in ten fails/);
+  });
+
+  it("says that it recommends nothing, and still offers a way to start", async () => {
+    const start = { ...solution(0), title: "Find the cause", scope: undefined };
+    Object.assign(item, {
+      noRecommendation: "garimpo has no fix for this one. Look first at the pool's log.",
+      solutions: [start],
+      origin: proto.InboxOrigin.EVIDENCE,
+    });
+    const { body } = await visit(path);
+    const header = body.slice(body.indexOf("<h1"), body.indexOf('role="tablist"'));
+    assert.match(header, /What to do[^]*garimpo has no fix for this one\. Look first at the pool/);
+    assert.match(header, /href="#solution-1"[^>]*>See where to start</);
+    assert.doesNotMatch(body, /[Rr]ecommended solution|not rated/);
+    const card = cardOf(body);
+    assert.match(card, /Where to start/);
+    assert.match(card, /aria-label="Start solution A: Find the cause"/);
+    assert.match(card, /border-border-subtle/);
+    assert.doesNotMatch(card, /border-fg-primary/);
+    assert.match(body, /No model wrote this\. It is the evidence/);
+  });
+
+  it("recommends the runbook of an alert, and shows its steps once, in the solution", async () => {
+    const text = "Restart the pool.\nkubectl -n shop rollout restart deploy/pool\n";
+    item.sources.push(proto.InboxSource.create({ id: "runbook", label: "Runbook", text }));
+    const summary = "Restart the pool. kubectl -n shop rollout …";
+    const unrated = { impact: undefined, scope: undefined, risk: undefined };
+    const first = { ...solution(0), ...unrated, title: "Follow the runbook", summary };
+    Object.assign(item, {
+      solutions: [{ ...first, isRunbook: true }, solution(1)],
+      origin: proto.InboxOrigin.RUNBOOK,
+    });
+    const { body } = await visit(path);
+    const header = body.slice(body.indexOf("<h1"), body.indexOf('role="tablist"'));
+    assert.match(header, /href="#solution-1"[^>]*>Follow the runbook</);
+    assert.match(header, /Step 1 of 2: Restart the pool\./);
+    assert.doesNotMatch(header, /rollout …/);
+    assert.match(body, /No model wrote this\. These are the steps of the runbook/);
+    const [card, other] = cardsOf(body);
+    assert.match(card, /Recommended solution[^]*From the runbook/);
+    assert.match(card, /id="source-runbook"[^]*Restart the pool\./);
+    assert.match(card, /Copy the command: kubectl -n shop rollout restart deploy\/pool"/);
+    assert.match(card, /aria-label="Start solution A: Follow the runbook"/);
+    assert.match(card, /aria-label="Edit the prompt of solution A"/);
+    assert.match(card, /aria-label="Copy the prompt of solution A"/);
+    assert.doesNotMatch(card, /not rated|rollout …/);
+    assert.doesNotMatch(other, /From the runbook/);
+    assert.equal(body.match(/id="source-runbook"/g)?.length, 1);
+  });
+
+  it("links a runbook that is only an address", async () => {
+    const text = "https://wiki.example/runbooks/pool";
+    item.sources.push(proto.InboxSource.create({ id: "runbook", label: "Runbook", text }));
+    const { body } = await visit(path);
+    assert.match(body, /href="https:\/\/wiki\.example\/runbooks\/pool" rel="noopener noreferrer"/);
+    for (const [step, link] of [
+      [" <https://wiki.example/a?b=c> ", "https://wiki.example/a?b=c"],
+      ["http://wiki.example", "http://wiki.example"],
+      ["See https://wiki.example/a", null],
+      ["javascript:alert(1)", null],
+      ["https://", null],
+    ]) {
+      assert.equal(lib.stepLink(/** @type {string} */ (step)), link);
+    }
+  });
+
+  it("opens the header of a runbook with its first step", () => {
+    const opening = (/** @type {string} */ text) =>
+      lib.runbookOpening(
+        /** @type {any} */ ({
+          sources: [
+            { id: "facts", text: "No." },
+            { id: "runbook", text },
+          ],
+        }),
+      );
+    assert.equal(opening("Free the disk."), "Free the disk.");
+    assert.equal(opening("Free the disk.\nRun it again."), "Step 1 of 2: Free the disk.");
+    assert.equal(opening("kubectl get pods\nRead it."), "Step 1 of 2: `kubectl get pods`");
+    assert.equal(opening("<https://wiki.example/a>"), "Open https://wiki.example/a");
+    assert.equal(opening(""), null);
+  });
+
+  it("shows the runbook as numbered steps with a copy button for each command", async () => {
+    item.sources.push(
+      proto.InboxSource.create({
+        id: "runbook",
+        label: "Runbook",
+        text:
+          "kubectl -n shop describe pod api-0   # Events: which <mount>?\n" +
+          "Check the workers (`garimpo admin worker list`) and\ntheir labels.",
+      }),
+    );
+    const { body } = await visit(path);
+    const [runbook = ""] = body.match(/<section[^>]*id="source-runbook"[^]*?<\/section>/) ?? [];
+    assert.equal(runbook.match(/<li/g)?.length, 2);
+    assert.match(runbook, /Events: which &lt;mount>\?/);
+    assert.deepEqual(
+      [...runbook.matchAll(/aria-label="Copy the command: ([^"]*)"/g)].map(([, it]) => it),
+      ["kubectl -n shop describe pod api-0", "garimpo admin worker list"],
+    );
+    assert.doesNotMatch(body.replace(/<script[^]*$/, "").replace(runbook, ""), /their labels/);
+  });
+
   it("says who wrote it when no model did, and never shows an empty tab", async () => {
     Object.assign(item, {
-      origin: proto.InboxOrigin.RUNBOOK,
+      origin: proto.InboxOrigin.EVIDENCE,
       claims: [],
       sources: [],
       chart: undefined,
@@ -341,9 +491,9 @@ describe("item page", () => {
     item.start.ready.fixedText = "It stopped.";
     const { body } = await visit(path);
     const card = cardOf(body);
-    assert.match(card, /<pre[^>]*>It stopped\.<\/pre>/);
+    assert.match(card, /<p[^>]*>It stopped\.<\/p>/);
     assert.doesNotMatch(card, /Edit the prompt|name="body"/);
-    assert.match(body, /Start closes acme\/ops#42 with the text you see\./);
+    assert.match(body, /Start closes acme\/ops#42 with the brief below\./);
   });
 
   it("numbers the activity and names who acted", async () => {
@@ -366,13 +516,43 @@ describe("item page", () => {
     assert.match(body, /reported when > 2|reported when &gt; 2/);
   });
 
+  it("keeps the technical detail of a fact folded, and its age short", async () => {
+    const hours = { seconds: BigInt(Math.floor(Date.now() / 1000) - 6 * 3_600), nanos: 0 };
+    item.sources = [
+      proto.InboxSource.create({
+        id: "e1",
+        label: "Deploy time",
+        text: "11 minutes on `acme-shop`. The limit is 10.",
+        technicalDetail: 'max(deploy_seconds{project="acme-shop"}) / 60',
+        at: hours,
+      }),
+      proto.InboxSource.create({ id: "e2", label: "Raw", text: '{"value":11,"unit":"min"}' }),
+      proto.InboxSource.create({ id: "e3", label: "Long", text: "word ".repeat(200) }),
+    ];
+    const { body } = await visit(path);
+    /** @param {string} id */
+    const factOf = (id) => body.match(new RegExp(`<li[^>]*id="source-${id}"[^]*?</li>`))?.[0] ?? "";
+    const [line, detail] = factOf("e1").split("<details");
+    assert.match(line, /11 minutes on <code[^>]*>acme-shop<\/code>\. The limit is 10\./);
+    assert.match(line, /<time[^>]*title="[^"]* GMT-3">6 h ago<\/time>/);
+    assert.doesNotMatch(line, /deploy_seconds/);
+    assert.match(detail, /^[^>]*>\s*<summary[^>]*>Technical detail[^]*deploy_seconds\{project=/);
+    assert.doesNotMatch(detail, /^[^>]*\sopen/);
+    assert.doesNotMatch(factOf("e2").split("<details")[0], /\{/);
+    assert.match(factOf("e2"), /"value": 11,\n/);
+    const [short, whole] = factOf("e3").split("<details");
+    assert.ok((short.match(/word/g)?.length ?? 0) < 60);
+    assert.equal(whole.match(/word/g)?.length, 200);
+    assert.match(whole, /Show all of it/);
+  });
+
   it("fits a phone: each button is big enough and long text wraps", async () => {
     item.solutions = [0, 1, 2].map(solution);
     const { body } = await visit(path);
     for (const [button] of body.matchAll(/<button[^>]*aria-label="(?:Start|Edit)[^>]*>/g)) {
       assert.match(button, /min-h-11/);
     }
-    assert.match(body, /<pre[^>]*whitespace-pre-wrap[^>]*wrap-anywhere/s);
+    assert.match(body, /aria-label="Prompt of solution A"[^>]*wrap-anywhere/s);
     assert.match(body, /aria-label="Next item[^>]*min-h-11 min-w-11/);
   });
 
@@ -894,6 +1074,81 @@ describe("item helpers", () => {
   it("copies the title only when it is part of the issue", () => {
     assert.equal(lib.promptText("Title", "Body", true), "# Title\n\nBody");
     assert.equal(lib.promptText("Title", "Body", false), "Body");
+  });
+
+  it("splits a runbook into commands and steps", () => {
+    /** @type {[string, (string | [string, string | null])[]][]} */
+    const runbooks = [
+      [
+        "kubectl -n shop get pods -l app=api\nkubectl -n shop describe pod api-0   # quota?",
+        [
+          ["kubectl -n shop get pods -l app=api", null],
+          ["kubectl -n shop describe pod api-0", "quota?"],
+        ],
+      ],
+      [
+        "Raise the container's memory limit or find the leak:\ncompare its working set with it.",
+        ["Raise the container's memory limit or find the leak: compare its working set with it."],
+      ],
+      [
+        "Below 15% free on / the kubelet deletes images.\nFind what grew: `du -xhd1 /nix` on it.",
+        [
+          "Below 15% free on / the kubelet deletes images.",
+          "Find what grew: `du -xhd1 /nix` on it.",
+        ],
+      ],
+      [
+        "SELECT relname FROM pg_class\n  WHERE relkind = 'r' LIMIT 10;\nCheck the table that grew.",
+        [
+          ["SELECT relname FROM pg_class\n  WHERE relkind = 'r' LIMIT 10;", null],
+          "Check the table that grew.",
+        ],
+      ],
+      [
+        "argocd app diff shop; argocd app get shop   # which one differs\nA failed hook blocks it.",
+        [
+          ["argocd app diff shop; argocd app get shop", "which one differs"],
+          "A failed hook blocks it.",
+        ],
+      ],
+      [
+        "kubectl -n shop describe pod api-0, then the logs of its pods.",
+        [["kubectl -n shop describe pod api-0", "then the logs of its pods."]],
+      ],
+      [
+        "kubectl top pods -A --sort-by=memory | head\n/machines shows which workers are online.",
+        [
+          ["kubectl top pods -A --sort-by=memory | head", null],
+          "/machines shows which workers are online.",
+        ],
+      ],
+      [
+        "1. Open the run\n2. Read its log\n\n```sh\njournalctl -u api \\\n  --since today\n```",
+        ["Open the run", "Read its log", ["journalctl -u api \\\n  --since today", null]],
+      ],
+      ["- Save it\n\n```\n- name: api\n```", ["Save it", ["- name: api", null]]],
+      [
+        "SELECT the slow query first,\nthen read its plan",
+        [["SELECT the slow query first,", null], "then read its plan"],
+      ],
+      ["garimpo never retries it.", ["garimpo never retries it."]],
+      ["", []],
+    ];
+    for (const [text, expected] of runbooks) {
+      const steps = lib
+        .runbookSteps(text)
+        .map((step) => (step.kind === "text" ? step.text : [step.command, step.note]));
+      assert.deepEqual(steps, expected, text);
+    }
+  });
+
+  it("splits code from text only where it is closed", () => {
+    assert.deepEqual(lib.textParts("Run `df -h` now"), [
+      { isCode: false, text: "Run " },
+      { isCode: true, text: "df -h" },
+      { isCode: false, text: " now" },
+    ]);
+    assert.deepEqual(lib.textParts("a ` b"), [{ isCode: false, text: "a ` b" }]);
   });
 
   it("reads every answer to a start as a redirect or a visible problem", async () => {

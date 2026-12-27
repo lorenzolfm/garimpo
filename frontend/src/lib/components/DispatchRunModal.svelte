@@ -243,7 +243,7 @@
 {#snippet fieldLabel(text: string, required: boolean)}
   {text}
   {#if required}
-    <span aria-hidden="true" class="text-accent">*</span>
+    <span aria-hidden="true" class="text-fg-primary">*</span>
   {/if}
 {/snippet}
 
@@ -399,7 +399,7 @@
                 {/if}
               </span>
               <span class="text-[11px] text-fg-muted">
-                <span aria-hidden="true" class="text-accent">*</span> Required
+                <span aria-hidden="true" class="text-fg-primary">*</span> Required
               </span>
             </div>
             <fieldset

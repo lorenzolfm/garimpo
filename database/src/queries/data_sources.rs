@@ -281,7 +281,7 @@ pub async fn set_data_source_name_and_enabled(
             crate::schema::data_sources::name.eq(name),
             crate::schema::data_sources::enabled.eq(enabled),
             crate::schema::data_sources::updated_at.eq(
-                crate::queries::sql_functions::greatest_timestamptz(
+                database_schema::sql_functions::greatest_timestamptz(
                     crate::schema::data_sources::updated_at,
                     now,
                 ),
@@ -302,7 +302,7 @@ pub async fn set_data_source_token(
         .set((
             crate::schema::data_sources::token.eq(token),
             crate::schema::data_sources::updated_at.eq(
-                crate::queries::sql_functions::greatest_timestamptz(
+                database_schema::sql_functions::greatest_timestamptz(
                     crate::schema::data_sources::updated_at,
                     now,
                 ),
@@ -323,7 +323,7 @@ pub async fn record_check(
         .set((
             crate::schema::data_sources::last_check_outcome.eq(outcome),
             crate::schema::data_sources::last_checked_at.eq(
-                crate::queries::sql_functions::greatest_timestamptz(
+                database_schema::sql_functions::greatest_timestamptz(
                     crate::schema::data_sources::last_checked_at,
                     now,
                 ),
@@ -433,7 +433,7 @@ pub async fn save_feeds(
                 crate::schema::data_source_feeds::name.eq(&feed.name),
                 crate::schema::data_source_feeds::missing_since.eq(None::<time::OffsetDateTime>),
                 crate::schema::data_source_feeds::updated_at.eq(
-                    crate::queries::sql_functions::greatest_timestamptz(
+                    database_schema::sql_functions::greatest_timestamptz(
                         crate::schema::data_source_feeds::updated_at,
                         now.get(),
                     ),

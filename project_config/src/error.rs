@@ -80,7 +80,7 @@ pub enum ValidationError {
     InvalidTriggerCommentAllowedStep { path: String, value: String },
     DuplicateTriggerCommentAllowedStep { path: String, step: String },
     TriggerCommentAllowedStepsDisabled,
-    NoTargets,
+    NoTargetsOrSchedules,
     TooManyTargets { count: usize, max: usize },
     DuplicateTargetName { path: String, name: String },
     InvalidTargetName { path: String, value: String },
@@ -240,8 +240,9 @@ impl std::fmt::Display for ValidationError {
             Self::TriggerCommentAllowedStepsDisabled => formatter.write_str(
                 "triggers.comments.allowed_steps cannot be set when allow_steps is false",
             ),
-            Self::NoTargets => formatter.write_str(
-                "config must declare at least one fuzz_targets or mutation_targets entry",
+            Self::NoTargetsOrSchedules => formatter.write_str(
+                "config must declare at least one fuzz_targets, mutation_targets or \
+                 triggers.schedules entry",
             ),
             Self::TooManyTargets { count, max } => {
                 write!(formatter, "config declares {count} targets, exceeding maximum {max}")

@@ -278,17 +278,22 @@ pub async fn get_by_slug(
         .await
 }
 
+fn unsynced_or_refused() -> diesel::dsl::Or<
+    diesel::dsl::IsNull<crate::schema::projects::synced_config_toml>,
+    diesel::dsl::IsNotNull<crate::schema::projects::config_sync_error>,
+> {
+    crate::schema::projects::synced_config_toml
+        .is_null()
+        .or(crate::schema::projects::config_sync_error.is_not_null())
+}
+
 pub async fn needs_config_sync(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<bool, crate::Error> {
     let found: Option<crate::types::ProjectId> = crate::schema::projects::table
         .filter(crate::schema::projects::id.eq(project_id))
-        .filter(
-            crate::schema::projects::synced_config_toml
-                .is_null()
-                .or(crate::schema::projects::config_sync_error.is_not_null()),
-        )
+        .filter(unsynced_or_refused())
         .select(crate::schema::projects::id)
         .load_at_most_one(connection)
         .await?;
@@ -301,7 +306,7 @@ pub async fn list_projects_needing_config_sync(
     crate::schema::projects::table
         .filter(crate::schema::projects::enabled.eq(true))
         .filter(crate::schema::projects::installation_id.is_not_null())
-        .filter(crate::schema::projects::synced_config_toml.is_null())
+        .filter(unsynced_or_refused())
         .select(crate::schema::projects::id)
         .order(crate::schema::projects::id.asc())
         .load_page(connection, CONFIG_SYNC_SCAN_MAX)

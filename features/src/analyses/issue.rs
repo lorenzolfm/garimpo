@@ -129,14 +129,15 @@ pub fn footer(
     base_url: Option<&str>,
 ) -> String {
     let (id, project) = (*insight, project.as_str());
-    let origin = base_url.map_or_else(
-        || format!("Filed by a person from garimpo insight `{id}`."),
-        |base| {
-            format!(
-                "Filed by a person from \
-                 [a garimpo insight]({base}/projects/{project}/observability/insights/{id})."
-            )
-        },
-    );
+    let origin =
+        base_url.and_then(|raw| sentinel::config::ConsoleUrl::parse(raw).ok()).map_or_else(
+            || format!("Filed by a person from garimpo insight `{id}`."),
+            |console| {
+                format!(
+                    "Filed by a person from [a garimpo insight]({}).",
+                    console.insight(project, id)
+                )
+            },
+        );
     format!("---\n\n{origin}\n\n<!-- garimpo-insight: {id} -->")
 }

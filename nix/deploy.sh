@@ -128,6 +128,9 @@ deploy() {
   for name in "${moves[@]}"; do
     pins+=(--pin "${manifests[$name]}=$registry/$name@${digests[$name]}")
   done
+  if [[ " ${moves[*]} " == *" garimpo-worker "* ]] && [ -n "${GARIMPO_REPLACES_WORKER:-}" ]; then
+    touch "$GARIMPO_REPLACES_WORKER"
+  fi
   echo "moving ${moves[*]} to $sha. The merge restarts garimpo and may stop this step:" \
     "homelab's pins then say whether it deployed, and a rerun is safe."
   (

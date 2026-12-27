@@ -3,6 +3,7 @@ pub const AT_START: &str = "At the start";
 pub const BEFORE_DEPLOY: &str = "Just before the deploy";
 
 pub(crate) struct Checked {
+    kind: database::queries::inbox::Kind,
     watches: Vec<database::queries::fixes::Watch>,
     archives: Vec<database::queries::inbox::Done>,
 }
@@ -13,12 +14,18 @@ impl Checked {
         kind: database::queries::inbox::Kind,
     ) -> Result<Self, database::Error> {
         let watches = database::queries::fixes::latest(connection, kind).await?;
+        assert!(watches.iter().all(|watch| watch.item.kind() == kind));
         let archives = if watches.is_empty() {
             Vec::new()
         } else {
             database::queries::inbox::archives(connection, kind).await?
         };
-        Ok(Self { watches, archives })
+        assert!(archives.iter().all(|done| done.item.kind() == kind));
+        Ok(Self { kind, watches, archives })
+    }
+
+    pub(crate) const fn kind(&self) -> database::queries::inbox::Kind {
+        self.kind
     }
 
     fn watch_of(
@@ -26,6 +33,10 @@ impl Checked {
         id: &database::queries::inbox::Item,
     ) -> Option<&database::queries::fixes::Watch> {
         self.watches.iter().find(|watch| watch.item == *id)
+    }
+
+    fn archived_at(&self, id: &database::queries::inbox::Item) -> Option<time::OffsetDateTime> {
+        self.archives.iter().find(|done| done.item == *id).map(|archived| archived.at)
     }
 
     pub(crate) fn pull_request(
@@ -42,9 +53,7 @@ impl Checked {
         changed_at: time::OffsetDateTime,
     ) {
         let Some(watch) = self.watch_of(id) else { return };
-        let archived_at =
-            self.archives.iter().find(|done| done.item == *id).map(|archived| archived.at);
-        overlay(item, watch, archived_at, changed_at);
+        overlay(item, watch, self.archived_at(id), changed_at);
     }
 
     pub(crate) fn failed_fix(
@@ -58,6 +67,28 @@ impl Checked {
         let (verdict, at) = settled(judged);
         let is_archived = self.archives.iter().any(|done| done.item == *id && done.at > at);
         if is_archived { None } else { failed(verdict) }
+    }
+
+    pub(crate) fn active_items(&self) -> impl Iterator<Item = &database::queries::inbox::Item> {
+        self.watches.iter().filter_map(|watch| {
+            let can_enter_active = match &watch.phase {
+                database::queries::fixes::Phase::Waiting { .. }
+                | database::queries::fixes::Phase::Watching(_) => true,
+                database::queries::fixes::Phase::Judged { judged, .. } => {
+                    let (verdict, at) = settled(judged);
+                    let is_archived =
+                        self.archived_at(&watch.item).is_some_and(|archived| archived > at);
+                    let needs_attention = match verdict {
+                        database::types::fixes::FixVerdict::NotFixed
+                        | database::types::fixes::FixVerdict::Worse
+                        | database::types::fixes::FixVerdict::CantTell => true,
+                        database::types::fixes::FixVerdict::Fixed => false,
+                    };
+                    !is_archived && needs_attention
+                },
+            };
+            can_enter_active.then_some(&watch.item)
+        })
     }
 }
 
@@ -293,7 +324,11 @@ pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -
         .iter()
         .filter(|tried| tried.has_failed())
         .map(|tried| {
-            let title = tried.solution.as_deref().unwrap_or("An earlier fix");
+            let title = tried
+                .solution
+                .as_deref()
+                .filter(|_| audience.explained())
+                .unwrap_or("An earlier fix");
             let verdict = tried.verdict.label();
             if is_private {
                 format!("- {title}: {verdict}. {}", tried.reason)

@@ -150,7 +150,11 @@ pub fn parse(input: &str) -> Result<crate::schema::ProjectConfig, crate::error::
     let result = crate::validate::validate(raw);
     match &result {
         Ok(config) => {
-            assert!(!config.fuzz_targets().is_empty() || !config.mutation_targets().is_empty());
+            assert!(
+                !config.fuzz_targets().is_empty()
+                    || !config.mutation_targets().is_empty()
+                    || !config.triggers().schedules().is_empty()
+            );
         },
         Err(errors) => {
             assert_ne!(errors.len(), 0);

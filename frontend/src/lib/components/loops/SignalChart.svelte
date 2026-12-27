@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { DataTable } from "$lib/components/ui";
   import { chartOf, formatPoint, type ChartPointView } from "$lib/loops";
@@ -38,7 +39,7 @@
   <figure class="space-y-2">
     <figcaption class="flex flex-wrap items-baseline gap-x-2 text-xs text-fg-secondary">
       <span class="text-sm font-semibold text-fg-primary">{formatPoint(marked.value)}</span>
-      <Timestamp iso={marked.at} />
+      <RelativeTime iso={marked.at} />
       {#if shown === null}<span>(latest)</span>{/if}
       {#if line}
         <span class="inline-flex items-center gap-1.5">

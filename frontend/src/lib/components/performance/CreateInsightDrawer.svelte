@@ -321,8 +321,8 @@
             showAdvanced = !showAdvanced;
           }}
           class="flex w-full items-center justify-between gap-2 rounded-control border
-                 border-border-default bg-surface-elevated px-3 py-2.5 text-left text-xs
-                 text-fg-secondary transition-colors hover:border-border-strong
+                 border-border-control bg-surface-elevated px-3 py-2.5 text-left text-xs
+                 text-fg-secondary transition-colors hover:border-fg-secondary
                  hover:text-fg-primary"
         >
           <span>

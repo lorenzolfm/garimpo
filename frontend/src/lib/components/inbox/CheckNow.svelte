@@ -60,8 +60,8 @@
   <p>
     <a
       href={CHECKS_HREF}
-      class="inline-flex min-h-11 items-center text-accent underline underline-offset-2
-             hover:text-accent-hover sm:min-h-0"
+      class="inline-flex min-h-11 items-center text-fg-primary underline underline-offset-2
+             hover:decoration-2 sm:min-h-0"
     >
       Checks and learning
     </a>

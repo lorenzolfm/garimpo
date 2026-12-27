@@ -5,9 +5,11 @@ import test, { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
 import { createServer } from "vite";
 import {
+  editorSubmitLabel,
   formatSubscribedEvents,
   parseChannelKind,
   parseTriggerEvents,
+  shouldDismissNotificationPanelOnKeydown,
   validateChannelName,
   validateOptionalBranchPattern,
   validateOptionalSigningSecret,
@@ -101,6 +103,92 @@ test("parseChannelKind, parseTriggerEvents, and formatSubscribedEvents", () => {
       updatedAt: "2026-12-18T00:00:00Z",
     }),
     ["Run failed", "Fuzz crash"],
+  );
+});
+
+test("shouldDismissNotificationPanelOnKeydown respects modal, pending, and modifier guards", () => {
+  const plainEscape = {
+    key: "Escape",
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    isComposing: false,
+    defaultPrevented: false,
+  };
+  const openIdleContext = {
+    panelOpen: true,
+    hasPendingAction: false,
+    hasExternalOpenDialog: false,
+  };
+
+  assert.equal(shouldDismissNotificationPanelOnKeydown(plainEscape, openIdleContext), true);
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(plainEscape, { ...openIdleContext, panelOpen: false }),
+    false,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(plainEscape, {
+      ...openIdleContext,
+      hasPendingAction: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(plainEscape, {
+      ...openIdleContext,
+      hasExternalOpenDialog: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown({ ...plainEscape, key: "Enter" }, openIdleContext),
+    false,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown({ ...plainEscape, isComposing: true }, openIdleContext),
+    false,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(
+      { ...plainEscape, defaultPrevented: true },
+      openIdleContext,
+    ),
+    false,
+  );
+  for (const modifier of /** @type {const} */ (["altKey", "ctrlKey", "metaKey", "shiftKey"])) {
+    assert.equal(
+      shouldDismissNotificationPanelOnKeydown(
+        { ...plainEscape, [modifier]: true },
+        openIdleContext,
+      ),
+      false,
+    );
+  }
+  assert.throws(
+    () =>
+      shouldDismissNotificationPanelOnKeydown(
+        /** @type {any} */ ({ ...plainEscape, key: null }),
+        openIdleContext,
+      ),
+    /Invariant violation/,
+  );
+});
+
+test("editorSubmitLabel maps editor mode and typed pending action exhaustively", () => {
+  assert.equal(editorSubmitLabel("create", null), "Create channel");
+  assert.equal(editorSubmitLabel("create", { kind: "create" }), "Creating...");
+  assert.equal(editorSubmitLabel("create", { kind: "test", channelId: "21" }), "Create channel");
+  assert.equal(editorSubmitLabel("edit", null), "Save changes");
+  assert.equal(editorSubmitLabel("edit", { kind: "edit" }), "Saving...");
+  assert.equal(editorSubmitLabel("edit", { kind: "delete", channelId: "21" }), "Save changes");
+  assert.throws(
+    () => editorSubmitLabel(/** @type {any} */ ("closed"), null),
+    /Invariant violation/,
+  );
+  assert.throws(
+    () => editorSubmitLabel("edit", /** @type {any} */ ({ kind: "update" })),
+    /Invariant violation/,
   );
 });
 
@@ -358,6 +446,13 @@ describe("/projects/[slug]/notifications route", () => {
           '[^>]*aria-label="Delete channel ops-pager"',
       ),
     );
+
+    assert.equal(html.includes('role="status"'), false);
+    const errorParagraph = html.match(/<p[^>]*>\s*bad gateway\s*<\/p>/)?.[0] ?? "";
+    assert.match(errorParagraph, /\bwhitespace-normal\b/);
+    assert.match(errorParagraph, /\bbreak-words\b/);
+    assert.equal(/\btruncate\b/.test(errorParagraph), false);
+    assert.equal(/\btitle=/.test(errorParagraph), false);
   });
 
   it("renders empty-state Add channel button when no channels exist", async () => {
@@ -397,6 +492,101 @@ describe("/projects/[slug]/notifications route", () => {
     assert.match(html, /Branch pattern must start with refs\/heads\/ or refs\/tags\//);
     assert.match(html, /<input[^>]*id="notify-name"[^>]*value="draft-alerts"/);
     assert.equal(html.includes(botToken), false);
+
+    assert.match(html, /<fieldset[^>]*>\s*<legend[^>]*>\s*Event subscriptions\s*<\/legend>/);
+    assert.match(
+      html,
+      new RegExp(
+        '<fieldset[^>]*aria-describedby="notify-trigger-events-hint"[^>]*>' +
+          "\\s*<legend[^>]*>\\s*Trigger filter \\(optional\\)\\s*</legend>",
+      ),
+    );
+    assert.match(html, /<p[^>]*id="notify-trigger-events-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-telegram-token"[^>]*aria-describedby="notify-telegram-token-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-telegram-token-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-telegram-chat-id"[^>]*aria-describedby="notify-telegram-chat-id-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-telegram-chat-id-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-branch-pattern"[^>]*aria-describedby="notify-branch-pattern-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-branch-pattern-hint"[^>]*>/);
+  });
+
+  it("links webhook editor field hints with aria-describedby on rejected draft", async () => {
+    const response = await fetch(`${origin}/projects/${slug}/notifications?/create`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+      body: new URLSearchParams({
+        projectId: "7",
+        kind: "webhook",
+        name: "draft-webhook",
+        webhookUrl: "https://hooks.example.com/ci",
+        branchPattern: "main",
+        notifyOnFailure: "on",
+      }),
+    });
+    assert.equal(response.status, 400);
+    const html = await response.text();
+
+    assert.match(
+      html,
+      /<input[^>]*id="notify-webhook-url"[^>]*aria-describedby="notify-webhook-url-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-webhook-url-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-signing-secret"[^>]*aria-describedby="notify-signing-secret-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-signing-secret-hint"[^>]*>/);
+  });
+
+  it("links edit editor fieldsets and field hints on rejected update draft", async () => {
+    const response = await fetch(`${origin}/projects/${slug}/notifications?/update`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+      body: new URLSearchParams({
+        projectId: "7",
+        channelId: "22",
+        kind: "webhook",
+        name: "ops-pager",
+        branchPattern: "main",
+        notifyOnFailure: "on",
+      }),
+    });
+    assert.equal(response.status, 400);
+    const html = await response.text();
+
+    assert.match(html, /Edit channel ops-pager/);
+    assert.match(html, /<fieldset[^>]*>\s*<legend[^>]*>\s*Event subscriptions\s*<\/legend>/);
+    assert.match(
+      html,
+      new RegExp(
+        '<fieldset[^>]*aria-describedby="notify-trigger-events-hint"[^>]*>' +
+          "\\s*<legend[^>]*>\\s*Trigger filter \\(optional\\)\\s*</legend>",
+      ),
+    );
+    assert.match(
+      html,
+      /<input[^>]*id="notify-webhook-url"[^>]*aria-describedby="notify-webhook-url-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-webhook-url-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-signing-secret"[^>]*aria-describedby="notify-signing-secret-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-signing-secret-hint"[^>]*>/);
+    assert.match(
+      html,
+      /<input[^>]*id="notify-branch-pattern"[^>]*aria-describedby="notify-branch-pattern-hint"/,
+    );
+    assert.match(html, /<p[^>]*id="notify-branch-pattern-hint"[^>]*>/);
   });
 
   it("does not offer the empty state when channels fail to load", async () => {

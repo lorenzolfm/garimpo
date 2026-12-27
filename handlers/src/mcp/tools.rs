@@ -1146,6 +1146,12 @@ pub(crate) struct McpWorkerBudgetLimitOutput {
     pub(crate) memory_mib: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpNixDaemonMemoryOutput {
+    pub(crate) limit_mib: u32,
+    pub(crate) room_mib: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
@@ -1163,6 +1169,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) supports_budget_leasing: bool,
     pub(crate) owner_budget: Option<String>,
     pub(crate) budget_limit: Option<McpWorkerBudgetLimitOutput>,
+    pub(crate) nix_daemon_memory: Option<McpNixDaemonMemoryOutput>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -1668,7 +1675,7 @@ fn map_slot_view(view: &features::schedules::SlotView) -> McpSlotOutput {
         view.project_public_id,
         &view.project_slug,
         view.schedule_public_id,
-        view.run_public_id,
+        view.run.as_ref().map(|run| run.public_id),
     )
 }
 
@@ -2457,6 +2464,13 @@ async fn execute_json(
                                 memory_mib: limit.memory_mib_u32(),
                             }
                         });
+                    let nix_daemon_memory =
+                        item.worker.nix_daemon_memory().map_err(ToolCallError::Database)?.map(
+                            |daemon| McpNixDaemonMemoryOutput {
+                                limit_mib: daemon.limit_mib(),
+                                room_mib: daemon.room_mib(),
+                            },
+                        );
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2472,6 +2486,7 @@ async fn execute_json(
                             .owner_budget
                             .map(|applies| applies.as_str().to_owned()),
                         budget_limit,
+                        nix_daemon_memory,
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker
@@ -2793,6 +2808,10 @@ async fn execute_json(
                                         row.github_repo.as_str()
                                     )
                                 });
+                                let title = features::insights::shown_title(
+                                    &row.project_slug,
+                                    row.title.as_str(),
+                                );
                                 McpInsightOutput {
                                     id: *row.id,
                                     public_id: row.public_id.to_string(),
@@ -2805,7 +2824,7 @@ async fn execute_json(
                                     scope_value: row
                                         .scope_value
                                         .map(database::types::NonEmptyText::into_string),
-                                    title: row.title.as_str().to_owned(),
+                                    title,
                                     action: row.action.as_str().to_owned(),
                                     status: row.state.as_str().to_owned(),
                                     baseline_value: row.baseline_value,

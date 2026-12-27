@@ -1,4 +1,5 @@
 mod learning;
+mod restarts;
 mod stopped;
 
 use tokio::io::AsyncReadExt as _;
@@ -34,6 +35,7 @@ struct MockGithubIssue {
 struct MockState {
     alerts_json: String,
     mimir_json: String,
+    mimir_answers: Vec<(&'static str, String)>,
     loki_json: String,
     tempo_json: String,
     issues: Vec<MockGithubIssue>,
@@ -65,6 +67,7 @@ impl MockServers {
             alerts_json: initial_alerts,
             mimir_json: r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
                 .to_owned(),
+            mimir_answers: Vec::new(),
             loki_json: NO_LOG_LINES.to_owned(),
             tempo_json: r#"{"traces":[]}"#.to_owned(),
             issues: Vec::new(),
@@ -92,7 +95,10 @@ impl MockServers {
                     {
                         (200_u16, state.lock().unwrap().alerts_json.clone())
                     } else if req.target.contains("/api/datasources/proxy/uid/mimir/api/v1/query") {
-                        (200_u16, state.lock().unwrap().mimir_json.clone())
+                        let state = state.lock().unwrap();
+                        let asked = |(part, _): &&(&str, String)| req.target.contains(part);
+                        let answer = state.mimir_answers.iter().find(asked);
+                        (200_u16, answer.map_or(&state.mimir_json, |(_, json)| json).clone())
                     } else if req.target.contains("/uid/loki/loki/api/v1/query?") {
                         if req.target.contains("offset") {
                             (200_u16, NO_LOG_LINES.to_owned())
@@ -148,6 +154,10 @@ impl MockServers {
 
     fn set_mimir(&self, mimir_json: String) {
         self.state.lock().unwrap().mimir_json = mimir_json;
+    }
+
+    fn set_mimir_answers(&self, answers: Vec<(&'static str, String)>) {
+        self.state.lock().unwrap().mimir_answers = answers;
     }
 
     fn set_loki(&self, loki_json: String) {
@@ -393,6 +403,7 @@ impl SentinelHarness {
             commit: features::admin_logs::RunningCommit::NONE,
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
+            job_logs: features::job_logs::new().0,
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,
@@ -576,7 +587,7 @@ impl SentinelHarness {
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
         let trigger = features::sentinel::Trigger::Schedule;
         let sweep = self.runtime.run_sweep(&self.pool, trigger);
-        Box::pin(database::within(database::Budget::of(7), sweep)).await
+        Box::pin(database::within(database::Budget::of(8), sweep)).await
     }
 
     pub(super) async fn sql(&self) -> tokio_postgres::Client {
@@ -747,7 +758,7 @@ min_active_minutes = 0
     assert_eq!(suggestion.issue_number, None);
     assert!(suggestion.title.unwrap().contains("db"), "{}", suggestion.body);
     assert!(suggestion.labels.contains(&"sentinel".to_owned()));
-    for section in ["What happened", "Evidence", "Likely cause", "Suggested fix"] {
+    for section in ["What happened", "Why it matters", "Likely cause", "What to do", "Evidence"] {
         assert!(suggestion.body.contains(section), "{}", suggestion.body);
     }
     let suggested = harness
@@ -1187,7 +1198,7 @@ min_active_minutes = 0
     );
     let findings = harness.client.list_findings(list.clone()).await.unwrap().into_inner().findings;
     assert_eq!(findings.len(), 2);
-    let fp = &findings.iter().find(|row| row.title == "DiskFull").unwrap().fingerprint;
+    let fp = &findings.iter().find(|row| row.title.contains("disk")).unwrap().fingerprint;
     harness.press(fp, crate::proto::SentinelActionKind::Open).await;
     let opened = harness.wait_for_state(fp, crate::proto::SentinelFindingState::Open).await;
     assert_eq!(opened.sightings.len(), 1);
@@ -1241,7 +1252,7 @@ min_active_minutes = 0
         .into_inner()
         .findings
         .into_iter()
-        .find(|row| row.title == "Noise")
+        .find(|row| row.title.contains("oise"))
         .unwrap();
     assert_eq!(noise.absent_sweeps, 0);
     assert_eq!(noise.state, i32::from(crate::proto::SentinelFindingState::Held));
@@ -1474,7 +1485,7 @@ min_active_minutes = 0
     send_alert(&harness.router, &alerts[1]).await;
     wait_for_webhook_sql(
         &db,
-        "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'Second'
+        "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'db: Second'
          AND hold_reason = 'today''s suggestions are used up')",
     )
     .await;

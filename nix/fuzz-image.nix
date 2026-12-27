@@ -3,6 +3,7 @@
   craneLib,
   version,
   src,
+  onlyFuzz,
   garimpoToml,
   revision,
   homepage,
@@ -52,6 +53,7 @@ let
     assert lib.assertMsg (declaredTargets != [ ]) "garimpo.toml: fuzz_targets must not be empty";
     craneLib.mkCargoDerivation (
       fuzzCommon
+      // onlyFuzz
       // {
         cargoArtifacts = fuzzDeps;
         doInstallCargoArtifacts = false;

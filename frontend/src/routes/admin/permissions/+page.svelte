@@ -376,6 +376,7 @@
         columns={permissionColumns}
         header={grantsHeader}
         class="lg:col-span-8"
+        stickyLastColumn
       >
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
           <tr class="transition-colors hover:bg-surface-subtle">
@@ -515,7 +516,7 @@
           label="Expiry"
           options={EXPIRY_OPTIONS}
           bind:value={expiryPreset}
-          tone="accent"
+          tone="strong"
           onchange={() => {
             nowTick = Date.now();
           }}

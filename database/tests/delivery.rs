@@ -424,6 +424,7 @@ async fn a_heartbeat_dates_the_build_from_when_the_worker_first_reported_it() ->
                     None,
                     None,
                     database::queries::ci_workers::WorkerBudgetReport::Unsupported,
+                    database::queries::ci_workers::NixDaemonMemoryReport::Unlimited,
                     build.as_ref(),
                 )
                 .await

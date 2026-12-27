@@ -42,7 +42,7 @@ fn the_garimpo_example_scopes_probes_to_garimpo_and_templates_only() {
     assert_eq!(alert.matchers()[0].1, "garimpo");
     assert_eq!(config.log_probes().len(), 1);
     assert_eq!(config.log_probes()[0].name().as_str(), "garimpo-error-logs");
-    assert_eq!(config.metric_probes().len(), 7);
+    assert_eq!(config.metric_probes().len(), 8);
 
     let find = |name: &str| {
         config.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap()
@@ -73,14 +73,14 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
     assert_eq!(config.policy().default_repo().to_string(), "lorenzolfm/homelab");
     assert_eq!(config.policy().default_evidence(), sentinel::config::EvidencePolicy::Templates);
     assert_eq!(
-        config.policy().garimpo_url().map(sentinel::config::GarimpoUrl::as_str),
-        Some("https://garimpo.lorenzo.sh")
+        config.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
+        Some("https://garimpo.tail174781.ts.net")
     );
     assert_eq!(config.policy().limits().per_hour, 5);
     assert_eq!(config.policy().limits().per_day, 20);
     assert_eq!(config.policy().max_model_calls_per_day(), 20);
     assert_eq!(config.routes().len(), 7);
-    assert_eq!(config.metric_probes().len(), 30);
+    assert_eq!(config.metric_probes().len(), 31);
     assert_eq!(config.log_probes().len(), 1);
     assert_eq!(config.alert_probes().len(), 1);
     assert_eq!(config.mutes().len(), 2);
@@ -110,6 +110,7 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
         "garimpo-jobs-stuck-queued",
         "garimpo-no-online-workers",
         "garimpo-job-failures",
+        "garimpo-out-of-memory",
     ] {
         let garimpo_probe =
             garimpo.metric_probes().iter().find(|probe| probe.name().as_str() == name).unwrap();
@@ -503,7 +504,7 @@ fn a_file_of_exactly_the_byte_cap_is_parsed() {
 #[test]
 fn the_homelab_example_exposes_every_parsed_field() {
     let config = sentinel::config::parse(HOMELAB).unwrap();
-    assert_eq!(config.probe_count(), 32);
+    assert_eq!(config.probe_count(), 33);
     let route = &config.routes()[0];
     let subjects: Vec<&str> =
         route.subjects().iter().map(sentinel::config::SubjectPattern::as_str).collect();
@@ -976,7 +977,7 @@ reason = "   "
 }
 
 #[test]
-fn garimpo_url_and_daily_model_call_cap_validate_bounds_and_defaults() {
+fn console_url_and_daily_model_call_cap_validate_bounds_and_defaults() {
     let minimal = r#"
 [sentinel]
 default_repo = "a/b"
@@ -985,14 +986,14 @@ default_repo = "a/b"
 name = "alerts"
 "#;
     let parsed = sentinel::config::parse(minimal).unwrap();
-    assert_eq!(parsed.policy().garimpo_url(), None);
+    assert_eq!(parsed.policy().console_url(), None);
     assert_eq!(parsed.policy().max_model_calls_per_day(), 20);
 
     let full = format!(
         r#"
 [sentinel]
 default_repo = "a/b"
-garimpo_url = "https://garimpo.lorenzo.sh/"
+console_url = "https://garimpo.lorenzo.sh/"
 max_model_calls_per_day = {}
 
 [[alert_probe]]
@@ -1002,11 +1003,11 @@ name = "alerts"
     );
     let parsed = sentinel::config::parse(&full).unwrap();
     assert_eq!(
-        parsed.policy().garimpo_url().map(sentinel::config::GarimpoUrl::as_str),
+        parsed.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
         Some("https://garimpo.lorenzo.sh")
     );
     assert_eq!(
-        parsed.policy().garimpo_url().map(sentinel::config::GarimpoUrl::authority),
+        parsed.policy().console_url().map(sentinel::config::ConsoleUrl::authority),
         Some("garimpo.lorenzo.sh")
     );
     assert_eq!(
@@ -1040,20 +1041,69 @@ name = "alerts"
     let bad_url = r#"
 [sentinel]
 default_repo = "a/b"
-garimpo_url = "https://garimpo.lorenzo.sh?x=1"
+console_url = "https://garimpo.lorenzo.sh?x=1"
 
 [[alert_probe]]
 name = "alerts"
 "#;
-    assert!(rejects_only(bad_url, "sentinel.garimpo_url"));
+    assert!(rejects_only(bad_url, "sentinel.console_url"));
 
     let port_only_url = r#"
 [sentinel]
 default_repo = "a/b"
-garimpo_url = "https://:443"
+console_url = "https://:443"
 
 [[alert_probe]]
 name = "alerts"
 "#;
-    assert!(rejects_only(port_only_url, "sentinel.garimpo_url"));
+    assert!(rejects_only(port_only_url, "sentinel.console_url"));
+
+    let legacy_key = r#"
+[sentinel]
+default_repo = "a/b"
+garimpo_url = "https://garimpo.tail174781.ts.net/"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    let parsed_legacy = sentinel::config::parse(legacy_key).unwrap();
+    assert_eq!(
+        parsed_legacy.policy().console_url().map(sentinel::config::ConsoleUrl::as_str),
+        Some("https://garimpo.tail174781.ts.net")
+    );
+
+    let duplicate_keys = r#"
+[sentinel]
+default_repo = "a/b"
+console_url = "https://a.example"
+garimpo_url = "https://b.example"
+
+[[alert_probe]]
+name = "alerts"
+"#;
+    assert!(sentinel::config::parse(duplicate_keys).is_err());
+}
+
+#[test]
+fn a_shared_service_names_where_it_runs_and_who_uses_it() {
+    let service = |fields: &str| format!("{MINIMAL}\n[[shared_service]]\n{fields}\n");
+    let good = "name = \"Postgres\"\nnamespace = \"data\"\nworkload = \"postgres-1\"\n\
+                used_by = [\"shop\", \"blog-*\"]";
+    let config = sentinel::config::parse(&service(good)).unwrap();
+    let [postgres] = config.shared_services() else { panic!("one shared service") };
+    let place = [postgres.name(), postgres.namespace(), postgres.workload()];
+    assert_eq!(place, ["Postgres", "data", "postgres-1"]);
+    let used = ["shop", "blog-web", "wiki"].map(|app| postgres.is_used_by(app));
+    assert_eq!(used, [true, true, false]);
+    for (from, to, path) in [
+        ("\"Postgres\"", "\" \"", "shared_service[0].name"),
+        ("\"data\"", "\"data\\\"}\"", "shared_service[0].namespace"),
+        ("\"postgres-1\"", "\"\"", "shared_service[0].workload"),
+        ("[\"shop\", \"blog-*\"]", "[]", "shared_service[0].used_by"),
+        ("\"blog-*\"", "\"\"", "shared_service[0].used_by[1]"),
+    ] {
+        assert!(rejects_only(&service(&good.replacen(from, to, 1)), path), "{path}");
+    }
+    let twice = format!("{}\n[[shared_service]]\n{good}\n", service(good));
+    assert!(rejects_only(&twice, "shared_service[1].name"));
 }

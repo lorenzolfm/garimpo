@@ -5,8 +5,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::projects::table, crate::schema::project_pull_request_syncs::table);
-
 pub const UPSERT_BATCH_MAX: usize = 250;
 pub const UPSERT_RECORDS_MAX: usize = 10_000;
 pub const PULL_REQUEST_TOP_AUTHORS_MAX: std::num::NonZeroU16 =
@@ -268,7 +266,7 @@ pub async fn upsert_pull_requests(
                     ),
                 ),
                 crate::schema::project_pull_requests::synced_at.eq(
-                    crate::queries::sql_functions::greatest_timestamptz(
+                    database_schema::sql_functions::greatest_timestamptz(
                         crate::schema::project_pull_requests::synced_at,
                         diesel::upsert::excluded(crate::schema::project_pull_requests::synced_at),
                     ),
@@ -308,7 +306,7 @@ pub async fn record_project_pull_request_sync(
         .do_update()
         .set((
             crate::schema::project_pull_request_syncs::watermark_at.eq(
-                crate::queries::sql_functions::greatest_timestamptz(
+                database_schema::sql_functions::greatest_timestamptz(
                     crate::schema::project_pull_request_syncs::watermark_at,
                     diesel::upsert::excluded(
                         crate::schema::project_pull_request_syncs::watermark_at,
@@ -316,7 +314,7 @@ pub async fn record_project_pull_request_sync(
                 ),
             ),
             crate::schema::project_pull_request_syncs::last_synced_at.eq(
-                crate::queries::sql_functions::greatest_timestamptz(
+                database_schema::sql_functions::greatest_timestamptz(
                     crate::schema::project_pull_request_syncs::last_synced_at,
                     diesel::upsert::excluded(
                         crate::schema::project_pull_request_syncs::last_synced_at,

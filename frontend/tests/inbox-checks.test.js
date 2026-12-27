@@ -233,7 +233,10 @@ describe("Check now", () => {
     checks[1].failure = { since: at, error: "Grafana answered <502>" };
     const body = await read("/inbox");
     assert.match(body, /CI insights can't be checked/);
-    assert.match(body, /It fails since .*2023-11-14 22:13:20 UTC.*Grafana answered &lt;502>/);
+    assert.match(
+      body,
+      /It started to fail .*="2023-11-14 19:13:20 GMT-3">\d+ d ago<.*Grafana answered &lt;502/,
+    );
     assert.doesNotMatch(body, /Sentinel can't be checked/);
   });
 });
@@ -255,8 +258,8 @@ describe("checks page", () => {
 
   it("shows what the last sweep decided, with a link to each finding", async () => {
     const body = await read();
-    assert.match(body, /It saw 7 findings, and 1 probe failed\./);
-    assert.match(body, /api-errors<\/span>: Loki said &lt;b>no/);
+    assert.match(body, /It saw 7 findings, and 1 check failed\./);
+    assert.match(body, /title="api-errors"[^>]*>Api errors<\/span>: Loki said &lt;b>no/);
     assert.match(body, /href="\/inbox\/finding\/1234567890abcdef"[^>]*>\s*Disk is 91% full/);
     assert.match(body, /this hour's suggestions are used up/);
     assert.match(body, /href="https:\/\/github\.com\/acme\/ops\/issues\/42"/);
@@ -272,19 +275,18 @@ describe("checks page", () => {
     sentinelStatus.pause = { pausedAt: at, reason: "Noisy <deploy>" };
     sentinelStatus.lastSweep = undefined;
     const paused = await read();
-    assert.match(paused, /Sentinel is paused since .*Noisy &lt;deploy>/);
+    assert.match(paused, /Sentinel was paused <time[^>]*>\d+ d ago<.*Noisy &lt;deploy>/);
     assert.match(paused, /No sweep yet\./);
     sentinelStatus = sentinel.GetSentinelStatusResponse.create({});
-    assert.match(
-      await read(),
-      /Sentinel has no <code[^>]*>sentinel\.toml<\/code>.*it can't file issues/,
-    );
+    const missing = await read();
+    assert.match(missing, /Sentinel isn't set up on this server yet\. .*it can't file issues/);
+    assert.doesNotMatch(missing, /sentinel\.toml|SENTINEL_|\bprobes?\b/);
   });
 
   it("shows when each source last worked and which one fails", async () => {
     checks = [{ ...checks[0], failure: { since: at, error: "Prometheus is down" } }];
     const body = await read();
-    assert.match(body, /Failing.*Last worked .*It fails since .*Prometheus is down/);
+    assert.match(body, /Failing.*Last worked .*It started to fail .*Prometheus is down/);
     assert.match(body, /CI insights<\/span>.*Never worked yet/);
   });
 
@@ -331,12 +333,22 @@ describe("learning", () => {
     const body = await read();
     assert.match(body, /25%/);
     assert.match(body, />2 h</);
-    assert.match(body, /metric[^<]*· shop/);
+    assert.match(body, /metric · <a[^>]*href="\/projects\/shop"[^>]*>shop<\/a>/);
     assert.match(body, /Grade raised by a person<\/dt> <dd[^>]*>6</);
     assert.match(body, /Grade lowered by a person<\/dt> <dd[^>]*>7</);
     assert.match(body, /2 up, 1 down/);
     assert.match(body, /Expected<\/dt> <dd[^>]*>13</);
     assert.match(body, /3 not worth it, 1 wrong/);
+  });
+
+  it("refuses a precision that is not a ratio, and still shows the rest", async () => {
+    const tallies = { raised: 1, acted: 1, dismissed: 0, ignored: 0, undecided: 0 };
+    for (const precision of [Number.NaN, -0.5, 1.5]) {
+      scorecard = { ...sentinel.SentinelScorecard.create(), total: { ...tallies, precision } };
+      const body = await read();
+      assert.doesNotMatch(body, /Is Sentinel worth your attention/);
+      assert.match(body, /Last worked/);
+    }
   });
 
   it("offers a suggested change with its evidence and applies nothing by itself", async () => {

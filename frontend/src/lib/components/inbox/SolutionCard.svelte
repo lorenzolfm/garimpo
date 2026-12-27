@@ -1,5 +1,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
+  import InlineCode from "$lib/components/InlineCode.svelte";
+  import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import {
     Button,
     CheckboxInput,
@@ -17,11 +19,14 @@
     tagView,
     type ReadyView,
     type SolutionView,
+    type SourceView,
     type TagName,
   } from "$lib/inbox-item";
   import { CHECK_SOURCES, limitText, type PlanEdit } from "$lib/fix-check";
   import { labelIn } from "$lib/inbox";
   import { ISSUE_TITLE_MAX_LENGTH } from "$lib/loops";
+  import InboxIcon from "./InboxIcon.svelte";
+  import Runbook from "./Runbook.svelte";
 
   export interface PromptDraft {
     title: string;
@@ -30,8 +35,10 @@
 
   interface Props {
     solution: SolutionView;
+    runbook: SourceView | null;
     index: number;
     count: number;
+    isRecommended: boolean;
     ready: ReadyView | null;
     draft: PromptDraft;
     isEdited: boolean;
@@ -48,8 +55,10 @@
 
   let {
     solution,
+    runbook,
     index,
     count,
+    isRecommended,
     ready,
     draft,
     isEdited,
@@ -64,6 +73,8 @@
     onselect,
   }: Props = $props();
 
+  const TAG_NAMES = ["impact", "scope", "risk"] satisfies TagName[];
+
   const uid = $props.id();
   let isEditing = $state(false);
   let leftOut = $state<number[]>([]);
@@ -77,12 +88,13 @@
         }),
   );
   const letter = $derived(solutionLetter(index));
+  const isRated = $derived(isRecommended && !solution.isRunbook);
   const fixed = $derived(ready?.fixedText ?? null);
   const withTitle = $derived(fixed === null && hasTitle(ready));
   const body = $derived(fixed ?? draft.body);
   const prompt = $derived(promptText(draft.title, body, withTitle));
   const tags = $derived(
-    (["impact", "scope", "risk"] satisfies TagName[]).map((tag) => ({
+    TAG_NAMES.filter((tag) => isRated || solution[tag].level !== null).map((tag) => ({
       tag,
       note: solution[tag].note,
       ...tagView(tag, solution[tag].level),
@@ -107,7 +119,7 @@
   onclick={onselect}
   class={[
     "surface-card min-w-0 scroll-mt-20 space-y-4 rounded-card border p-5 sm:p-6",
-    index === 0 ? "border-accent/60" : "border-border-subtle",
+    index === 0 && isRecommended ? "border-fg-primary" : "border-border-subtle",
   ]}
 >
   <div class="space-y-2">
@@ -117,23 +129,37 @@
         class="inline-flex h-6 w-6 items-center justify-center rounded-full border
                border-border-strong font-mono">{letter}</span
       >
-      {solutionHeading(index, count)}
+      {solutionHeading(index, count, isRecommended)}
+      {#if solution.isRunbook}
+        <StatusBadge tone="info" label="From the runbook" size="sm" live={false} />
+      {/if}
       {#if isChosen}<StatusBadge tone="ok" label="Started" size="sm" live={false} />{/if}
     </p>
     <h3 id={`${uid}-title`} class="text-lg font-semibold wrap-anywhere">{solution.title}</h3>
-    <p class="max-w-3xl text-sm whitespace-pre-wrap wrap-anywhere">{solution.summary}</p>
+    {#if !runbook}
+      <p class="max-w-3xl text-sm whitespace-pre-wrap wrap-anywhere">
+        <InlineCode text={solution.summary} />
+      </p>
+    {/if}
   </div>
 
-  <div class="flex flex-wrap gap-2">
-    {#each tags as { tag, tone, label } (tag)}
-      <StatusBadge {tone} {label} size="sm" live={false} />
-    {/each}
-  </div>
+  {#if runbook}
+    <section id={`source-${runbook.id}`} tabindex="-1" aria-label="Steps" class="scroll-mt-20">
+      <Runbook text={runbook.text} />
+    </section>
+  {/if}
+  {#if tags.length > 0}
+    <div class="flex flex-wrap gap-2">
+      {#each tags as { tag, tone, label } (tag)}
+        <StatusBadge {tone} {label} size="sm" live={false} />
+      {/each}
+    </div>
+  {/if}
   {#if notes.length > 0}
     <dl class="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[4rem_1fr]">
       {#each notes as { tag, note } (tag)}
         <dt class="text-fg-muted capitalize">{tag}</dt>
-        <dd class="whitespace-pre-wrap wrap-anywhere">{note}</dd>
+        <dd class="whitespace-pre-wrap wrap-anywhere"><InlineCode text={note} /></dd>
       {/each}
     </dl>
   {/if}
@@ -169,18 +195,38 @@
         <HiddenInput name="title" value={draft.title} />
         <HiddenInput name="body" value={draft.body} />
       {/if}
-      <div class="rounded-control bg-canvas p-4">
-        {#if withTitle}<p class="mb-3 font-medium wrap-anywhere">{draft.title}</p>{/if}
+      <details class="group/brief rounded-control border border-border-subtle">
+        <summary
+          class="flex min-h-11 cursor-pointer items-center px-3 text-sm font-medium text-fg-primary
+                 underline-offset-2 hover:underline sm:min-h-9"
+        >
+          <InboxIcon
+            name="expand"
+            class="mr-2 h-4 w-4 transition-transform group-open/brief:rotate-180"
+          />
+          <span class="group-open/brief:hidden">Show the full brief</span>
+          <span class="hidden group-open/brief:inline">Hide the full brief</span>
+          <span class="sr-only">of solution {letter}</span>
+        </summary>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <pre
+        <div
           tabindex="0"
           role="region"
           aria-label={`Prompt of solution ${letter}`}
-          class="max-h-80 overflow-auto font-mono text-xs whitespace-pre-wrap
-                 wrap-anywhere">{body}</pre>
-      </div>
+          class="max-h-128 space-y-3 overflow-auto border-t border-border-subtle p-4 wrap-anywhere"
+        >
+          {#if withTitle}<p class="font-medium">{draft.title}</p>{/if}
+          <MarkdownSummary content={body} embedded />
+          {#if ready?.ending}
+            <div class="space-y-1 border-t border-border-subtle pt-3 text-xs text-fg-secondary">
+              <p>garimpo adds this at the end:</p>
+              <pre class="font-mono whitespace-pre-wrap">{ready.ending}</pre>
+            </div>
+          {/if}
+        </div>
+      </details>
     {/if}
-    {#if ready?.ending}
+    {#if isEditing && fixed === null && ready?.ending}
       <details class="text-sm text-fg-secondary">
         <summary class="cursor-pointer py-1">garimpo adds this at the end</summary>
         <pre class="mt-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{ready.ending}</pre>

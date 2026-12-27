@@ -8,31 +8,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::analyses::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::analyses::table, crate::schema::project_observability::table);
-pair_not_equal!(crate::schema::analyses::table, crate::schema::project_analysis_opt_ins::table);
-pair_not_equal!(
-    crate::schema::project_analysis_opt_ins::table,
-    crate::schema::project_observability::table
-);
-pair_not_equal!(crate::schema::project_analysis_opt_ins::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::analyses::table, crate::schema::sentinel_findings::table);
-pair_not_equal!(crate::schema::analyses::table, crate::schema::loops::table);
-pair_not_equal!(crate::schema::analyses::table, crate::schema::design_versions::table);
-pair_not_equal!(crate::schema::probe_proposals::table, crate::schema::analyses::table);
-pair_not_equal!(crate::schema::analyst_insights::table, crate::schema::analyses::table);
-pair_not_equal!(
-    crate::schema::analyst_insight_evidence::table,
-    crate::schema::analyst_insights::table
-);
-
-pair_not_equal!(
-    crate::schema::analyst_insight_database_evidence::table,
-    crate::schema::analyst_insights::table
-);
-
-diesel::joinable!(crate::schema::project_analysis_opt_ins -> crate::schema::projects (project_id));
-
 pub const LISTED_MAX: u16 = 50;
 pub const PROPOSALS_PER_ANALYSIS_MAX: u16 = 8;
 pub const INSIGHTS_PER_ANALYSIS_MAX: u16 = 8;

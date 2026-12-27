@@ -59,6 +59,7 @@
     formatWorkerBatchLane,
     formatWorkerBudget,
     formatWorkerBudgetBadges,
+    formatNixDaemonMemory,
     formatWorkerBudgetLimit,
     formatWorkerGateLabel,
     formatWorkerHeadroom,
@@ -588,7 +589,7 @@
           <SegmentedToggle
             label="Worker mode"
             hideLabel
-            tone="accent"
+            tone="strong"
             options={pairingModeOptions}
             value={pairingMode}
             disabled={pending?.action === "pair"}
@@ -1287,7 +1288,7 @@
       </SurfaceCard>
     </section>
 
-    <DataTable caption="Machines" columns={machineColumns} density="compact">
+    <DataTable caption="Machines" columns={machineColumns} density="compact" stickyLastColumn>
       {#each data.workers as worker (worker.id)}
         {@const isEditing = activeRow?.kind === "edit" && activeRow.id === worker.id}
         {@const isConfirmingDrain = activeRow?.kind === "drain" && activeRow.id === worker.id}
@@ -1302,6 +1303,7 @@
         {@const budgetSummary = formatWorkerBudget(worker)}
         {@const budgetBadges = formatWorkerBudgetBadges(worker)}
         {@const budgetLimitSummary = formatWorkerBudgetLimit(worker.budgetLimit)}
+        {@const nixDaemonSummary = formatNixDaemonMemory(worker.nixDaemonMemory)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1386,7 +1388,7 @@
                   aria-label={`${heldSlots}. View schedule for ${worker.name}`}
                   class="inline-block rounded-sm text-status-warning-text underline
                          decoration-status-warning-border underline-offset-2 transition-colors
-                         hover:text-accent hover:decoration-accent"
+                         hover:decoration-2"
                 >
                   {heldSlots} <span aria-hidden="true">→</span>
                 </a>
@@ -1602,6 +1604,9 @@
                 {#if budgetLimitSummary}
                   <div class="text-xs text-fg-secondary">{budgetLimitSummary}</div>
                 {/if}
+                {#if nixDaemonSummary}
+                  <div class="text-xs text-fg-secondary">{nixDaemonSummary}</div>
+                {/if}
                 {#if batchLaneSummary}
                   <div class="text-xs text-fg-secondary">{batchLaneSummary}</div>
                 {/if}
@@ -1779,7 +1784,7 @@
                     id={`edit-scheduling-mode-${worker.id}`}
                     label="Scheduling mode"
                     hideLabel
-                    tone="accent"
+                    tone="strong"
                     options={schedulingOptions}
                     disabled={busy}
                     bind:value={row.schedulingMode}
@@ -2139,6 +2144,7 @@
           caption="Trusted Nix build publishers"
           columns={publisherColumns}
           density="compact"
+          stickyLastColumn
         >
           {#each inventory.machines as machine (machine.id)}
             {@const active = machine.revokedAt === null}

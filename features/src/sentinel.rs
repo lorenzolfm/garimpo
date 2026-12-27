@@ -3,6 +3,7 @@ pub mod flaky;
 pub mod investigation;
 pub mod learning;
 pub mod observability;
+pub mod restarts;
 pub mod signals;
 pub mod suggestions;
 pub mod webhook;
@@ -128,6 +129,10 @@ pub struct ListedFindings {
         database::types::sentinel::SentinelFingerprint,
         database::queries::sentinel::SentinelAction,
     >,
+    pub grades: std::collections::BTreeMap<
+        database::types::sentinel::SentinelFingerprint,
+        sentinel::grade::Grade,
+    >,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +254,7 @@ pub struct CommitSweepInput {
     pub ledger: Vec<sentinel::ledger::LedgerEntry>,
     pub active_items: Vec<PlannedActiveItem>,
     pub quiet_items: Vec<PlannedQuietItem>,
+    pub over: Vec<sentinel::finding::Finding>,
     pub coverage: Coverage,
     pub study: Option<learning::Study>,
 }
@@ -506,6 +512,12 @@ pub(crate) fn reconstruct_finding(
 }
 
 #[must_use]
+pub fn title_of(row: &database::queries::sentinel::SentinelFinding) -> String {
+    reconstruct_finding(row)
+        .map_or_else(|_| row.title.as_str().to_owned(), |finding| finding.title().to_owned())
+}
+
+#[must_use]
 pub fn explore_links_for_finding(
     row: &database::queries::sentinel::SentinelFinding,
     grafana_url: Option<&sentinel::config::GrafanaUrl>,
@@ -712,7 +724,8 @@ pub async fn list_findings(
             let waiting =
                 database::queries::sentinel::waiting_suggestions_for(connection, &shown).await?;
             let waiting = waiting.into_iter().map(|row| (row.fingerprint.clone(), row)).collect();
-            Ok(ListedFindings { page, waiting })
+            let grades = crate::inbox::grades(connection, page.findings.clone()).await?;
+            Ok(ListedFindings { page, waiting, grades })
         })
         .await?;
     Ok(ListFindingsOutcome::Listed(listed))
@@ -1300,6 +1313,7 @@ pub async fn commit_plan(
             },
         )
         .await?;
+        restarts::end(connection, &input.over, *started_at).await?;
     }
 
     for quiet in &input.quiet_items {

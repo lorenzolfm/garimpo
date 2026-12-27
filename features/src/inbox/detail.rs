@@ -9,14 +9,15 @@ pub struct Source {
     pub id: String,
     pub label: String,
     pub text: String,
+    pub detail: Option<String>,
     pub url: Option<String>,
     pub at: Option<time::OffsetDateTime>,
 }
 
 impl Source {
     fn at(source: sentinel::solution::Source, at: time::OffsetDateTime) -> Self {
-        let sentinel::solution::Source { id, label, text, url } = source;
-        Self { id, label, text, url, at: Some(at) }
+        let sentinel::solution::Source { id, label, text, detail, url } = source.folded();
+        Self { id, label, text, detail, url, at: Some(at) }
     }
 }
 
@@ -42,6 +43,7 @@ pub struct Offer {
     pub impact: Rating,
     pub scope: Rating,
     pub risk: Rating,
+    pub is_runbook: bool,
     pub draft: crate::loops::brief::Draft,
     pub checks: Vec<sentinel::check::Proposal>,
 }
@@ -51,6 +53,7 @@ pub enum Origin {
     Investigation,
     Model,
     Runbook,
+    Evidence,
     Rules,
     Loop,
 }
@@ -138,6 +141,9 @@ impl Event {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Found {
+    wrong: String,
+    matters: Option<String>,
+    no_recommendation: Option<String>,
     claims: Vec<sentinel::solution::Claim>,
     sources: Vec<Source>,
     offers: Vec<Offer>,
@@ -169,6 +175,9 @@ pub struct Neighbour {
 pub struct Detail {
     pub item: crate::inbox::item::Item,
     pub goal: String,
+    pub wrong: String,
+    pub matters: Option<String>,
+    pub no_recommendation: Option<String>,
     pub claims: Vec<sentinel::solution::Claim>,
     pub sources: Vec<Source>,
     pub offers: Vec<Offer>,
@@ -438,6 +447,9 @@ async fn read(
     let detail = Box::new(Detail {
         goal: crate::inbox::view::Group::Goal(item.goal.clone()).name().to_owned(),
         item,
+        wrong: found.wrong,
+        matters: found.matters,
+        no_recommendation: found.no_recommendation,
         claims: found.claims,
         sources: found.sources,
         offers: found.offers,

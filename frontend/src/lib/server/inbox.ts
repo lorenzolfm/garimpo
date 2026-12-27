@@ -22,6 +22,7 @@ import type {
   InboxQuery,
   InboxRowView,
   InboxStateName,
+  InboxSummaryView,
   InboxTrayName,
   InboxView,
   SourceCheckView,
@@ -129,6 +130,7 @@ const ORIGINS: Record<OriginName, InboxOrigin> = {
   runbook: InboxOrigin.RUNBOOK,
   rules: InboxOrigin.RULES,
   loop: InboxOrigin.LOOP,
+  evidence: InboxOrigin.EVIDENCE,
 };
 
 const VERBS: Record<VerbName, InboxVerb> = {
@@ -201,8 +203,16 @@ function nameOf<Name extends string>(names: Record<Name, number>, value: number)
   return found;
 }
 
+export function gradeName(grade: InboxGrade | undefined): InboxGradeName | null {
+  return grade === undefined || grade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, grade);
+}
+
 function webUrl(url: string | undefined): string | null {
   return url !== undefined && /^https?:\/\//.test(url) ? url : null;
+}
+
+function textOrNull(text: string): string | null {
+  return text.trim() || null;
 }
 
 function memberView(member: InboxMember): InboxMemberView {
@@ -222,13 +232,13 @@ function memberView(member: InboxMember): InboxMemberView {
     grade: nameOf(GRADES, member.grade),
     reason: member.reason,
     ruledGrade: nameOf(GRADES, member.ruledGrade),
-    chosenGrade:
-      member.chosenGrade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, member.chosenGrade),
+    chosenGrade: gradeName(member.chosenGrade),
     startedAt: timestampToIso(member.startedAt),
     changedAt: timestampToIso(member.changedAt),
     stoppedAt: timestampToIso(member.stoppedAt),
     comebacks: member.comebacks,
     issueUrl: webUrl(member.issueUrl),
+    recommendedFix: textOrNull(member.recommendedFix),
   };
 }
 
@@ -244,6 +254,9 @@ function rowView(row: InboxRow): InboxRowView {
     startedAt: timestampToIso(row.startedAt),
     problems: row.problems,
     members: row.members.map(memberView),
+    recommendedFix: textOrNull(row.recommendedFix),
+    note: textOrNull(row.note),
+    isEvent: row.isEvent,
   };
 }
 
@@ -293,6 +306,7 @@ export async function listInbox(
       key: group.key,
       name: group.name,
       suggested: group.suggested,
+      held: group.held,
       inProgress: group.inProgress,
       readyForReview: group.readyForReview,
       newByDay: group.newByDay,
@@ -306,20 +320,52 @@ export async function listInbox(
   };
 }
 
-export async function countActNow(token: string): Promise<ActNowView | null> {
+export async function getInboxSummary(
+  token: string,
+  options?: { timeoutMs?: number },
+): Promise<InboxSummaryView> {
+  const client = loops();
+  const response = await unary(
+    client,
+    client.getInboxSummary,
+    {},
+    { metadata: authMetadata(token), timeoutMs: options?.timeoutMs },
+  );
+  if (!response.pendingByKind) {
+    throw new InvalidResponseError("The inbox summary has no kind counts");
+  }
+  return {
+    actNow: response.actNow,
+    counts: {
+      "needs-you": response.needsYou,
+      "in-flight": response.inFlight,
+      snoozed: response.snoozed,
+      done: response.done,
+    },
+    pendingByKind: {
+      findings: response.pendingByKind.findings,
+      insights: response.pendingByKind.insights,
+      suggestions: response.pendingByKind.suggestions,
+    },
+    isPartial: response.isPartial,
+    missing: response.missing.map((kind) => nameOf(KINDS, kind)),
+    isCut: response.isCut,
+    sentinelPaused: response.sentinelPaused,
+  };
+}
+
+export async function tryGetInboxSummary(token: string): Promise<InboxSummaryView | null> {
   try {
-    const client = loops();
-    const { problems, isPartial } = await unary(
-      client,
-      client.countActNow,
-      {},
-      { metadata: authMetadata(token), timeoutMs: ACT_NOW_TIMEOUT_MS },
-    );
-    return { problems, isPartial };
+    return await getInboxSummary(token, { timeoutMs: ACT_NOW_TIMEOUT_MS });
   } catch (caught) {
-    console.error("Counting the Act now problems failed:", caught);
+    console.error("Loading the inbox summary failed:", caught);
     return null;
   }
+}
+
+export async function countActNow(token: string): Promise<ActNowView | null> {
+  const summary = await tryGetInboxSummary(token);
+  return summary === null ? null : { problems: summary.actNow, isPartial: summary.isPartial };
 }
 
 export async function setInboxGrade(
@@ -353,8 +399,15 @@ function linkOf(url: string | undefined): string | null {
   return url !== undefined && /^\/(?![/\\])/.test(url) ? url : webUrl(url);
 }
 
-function sourceView({ id, label, text, url, at }: InboxSource): SourceView {
-  return { id, label, text, url: linkOf(url), at: timestampToIso(at) };
+function sourceView(source: InboxSource): SourceView {
+  return {
+    id: source.id,
+    label: source.label,
+    text: source.text,
+    technicalDetail: textOrNull(source.technicalDetail),
+    url: linkOf(source.url),
+    at: timestampToIso(source.at),
+  };
 }
 
 function ratingView(rating: InboxRating | undefined): RatingView {
@@ -541,12 +594,16 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
   return {
     member: memberView(found.member),
     goal: found.goal,
+    whatIsWrong: textOrNull(found.whatIsWrong),
+    whyItMatters: textOrNull(found.whyItMatters),
+    noRecommendation: textOrNull(found.noRecommendation),
     claims: found.claims.map(({ text, sourceIds }) => ({ text, sourceIds })),
     sources: found.sources.map(sourceView),
     solutions: found.solutions.map((solution) => ({
       option: solution.option,
       title: solution.title,
       summary: solution.summary,
+      isRunbook: solution.isRunbook,
       impact: ratingView(solution.impact),
       scope: ratingView(solution.scope),
       risk: ratingView(solution.risk),

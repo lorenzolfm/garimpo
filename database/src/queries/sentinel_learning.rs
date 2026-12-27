@@ -6,9 +6,6 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::job_failed_tests::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::job_failed_tests::table, crate::schema::runs::table);
-
 pub const RAISES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const OUTCOMES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const CHANGES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwrap();
