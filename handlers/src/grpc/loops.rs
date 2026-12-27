@@ -1044,6 +1044,7 @@ fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_jso
 impl crate::grpc::whole::public::LoopsService for Loops {
     const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(6);
     const COUNT_ACT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const GET_INBOX_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(6);
     const SET_INBOX_GRADE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const START_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(7);
@@ -1096,6 +1097,17 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             problems: found.problems,
             is_partial: found.is_partial,
         }))
+    }
+
+    async fn get_inbox_summary(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetInboxSummaryRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetInboxSummaryResponse>, tonic::Status> {
+        self.authorize(request.metadata()).await?;
+        let found = features::inbox::summary(&self.state.database)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::grpc::inbox::proto_summary(found)))
     }
 
     async fn set_inbox_grade(

@@ -17,12 +17,16 @@ import type { Actions, PageServerLoad } from "./$types";
 
 const YEAR_SECONDS = 31_536_000;
 
-export const load: PageServerLoad = async ({ locals, url, cookies }) => {
+export const load: PageServerLoad = async ({ locals, url, cookies, parent }) => {
   const { token } = requireAuthenticatedSession(locals);
   const query = parseInboxQuery(url.searchParams);
   const grouping = parseGrouping(cookies.get(GROUPING_COOKIE)) ?? "goal";
   try {
-    return { query, grouping, now: Date.now(), ...(await listInbox(token, query, grouping)) };
+    const [inbox, { inboxSummary }] = await Promise.all([
+      listInbox(token, query, grouping),
+      parent(),
+    ]);
+    return { query, grouping, now: Date.now(), ...inbox, summary: inboxSummary };
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);

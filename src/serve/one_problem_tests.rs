@@ -4,7 +4,7 @@ type Shown = crate::proto::get_inbox_item_response::Start;
 const CONFIG: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
-garimpo_url = "https://garimpo.test"
+console_url = "https://garimpo.test"
 default_visibility = "private"
 max_suggestions_per_day = 1
 

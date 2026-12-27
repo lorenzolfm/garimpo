@@ -493,9 +493,14 @@
                 tone={findings.openCount > 0 ? "warning" : "ok"}
                 label={`${findings.openCount}${findings.hasMore ? "+" : ""} open`}
               />
-              {#if findings.items.length === 0}
+              {#if findings.items.length === 0 && findings.openCount === 0}
                 <p class="text-sm leading-relaxed text-fg-secondary">
                   No open Sentinel alerts across monitored services.
+                </p>
+              {:else if findings.items.length === 0}
+                <p class="text-sm leading-relaxed text-fg-secondary">
+                  {findings.openCount} waiting in the
+                  <a href={kindHref("finding")} class={linkClass}>inbox</a>.
                 </p>
               {:else}
                 <ul class="space-y-2">

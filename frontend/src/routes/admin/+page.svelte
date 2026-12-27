@@ -363,7 +363,7 @@
           Showing the first {data.permissions.items.length} grants; more records exist.
         </AlertBanner>
       {/if}
-      <DataTable caption="Granted Permissions" columns={permissionColumns}>
+      <DataTable caption="Granted Permissions" columns={permissionColumns} stickyLastColumn>
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
           <tr class="transition-colors hover:bg-surface-subtle">
             <td class="px-4 py-3.5 text-xs font-medium text-fg-primary">

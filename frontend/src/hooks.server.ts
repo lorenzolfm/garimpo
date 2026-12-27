@@ -59,9 +59,26 @@ function isPasskeyApiRoute(routeId: RouteId): boolean {
   );
 }
 
+const CONSOLE_HEADER = "x-garimpo-console";
+const CONSOLE_HEADER_VALUE = "1";
+
+function withConsoleMarker(response: Response): Response {
+  response.headers.set(CONSOLE_HEADER, CONSOLE_HEADER_VALUE);
+  return response;
+}
+
 function withNoStore(response: Response): Response {
   response.headers.set("cache-control", "no-store");
-  return response;
+  return withConsoleMarker(response);
+}
+
+function consoleRedirect(location: string): Response {
+  return withNoStore(
+    new Response(null, {
+      status: 303,
+      headers: { location },
+    }),
+  );
 }
 
 function isCrossSiteRequest(request: Request, url: URL): boolean {
@@ -183,7 +200,14 @@ export const handle: Handle = async ({ event, resolve }) => {
       const target = event.url.pathname + event.url.search;
       const loginUrl =
         target && target !== "/" ? `/login?next=${encodeURIComponent(target)}` : "/login";
-      redirect(303, loginUrl);
+      if (event.isDataRequest || event.request.headers.has("x-sveltekit-action")) {
+        event.setHeaders({
+          "cache-control": "no-store",
+          [CONSOLE_HEADER]: CONSOLE_HEADER_VALUE,
+        });
+        redirect(303, loginUrl);
+      }
+      return consoleRedirect(loginUrl);
     }
     return withNoStore(await resolve(event));
   }

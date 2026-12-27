@@ -430,11 +430,47 @@ impl Group {
 pub struct Card {
     pub group: Group,
     pub suggested: u32,
+    pub held: u32,
     pub in_progress: u32,
     pub ready_for_review: u32,
     pub new_by_day: [u32; DAYS],
     pub rows_total: u32,
     pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub act_now: u32,
+    pub needs_you: u32,
+    pub in_flight: u32,
+    pub snoozed: u32,
+    pub done: u32,
+    pub findings: u32,
+    pub insights: u32,
+    pub suggestions: u32,
+}
+
+#[must_use]
+pub fn summary(rows: &[Row]) -> Summary {
+    let tray_count = |wanted: crate::inbox::item::Tray| {
+        count_problems(rows.iter().filter(|row| row.tray() == wanted))
+    };
+    let pending_kind = |kind: crate::inbox::item::Kind| {
+        count_problems(rows.iter().filter(|row| {
+            row.tray() == crate::inbox::item::Tray::NeedsYou
+                && row.has(|item| item.id.kind() == kind)
+        }))
+    };
+    Summary {
+        act_now: count_problems(act_now(rows)),
+        needs_you: tray_count(crate::inbox::item::Tray::NeedsYou),
+        in_flight: tray_count(crate::inbox::item::Tray::InFlight),
+        snoozed: tray_count(crate::inbox::item::Tray::Snoozed),
+        done: tray_count(crate::inbox::item::Tray::Done),
+        findings: pending_kind(crate::inbox::item::Kind::Finding),
+        insights: pending_kind(crate::inbox::item::Kind::Insight),
+        suggestions: pending_kind(crate::inbox::item::Kind::Suggestion),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -498,6 +534,10 @@ impl Part<'_> {
         self.count(|state| state == crate::inbox::item::State::Suggested)
     }
 
+    fn held(&self) -> u32 {
+        self.count(|state| state == crate::inbox::item::State::Held)
+    }
+
     fn in_progress(&self) -> u32 {
         self.count(|state| state.tray() == crate::inbox::item::Tray::InFlight)
     }
@@ -546,6 +586,7 @@ fn card(part: Part<'_>, query: &Query, now: time::OffsetDateTime) -> Option<Card
     let (skip, take) = if is_open { (query.skip, ROWS_PER_PAGE) } else { (0, ROWS_PER_CARD) };
     Some(Card {
         suggested: part.suggested(),
+        held: part.held(),
         in_progress: part.in_progress(),
         ready_for_review: part.ready_for_review(),
         new_by_day: new_by_day(&part.all, now),
@@ -597,6 +638,7 @@ pub struct Listing {
 pub struct ListedGroup {
     pub group: Group,
     pub suggested: u32,
+    pub held: u32,
     pub in_progress: u32,
     pub ready_for_review: u32,
     pub rows_total: u32,
@@ -636,6 +678,7 @@ pub fn list(rows: &[Row], listing: &Listing) -> Listed {
             .map(|part| ListedGroup {
                 group: part.group.clone(),
                 suggested: part.suggested(),
+                held: part.held(),
                 in_progress: part.in_progress(),
                 ready_for_review: part.ready_for_review(),
                 rows_total: count(part.shown.len()),

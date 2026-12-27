@@ -76,7 +76,7 @@ impl Filing {
         config: &sentinel::config::Config,
     ) -> String {
         let opens = self.verb() == Verb::Open;
-        sentinel::render::ending(finding, config.policy().garimpo_url(), opens)
+        sentinel::render::ending(finding, config.policy().console_url(), opens)
     }
 
     pub(crate) fn written(

@@ -1,5 +1,8 @@
-const CHANNEL_BUFFER: usize = 4;
+const CHANNEL_BUFFER: usize = 16;
 const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+const _: () = assert!(CHANNEL_BUFFER > 0);
+const _: () = assert!(!CLEANUP_WAIT.is_zero());
 
 pub(super) trait NarChunks {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, tonic::Status>;

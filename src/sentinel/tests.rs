@@ -899,7 +899,7 @@ const TRIAGE_CONFIG: &str = r#"
 [sentinel]
 default_repo = "lorenzolfm/homelab"
 grafana_url = "https://grafana.lorenzo.sh"
-garimpo_url = "https://garimpo.lorenzo.sh"
+console_url = "https://garimpo.lorenzo.sh"
 max_suggestions_per_hour = 2
 max_suggestions_per_repo_per_hour = 2
 default_visibility = "private"

@@ -78,6 +78,7 @@ export interface BriefingFinding {
 export interface BriefingFindingsPayload {
   readonly findings: readonly BriefingFinding[];
   readonly hasMore: boolean;
+  readonly pendingCount?: number;
 }
 
 export interface CapacityBriefing {
@@ -642,8 +643,11 @@ function deriveFindings(
       `BRIEFING_FINDINGS_MAX_INPUT (${BRIEFING_FINDINGS_MAX_INPUT})`,
   );
 
-  const openFindings = findingsSource.data.findings
-    .filter((finding) => parseFindingState(finding.state) === "open")
+  const waitingFindings = findingsSource.data.findings
+    .filter((finding) => {
+      const state = parseFindingState(finding.state);
+      return state === "open" || state === "held";
+    })
     .sort((left, right) => {
       const mostUrgentFirst = urgency(left.grade) - urgency(right.grade);
       if (mostUrgentFirst !== 0) {
@@ -652,7 +656,13 @@ function deriveFindings(
       return parseIsoMs(right.lastSeen) - parseIsoMs(left.lastSeen);
     });
 
-  const items = openFindings.slice(0, BRIEFING_FINDINGS_MAX).map((finding) => ({
+  const openCount = findingsSource.data.pendingCount ?? waitingFindings.length;
+  assertInvariant(
+    Number.isSafeInteger(openCount) && openCount >= 0,
+    "finding pendingCount must be a non-negative safe integer",
+  );
+  const displayLimit = Math.min(BRIEFING_FINDINGS_MAX, openCount);
+  const items = waitingFindings.slice(0, displayLimit).map((finding) => ({
     fingerprint: finding.fingerprint,
     title: finding.title,
     subject: finding.subject,
@@ -665,12 +675,12 @@ function deriveFindings(
     items.length <= BRIEFING_FINDINGS_MAX,
     "finding items exceeded BRIEFING_FINDINGS_MAX",
   );
-  assertInvariant(items.length <= openFindings.length, "finding items cannot exceed openCount");
+  assertInvariant(items.length <= openCount, "finding items cannot exceed openCount");
 
   return {
     status: "ok",
     data: {
-      openCount: openFindings.length,
+      openCount,
       hasMore: findingsSource.data.hasMore,
       items,
     },

@@ -68,6 +68,7 @@ before(async () => {
   register(RunsService, () => ({ project }));
   register(proto.LoopsService, (method, request) => {
     if (method === "CountActNow") return {};
+    if (method === "GetInboxSummary") return { pendingByKind: {} };
     calls.push({ method, request });
     if (refusal && !method.startsWith("Get") && !method.startsWith("List")) {
       throw refused(refusal);

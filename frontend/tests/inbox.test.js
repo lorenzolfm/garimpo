@@ -100,6 +100,20 @@ before(async () => {
   register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
   register(proto.LoopsService, (method, request) => {
     if (method === "CountActNow") return actNow;
+    if (method === "GetInboxSummary") {
+      return {
+        actNow: actNow.problems,
+        needsYou: inbox.needsYou,
+        inFlight: inbox.inFlight,
+        snoozed: inbox.snoozed,
+        done: inbox.done,
+        pendingByKind: { findings: 1, insights: 1, suggestions: 0 },
+        isPartial: actNow.isPartial,
+        missing: inbox.missing,
+        isCut: inbox.isCut,
+        sentinelPaused: inbox.sentinelPaused,
+      };
+    }
     calls.push({ method, request });
     switch (method) {
       case "ListInbox":
@@ -284,11 +298,19 @@ describe("inbox page", () => {
   });
 
   it("is one quiet line when nothing is critical, and claims it only when it knows", async () => {
-    assert.match((await visit("/inbox")).body, /Nothing to act on now/);
+    const withWaiting = (await visit("/inbox")).body;
+    assert.match(withWaiting, /Nothing critical\./);
+    assert.doesNotMatch(withWaiting, /Nothing to act on now\./);
+
+    inbox.needsYou = 0;
+    inbox.groups = [];
+    assert.match((await visit("/inbox")).body, /Nothing to act on now\./);
+
     inbox.sentinelPaused = true;
     const paused = (await visit("/inbox")).body;
     assert.match(paused, /Sentinel is paused/);
     assert.doesNotMatch(paused, /Nothing to act on now/);
+    assert.doesNotMatch(paused, /Nothing critical/);
   });
 
   it("still shows the other sources when one is missing, and names it", async () => {
@@ -592,7 +614,7 @@ describe("Act now in the navigation", () => {
   });
 
   it("never breaks a page when the count fails", async () => {
-    refusals.CountActNow = { code: status.UNAVAILABLE, message: "down" };
+    refusals.GetInboxSummary = { code: status.UNAVAILABLE, message: "down" };
     const { status: code, body } = await visit("/inbox");
     assert.equal(code, 200);
     assert.doesNotMatch(body, /data-act-now/);
