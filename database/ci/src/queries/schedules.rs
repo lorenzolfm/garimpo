@@ -1534,21 +1534,12 @@ pub async fn request_graceful_stop_for_run(
                     .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
                 let next_expiry =
                     job.lease_expires_at.map_or(min_expiry, |existing| existing.max(min_expiry));
-                let updated = diesel::update(
-                    crate::schema::jobs::table.filter(
-                        crate::schema::jobs::id
-                            .eq(job.id)
-                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
-                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Running)),
-                    ),
+                let updated = crate::queries::runs::transition_running_job_to_stopping(
+                    connection,
+                    job.id,
+                    job.lease_id,
+                    next_expiry,
                 )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::JobState::Stopping),
-                    crate::schema::jobs::stopping_at.eq(Some(now)),
-                    crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_at_most(connection, 1)
                 .await?;
                 moved_to_stopping = moved_to_stopping.saturating_add(updated);
                 if updated > 0 {
