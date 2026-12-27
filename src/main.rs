@@ -546,10 +546,12 @@ async fn serve(
             match queued {
                 Ok(enqueued) => {
                     if enqueued > 0 {
-                        tracing::info!(enqueued, "queued initial project config syncs");
+                        tracing::info!(enqueued, "queued project config syncs");
                     }
                 },
-                Err(error) => break 'ran failed(&format!("initial project config sync: {error}")),
+                Err(error) => {
+                    break 'ran failed(&format!("queueing project config syncs: {error}"));
+                },
             }
         }
         let bind_all = async {

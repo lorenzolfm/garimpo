@@ -310,8 +310,7 @@ pub async fn enqueue_unsynced_config_syncs(
         if page.more_after().is_some() {
             tracing::warn!(
                 limit = database::queries::projects::CONFIG_SYNC_SCAN_MAX.get(),
-                "more unsynced projects exist than one config sync scan batch; deferring remaining \
-                 projects"
+                "more projects need a config sync than one scan batch; deferring remaining projects"
             );
         }
         let mut enqueued: usize = 0;
