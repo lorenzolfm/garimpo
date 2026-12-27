@@ -658,41 +658,11 @@ pub async fn send(
     policy: Policy,
     concurrency: Concurrency,
 ) -> Result<MessageId, crate::Error> {
-    let now = connection.now();
-    let none_yet =
-        crate::types::NonNegativeSmallint::try_from(0).unwrap_or_else(|_| unreachable!());
-    let never_revived =
-        crate::types::NonNegativeInteger::try_from(0).unwrap_or_else(|_| unreachable!());
-    let expires_at = match kind {
-        Kind::Expiring(time_to_live) => {
-            let at = now.get() + time_to_live.get();
-            assert!(at >= now.get() + TIME_TO_LIVE_MIN, "expires at {at}, sent at {}", now.get());
-            assert!(at <= now.get() + TIME_TO_LIVE_MAX, "expires at {at}, sent at {}", now.get());
-            Some(at)
-        },
-        Kind::Lasting => None,
-    };
-    let (tries_max, pause_first, pause_max) = policy.columns();
-    let insert = diesel::insert_into(crate::schema::outbox::table).values((
-        crate::schema::outbox::address.eq(address),
-        crate::schema::outbox::payload.eq(payload),
-        crate::schema::outbox::created_at.eq(now),
-        crate::schema::outbox::attempts.eq(none_yet),
-        crate::schema::outbox::available_at.eq(now),
-        crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
-        crate::schema::outbox::last_error.eq(None::<OutboxError>),
-        crate::schema::outbox::dead_at.eq(None::<crate::TransactionAt>),
-        crate::schema::outbox::expires_at.eq(expires_at),
-        crate::schema::outbox::expired_at.eq(None::<crate::TransactionAt>),
-        crate::schema::outbox::tries_max.eq(tries_max),
-        crate::schema::outbox::pause_first_ms.eq(pause_first),
-        crate::schema::outbox::pause_max_ms.eq(pause_max),
-        crate::schema::outbox::revivals.eq(never_revived),
-        crate::schema::outbox::kind.eq(kind.stored()),
-        crate::schema::outbox::concurrency.eq(concurrency),
-    ));
-    let id: MessageId = insert.returning(crate::schema::outbox::id).get_one(connection).await?;
-    crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
+    let ids =
+        send_many(connection, address, std::slice::from_ref(payload), kind, policy, concurrency)
+            .await?;
+    let [id]: [MessageId; 1] =
+        ids.try_into().unwrap_or_else(|_| unreachable!("send_many returned one id per payload"));
     Ok(id)
 }
 

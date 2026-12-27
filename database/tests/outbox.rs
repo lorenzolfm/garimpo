@@ -3923,3 +3923,265 @@ async fn claiming_sixty_four_addresses_runs_at_most_seven_statements() {
         "expected at most 7 statements for 64 mixed addresses, got {mixed_statements}"
     );
 }
+
+#[tokio::test]
+async fn send_many_with_empty_payloads_inserts_nothing_and_wakes_nobody() {
+    let setup = Setup::new().await.unwrap();
+    let mut listener = listening(&setup).await.unwrap();
+
+    let ids = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::send_many(
+                connection,
+                ADDRESS,
+                &[],
+                LASTING,
+                database::queries::outbox::Policy::DEFAULT,
+                database::queries::outbox::Concurrency::Concurrent,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(ids, []);
+    assert_eq!(setup.rows().await.unwrap(), []);
+    assert!(!notified_soon(&mut listener).await.unwrap());
+}
+
+#[tokio::test]
+async fn send_many_with_one_payload_matches_send() {
+    let setup = Setup::new().await.unwrap();
+    let mut listener = listening(&setup).await.unwrap();
+    let custom_policy = policy(7, 250, 5_000);
+    let expiring = database::queries::outbox::Kind::Expiring(
+        database::queries::outbox::TimeToLive::new(std::time::Duration::from_secs(300)),
+    );
+    let cases = [
+        (
+            ADDRESS,
+            serde_json::json!({"case": "lasting"}),
+            LASTING,
+            database::queries::outbox::Policy::DEFAULT,
+            database::queries::outbox::Concurrency::Concurrent,
+        ),
+        (
+            OTHER,
+            serde_json::json!({"case": "expiring"}),
+            expiring,
+            custom_policy,
+            database::queries::outbox::Concurrency::Serial,
+        ),
+    ];
+
+    setup.at(42);
+    for (address, json, kind, policy, concurrency) in cases {
+        let payload = database::queries::outbox::Payload::new(json).unwrap();
+        let single_id = setup
+            .database
+            .write(async |connection| {
+                database::queries::outbox::send(
+                    connection,
+                    address,
+                    &payload,
+                    kind,
+                    policy,
+                    concurrency,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
+
+        let batch_ids = setup
+            .database
+            .write(async |connection| {
+                database::queries::outbox::send_many(
+                    connection,
+                    address,
+                    std::slice::from_ref(&payload),
+                    kind,
+                    policy,
+                    concurrency,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
+
+        let [batch_id] = <[database::queries::outbox::MessageId; 1]>::try_from(batch_ids).unwrap();
+        assert!(single_id < batch_id);
+
+        let columns = "SELECT address::text, payload::text, created_at, attempts::smallint,
+                         available_at, claim::text, last_error::text, dead_at, expires_at,
+                         expired_at, tries_max::smallint, pause_first_ms::integer,
+                         pause_max_ms::integer, revivals::integer, kind::text, concurrency::text
+                       FROM outbox WHERE id = $1";
+        let left = setup.client.query_one(columns, &[&*single_id]).await.unwrap();
+        let right = setup.client.query_one(columns, &[&*batch_id]).await.unwrap();
+        assert_eq!(left.get::<_, String>(0), right.get::<_, String>(0));
+        assert_eq!(left.get::<_, String>(1), right.get::<_, String>(1));
+        assert_eq!(
+            left.get::<_, std::time::SystemTime>(2),
+            right.get::<_, std::time::SystemTime>(2)
+        );
+        assert_eq!(left.get::<_, i16>(3), right.get::<_, i16>(3));
+        assert_eq!(
+            left.get::<_, std::time::SystemTime>(4),
+            right.get::<_, std::time::SystemTime>(4)
+        );
+        assert_eq!(left.get::<_, Option<String>>(5), right.get::<_, Option<String>>(5));
+        assert_eq!(left.get::<_, Option<String>>(6), right.get::<_, Option<String>>(6));
+        assert_eq!(
+            left.get::<_, Option<std::time::SystemTime>>(7),
+            right.get::<_, Option<std::time::SystemTime>>(7)
+        );
+        assert_eq!(
+            left.get::<_, Option<std::time::SystemTime>>(8),
+            right.get::<_, Option<std::time::SystemTime>>(8)
+        );
+        assert_eq!(
+            left.get::<_, Option<std::time::SystemTime>>(9),
+            right.get::<_, Option<std::time::SystemTime>>(9)
+        );
+        assert_eq!(left.get::<_, i16>(10), right.get::<_, i16>(10));
+        assert_eq!(left.get::<_, i32>(11), right.get::<_, i32>(11));
+        assert_eq!(left.get::<_, i32>(12), right.get::<_, i32>(12));
+        assert_eq!(left.get::<_, i32>(13), right.get::<_, i32>(13));
+        assert_eq!(left.get::<_, String>(14), right.get::<_, String>(14));
+        assert_eq!(left.get::<_, String>(15), right.get::<_, String>(15));
+    }
+}
+
+#[tokio::test]
+async fn send_many_inserts_multiple_rows_in_order_and_notifies_once() {
+    let setup = Setup::new().await.unwrap();
+    let mut listener = listening(&setup).await.unwrap();
+    let payloads: Vec<_> = (0..4)
+        .map(|index| database::queries::outbox::Payload::new(serde_json::json!({"i": index})))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let ttl = std::time::Duration::from_secs(60);
+    let kind =
+        database::queries::outbox::Kind::Expiring(database::queries::outbox::TimeToLive::new(ttl));
+
+    let rolled_back = setup.database.write(async |connection| {
+        database::queries::outbox::send_many(
+            connection,
+            ADDRESS,
+            &payloads,
+            kind,
+            database::queries::outbox::Policy::DEFAULT,
+            database::queries::outbox::Concurrency::Concurrent,
+        )
+        .await?;
+        Err::<(), _>(database::Error::RowCount {
+            expected: 1..=1,
+            found: database::Found::Exactly(0),
+        })
+    });
+    assert!(rolled_back.await.is_err());
+    assert_eq!(setup.rows().await.unwrap(), []);
+    assert!(!notified_soon(&mut listener).await.unwrap());
+
+    setup.at(12);
+    let ids = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::send_many(
+                connection,
+                ADDRESS,
+                &payloads,
+                kind,
+                database::queries::outbox::Policy::DEFAULT,
+                database::queries::outbox::Concurrency::Concurrent,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(ids.len(), 4);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    tokio::time::timeout(WAIT_MAX, listener.notified()).await.unwrap().unwrap();
+    assert_eq!(listener.drain().unwrap(), 0);
+    assert!(!notified_soon(&mut listener).await.unwrap());
+
+    let expected: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| Row {
+            id: **id,
+            address: "a-message".to_owned(),
+            payload: serde_json::json!({"i": index}),
+            attempts: 0,
+            available_at: 12,
+            claim: None,
+            last_error: None,
+            dead_at: None,
+            expires_at: Some(12 + microseconds(ttl)),
+            expired_at: None,
+            revivals: 0,
+        })
+        .collect();
+    assert_eq!(setup.rows().await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn send_many_accepts_send_batch_max_payloads() {
+    let setup = Setup::new().await.unwrap();
+    let max = usize::from(database::queries::outbox::SEND_BATCH_MAX);
+    let payloads: Vec<_> = (0..max)
+        .map(|index| database::queries::outbox::Payload::new(serde_json::json!(index)))
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    let ids = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::send_many(
+                connection,
+                ADDRESS,
+                &payloads,
+                LASTING,
+                database::queries::outbox::Policy::DEFAULT,
+                database::queries::outbox::Concurrency::Concurrent,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(ids.len(), max);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(setup.rows().await.unwrap().len(), max);
+}
+
+#[tokio::test]
+#[should_panic(expected = "send_many exceeded SEND_BATCH_MAX")]
+async fn send_many_rejects_more_than_send_batch_max_payloads() {
+    let setup = Setup::new().await.unwrap();
+    let too_many = usize::from(database::queries::outbox::SEND_BATCH_MAX) + 1;
+    let payloads: Vec<_> = (0..too_many)
+        .map(|index| database::queries::outbox::Payload::new(serde_json::json!(index)))
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    let _ = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::send_many(
+                connection,
+                ADDRESS,
+                &payloads,
+                LASTING,
+                database::queries::outbox::Policy::DEFAULT,
+                database::queries::outbox::Concurrency::Concurrent,
+            )
+            .await
+        })
+        .await;
+}
