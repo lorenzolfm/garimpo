@@ -165,19 +165,9 @@ crate::types::diesel_macros::sql_enum! {
 pub const FINDING_COPY_PREFIXES: [&str; 3] =
     ["logs:sentinel:", "metrics:sentinel:", "traces:sentinel:"];
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::InsightFingerprint)]
-pub struct InsightFingerprint(String);
+crate::types::diesel_macros::text_newtype!(
+    InsightFingerprint as crate::schema::sql_types::InsightFingerprint
+);
 
 impl InsightFingerprint {
     pub fn parse(raw: String) -> Result<Self, InsightValueError> {
@@ -199,11 +189,6 @@ impl InsightFingerprint {
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
     pub fn copied_finding(&self) -> Option<crate::types::sentinel::SentinelFingerprint> {
         let mut prefixes = FINDING_COPY_PREFIXES.into_iter();
         prefixes.find_map(|prefix| self.0.strip_prefix(prefix)).and_then(|rest| rest.parse().ok())
@@ -221,45 +206,14 @@ impl std::fmt::Display for InsightFingerprint {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::InsightFingerprint, diesel::pg::Pg>
-    for InsightFingerprint
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    InsightFingerprint as crate::schema::sql_types::InsightFingerprint,
+    parse: parse
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightFingerprint, diesel::pg::Pg>
-    for InsightFingerprint
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::InsightSummary)]
-pub struct InsightSummary(String);
+crate::types::diesel_macros::text_newtype!(
+    InsightSummary as crate::schema::sql_types::InsightSummary
+);
 
 impl InsightSummary {
     pub fn parse(raw: String) -> Result<Self, InsightValueError> {
@@ -273,11 +227,6 @@ impl InsightSummary {
         }
         Ok(Self(raw))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl std::fmt::Display for InsightSummary {
@@ -286,45 +235,14 @@ impl std::fmt::Display for InsightSummary {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::InsightSummary, diesel::pg::Pg>
-    for InsightSummary
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    InsightSummary as crate::schema::sql_types::InsightSummary,
+    parse: parse
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightSummary, diesel::pg::Pg>
-    for InsightSummary
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::InsightExpectedImpact)]
-pub struct InsightExpectedImpact(String);
+crate::types::diesel_macros::text_newtype!(
+    InsightExpectedImpact as crate::schema::sql_types::InsightExpectedImpact
+);
 
 impl InsightExpectedImpact {
     pub fn parse(raw: String) -> Result<Self, InsightValueError> {
@@ -336,11 +254,6 @@ impl InsightExpectedImpact {
         }
         Ok(Self(raw))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl std::fmt::Display for InsightExpectedImpact {
@@ -349,31 +262,10 @@ impl std::fmt::Display for InsightExpectedImpact {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::InsightExpectedImpact, diesel::pg::Pg>
-    for InsightExpectedImpact
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightExpectedImpact, diesel::pg::Pg>
-    for InsightExpectedImpact
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(Into::into)
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    InsightExpectedImpact as crate::schema::sql_types::InsightExpectedImpact,
+    parse: parse
+);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InsightConfidence(f64);
@@ -897,19 +789,7 @@ impl InsightEvidence {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::InsightTitle)]
-pub struct InsightTitle(String);
+crate::types::diesel_macros::text_newtype!(InsightTitle as crate::schema::sql_types::InsightTitle);
 
 impl InsightTitle {
     pub fn parse(raw: String) -> Result<Self, InsightValueError> {
@@ -921,11 +801,6 @@ impl InsightTitle {
         }
         Ok(Self(raw))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl std::fmt::Display for InsightTitle {
@@ -934,45 +809,14 @@ impl std::fmt::Display for InsightTitle {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::InsightTitle, diesel::pg::Pg>
-    for InsightTitle
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    InsightTitle as crate::schema::sql_types::InsightTitle,
+    parse: parse
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightTitle, diesel::pg::Pg>
-    for InsightTitle
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::InsightAction)]
-pub struct InsightAction(String);
+crate::types::diesel_macros::text_newtype!(
+    InsightAction as crate::schema::sql_types::InsightAction
+);
 
 impl InsightAction {
     pub fn parse(raw: String) -> Result<Self, InsightValueError> {
@@ -984,11 +828,6 @@ impl InsightAction {
         }
         Ok(Self(raw))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl std::fmt::Display for InsightAction {
@@ -997,31 +836,10 @@ impl std::fmt::Display for InsightAction {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::InsightAction, diesel::pg::Pg>
-    for InsightAction
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightAction, diesel::pg::Pg>
-    for InsightAction
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(Into::into)
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    InsightAction as crate::schema::sql_types::InsightAction,
+    parse: parse
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InsightScope {

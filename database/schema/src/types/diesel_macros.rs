@@ -32,6 +32,9 @@ macro_rules! impl_text_sql {
     (@parse parse, $text:expr) => {
         Self::parse($text)
     };
+    (@parse parse_str, $text:expr) => {
+        Self::parse(&$text)
+    };
     (@parse try_from, $text:expr) => {
         Self::try_from($text)
     };
@@ -44,9 +47,29 @@ macro_rules! impl_text_sql {
     };
     ($name:ident as $sql:ty, parse: $parse:ident, domain: $domain:literal) => {
         $crate::types::diesel_macros::impl_text_sql!(
+            $name as $sql,
+            parse: $parse,
+            article: "a",
+            domain: $domain
+        );
+    };
+    (
+        $name:ident as $sql:ty,
+        parse: $parse:ident,
+        article: $article:literal,
+        domain: $domain:literal
+    ) => {
+        $crate::types::diesel_macros::impl_text_sql!(
             @impl $name as $sql,
             parse: $parse,
-            refused: |error| format!(concat!("a ", $domain, " that {}"), error).into()
+            refused: |error| format!(concat!($article, " ", $domain, " that {}"), error).into()
+        );
+    };
+    ($name:ident as $sql:ty, parse: $parse:ident, prefix: $prefix:literal) => {
+        $crate::types::diesel_macros::impl_text_sql!(
+            @impl $name as $sql,
+            parse: $parse,
+            refused: |error| format!(concat!($prefix, ": {}"), error).into()
         );
     };
     (@impl $name:ident as $sql:ty, parse: $parse:ident, refused: $refused:expr) => {
@@ -355,10 +378,76 @@ macro_rules! sql_enum {
     };
 }
 
+macro_rules! int_newtype {
+    ($name:ident($raw:ty) as $sql:ty) => {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            diesel::expression::AsExpression,
+            diesel::deserialize::FromSqlRow,
+        )]
+        #[diesel(sql_type = $sql)]
+        pub struct $name($raw);
+
+        impl $name {
+            #[must_use]
+            pub const fn get(self) -> $raw {
+                self.0
+            }
+        }
+    };
+}
+
+macro_rules! impl_int_sql {
+    ($name:ident as $sql:ty, i16) => {
+        $crate::types::diesel_macros::impl_int_sql!(
+            @impl $name as $sql,
+            raw: i16,
+            pg_sql: diesel::sql_types::SmallInt
+        );
+    };
+    ($name:ident as $sql:ty, i32) => {
+        $crate::types::diesel_macros::impl_int_sql!(
+            @impl $name as $sql,
+            raw: i32,
+            pg_sql: diesel::sql_types::Integer
+        );
+    };
+    (@impl $name:ident as $sql:ty, raw: $raw:ty, pg_sql: $pg_sql:ty) => {
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                diesel::serialize::ToSql::<$pg_sql, diesel::pg::Pg>::to_sql(
+                    &self.0,
+                    &mut out.reborrow(),
+                )
+            }
+        }
+
+        impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for $name {
+            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                let raw: $raw =
+                    diesel::deserialize::FromSql::<$pg_sql, diesel::pg::Pg>::from_sql(bytes)?;
+                Self::try_from(raw).map_err(Into::into)
+            }
+        }
+    };
+}
+
+pub(crate) use impl_int_sql;
 pub(crate) use impl_sql_enum;
 pub(crate) use impl_text_deref;
 pub(crate) use impl_text_sql;
 pub(crate) use impl_text_try_from_str;
+pub(crate) use int_newtype;
 pub(crate) use parsed_text_domain;
 pub(crate) use sql_enum;
 pub(crate) use text_newtype;
@@ -395,6 +484,12 @@ mod tests {
         type SlugSql = crate::schema::sql_types::CiSlug;
         type Signature = crate::types::nix_cache::NixSignature;
         type SignatureSql = diesel::sql_types::Text;
+        type TokenName = crate::types::mcp::McpTokenName;
+        type TokenNameSql = crate::schema::sql_types::McpTokenName;
+        type ChannelName = crate::types::notifications::NotificationChannelName;
+        type Preview = crate::types::notifications::TargetPreview;
+        type ChatId = crate::types::notifications::TelegramChatId;
+        type TextSql = diesel::sql_types::Text;
 
         assert_eq!(decode::<NamespaceSql, Namespace>(b"prod-1").unwrap().as_str(), "prod-1");
         assert_eq!(
@@ -431,6 +526,68 @@ mod tests {
         assert_eq!(
             refused::<SignatureSql, Signature>(b"bad"),
             "signature must be printable non-whitespace <key-name>:<signature>, at most 512 bytes"
+        );
+
+        assert_eq!(
+            decode::<TokenNameSql, TokenName>(b"claude-desktop").unwrap().as_str(),
+            "claude-desktop"
+        );
+        assert_eq!(
+            refused::<TokenNameSql, TokenName>(b"BAD"),
+            "an mcp_token_name that name must be lowercase alphanumeric words joined by \
+             '.', '_' or '-', at most 64 bytes"
+        );
+
+        assert_eq!(decode::<TextSql, ChannelName>(b"alerts").unwrap().as_str(), "alerts");
+        assert_eq!(
+            refused::<TextSql, ChannelName>(b"   "),
+            "notification channel name: must not be empty"
+        );
+
+        assert_eq!(
+            decode::<TextSql, Preview>(b"https://hooks.example/a").unwrap().as_str(),
+            "https://hooks.example/a"
+        );
+        assert_eq!(
+            refused::<TextSql, Preview>(b""),
+            "notification target preview: must not be empty"
+        );
+
+        assert_eq!(
+            decode::<TextSql, ChatId>(b"@garimpo_alerts").unwrap().as_str(),
+            "@garimpo_alerts"
+        );
+        assert_eq!(
+            refused::<TextSql, ChatId>(b"bad"),
+            "telegram chat id: must be a numeric Telegram chat ID or @username"
+        );
+    }
+
+    #[test]
+    fn stored_integers_decode_or_are_refused_with_the_error_of_their_type() {
+        type HttpStatus = crate::types::notifications::DeliveryHttpStatus;
+        type SmallIntSql = diesel::sql_types::SmallInt;
+        type DaysMask = crate::types::schedules::DaysOfWeekMask;
+        type DaysMaskSql = crate::schema::sql_types::DaysOfWeekMask;
+        type Duration = crate::types::schedules::ScheduleDurationSeconds;
+        type DurationSql = crate::schema::sql_types::ScheduleDurationSeconds;
+
+        assert_eq!(decode::<SmallIntSql, HttpStatus>(&200_i16.to_be_bytes()).unwrap().get(), 200);
+        assert_eq!(
+            refused::<SmallIntSql, HttpStatus>(&99_i16.to_be_bytes()),
+            "HTTP status 99 is not in 100..=999"
+        );
+
+        assert_eq!(decode::<DaysMaskSql, DaysMask>(&127_i16.to_be_bytes()).unwrap().get(), 127);
+        assert_eq!(
+            refused::<DaysMaskSql, DaysMask>(&0_i16.to_be_bytes()),
+            "days_of_week must select at least one day"
+        );
+
+        assert_eq!(decode::<DurationSql, Duration>(&3_600_i32.to_be_bytes()).unwrap().get(), 3_600);
+        assert_eq!(
+            refused::<DurationSql, Duration>(&0_i32.to_be_bytes()),
+            "duration_seconds must be at least 1"
         );
     }
 
