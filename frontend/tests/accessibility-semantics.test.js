@@ -27,6 +27,12 @@ let runsPage;
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
 let dataTable;
+/** @type {typeof import("../src/lib/components/ui/DataTable.svelte").measureTableScroll} */
+let measureTableScroll;
+/** @type {typeof import("../src/lib/components/ui/DataTable.svelte").transitionTableTooltip} */
+let transitionTableTooltip;
+/** @type {typeof import("../src/lib/components/ui/DataTable.svelte").CLOSED_TABLE_TOOLTIP_STATE} */
+let closedTableTooltipState;
 /** @type {import("svelte").Component<any>} */
 let statusBadge;
 
@@ -43,7 +49,11 @@ before(async () => {
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
-  dataTable = (await vite.ssrLoadModule("/src/lib/components/ui/DataTable.svelte")).default;
+  const dataTableModule = await vite.ssrLoadModule("/src/lib/components/ui/DataTable.svelte");
+  dataTable = dataTableModule.default;
+  measureTableScroll = dataTableModule.measureTableScroll;
+  transitionTableTooltip = dataTableModule.transitionTableTooltip;
+  closedTableTooltipState = dataTableModule.CLOSED_TABLE_TOOLTIP_STATE;
   statusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
 });
 
@@ -332,6 +342,163 @@ describe("DataTable semantics", () => {
       /<th[^>]*scope="col"[^>]*title="Median of up to three earlier main runs"[^>]*>/,
     );
     assert.match(body, /<tbody[^>]*class="[^"]*\bdivide-y\b[^"]*\bdivide-border-subtle\b[^"]*"/);
+  });
+
+  it("exposes region semantics without extra tab stops or edge fades when non-overflowing", () => {
+    const rows = createRawSnippet(() => ({
+      render: () => "<tr><td>alpha</td><td>ok</td></tr>",
+    }));
+    const { body } = render(dataTable, {
+      props: {
+        caption: "Operational Runs",
+        columns: [{ label: "Name" }, { label: "State" }],
+        children: rows,
+      },
+    });
+
+    assert.match(
+      body,
+      new RegExp(
+        `<div[^>]*role="region"[^>]*aria-label="Operational Runs"[^>]*` +
+          `class="[^"]*\\boverflow-x-auto\\b[^"]*"[^>]*>`,
+      ),
+    );
+    assert.doesNotMatch(body, /role="region"[^>]*tabindex=/);
+    assert.doesNotMatch(body, /data-table-scroll-fade=/);
+  });
+
+  it("computes horizontal overflow and edge fade state across scroll boundaries", () => {
+    /** @type {[number, number, number, boolean, boolean, boolean][]} */
+    const cases = [
+      [0, 800, 640, false, false, false],
+      [0, 342, 343, false, false, false],
+      [0, 342, 680, true, false, true],
+      [120, 342, 680, true, true, true],
+      [338, 342, 680, true, true, false],
+      [1, 342, 344, true, false, false],
+      [0, 0, 0, false, false, false],
+      [0, -10, 680, false, false, false],
+      [Number.NaN, 342, 680, false, false, false],
+      [Number.POSITIVE_INFINITY, 342, 680, false, false, false],
+      [0, Number.NaN, 680, false, false, false],
+    ];
+
+    for (const [
+      scrollLeft,
+      clientWidth,
+      scrollWidth,
+      canScroll,
+      showStartFade,
+      showEndFade,
+    ] of cases) {
+      assert.deepEqual(measureTableScroll({ scrollLeft, clientWidth, scrollWidth }), {
+        canScroll,
+        showStartFade,
+        showEndFade,
+      });
+    }
+  });
+
+  it("transitions column tooltip state without dual-open or stuck-toggle states", () => {
+    const columnCount = 3;
+
+    // Hover -> pin on click -> stays open on mouse leave -> closes on second click.
+    let state = transitionTableTooltip(
+      closedTableTooltipState,
+      { kind: "mouse_enter", columnIndex: 0 },
+      columnCount,
+    );
+    assert.deepEqual(state, { kind: "open", columnIndex: 0, reason: "hover" });
+
+    state = transitionTableTooltip(state, { kind: "toggle", columnIndex: 0 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 0, reason: "pinned" });
+
+    state = transitionTableTooltip(state, { kind: "mouse_leave", columnIndex: 0 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 0, reason: "pinned" });
+
+    state = transitionTableTooltip(state, { kind: "toggle", columnIndex: 0 }, columnCount);
+    assert.deepEqual(state, closedTableTooltipState);
+
+    // Keyboard focus opens and first toggle closes immediately; focus + hover retains active cue.
+    state = transitionTableTooltip(
+      closedTableTooltipState,
+      { kind: "focus", columnIndex: 1 },
+      columnCount,
+    );
+    assert.deepEqual(state, { kind: "open", columnIndex: 1, reason: "focus" });
+
+    assert.deepEqual(
+      transitionTableTooltip(state, { kind: "toggle", columnIndex: 1 }, columnCount),
+      closedTableTooltipState,
+    );
+
+    state = transitionTableTooltip(state, { kind: "mouse_enter", columnIndex: 1 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 1, reason: "hover-focus" });
+
+    state = transitionTableTooltip(state, { kind: "blur", columnIndex: 1 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 1, reason: "hover" });
+
+    // Switching to another column replaces the active tooltip; dismiss closes any state.
+    state = transitionTableTooltip(state, { kind: "mouse_enter", columnIndex: 2 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 2, reason: "hover" });
+
+    state = transitionTableTooltip(state, { kind: "dismiss" }, columnCount);
+    assert.deepEqual(state, closedTableTooltipState);
+
+    // Rejects out-of-range column indices and invalid column counts.
+    assert.throws(
+      () =>
+        transitionTableTooltip(
+          closedTableTooltipState,
+          { kind: "focus", columnIndex: 3 },
+          columnCount,
+        ),
+      /out of range/,
+    );
+    assert.throws(
+      () => transitionTableTooltip(closedTableTooltipState, { kind: "dismiss" }, 0),
+      /column count/,
+    );
+  });
+
+  it("exposes keyboard-focusable info tooltips only for columns with title descriptions", () => {
+    const rows = createRawSnippet(() => ({
+      render: () => "<tr><td>alpha</td><td class='text-right'>+0.5s</td></tr>",
+    }));
+    const { body } = render(dataTable, {
+      props: {
+        caption: "Slowest tests",
+        variant: "embedded",
+        density: "compact",
+        columns: [
+          { label: "Test" },
+          {
+            label: "Change from main median",
+            align: "right",
+            title: "Median of up to three earlier main runs",
+          },
+        ],
+        children: rows,
+      },
+    });
+
+    const buttons = extractElements(body, "button");
+    assert.equal(buttons.length, 1, "expected info button only on column with title");
+    assert.match(buttons[0], /\btype="button"/);
+    assert.match(buttons[0], /\baria-label="Change from main median info"/);
+    assert.match(buttons[0], /\baria-expanded="false"/);
+    const describedByMatch = /\baria-describedby="([^"]+)"/.exec(buttons[0]);
+    assert.ok(describedByMatch !== null, "expected aria-describedby on column info button");
+
+    const tooltipId = describedByMatch[1];
+    assert.match(
+      body,
+      new RegExp(
+        `<span[^>]*\\bid="${escapeRegExp(tooltipId)}"[^>]*\\brole="tooltip"[^>]*` +
+          `class="[^"]*\\binvisible\\b[^"]*"[^>]*>` +
+          `[\\s\\S]*?Median of up to three earlier main runs[\\s\\S]*?<\\/span>`,
+      ),
+    );
   });
 });
 
