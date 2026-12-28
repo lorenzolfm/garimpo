@@ -823,48 +823,6 @@ pub(super) fn started(
 }
 
 impl Loops {
-    async fn authorize(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-    ) -> Result<(), tonic::Status> {
-        let token = crate::grpc::audited::bearer_token(metadata)
-            .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
-        crate::grpc::admin::full_session(&self.state.database, &token).await?;
-        Ok(())
-    }
-
-    async fn write<R, F, Fut>(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-        rpc_name: &'static str,
-        audit_body: &serde_json::Value,
-        action: F,
-    ) -> Result<tonic::Response<R>, tonic::Status>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
-    {
-        let method =
-            crate::grpc::audited::method(database::queries::admin_logs::LOOPS_SERVICE, rpc_name);
-        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
-    }
-
-    async fn write_as<R, F, Fut>(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-        rpc_name: &'static str,
-        audit_body: &serde_json::Value,
-        action: F,
-    ) -> Result<tonic::Response<R>, tonic::Status>
-    where
-        F: FnOnce(database::types::Uuidv7) -> Fut,
-        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
-    {
-        let method =
-            crate::grpc::audited::method(database::queries::admin_logs::LOOPS_SERVICE, rpc_name);
-        crate::grpc::audited::write_as(&self.state, metadata, method, audit_body, action).await
-    }
-
     fn around(&self) -> features::inbox::detail::Around<'_> {
         let opener = self.state.issue_opener.as_deref();
         features::inbox::detail::Around {
@@ -1044,6 +1002,7 @@ fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_jso
 impl crate::grpc::whole::public::LoopsService for Loops {
     const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(6);
     const COUNT_ACT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const GET_INBOX_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(6);
     const SET_INBOX_GRADE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const START_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(7);
@@ -1075,7 +1034,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ListInboxRequest>,
     ) -> Result<tonic::Response<crate::proto::ListInboxResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let query = crate::grpc::inbox::parse_query(request.into_inner())?;
         let config = self.state.sentinel_config.as_ref();
         let inbox = features::inbox::inbox(&self.state.database, config, &query)
@@ -1088,7 +1047,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::CountActNowRequest>,
     ) -> Result<tonic::Response<crate::proto::CountActNowResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let found = features::inbox::count_act_now(&self.state.database)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
@@ -1096,6 +1055,17 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             problems: found.problems,
             is_partial: found.is_partial,
         }))
+    }
+
+    async fn get_inbox_summary(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetInboxSummaryRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetInboxSummaryResponse>, tonic::Status> {
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
+        let found = features::inbox::summary(&self.state.database)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::grpc::inbox::proto_summary(found)))
     }
 
     async fn set_inbox_grade(
@@ -1108,24 +1078,30 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "id": body.item.id,
             "grade": body.grade.as_str_name(),
         });
-        self.write_as(&metadata, "SetInboxGrade", &audit_body, |by| async move {
-            let id = crate::grpc::inbox::parse_ref(&body.item)?;
-            let grade = crate::grpc::inbox::parse_grade(body.grade);
-            let outcome = features::inbox::set_grade(&self.state.database, id, grade, Some(by))
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::inbox::SetGradeOutcome::Set { grade, reason } => {
-                    Ok(crate::proto::SetInboxGradeResponse {
-                        grade: crate::grpc::inbox::proto_grade(grade).into(),
-                        reason,
-                    })
-                },
-                features::inbox::SetGradeOutcome::NotFound => {
-                    Err(tonic::Status::not_found("this item is gone"))
-                },
-            }
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "SetInboxGrade"),
+            &audit_body,
+            |by| async move {
+                let id = crate::grpc::inbox::parse_ref(&body.item)?;
+                let grade = crate::grpc::inbox::parse_grade(body.grade);
+                let outcome = features::inbox::set_grade(&self.state.database, id, grade, Some(by))
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::inbox::SetGradeOutcome::Set { grade, reason } => {
+                        Ok(crate::proto::SetInboxGradeResponse {
+                            grade: crate::grpc::inbox::proto_grade(grade).into(),
+                            reason,
+                        })
+                    },
+                    features::inbox::SetGradeOutcome::NotFound => {
+                        Err(tonic::Status::not_found("this item is gone"))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -1133,7 +1109,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetInboxItemRequest>,
     ) -> Result<tonic::Response<crate::proto::GetInboxItemResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let id = crate::grpc::inbox::parse_ref(&request.into_inner().item)?;
         let keys = features::inbox::detail::Keys {
             cipher: &*self.state.cipher,
@@ -1168,8 +1144,14 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "design_version_public_id": body.design_version_public_id,
             "plan": body.plan.as_ref().map(crate::grpc::inbox::fix::audited_plan),
         });
-        self.write_as(&metadata, "StartInboxItem", &audit_body, |by| self.start_item(body, by))
-            .await
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "StartInboxItem"),
+            &audit_body,
+            |by| self.start_item(body, by),
+        )
+        .await
     }
 
     async fn archive_inbox_item(
@@ -1182,17 +1164,23 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "reason": body.reason.as_str_name(),
             "note": body.note,
         });
-        self.write_as(&metadata, "ArchiveInboxItem", &audit_body, |by| async move {
-            let id = crate::grpc::inbox::parse_ref(&body.item)?;
-            let reason = crate::grpc::inbox::detail::parse_reason(body.reason)?;
-            let note = crate::grpc::inbox::detail::parse_note(&body.note)?;
-            let pool = &self.state.database;
-            let outcome = features::inbox::deeds::archive(pool, id, reason, note, Some(by))
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            did(outcome)?;
-            Ok(crate::proto::ArchiveInboxItemResponse {})
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "ArchiveInboxItem"),
+            &audit_body,
+            |by| async move {
+                let id = crate::grpc::inbox::parse_ref(&body.item)?;
+                let reason = crate::grpc::inbox::detail::parse_reason(body.reason)?;
+                let note = crate::grpc::inbox::detail::parse_note(&body.note)?;
+                let pool = &self.state.database;
+                let outcome = features::inbox::deeds::archive(pool, id, reason, note, Some(by))
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                did(outcome)?;
+                Ok(crate::proto::ArchiveInboxItemResponse {})
+            },
+        )
         .await
     }
 
@@ -1205,15 +1193,22 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "item": audited_ref(&body.item),
             "is_hearted": body.is_hearted,
         });
-        self.write_as(&metadata, "SetInboxHeart", &audit_body, |by| async move {
-            let id = crate::grpc::inbox::parse_ref(&body.item)?;
-            let pool = &self.state.database;
-            let outcome = features::inbox::deeds::set_heart(pool, id, body.is_hearted, Some(by))
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            did(outcome)?;
-            Ok(crate::proto::SetInboxHeartResponse {})
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "SetInboxHeart"),
+            &audit_body,
+            |by| async move {
+                let id = crate::grpc::inbox::parse_ref(&body.item)?;
+                let pool = &self.state.database;
+                let outcome =
+                    features::inbox::deeds::set_heart(pool, id, body.is_hearted, Some(by))
+                        .await
+                        .map_err(|error| crate::grpc::database_status(&error))?;
+                did(outcome)?;
+                Ok(crate::proto::SetInboxHeartResponse {})
+            },
+        )
         .await
     }
 
@@ -1226,20 +1221,26 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "item": audited_ref(&body.item),
             "hours": body.hours,
         });
-        self.write_as(&metadata, "SnoozeInboxItem", &audit_body, |by| async move {
-            let features::inbox::item::ItemId::Finding(fingerprint) =
-                crate::grpc::inbox::parse_ref(&body.item)?
-            else {
-                return Err(crate::grpc::analyses::invalid("item", "only a finding can wait"));
-            };
-            let length = crate::grpc::sentinel::parse_snooze(body.hours)?;
-            let pool = &self.state.database;
-            let outcome = features::inbox::deeds::snooze(pool, fingerprint, length, Some(by))
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            did(outcome)?;
-            Ok(crate::proto::SnoozeInboxItemResponse {})
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "SnoozeInboxItem"),
+            &audit_body,
+            |by| async move {
+                let features::inbox::item::ItemId::Finding(fingerprint) =
+                    crate::grpc::inbox::parse_ref(&body.item)?
+                else {
+                    return Err(crate::grpc::analyses::invalid("item", "only a finding can wait"));
+                };
+                let length = crate::grpc::sentinel::parse_snooze(body.hours)?;
+                let pool = &self.state.database;
+                let outcome = features::inbox::deeds::snooze(pool, fingerprint, length, Some(by))
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                did(outcome)?;
+                Ok(crate::proto::SnoozeInboxItemResponse {})
+            },
+        )
         .await
     }
 
@@ -1249,19 +1250,28 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     ) -> Result<tonic::Response<crate::proto::UnmuteInboxItemResponse>, tonic::Status> {
         let (metadata, _, body) = request.into_parts();
         let audit_body = serde_json::json!({ "item": audited_ref(&body.item) });
-        self.write_as(&metadata, "UnmuteInboxItem", &audit_body, |by| async move {
-            let features::inbox::item::ItemId::Finding(fingerprint) =
-                crate::grpc::inbox::parse_ref(&body.item)?
-            else {
-                return Err(crate::grpc::analyses::invalid("item", "only a finding can be muted"));
-            };
-            let pool = &self.state.database;
-            let outcome = features::inbox::deeds::unmute(pool, fingerprint, Some(by))
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            did(outcome)?;
-            Ok(crate::proto::UnmuteInboxItemResponse {})
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "UnmuteInboxItem"),
+            &audit_body,
+            |by| async move {
+                let features::inbox::item::ItemId::Finding(fingerprint) =
+                    crate::grpc::inbox::parse_ref(&body.item)?
+                else {
+                    return Err(crate::grpc::analyses::invalid(
+                        "item",
+                        "only a finding can be muted",
+                    ));
+                };
+                let pool = &self.state.database;
+                let outcome = features::inbox::deeds::unmute(pool, fingerprint, Some(by))
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                did(outcome)?;
+                Ok(crate::proto::UnmuteInboxItemResponse {})
+            },
+        )
         .await
     }
 
@@ -1271,16 +1281,22 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     ) -> Result<tonic::Response<crate::proto::CheckFixNowResponse>, tonic::Status> {
         let (metadata, _, body) = request.into_parts();
         let audit_body = serde_json::json!({ "item": audited_ref(&body.item) });
-        self.write_as(&metadata, "CheckFixNow", &audit_body, |by| async move {
-            let id = crate::grpc::inbox::parse_ref(&body.item)?;
-            let config = self.state.sentinel_config.as_ref();
-            let asking =
-                features::fixes::acts::check_now(&self.state.database, config, id, Some(by));
-            let outcome =
-                Box::pin(asking).await.map_err(|error| crate::grpc::database_status(&error))?;
-            did(outcome)?;
-            Ok(crate::proto::CheckFixNowResponse {})
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "CheckFixNow"),
+            &audit_body,
+            |by| async move {
+                let id = crate::grpc::inbox::parse_ref(&body.item)?;
+                let config = self.state.sentinel_config.as_ref();
+                let asking =
+                    features::fixes::acts::check_now(&self.state.database, config, id, Some(by));
+                let outcome =
+                    Box::pin(asking).await.map_err(|error| crate::grpc::database_status(&error))?;
+                did(outcome)?;
+                Ok(crate::proto::CheckFixNowResponse {})
+            },
+        )
         .await
     }
 
@@ -1293,16 +1309,22 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "item": audited_ref(&body.item),
             "verdict": body.verdict.as_str_name(),
         });
-        self.write_as(&metadata, "OverruleFix", &audit_body, |by| async move {
-            let id = crate::grpc::inbox::parse_ref(&body.item)?;
-            let verdict = crate::grpc::inbox::fix::parse_verdict(body.verdict)?;
-            let pool = &self.state.database;
-            let outcome = features::fixes::acts::overrule(pool, id, verdict, Some(by))
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            did(outcome)?;
-            Ok(crate::proto::OverruleFixResponse {})
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "OverruleFix"),
+            &audit_body,
+            |by| async move {
+                let id = crate::grpc::inbox::parse_ref(&body.item)?;
+                let verdict = crate::grpc::inbox::fix::parse_verdict(body.verdict)?;
+                let pool = &self.state.database;
+                let outcome = features::fixes::acts::overrule(pool, id, verdict, Some(by))
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                did(outcome)?;
+                Ok(crate::proto::OverruleFixResponse {})
+            },
+        )
         .await
     }
 
@@ -1315,23 +1337,30 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "item": audited_ref(&body.item),
             "answer": body.answer.as_str_name(),
         });
-        self.write_as(&metadata, "AnswerFixIssue", &audit_body, |by| async move {
-            let id = crate::grpc::inbox::parse_ref(&body.item)?;
-            let answer = crate::grpc::inbox::fix::parse_answer(body.answer)?;
-            let opener = self.state.issue_opener.as_deref();
-            let answering = features::fixes::acts::answer(
-                &self.state.database,
-                opener,
-                self.around(),
-                id,
-                answer,
-                Some(by),
-            );
-            let outcome =
-                Box::pin(answering).await.map_err(|error| crate::grpc::database_status(&error))?;
-            let issue = Some(crate::grpc::inbox::fix::answered(outcome)?);
-            Ok(crate::proto::AnswerFixIssueResponse { issue })
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "AnswerFixIssue"),
+            &audit_body,
+            |by| async move {
+                let id = crate::grpc::inbox::parse_ref(&body.item)?;
+                let answer = crate::grpc::inbox::fix::parse_answer(body.answer)?;
+                let opener = self.state.issue_opener.as_deref();
+                let answering = features::fixes::acts::answer(
+                    &self.state.database,
+                    opener,
+                    self.around(),
+                    id,
+                    answer,
+                    Some(by),
+                );
+                let outcome = Box::pin(answering)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                let issue = Some(crate::grpc::inbox::fix::answered(outcome)?);
+                Ok(crate::proto::AnswerFixIssueResponse { issue })
+            },
+        )
         .await
     }
 
@@ -1339,7 +1368,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetProjectLoopsRequest>,
     ) -> Result<tonic::Response<crate::proto::GetProjectLoopsResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let slug = request
             .into_inner()
             .project_slug
@@ -1364,7 +1393,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetLoopRequest>,
     ) -> Result<tonic::Response<crate::proto::GetLoopResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let id = request.into_inner().loop_public_id;
         let id = crate::grpc::domain::parse_uuid("loop_public_id", &id)?;
         let outcome = features::loops::get(&self.state.database, id)
@@ -1385,7 +1414,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetSuggestionRequest>,
     ) -> Result<tonic::Response<crate::proto::GetSuggestionResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let id = request.into_inner().suggestion_public_id;
         let id = crate::grpc::domain::parse_uuid("suggestion_public_id", &id)?;
         let outcome = features::loops::suggestion(&self.state.database, id)
@@ -1414,23 +1443,30 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "url": req.url,
             "body": req.body,
         });
-        self.write(&metadata, "AddContextItem", &audit_body, || async {
-            let lookup = parse_project(&req.project_public_id)?;
-            let title = parse("title", &req.title)?;
-            let new = parse_context(req.kind, req.url, req.body)?;
-            let outcome = features::loops::add_context(&self.state.database, lookup, title, new)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::loops::AddContextOutcome::Added(item) => {
-                    Ok(crate::proto::AddContextItemResponse { item: Some(proto_context(item)) })
-                },
-                features::loops::AddContextOutcome::ProjectNotFound => Err(project_not_found()),
-                features::loops::AddContextOutcome::TooMany => {
-                    Err(tonic::Status::resource_exhausted("remove some of the context first"))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "AddContextItem"),
+            &audit_body,
+            || async {
+                let lookup = parse_project(&req.project_public_id)?;
+                let title = parse("title", &req.title)?;
+                let new = parse_context(req.kind, req.url, req.body)?;
+                let outcome =
+                    features::loops::add_context(&self.state.database, lookup, title, new)
+                        .await
+                        .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::loops::AddContextOutcome::Added(item) => {
+                        Ok(crate::proto::AddContextItemResponse { item: Some(proto_context(item)) })
+                    },
+                    features::loops::AddContextOutcome::ProjectNotFound => Err(project_not_found()),
+                    features::loops::AddContextOutcome::TooMany => {
+                        Err(tonic::Status::resource_exhausted("remove some of the context first"))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -1440,20 +1476,26 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     ) -> Result<tonic::Response<crate::proto::RemoveContextItemResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
         let audit_body = serde_json::json!({ "item_public_id": req.item_public_id });
-        self.write(&metadata, "RemoveContextItem", &audit_body, || async {
-            let id = crate::grpc::domain::parse_uuid("item_public_id", &req.item_public_id)?;
-            let outcome = features::loops::remove_context(&self.state.database, id)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::loops::RemoveContextOutcome::Removed => {
-                    Ok(crate::proto::RemoveContextItemResponse {})
-                },
-                features::loops::RemoveContextOutcome::NotFound => {
-                    Err(tonic::Status::not_found("this context is already gone"))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "RemoveContextItem"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid("item_public_id", &req.item_public_id)?;
+                let outcome = features::loops::remove_context(&self.state.database, id)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::loops::RemoveContextOutcome::Removed => {
+                        Ok(crate::proto::RemoveContextItemResponse {})
+                    },
+                    features::loops::RemoveContextOutcome::NotFound => {
+                        Err(tonic::Status::not_found("this context is already gone"))
+                    },
+                }
+            },
+        )
         .await
     }
 
@@ -1466,15 +1508,21 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "project_public_id": req.project_public_id,
             "settings": audited_settings(&req.settings),
         });
-        self.write(&metadata, "CreateLoop", &audit_body, || async {
-            let lookup = parse_project(&req.project_public_id)?;
-            let settings = parse_settings(req.settings)?;
-            let outcome = features::loops::create(&self.state.database, lookup, settings)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            let found = saved(outcome, project_not_found)?;
-            Ok(crate::proto::CreateLoopResponse { loop_public_id: found.public_id.to_string() })
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "CreateLoop"),
+            &audit_body,
+            || async {
+                let lookup = parse_project(&req.project_public_id)?;
+                let settings = parse_settings(req.settings)?;
+                let outcome = features::loops::create(&self.state.database, lookup, settings)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                let found = saved(outcome, project_not_found)?;
+                Ok(crate::proto::CreateLoopResponse { loop_public_id: found.public_id.to_string() })
+            },
+        )
         .await
     }
 
@@ -1487,15 +1535,21 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "loop_public_id": req.loop_public_id,
             "settings": audited_settings(&req.settings),
         });
-        self.write(&metadata, "UpdateLoop", &audit_body, || async {
-            let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
-            let settings = parse_settings(req.settings)?;
-            let outcome = features::loops::update(&self.state.database, id, settings)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            saved(outcome, loop_not_found)?;
-            Ok(crate::proto::UpdateLoopResponse {})
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "UpdateLoop"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
+                let settings = parse_settings(req.settings)?;
+                let outcome = features::loops::update(&self.state.database, id, settings)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                saved(outcome, loop_not_found)?;
+                Ok(crate::proto::UpdateLoopResponse {})
+            },
+        )
         .await
     }
 
@@ -1506,20 +1560,26 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         let (metadata, _, req) = request.into_parts();
         let audit_body =
             serde_json::json!({ "loop_public_id": req.loop_public_id, "paused": req.paused });
-        self.write(&metadata, "SetLoopPaused", &audit_body, || async {
-            let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
-            let outcome = features::loops::set_paused(&self.state.database, id, req.paused)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::loops::PauseOutcome::Set { cancelled } => {
-                    Ok(crate::proto::SetLoopPausedResponse {
-                        cancelled: u32::try_from(cancelled).unwrap_or(u32::MAX),
-                    })
-                },
-                features::loops::PauseOutcome::NotFound => Err(loop_not_found()),
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "SetLoopPaused"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
+                let outcome = features::loops::set_paused(&self.state.database, id, req.paused)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::loops::PauseOutcome::Set { cancelled } => {
+                        Ok(crate::proto::SetLoopPausedResponse {
+                            cancelled: u32::try_from(cancelled).unwrap_or(u32::MAX),
+                        })
+                    },
+                    features::loops::PauseOutcome::NotFound => Err(loop_not_found()),
+                }
+            },
+        )
         .await
     }
 
@@ -1529,20 +1589,26 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     ) -> Result<tonic::Response<crate::proto::RunLoopResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
         let audit_body = serde_json::json!({ "loop_public_id": req.loop_public_id });
-        self.write(&metadata, "RunLoop", &audit_body, || async {
-            let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
-            let outcome = features::loops::run(&self.state.database, id)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            let answer = |run: &database::queries::analyses::Analysis, already_open| {
-                Ok(crate::proto::RunLoopResponse {
-                    run_public_id: run.public_id.to_string(),
-                    already_open,
-                })
-            };
-            let (run, already_open) = queued(outcome)?;
-            answer(&run, already_open)
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "RunLoop"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid("loop_public_id", &req.loop_public_id)?;
+                let outcome = features::loops::run(&self.state.database, id)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                let answer = |run: &database::queries::analyses::Analysis, already_open| {
+                    Ok(crate::proto::RunLoopResponse {
+                        run_public_id: run.public_id.to_string(),
+                        already_open,
+                    })
+                };
+                let (run, already_open) = queued(outcome)?;
+                answer(&run, already_open)
+            },
+        )
         .await
     }
 
@@ -1558,35 +1624,43 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "issue_body": req.issue_body,
             "design_version_public_id": req.design_version_public_id,
         });
-        self.write_as(&metadata, "StartSuggestion", &audit_body, |by| async move {
-            let id =
-                crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
-            let option = usize::try_from(req.option)
-                .map_err(|error| crate::grpc::analyses::invalid("option", error))?;
-            let version = req
-                .design_version_public_id
-                .map(|raw| crate::grpc::domain::parse_uuid("design_version_public_id", &raw))
-                .transpose()?;
-            let draft = features::loops::brief::Draft::parse(&req.issue_title, &req.issue_body)
-                .map_err(|error| crate::grpc::analyses::invalid("issue", error))?;
-            let opener = self.state.issue_opener.as_deref();
-            let outcome = features::loops::start(
-                &self.state.database,
-                opener,
-                id,
-                option,
-                version,
-                &draft,
-                Some(by),
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-            let (issue_number, issue_url) = started(outcome)?;
-            Ok(crate::proto::StartSuggestionResponse {
-                issue_number: positive(issue_number),
-                issue_url,
-            })
-        })
+        crate::grpc::audited::write_as(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "StartSuggestion"),
+            &audit_body,
+            |by| async move {
+                let id = crate::grpc::domain::parse_uuid(
+                    "suggestion_public_id",
+                    &req.suggestion_public_id,
+                )?;
+                let option = usize::try_from(req.option)
+                    .map_err(|error| crate::grpc::analyses::invalid("option", error))?;
+                let version = req
+                    .design_version_public_id
+                    .map(|raw| crate::grpc::domain::parse_uuid("design_version_public_id", &raw))
+                    .transpose()?;
+                let draft = features::loops::brief::Draft::parse(&req.issue_title, &req.issue_body)
+                    .map_err(|error| crate::grpc::analyses::invalid("issue", error))?;
+                let opener = self.state.issue_opener.as_deref();
+                let outcome = features::loops::start(
+                    &self.state.database,
+                    opener,
+                    id,
+                    option,
+                    version,
+                    &draft,
+                    Some(by),
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+                let (issue_number, issue_url) = started(outcome)?;
+                Ok(crate::proto::StartSuggestionResponse {
+                    issue_number: positive(issue_number),
+                    issue_url,
+                })
+            },
+        )
         .await
     }
 
@@ -1599,16 +1673,24 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "suggestion_public_id": req.suggestion_public_id,
             "reason": req.reason,
         });
-        self.write(&metadata, "DismissSuggestion", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
-            let reason = parse("reason", &req.reason)?;
-            let outcome = features::loops::dismiss(&self.state.database, id, reason)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            answered(outcome)?;
-            Ok(crate::proto::DismissSuggestionResponse {})
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "DismissSuggestion"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid(
+                    "suggestion_public_id",
+                    &req.suggestion_public_id,
+                )?;
+                let reason = parse("reason", &req.reason)?;
+                let outcome = features::loops::dismiss(&self.state.database, id, reason)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                answered(outcome)?;
+                Ok(crate::proto::DismissSuggestionResponse {})
+            },
+        )
         .await
     }
 
@@ -1622,30 +1704,38 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "outcome": req.outcome.as_str_name(),
             "note": req.note,
         });
-        self.write(&metadata, "ReflectSuggestion", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
-            let result = match req.outcome {
-                crate::proto::SuggestionOutcome::Worked => {
-                    database::types::loops::SuggestionOutcome::Worked
-                },
-                crate::proto::SuggestionOutcome::DidNotWork => {
-                    database::types::loops::SuggestionOutcome::DidNotWork
-                },
-                crate::proto::SuggestionOutcome::Unclear => {
-                    database::types::loops::SuggestionOutcome::Unclear
-                },
-                crate::proto::SuggestionOutcome::Unspecified => {
-                    return Err(crate::grpc::analyses::invalid("outcome", "must be given"));
-                },
-            };
-            let note = parse_optional("note", req.note)?;
-            let outcome = features::loops::reflect(&self.state.database, id, result, note)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            answered(outcome)?;
-            Ok(crate::proto::ReflectSuggestionResponse {})
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "ReflectSuggestion"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid(
+                    "suggestion_public_id",
+                    &req.suggestion_public_id,
+                )?;
+                let result = match req.outcome {
+                    crate::proto::SuggestionOutcome::Worked => {
+                        database::types::loops::SuggestionOutcome::Worked
+                    },
+                    crate::proto::SuggestionOutcome::DidNotWork => {
+                        database::types::loops::SuggestionOutcome::DidNotWork
+                    },
+                    crate::proto::SuggestionOutcome::Unclear => {
+                        database::types::loops::SuggestionOutcome::Unclear
+                    },
+                    crate::proto::SuggestionOutcome::Unspecified => {
+                        return Err(crate::grpc::analyses::invalid("outcome", "must be given"));
+                    },
+                };
+                let note = parse_optional("note", req.note)?;
+                let outcome = features::loops::reflect(&self.state.database, id, result, note)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                answered(outcome)?;
+                Ok(crate::proto::ReflectSuggestionResponse {})
+            },
+        )
         .await
     }
 
@@ -1653,7 +1743,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetDesignScreenRequest>,
     ) -> Result<tonic::Response<crate::proto::GetDesignScreenResponse>, tonic::Status> {
-        self.authorize(request.metadata()).await?;
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let req = request.into_inner();
         let suggestion =
             crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
@@ -1683,25 +1773,33 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "viewport": req.viewport.as_str_name(),
             "body": req.body,
         });
-        self.write(&metadata, "CommentOnDesign", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
-            let version = req
-                .version_public_id
-                .map(|raw| crate::grpc::domain::parse_uuid("version_public_id", &raw))
-                .transpose()?;
-            let new = database::queries::designs::NewComment {
-                version,
-                viewport: crate::grpc::analyses::parse_viewport(req.viewport)?,
-                region: req.region.as_ref().map(parse_region).transpose()?,
-                body: parse("body", &req.body)?,
-            };
-            let outcome = features::loops::comment(&self.state.database, id, new)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            commented(outcome)?;
-            Ok(crate::proto::CommentOnDesignResponse {})
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "CommentOnDesign"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid(
+                    "suggestion_public_id",
+                    &req.suggestion_public_id,
+                )?;
+                let version = req
+                    .version_public_id
+                    .map(|raw| crate::grpc::domain::parse_uuid("version_public_id", &raw))
+                    .transpose()?;
+                let new = database::queries::designs::NewComment {
+                    version,
+                    viewport: crate::grpc::analyses::parse_viewport(req.viewport)?,
+                    region: req.region.as_ref().map(parse_region).transpose()?,
+                    body: parse("body", &req.body)?,
+                };
+                let outcome = features::loops::comment(&self.state.database, id, new)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                commented(outcome)?;
+                Ok(crate::proto::CommentOnDesignResponse {})
+            },
+        )
         .await
     }
 
@@ -1714,17 +1812,25 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "suggestion_public_id": req.suggestion_public_id,
             "comment_public_id": req.comment_public_id,
         });
-        self.write(&metadata, "RemoveDesignComment", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
-            let comment =
-                crate::grpc::domain::parse_uuid("comment_public_id", &req.comment_public_id)?;
-            let outcome = features::loops::remove_comment(&self.state.database, id, comment)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            commented(outcome)?;
-            Ok(crate::proto::RemoveDesignCommentResponse {})
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "RemoveDesignComment"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid(
+                    "suggestion_public_id",
+                    &req.suggestion_public_id,
+                )?;
+                let comment =
+                    crate::grpc::domain::parse_uuid("comment_public_id", &req.comment_public_id)?;
+                let outcome = features::loops::remove_comment(&self.state.database, id, comment)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                commented(outcome)?;
+                Ok(crate::proto::RemoveDesignCommentResponse {})
+            },
+        )
         .await
     }
 
@@ -1737,40 +1843,48 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "suggestion_public_id": req.suggestion_public_id,
             "version_public_id": req.version_public_id,
         });
-        self.write(&metadata, "ReviseDesign", &audit_body, || async {
-            let id =
-                crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
-            let version =
-                crate::grpc::domain::parse_uuid("version_public_id", &req.version_public_id)?;
-            let outcome = features::loops::revise(&self.state.database, id, version)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::loops::ReviseOutcome::Run(outcome) => {
-                    let (run, already_open) = queued(*outcome)?;
-                    Ok(crate::proto::ReviseDesignResponse {
-                        run_public_id: run.public_id.to_string(),
-                        already_open,
-                    })
-                },
-                features::loops::ReviseOutcome::NotFound => Err(suggestion_not_found()),
-                features::loops::ReviseOutcome::NoSuchVersion => {
-                    Err(tonic::Status::not_found("the design has no such version"))
-                },
-                features::loops::ReviseOutcome::NotNew(state) => Err(wrong_state(state)),
-                features::loops::ReviseOutcome::BeingStarted => Err(being_started()),
-                features::loops::ReviseOutcome::NothingToChange => {
-                    Err(tonic::Status::failed_precondition(
-                        "say what to change in a comment on this version first",
-                    ))
-                },
-                features::loops::ReviseOutcome::TooManyVersions => {
-                    Err(tonic::Status::resource_exhausted(
-                        "this option has the most versions it can have",
-                    ))
-                },
-            }
-        })
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "ReviseDesign"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid(
+                    "suggestion_public_id",
+                    &req.suggestion_public_id,
+                )?;
+                let version =
+                    crate::grpc::domain::parse_uuid("version_public_id", &req.version_public_id)?;
+                let outcome = features::loops::revise(&self.state.database, id, version)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::loops::ReviseOutcome::Run(outcome) => {
+                        let (run, already_open) = queued(*outcome)?;
+                        Ok(crate::proto::ReviseDesignResponse {
+                            run_public_id: run.public_id.to_string(),
+                            already_open,
+                        })
+                    },
+                    features::loops::ReviseOutcome::NotFound => Err(suggestion_not_found()),
+                    features::loops::ReviseOutcome::NoSuchVersion => {
+                        Err(tonic::Status::not_found("the design has no such version"))
+                    },
+                    features::loops::ReviseOutcome::NotNew(state) => Err(wrong_state(state)),
+                    features::loops::ReviseOutcome::BeingStarted => Err(being_started()),
+                    features::loops::ReviseOutcome::NothingToChange => {
+                        Err(tonic::Status::failed_precondition(
+                            "say what to change in a comment on this version first",
+                        ))
+                    },
+                    features::loops::ReviseOutcome::TooManyVersions => {
+                        Err(tonic::Status::resource_exhausted(
+                            "this option has the most versions it can have",
+                        ))
+                    },
+                }
+            },
+        )
         .await
     }
 }

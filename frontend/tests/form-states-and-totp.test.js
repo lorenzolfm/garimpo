@@ -38,8 +38,16 @@ let totpPage;
 let passwordPage;
 /** @type {import("svelte").Component<any>} */
 let passkeysPage;
+/** @type {import("svelte").Component<any>} */
+let loginPage;
 /** @type {typeof import("../src/lib/qr").encodeQrSvg} */
 let encodeQrSvg;
+/** @type {typeof import("../src/lib/auth-ui").resolveLoginError} */
+let resolveLoginError;
+/** @type {typeof import("../src/lib/auth-ui").resolveLoginPasskeyCard} */
+let resolveLoginPasskeyCard;
+/** @type {typeof import("../src/lib/auth-ui").resolvePasskeyRemoveState} */
+let resolvePasskeyRemoveState;
 
 /** @param {string} path */
 function rawMethod(path) {
@@ -115,7 +123,10 @@ before(async () => {
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
   passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
   passkeysPage = (await vite.ssrLoadModule("/src/routes/admin/passkeys/+page.svelte")).default;
+  loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   ({ encodeQrSvg } = await vite.ssrLoadModule("/src/lib/qr.ts"));
+  ({ resolveLoginError, resolveLoginPasskeyCard, resolvePasskeyRemoveState } =
+    await vite.ssrLoadModule("/src/lib/auth-ui.ts"));
 
   http = createHttpServer(vite.middlewares);
   http.listen(0, "127.0.0.1");
@@ -364,6 +375,178 @@ describe("TOTP state propagation across admin security routes", () => {
       },
     });
     assert.match(recovery.body, /Recovery code/);
+  });
+
+  it("uses three-state WebAuthn checking and inline removal errors on /admin/passkeys", () => {
+    const passkeys = {
+      ok: true,
+      items: [
+        { credentialId: "cred-1", name: "YubiKey 5C", addedAt: "2026-01-01T00:00:00Z" },
+        { credentialId: "cred-2", name: "MacBook Pro", addedAt: "2026-01-02T00:00:00Z" },
+      ],
+    };
+
+    const initial = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: null,
+      },
+    });
+    assert.match(initial.body, /Checking browser passkey support\.\.\./);
+    assert.doesNotMatch(
+      initial.body,
+      /WebAuthn passkeys are not supported in this browser context\./,
+    );
+
+    const inlineErr = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: { removeCredentialId: "cred-1", removeError: "Invalid TOTP code." },
+      },
+    });
+    const formMatch = inlineErr.body.match(/<form\b[^>]*id="rm-form-cred-1"[^>]*>[\s\S]*?<\/form>/);
+    assert.ok(formMatch, "expected #rm-form-cred-1 to be rendered");
+    assert.match(formMatch[0], /role="alert"[^>]*>[\s\S]*Invalid TOTP code\./);
+    assert.equal(
+      inlineErr.body.match(/Invalid TOTP code\./g)?.length,
+      1,
+      "removal error should appear only once inside the open row form",
+    );
+
+    const missingRowErr = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: { removeCredentialId: "deleted-elsewhere", removeError: "Passkey not found." },
+      },
+    });
+    assert.match(missingRowErr.body, /role="alert"[^>]*>[\s\S]*Passkey not found\./);
+    assert.doesNotMatch(missingRowErr.body, /id="rm-form-/);
+
+    const failedListErr = render(passkeysPage, {
+      props: {
+        data: {
+          pageTitle: "Passkeys",
+          totpEnabled: true,
+          passkeys: { ok: false, message: "Backend unavailable." },
+        },
+        form: { removeCredentialId: "cred-1", removeError: "Could not remove passkey." },
+      },
+    });
+    assert.match(failedListErr.body, /role="alert"[^>]*>[\s\S]*Could not remove passkey\./);
+    assert.doesNotMatch(failedListErr.body, /id="rm-form-/);
+  });
+
+  it("keeps passkey removal state invariants across dismiss, reopen, and missing rows", () => {
+    const ids = new Set(["cred-1", "cred-2"]);
+    const failedForm = { removeCredentialId: "cred-1", removeError: "Invalid TOTP code." };
+
+    assert.deepEqual(resolvePasskeyRemoveState(failedForm, null, ids), {
+      activeRemoveId: "cred-1",
+      errorPlacement: { kind: "inline", credentialId: "cred-1", message: "Invalid TOTP code." },
+    });
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(failedForm, { forForm: failedForm, state: "closed" }, ids),
+      { activeRemoveId: null, errorPlacement: { kind: "none" } },
+    );
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(
+        failedForm,
+        { forForm: failedForm, state: "open", credentialId: "cred-1" },
+        ids,
+      ),
+      { activeRemoveId: "cred-1", errorPlacement: { kind: "none" } },
+    );
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(
+        failedForm,
+        { forForm: failedForm, state: "closed" },
+        new Set(["cred-2"]),
+      ),
+      { activeRemoveId: null, errorPlacement: { kind: "none" } },
+    );
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(
+        { removeCredentialId: "deleted-elsewhere", removeError: "Passkey not found." },
+        null,
+        ids,
+      ),
+      { activeRemoveId: null, errorPlacement: { kind: "banner", message: "Passkey not found." } },
+    );
+
+    const newerFailedForm = { removeCredentialId: "cred-1", removeError: "Wrong password." };
+    assert.deepEqual(
+      resolvePasskeyRemoveState(newerFailedForm, { forForm: failedForm, state: "closed" }, ids),
+      {
+        activeRemoveId: "cred-1",
+        errorPlacement: { kind: "inline", credentialId: "cred-1", message: "Wrong password." },
+      },
+    );
+  });
+
+  it("renders passkey checking state and resolves login card and errors without overlap", () => {
+    const { body } = render(loginPage, {
+      props: {
+        data: { pageTitle: "Sign In", next: "/" },
+        form: null,
+      },
+    });
+    const passkeySection = body.match(/<section\b[^>]*>[\s\S]*?Passkey[\s\S]*?<\/section>/);
+    assert.ok(passkeySection, "expected Passkey section to render during SSR checking");
+    assert.match(passkeySection[0], /Checking browser passkey support\.\.\./);
+    assert.match(passkeySection[0], /class="[^"]*\bflex-wrap\b[^"]*"/);
+    assert.match(
+      passkeySection[0],
+      /<button\b[^>]*disabled[^>]*>[\s\S]*Checking\.\.\.[\s\S]*<\/button>/,
+    );
+
+    assert.deepEqual(resolveLoginPasskeyCard("unsupported", "idle"), { visible: false });
+    assert.deepEqual(resolveLoginPasskeyCard("checking", "idle"), {
+      visible: true,
+      description: "Checking browser passkey support...",
+      buttonLabel: "Checking...",
+      buttonDisabled: true,
+    });
+    assert.deepEqual(resolveLoginPasskeyCard("supported", "idle"), {
+      visible: true,
+      description: "Authenticate directly with a registered security key.",
+      buttonLabel: "Sign in with passkey",
+      buttonDisabled: false,
+    });
+    assert.deepEqual(resolveLoginPasskeyCard("supported", "passkey"), {
+      visible: true,
+      description: "Authenticate directly with a registered security key.",
+      buttonLabel: "Waiting...",
+      buttonDisabled: true,
+    });
+    assert.deepEqual(resolveLoginPasskeyCard("supported", "password"), {
+      visible: true,
+      description: "Authenticate directly with a registered security key.",
+      buttonLabel: "Sign in with passkey",
+      buttonDisabled: true,
+    });
+    assert.throws(() => resolveLoginPasskeyCard("checking", "passkey"), /Invariant violation/);
+
+    const failedPasswordForm = { error: "Invalid email or password." };
+    assert.deepEqual(resolveLoginError(failedPasswordForm, null, null), {
+      kind: "password",
+      message: "Invalid email or password.",
+    });
+    assert.deepEqual(resolveLoginError(failedPasswordForm, failedPasswordForm, null), {
+      kind: "none",
+    });
+    assert.deepEqual(
+      resolveLoginError(failedPasswordForm, failedPasswordForm, "Passkey verification cancelled."),
+      { kind: "passkey", message: "Passkey verification cancelled." },
+    );
+    const nextFailedPasswordForm = { error: "Invalid TOTP code." };
+    assert.deepEqual(resolveLoginError(nextFailedPasswordForm, failedPasswordForm, null), {
+      kind: "password",
+      message: "Invalid TOTP code.",
+    });
   });
 });
 

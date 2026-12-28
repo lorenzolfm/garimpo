@@ -6,8 +6,6 @@ pub mod reflect;
 pub mod review;
 pub mod verify;
 
-use base64::Engine as _;
-
 pub const LEASE: time::Duration = time::Duration::seconds(60);
 pub const RENEW_EVERY: time::Duration = time::Duration::seconds(20);
 pub const RUN_MAX: time::Duration = time::Duration::minutes(20);
@@ -26,6 +24,10 @@ const EXPIRED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(32).
 const NEW_FINDINGS_PER_PROJECT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5).unwrap();
 const BEARER_PREFIX: &str = "gana_";
 const PAIRING_PREFIX: &str = "gapr_";
+const BEARER_TOKEN_PREFIX: crate::mcp_tokens::TokenPrefix =
+    crate::mcp_tokens::TokenPrefix::new(BEARER_PREFIX);
+const PAIRING_TOKEN_PREFIX: crate::mcp_tokens::TokenPrefix =
+    crate::mcp_tokens::TokenPrefix::new(PAIRING_PREFIX);
 const TOKEN_BYTES_MAX: usize = 256;
 
 const _: () = assert!(VERIFY_LEASE.whole_seconds() < RUNNER_IS_ONLINE_FOR.whole_seconds());
@@ -33,38 +35,36 @@ const _: () = assert!(RENEW_EVERY.whole_seconds() * 2 < LEASE.whole_seconds());
 const _: () = assert!(LEASE.whole_seconds() < RUN_MAX.whole_seconds());
 const _: () = assert!(VERIFY_MAX.as_secs() < VERIFY_LEASE.whole_seconds().unsigned_abs());
 const _: () = assert!(PER_PROJECT_PER_DAY_MAX <= PER_DAY_MAX);
+const _: () =
+    assert!(BEARER_PREFIX.len() + crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES <= TOKEN_BYTES_MAX);
+const _: () =
+    assert!(PAIRING_PREFIX.len() + crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES <= TOKEN_BYTES_MAX);
 
-#[derive(Debug)]
-pub enum Error {
-    Database(database::Error),
-    Random(getrandom::Error),
+pub type Error = crate::mcp_tokens::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Pairing,
+    Bearer,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl TokenKind {
+    const fn prefix(self) -> crate::mcp_tokens::TokenPrefix {
         match self {
-            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Random(error) => write!(formatter, "failed to generate random token: {error}"),
+            Self::Pairing => PAIRING_TOKEN_PREFIX,
+            Self::Bearer => BEARER_TOKEN_PREFIX,
         }
     }
 }
 
-impl std::error::Error for Error {}
-
-impl From<database::Error> for Error {
-    fn from(error: database::Error) -> Self {
-        Self::Database(error)
-    }
-}
-
 fn generate_token(
-    prefix: &str,
+    kind: TokenKind,
 ) -> Result<(zeroize::Zeroizing<String>, database::types::ci::CiTokenDigest), Error> {
-    let mut raw = zeroize::Zeroizing::new([0_u8; database::types::ci::CI_TOKEN_BYTES]);
-    getrandom::fill(&mut *raw).map_err(Error::Random)?;
-    let encoded =
-        zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*raw));
-    let token = zeroize::Zeroizing::new(format!("{prefix}{}", encoded.as_str()));
+    let prefix = kind.prefix();
+    let token = crate::mcp_tokens::generate_random_token(Some(prefix))?;
+    assert!(token.starts_with(prefix.as_str()));
+    assert_eq!(token.len(), prefix.as_str().len() + crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES);
+    assert!(token.len() <= TOKEN_BYTES_MAX);
     let digest = database::types::ci::CiTokenDigest::from_token_bytes(token.as_bytes());
     Ok((token, digest))
 }
@@ -82,7 +82,7 @@ pub async fn enrol(
     pool: &database::Pool,
     name: database::types::analyses::AnalystName,
 ) -> Result<EnrolOutcome, Error> {
-    let (pairing_token, digest) = generate_token(PAIRING_PREFIX)?;
+    let (pairing_token, digest) = generate_token(TokenKind::Pairing)?;
     let created = pool
         .write(async move |connection| {
             database::queries::analysts::create(connection, &name, &digest).await
@@ -126,7 +126,7 @@ pub async fn pair(pool: &database::Pool, pairing_token: &str) -> Result<PairOutc
         return Ok(PairOutcome::InvalidToken);
     }
     let pairing = database::types::ci::CiTokenDigest::from_token_bytes(pairing_token.as_bytes());
-    let (bearer_token, digest) = generate_token(BEARER_PREFIX)?;
+    let (bearer_token, digest) = generate_token(TokenKind::Bearer)?;
     let paired = pool
         .write(async move |connection| {
             database::queries::analysts::pair(connection, &pairing, &digest).await
@@ -499,7 +499,7 @@ pub async fn lease(
     pool: &database::Pool,
     analyst_id: database::types::AnalystId,
     renders: database::queries::analyses::Renders,
-) -> Result<LeaseOutcome, crate::mcp_tokens::Error> {
+) -> Result<LeaseOutcome, Error> {
     let (token, digest) = crate::mcp_tokens::generate_token()?;
     let leased = pool
         .write(async move |connection| {

@@ -438,7 +438,7 @@ pub(super) async fn read(
         None => {
             let context = sentinel::render::Context {
                 grafana_url: None,
-                garimpo_url: None,
+                console_url: None,
                 evidence: sentinel::config::EvidencePolicy::Templates,
                 audience: sentinel::render::Audience::Public,
                 now: row.last_seen,

@@ -282,7 +282,7 @@ fn everything() -> Vec<sentinel::finding::Finding> {
 fn context(config: &sentinel::config::Config) -> sentinel::render::Context<'_> {
     sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
-        garimpo_url: config.policy().garimpo_url(),
+        console_url: config.policy().console_url(),
         evidence: sentinel::config::EvidencePolicy::Templates,
         audience: sentinel::render::Audience::Private,
         now: now(),

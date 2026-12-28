@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod console_probe;
 pub mod cron;
 pub mod crons;
 pub mod data_sources;

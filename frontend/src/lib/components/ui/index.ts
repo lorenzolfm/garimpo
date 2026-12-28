@@ -25,6 +25,7 @@ export type {
   DataTableColumn,
   DataTableColumns,
   DataTableDensity,
+  DataTableMaxHeight,
   DataTableVariant,
 } from "./DataTable.svelte";
 export type { LiveRefreshState, LiveRefreshStatus } from "./LiveRefreshControl.svelte";

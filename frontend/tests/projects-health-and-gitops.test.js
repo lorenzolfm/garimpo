@@ -977,7 +977,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, /staging-smoke/);
     assert.match(body, />Missing branch head</);
     assert.match(body, /href="\/runs\?project=elo&amp;trigger=schedule"/);
-    assert.match(body, /href="\/schedule\?project=elo"/);
+    assert.match(body, /href="\/schedule\?project=elo&amp;book=0"/);
   });
 
   it("does not claim that no CI schedules are synced when listing them fails", () => {

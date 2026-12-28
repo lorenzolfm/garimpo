@@ -895,11 +895,12 @@ of `garimpo / all` says why a job failed. Only `get_run` says why a queued job f
 
 - **You see:** a job waits, and `wait_reason` or `list_workers` says
   `root disk at 83%, lease limit 80% (stop limit 85%)`. With `ownerBudgets`, it says
-  `disk 83% full, limit 80%`. Without a gate, builds fail with `No space left on device`.
+  `disk 83% full, limit 80% (/nix/store)`. Without a gate, builds fail with
+  `No space left on device`.
 - **Why:** old builds fill `/nix/store`. The presets start to collect garbage at 75%.
 - **Fix:** on the worker machine, run `nix-collect-garbage --delete-older-than 7d` as root. If it frees
   too little, look for other large files with `du -xh --max-depth=2 / | sort -h | tail`. The worker
-  takes jobs again without a restart.
+  takes jobs again without a restart. With `ownerBudgets`, it does so within 5 seconds.
 
 ### A check that hangs
 

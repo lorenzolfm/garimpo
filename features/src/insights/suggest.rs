@@ -1307,8 +1307,9 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
     }
 }
 
+#[cfg(test)]
 #[must_use]
-pub fn synthesize_suggestions(inputs: &SuggestionInputs) -> Vec<SuggestedInsight> {
+pub(crate) fn synthesize_suggestions(inputs: &SuggestionInputs) -> Vec<SuggestedInsight> {
     ranked_suggestions(inputs, &derivations::BuildFindings::of(inputs)).0
 }
 

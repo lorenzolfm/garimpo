@@ -7,7 +7,7 @@ pub fn run(data: &[u8]) {
             let fuzz_count = config.fuzz_targets().len();
             let mutation_count = config.mutation_targets().len();
             let total = fuzz_count.saturating_add(mutation_count);
-            assert!(total >= 1);
+            assert!(total >= 1 || !config.triggers().schedules().is_empty());
             assert!(total <= project_config::TARGETS_MAX);
 
             let project = config.project();

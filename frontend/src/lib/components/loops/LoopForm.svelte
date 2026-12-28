@@ -11,14 +11,21 @@
     TextareaInput,
   } from "$lib/components/ui";
   import {
+    addTourRowTo,
     canAddTourRow,
     countConfiguredTourRows,
+    readsSelectionFrom,
+    removeTourRowFrom,
     serializeTourRows,
     tokenBudgetHelper,
     tourRowUrlError,
     tourRowsFrom,
+    tourUrlInputId,
+    type TourFocusTarget,
     type TourRow,
+    type TourSection,
   } from "$lib/components/loops/loop-ui";
+  import { assertNever } from "$lib/invariant";
   import {
     LOOP_CADENCES,
     LOOP_NAME_MAX_LENGTH,
@@ -29,6 +36,8 @@
     TOKENS_PER_WEEK_MIN,
     TOUR_PAGES_MAX,
     pagesAsked,
+    type LoopCadenceName,
+    type LoopReadName,
     type LoopSettingsView,
     type LoopTemplatePagesName,
   } from "$lib/loops";
@@ -62,8 +71,16 @@
     ),
   );
   let nextRowId = initialOwn.length + initialCompetitors.length + 1;
+  let name = $state(untrack(() => settings.name));
   let ownRows = $state<TourRow[]>(initialOwn);
   let competitorRows = $state<TourRow[]>(initialCompetitors);
+  let objective = $state(untrack(() => settings.objective));
+  let pageUrl = $state(untrack(() => settings.pageUrl ?? ""));
+  let cadence = $state<LoopCadenceName>(untrack(() => settings.cadence));
+  let reads = $state<Record<LoopReadName, boolean>>(
+    untrack(() => readsSelectionFrom(settings.reads)),
+  );
+  let runsPerWeekMax = $state<number | undefined>(untrack(() => settings.runsPerWeekMax));
   let tokensPerWeekMax = $state<number | undefined>(untrack(() => settings.tokensPerWeekMax));
 
   const configuredTourCount = $derived(countConfiguredTourRows(ownRows, competitorRows));
@@ -72,31 +89,54 @@
   const competitorSerialized = $derived(serializeTourRows(competitorRows));
   const tokenHelperText = $derived(tokenBudgetHelper(tokensPerWeekMax));
 
-  function addTourRow(isCompetitor: boolean) {
-    if (!canAddMorePages) {
+  function focusEnabledById(id: string) {
+    const element = document.getElementById(id);
+    if (element === null || !element.isConnected) {
       return;
     }
-    const row: TourRow = { id: nextRowId++, url: "", label: "" };
-    if (isCompetitor) {
-      competitorRows = [...competitorRows, row];
-    } else {
-      ownRows = [...ownRows, row];
+    if (
+      (element instanceof HTMLButtonElement || element instanceof HTMLInputElement) &&
+      element.disabled
+    ) {
+      return;
+    }
+    element.focus();
+  }
+
+  function applyTourFocus(target: TourFocusTarget) {
+    switch (target.kind) {
+      case "row":
+        focusEnabledById(tourUrlInputId(pageHelpId, target.section, target.rowId));
+        return;
+      case "add":
+        focusEnabledById(target.section === "competitor" ? addCompetitorId : addOwnId);
+        return;
+      default:
+        assertNever(target, "TourFocusTarget");
     }
   }
 
-  async function removeTourRow(isCompetitor: boolean, rowId: number, required: boolean) {
-    const rows = isCompetitor ? competitorRows : ownRows;
-    const next =
-      required && rows.length <= 1
-        ? rows.map((row) => (row.id === rowId ? { ...row, url: "", label: "" } : row))
-        : rows.filter((row) => row.id !== rowId);
-    if (isCompetitor) {
-      competitorRows = next;
-    } else {
-      ownRows = next;
+  async function addTourRow(section: TourSection) {
+    const updated = addTourRowTo(ownRows, competitorRows, section, nextRowId);
+    if (updated === null) {
+      return;
     }
+    nextRowId += 1;
+    ownRows = updated.ownRows;
+    competitorRows = updated.competitorRows;
     await tick();
-    document.getElementById(isCompetitor ? addCompetitorId : addOwnId)?.focus();
+    applyTourFocus(updated.focus);
+  }
+
+  async function removeTourRow(section: TourSection, rowId: number, required: boolean) {
+    const updated = removeTourRowFrom(ownRows, competitorRows, section, rowId, required);
+    if (updated === null) {
+      return;
+    }
+    ownRows = updated.ownRows;
+    competitorRows = updated.competitorRows;
+    await tick();
+    applyTourFocus(updated.focus);
   }
 
   const TOUR_HELP =
@@ -122,20 +162,14 @@
   {#if settings.template}
     <HiddenInput name="template" value={settings.template} />
   {/if}
-  <TextInput
-    name="name"
-    label="Name"
-    required
-    maxlength={LOOP_NAME_MAX_LENGTH}
-    defaultValue={settings.name}
-  />
+  <TextInput name="name" label="Name" required maxlength={LOOP_NAME_MAX_LENGTH} bind:value={name} />
   <TextareaInput
     name="objective"
     label="Objective"
     required
     rows={4}
     maxlength={PROSE_MAX_LENGTH}
-    value={settings.objective}
+    bind:value={objective}
   />
   {#if visits}
     <div class="space-y-4 rounded-control border border-border-subtle bg-surface-subtle/30 p-4">
@@ -166,6 +200,7 @@
                 <li class="space-y-1.5">
                   <div class="grid gap-2 sm:grid-cols-[1fr_14rem_auto] sm:items-end">
                     <TextInput
+                      id={tourUrlInputId(pageHelpId, "own", row.id)}
                       type="url"
                       label={index === 0 ? "Page URL" : undefined}
                       aria-label={index === 0 ? undefined : `Page URL ${index + 1}`}
@@ -195,7 +230,7 @@
                         ownRows.length === 1 &&
                         row.url === "" &&
                         row.label === ""}
-                      onclick={() => void removeTourRow(false, row.id, ownRequired)}
+                      onclick={() => void removeTourRow("own", row.id, ownRequired)}
                     >
                       Remove
                     </Button>
@@ -215,7 +250,7 @@
             variant="secondary"
             size="sm"
             disabled={!canAddMorePages}
-            onclick={() => addTourRow(false)}
+            onclick={() => void addTourRow("own")}
           >
             Add page
           </Button>
@@ -237,6 +272,7 @@
                 <li class="space-y-1.5">
                   <div class="grid gap-2 sm:grid-cols-[1fr_14rem_auto] sm:items-end">
                     <TextInput
+                      id={tourUrlInputId(pageHelpId, "competitor", row.id)}
                       type="url"
                       label={index === 0 ? "Competitor URL" : undefined}
                       aria-label={index === 0 ? undefined : `Competitor URL ${index + 1}`}
@@ -266,7 +302,7 @@
                         competitorRows.length === 1 &&
                         row.url === "" &&
                         row.label === ""}
-                      onclick={() => void removeTourRow(true, row.id, competitorsRequired)}
+                      onclick={() => void removeTourRow("competitor", row.id, competitorsRequired)}
                     >
                       Remove
                     </Button>
@@ -286,7 +322,7 @@
             variant="secondary"
             size="sm"
             disabled={!canAddMorePages}
-            onclick={() => addTourRow(true)}
+            onclick={() => void addTourRow("competitor")}
           >
             Add competitor page
           </Button>
@@ -308,7 +344,7 @@
         pattern="https://.*"
         placeholder="https://"
         aria-describedby={pageHelpId}
-        defaultValue={settings.pageUrl ?? ""}
+        bind:value={pageUrl}
       />
       <p id={pageHelpId} class="text-xs text-fg-secondary">
         With a page, each run takes its screenshot and suggests redesigns of it on a canvas. The
@@ -318,9 +354,9 @@
     </div>
   {/if}
   <div class="grid gap-4 sm:grid-cols-3">
-    <SelectInput name="cadence" label="Runs" value={settings.cadence}>
-      {#each LOOP_CADENCES as cadence (cadence.id)}
-        <option value={cadence.id}>{cadence.label}</option>
+    <SelectInput name="cadence" label="Runs" bind:value={cadence}>
+      {#each LOOP_CADENCES as choice (choice.id)}
+        <option value={choice.id}>{choice.label}</option>
       {/each}
     </SelectInput>
     <TextInput
@@ -330,7 +366,7 @@
       required
       min={1}
       max={RUNS_PER_WEEK_MAX}
-      defaultValue={settings.runsPerWeekMax}
+      bind:value={runsPerWeekMax}
     />
     <div class="space-y-1.5">
       <TextInput
@@ -360,7 +396,7 @@
           value={read.id}
           label={read.label}
           description={read.description}
-          checked={settings.reads.includes(read.id)}
+          bind:checked={reads[read.id]}
         />
       {/each}
     </div>

@@ -2,7 +2,7 @@
 default_repo = "lorenzolfm/garimpo"
 default_evidence = "templates"
 grafana_url = "https://grafana.lorenzo.sh"
-garimpo_url = "https://garimpo.lorenzo.sh"
+console_url = "https://garimpo.tail174781.ts.net"
 min_severity = "warning"
 max_suggestions_per_hour = 5
 max_suggestions_per_day = 20

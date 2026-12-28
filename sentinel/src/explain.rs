@@ -14,6 +14,7 @@ pub const MCP_LABELS_MAX: usize = 16;
 
 const SANITIZE_PASSES_MAX: usize = 4;
 const LINK_REWRITE_PASSES_MAX: usize = 4;
+const SPAN_BYTES_MAX: usize = crate::config::URL_MAX_LEN * 4;
 const STATE_VERSION: u32 = 1;
 const GITHUB_HOST: &str = "github.com";
 
@@ -27,6 +28,7 @@ const _: () = assert!(EXPLANATION_MAX_CHARS <= crate::render::BODY_MAX_CHARS / 1
 const _: () = assert!(RAW_RESPONSE_MAX_CHARS >= EXPLANATION_MAX_CHARS);
 const _: () = assert!(SANITIZE_PASSES_MAX > 0);
 const _: () = assert!(LINK_REWRITE_PASSES_MAX > 0);
+const _: () = assert!(SPAN_BYTES_MAX > 0);
 
 pub const SYSTEM_PROMPT: &str = "\
 You are a read-only triage assistant for garimpo Sentinel.
@@ -164,9 +166,9 @@ impl McpContext {
 
     fn sources(
         &self,
-        garimpo_url: Option<&crate::config::GarimpoUrl>,
+        console_url: Option<&crate::config::ConsoleUrl>,
     ) -> Vec<crate::solution::Source> {
-        let run_url = |id: &str| garimpo_url.map(|url| format!("{}/runs/{id}", url.as_str()));
+        let run_url = |id: &str| console_url.map(|url| url.run(id));
         let runs = self.runs.iter().enumerate().map(|(index, run)| {
             let failed: Vec<String> = run
                 .jobs
@@ -327,7 +329,7 @@ pub struct EvidencePacket {
     runbook: Option<String>,
     evidence: PacketEvidence,
     grafana_links: Vec<String>,
-    garimpo_url: Option<String>,
+    console_url: Option<String>,
     mcp: McpContext,
 }
 
@@ -339,11 +341,11 @@ impl EvidencePacket {
         context: crate::render::Context<'_>,
         mcp: &McpContext,
     ) -> Self {
-        let crate::render::Context { grafana_url, garimpo_url, now, .. } = context;
+        let crate::render::Context { grafana_url, console_url, now, .. } = context;
         let grafana_url = grafana_url.filter(|_| !finding.evidence().is_from_project_probe());
         let mcp = mcp.clone().bounded();
         let mut evidence_to_cite = crate::solution::sources(finding, context);
-        evidence_to_cite.extend(mcp.sources(garimpo_url));
+        evidence_to_cite.extend(mcp.sources(console_url));
         let from = now - time::Duration::HOUR * 6;
         let mut grafana_links = Vec::new();
         let evidence = match finding.evidence() {
@@ -460,7 +462,7 @@ impl EvidencePacket {
                 .map(|text| crate::finding::bounded_text(text, crate::config::RUNBOOK_MAX_CHARS)),
             evidence,
             grafana_links,
-            garimpo_url: garimpo_url.map(|url| url.as_str().to_owned()),
+            console_url: console_url.map(|url| url.as_str().to_owned()),
             mcp,
         }
     }
@@ -553,21 +555,21 @@ pub struct AllowedHosts {
 impl AllowedHosts {
     #[must_use]
     pub fn from_policy(policy: &crate::config::Policy) -> Self {
-        Self::new(policy.grafana_url(), policy.garimpo_url())
+        Self::new(policy.grafana_url(), policy.console_url())
     }
 
     #[must_use]
     pub fn new(
         grafana_url: Option<&crate::config::GrafanaUrl>,
-        garimpo_url: Option<&crate::config::GarimpoUrl>,
+        console_url: Option<&crate::config::ConsoleUrl>,
     ) -> Self {
         let mut hosts =
             vec![AllowedHost { scheme: UrlScheme::Https, authority: GITHUB_HOST.to_owned() }];
         if let Some(grafana) = grafana_url {
             push_normalized_host(&mut hosts, grafana.as_str());
         }
-        if let Some(garimpo) = garimpo_url {
-            push_normalized_host(&mut hosts, garimpo.as_str());
+        if let Some(console) = console_url {
+            push_normalized_host(&mut hosts, console.as_str());
         }
         assert!(hosts.iter().any(|host| host.authority == GITHUB_HOST));
         Self { hosts }
@@ -990,9 +992,11 @@ fn rewrite_markdown_links_once(text: &str, allowed_hosts: &AllowedHosts) -> Stri
         let is_link = bytes[index] == b'[';
         if is_image || is_link {
             let bracket_open = if is_image { index + 1 } else { index };
-            if let Some((label, after_bracket)) = parse_bracket_span(text, bracket_open)
+            if let Some((label, after_bracket)) =
+                parse_delimited_span(text, bracket_open, SpanDelimiter::Brackets)
                 && bytes.get(after_bracket) == Some(&b'(')
-                && let Some((target, after_paren)) = parse_paren_span(text, after_bracket)
+                && let Some((target, after_paren)) =
+                    parse_delimited_span(text, after_bracket, SpanDelimiter::Parentheses)
             {
                 if is_image {
                     out.push(' ');
@@ -1030,74 +1034,65 @@ fn rewrite_markdown_links_once(text: &str, allowed_hosts: &AllowedHosts) -> Stri
     out
 }
 
-fn parse_bracket_span(text: &str, open: usize) -> Option<(&str, usize)> {
-    assert_eq!(text.as_bytes()[open], b'[');
-    let max_end = text.len().min(open.saturating_add(crate::config::URL_MAX_LEN * 4));
-    let mut depth = 0_usize;
-    let mut escaped = false;
-    let mut prev_newline = false;
-    let mut index = open;
-    while index < max_end {
-        let character = text[index..].chars().next()?;
-        if character == '\n' {
-            if prev_newline {
-                return None;
-            }
-            prev_newline = true;
-            escaped = false;
-            index += 1;
-            continue;
-        }
-        prev_newline = false;
-        if escaped {
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if character == '[' {
-            depth += 1;
-        } else if character == ']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((&text[open + 1..index], index + 1));
-            }
-        }
-        index += character.len_utf8();
-    }
-    None
+#[derive(Clone, Copy)]
+enum SpanDelimiter {
+    Brackets,
+    Parentheses,
 }
 
-fn parse_paren_span(text: &str, open: usize) -> Option<(&str, usize)> {
-    assert_eq!(text.as_bytes()[open], b'(');
-    let max_end = text.len().min(open.saturating_add(crate::config::URL_MAX_LEN * 4));
+impl SpanDelimiter {
+    const fn bytes(self) -> (u8, u8) {
+        match self {
+            Self::Brackets => (b'[', b']'),
+            Self::Parentheses => (b'(', b')'),
+        }
+    }
+}
+
+enum SpanScanState {
+    Normal,
+    Escaped,
+    AfterNewline,
+}
+
+fn parse_delimited_span(
+    text: &str,
+    open: usize,
+    delimiter: SpanDelimiter,
+) -> Option<(&str, usize)> {
+    let (open_byte, close_byte) = delimiter.bytes();
+    assert!(open < text.len());
+    assert_eq!(text.as_bytes()[open], open_byte);
+    let open_char = char::from(open_byte);
+    let close_char = char::from(close_byte);
     let mut depth = 0_usize;
-    let mut escaped = false;
-    let mut prev_newline = false;
-    let mut index = open;
-    while index < max_end {
-        let character = text[index..].chars().next()?;
-        if character == '\n' {
-            if prev_newline {
-                return None;
-            }
-            prev_newline = true;
-            escaped = false;
-            index += 1;
-            continue;
-        }
-        prev_newline = false;
-        if escaped {
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if character == '(' {
-            depth += 1;
-        } else if character == ')' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((&text[open + 1..index], index + 1));
-            }
-        }
-        index += character.len_utf8();
+    let mut state = SpanScanState::Normal;
+    for (offset, character) in
+        text[open..].char_indices().take_while(|&(offset, _)| offset < SPAN_BYTES_MAX)
+    {
+        state = match (state, character) {
+            (SpanScanState::AfterNewline, '\n') => return None,
+            (_, '\n') => SpanScanState::AfterNewline,
+            (SpanScanState::Escaped, _) => SpanScanState::Normal,
+            (_, '\\') => SpanScanState::Escaped,
+            (_, current) if current == open_char => {
+                depth += 1;
+                SpanScanState::Normal
+            },
+            (_, current) if current == close_char => {
+                assert!(depth > 0);
+                depth -= 1;
+                if depth == 0 {
+                    let end = open + offset;
+                    let after = end + 1;
+                    assert!(end > open);
+                    assert!(after <= text.len());
+                    return Some((&text[open + 1..end], after));
+                }
+                SpanScanState::Normal
+            },
+            _ => SpanScanState::Normal,
+        };
     }
     None
 }

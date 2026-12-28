@@ -91,7 +91,7 @@ fn disk_alert(generator_url: &str) -> serde_json::Value {
 fn bare() -> sentinel::render::Context<'static> {
     sentinel::render::Context {
         grafana_url: None,
-        garimpo_url: None,
+        console_url: None,
         audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
@@ -101,7 +101,7 @@ fn bare() -> sentinel::render::Context<'static> {
 fn linked(config: &sentinel::config::Config) -> sentinel::render::Context<'_> {
     sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
-        garimpo_url: None,
+        console_url: None,
         audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
