@@ -3,9 +3,14 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startVisibilityPoll } from "../src/lib/visibility-poll.ts";
+import {
+  POLL_INTERVAL_MS_MAX,
+  POLL_TICKS_MAX,
+  startVisibilityPoll,
+} from "../src/lib/visibility-poll.ts";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
+const FAKE_TIMER_STEPS_MAX = 10_000;
 
 /**
  * @param {DocumentVisibilityState} [initialState="visible"]
@@ -79,7 +84,7 @@ function createFakeTimers() {
      */
     async advanceBy(ms) {
       const target = now + ms;
-      while (true) {
+      for (let step = 0; step < FAKE_TIMER_STEPS_MAX; step += 1) {
         /** @type {{ id: number, due: number, callback: () => void } | null} */
         let earliest = null;
         for (const [id, entry] of timers.entries()) {
@@ -88,14 +93,15 @@ function createFakeTimers() {
           }
         }
         if (earliest === null) {
-          break;
+          now = target;
+          return;
         }
         timers.delete(earliest.id);
         now = earliest.due;
         earliest.callback();
         await flushMicrotasks();
       }
-      now = target;
+      assert.fail(`fake timers exceeded ${FAKE_TIMER_STEPS_MAX} steps`);
     },
     pendingCount() {
       return timers.size;
@@ -272,11 +278,15 @@ describe("startVisibilityPoll", () => {
     stop();
   });
 
-  it("calls onExhausted immediately when bounded tick throws", async () => {
+  it("calls onError and onExhausted immediately when bounded tick throws", async () => {
     const doc = createFakeDocument("visible");
     const timers = createFakeTimers();
     let ticks = 0;
     let exhaustedCalls = 0;
+    /** @type {unknown[]} */
+    const errors = [];
+    /** @type {string[]} */
+    const events = [];
 
     const stop = startVisibilityPoll({
       intervalMs: 3_000,
@@ -284,6 +294,97 @@ describe("startVisibilityPoll", () => {
       tick: async () => {
         ticks += 1;
         throw new Error("rpc failed");
+      },
+      onError: (caught) => {
+        errors.push(caught);
+        events.push(`error:listeners=${doc.listenerCount()}`);
+      },
+      onExhausted: () => {
+        exhaustedCalls += 1;
+        events.push(`exhausted:listeners=${doc.listenerCount()}`);
+      },
+      doc,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    await timers.advanceBy(3_000);
+    assert.equal(ticks, 1);
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0]), /rpc failed/);
+    assert.equal(exhaustedCalls, 1);
+    assert.deepEqual(events, ["error:listeners=0", "exhausted:listeners=0"]);
+    assert.equal(timers.pendingCount(), 0);
+    assert.equal(doc.listenerCount(), 0);
+
+    await timers.advanceBy(30_000);
+    assert.equal(ticks, 1);
+    assert.equal(exhaustedCalls, 1);
+
+    stop();
+  });
+
+  it("reports unbounded tick errors via onError and keeps polling unless stopped", async () => {
+    const doc = createFakeDocument("visible");
+    const timers = createFakeTimers();
+    let ticks = 0;
+    /** @type {unknown[]} */
+    const errors = [];
+
+    const stop = startVisibilityPoll({
+      intervalMs: 5_000,
+      tick: async () => {
+        ticks += 1;
+        if (ticks === 1) {
+          throw new Error("transient failure");
+        }
+        if (ticks === 2) {
+          throw new Error("fatal failure");
+        }
+      },
+      onError: (caught) => {
+        errors.push(caught);
+        if (errors.length === 2) {
+          stop();
+        }
+      },
+      doc,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    await timers.advanceBy(5_000);
+    assert.equal(ticks, 1);
+    assert.equal(errors.length, 1);
+    assert.equal(timers.pendingCount(), 1);
+
+    await timers.advanceBy(5_000);
+    assert.equal(ticks, 2);
+    assert.equal(errors.length, 2);
+    assert.equal(timers.pendingCount(), 0);
+    assert.equal(doc.listenerCount(), 0);
+
+    await timers.advanceBy(15_000);
+    assert.equal(ticks, 2);
+  });
+
+  it("suppresses onError and onExhausted if stopped before an in-flight tick rejects", async () => {
+    const doc = createFakeDocument("visible");
+    const timers = createFakeTimers();
+    let errorCalls = 0;
+    let exhaustedCalls = 0;
+    /** @type {((error: Error) => void) | null} */
+    let rejectInFlight = null;
+
+    const stop = startVisibilityPoll({
+      intervalMs: 5_000,
+      maxTicks: 1,
+      tick: () =>
+        new Promise((_resolve, reject) => {
+          rejectInFlight = reject;
+        }),
+      onError: () => {
+        errorCalls += 1;
       },
       onExhausted: () => {
         exhaustedCalls += 1;
@@ -293,17 +394,146 @@ describe("startVisibilityPoll", () => {
       clearTimer: timers.clearTimer,
     });
 
-    await timers.advanceBy(3_000);
-    assert.equal(ticks, 1);
-    assert.equal(exhaustedCalls, 1);
+    await timers.advanceBy(5_000);
+    stop();
+
+    assert.ok(rejectInFlight !== null);
+    const failInFlight = /** @type {(error: Error) => void} */ (rejectInFlight);
+    failInFlight(new Error("aborted"));
+    await flushMicrotasks();
+
+    assert.equal(errorCalls, 0);
+    assert.equal(exhaustedCalls, 0);
     assert.equal(timers.pendingCount(), 0);
     assert.equal(doc.listenerCount(), 0);
+  });
 
-    await timers.advanceBy(30_000);
+  it("ignores stale timer callbacks and recovers if shouldRun throws", async () => {
+    const doc = createFakeDocument("visible");
+    /** @type {Array<() => void>} */
+    const callbacks = [];
+    let shouldFail = true;
+    let ticks = 0;
+    let errorCalls = 0;
+
+    const stop = startVisibilityPoll({
+      intervalMs: 5_000,
+      shouldRun: () => {
+        if (shouldFail) {
+          shouldFail = false;
+          throw new Error("predicate boom");
+        }
+        return true;
+      },
+      tick: async () => {
+        ticks += 1;
+      },
+      onError: () => {
+        errorCalls += 1;
+      },
+      doc,
+      setTimer: (callback) => {
+        callbacks.push(callback);
+        return callbacks.length;
+      },
+      clearTimer: () => {},
+    });
+
+    assert.equal(callbacks.length, 1);
+    doc.setVisibility("hidden");
+    doc.setVisibility("visible");
+    await flushMicrotasks();
+    assert.equal(errorCalls, 1);
+    assert.equal(ticks, 0);
+    assert.equal(callbacks.length, 2);
+
+    callbacks[0]();
+    await flushMicrotasks();
+    assert.equal(ticks, 0);
+
+    callbacks[1]();
+    await flushMicrotasks();
     assert.equal(ticks, 1);
-    assert.equal(exhaustedCalls, 1);
 
     stop();
+  });
+
+  it("rejects invalid intervalMs, maxTicks, and mismatched option pairs fail-fast", () => {
+    const doc = createFakeDocument("visible");
+    const timers = createFakeTimers();
+
+    for (const badInterval of [
+      0,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      POLL_INTERVAL_MS_MAX + 1,
+    ]) {
+      assert.throws(
+        () =>
+          startVisibilityPoll({
+            intervalMs: badInterval,
+            tick: () => {},
+          }),
+        /Invariant violation: intervalMs/,
+      );
+    }
+
+    for (const badTicks of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, POLL_TICKS_MAX + 1]) {
+      assert.throws(
+        () =>
+          startVisibilityPoll({
+            intervalMs: 5_000,
+            maxTicks: badTicks,
+            tick: () => {},
+            doc,
+            setTimer: timers.setTimer,
+            clearTimer: timers.clearTimer,
+          }),
+        /Invariant violation: maxTicks/,
+      );
+    }
+
+    assert.throws(
+      () =>
+        startVisibilityPoll(
+          /** @type {any} */ ({
+            intervalMs: 5_000,
+            tick: () => {},
+            onExhausted: () => {},
+            doc,
+          }),
+        ),
+      /Invariant violation: onExhausted requires maxTicks/,
+    );
+
+    assert.throws(
+      () =>
+        startVisibilityPoll(
+          /** @type {any} */ ({
+            intervalMs: 5_000,
+            tick: () => {},
+            doc,
+            setTimer: timers.setTimer,
+          }),
+        ),
+      /Invariant violation: setTimer and clearTimer/,
+    );
+
+    assert.throws(
+      () =>
+        startVisibilityPoll({
+          intervalMs: 5_000,
+          tick: () => {},
+          doc,
+          setTimer: (callback) => {
+            callback();
+            return 1;
+          },
+          clearTimer: () => {},
+        }),
+      /Invariant violation: setTimer must not invoke callback synchronously/,
+    );
   });
 
   it("honors shouldRun without consuming maxTicks when suppressed", async () => {

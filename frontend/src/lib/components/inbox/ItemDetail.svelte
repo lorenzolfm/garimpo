@@ -245,6 +245,9 @@
       intervalMs: STARTED_POLL_MS,
       maxTicks: STARTED_POLLS_MAX,
       tick: () => invalidate("garimpo:inbox-item"),
+      onError: (caught) => {
+        console.error("Refreshing inbox item failed:", caught);
+      },
       onExhausted: () => {
         isPollingPaused = true;
       },
