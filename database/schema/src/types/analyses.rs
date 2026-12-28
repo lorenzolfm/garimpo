@@ -231,8 +231,12 @@ mod tests {
         for bad in ["", "[1m]", "a b", "sk\n"] {
             assert!(super::AnalysisModel::try_from(bad).is_err(), "{bad:?}");
         }
-        assert!(super::AnalysisHarness::try_from("claude").is_ok());
-        assert!(super::AnalysisHarness::try_from("Claude Code").is_err());
+        for good in ["claude", "anthropic", "openai"] {
+            assert!(super::AnalysisHarness::try_from(good).is_ok(), "{good}");
+        }
+        for bad in ["", "Claude Code", "OpenAI", "api_key", "-anthropic"] {
+            assert!(super::AnalysisHarness::try_from(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

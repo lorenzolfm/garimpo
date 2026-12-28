@@ -8,6 +8,20 @@ import { createServer } from "vite";
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
+/** @type {import("svelte").Component<any>} */
+let FormControlWrapper;
+/** @type {import("svelte").Component<any>} */
+let TextInput;
+/** @type {import("svelte").Component<any>} */
+let TextareaInput;
+/** @type {import("svelte").Component<any>} */
+let SelectInput;
+/** @type {import("svelte").Component<any>} */
+let SecondFactorFields;
+/** @type {typeof import("../src/lib/components/second-factor-fields")} */
+let secondFactorFieldsLib;
 /** @type {import("svelte").Component<any>} */
 let loginPage;
 /** @type {import("svelte").Component<any>} */
@@ -26,6 +40,18 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
+  FormControlWrapper = (
+    await vite.ssrLoadModule("/src/lib/components/ui/FormControlWrapper.svelte")
+  ).default;
+  TextInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextInput.svelte")).default;
+  TextareaInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextareaInput.svelte")).default;
+  SelectInput = (await vite.ssrLoadModule("/src/lib/components/ui/SelectInput.svelte")).default;
+  SecondFactorFields = (await vite.ssrLoadModule("/src/lib/components/SecondFactorFields.svelte"))
+    .default;
+  secondFactorFieldsLib = /** @type {typeof secondFactorFieldsLib} */ (
+    await vite.ssrLoadModule("/src/lib/components/second-factor-fields.ts")
+  );
   loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
@@ -37,7 +63,7 @@ after(async () => {
   await vite.close();
 });
 
-/** @param {string} body @param {"input" | "select"} tag @param {string} id */
+/** @param {string} body @param {"input" | "select" | "textarea"} tag @param {string} id */
 function findControl(body, tag, id) {
   const re = new RegExp(`<${tag}[^>]*\\bid="${id}"[^>]*>`);
   const match = body.match(re);
@@ -59,10 +85,7 @@ describe("accessible form controls", () => {
     assert.deepEqual(offenders, []);
   });
 
-  it("renders the input default until a value is supplied", async () => {
-    const { default: TextInput } = await vite.ssrLoadModule(
-      "/src/lib/components/ui/TextInput.svelte",
-    );
+  it("renders the input default until a value is supplied", () => {
     const props = { id: "branch", defaultValue: "main" };
     const initial = render(TextInput, { props });
     assert.match(findControl(initial.body, "input", "branch"), /value="main"/);
@@ -148,6 +171,8 @@ describe("accessible form controls", () => {
     const removeCode = findControl(remove.body, "input", "removeSecondFactorCode");
     assert.match(removeCode, /name="secondFactorCode"/);
     assert.match(removeCode, /font-mono/);
+    assert.match(removeCode, /inputmode="numeric"/);
+    assert.match(removeCode, /autocomplete="one-time-code"/);
   });
 
   it("renders accessible native controls on /admin/passkeys without outline-none", () => {
@@ -221,5 +246,449 @@ describe("accessible form controls", () => {
     assert.match(body, /<label for="project-repo"/);
     assert.match(body, /<label for="project-repo-id"/);
     assert.match(body, /<label for="project-installation-id"/);
+  });
+
+  it("renders shared wrapper, label, size, and mono variants across form controls", () => {
+    const selectChildren = () =>
+      createRawSnippet(() => ({ render: () => '<option value="a">Alpha</option>' }));
+    const snippetLabel = () =>
+      createRawSnippet(() => ({ render: () => '<span class="custom-label">Custom</span>' }));
+
+    const controls = [
+      {
+        name: "TextInput",
+        component: TextInput,
+        tag: /** @type {const} */ ("input"),
+        extraProps: () => ({}),
+        mdSizeClass: "px-3.5 py-2.5 text-sm",
+        smSizeClass: "px-2.5 py-1.5 text-xs",
+        baseFocusClass: "focus:border-fg-primary",
+        supportsMono: true,
+      },
+      {
+        name: "TextareaInput",
+        component: TextareaInput,
+        tag: /** @type {const} */ ("textarea"),
+        extraProps: () => ({}),
+        mdSizeClass: "px-3.5 py-2.5 text-sm",
+        smSizeClass: "px-2.5 py-1.5 text-xs",
+        baseFocusClass: "focus:border-fg-primary",
+        supportsMono: true,
+      },
+      {
+        name: "SelectInput",
+        component: SelectInput,
+        tag: /** @type {const} */ ("select"),
+        extraProps: () => ({ children: selectChildren() }),
+        mdSizeClass: "select-chevron-3 py-2 text-sm",
+        smSizeClass: "select-chevron-2.5 py-1.5 text-xs",
+        baseFocusClass: "focus:border-fg-primary",
+        supportsMono: false,
+      },
+    ];
+
+    for (const entry of controls) {
+      const bare = render(entry.component, {
+        props: { ...entry.extraProps(), id: `${entry.name}-bare` },
+      });
+      assert.doesNotMatch(bare.body, /<div\b/, `${entry.name} bare control must not render a div`);
+      assert.doesNotMatch(
+        bare.body,
+        /<label\b/,
+        `${entry.name} bare control must not render label`,
+      );
+      const bareControl = findControl(bare.body, entry.tag, `${entry.name}-bare`);
+      assert.ok(bareControl.includes(entry.mdSizeClass), `${entry.name} default md size`);
+      assert.ok(bareControl.includes("border-border-control"), `${entry.name} control border`);
+      assert.ok(bareControl.includes(entry.baseFocusClass), `${entry.name} focus class`);
+
+      const wrappedOnly = render(entry.component, {
+        props: { ...entry.extraProps(), id: `${entry.name}-wrap`, wrapperClass: "mt-4" },
+      });
+      assert.match(wrappedOnly.body, /<div class="space-y-1\.5 mt-4">/);
+      assert.doesNotMatch(wrappedOnly.body, /<label\b/);
+      findControl(wrappedOnly.body, entry.tag, `${entry.name}-wrap`);
+
+      const stringLabelMd = render(entry.component, {
+        props: { ...entry.extraProps(), label: "Field label" },
+      });
+      assert.match(stringLabelMd.body, /<div class="space-y-1\.5">/);
+      const labelForMatch = stringLabelMd.body.match(/<label for="([^"]+)" class="([^"]+)"/);
+      assert.ok(labelForMatch, `${entry.name} renders label with auto-generated id`);
+      const [, generatedId, mdLabelClass] = labelForMatch;
+      assert.equal(
+        mdLabelClass,
+        "block text-[11px] font-semibold uppercase tracking-wider text-fg-secondary",
+      );
+      assert.match(
+        stringLabelMd.body,
+        /<label[^>]*>(?:<!--[^>]*-->)*Field label(?:<!--[^>]*-->)*<\/label>/,
+      );
+      findControl(stringLabelMd.body, entry.tag, generatedId);
+
+      const snippetLabelSm = render(entry.component, {
+        props: {
+          ...entry.extraProps(),
+          id: `${entry.name}-sm`,
+          label: snippetLabel(),
+          size: "sm",
+          wrapperClass: "col-span-2",
+        },
+      });
+      assert.match(snippetLabelSm.body, /<div class="space-y-1\.5 col-span-2">/);
+      assert.match(
+        snippetLabelSm.body,
+        new RegExp(
+          `<label for="${entry.name}-sm" ` +
+            'class="block text-\\[11px\\] font-medium text-fg-secondary">',
+        ),
+      );
+      assert.match(snippetLabelSm.body, /<span class="custom-label">Custom<\/span>/);
+      const smControl = findControl(snippetLabelSm.body, entry.tag, `${entry.name}-sm`);
+      assert.ok(smControl.includes(entry.smSizeClass), `${entry.name} sm size`);
+
+      if (entry.supportsMono) {
+        const monoControl = render(entry.component, {
+          props: { ...entry.extraProps(), id: `${entry.name}-mono`, mono: true },
+        });
+        assert.match(
+          findControl(monoControl.body, entry.tag, `${entry.name}-mono`),
+          /\bfont-mono\b/,
+        );
+        assert.doesNotMatch(bareControl, /\bfont-mono\b/);
+      }
+
+      const blankWrapper = render(entry.component, {
+        props: { ...entry.extraProps(), id: `${entry.name}-blank-wrap`, wrapperClass: "   " },
+      });
+      assert.doesNotMatch(
+        blankWrapper.body,
+        /<div\b/,
+        `${entry.name} whitespace-only wrapperClass must not render a div`,
+      );
+    }
+  });
+
+  it("rejects invalid size, empty label, and missing or blank id invariants", () => {
+    const selectChildren = () =>
+      createRawSnippet(() => ({ render: () => '<option value="a">Alpha</option>' }));
+    const controlChild = () => createRawSnippet(() => ({ render: () => '<input id="wrapped" />' }));
+
+    const controls = [
+      { name: "TextInput", component: TextInput, extraProps: () => ({}) },
+      { name: "TextareaInput", component: TextareaInput, extraProps: () => ({}) },
+      {
+        name: "SelectInput",
+        component: SelectInput,
+        extraProps: () => ({ children: selectChildren() }),
+      },
+    ];
+
+    for (const entry of controls) {
+      for (const badSize of ["lg", "toString", ""]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: `${entry.name}-bad-size`, size: badSize },
+            }).body,
+          /unknown FormControlSize/,
+          `${entry.name} must reject invalid size ${JSON.stringify(badSize)}`,
+        );
+      }
+
+      for (const badLabel of ["", "   ", null]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: `${entry.name}-bad-label`, label: badLabel },
+            }).body,
+          /FormControlWrapper label/,
+          `${entry.name} must reject invalid label ${JSON.stringify(badLabel)}`,
+        );
+      }
+
+      for (const badId of ["", "   ", null]) {
+        assert.throws(
+          () =>
+            render(entry.component, {
+              props: { ...entry.extraProps(), id: badId, label: "Valid label" },
+            }).body,
+          /FormControlWrapper id must be non-empty/,
+          `${entry.name} must reject invalid id ${JSON.stringify(badId)}`,
+        );
+      }
+    }
+
+    assert.throws(
+      () =>
+        render(FormControlWrapper, {
+          props: { label: "Orphan label", children: controlChild() },
+        }).body,
+      /FormControlWrapper id must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(FormControlWrapper, {
+          props: { id: "wrapped", wrapperClass: null, children: controlChild() },
+        }).body,
+      /FormControlWrapper wrapperClass must be a string/,
+    );
+  });
+
+  it("renders SecondFactorFields allowNone, hiddenFallback, size, disabled, and hints", () => {
+    const allowNoneIdle = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+        allowNone: true,
+        kind: "none",
+      },
+    });
+    const idleSelect = findControl(allowNoneIdle.body, "select", "sf-kind");
+    assert.match(idleSelect, /name="secondFactorKind"/);
+    assert.match(allowNoneIdle.body, /<option value="none"[^>]*>None<\/option>/);
+    assert.doesNotMatch(allowNoneIdle.body, /id="sf-code"/);
+
+    const totp = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+        allowNone: true,
+        kind: "totp",
+      },
+    });
+    const totpInput = findControl(totp.body, "input", "sf-code");
+    assert.match(totpInput, /name="secondFactorCode"/);
+    assert.match(totpInput, /font-mono/);
+    assert.match(totpInput, /inputmode="numeric"/);
+    assert.match(totpInput, /autocomplete="one-time-code"/);
+    assert.match(totpInput, /placeholder="123456"/);
+
+    const recovery = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+        kind: "recovery",
+      },
+    });
+    const recoveryInput = findControl(recovery.body, "input", "sf-code");
+    assert.match(recoveryInput, /font-mono/);
+    assert.match(recoveryInput, /inputmode="text"/);
+    assert.match(recoveryInput, /autocomplete="off"/);
+    assert.match(recoveryInput, /placeholder="XXXX-XXXX-XXXX-XXXX"/);
+    assert.doesNotMatch(recovery.body, /<option value="none"/);
+
+    const hiddenFallback = render(SecondFactorFields, {
+      props: {
+        enabled: false,
+        hiddenFallback: true,
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+      },
+    });
+    assert.match(
+      hiddenFallback.body,
+      /<input[^>]*type="hidden"[^>]*name="secondFactorKind"[^>]*value="none"/,
+    );
+    assert.doesNotMatch(hiddenFallback.body, /<select\b/);
+
+    const disabledWithoutFallback = render(SecondFactorFields, {
+      props: {
+        enabled: false,
+        kindId: "sf-kind",
+        codeId: "sf-code",
+      },
+    });
+    assert.doesNotMatch(disabledWithoutFallback.body, /<(input|select)\b/);
+
+    const compactDisabled = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-sm-kind",
+        codeId: "sf-sm-code",
+        layout: "grid",
+        size: "sm",
+        disabled: true,
+        kind: "totp",
+      },
+    });
+    assert.match(compactDisabled.body, /grid gap-3 sm:grid-cols-2/);
+    const smSelect = findControl(compactDisabled.body, "select", "sf-sm-kind");
+    assert.match(smSelect, /select-chevron-2\.5 py-1\.5 text-xs/);
+    assert.match(smSelect, /\bdisabled\b/);
+    const smInput = findControl(compactDisabled.body, "input", "sf-sm-code");
+    assert.match(smInput, /px-2\.5 py-1\.5 text-xs/);
+    assert.match(smInput, /\bdisabled\b/);
+
+    const inlineLayout = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-inline-kind",
+        codeId: "sf-inline-code",
+        layout: "inline",
+        totpLabel: "6-Digit TOTP Code",
+        kind: "totp",
+      },
+    });
+    assert.doesNotMatch(inlineLayout.body, /border-t border-border-subtle/);
+    assert.doesNotMatch(inlineLayout.body, /sm:grid-cols-2/);
+    assert.match(inlineLayout.body, /<label for="sf-inline-kind"/);
+    assert.match(
+      inlineLayout.body,
+      new RegExp(
+        '<label for="sf-inline-code"[^>]*>(?:<!--[^>]*-->)*' +
+          "6-Digit TOTP Code(?:<!--[^>]*-->)*</label>",
+      ),
+    );
+
+    const allowNoneDefault = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-default-kind",
+        codeId: "sf-default-code",
+        allowNone: true,
+        noneOptionLabel: "No second factor",
+      },
+    });
+    assert.match(allowNoneDefault.body, /<option value="none"[^>]*>No second factor<\/option>/);
+    assert.doesNotMatch(allowNoneDefault.body, /id="sf-default-code"/);
+
+    const controlledCode = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-controlled-kind",
+        codeId: "sf-controlled-code",
+        kind: "totp",
+        code: "654321",
+      },
+    });
+    assert.match(findControl(controlledCode.body, "input", "sf-controlled-code"), /value="654321"/);
+  });
+
+  it("rejects illegal SecondFactorFields prop combinations and parses kinds safely", () => {
+    assert.equal(secondFactorFieldsLib.parseSecondFactorKind("totp", false), "totp");
+    assert.equal(secondFactorFieldsLib.parseSecondFactorKind("recovery", false), "recovery");
+    assert.equal(secondFactorFieldsLib.parseSecondFactorKind("none", true), "none");
+    assert.throws(
+      () => secondFactorFieldsLib.parseSecondFactorKind("none", false),
+      /kind "none" is not allowed when allowNone is false/,
+    );
+    assert.throws(
+      () => secondFactorFieldsLib.parseSecondFactorKind("sms", true),
+      /unknown kind: sms/,
+    );
+
+    const invalidCases = [
+      {
+        label: "kind none without allowNone",
+        props: { kindId: "sf-kind", codeId: "sf-code", allowNone: false, kind: "none" },
+        pattern: /kind "none" is not allowed when allowNone is false/,
+      },
+      {
+        label: "unknown kind",
+        props: { kindId: "sf-kind", codeId: "sf-code", kind: "sms" },
+        pattern: /unknown kind: sms/,
+      },
+      {
+        label: "null kind",
+        props: { kindId: "sf-kind", codeId: "sf-code", kind: null },
+        pattern: /kind must be a string/,
+      },
+      {
+        label: "noneOptionLabel without allowNone",
+        props: { kindId: "sf-kind", codeId: "sf-code", noneOptionLabel: "None" },
+        pattern: /noneOptionLabel is only allowed when allowNone is true/,
+      },
+      {
+        label: "hiddenFallback without form field names",
+        props: {
+          enabled: false,
+          hiddenFallback: true,
+          kindId: "sf-kind",
+          codeId: "sf-code",
+        },
+        pattern: /hiddenFallback requires kindName and codeName/,
+      },
+      {
+        label: "kindName without codeName",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          kindName: "secondFactorKind",
+        },
+        pattern: /kindName and codeName must both be provided or both omitted/,
+      },
+      {
+        label: "codeName without kindName",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          codeName: "secondFactorCode",
+        },
+        pattern: /kindName and codeName must both be provided or both omitted/,
+      },
+      {
+        label: "duplicate kindName and codeName",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          kindName: "secondFactor",
+          codeName: "secondFactor",
+        },
+        pattern: /kindName and codeName must be distinct/,
+      },
+      {
+        label: "duplicate kindId and codeId",
+        props: { kindId: "same-id", codeId: "same-id" },
+        pattern: /kindId and codeId must be distinct/,
+      },
+      {
+        label: "whitespace kindId while disabled",
+        props: { enabled: false, kindId: "bad id", codeId: "sf-code" },
+        pattern: /kindId must not contain whitespace/,
+      },
+      {
+        label: "invalid layout while disabled",
+        props: { enabled: false, kindId: "sf-kind", codeId: "sf-code", layout: "horizontal" },
+        pattern: /unexpected SecondFactorLayout: horizontal/,
+      },
+      {
+        label: "invalid size while disabled",
+        props: { enabled: false, kindId: "sf-kind", codeId: "sf-code", size: "lg" },
+        pattern: /unknown FormControlSize lg/,
+      },
+      {
+        label: "null size",
+        props: { kindId: "sf-kind", codeId: "sf-code", size: null },
+        pattern: /unknown FormControlSize null/,
+      },
+      {
+        label: "blank kindLabel",
+        props: { kindId: "sf-kind", codeId: "sf-code", kindLabel: "   " },
+        pattern: /kindLabel must be non-empty/,
+      },
+      {
+        label: "blank noneOptionLabel when allowNone",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          allowNone: true,
+          noneOptionLabel: "   ",
+        },
+        pattern: /noneOptionLabel must be non-empty/,
+      },
+    ];
+
+    for (const entry of invalidCases) {
+      assert.throws(
+        () => render(SecondFactorFields, { props: entry.props }).body,
+        entry.pattern,
+        `SecondFactorFields must reject ${entry.label}`,
+      );
+    }
   });
 });

@@ -256,32 +256,8 @@ impl axum::response::IntoResponse for Refusal {
     }
 }
 
-impl From<crate::parse::FieldError> for Refusal {
-    fn from(error: crate::parse::FieldError) -> Self {
-        Self::new(axum::http::StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
-    }
-}
-
-impl From<axum::extract::rejection::JsonRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::JsonRejection) -> Self {
-        Self::new(rejection.status(), rejection.body_text())
-    }
-}
-
 impl From<axum::extract::rejection::BytesRejection> for Refusal {
     fn from(rejection: axum::extract::rejection::BytesRejection) -> Self {
-        Self::new(rejection.status(), rejection.body_text())
-    }
-}
-
-impl From<axum::extract::rejection::QueryRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::QueryRejection) -> Self {
-        Self::new(axum::http::StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text())
-    }
-}
-
-impl From<axum::extract::rejection::PathRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::PathRejection) -> Self {
         Self::new(rejection.status(), rejection.body_text())
     }
 }

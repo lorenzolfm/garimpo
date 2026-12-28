@@ -1321,6 +1321,7 @@ pub const RUN_COMMENT: &str = "/garimpo run";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunComment {
+    pub created_at: time::OffsetDateTime,
     pub repository_id: std::num::NonZeroU64,
     pub repo_url: String,
     pub number: std::num::NonZeroU64,
@@ -1345,6 +1346,7 @@ struct RawRunCommentIssue {
 
 #[derive(serde::Deserialize)]
 struct RawRunComment {
+    created_at: String,
     body: Option<String>,
     author_association: Option<String>,
     user: Option<RawSender>,
@@ -1382,7 +1384,12 @@ pub fn parse_run_comment(event_name: &str, payload: &[u8]) -> Option<RunComment>
         WebhookParseError::InvalidRepositoryId,
     )
     .ok()??;
-    Some(RunComment { repository_id, repo_url, number, sender_login })
+    let created_at = time::OffsetDateTime::parse(
+        &comment.created_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    Some(RunComment { created_at, repository_id, repo_url, number, sender_login })
 }
 
 #[must_use]
@@ -1800,9 +1807,10 @@ fn normalize_authority(authority: &str) -> Option<String> {
 }
 
 fn normalize_repo_path(path: &str) -> Option<&str> {
+    const GIT_SUFFIX: &str = ".git";
     assert!(path.len() < crate::validate::REPO_URL_MAX_LEN);
-    let stripped = path.strip_suffix(".git").unwrap_or(path);
-    if !crate::validate::is_valid_url_path(stripped) {
+    let stripped = path.strip_suffix(GIT_SUFFIX).unwrap_or(path);
+    if stripped.ends_with(GIT_SUFFIX) || !crate::validate::is_valid_url_path(stripped) {
         return None;
     }
     assert_ne!(stripped, "");

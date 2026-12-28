@@ -98,11 +98,6 @@ export function shortRpcName(method: string): string {
   return slash >= 0 ? method.slice(slash + 1) : method;
 }
 
-export function rpcServicePath(method: string): string {
-  const slash = method.lastIndexOf("/");
-  return slash > 0 ? method.slice(0, slash) : "";
-}
-
 export function validatePermissionExpiry(
   raw: unknown,
   nowMs: number = Date.now(),

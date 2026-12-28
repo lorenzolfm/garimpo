@@ -486,7 +486,8 @@ async fn a_result_of_an_untrusted_run_is_never_reused() -> TestResult {
             let held = database::queries::ci_runs::hold_pending_bot_runs(connection, bench.project)
                 .await?;
             assert_eq!(held.len(), 1);
-            database::queries::ci_runs::release_held_run(connection, approved).await
+            let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+            database::queries::ci_runs::release_held_run(connection, approved, start).await
         })
         .await?;
     assert!(released.is_some());
@@ -554,7 +555,10 @@ async fn rerunning_all_jobs_repeats_the_reused_ones() -> TestResult {
     )?;
     let reported = bench.report(&eval, Some(&tree(1)?), &now_built).await?;
     assert!(
-        !matches!(reported, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag),
+        matches!(
+            reported,
+            database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { .. }
+        ),
         "got {reported:?}"
     );
     bench.succeed(&eval).await?;

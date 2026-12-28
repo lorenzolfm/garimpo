@@ -240,6 +240,43 @@ diesel::define_sql_function! {
     ) -> diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>;
 }
 
+#[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
+#[diesel(postgres_type(name = "recent_job_duration"))]
+pub struct RecentJobDurationSql;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+pub struct RecentJobDurationRow {
+    pub key_ordinal: crate::types::PositiveBigint,
+    pub wall_time_ms: crate::types::PositiveBigint,
+}
+
+impl diesel::deserialize::FromSql<RecentJobDurationSql, diesel::pg::Pg> for RecentJobDurationRow {
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let (key_ordinal, wall_time_ms): (
+            crate::types::PositiveBigint,
+            crate::types::PositiveBigint,
+        ) = diesel::deserialize::FromSql::<
+            diesel::sql_types::Record<(
+                crate::schema::sql_types::PositiveBigint,
+                crate::schema::sql_types::PositiveBigint,
+            )>,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
+        Ok(Self { key_ordinal, wall_time_ms })
+    }
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "recent_job_durations_batch"]
+    fn recent_job_durations_batch(
+        target_project_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        target_job_names: diesel::sql_types::Array<crate::schema::sql_types::JobName>,
+        target_required_arches: diesel::sql_types::Array<crate::schema::sql_types::WorkerArch>,
+        cutoff: diesel::sql_types::Timestamptz,
+        sample_limit: crate::schema::sql_types::PositiveInteger,
+    ) -> RecentJobDurationSql;
+}
+
 diesel::define_sql_function! {
     fn jobs_too_large_for_nix_daemon(
         room_mib: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveInteger>,
@@ -292,4 +329,47 @@ diesel::define_sql_function! {
         worker_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
         offered_at: diesel::sql_types::Timestamptz,
     ) -> diesel::sql_types::Integer;
+}
+
+#[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
+#[diesel(postgres_type(name = "pull_request_author_count"))]
+pub struct PullRequestAuthorCountSql;
+
+#[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+pub struct PullRequestAuthorCountRow {
+    pub project_slug: crate::types::ProjectSlug,
+    pub author: Option<crate::types::PullRequestAuthor>,
+    pub state: crate::types::PullRequestState,
+    pub pull_requests: crate::types::PositiveBigint,
+}
+
+impl diesel::deserialize::FromSql<PullRequestAuthorCountSql, diesel::pg::Pg>
+    for PullRequestAuthorCountRow
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let (project_slug, author, state, pull_requests): (
+            crate::types::ProjectSlug,
+            Option<crate::types::PullRequestAuthor>,
+            crate::types::PullRequestState,
+            crate::types::PositiveBigint,
+        ) = diesel::deserialize::FromSql::<
+            diesel::sql_types::Record<(
+                crate::schema::sql_types::CiSlug,
+                diesel::sql_types::Nullable<crate::schema::sql_types::PullRequestAuthor>,
+                crate::schema::sql_types::PullRequestState,
+                crate::schema::sql_types::PositiveBigint,
+            )>,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
+        Ok(Self { project_slug, author, state, pull_requests })
+    }
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "count_pull_requests_by_author_batch"]
+    fn count_pull_requests_by_author_batch(
+        projects_max: crate::schema::sql_types::PositiveInteger,
+        top_authors_max: crate::schema::sql_types::PositiveInteger,
+        other_author: crate::schema::sql_types::PullRequestAuthor,
+    ) -> PullRequestAuthorCountSql;
 }

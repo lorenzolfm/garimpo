@@ -2051,6 +2051,7 @@ enum VisitState {
 
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
 const CACHE_STATUS_KEY: &str = "cache_status";
+const SETTING_NAME_CHARS_MAX: usize = 64;
 const SKIP_REASON_KEY: &str = "skip_reason";
 const SKIP_REASON_EVENT: &str = "event";
 const SKIP_REASON_BRANCH: &str = "branch";
@@ -3068,13 +3069,32 @@ pub async fn find_held_run(
     Ok(query.load_up_to(connection, std::num::NonZeroU16::MIN).await?.into_iter().next())
 }
 
+enum UnstartedRunChange {
+    Hold,
+    Release(HeldRunStart),
+}
+
 async fn move_unstarted_run(
     connection: &mut crate::WriteConnection<'_>,
     row: &RunRow,
-    from: crate::types::RunState,
-    to: crate::types::RunState,
+    change: UnstartedRunChange,
 ) -> Result<(), crate::Error> {
+    let (from, to, vouched_by_person) = match change {
+        UnstartedRunChange::Hold => {
+            (crate::types::RunState::Pending, crate::types::RunState::Held, None)
+        },
+        UnstartedRunChange::Release(HeldRunStart::ByPerson) => (
+            crate::types::RunState::Held,
+            crate::types::RunState::Pending,
+            Some(crate::types::Tautology),
+        ),
+        UnstartedRunChange::Release(HeldRunStart::ByWebhook) => {
+            (crate::types::RunState::Held, crate::types::RunState::Pending, None)
+        },
+    };
     assert_eq!(row.state, from);
+    assert!(row.released_at.is_none());
+    assert_eq!(row.pr_sender_is_bot, Some(true));
     let now = connection.now();
     let next_version = next_run_version(row.version)?;
     diesel::update(
@@ -3085,6 +3105,7 @@ async fn move_unstarted_run(
     )
     .set((
         crate::schema::runs::state.eq(to),
+        crate::schema::runs::vouched_by_person.eq(vouched_by_person),
         crate::schema::runs::version.eq(next_version),
         crate::schema::runs::updated_at.eq(now),
     ))
@@ -3093,9 +3114,16 @@ async fn move_unstarted_run(
     notify_run_changed(connection, row.id).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRunStart {
+    ByPerson,
+    ByWebhook,
+}
+
 pub async fn release_held_run(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
+    start: HeldRunStart,
 ) -> Result<Option<RunWithJobs>, crate::Error> {
     let row: Option<RunRow> = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
@@ -3107,13 +3135,7 @@ pub async fn release_held_run(
     let Some(row) = row else {
         return Ok(None);
     };
-    move_unstarted_run(
-        connection,
-        &row,
-        crate::types::RunState::Held,
-        crate::types::RunState::Pending,
-    )
-    .await?;
+    move_unstarted_run(connection, &row, UnstartedRunChange::Release(start)).await?;
     let released = get_run(connection, run_id)
         .await?
         .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *run_id));
@@ -3145,13 +3167,7 @@ pub async fn hold_pending_bot_runs(
             .load_up_to(connection, HOLD_RUNS_PAGE)
             .await?;
         for row in &rows {
-            move_unstarted_run(
-                connection,
-                row,
-                crate::types::RunState::Pending,
-                crate::types::RunState::Held,
-            )
-            .await?;
+            move_unstarted_run(connection, row, UnstartedRunChange::Hold).await?;
             let run = get_run(connection, row.id)
                 .await?
                 .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *row.id));
@@ -4648,6 +4664,7 @@ async fn find_eligible_jobs(
         .otherwise(crate::schema::runs::priority)
     };
     let deploys = worker.labels.reserve_for_deploys();
+    let accepts_vouched_runs = worker.code_rule == crate::types::WorkerCodeRule::PersonPushed;
     let held_for_worker = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
@@ -4663,12 +4680,17 @@ async fn find_eligible_jobs(
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
             .filter(job_ready(connection.now().get()))
             .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
-            .filter(database_schema::sql_functions::worker_accepts_commit(
-                worker.code_rule,
-                worker.code_projects.as_ref(),
-                crate::schema::runs::project_id,
-                crate::schema::runs::head_sha,
-            ))
+            .filter(
+                accepts_vouched_runs
+                    .into_sql::<diesel::sql_types::Bool>()
+                    .and(crate::schema::runs::vouched_by_person.is_not_null())
+                    .or(database_schema::sql_functions::worker_accepts_commit(
+                        worker.code_rule,
+                        worker.code_projects.as_ref(),
+                        crate::schema::runs::project_id,
+                        crate::schema::runs::head_sha,
+                    )),
+            )
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_worker)))
             .filter(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
@@ -4707,12 +4729,17 @@ async fn find_eligible_jobs(
                     .contains(vec![Some(crate::types::ci::DEPLOY_LABEL)])
                     .eq(deploys),
             )
-            .filter(database_schema::sql_functions::worker_accepts_commit(
-                crate::schema::workers::code_rule,
-                crate::schema::workers::code_projects,
-                crate::schema::runs::project_id,
-                crate::schema::runs::head_sha,
-            ))
+            .filter(
+                crate::schema::workers::code_rule
+                    .eq(crate::types::WorkerCodeRule::PersonPushed)
+                    .and(crate::schema::runs::vouched_by_person.is_not_null())
+                    .or(database_schema::sql_functions::worker_accepts_commit(
+                        crate::schema::workers::code_rule,
+                        crate::schema::workers::code_projects,
+                        crate::schema::runs::project_id,
+                        crate::schema::runs::head_sha,
+                    )),
+            )
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_available)))
             .filter(
                 database_schema::sql_functions::jobs_too_large_for_nix_daemon(
@@ -6308,56 +6335,172 @@ pub enum ReportEvalJobsOutcome {
     StaleLease,
     NotEvalJob,
     InvalidDag,
+    DifferentJobs(JobDifference),
 }
 
-fn same_definition(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
-        return left == right;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobDifference {
+    pub job: crate::types::JobName,
+    pub change: JobChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobChange {
+    Added,
+    Removed,
+    Kind { before: crate::types::JobKind, now: crate::types::JobKind },
+    DependencyAdded(crate::types::JobName),
+    DependencyRemoved(crate::types::JobName),
+    Arch { before: crate::types::WorkerArch, now: crate::types::WorkerArch },
+    LabelAdded(crate::types::ci::Label),
+    LabelRemoved(crate::types::ci::Label),
+    Setting(String),
+}
+
+impl std::fmt::Display for JobDifference {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let job = self.job.as_str();
+        match &self.change {
+            JobChange::Added => write!(formatter, "`{job}` is new"),
+            JobChange::Removed => write!(formatter, "`{job}` is missing"),
+            JobChange::Kind { before, now } => {
+                write!(formatter, "`{job}` is a {} and was a {}", now.as_str(), before.as_str())
+            },
+            JobChange::DependencyAdded(needed) => {
+                write!(formatter, "`{job}` now depends on `{}`", needed.as_str())
+            },
+            JobChange::DependencyRemoved(needed) => {
+                write!(formatter, "`{job}` no longer depends on `{}`", needed.as_str())
+            },
+            JobChange::Arch { before, now } => {
+                write!(formatter, "`{job}` needs {} and needed {}", now.as_str(), before.as_str())
+            },
+            JobChange::LabelAdded(label) => {
+                write!(formatter, "`{job}` now requires the label `{}`", label.as_str())
+            },
+            JobChange::LabelRemoved(label) => {
+                write!(formatter, "`{job}` no longer requires the label `{}`", label.as_str())
+            },
+            JobChange::Setting(name) => write!(formatter, "`{job}` has another `{name}`"),
+        }
+    }
+}
+
+fn first_not_in<'a, T: PartialEq>(items: &'a [T], others: &[T]) -> Option<&'a T> {
+    items.iter().find(|item| !others.contains(item))
+}
+
+fn changed_setting(
+    before: &crate::types::ci::JobSpecJson,
+    now: &crate::types::ci::JobSpecJson,
+) -> Option<String> {
+    let (Some(before), Some(now)) = (before.as_value().as_object(), now.as_value().as_object())
+    else {
+        unreachable!("JobSpecJson accepts only objects");
     };
-    let defined = |(key, _): &(&String, &serde_json::Value)| key.as_str() != CACHE_STATUS_KEY;
-    left.iter().filter(defined).eq(right.iter().filter(defined))
+    before
+        .keys()
+        .chain(now.keys())
+        .filter(|name| name.as_str() != CACHE_STATUS_KEY)
+        .find(|name| before.get(*name) != now.get(*name))
+        .map(|name| name.chars().take(SETTING_NAME_CHARS_MAX).collect())
 }
 
-fn match_idempotent_eval_jobs(
-    existing_rows: Vec<JobRow>,
-    eval_job_name: &crate::types::JobName,
-    new_jobs: &[NewJobSpec],
-) -> Result<Result<Vec<JobRecord>, Vec<JobRow>>, crate::Error> {
-    if new_jobs.is_empty() {
-        return Ok(Err(existing_rows));
+fn job_change(before: &JobRow, now: &NewJobSpec) -> Option<JobChange> {
+    assert_eq!(before.name, now.name);
+    if before.kind != now.kind {
+        return Some(JobChange::Kind { before: before.kind, now: now.kind });
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let mut matched_indices = Vec::with_capacity(new_jobs.len());
-    for spec in new_jobs {
-        if spec.name == *eval_job_name || !seen.insert(spec.name.as_str()) {
-            return Ok(Err(existing_rows));
-        }
-        let Some((index, existing)) =
-            existing_rows.iter().enumerate().find(|(_, row)| row.name == spec.name)
-        else {
-            return Ok(Err(existing_rows));
+    let (old_needs, new_needs) = (before.depends_on.as_slice(), now.depends_on.as_slice());
+    if let Some(added) = first_not_in(new_needs, old_needs) {
+        return Some(JobChange::DependencyAdded(added.clone()));
+    }
+    if let Some(removed) = first_not_in(old_needs, new_needs) {
+        return Some(JobChange::DependencyRemoved(removed.clone()));
+    }
+    if before.required_arch != now.required_arch {
+        return Some(JobChange::Arch { before: before.required_arch, now: now.required_arch });
+    }
+    let old_labels = before.required_labels.as_slice();
+    let new_labels = now.required_labels.as_slice();
+    if let Some(added) = first_not_in(new_labels, old_labels) {
+        return Some(JobChange::LabelAdded(added.clone()));
+    }
+    if let Some(removed) = first_not_in(old_labels, new_labels) {
+        return Some(JobChange::LabelRemoved(removed.clone()));
+    }
+    if let Some(name) = changed_setting(&before.spec_json, &now.spec_json) {
+        return Some(JobChange::Setting(name));
+    }
+    (before.max_attempts.get() < now.max_attempts.get())
+        .then(|| JobChange::Setting("max_attempts".to_owned()))
+}
+
+fn reported_before(
+    stored: &[JobRow],
+    eval: &JobRow,
+    reported: &std::collections::BTreeSet<&str>,
+) -> std::collections::BTreeSet<crate::types::JobId> {
+    assert_eq!(eval.kind, crate::types::JobKind::NixEval);
+    let is_named = |job: &JobRow| job.id != eval.id && reported.contains(job.name.as_str());
+    let is_only_evaluation =
+        stored.iter().filter(|job| job.kind == crate::types::JobKind::NixEval).count() == 1;
+    let earlier_reports: std::collections::BTreeSet<time::OffsetDateTime> = stored
+        .iter()
+        .filter(|job| job.created_at != eval.created_at)
+        .filter(|job| is_only_evaluation || is_named(job))
+        .map(|job| job.created_at)
+        .collect();
+    let before: std::collections::BTreeSet<crate::types::JobId> = stored
+        .iter()
+        .filter(|job| is_named(job) || earlier_reports.contains(&job.created_at))
+        .map(|job| job.id)
+        .collect();
+    assert!(!before.contains(&eval.id), "an evaluation doesn't report itself");
+    before
+}
+
+enum EarlierReport {
+    None(Vec<JobRow>),
+    Same(Vec<JobRecord>),
+    Different(JobDifference),
+}
+
+fn compare_with_earlier_report(
+    stored: Vec<JobRow>,
+    eval: &JobRow,
+    reported: &[NewJobSpec],
+) -> Result<EarlierReport, crate::Error> {
+    let names: std::collections::BTreeSet<&str> =
+        reported.iter().map(|job| job.name.as_str()).collect();
+    assert_eq!(names.len(), reported.len(), "the caller refuses duplicate names");
+    let before = reported_before(&stored, eval, &names);
+    if before.is_empty() {
+        return Ok(EarlierReport::None(stored));
+    }
+    let mut unmatched: std::collections::BTreeMap<crate::types::JobName, JobRow> = stored
+        .into_iter()
+        .filter(|job| before.contains(&job.id))
+        .map(|job| (job.name.clone(), job))
+        .collect();
+    let mut same = Vec::with_capacity(reported.len());
+    let different = |job: &crate::types::JobName, change| {
+        Ok(EarlierReport::Different(JobDifference { job: job.clone(), change }))
+    };
+    for job in reported {
+        let Some(row) = unmatched.remove(&job.name) else {
+            return different(&job.name, JobChange::Added);
         };
-        let same_spec = existing.kind == spec.kind
-            && existing.depends_on == spec.depends_on
-            && existing.required_arch == spec.required_arch
-            && existing.required_labels == spec.required_labels
-            && same_definition(existing.spec_json.as_value(), spec.spec_json.as_value())
-            && existing.max_attempts.get() >= spec.max_attempts.get();
-        if !same_spec {
-            return Ok(Err(existing_rows));
+        if let Some(change) = job_change(&row, job) {
+            return different(&job.name, change);
         }
-        matched_indices.push(index);
+        same.push(JobRecord::from_row(row)?);
     }
-    let mut slots: Vec<Option<JobRow>> = existing_rows.into_iter().map(Some).collect();
-    let mut matched = Vec::with_capacity(matched_indices.len());
-    for index in matched_indices {
-        let Some(row) = slots[index].take() else {
-            unreachable!("matched_indices are unique because seen rejects duplicate names");
-        };
-        matched.push(JobRecord::from_row(row)?);
+    if let Some(name) = unmatched.keys().next() {
+        return different(name, JobChange::Removed);
     }
-    assert_eq!(matched.len(), new_jobs.len());
-    Ok(Ok(matched))
+    assert_eq!(same.len(), reported.len());
+    Ok(EarlierReport::Same(same))
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -6523,15 +6666,20 @@ pub async fn report_eval_jobs(
         job.required_labels = labels;
     }
     let new_jobs = labelled_jobs.as_slice();
-    let existing_rows = match match_idempotent_eval_jobs(existing_rows, &eval_row.name, new_jobs)? {
-        Ok(matched) => {
-            let run = RunRecord::from_row(run_row)?;
-            return Ok(ReportEvalJobsOutcome::AlreadyReported {
-                jobs: matched,
-                run: Box::new(run),
-            });
+    let names: std::collections::BTreeSet<&crate::types::JobName> =
+        new_jobs.iter().map(|job| &job.name).collect();
+    if names.len() < new_jobs.len() {
+        return Ok(ReportEvalJobsOutcome::InvalidDag);
+    }
+    let existing_rows = match compare_with_earlier_report(existing_rows, &eval_row, new_jobs)? {
+        EarlierReport::None(existing_rows) => existing_rows,
+        EarlierReport::Same(jobs) => {
+            let run = Box::new(RunRecord::from_row(run_row)?);
+            return Ok(ReportEvalJobsOutcome::AlreadyReported { jobs, run });
         },
-        Err(existing_rows) => existing_rows,
+        EarlierReport::Different(difference) => {
+            return Ok(ReportEvalJobsOutcome::DifferentJobs(difference));
+        },
     };
     let existing_pairs: Vec<(crate::types::JobName, crate::types::ci::JobDependencies)> =
         existing_rows.into_iter().map(|row| (row.name, row.depends_on)).collect();

@@ -34,7 +34,6 @@ const FIRST_PARTY: &str = "firstParty";
 const OUTPUT_BYTES_MAX: u64 = 64 * 1024 * 1024;
 const STATUS_BYTES_MAX: u64 = 64 * 1024;
 const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const MODEL_BYTES_MAX: usize = 64;
 const COST_USD_MAX: f64 = 10_000.0;
 const PAUSE_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
 const PAUSE_MAX: std::time::Duration = std::time::Duration::from_hours(8 * 24);
@@ -94,16 +93,11 @@ fn since_epoch() -> std::time::Duration {
 
 fn usage(result: &serde_json::Value) -> crate::harness::Usage {
     let count = |name: &str| result["usage"][name].as_u64().unwrap_or(0);
-    let is_model = |model: &str| {
-        model.len() <= MODEL_BYTES_MAX
-            && model.starts_with(|first: char| first.is_ascii_alphanumeric())
-            && model.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"[]._:-".contains(&byte))
-    };
     let model = result["modelUsage"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(name, _)| is_model(name))
+        .filter(|(name, _)| crate::harness::ModelName::parse(name).is_ok())
         .max_by_key(|(_, used)| used["outputTokens"].as_u64().unwrap_or(0))
         .map(|(name, _)| name.clone());
     crate::harness::Usage {

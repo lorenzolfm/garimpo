@@ -1,0 +1,329 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+const PROJECT_ID = "01950000-0000-7000-8000-000000000001";
+const SCHEDULE_ID_1 = "01950000-0000-7000-8000-000000000101";
+const SCHEDULE_ID_2 = "01950000-0000-7000-8000-000000000102";
+const RUN_PUBLIC_ID = "01950000-0000-7000-8000-000000000301";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
+/** @type {import("svelte").Component<any>} */
+let scheduledRunsSection;
+/** @type {typeof import("../src/lib/schedule")} */
+let scheduleLib;
+/** @type {typeof import("../src/lib/components/schedule/scheduled-runs-section")} */
+let sectionLib;
+
+/**
+ * @param {Partial<import("../src/lib/schedule").ScheduleView>} overrides
+ * @returns {import("../src/lib/schedule").ScheduleView}
+ */
+function makeSchedule(overrides = {}) {
+  return {
+    publicId: SCHEDULE_ID_1,
+    projectPublicId: PROJECT_ID,
+    projectSlug: "garimpo",
+    kind: "fuzz",
+    capacityUnit: "homelab-2",
+    daysOfWeek: scheduleLib.everyNightDays(),
+    startMinuteOfDay: 90,
+    timeZone: "UTC",
+    durationSeconds: 7200,
+    enabled: true,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-22T00:00:00.000Z",
+    shardCount: null,
+    nextShard: null,
+    shardCoverage: null,
+    lastRun: null,
+    ...overrides,
+  };
+}
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
+  scheduledRunsSection = (
+    await vite.ssrLoadModule("/src/lib/components/schedule/ScheduledRunsSection.svelte")
+  ).default;
+  scheduleLib = /** @type {typeof scheduleLib} */ (
+    await vite.ssrLoadModule("/src/lib/schedule.ts")
+  );
+  sectionLib = /** @type {typeof sectionLib} */ (
+    await vite.ssrLoadModule("/src/lib/components/schedule/scheduled-runs-section.ts")
+  );
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("ScheduledRunsSection", () => {
+  it("renders nothing when schedules is empty and still validates section props", () => {
+    const empty = render(scheduledRunsSection, {
+      props: {
+        schedules: [],
+        heading: "Scheduled fuzz runs",
+        headingId: "fuzz-schedules-heading",
+        manageHref: "/schedule?project=garimpo&kind=fuzz&book=0",
+      },
+    });
+    assert.doesNotMatch(empty.body, /<section/);
+
+    assert.throws(
+      () =>
+        render(scheduledRunsSection, {
+          props: {
+            schedules: [],
+            heading: "   ",
+            headingId: "fuzz-schedules-heading",
+            manageHref: "/schedule?project=garimpo&kind=fuzz&book=0",
+          },
+        }).body,
+      /heading must be non-empty/,
+    );
+  });
+
+  it("renders active/paused cards, optional cardBody snippet, and failed lastRun banner", () => {
+    const cardBody = createRawSnippet(
+      /** @param {() => import("../src/lib/schedule").ScheduleView} getSchedule */
+      (getSchedule) => ({
+        render: () => `<div data-card-body="${getSchedule().publicId}">custom body</div>`,
+      }),
+    );
+
+    const { body } = render(scheduledRunsSection, {
+      props: {
+        schedules: [
+          makeSchedule({
+            publicId: SCHEDULE_ID_1,
+            capacityUnit: "worker-mini",
+            enabled: true,
+            lastRun: {
+              runId: "88",
+              runPublicId: RUN_PUBLIC_ID,
+              state: "failed",
+              startedAt: "2026-12-22T01:30:00.000Z",
+              finishedAt: "2026-12-22T01:31:00.000Z",
+              failureReason: "  batch limit exceeded  ",
+            },
+          }),
+          makeSchedule({
+            publicId: SCHEDULE_ID_2,
+            capacityUnit: "worker-large",
+            enabled: false,
+            lastRun: {
+              runId: "89",
+              runPublicId: RUN_PUBLIC_ID,
+              state: "succeeded",
+              startedAt: "2026-12-22T01:30:00.000Z",
+              finishedAt: "2026-12-22T02:30:00.000Z",
+              failureReason: null,
+            },
+          }),
+        ],
+        heading: "Scheduled fuzz runs",
+        headingId: "fuzz-schedules-heading",
+        manageHref: "/schedule?project=garimpo&kind=fuzz&book=0",
+        cardBody,
+      },
+    });
+
+    assert.match(body, /<section aria-labelledby="fuzz-schedules-heading"/);
+    assert.match(
+      body,
+      new RegExp(
+        '<h2 id="fuzz-schedules-heading" ' +
+          'class="text-lg font-semibold tracking-tight text-fg-primary">',
+      ),
+    );
+    assert.match(body, /href="\/schedule\?project=garimpo&amp;kind=fuzz&amp;book=0"/);
+    assert.match(body, /worker-mini/);
+    assert.match(body, /worker-large/);
+    assert.match(body, /Every night/);
+    assert.match(body, /at 01:30 \(UTC\)/);
+    assert.match(body, />Active</);
+    assert.match(body, />Paused</);
+    assert.doesNotMatch(body, /role="status"/);
+    assert.match(body, new RegExp(`data-card-body="${SCHEDULE_ID_1}"`));
+    assert.match(body, new RegExp(`data-card-body="${SCHEDULE_ID_2}"`));
+    assert.match(body, /Last scheduled run failed/);
+    assert.match(body, /href="\/runs\/88"/);
+    assert.match(body, /Run #88 →/);
+    assert.match(body, />batch limit exceeded</);
+    assert.doesNotMatch(body, /Run #89/);
+  });
+
+  it("omits failure reason paragraph when failed lastRun has blank or null failureReason", () => {
+    for (const failureReason of [null, "", "   "]) {
+      const { body } = render(scheduledRunsSection, {
+        props: {
+          schedules: [
+            makeSchedule({
+              lastRun: {
+                runId: "91",
+                runPublicId: RUN_PUBLIC_ID,
+                state: "failed",
+                startedAt: "2026-12-22T01:30:00.000Z",
+                finishedAt: "2026-12-22T01:31:00.000Z",
+                failureReason,
+              },
+            }),
+          ],
+          heading: "Scheduled fuzz runs",
+          headingId: "fuzz-schedules-heading",
+          manageHref: "/schedule?project=garimpo&kind=fuzz&book=0",
+        },
+      });
+      assert.match(body, /Last scheduled run failed/);
+      assert.match(body, /href="\/runs\/91"/);
+      assert.doesNotMatch(body, /<p\b/);
+    }
+  });
+
+  it("rejects unsafe manageHref, invalid headingId, and invalid cardBody", () => {
+    for (const badHref of [
+      "",
+      "   ",
+      "javascript:alert(1)",
+      "https://evil.example/schedule",
+      "//evil.example/schedule",
+      "/\\evil.example",
+      "/schedule?project=garimpo\n",
+      "/schedule with spaces",
+    ]) {
+      assert.throws(
+        () =>
+          render(scheduledRunsSection, {
+            props: {
+              schedules: [],
+              heading: "Scheduled fuzz runs",
+              headingId: "fuzz-schedules-heading",
+              manageHref: badHref,
+            },
+          }).body,
+        /Invariant violation: ScheduledRunsSection manageHref/,
+      );
+    }
+
+    for (const badHeadingId of ["", "   ", "has space", "has\ttab"]) {
+      assert.throws(
+        () =>
+          render(scheduledRunsSection, {
+            props: {
+              schedules: [],
+              heading: "Scheduled fuzz runs",
+              headingId: badHeadingId,
+              manageHref: "/schedule",
+            },
+          }).body,
+        /Invariant violation: ScheduledRunsSection headingId/,
+      );
+    }
+
+    assert.throws(
+      () =>
+        render(scheduledRunsSection, {
+          props: {
+            schedules: [],
+            heading: "Scheduled fuzz runs",
+            headingId: "fuzz-schedules-heading",
+            manageHref: "/schedule",
+            cardBody: "not-a-snippet",
+          },
+        }).body,
+      /cardBody must be a snippet function/,
+    );
+  });
+
+  it("rejects duplicate publicId, over-limit schedules, and invalid failed runId", () => {
+    assert.throws(
+      () =>
+        render(scheduledRunsSection, {
+          props: {
+            schedules: [
+              makeSchedule({ publicId: SCHEDULE_ID_1 }),
+              makeSchedule({ publicId: SCHEDULE_ID_1 }),
+            ],
+            heading: "Scheduled fuzz runs",
+            headingId: "fuzz-schedules-heading",
+            manageHref: "/schedule",
+          },
+        }).body,
+      /duplicate schedule\.publicId/,
+    );
+
+    const tooMany = Array.from({ length: sectionLib.SCHEDULED_RUNS_MAX + 1 }, (_, index) =>
+      makeSchedule({ publicId: `sched-${index}` }),
+    );
+    assert.throws(
+      () =>
+        render(scheduledRunsSection, {
+          props: {
+            schedules: tooMany,
+            heading: "Scheduled fuzz runs",
+            headingId: "fuzz-schedules-heading",
+            manageHref: "/schedule",
+          },
+        }).body,
+      /exceeds 256/,
+    );
+
+    for (const badRunId of ["", "0", "-5", "../admin", "42/evil", "abc"]) {
+      assert.throws(
+        () =>
+          render(scheduledRunsSection, {
+            props: {
+              schedules: [
+                makeSchedule({
+                  lastRun: {
+                    runId: badRunId,
+                    runPublicId: RUN_PUBLIC_ID,
+                    state: "failed",
+                    startedAt: null,
+                    finishedAt: null,
+                    failureReason: null,
+                  },
+                }),
+              ],
+              heading: "Scheduled fuzz runs",
+              headingId: "fuzz-schedules-heading",
+              manageHref: "/schedule",
+            },
+          }).body,
+        /lastRun\.runId must be a positive integer/,
+      );
+    }
+
+    for (const badSchedule of [
+      makeSchedule({ publicId: "   " }),
+      makeSchedule({ capacityUnit: "   " }),
+      makeSchedule({ timeZone: "" }),
+      makeSchedule({ enabled: /** @type {any} */ ("yes") }),
+    ]) {
+      assert.throws(
+        () =>
+          render(scheduledRunsSection, {
+            props: {
+              schedules: [badSchedule],
+              heading: "Scheduled fuzz runs",
+              headingId: "fuzz-schedules-heading",
+              manageHref: "/schedule",
+            },
+          }).body,
+        /Invariant violation: ScheduledRunsSection schedule\./,
+      );
+    }
+  });
+});

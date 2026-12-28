@@ -514,7 +514,7 @@ The operator sets one rule per worker, on `/machines` or with `garimpo admin wor
 | Rule | CLI | Accepts |
 | --- | --- | --- |
 | `any_run` | `--accept any-run` | Every run that garimpo runs at all |
-| `person_pushed` | `--accept person-pushed` | Commits that a person pushed |
+| `person_pushed` | `--accept person-pushed` | Human pushes and explicitly approved held runs |
 | `named_projects` | `--accept-project <slug>` (repeatable) | Every run of the named projects |
 
 `named_projects` with an empty list (`--accept nothing`) accepts nothing. It is the most
@@ -529,9 +529,19 @@ priority, and it is still the bot's code.
   `User` is a person, `Bot` is a bot, anything else is unknown.
 - The **first** push of a commit in a project counts, and the row is immutable. A person who
   reopens a bot's pull request, reruns it, or fast-forwards a branch to it does not make it theirs.
-- `person_pushed` refuses a commit whose pusher is unknown.
+- `person_pushed` refuses a commit whose pusher is unknown unless a person starts the held run.
 - A push by a `User` that the project does not trust is not recorded, so it cannot claim a commit.
 - The commit author and message, which the pushed code controls, are never read.
+- **A person who starts a [held run](../gitops-runbook.md#hold-bot-pull-requests) vouches for its
+  commit** (#779): with **Run now**, `/garimpo run` or `trigger_run`. `person_pushed` then accepts
+  that run (`runs.vouched_by_person`), also when it runs again. Otherwise a job that only a
+  `person_pushed` worker can run would wait until somebody pushes. The commit stays the bot's in
+  every other run, such as a push to the default branch. A held run can also start because GitHub
+  sends another event for its commit: a person reopened the pull request, or the project no longer
+  holds bot runs. Nobody vouched for that run.
+- An agent with a `write` token or a person's GitHub account counts as that person. It can thus
+  bring a bot's code to a `person_pushed` worker before anybody has read it. To rule that out, let
+  the worker accept only projects without bots.
 - "A person" is any `User` that the project trusts, so it includes a trusted collaborator.
 
 **The default branch follows the same rule.** A merge made by a person on GitHub creates a new
@@ -541,9 +551,9 @@ own merge or push to the default branch stays the bot's, and so does a bot's com
 the default branch by fast-forward.
 
 A refused job is never handed out, even when every other worker is down. The filter is in the
-query that finds jobs for a worker (`worker_accepts_commit`), so it covers every lane and batch
-jobs. The job waits and says why. A code rule doesn't change what a worker may publish to a
-cache, or how its paths are trusted.
+query that finds jobs for a worker. It checks `worker_accepts_commit` and the run's approval in
+every lane, including batch jobs. The job waits and says why. A code rule doesn't change what a
+worker may publish to a cache, or how its paths are trusted.
 
 ### 3. The Score
 

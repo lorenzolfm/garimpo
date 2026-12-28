@@ -242,4 +242,325 @@ describe("native control semantics", () => {
       /unknown SegmentedToggleLayout/,
     );
   });
+
+  it("computes nextEnabledOptionIndex while skipping disabled options", async () => {
+    const { nextEnabledOptionIndex, SEGMENTED_TOGGLE_OPTIONS_MAX } =
+      /** @type {typeof import("../src/lib/components/ui/SegmentedToggle.svelte")} */ (
+        await vite.ssrLoadModule("/src/lib/components/ui/SegmentedToggle.svelte")
+      );
+
+    const allEnabled = [
+      { value: "a", label: "A" },
+      { value: "b", label: "B" },
+      { value: "c", label: "C" },
+    ];
+    assert.equal(nextEnabledOptionIndex(allEnabled, 0, "ArrowRight"), 1);
+    assert.equal(nextEnabledOptionIndex(allEnabled, 2, "ArrowRight"), 0);
+    assert.equal(nextEnabledOptionIndex(allEnabled, 0, "ArrowLeft"), 2);
+    assert.equal(nextEnabledOptionIndex(allEnabled, 2, "Home"), 0);
+    assert.equal(nextEnabledOptionIndex(allEnabled, 0, "End"), 2);
+    assert.equal(nextEnabledOptionIndex(allEnabled, 0, "Enter"), null);
+
+    const withDisabled = [
+      { value: "a", label: "A", disabled: true },
+      { value: "b", label: "B" },
+      { value: "c", label: "C", disabled: true },
+      { value: "d", label: "D" },
+      { value: "e", label: "E", disabled: true },
+    ];
+    assert.equal(nextEnabledOptionIndex(withDisabled, 1, "ArrowRight"), 3);
+    assert.equal(nextEnabledOptionIndex(withDisabled, 3, "ArrowRight"), 1);
+    assert.equal(nextEnabledOptionIndex(withDisabled, 3, "ArrowLeft"), 1);
+    assert.equal(nextEnabledOptionIndex(withDisabled, 1, "ArrowLeft"), 3);
+    assert.equal(nextEnabledOptionIndex(withDisabled, 3, "Home"), 1);
+    assert.equal(nextEnabledOptionIndex(withDisabled, 1, "End"), 3);
+
+    const singleEnabled = [
+      { value: "fixed", label: "Fixed slots" },
+      { value: "budget", label: "Budget leasing", disabled: true },
+    ];
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "ArrowRight"), 0);
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "ArrowLeft"), 0);
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "Home"), 0);
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "End"), 0);
+
+    const allDisabled = [
+      { value: "a", label: "A", disabled: true },
+      { value: "b", label: "B", disabled: true },
+    ];
+    assert.equal(nextEnabledOptionIndex(allDisabled, 0, "ArrowRight"), null);
+    assert.equal(nextEnabledOptionIndex(allDisabled, 0, "ArrowLeft"), null);
+    assert.equal(nextEnabledOptionIndex(allDisabled, 0, "Home"), null);
+    assert.equal(nextEnabledOptionIndex(allDisabled, 0, "End"), null);
+
+    assert.throws(
+      () => nextEnabledOptionIndex([{ value: "a", label: "A" }], 0, "ArrowRight"),
+      /at least two options/,
+    );
+    const tooManyOptions = Array.from({ length: SEGMENTED_TOGGLE_OPTIONS_MAX + 1 }, (_, i) => ({
+      value: `opt-${i}`,
+      label: `Option ${i}`,
+    }));
+    assert.throws(
+      () => nextEnabledOptionIndex(tooManyOptions, 0, "ArrowRight"),
+      /supports at most/,
+    );
+    assert.throws(
+      () => nextEnabledOptionIndex(allEnabled, 3, "ArrowRight"),
+      /option index out of bounds/,
+    );
+    assert.throws(
+      () => nextEnabledOptionIndex(allEnabled, -1, "ArrowLeft"),
+      /option index out of bounds/,
+    );
+    assert.throws(
+      () => nextEnabledOptionIndex(allEnabled, 1.5, "ArrowRight"),
+      /option index out of bounds/,
+    );
+    assert.throws(
+      () => nextEnabledOptionIndex(allEnabled, Number.NaN, "ArrowRight"),
+      /option index out of bounds/,
+    );
+  });
+
+  it("applies roving tabindex, touch sizing, responsive grids, and disabled hints", async () => {
+    const { default: SegmentedToggle, SEGMENTED_TOGGLE_OPTIONS_MAX } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/SegmentedToggle.svelte",
+    );
+
+    const fiveOptions = render(SegmentedToggle, {
+      props: {
+        id: "expiry-five",
+        label: "Expiry",
+        tone: "strong",
+        value: "7d",
+        options: [
+          { value: "never", label: "Never" },
+          { value: "24h", label: "24h" },
+          { value: "7d", label: "7d" },
+          { value: "30d", label: "30d" },
+          { value: "custom", label: "Custom" },
+        ],
+      },
+    });
+    assert.match(
+      fiveOptions.body,
+      /role="group"[^>]*class="[^"]*\bgrid\b[^"]*\bgrid-cols-2\b[^"]*\bsm:grid-cols-5\b[^"]*"/,
+    );
+    assert.equal(fiveOptions.body.match(/tabindex="0"/g)?.length, 1);
+    assert.equal(fiveOptions.body.match(/tabindex="-1"/g)?.length, 4);
+    assert.match(
+      fiveOptions.body,
+      new RegExp(
+        '<button[^>]*aria-pressed="true"[^>]*tabindex="0"[^>]*class="[^"]*' +
+          "\\bmin-h-11\\b[^\"']*\\bsm:min-h-9\\b[^\"']*\\bpx-3\\b[^\"']*\\bpy-2\\b" +
+          '[^"]*\\btext-xs\\b[^"]*"[^>]*>\\s*7d\\s*<\\/button>',
+      ),
+    );
+    assert.doesNotMatch(fiveOptions.body, /aria-describedby=/);
+
+    const threeOptions = render(SegmentedToggle, {
+      props: {
+        id: "three-grid",
+        label: "Three",
+        value: "a",
+        options: [
+          { value: "a", label: "A" },
+          { value: "b", label: "B" },
+          { value: "c", label: "C" },
+        ],
+      },
+    });
+    assert.match(
+      threeOptions.body,
+      /role="group"[^>]*class="[^"]*\bgrid\b[^"]*\bgrid-cols-2\b[^"]*\bsm:grid-cols-3\b[^"]*"/,
+    );
+
+    const fourOptions = render(SegmentedToggle, {
+      props: {
+        id: "four-grid",
+        label: "Four",
+        value: "a",
+        options: [
+          { value: "a", label: "A" },
+          { value: "b", label: "B" },
+          { value: "c", label: "C" },
+          { value: "d", label: "D" },
+        ],
+      },
+    });
+    assert.match(
+      fourOptions.body,
+      /role="group"[^>]*class="[^"]*\bgrid\b[^"]*\bgrid-cols-2\b[^"]*\bsm:grid-cols-4\b[^"]*"/,
+    );
+
+    const sixOptions = render(SegmentedToggle, {
+      props: {
+        id: "six-grid",
+        label: "Six",
+        value: "a",
+        options: [
+          { value: "a", label: "A" },
+          { value: "b", label: "B" },
+          { value: "c", label: "C" },
+          { value: "d", label: "D" },
+          { value: "e", label: "E" },
+          { value: "f", label: "F" },
+        ],
+      },
+    });
+    assert.match(sixOptions.body, /role="group"[^>]*class="[^"]*\bflex\b[^"]*\bflex-wrap\b[^"]*"/);
+    assert.doesNotMatch(sixOptions.body, /\bgrid-cols-\d+\b/);
+
+    const selectedDisabled = render(SegmentedToggle, {
+      props: {
+        id: "fallback-focus",
+        label: "Scheduling mode",
+        hideLabel: true,
+        value: "budget",
+        options: [
+          { value: "fixed", label: "Fixed slots" },
+          {
+            value: "budget",
+            label: "Budget leasing",
+            disabled: true,
+            title: "Deploy workers cannot use budget leasing",
+          },
+        ],
+      },
+    });
+    assert.match(
+      selectedDisabled.body,
+      /<button[^>]*aria-pressed="false"[^>]*tabindex="0"[^>]*>\s*Fixed slots\s*<\/button>/,
+    );
+    assert.match(
+      selectedDisabled.body,
+      new RegExp(
+        '<button[^>]*aria-pressed="false"[^>]*tabindex="-1"[^>]*' +
+          'disabled(?:="")?[\\s>][^>]*>\\s*Budget leasing\\s*<\\/button>',
+      ),
+    );
+    assert.match(
+      selectedDisabled.body,
+      new RegExp(
+        '<div[^>]*role="group"[^>]*aria-labelledby="fallback-focus-label"[^>]*' +
+          'aria-describedby="fallback-focus-hint"',
+      ),
+    );
+    assert.match(
+      selectedDisabled.body,
+      new RegExp(
+        '<p[^>]*id="fallback-focus-hint"[^>]*>\\s*' +
+          "Budget leasing: Deploy workers cannot use budget leasing\\s*<\\/p>",
+      ),
+    );
+
+    const multipleHints = render(SegmentedToggle, {
+      props: {
+        id: "multi-hints",
+        label: "Mode",
+        disabled: true,
+        value: "a",
+        options: [
+          { value: "a", label: "Alpha" },
+          { value: "b", label: " Beta ", disabled: true, title: "Requires GPU" },
+          { value: "c", label: "Gamma", disabled: true, title: "Not supported" },
+        ],
+      },
+    });
+    assert.match(
+      multipleHints.body,
+      /<p[^>]*id="multi-hints-hint"[^>]*>\s*Beta: Requires GPU · Gamma: Not supported\s*<\/p>/,
+    );
+
+    const groupDisabled = render(SegmentedToggle, {
+      props: {
+        id: "all-group-disabled",
+        label: "Locked",
+        disabled: true,
+        value: "a",
+        options: [
+          { value: "a", label: "A", title: "Enabled option tooltip" },
+          { value: "b", label: "B", disabled: true, title: "   " },
+        ],
+      },
+    });
+    assert.equal(groupDisabled.body.match(/tabindex="0"/g), null);
+    assert.equal(groupDisabled.body.match(/tabindex="-1"/g)?.length, 2);
+    assert.doesNotMatch(groupDisabled.body, /aria-describedby=/);
+    assert.doesNotMatch(groupDisabled.body, /id="all-group-disabled-hint"/);
+
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            id: "   ",
+            label: "Blank ID",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "B" },
+            ],
+          },
+        }).body,
+      /id must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Blank option",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "   " },
+            ],
+          },
+        }).body,
+      /option label must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Duplicate values",
+            value: "a",
+            options: [
+              { value: "a", label: "First" },
+              { value: "a", label: "Second" },
+            ],
+          },
+        }).body,
+      /option value must be unique/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Prototype tone",
+            tone: "toString",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "B" },
+            ],
+          },
+        }).body,
+      /unknown SegmentedToggleTone/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Too many",
+            value: "opt-0",
+            options: Array.from({ length: SEGMENTED_TOGGLE_OPTIONS_MAX + 1 }, (_, i) => ({
+              value: `opt-${i}`,
+              label: `Option ${i}`,
+            })),
+          },
+        }).body,
+      /supports at most/,
+    );
+  });
 });
