@@ -27,35 +27,14 @@ const _: () = assert!(MUTATION_SHARD_COUNT_DEFAULT <= MUTATION_SHARD_COUNT_MAX);
 const _: () = assert!(MUTATION_SHARD_INDEX_MIN == 0);
 const _: () = assert!(MUTATION_SHARD_INDEX_MAX == 30);
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::BatchKind)]
-pub enum BatchKind {
-    Fuzz,
-    Mutation,
+crate::types::diesel_macros::sql_enum! {
+    pub BatchKind as "batch_kind" over BatchKind {
+        Fuzz => "fuzz",
+        Mutation => "mutation",
+    }
 }
 
 impl BatchKind {
-    pub const ALL: &[Self] = &[Self::Fuzz, Self::Mutation];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Fuzz => "fuzz",
-            Self::Mutation => "mutation",
-        }
-    }
-
     #[must_use]
     pub const fn into_job_kind(self) -> crate::types::JobKind {
         match self {
@@ -65,44 +44,17 @@ impl BatchKind {
     }
 }
 
-crate::types::diesel_macros::impl_sql_enum!(BatchKind as "batch_kind" over BatchKind);
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::SlotStatus)]
-pub enum SlotStatus {
-    Scheduled,
-    Active,
-    Completed,
-    Cancelled,
-    Missed,
+crate::types::diesel_macros::sql_enum! {
+    pub SlotStatus as "slot_status" over SlotStatus {
+        Scheduled => "scheduled",
+        Active => "active",
+        Completed => "completed",
+        Cancelled => "cancelled",
+        Missed => "missed",
+    }
 }
 
 impl SlotStatus {
-    pub const ALL: &[Self] =
-        &[Self::Scheduled, Self::Active, Self::Completed, Self::Cancelled, Self::Missed];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Scheduled => "scheduled",
-            Self::Active => "active",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::Missed => "missed",
-        }
-    }
-
     #[must_use]
     pub const fn holds_reservation(self) -> bool {
         matches!(self, Self::Scheduled | Self::Active | Self::Completed)
@@ -113,8 +65,6 @@ impl SlotStatus {
         matches!(self, Self::Completed | Self::Cancelled | Self::Missed)
     }
 }
-
-crate::types::diesel_macros::impl_sql_enum!(SlotStatus as "slot_status" over SlotStatus);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleValueError(&'static str);

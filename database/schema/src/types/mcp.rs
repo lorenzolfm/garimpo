@@ -31,37 +31,17 @@ impl std::fmt::Display for McpTokenValueError {
 
 impl std::error::Error for McpTokenValueError {}
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::McpTokenScope)]
-pub enum McpTokenScope {
-    Read,
-    Write,
-    Analyst,
+crate::types::diesel_macros::sql_enum! {
+    pub McpTokenScope as crate::schema::sql_types::McpTokenScope,
+    error: McpTokenValueError,
+    message: "scope must be 'read', 'write' or 'analyst'" {
+        Read => "read",
+        Write => "write",
+        Analyst => "analyst",
+    }
 }
 
 impl McpTokenScope {
-    pub const ALL: &[Self] = &[Self::Read, Self::Write, Self::Analyst];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Analyst => "analyst",
-        }
-    }
-
     #[must_use]
     pub const fn writes(self) -> bool {
         match self {
@@ -71,93 +51,26 @@ impl McpTokenScope {
     }
 }
 
-crate::types::diesel_macros::impl_sql_enum!(
-    McpTokenScope as crate::schema::sql_types::McpTokenScope,
+crate::types::diesel_macros::sql_enum! {
+    pub McpScheduleTool as crate::schema::sql_types::McpScheduleTool,
     error: McpTokenValueError,
-    unknown: |_| McpTokenValueError("scope must be 'read', 'write' or 'analyst'")
-);
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::McpScheduleTool)]
-pub enum McpScheduleTool {
-    CreateSchedule,
-    BookSlot,
-    CancelSlot,
-}
-
-impl McpScheduleTool {
-    pub const ALL: &[Self] = &[Self::CreateSchedule, Self::BookSlot, Self::CancelSlot];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CreateSchedule => "create_schedule",
-            Self::BookSlot => "book_slot",
-            Self::CancelSlot => "cancel_slot",
-        }
+    message: "schedule tool must be 'create_schedule', 'book_slot', or 'cancel_slot'" {
+        CreateSchedule => "create_schedule",
+        BookSlot => "book_slot",
+        CancelSlot => "cancel_slot",
     }
 }
 
-crate::types::diesel_macros::impl_sql_enum!(
-    McpScheduleTool as crate::schema::sql_types::McpScheduleTool,
+crate::types::diesel_macros::sql_enum! {
+    pub McpObservabilityTool as crate::schema::sql_types::McpObservabilityTool,
     error: McpTokenValueError,
-    unknown: |_| McpTokenValueError(
-        "schedule tool must be 'create_schedule', 'book_slot', or 'cancel_slot'"
-    )
-);
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::McpObservabilityTool)]
-pub enum McpObservabilityTool {
-    SetProjectObservability,
-    UpsertProjectProbe,
-    DeleteProjectProbe,
-}
-
-impl McpObservabilityTool {
-    pub const ALL: &[Self] =
-        &[Self::SetProjectObservability, Self::UpsertProjectProbe, Self::DeleteProjectProbe];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SetProjectObservability => "set_project_observability",
-            Self::UpsertProjectProbe => "upsert_project_probe",
-            Self::DeleteProjectProbe => "delete_project_probe",
-        }
+    message: "observability tool must be 'set_project_observability', \
+              'upsert_project_probe', or 'delete_project_probe'" {
+        SetProjectObservability => "set_project_observability",
+        UpsertProjectProbe => "upsert_project_probe",
+        DeleteProjectProbe => "delete_project_probe",
     }
 }
-
-crate::types::diesel_macros::impl_sql_enum!(
-    McpObservabilityTool as crate::schema::sql_types::McpObservabilityTool,
-    error: McpTokenValueError,
-    unknown: |_| McpTokenValueError(
-        "observability tool must be 'set_project_observability', \
-         'upsert_project_probe', or 'delete_project_probe'"
-    )
-);
 
 const fn is_mcp_token_name(text: &str) -> bool {
     let bytes = text.as_bytes();
@@ -415,6 +328,13 @@ mod tests {
         }
         for bad in ["", "trigger_run", "BookSlot"] {
             assert!(bad.parse::<crate::types::mcp::McpScheduleTool>().is_err(), "{bad:?}");
+        }
+
+        for tool in crate::types::mcp::McpObservabilityTool::ALL {
+            assert_eq!(tool.as_str().parse::<crate::types::mcp::McpObservabilityTool>(), Ok(*tool));
+        }
+        for bad in ["", "book_slot", "UpsertProjectProbe"] {
+            assert!(bad.parse::<crate::types::mcp::McpObservabilityTool>().is_err(), "{bad:?}");
         }
 
         assert_eq!(
