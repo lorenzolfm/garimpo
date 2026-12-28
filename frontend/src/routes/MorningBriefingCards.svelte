@@ -6,7 +6,12 @@
   import { kindHref } from "$lib/inbox";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
-  import { slotStatusTone, type BriefingViewState } from "$lib/morning-briefing";
+  import {
+    capacityConstraintSummary,
+    capacityStatusBadge,
+    slotStatusTone,
+    type BriefingViewState,
+  } from "$lib/morning-briefing";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
 
   interface Props {
@@ -123,58 +128,111 @@
           </div>
         {:else}
           {@const cap = capacity.data}
-          <div class="mt-5 space-y-4">
-            <div class="flex items-baseline justify-between gap-2">
-              <div>
-                <p class="font-mono text-2xl font-semibold tracking-tight text-fg-primary">
+          {@const badge = capacityStatusBadge(cap)}
+          {@const constraint = capacityConstraintSummary(cap)}
+          <div class="mt-5 space-y-3.5">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <p
+                  class="font-mono text-2xl font-semibold tracking-tight text-fg-primary
+                         tabular-nums"
+                >
+                  {cap.onlineSlots}
+                  <span class="text-fg-muted">/</span>
                   {cap.totalSlots}
                 </p>
-                <p class="text-xs text-fg-muted">
-                  Total concurrency slots ({cap.onlineSlots} ready)
-                </p>
+                <p class="mt-0.5 text-xs text-fg-muted">Ready concurrency slots</p>
               </div>
-              <StatusBadge
-                size="sm"
-                live={false}
-                tone={cap.online > 0 ? "ok" : "warning"}
-                label={`${cap.online}/${cap.totalWorkers} online`}
-              />
+              <StatusBadge size="sm" live={false} tone={badge.tone} label={badge.label} />
             </div>
 
-            <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <div
-                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
-              >
-                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Online</dt>
-                <dd class="mt-0.5 font-mono text-base font-semibold text-status-ok-text">
+            {#if constraint !== null}
+              <p class="text-xs leading-relaxed text-status-warning-text">
+                {constraint}
+              </p>
+            {/if}
+
+            <dl
+              class="grid grid-cols-5 divide-x divide-border-subtle rounded-control border
+                     border-border-subtle bg-surface-subtle"
+            >
+              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
+                <dt
+                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
+                         sm:text-[10px] sm:tracking-wide"
+                >
+                  Online
+                </dt>
+                <dd
+                  class={[
+                    "mt-0.5 font-mono text-sm font-semibold tabular-nums",
+                    cap.online > 0 ? "text-status-ok-text" : "text-fg-secondary",
+                  ]}
+                >
                   {cap.online}
                 </dd>
               </div>
-              <div
-                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
-              >
-                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Gated</dt>
-                <dd class="mt-0.5 font-mono text-base font-semibold text-status-warning-text">
+              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
+                <dt
+                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
+                         sm:text-[10px] sm:tracking-wide"
+                >
+                  Gated
+                </dt>
+                <dd
+                  class={[
+                    "mt-0.5 font-mono text-sm font-semibold tabular-nums",
+                    cap.gated > 0 ? "text-status-warning-text" : "text-fg-secondary",
+                  ]}
+                >
                   {cap.gated}
                 </dd>
               </div>
-              <div
-                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
-              >
-                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">
+              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
+                <dt
+                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
+                         sm:text-[10px] sm:tracking-wide"
+                >
                   Draining
                 </dt>
-                <dd class="mt-0.5 font-mono text-base font-semibold text-status-warning-text">
+                <dd
+                  class={[
+                    "mt-0.5 font-mono text-sm font-semibold tabular-nums",
+                    cap.draining > 0 ? "text-status-warning-text" : "text-fg-secondary",
+                  ]}
+                >
                   {cap.draining}
                 </dd>
               </div>
-              <div
-                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
-              >
-                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">
+              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
+                <dt
+                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
+                         sm:text-[10px] sm:tracking-wide"
+                >
+                  Paused
+                </dt>
+                <dd
+                  class={[
+                    "mt-0.5 font-mono text-sm font-semibold tabular-nums",
+                    cap.paused > 0 ? "text-status-warning-text" : "text-fg-secondary",
+                  ]}
+                >
+                  {cap.paused}
+                </dd>
+              </div>
+              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
+                <dt
+                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
+                         sm:text-[10px] sm:tracking-wide"
+                >
                   Offline
                 </dt>
-                <dd class="mt-0.5 font-mono text-base font-semibold text-fg-secondary">
+                <dd
+                  class={[
+                    "mt-0.5 font-mono text-sm font-semibold tabular-nums",
+                    cap.offline > 0 ? "text-status-error-text" : "text-fg-secondary",
+                  ]}
+                >
                   {cap.offline}
                 </dd>
               </div>

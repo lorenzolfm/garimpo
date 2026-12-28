@@ -2,7 +2,7 @@ import type { StatusTone } from "$lib/components/ui";
 import { INBOX_GRADES, itemHref, kindHref, type InboxGradeName } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { rankInsights, type InsightSignalKindName, type ListedInsightView } from "$lib/insights";
-import type { WorkerView } from "$lib/machines";
+import { effectiveBlockedCiSlots, type WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
 import {
   runPriorityRank,
@@ -86,9 +86,16 @@ export interface CapacityBriefing {
   readonly gated: number;
   readonly offline: number;
   readonly draining: number;
+  readonly paused: number;
   readonly totalWorkers: number;
   readonly totalSlots: number;
   readonly onlineSlots: number;
+  readonly heldSlots: number;
+}
+
+export interface CapacityStatusBadge {
+  readonly tone: StatusTone;
+  readonly label: string;
 }
 
 export interface ActiveRunItem extends Readonly<RunPriorityContext> {
@@ -290,6 +297,29 @@ export function matchesDefaultBranch(refName: string, defaultBranch: string): bo
   return normalizeBranchRef(trimmedRef) === normalizedBranch;
 }
 
+export function capacityStatusBadge(capacity: CapacityBriefing): CapacityStatusBadge {
+  if (capacity.onlineSlots > 0) {
+    return { tone: "ok", label: `${capacity.onlineSlots} ready` };
+  }
+  if (capacity.online > 0) {
+    return { tone: "warning", label: "0 ready" };
+  }
+  return { tone: "warning", label: "0 online" };
+}
+
+export function capacityConstraintSummary(capacity: CapacityBriefing): string | null {
+  const parts: string[] = [];
+  if (capacity.heldSlots > 0) {
+    parts.push(
+      `${capacity.heldSlots} ${capacity.heldSlots === 1 ? "slot" : "slots"} held by batch`,
+    );
+  }
+  if (capacity.paused > 0) {
+    parts.push(`${capacity.paused} ${capacity.paused === 1 ? "worker" : "workers"} paused`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 export function slotStatusTone(status: SlotStatusName): StatusTone {
   switch (status) {
     case "active":
@@ -342,32 +372,52 @@ function deriveCapacity(
   let gated = 0;
   let offline = 0;
   let draining = 0;
+  let paused = 0;
   let totalSlots = 0;
   let onlineSlots = 0;
+  let heldSlots = 0;
 
   for (const worker of source.data) {
     const slots = sanitizeSlots(worker.maxConcurrency);
     switch (worker.status) {
       case "revoked":
+      case "unknown":
         break;
       case "online":
         online += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
         totalSlots += slots;
         if (!worker.paused && worker.acceptingWork) {
-          onlineSlots += slots;
+          const blocked = effectiveBlockedCiSlots({
+            status: worker.status,
+            maxConcurrency: slots,
+            blockedCiSlots: worker.blockedCiSlots,
+          });
+          onlineSlots += Math.max(0, slots - blocked);
+          heldSlots += blocked;
         }
         break;
       case "gated":
         gated += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
         totalSlots += slots;
         break;
       case "draining":
         draining += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
         totalSlots += slots;
         break;
       case "offline":
-      case "unknown":
         offline += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
         totalSlots += slots;
         break;
       default:
@@ -377,7 +427,11 @@ function deriveCapacity(
 
   const totalWorkers = online + gated + offline + draining;
   assertInvariant(totalWorkers <= source.data.length, "totalWorkers cannot exceed input count");
-  assertInvariant(onlineSlots <= totalSlots, "onlineSlots cannot exceed totalSlots");
+  assertInvariant(paused <= totalWorkers, "paused cannot exceed totalWorkers");
+  assertInvariant(
+    onlineSlots + heldSlots <= totalSlots,
+    "onlineSlots and heldSlots cannot exceed totalSlots",
+  );
 
   return {
     status: "ok",
@@ -386,9 +440,11 @@ function deriveCapacity(
       gated,
       offline,
       draining,
+      paused,
       totalWorkers,
       totalSlots,
       onlineSlots,
+      heldSlots,
     },
   };
 }
