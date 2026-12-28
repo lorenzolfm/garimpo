@@ -2133,6 +2133,16 @@ export function checkTargetsFitBatchLane(
   };
 }
 
+export function checkScheduleItemFitsBatchLane(
+  item: Pick<ScheduleView | SlotView, "capacityUnit" | "projectPublicId" | "kind">,
+  workers: readonly WorkerOption[],
+  projects: readonly ProjectScheduleOption[],
+): BatchLaneCheckResult {
+  const worker = findWorkerByName(workers, item.capacityUnit);
+  const project = projects.find((candidate) => candidate.publicId === item.projectPublicId);
+  return checkTargetsFitBatchLane(worker, enabledTargetsForKind(project, item.kind));
+}
+
 export function workerBookingWarning(
   worker: WorkerOption | null,
   kind: BatchKindName,

@@ -34,6 +34,7 @@
     buildGridBookingPrefill,
     buildMachineChoices,
     buildProjectChoices,
+    checkScheduleItemFitsBatchLane,
     ciScheduleReadinessLabel,
     ciScheduleReadinessTone,
     filterCiSchedulesByProject,
@@ -972,6 +973,7 @@
           bind:confirmingCancel={detailConfirmingCancel}
           detail={selectedSlotDetail}
           projects={data.projects}
+          workers={data.workers}
           {browserTimeZone}
           {now}
           closeHref={buildScheduleUrl({ slot: null })}
@@ -1182,6 +1184,11 @@
           {@const browserWindow = formatScheduleStartInBrowser(schedule)}
           {@const busy = togglingScheduleId === schedule.publicId}
           {@const isFailureExpanded = Boolean(expandedFailures[schedule.publicId])}
+          {@const batchLaneCheck = checkScheduleItemFitsBatchLane(
+            schedule,
+            data.workers,
+            data.projects,
+          )}
           <tr>
             <td class="px-4 py-3 align-top font-medium text-fg-primary">
               <div>
@@ -1280,12 +1287,34 @@
               {/if}
             </td>
             <td class="px-4 py-3 align-top">
-              <StatusBadge
-                tone={schedule.enabled ? "ok" : "neutral"}
-                label={schedule.enabled ? "Active" : "Paused"}
-                live={false}
-                size="sm"
-              />
+              <div class="space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <StatusBadge
+                    tone={schedule.enabled ? "ok" : "neutral"}
+                    label={schedule.enabled ? "Active" : "Paused"}
+                    live={false}
+                    size="sm"
+                  />
+                  {#if !batchLaneCheck.ok}
+                    <StatusBadge
+                      tone={schedule.enabled ? "error" : "warning"}
+                      label="Exceeds lane"
+                      live={false}
+                      size="sm"
+                    />
+                  {/if}
+                </div>
+                {#if !batchLaneCheck.ok}
+                  <p
+                    class={[
+                      "max-w-xs text-xs leading-snug wrap-anywhere",
+                      schedule.enabled ? "text-status-error-text" : "text-status-warning-text",
+                    ]}
+                  >
+                    {batchLaneCheck.message}
+                  </p>
+                {/if}
+              </div>
             </td>
             <td class="px-4 py-3 align-top text-right">
               <div class="inline-flex flex-wrap items-center justify-end gap-2">
@@ -1319,10 +1348,17 @@
                     type="submit"
                     variant="secondary"
                     size="sm"
-                    disabled={busy}
+                    disabled={busy || (!schedule.enabled && !batchLaneCheck.ok)}
+                    title={!schedule.enabled && !batchLaneCheck.ok
+                      ? `${batchLaneCheck.message} Edit the schedule to pick a larger machine.`
+                      : undefined}
                     aria-label={schedule.enabled
                       ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
-                      : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+                      : !batchLaneCheck.ok
+                        ? `Resume schedule for ${schedule.projectSlug} ${schedule.kind} ` +
+                          `unavailable: ${batchLaneCheck.message} ` +
+                          "Edit the schedule to pick a larger machine."
+                        : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
                     class="min-h-9 bg-surface-elevated px-2.5"
                   >
                     {#if busy}
