@@ -1715,6 +1715,12 @@
                 analyst = ciAnalyst;
               };
 
+              analystApiImage = import ./nix/analyst-image.nix {
+                inherit pkgs checkImage revision;
+                analyst = ciAnalyst;
+                harness = "api";
+              };
+
               fuzzImage = import ./nix/fuzz-image.nix {
                 inherit
                   pkgs
@@ -1787,6 +1793,7 @@
                 inherit webImage;
                 workerImage = workerImage.image;
                 analystImage = analystImage.image;
+                analystApiImage = analystApiImage.image;
                 fuzzImage = fuzzImage.image;
                 mutantsImage = mutantsImage.image;
               }
@@ -1796,6 +1803,7 @@
             in
             {
               inherit
+                analystApiImage
                 analystImage
                 batchImages
                 deployBundle
@@ -1814,6 +1822,8 @@
             inherit serviceClosures;
             workerImage = checked.workerImage.check;
             analystImage = checked.analystImage.check;
+            analystApiImage = checked.analystApiImage.image;
+            analystApiImageCheck = checked.analystApiImage.check;
           }
           // pkgs.lib.optionalAttrs deploys { inherit (checked.deployBundle) deploy; };
 

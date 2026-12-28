@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod api;
 pub mod browser;
 pub mod claude;
 pub mod credential;
@@ -32,6 +33,7 @@ pub enum Error {
     WorkRoot(std::path::PathBuf, std::io::Error),
     Home,
     Browser(crate::browser::Error),
+    Api(crate::api::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -51,6 +53,7 @@ impl std::fmt::Display for Error {
                 write!(formatter, "failed to use {} for work: {error}", path.display())
             },
             Self::Browser(error) => write!(formatter, "--browser-binary: {error}"),
+            Self::Api(error) => write!(formatter, "API harness: {error}"),
             Self::Home => {
                 formatter.write_str("HOME isn't set, and a harness finds its login through it")
             },
@@ -70,8 +73,59 @@ pub fn channel(server: &str) -> Result<tonic::transport::Channel, Error> {
         .connect_lazy())
 }
 
+fn ca_cert_file_from_env() -> Option<std::path::PathBuf> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "garimpo-analyst reads TLS CA bundle path once at startup"
+    )]
+    let read = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    read("SSL_CERT_FILE").or_else(|| read("NIX_SSL_CERT_FILE")).map(std::path::PathBuf::from)
+}
+
+enum PreparedHarness {
+    Claude {
+        binary: String,
+        model: Option<crate::harness::ModelName>,
+        environment: crate::harness::Environment,
+    },
+    Api(crate::api::ApiHarness),
+}
+
 pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
-    let environment = crate::harness::Environment::of_this_process().ok_or(Error::Home)?;
+    let mut cached_environment: Option<crate::harness::Environment> = None;
+    let mut process_environment = || -> Result<crate::harness::Environment, Error> {
+        if let Some(environment) = &cached_environment {
+            return Ok(environment.clone());
+        }
+        let loaded = crate::harness::Environment::of_this_process().ok_or(Error::Home)?;
+        cached_environment = Some(loaded.clone());
+        Ok(loaded)
+    };
+    let prepared_harness = match options.harness {
+        crate::options::HarnessOptions::Api(api) => {
+            let api_key = crate::api::ApiKey::read(&api.api_key_file).map_err(Error::Api)?;
+            let ca_cert_file = ca_cert_file_from_env();
+            PreparedHarness::Api(
+                crate::api::ApiHarness::new(
+                    api.provider,
+                    api.model,
+                    api.api_url,
+                    api_key,
+                    options.mcp_url.is_https(),
+                    ca_cert_file.as_deref(),
+                )
+                .map_err(Error::Api)?,
+            )
+        },
+        crate::options::HarnessOptions::Claude { binary, model } => {
+            let environment = process_environment()?;
+            PreparedHarness::Claude { binary, model, environment }
+        },
+    };
+    let browser_setup = match options.browser_binary {
+        None => None,
+        Some(binary) => Some((binary, process_environment()?)),
+    };
     let runtime = tokio::runtime::Runtime::new().map_err(Error::Runtime)?;
     runtime.block_on(async move {
         let stop = stop_on_signals()?;
@@ -80,14 +134,11 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let work_root = crate::work_dir::WorkRoot::open(work_path.clone())
             .map_err(|error| Error::WorkRoot(work_path, error))?;
         let work_root = std::sync::Arc::new(work_root);
-        let browser = match options.browser_binary {
+        let browser = match browser_setup {
             None => None,
-            Some(binary) => {
-                let chrome = crate::browser::Chrome::new(
-                    binary,
-                    environment.clone(),
-                    std::sync::Arc::clone(&work_root),
-                );
+            Some((binary, env)) => {
+                let chrome =
+                    crate::browser::Chrome::new(binary, env, std::sync::Arc::clone(&work_root));
                 let chrome = match &options.axe_script {
                     None => chrome,
                     Some(script) => chrome.with_axe(script).map_err(Error::Browser)?,
@@ -107,14 +158,18 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let Some(bearer) = paired.await.map_err(Error::Credential)? else {
             return Ok(());
         };
-        let harnesses: Vec<Box<dyn crate::harness::Harness>> =
-            vec![Box::new(crate::claude::Claude::new(
-                options.claude_binary,
-                options.claude_model,
-                environment,
-                work_root,
-            ))];
-        let settings = crate::agent::Settings::new(options.mcp_url);
+        let harnesses: Vec<Box<dyn crate::harness::Harness>> = match prepared_harness {
+            PreparedHarness::Api(harness) => vec![Box::new(harness)],
+            PreparedHarness::Claude { binary, model, environment } => {
+                vec![Box::new(crate::claude::Claude::new(
+                    binary,
+                    model.map(crate::harness::ModelName::into_string),
+                    environment,
+                    work_root,
+                ))]
+            },
+        };
+        let settings = crate::agent::Settings::new(options.mcp_url.to_string());
         let client = crate::agent::client(channel, bearer);
         let browser = browser.as_ref().map(|chrome| -> &dyn crate::browser::Browser { chrome });
         crate::agent::work(&client, &harnesses, browser, &settings, &stop).await
