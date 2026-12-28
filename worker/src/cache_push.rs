@@ -32,6 +32,7 @@ const UPLOAD_CHANNEL_BUFFER: usize = 4;
 const TEMP_ATTEMPTS_MAX: u32 = 16;
 const DIR_ENTRIES_MAX: usize = 4_096;
 const COMPRESSOR_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const CANCELLED_ERROR: &str = "cancelled by worker shutdown";
 
 const CHECKS_OUTPUTS_APPLY_EXPR: &str = "checks: if builtins.isAttrs checks then \
     builtins.concatMap (name: let drv = checks.${name}; in if builtins.isAttrs drv && (drv.type \
@@ -64,6 +65,7 @@ const _: () = assert!(UPLOAD_NAR_CHUNK_BYTES > 0);
 const _: () = assert!(UPLOAD_NAR_CHUNK_BYTES <= 256 * 1024);
 const _: () = assert!(UPLOAD_NAR_CHUNKS_MAX > 0);
 const _: () = assert!(PATH_INFO_ROOT_BATCH_MAX > 0);
+const _: () = assert!(DIR_ENTRIES_MAX > 0);
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -399,17 +401,18 @@ fn scan_prefixed_symlinks(
     dir: &std::path::Path,
     prefix: &str,
     candidates: &mut Vec<std::path::PathBuf>,
-    shutdown: &tokio_util::sync::CancellationToken,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
     assert_ne!(prefix, "");
-    if shutdown.is_cancelled() {
-        return Err("cancelled by worker shutdown".to_owned());
+    let candidates_before = candidates.len();
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_owned());
     }
     let dashed_prefix = format!("{prefix}-");
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.take(DIR_ENTRIES_MAX).flatten() {
-            if shutdown.is_cancelled() {
-                return Err("cancelled by worker shutdown".to_owned());
+            if cancel.is_cancelled() {
+                return Err(CANCELLED_ERROR.to_owned());
             }
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
@@ -420,16 +423,20 @@ fn scan_prefixed_symlinks(
             }
         }
     }
+    assert!(candidates.len() <= candidates_before.saturating_add(DIR_ENTRIES_MAX));
     Ok(())
 }
 
 fn collect_result_symlinks(
     source: &std::path::Path,
     extra_link: Option<&str>,
-    shutdown: &tokio_util::sync::CancellationToken,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<String>, String> {
-    if shutdown.is_cancelled() {
-        return Err("cancelled by worker shutdown".to_owned());
+    if let Some(link) = extra_link {
+        assert_ne!(link, "");
+    }
+    if cancel.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_owned());
     }
     let mut found = Vec::new();
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -442,17 +449,18 @@ fn collect_result_symlinks(
             (full_link.parent(), full_link.file_name().and_then(std::ffi::OsStr::to_str))
             && !link_name.is_empty()
         {
-            scan_prefixed_symlinks(parent, link_name, &mut candidates, shutdown)?;
+            scan_prefixed_symlinks(parent, link_name, &mut candidates, cancel)?;
         } else {
             candidates.push(full_link);
         }
     }
 
-    scan_prefixed_symlinks(source, "result", &mut candidates, shutdown)?;
+    scan_prefixed_symlinks(source, "result", &mut candidates, cancel)?;
+    assert!(candidates.len() <= DIR_ENTRIES_MAX.saturating_mul(2));
 
     for candidate in candidates {
-        if shutdown.is_cancelled() {
-            return Err("cancelled by worker shutdown".to_owned());
+        if cancel.is_cancelled() {
+            return Err(CANCELLED_ERROR.to_owned());
         }
         if found.len() >= CACHE_PUSH_ROOT_PATHS_MAX {
             break;
@@ -476,19 +484,86 @@ fn collect_result_symlinks(
     Ok(found)
 }
 
+async fn run_blocking_discovery<T, F>(
+    label: &str,
+    deadline: Option<tokio::time::Instant>,
+    shutdown: &tokio_util::sync::CancellationToken,
+    work: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&tokio_util::sync::CancellationToken) -> Result<T, String> + Send + 'static,
+{
+    assert_ne!(label, "");
+    if shutdown.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_owned());
+    }
+    let cancel = shutdown.child_token();
+    let cancel_on_drop = cancel.clone().drop_guard();
+    let task_cancel = cancel.clone();
+    let handle = tokio::task::spawn_blocking(move || work(&task_cancel));
+    let timeout = async {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {
+            drop(cancel_on_drop);
+            Err(CANCELLED_ERROR.to_owned())
+        },
+        () = timeout => {
+            drop(cancel_on_drop);
+            Err(format!("{label} timed out"))
+        },
+        result = handle => {
+            cancel_on_drop.disarm();
+            result.map_err(|error| format!("{label}: {error}"))?
+        },
+    }
+}
+
 async fn collect_result_symlinks_async(
     source: &std::path::Path,
     extra_link: Option<&str>,
+    deadline: Option<tokio::time::Instant>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<String>, String> {
     let source = source.to_path_buf();
     let extra_link = extra_link.map(str::to_owned);
-    let shutdown = shutdown.clone();
-    tokio::task::spawn_blocking(move || {
-        collect_result_symlinks(&source, extra_link.as_deref(), &shutdown)
-    })
-    .await
-    .map_err(|error| format!("scanning result symlinks: {error}"))?
+    let result =
+        run_blocking_discovery("scanning result symlinks", deadline, shutdown, move |cancel| {
+            collect_result_symlinks(&source, extra_link.as_deref(), cancel)
+        })
+        .await;
+    if let Ok(paths) = &result {
+        assert!(paths.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
+    }
+    result
+}
+
+fn partition_local_store_paths(
+    checks: Vec<String>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    assert!(checks.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
+    let total = checks.len();
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for path in checks {
+        if cancel.is_cancelled() {
+            return Err(CANCELLED_ERROR.to_owned());
+        }
+        if std::fs::symlink_metadata(&path).is_ok() {
+            present.push(path);
+        } else {
+            missing.push(path);
+        }
+    }
+    assert_eq!(present.len().saturating_add(missing.len()), total);
+    Ok((present, missing))
 }
 
 async fn kill_and_reap(child: &mut tokio::process::Child, group: Option<rustix::process::Pid>) {
@@ -582,6 +657,10 @@ pub async fn discover_output_paths(
     timeout: std::time::Duration,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<Outputs, String> {
+    if shutdown.is_cancelled() {
+        return Err(CANCELLED_ERROR.to_owned());
+    }
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
     let invocation = extract_nix_invocation(command);
     let mut paths = Vec::new();
     let mut absent = Vec::new();
@@ -592,9 +671,19 @@ pub async fn discover_output_paths(
                 return Ok(Outputs { invocation, roots: Vec::new(), absent });
             }
             if flake_ref == "." {
-                let has_flake = tokio::fs::metadata(source.join(crate::config::FLAKE_FILE_NAME))
-                    .await
-                    .is_ok_and(|metadata| metadata.is_file());
+                let flake_path = source.join(crate::config::FLAKE_FILE_NAME);
+                let has_flake = run_blocking_discovery(
+                    "checking flake file",
+                    deadline,
+                    shutdown,
+                    move |cancel| {
+                        if cancel.is_cancelled() {
+                            return Err(CANCELLED_ERROR.to_owned());
+                        }
+                        Ok(std::fs::metadata(&flake_path).is_ok_and(|metadata| metadata.is_file()))
+                    },
+                )
+                .await?;
                 if !has_flake {
                     return Ok(Outputs { invocation, roots: Vec::new(), absent });
                 }
@@ -645,11 +734,13 @@ pub async fn discover_output_paths(
                     });
                 let raw_paths: Vec<String> = serde_json::from_slice(&stdout)
                     .map_err(|error| format!("parsing nix eval output paths: {error}"))?;
-                let checks: Vec<String> = raw_paths
+                let mut checks: Vec<String> = raw_paths
                     .into_iter()
                     .filter(|path| is_valid_store_path(path))
                     .take(CACHE_PUSH_ROOT_PATHS_MAX)
                     .collect();
+                checks.sort();
+                checks.dedup();
                 if uses_custom_store {
                     let store = invocation.store_uri.as_deref();
                     let binary = &invocation.nix_binary;
@@ -660,24 +751,13 @@ pub async fn discover_output_paths(
                             .collect();
                     (paths, absent) = checks.into_iter().partition(|path| present.contains(path));
                 } else {
-                    let shutdown = shutdown.clone();
-                    (paths, absent) = tokio::task::spawn_blocking(move || {
-                        let mut present = Vec::new();
-                        let mut missing = Vec::new();
-                        for path in checks {
-                            if shutdown.is_cancelled() {
-                                return Err("cancelled by worker shutdown".to_owned());
-                            }
-                            if std::fs::symlink_metadata(&path).is_ok() {
-                                present.push(path);
-                            } else {
-                                missing.push(path);
-                            }
-                        }
-                        Ok((present, missing))
-                    })
-                    .await
-                    .map_err(|error| format!("checking local store outputs: {error}"))??;
+                    (paths, absent) = run_blocking_discovery(
+                        "checking local store outputs",
+                        deadline,
+                        shutdown,
+                        move |cancel| partition_local_store_paths(checks, cancel),
+                    )
+                    .await?;
                 }
             } else if !stderr.contains("does not provide attribute") {
                 return Err(format!("nix eval checks outputs failed ({status}): {stderr}"));
@@ -686,7 +766,8 @@ pub async fn discover_output_paths(
         NixCommandKind::Build { installables, out_link, no_link } => {
             if !*no_link {
                 paths.extend(
-                    collect_result_symlinks_async(source, out_link.as_deref(), shutdown).await?,
+                    collect_result_symlinks_async(source, out_link.as_deref(), deadline, shutdown)
+                        .await?,
                 );
             }
             if paths.is_empty() && !installables.is_empty() {
@@ -730,7 +811,7 @@ pub async fn discover_output_paths(
             }
         },
         NixCommandKind::Other => {
-            paths.extend(collect_result_symlinks_async(source, None, shutdown).await?);
+            paths.extend(collect_result_symlinks_async(source, None, deadline, shutdown).await?);
         },
     }
 
@@ -738,6 +819,8 @@ pub async fn discover_output_paths(
     paths.dedup();
     absent.sort();
     absent.dedup();
+    assert!(paths.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
+    assert!(absent.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
     Ok(Outputs { invocation, roots: paths, absent })
 }
 
@@ -3200,14 +3283,24 @@ mod tests {
         assert_eq!(machine.max_concurrency(), 1);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn discover_output_paths_does_not_block_executor_during_scans() {
+    #[test]
+    fn discover_output_paths_runs_filesystem_scans_on_blocking_pool() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let root =
-            std::env::temp_dir().join(format!("garimpo-worker-nonblock-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let count = crate::cache_push::CACHE_PUSH_ROOT_PATHS_MAX;
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+
+        let temp = TempDir(
+            std::env::temp_dir().join(format!("garimpo-worker-nonblock-{}", uuid::Uuid::new_v4())),
+        );
+        let root = &temp.0;
+        std::fs::create_dir_all(root).unwrap();
+
+        let count = 16_usize;
         let mut expected_paths = Vec::with_capacity(count);
         for idx in 0..count {
             let store_path = format!("/nix/store/{idx:032}-out");
@@ -3217,106 +3310,176 @@ mod tests {
         expected_paths.sort();
         expected_paths.dedup();
 
-        let spawn_ticker = |stop: tokio_util::sync::CancellationToken| {
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ticker.tick().await;
-                let mut ticks = 0_u64;
-                loop {
-                    tokio::select! {
-                        () = stop.cancelled() => break,
-                        _ = ticker.tick() => {
-                            ticks = ticks.saturating_add(1);
-                        },
-                    }
-                }
-                ticks
-            })
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        let occupy_blocking_pool = || {
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            started_rx.recv().unwrap();
+            (release_tx, blocker)
         };
 
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let command = vec!["custom-build".to_owned()];
+        runtime.block_on(async {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let command = vec!["custom-build".to_owned()];
 
-        let stop_scan = tokio_util::sync::CancellationToken::new();
-        let scan_ticker = spawn_ticker(stop_scan.clone());
-        tokio::task::yield_now().await;
-        let outputs = crate::cache_push::discover_output_paths(
-            &root,
-            &command,
-            &[],
-            crate::NixSystem::X86_64Linux,
-            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
-            &shutdown,
-        )
-        .await
-        .unwrap();
-        stop_scan.cancel();
-        let scan_ticks = scan_ticker.await.unwrap();
-        assert_eq!(outputs.roots, expected_paths);
-        assert_eq!(outputs.absent, Vec::<String>::new());
+            let (release_scan, blocker_scan) = occupy_blocking_pool();
+            let mut scan = std::pin::pin!(crate::cache_push::discover_output_paths(
+                root,
+                &command,
+                &[],
+                crate::NixSystem::X86_64Linux,
+                crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+                &shutdown,
+            ));
+            let scan_blocked =
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut scan).await;
+            assert!(scan_blocked.is_err(), "symlink scan ran on the runtime's own thread");
+            release_scan.send(()).unwrap();
+            blocker_scan.await.unwrap();
+            let outputs = scan.await.unwrap();
+            assert_eq!(outputs.roots, expected_paths);
+            assert_eq!(outputs.absent, Vec::<String>::new());
 
-        let missing_flake_cmd =
-            vec!["/nonexistent/nix".to_owned(), "flake".to_owned(), "check".to_owned()];
-        let missing_flake = crate::cache_push::discover_output_paths(
-            &root,
-            &missing_flake_cmd,
-            &[],
-            crate::NixSystem::X86_64Linux,
-            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
-            &shutdown,
-        )
-        .await
-        .unwrap();
-        assert_eq!(missing_flake.roots, Vec::<String>::new());
-        assert_eq!(missing_flake.absent, Vec::<String>::new());
+            let (release_flake, blocker_flake) = occupy_blocking_pool();
+            let missing_flake_cmd =
+                vec!["/nonexistent/nix".to_owned(), "flake".to_owned(), "check".to_owned()];
+            let mut missing_flake = std::pin::pin!(crate::cache_push::discover_output_paths(
+                root,
+                &missing_flake_cmd,
+                &[],
+                crate::NixSystem::X86_64Linux,
+                crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+                &shutdown,
+            ));
+            let flake_blocked =
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut missing_flake)
+                    .await;
+            assert!(flake_blocked.is_err(), "flake.nix metadata check ran on executor thread");
+            release_flake.send(()).unwrap();
+            blocker_flake.await.unwrap();
+            let missing_flake = missing_flake.await.unwrap();
+            assert_eq!(missing_flake.roots, Vec::<String>::new());
+            assert_eq!(missing_flake.absent, Vec::<String>::new());
 
-        std::fs::write(root.join(crate::config::FLAKE_FILE_NAME), "{}").unwrap();
-        let json_payload = serde_json::to_string(&expected_paths).unwrap();
-        let json_file = root.join("eval-output.json");
-        std::fs::write(&json_file, &json_payload).unwrap();
-        let fake_nix = root.join("nix");
-        std::fs::write(&fake_nix, format!("#!/bin/sh\n/bin/cat \"{}\"\n", json_file.display()))
+            let mut eval_paths = expected_paths.clone();
+            eval_paths.push(expected_paths[0].clone());
+            let json_payload = serde_json::to_string_pretty(&eval_paths).unwrap();
+            let json_file = root.join("eval-output.json");
+            std::fs::write(&json_file, format!("{json_payload}\n")).unwrap();
+            let done_marker = root.join("fake-nix-done");
+            let fake_nix = root.join("nix");
+            std::fs::write(
+                &fake_nix,
+                format!(
+                    "#!/bin/sh\n\
+                     while IFS= read -r line || [ -n \"$line\" ]; do\n\
+                       printf '%s\\n' \"$line\"\n\
+                     done < \"{}\"\n\
+                     : > \"{}\"\n",
+                    json_file.display(),
+                    done_marker.display(),
+                ),
+            )
             .unwrap();
-        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let flake_cmd =
-            vec![fake_nix.to_string_lossy().into_owned(), "flake".to_owned(), "check".to_owned()];
-        let stop_meta = tokio_util::sync::CancellationToken::new();
-        let meta_ticker = spawn_ticker(stop_meta.clone());
-        tokio::task::yield_now().await;
-        let flake_outputs = crate::cache_push::discover_output_paths(
-            &root,
-            &flake_cmd,
-            &[],
-            crate::NixSystem::X86_64Linux,
-            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
-            &shutdown,
-        )
-        .await
-        .unwrap();
-        stop_meta.cancel();
-        let meta_ticks = meta_ticker.await.unwrap();
-        assert_eq!(flake_outputs.roots, Vec::<String>::new());
-        assert_eq!(flake_outputs.absent, expected_paths);
+            let flake_cmd = vec![
+                fake_nix.to_string_lossy().into_owned(),
+                "flake".to_owned(),
+                "check".to_owned(),
+                "path:/unused".to_owned(),
+            ];
+            let (release_meta, blocker_meta) = occupy_blocking_pool();
+            let mut flake_discover = std::pin::pin!(crate::cache_push::discover_output_paths(
+                root,
+                &flake_cmd,
+                &[],
+                crate::NixSystem::X86_64Linux,
+                crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+                &shutdown,
+            ));
+            let wait_for_fake_nix = async {
+                for _ in 0..100 {
+                    if done_marker.exists() {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                false
+            };
+            let saw_fake_nix = tokio::select! {
+                res = &mut flake_discover => {
+                    panic!("metadata scan finished while blocking pool was occupied: {res:?}");
+                },
+                seen = wait_for_fake_nix => seen,
+            };
+            assert!(saw_fake_nix, "fake nix script did not exit while blocking pool was occupied");
+            let meta_blocked =
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut flake_discover)
+                    .await;
+            assert!(meta_blocked.is_err(), "local-store metadata scan ran on executor thread");
+            release_meta.send(()).unwrap();
+            blocker_meta.await.unwrap();
+            let flake_outputs = flake_discover.await.unwrap();
+            assert_eq!(flake_outputs.roots, Vec::<String>::new());
+            assert_eq!(flake_outputs.absent, expected_paths);
 
-        assert!(scan_ticks > 0, "expected timer ticks during 4096-entry symlink scan");
-        assert!(meta_ticks > 0, "expected timer ticks during 4096-entry local-store metadata scan");
+            let (release_cancel, blocker_cancel) = occupy_blocking_pool();
+            let cancel_token = tokio_util::sync::CancellationToken::new();
+            let mut cancelling = std::pin::pin!(crate::cache_push::discover_output_paths(
+                root,
+                &command,
+                &[],
+                crate::NixSystem::X86_64Linux,
+                crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+                &cancel_token,
+            ));
+            let still_pending =
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut cancelling).await;
+            assert!(still_pending.is_err());
+            cancel_token.cancel();
+            let cancelled_err = cancelling.await.unwrap_err();
+            assert_eq!(cancelled_err, "cancelled by worker shutdown");
+            release_cancel.send(()).unwrap();
+            blocker_cancel.await.unwrap();
 
-        let cancelled = tokio_util::sync::CancellationToken::new();
-        cancelled.cancel();
-        let cancelled_err = crate::cache_push::discover_output_paths(
-            &root,
-            &command,
-            &[],
-            crate::NixSystem::X86_64Linux,
-            crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
-            &cancelled,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(cancelled_err, "cancelled by worker shutdown");
+            let cancelled = tokio_util::sync::CancellationToken::new();
+            cancelled.cancel();
+            let pre_cancelled_err = crate::cache_push::discover_output_paths(
+                root,
+                &command,
+                &[],
+                crate::NixSystem::X86_64Linux,
+                crate::cache_push::OUTPUT_DISCOVERY_TIMEOUT,
+                &cancelled,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(pre_cancelled_err, "cancelled by worker shutdown");
 
-        drop(std::fs::remove_dir_all(&root));
+            let (release_timeout, blocker_timeout) = occupy_blocking_pool();
+            let timed_out_err = crate::cache_push::discover_output_paths(
+                root,
+                &command,
+                &[],
+                crate::NixSystem::X86_64Linux,
+                std::time::Duration::from_millis(50),
+                &shutdown,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(timed_out_err, "scanning result symlinks timed out");
+            release_timeout.send(()).unwrap();
+            blocker_timeout.await.unwrap();
+        });
     }
 }
