@@ -93,10 +93,9 @@ export interface CapacityBriefing {
   readonly heldSlots: number;
 }
 
-export interface CapacityStatusBadge {
-  readonly tone: StatusTone;
-  readonly label: string;
-}
+export type CapacityStatusBadge =
+  | { readonly tone: "ok"; readonly label: `${number} ready` }
+  | { readonly tone: "warning"; readonly label: "0 ready" | "0 online" };
 
 export interface ActiveRunItem extends Readonly<RunPriorityContext> {
   readonly id: string;
@@ -297,8 +296,47 @@ export function matchesDefaultBranch(refName: string, defaultBranch: string): bo
   return normalizeBranchRef(trimmedRef) === normalizedBranch;
 }
 
+function assertNonNegativeSafeInteger(value: number, name: string): void {
+  assertInvariant(Number.isSafeInteger(value), `${name} must be a safe integer`);
+  assertInvariant(value >= 0, `${name} cannot be negative`);
+}
+
+function assertValidCapacityBriefing(capacity: CapacityBriefing): void {
+  assertNonNegativeSafeInteger(capacity.online, "online");
+  assertNonNegativeSafeInteger(capacity.gated, "gated");
+  assertNonNegativeSafeInteger(capacity.offline, "offline");
+  assertNonNegativeSafeInteger(capacity.draining, "draining");
+  assertNonNegativeSafeInteger(capacity.paused, "paused");
+  assertNonNegativeSafeInteger(capacity.totalWorkers, "totalWorkers");
+  assertNonNegativeSafeInteger(capacity.totalSlots, "totalSlots");
+  assertNonNegativeSafeInteger(capacity.onlineSlots, "onlineSlots");
+  assertNonNegativeSafeInteger(capacity.heldSlots, "heldSlots");
+  assertInvariant(
+    capacity.totalWorkers ===
+      capacity.online + capacity.gated + capacity.offline + capacity.draining,
+    "totalWorkers must equal online + gated + offline + draining",
+  );
+  assertInvariant(capacity.paused <= capacity.totalWorkers, "paused cannot exceed totalWorkers");
+  assertInvariant(
+    capacity.onlineSlots + capacity.heldSlots <= capacity.totalSlots,
+    "onlineSlots and heldSlots cannot exceed totalSlots",
+  );
+  if (capacity.totalWorkers === 0) {
+    assertInvariant(capacity.totalSlots === 0, "totalSlots must be 0 when totalWorkers is 0");
+  }
+  if (capacity.online === 0) {
+    assertInvariant(capacity.onlineSlots === 0, "onlineSlots must be 0 when online is 0");
+    assertInvariant(capacity.heldSlots === 0, "heldSlots must be 0 when online is 0");
+  }
+  if (capacity.heldSlots > 0) {
+    assertInvariant(capacity.onlineSlots > 0, "heldSlots requires at least one ready slot");
+  }
+}
+
 export function capacityStatusBadge(capacity: CapacityBriefing): CapacityStatusBadge {
+  assertValidCapacityBriefing(capacity);
   if (capacity.onlineSlots > 0) {
+    assertInvariant(capacity.online > 0, "ready slots require at least one online worker");
     return { tone: "ok", label: `${capacity.onlineSlots} ready` };
   }
   if (capacity.online > 0) {
@@ -308,6 +346,7 @@ export function capacityStatusBadge(capacity: CapacityBriefing): CapacityStatusB
 }
 
 export function capacityConstraintSummary(capacity: CapacityBriefing): string | null {
+  assertValidCapacityBriefing(capacity);
   const parts: string[] = [];
   if (capacity.heldSlots > 0) {
     parts.push(
@@ -317,6 +356,7 @@ export function capacityConstraintSummary(capacity: CapacityBriefing): string | 
   if (capacity.paused > 0) {
     parts.push(`${capacity.paused} ${capacity.paused === 1 ? "worker" : "workers"} paused`);
   }
+  assertInvariant(parts.length <= 2, "capacity constraint summary has at most two clauses");
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
@@ -382,70 +422,68 @@ function deriveCapacity(
     switch (worker.status) {
       case "revoked":
       case "unknown":
-        break;
+        continue;
       case "online":
         online += 1;
-        if (worker.paused) {
-          paused += 1;
-        }
-        totalSlots += slots;
         if (!worker.paused && worker.acceptingWork) {
           const blocked = effectiveBlockedCiSlots({
             status: worker.status,
             maxConcurrency: slots,
             blockedCiSlots: worker.blockedCiSlots,
           });
-          onlineSlots += Math.max(0, slots - blocked);
+          assertInvariant(
+            Number.isSafeInteger(blocked),
+            "effectiveBlockedCiSlots must return a safe integer",
+          );
+          assertInvariant(blocked >= 0, "effectiveBlockedCiSlots cannot be negative");
+          assertInvariant(blocked <= slots, "effectiveBlockedCiSlots cannot exceed worker slots");
+          if (blocked > 0) {
+            assertInvariant(
+              slots - blocked > 0,
+              "effectiveBlockedCiSlots must leave at least one ready slot",
+            );
+          }
+          onlineSlots += slots - blocked;
           heldSlots += blocked;
         }
         break;
       case "gated":
         gated += 1;
-        if (worker.paused) {
-          paused += 1;
-        }
-        totalSlots += slots;
         break;
       case "draining":
         draining += 1;
-        if (worker.paused) {
-          paused += 1;
-        }
-        totalSlots += slots;
         break;
       case "offline":
         offline += 1;
-        if (worker.paused) {
-          paused += 1;
-        }
-        totalSlots += slots;
         break;
       default:
         assertNever(worker.status);
     }
+    if (worker.paused) {
+      paused += 1;
+    }
+    totalSlots += slots;
   }
 
   const totalWorkers = online + gated + offline + draining;
   assertInvariant(totalWorkers <= source.data.length, "totalWorkers cannot exceed input count");
-  assertInvariant(paused <= totalWorkers, "paused cannot exceed totalWorkers");
-  assertInvariant(
-    onlineSlots + heldSlots <= totalSlots,
-    "onlineSlots and heldSlots cannot exceed totalSlots",
-  );
+
+  const capacity: CapacityBriefing = {
+    online,
+    gated,
+    offline,
+    draining,
+    paused,
+    totalWorkers,
+    totalSlots,
+    onlineSlots,
+    heldSlots,
+  };
+  assertValidCapacityBriefing(capacity);
 
   return {
     status: "ok",
-    data: {
-      online,
-      gated,
-      offline,
-      draining,
-      paused,
-      totalWorkers,
-      totalSlots,
-      onlineSlots,
-      heldSlots,
-    },
+    data: capacity,
   };
 }
 

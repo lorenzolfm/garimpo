@@ -295,7 +295,56 @@ describe("deriveMorningBriefing", () => {
     assert.equal(derived.capacity.data.totalSlots, 4);
   });
 
-  it("derives capacity status badges and constraint summaries", () => {
+  it("ignores blockedCiSlots on paused, non-accepting, and draining workers", () => {
+    const derived = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [
+            makeWorker({
+              id: "1",
+              status: "online",
+              maxConcurrency: 4,
+              paused: true,
+              acceptingWork: true,
+              blockedCiSlots: 2,
+            }),
+            makeWorker({
+              id: "2",
+              status: "online",
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: false,
+              blockedCiSlots: 2,
+            }),
+            makeWorker({
+              id: "3",
+              status: "draining",
+              maxConcurrency: 4,
+              acceptingWork: false,
+              blockedCiSlots: 2,
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(derived.capacity.status, "ok");
+    assert.deepEqual(derived.capacity.data, {
+      online: 2,
+      gated: 0,
+      offline: 0,
+      draining: 1,
+      paused: 1,
+      totalWorkers: 3,
+      totalSlots: 12,
+      onlineSlots: 0,
+      heldSlots: 0,
+    });
+  });
+
+  it("derives capacity status badges and constraint summaries and rejects illegal states", () => {
     const base = {
       online: 2,
       gated: 0,
@@ -328,6 +377,20 @@ describe("deriveMorningBriefing", () => {
       briefing.capacityConstraintSummary({ ...base, heldSlots: 2, paused: 2 }),
       "2 slots held by batch · 2 workers paused",
     );
+
+    const invalidCases = [
+      { ...base, online: 0, offline: 2, onlineSlots: 2 },
+      { ...base, onlineSlots: 0, heldSlots: 2 },
+      { ...base, paused: 3 },
+      { ...base, onlineSlots: 6, heldSlots: 3 },
+      { ...base, totalWorkers: 1 },
+      { ...base, onlineSlots: -1 },
+      { ...base, heldSlots: Number.NaN },
+    ];
+    for (const invalid of invalidCases) {
+      assert.throws(() => briefing.capacityStatusBadge(invalid), /Invariant violation/);
+      assert.throws(() => briefing.capacityConstraintSummary(invalid), /Invariant violation/);
+    }
   });
 
   it("prioritizes running runs ahead of pending runs and falls back when projects fail", () => {
@@ -1147,5 +1210,34 @@ describe("MorningBriefingCards SSR", () => {
     });
 
     assert.match(body, /border-status-warning-border[\s\S]*?0 online/);
+  });
+
+  it("renders 0 ready warning without constraint when online worker stops accepting", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [
+            makeWorker({
+              id: "1",
+              status: "online",
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: false,
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.match(body, /0[\s\S]*?\/[\s\S]*?4/);
+    assert.match(body, /border-status-warning-border[\s\S]*?0 ready/);
+    assert.doesNotMatch(body, /held by batch/);
+    assert.doesNotMatch(body, /worker paused|workers paused/);
   });
 });
