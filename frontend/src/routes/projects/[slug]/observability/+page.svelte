@@ -28,6 +28,7 @@
     PROJECT_PROBES_MAX,
     SEVERITY_OPTIONS,
     buildEffectiveLokiSelector,
+    canSubmitObservabilityMutation,
     feedLabel,
     feedsForKind,
     formatProbeThreshold,
@@ -35,11 +36,13 @@
     missingSetupStep,
     parseServiceNamesInput,
     validateProbeDraft,
+    type ObservabilityInPlaceMutation,
     type ProbeFeedView,
     type ProjectProbeKindName,
     type ProjectProbeSeverityName,
     type ProjectProbeView,
   } from "$lib/observability";
+  import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { itemHref, severityLabel } from "$lib/inbox";
   import {
@@ -159,11 +162,9 @@
     });
   }
 
-  type InPlaceFormMutation = "suggestScope" | "saveScope" | "saveProbe";
-
-  function submitInPlace(action: InPlaceFormMutation): SubmitFunction {
+  function submitInPlace(action: ObservabilityInPlaceMutation): SubmitFunction {
     return ({ cancel }) => {
-      if (pendingMutation !== null || (action === "saveProbe" && !probeValidation.valid)) {
+      if (!canSubmitObservabilityMutation(action, pendingMutation, probeValidation.valid)) {
         cancel();
         return;
       }
@@ -468,13 +469,24 @@
   }
 
   async function cancelEditProbe() {
+    if (pendingMutation !== null) {
+      return;
+    }
     const editedId = editingProbeId;
+    const token = activeMutationToken;
+    const currentSlug = slug;
     resetProbeForm();
     if (!editedId) {
       return;
     }
     await tick();
-    if (typeof document === "undefined") {
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      slug !== currentSlug ||
+      editingProbeId !== "" ||
+      !canManage
+    ) {
       return;
     }
     const trigger = document.getElementById(`edit-probe-trigger-${editedId}`);
@@ -944,12 +956,10 @@
                       const submittedSlug = slug;
                       pendingMutation = "deleteProbe";
                       const deletingId = probe.publicId;
-                      const probeIdsBefore = probes.map((item) => item.publicId);
-                      const deletingIndex = probeIdsBefore.indexOf(deletingId);
-                      const nextProbeId =
-                        deletingIndex >= 0 ? (probeIdsBefore[deletingIndex + 1] ?? null) : null;
-                      const prevProbeId =
-                        deletingIndex > 0 ? (probeIdsBefore[deletingIndex - 1] ?? null) : null;
+                      const neighbors = captureDeleteFocusNeighbors(
+                        probes.map((item) => item.publicId),
+                        deletingId,
+                      );
                       return async ({ result, update }) => {
                         try {
                           if (token !== activeMutationToken || slug !== submittedSlug) {
@@ -974,23 +984,30 @@
                             }
                           }
                         }
-                        if (token !== activeMutationToken || slug !== submittedSlug) {
+                        if (
+                          result.type === "redirect" ||
+                          token !== activeMutationToken ||
+                          slug !== submittedSlug
+                        ) {
                           return;
                         }
                         await tick();
                         if (
                           typeof document === "undefined" ||
                           token !== activeMutationToken ||
-                          slug !== submittedSlug
+                          slug !== submittedSlug ||
+                          pendingMutation !== null ||
+                          confirmDeleteProbeId !== null ||
+                          !canManage
                         ) {
                           return;
                         }
-                        const candidateIds =
-                          result.type === "success"
-                            ? [nextProbeId, prevProbeId]
-                            : [deletingId, nextProbeId, prevProbeId];
+                        const candidateIds = deleteFocusCandidateIds(
+                          neighbors,
+                          result.type === "success" ? "deleted" : "retained",
+                          probes[0]?.publicId ?? null,
+                        );
                         for (const candidateId of candidateIds) {
-                          if (!candidateId) continue;
                           const trigger = document.getElementById(
                             `delete-probe-trigger-${candidateId}`,
                           );
@@ -1249,7 +1266,11 @@
               type="submit"
               variant="primary"
               size="sm"
-              disabled={pendingMutation !== null || !probeValidation.valid}
+              disabled={!canSubmitObservabilityMutation(
+                "saveProbe",
+                pendingMutation,
+                probeValidation.valid,
+              )}
             >
               {#if pendingMutation === "saveProbe"}
                 {editingProbeId ? "Updating..." : "Saving..."}

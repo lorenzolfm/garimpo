@@ -23,6 +23,12 @@ let render;
 let observabilityPage;
 /** @type {import("svelte").Component<any>} */
 let secretsPage;
+/** @type {typeof import("../src/lib/list-focus")} */
+let listFocus;
+/** @type {typeof import("../src/lib/observability")} */
+let observabilityLib;
+/** @type {typeof import("../src/lib/secrets")} */
+let secretsLib;
 
 before(async () => {
   vite = await createServer({
@@ -36,6 +42,11 @@ before(async () => {
   ).default;
   secretsPage = (await vite.ssrLoadModule("/src/routes/projects/[slug]/secrets/+page.svelte"))
     .default;
+  listFocus = /** @type {typeof listFocus} */ (await vite.ssrLoadModule("/src/lib/list-focus.ts"));
+  observabilityLib = /** @type {typeof observabilityLib} */ (
+    await vite.ssrLoadModule("/src/lib/observability.ts")
+  );
+  secretsLib = /** @type {typeof secretsLib} */ (await vite.ssrLoadModule("/src/lib/secrets.ts"));
 });
 
 after(async () => {
@@ -79,6 +90,7 @@ function findSubmitButton(html, expectedText) {
   return matching[0][1];
 }
 
+/** @type {import("../src/lib/observability").ProbeFeedView} */
 const prometheusFeed = {
   publicId: "01900000-0000-7000-8000-0000000000a1",
   uid: "mimir",
@@ -189,6 +201,71 @@ const baseSecretsData = {
   },
 };
 
+describe("shared list delete-focus resolution", () => {
+  it("captures neighbors and orders delete-focus candidates for outcomes", () => {
+    const middle = listFocus.captureDeleteFocusNeighbors(["a", "b", "c", "d"], "b");
+    assert.deepEqual(middle, { deletingId: "b", nextId: "c", prevId: "a" });
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(middle, "deleted", "d"), ["c", "a", "d"]);
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(middle, "retained", "d"), [
+      "b",
+      "c",
+      "a",
+      "d",
+    ]);
+
+    const first = listFocus.captureDeleteFocusNeighbors(["a", "b"], "a");
+    assert.deepEqual(first, { deletingId: "a", nextId: "b", prevId: null });
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(first, "deleted", "b"), ["b"]);
+
+    const last = listFocus.captureDeleteFocusNeighbors(["a", "b"], "b");
+    assert.deepEqual(last, { deletingId: "b", nextId: null, prevId: "a" });
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(last, "deleted", "a"), ["a"]);
+
+    const single = listFocus.captureDeleteFocusNeighbors(["only"], "only");
+    assert.deepEqual(single, { deletingId: "only", nextId: null, prevId: null });
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(single, "deleted", "only"), []);
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(single, "deleted", null), []);
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(single, "retained", null), ["only"]);
+
+    const missing = listFocus.captureDeleteFocusNeighbors(["a", "b"], "z");
+    assert.deepEqual(missing, { deletingId: "z", nextId: null, prevId: null });
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(missing, "deleted", "a"), ["a"]);
+  });
+
+  it("rejects empty IDs, oversized lists, and unknown outcomes via invariants", () => {
+    assert.throws(() => listFocus.captureDeleteFocusNeighbors(["a"], ""), /Invariant violation/);
+    assert.throws(
+      () => listFocus.captureDeleteFocusNeighbors(["a", " "], "a"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        listFocus.captureDeleteFocusNeighbors(
+          Array.from({ length: 1025 }, (_, index) => `id-${index}`),
+          "id-0",
+        ),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        listFocus.deleteFocusCandidateIds(
+          { deletingId: "a", nextId: null, prevId: null },
+          /** @type {any} */ ("unknown"),
+        ),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        listFocus.deleteFocusCandidateIds(
+          { deletingId: "a", nextId: null, prevId: null },
+          "deleted",
+          "   ",
+        ),
+      /Invariant violation/,
+    );
+  });
+});
+
 describe("observability project settings accessibility and guards", () => {
   it("pins the probe table Actions column only when canManage is true", () => {
     const manageable = render(observabilityPage, {
@@ -272,34 +349,55 @@ describe("observability project settings accessibility and guards", () => {
     assert.doesNotMatch(validSubmitAttrs, /\bdisabled(?=[\s=/>]|$)/);
   });
 
-  it("guards invalid saveProbe submits and restores focus after cancel editing and delete", () => {
-    assert.match(
-      observabilitySource,
-      new RegExp(
-        String.raw`if\s*\(\s*pendingMutation !== null \|\| ` +
-          String.raw`\(action === "saveProbe" && !probeValidation\.valid\)\s*\)\s*\{` +
-          String.raw`\s*cancel\(\);\s*return;\s*\}`,
-      ),
+  it("enforces observability mutation guard and CRLF query parity with server", () => {
+    assert.equal(observabilityLib.canSubmitObservabilityMutation("saveProbe", null, true), true);
+    assert.equal(observabilityLib.canSubmitObservabilityMutation("saveProbe", null, false), false);
+    assert.equal(
+      observabilityLib.canSubmitObservabilityMutation("saveProbe", "saveProbe", true),
+      false,
+    );
+    assert.equal(observabilityLib.canSubmitObservabilityMutation("saveScope", null, false), true);
+    assert.equal(
+      observabilityLib.canSubmitObservabilityMutation("suggestScope", "deleteProbe", true),
+      false,
+    );
+    assert.throws(
+      () =>
+        observabilityLib.canSubmitObservabilityMutation(
+          /** @type {any} */ ("deleteProbe"),
+          null,
+          true,
+        ),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => observabilityLib.canSubmitObservabilityMutation("saveProbe", "  ", true),
+      /Invariant violation/,
     );
 
+    const crlfDraft = observabilityLib.validateProbeDraft({
+      name: "http-5xx-rate",
+      kind: "metrics",
+      feed: prometheusFeed,
+      query: "sum(\r\n  rate(http_5xx[5m])\r\n)",
+      thresholdComparator: "gt",
+      thresholdValue: "0.05",
+      windowSeconds: "900",
+      severity: "warning",
+      enabled: true,
+    });
+    assert.equal(crlfDraft.valid, true);
+    assert.deepEqual(crlfDraft.errors, []);
+  });
+
+  it("wires submit guard, cancelEditProbe focus restoration, and delete focus helpers", () => {
+    assert.match(observabilitySource, /canSubmitObservabilityMutation\(/);
     assert.match(observabilitySource, /async function cancelEditProbe\(\)/);
     assert.match(observabilitySource, /edit-probe-trigger-\$\{editedId\}/);
     assert.match(observabilitySource, /onclick=\{\(\) => void cancelEditProbe\(\)\}/);
-
-    const deleteFormIdx = observabilitySource.indexOf('action="?/deleteProbe"');
-    assert.ok(deleteFormIdx >= 0, "expected ?/deleteProbe form");
-    const deleteFormEnd = observabilitySource.indexOf("</form>", deleteFormIdx);
-    const deleteBlock = observabilitySource.slice(deleteFormIdx, deleteFormEnd);
-    const neighborIdx = deleteBlock.indexOf("probes.map((item) => item.publicId)");
-    const updateIdx = deleteBlock.indexOf("await update({ reset: false, navigate: false })");
-    const tickIdx = deleteBlock.indexOf("await tick()");
-    const triggerFocusIdx = deleteBlock.indexOf("delete-probe-trigger-${candidateId}");
-    const fallbackFocusIdx = deleteBlock.indexOf('document.getElementById("probe-name")?.focus()');
-
-    assert.ok(neighborIdx > 0 && neighborIdx < updateIdx, "capture neighbors before update()");
-    assert.ok(tickIdx > updateIdx, "await tick() after update() and clearing confirmation");
-    assert.ok(triggerFocusIdx > tickIdx, "focus remaining delete trigger after tick()");
-    assert.ok(fallbackFocusIdx > triggerFocusIdx, "fallback focus to #probe-name when empty");
+    assert.match(observabilitySource, /captureDeleteFocusNeighbors\(/);
+    assert.match(observabilitySource, /deleteFocusCandidateIds\(/);
+    assert.match(observabilitySource, /result\.type === "redirect"/);
   });
 });
 
@@ -331,55 +429,145 @@ describe("secrets project settings accessibility and form guards", () => {
     assert.match(body, /<textarea\b[^>]*id="secret-value"[^>]*><\/textarea>/);
   });
 
-  it("guards ?/save and ?/delete against double submit and defers form reset until success", () => {
+  it("enforces secret save submit guard across pending, byte limit, and load error states", () => {
+    assert.equal(
+      secretsLib.canSubmitSecretSave({ pending: null, valueTooLarge: false, secretsProblem: null }),
+      true,
+    );
+    assert.equal(
+      secretsLib.canSubmitSecretSave({
+        pending: "save",
+        valueTooLarge: false,
+        secretsProblem: null,
+      }),
+      false,
+    );
+    assert.equal(
+      secretsLib.canSubmitSecretSave({
+        pending: "delete",
+        valueTooLarge: false,
+        secretsProblem: null,
+      }),
+      false,
+    );
+    assert.equal(
+      secretsLib.canSubmitSecretSave({ pending: null, valueTooLarge: true, secretsProblem: null }),
+      false,
+    );
+    assert.equal(
+      secretsLib.canSubmitSecretSave({
+        pending: null,
+        valueTooLarge: false,
+        secretsProblem: "unavailable",
+      }),
+      false,
+    );
+    assert.throws(
+      () =>
+        secretsLib.canSubmitSecretSave({
+          pending: /** @type {any} */ ("bogus"),
+          valueTooLarge: false,
+          secretsProblem: null,
+        }),
+      /Invariant violation/,
+    );
+  });
+
+  it("gates Escape dismissal on panel mode, idle state, modal dialogs, and delete focus", () => {
+    const base = {
+      panelMode: /** @type {const} */ ("create"),
+      pending: null,
+      key: "Escape",
+      isComposing: false,
+      defaultPrevented: false,
+      externalDialogOpen: false,
+      focusInsideDeleteControls: false,
+    };
+
+    assert.equal(secretsLib.shouldDismissSecretPanelOnEscape(base), true);
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({ ...base, panelMode: "rotate" }),
+      true,
+    );
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({ ...base, panelMode: "closed" }),
+      false,
+    );
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({
+        ...base,
+        panelMode: "delete",
+        focusInsideDeleteControls: true,
+      }),
+      true,
+    );
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({
+        ...base,
+        panelMode: "delete",
+        focusInsideDeleteControls: false,
+      }),
+      false,
+    );
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({ ...base, externalDialogOpen: true }),
+      false,
+    );
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({
+        ...base,
+        panelMode: "delete",
+        focusInsideDeleteControls: true,
+        externalDialogOpen: true,
+      }),
+      false,
+    );
+    assert.equal(secretsLib.shouldDismissSecretPanelOnEscape({ ...base, pending: "save" }), false);
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({ ...base, isComposing: true }),
+      false,
+    );
+    assert.equal(
+      secretsLib.shouldDismissSecretPanelOnEscape({ ...base, defaultPrevented: true }),
+      false,
+    );
+    assert.equal(secretsLib.shouldDismissSecretPanelOnEscape({ ...base, key: "Enter" }), false);
+    assert.throws(
+      () =>
+        secretsLib.shouldDismissSecretPanelOnEscape({
+          ...base,
+          panelMode: /** @type {any} */ ("edit"),
+        }),
+      /Invariant violation/,
+    );
+  });
+
+  it("wires navigation guards, plaintext clearing, modal-safe Escape, and delete focus", () => {
+    assert.match(secretsSource, /afterNavigate\(/);
+    assert.match(secretsSource, /hasExternalOpenDialog\(document, null\)/);
+    assert.match(secretsSource, /shouldDismissSecretPanelOnEscape\(/);
+    assert.match(secretsSource, /canSubmitSecretSave\(/);
+    assert.match(secretsSource, /bind:value=\{secretValue\}/);
+    assert.match(secretsSource, /captureDeleteFocusNeighbors\(/);
+    assert.match(secretsSource, /deleteFocusCandidateIds\(/);
+
     const saveIdx = secretsSource.indexOf('action="?/save"');
     assert.ok(saveIdx >= 0, "expected ?/save form");
     const saveEnd = secretsSource.indexOf("</form>", saveIdx);
     const saveBlock = secretsSource.slice(saveIdx, saveEnd);
-    assert.match(saveBlock, /if\s*\(\s*pending !== null\s*\)\s*\{\s*cancel\(\);\s*return;\s*\}/);
-
+    const clearBeforeUpdateIdx = saveBlock.indexOf('secretValue = ""');
     const updateIdx = saveBlock.indexOf("await update({ reset: false })");
-    const resetIdx = saveBlock.indexOf("formElement.reset()");
     const successCheckIdx = saveBlock.indexOf('result.type === "success"');
-    const clearValueIdx = saveBlock.indexOf('secretValueInput.value = ""');
+    const resetIdx = saveBlock.indexOf("formElement.reset()");
+    const finallyIdx = saveBlock.indexOf("finally {");
+    const clearInFinallyIdx = saveBlock.indexOf('secretValue = ""', finallyIdx);
 
-    assert.ok(updateIdx > 0, "expected await update in ?/save");
+    assert.ok(
+      clearBeforeUpdateIdx > 0 && clearBeforeUpdateIdx < updateIdx,
+      "clear write-only secretValue immediately upon submit",
+    );
     assert.ok(successCheckIdx > updateIdx, "check result.type === success after update()");
     assert.ok(resetIdx > successCheckIdx, "only reset form after result.type === success");
-    assert.ok(clearValueIdx > resetIdx, "clear only write-only secret value on failure");
-
-    const deleteIdx = secretsSource.indexOf('action="?/delete"');
-    assert.ok(deleteIdx >= 0, "expected ?/delete form");
-    const deleteEnd = secretsSource.indexOf("</form>", deleteIdx);
-    const deleteBlock = secretsSource.slice(deleteIdx, deleteEnd);
-    assert.match(deleteBlock, /if\s*\(\s*pending !== null\s*\)\s*\{\s*cancel\(\);\s*return;\s*\}/);
-  });
-
-  it("supports Escape dismissal and restores focus after delete", () => {
-    assert.match(secretsSource, /<svelte:window onkeydown=\{handleWindowKeydown\} \/>/);
-    assert.match(
-      secretsSource,
-      new RegExp(
-        String.raw`panel\.mode === "closed" \|\|\s*pending !== null \|\|` +
-          String.raw`\s*event\.key !== "Escape" \|\|\s*event\.isComposing \|\|` +
-          String.raw`\s*event\.defaultPrevented`,
-      ),
-    );
-    assert.match(secretsSource, /event\.preventDefault\(\);\s*void closeForm\(\);/);
-
-    const deleteIdx = secretsSource.indexOf('action="?/delete"');
-    assert.ok(deleteIdx >= 0, "expected ?/delete form");
-    const deleteEnd = secretsSource.indexOf("</form>", deleteIdx);
-    const deleteBlock = secretsSource.slice(deleteIdx, deleteEnd);
-    const neighborIdx = deleteBlock.indexOf("secrets.map((item) => item.id)");
-    const updateIdx = deleteBlock.indexOf("await update({ reset: false })");
-    const tickIdx = deleteBlock.indexOf("await tick()");
-    const triggerFocusIdx = deleteBlock.indexOf("delete-secret-trigger-${candidateId}");
-    const fallbackIdx = deleteBlock.indexOf("(addFirstSecretButton ?? addSecretButton)?.focus()");
-
-    assert.ok(neighborIdx > 0 && neighborIdx < updateIdx, "capture neighbor secret IDs first");
-    assert.ok(tickIdx > updateIdx, "await tick() after update() and pending clear");
-    assert.ok(triggerFocusIdx > tickIdx, "focus remaining delete-secret-trigger after tick()");
-    assert.ok(fallbackIdx > triggerFocusIdx, "fallback to addFirstSecretButton or addSecretButton");
+    assert.ok(clearInFinallyIdx > finallyIdx, "clear secretValue defensively in finally");
   });
 });
