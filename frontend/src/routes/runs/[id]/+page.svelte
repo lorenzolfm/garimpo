@@ -1246,7 +1246,7 @@
               variant="secondary"
               size="sm"
               onclick={() => void openCancelConfirmation()}
-              class="min-h-9 hover:border-status-error-border hover:text-status-error-text"
+              class="min-h-9 hover:border-status-error-dot hover:text-status-error-text"
             >
               Cancel run
             </Button>
@@ -1515,7 +1515,7 @@
                           "border px-2.5 font-mono text-xs font-medium",
                         active
                           ? "border-fg-primary bg-surface-elevated text-fg-primary"
-                          : "border-status-error-border bg-surface/80 text-status-error-text " +
+                          : "border-status-error-dot bg-surface/80 text-status-error-text " +
                             "hover:border-fg-primary hover:bg-surface-elevated " +
                             "hover:text-fg-primary",
                       ]}
@@ -1548,7 +1548,7 @@
                     "font-mono text-xs font-medium",
                   active
                     ? "border-fg-primary bg-surface-elevated text-fg-primary"
-                    : "border-status-error-border bg-surface/80 text-status-error-text " +
+                    : "border-status-error-dot bg-surface/80 text-status-error-text " +
                       "hover:border-fg-primary hover:bg-surface-elevated hover:text-fg-primary",
                 ]}
               >
@@ -1580,7 +1580,7 @@
                   "font-mono text-xs font-medium",
                 active
                   ? "border-fg-primary bg-surface-elevated text-fg-primary"
-                  : "border-status-error-border bg-surface/80 text-status-error-text " +
+                  : "border-status-error-dot bg-surface/80 text-status-error-text " +
                     "hover:border-fg-primary hover:bg-surface-elevated hover:text-fg-primary",
               ]}
             >

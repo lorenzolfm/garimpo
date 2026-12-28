@@ -37,7 +37,7 @@
 </script>
 
 <div
-  class="inline-flex flex-wrap items-center rounded-lg border border-border-default bg-surface
+  class="inline-flex flex-wrap items-center rounded-lg border border-border-control bg-surface
          p-0.5"
 >
   <span
