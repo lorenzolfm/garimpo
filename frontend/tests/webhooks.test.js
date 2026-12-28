@@ -417,13 +417,40 @@ describe("webhook admin shell and delivery table", () => {
 
   it("prioritizes replay confirmation over payload panel on Escape and manages focus", () => {
     const {
+      shouldHandleWebhookEscapeKeydown,
       resolveEscapeAction,
       focusPayloadPanel,
       focusInspectTrigger,
+      focusReplayCancel,
+      focusReplayTrigger,
       payloadViewerId,
       hidePayloadId,
       inspectTriggerId,
+      replayCancelId,
+      replayTriggerId,
     } = webhookDeliveryTableModule;
+
+    const plainEscape = {
+      key: "Escape",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      isComposing: false,
+      defaultPrevented: false,
+    };
+    assert.equal(shouldHandleWebhookEscapeKeydown(plainEscape, false), true);
+    assert.equal(shouldHandleWebhookEscapeKeydown(plainEscape, true), false);
+    assert.equal(
+      shouldHandleWebhookEscapeKeydown({ ...plainEscape, isComposing: true }, false),
+      false,
+    );
+    assert.equal(
+      shouldHandleWebhookEscapeKeydown({ ...plainEscape, defaultPrevented: true }, false),
+      false,
+    );
+    assert.equal(shouldHandleWebhookEscapeKeydown({ ...plainEscape, ctrlKey: true }, false), false);
+    assert.equal(shouldHandleWebhookEscapeKeydown({ ...plainEscape, key: "Enter" }, false), false);
 
     assert.deepEqual(resolveEscapeAction({ phase: "confirming", deliveryId: "del_2" }, "del_1"), {
       kind: "cancel-replay",
@@ -468,23 +495,36 @@ describe("webhook admin shell and delivery table", () => {
     const withoutPreTarget = focusPayloadPanel("del_1", fakeRoot([hidePayloadId("del_1")]));
     assert.equal(withoutPreTarget, hidePayloadId("del_1"));
 
+    assert.equal(focusPayloadPanel("del_1", null), null);
+
     const restoredTarget = focusInspectTrigger("del_1", fakeRoot([inspectTriggerId("del_1")]));
     assert.equal(restoredTarget, inspectTriggerId("del_1"));
+
+    const replayCancelTarget = focusReplayCancel("del_1", fakeRoot([replayCancelId("del_1")]));
+    assert.equal(replayCancelTarget, replayCancelId("del_1"));
+
+    const replayTriggerTarget = focusReplayTrigger("del_1", fakeRoot([replayTriggerId("del_1")]));
+    assert.equal(replayTriggerTarget, replayTriggerId("del_1"));
 
     assert.deepEqual(focused, [
       payloadViewerId("del_1"),
       hidePayloadId("del_1"),
       inspectTriggerId("del_1"),
+      replayCancelId("del_1"),
+      replayTriggerId("del_1"),
     ]);
   });
 
-  it("tracks concurrent inspect submissions independently per delivery", () => {
+  it("tracks concurrent inspect submissions independently and enforces invariants", () => {
     const {
       createInspectSubmissionState,
       beginInspectSubmission,
       finishInspectSubmission,
+      cancelActiveInspectForDelivery,
+      clearActiveInspectSubmission,
       isDeliveryInspecting,
       isLatestInspectSubmission,
+      inspectTriggerId,
     } = webhookDeliveryTableModule;
 
     let state = createInspectSubmissionState();
@@ -497,6 +537,8 @@ describe("webhook admin shell and delivery table", () => {
     assert.equal(isDeliveryInspecting(state, "del_2"), false);
     assert.equal(isLatestInspectSubmission(state, first.token), true);
 
+    assert.throws(() => beginInspectSubmission(state, "del_1"), /already pending/);
+
     const second = beginInspectSubmission(state, "del_2");
     state = second.state;
     assert.equal(isDeliveryInspecting(state, "del_1"), true);
@@ -504,16 +546,67 @@ describe("webhook admin shell and delivery table", () => {
     assert.equal(isLatestInspectSubmission(state, first.token), false);
     assert.equal(isLatestInspectSubmission(state, second.token), true);
 
-    state = finishInspectSubmission(state, "del_1");
+    assert.throws(() => finishInspectSubmission(state, "del_1", second.token), /expected pending/);
+
+    state = finishInspectSubmission(state, "del_1", first.token);
     assert.equal(isDeliveryInspecting(state, "del_1"), false);
     assert.equal(isDeliveryInspecting(state, "del_2"), true);
     assert.equal(isLatestInspectSubmission(state, first.token), false);
     assert.equal(isLatestInspectSubmission(state, second.token), true);
 
-    state = finishInspectSubmission(state, "del_2");
+    state = cancelActiveInspectForDelivery(state, "del_1");
+    assert.equal(isLatestInspectSubmission(state, second.token), true);
+
+    state = cancelActiveInspectForDelivery(state, "del_2");
+    assert.equal(isLatestInspectSubmission(state, second.token), false);
+
+    state = finishInspectSubmission(state, "del_2", second.token);
     assert.equal(isDeliveryInspecting(state, "del_1"), false);
     assert.equal(isDeliveryInspecting(state, "del_2"), false);
-    assert.equal(isLatestInspectSubmission(state, second.token), true);
+
+    const third = beginInspectSubmission(state, "del_3");
+    state = clearActiveInspectSubmission(third.state);
+    assert.equal(isDeliveryInspecting(state, "del_3"), true);
+    assert.equal(isLatestInspectSubmission(state, third.token), false);
+    state = finishInspectSubmission(state, "del_3", third.token);
+    assert.equal(isDeliveryInspecting(state, "del_3"), false);
+
+    assert.throws(() => inspectTriggerId(""), /non-empty/);
+    assert.throws(() => inspectTriggerId("del 1"), /whitespace/);
+  });
+
+  it("enforces legal replay state transitions without clobbering submissions", () => {
+    const {
+      IDLE_REPLAY_STATE,
+      openReplayConfirmation,
+      cancelReplayConfirmation,
+      beginReplaySubmission,
+      finishReplaySubmission,
+    } = webhookDeliveryTableModule;
+
+    let state = IDLE_REPLAY_STATE;
+    assert.equal(beginReplaySubmission(state, "del_1"), null);
+
+    state = openReplayConfirmation(state, "del_1");
+    assert.deepEqual(state, { phase: "confirming", deliveryId: "del_1" });
+
+    assert.equal(beginReplaySubmission(state, "del_2"), null);
+    assert.deepEqual(cancelReplayConfirmation(state, "del_2"), {
+      phase: "confirming",
+      deliveryId: "del_1",
+    });
+
+    const submitting = beginReplaySubmission(state, "del_1");
+    assert.deepEqual(submitting, { phase: "submitting", deliveryId: "del_1" });
+    assert.ok(submitting);
+
+    assert.equal(openReplayConfirmation(submitting, "del_2"), submitting);
+    assert.equal(cancelReplayConfirmation(submitting, "del_1"), submitting);
+    assert.equal(beginReplaySubmission(submitting, "del_1"), null);
+    assert.throws(() => finishReplaySubmission(submitting, "del_2"), /cannot finish replay/);
+
+    state = finishReplaySubmission(submitting, "del_1");
+    assert.deepEqual(state, IDLE_REPLAY_STATE);
   });
 });
 
