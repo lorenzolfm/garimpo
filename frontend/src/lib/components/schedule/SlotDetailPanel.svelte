@@ -16,7 +16,9 @@
     SLOT_STATE_VISUALS,
     allocateTargetSlices,
     batchKindLabel,
+    checkScheduleItemFitsBatchLane,
     enabledTargetsForKind,
+    formatCpuMemory,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
     formatShardLabel,
@@ -33,11 +35,13 @@
     type ScheduleView,
     type SlotDetailView,
     type SlotView,
+    type WorkerOption,
   } from "$lib/schedule";
 
   interface Props {
     detail: SlotDetailView;
     projects: readonly ProjectScheduleOption[];
+    workers?: readonly WorkerOption[];
     browserTimeZone: string;
     now: Date;
     closeHref: string;
@@ -51,6 +55,7 @@
   let {
     detail,
     projects,
+    workers = [],
     browserTimeZone,
     now,
     closeHref,
@@ -88,6 +93,16 @@
   );
   const plannedSlices = $derived(
     allocateTargetSlices(slotDurationSeconds, enabledTargetsForKind(projectOption, slot.kind)),
+  );
+  const batchLaneCheck = $derived(
+    slot.status === "scheduled" && jobs.length === 0
+      ? checkScheduleItemFitsBatchLane(slot, workers, projects)
+      : ({ ok: true } as const),
+  );
+  const scheduleBatchLaneCheck = $derived(
+    schedule
+      ? checkScheduleItemFitsBatchLane(schedule, workers, projects)
+      : ({ ok: true } as const),
   );
   const showScheduleTz = $derived(
     isDifferentTimeZone(slot.scheduleTimeZone ?? schedule?.timeZone, browserTimeZone),
@@ -249,6 +264,15 @@
     </AlertBanner>
   {/if}
 
+  {#if !batchLaneCheck.ok}
+    <AlertBanner tone="error">
+      {batchLaneCheck.message}
+      {schedule !== null
+        ? "Edit the schedule or pick a larger machine to run this slot."
+        : "Edit the slot to pick a larger machine before starting it."}
+    </AlertBanner>
+  {/if}
+
   <nav aria-label="Related views" class="flex flex-wrap items-center gap-2">
     <Button href={projectHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
       Open project
@@ -295,7 +319,17 @@
           type="submit"
           variant="primary"
           size="sm"
-          disabled={pendingAction !== null}
+          disabled={pendingAction !== null || !batchLaneCheck.ok}
+          title={!batchLaneCheck.ok
+            ? `${batchLaneCheck.message} ${
+                schedule !== null
+                  ? "Edit the schedule to pick a larger machine."
+                  : "Edit the slot to pick a larger machine."
+              }`
+            : undefined}
+          aria-label={!batchLaneCheck.ok
+            ? `Start now unavailable: ${batchLaneCheck.message}`
+            : undefined}
           class="min-h-10"
         >
           {pendingAction === "start" ? "Starting…" : "Start now"}
@@ -399,10 +433,16 @@
           type="submit"
           variant="secondary"
           size="sm"
-          disabled={pendingAction !== null}
+          disabled={pendingAction !== null || (!schedule.enabled && !scheduleBatchLaneCheck.ok)}
+          title={!schedule.enabled && !scheduleBatchLaneCheck.ok
+            ? `${scheduleBatchLaneCheck.message} Edit the schedule to pick a larger machine.`
+            : undefined}
           aria-label={schedule.enabled
             ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
-            : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+            : !scheduleBatchLaneCheck.ok
+              ? `Resume schedule for ${schedule.projectSlug} ${schedule.kind} unavailable: ` +
+                `${scheduleBatchLaneCheck.message} Edit the schedule to pick a larger machine.`
+              : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
           class="min-h-10 bg-surface-elevated"
         >
           {#if pendingAction === "toggle"}
@@ -491,13 +531,39 @@
           density="compact"
         >
           {#each plannedSlices as slice (slice.target.publicId)}
-            <tr>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">{slice.target.name}</td>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            {@const exceedsLane =
+              !batchLaneCheck.ok && batchLaneCheck.exceedingTargetIds.has(slice.target.publicId)}
+            <tr class={exceedsLane ? "bg-status-error-bg text-status-error-text" : undefined}>
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "font-medium text-status-error-text" : "text-fg-primary",
+                ]}
+              >
+                {slice.target.name}
+              </td>
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "text-status-error-text" : "text-fg-secondary",
+                ]}
+              >
                 {formatSliceDuration(slice.seconds)}
               </td>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-muted">
-                {(slice.target.cpuMillicores / 1000).toFixed(1)} CPU · {slice.target.memoryMib} MiB
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "text-status-error-text" : "text-fg-muted",
+                ]}
+              >
+                <span class="inline-flex flex-wrap items-center gap-2">
+                  <span>
+                    {formatCpuMemory(slice.target.cpuMillicores, slice.target.memoryMib)}
+                  </span>
+                  {#if exceedsLane}
+                    <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                  {/if}
+                </span>
               </td>
             </tr>
           {/each}
