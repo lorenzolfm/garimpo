@@ -257,6 +257,50 @@ describe("DataTable semantics", () => {
         /column title must be non-empty/,
       );
     }
+
+    assert.throws(
+      () =>
+        render(dataTable, {
+          props: {
+            caption: "Sticky Without Scroll",
+            stickyHeader: true,
+            columns: [{ label: "Name" }],
+            children: emptyRows,
+          },
+        }).body,
+      /stickyHeader requires maxHeight/,
+    );
+
+    assert.throws(
+      () =>
+        render(dataTable, {
+          props: {
+            caption: "Unknown Height",
+            maxHeight: "xl",
+            columns: [{ label: "Name" }],
+            children: emptyRows,
+          },
+        }).body,
+      /unknown DataTableMaxHeight/,
+    );
+
+    const scrollable = render(dataTable, {
+      props: {
+        caption: "Scrollable Values",
+        maxHeight: "sm",
+        stickyHeader: true,
+        columns: [{ label: "Time" }, { label: "Value", align: "right" }],
+        children: emptyRows,
+      },
+    });
+    assert.match(
+      scrollable.body,
+      new RegExp(
+        'tabindex="0"[^>]*role="region"[^>]*aria-label="Scrollable Values"' +
+          "[^>]*max-h-64 overflow-y-auto",
+      ),
+    );
+    assert.match(scrollable.body, /sticky top-0/);
   });
 
   it("supports embedded variant without SurfaceCard and column title tooltips", () => {
