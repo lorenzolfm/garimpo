@@ -1,5 +1,17 @@
+import { assertInvariant } from "$lib/invariant";
+
 export const MUTATION_SHARD_COUNT_MIN = 1;
 export const MUTATION_SHARD_COUNT_MAX = 31;
+
+assertInvariant(
+  Number.isInteger(MUTATION_SHARD_COUNT_MIN) && MUTATION_SHARD_COUNT_MIN >= 1,
+  "MUTATION_SHARD_COUNT_MIN must be a positive integer",
+);
+assertInvariant(
+  Number.isInteger(MUTATION_SHARD_COUNT_MAX) &&
+    MUTATION_SHARD_COUNT_MAX >= MUTATION_SHARD_COUNT_MIN,
+  "MUTATION_SHARD_COUNT_MAX must be an integer >= MUTATION_SHARD_COUNT_MIN",
+);
 
 export function isValidMutationShardCount(value: number): boolean {
   return (

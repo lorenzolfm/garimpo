@@ -21,6 +21,7 @@
   import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
   import { reportHasContent } from "$lib/junit-report";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import { ssrOptionalViewers } from "$lib/runs-ssr-viewers";
   import {
@@ -294,158 +295,187 @@
 
   const cargoCacheSummary = $derived(summarizeRunCargoCache(jobs, cargoTimingsByJob));
 
-  function createLazyComponent<T>(load: () => Promise<{ default: T }>, initial: T | null = null) {
-    let component = $state.raw<T | null>(initial);
-    let loading = $state(false);
-    let failed = $state(false);
-    let inFlight: Promise<void> | null = null;
-
-    function start(): void {
-      if (component !== null || inFlight !== null) {
-        return;
-      }
-      loading = true;
-      failed = false;
-      inFlight = load()
-        .then((mod) => {
-          component = mod.default;
-          failed = false;
-        })
-        .catch(() => {
-          failed = true;
-        })
-        .finally(() => {
-          loading = false;
-          inFlight = null;
-        });
-    }
-
-    function ensure(): void {
-      untrack(() => {
-        if (component !== null || inFlight !== null || failed) {
-          return;
-        }
-        start();
-      });
-    }
-
-    function retry(): void {
-      untrack(() => {
-        if (component !== null || inFlight !== null) {
-          return;
-        }
-        failed = false;
-        start();
-      });
-    }
+  function createReactiveLazyComponent<T>(
+    label: string,
+    load: () => Promise<{ readonly default: T }>,
+    initial: T | null = null,
+  ) {
+    let state = $state.raw<LazyComponentState<T>>(
+      initial !== null ? { kind: "loaded", component: initial } : { kind: "idle" },
+    );
+    const controller = createLazyComponentController<T>({
+      label,
+      load,
+      initial,
+      onStateChange: (next) => {
+        state = next;
+      },
+    });
 
     return {
-      get component() {
-        return component;
+      get state() {
+        return state;
       },
-      get loading() {
-        return loading;
-      },
-      get failed() {
-        return failed;
-      },
-      ensure,
-      retry,
+      ensure: controller.ensure,
+      retry: controller.retry,
+      resetFailed: controller.resetFailed,
+      seed: controller.seed,
+      dispose: controller.dispose,
     };
   }
 
-  const markdownSummaryLoader = createLazyComponent(
+  const initialOptionalViewers = untrack(() => data.preloadedViewers ?? ssrOptionalViewers);
+  const markdownSummaryLoader = createReactiveLazyComponent(
+    "job summary",
     () => import("$lib/components/MarkdownSummary.svelte"),
-    ssrOptionalViewers.markdownSummary,
+    initialOptionalViewers.markdownSummary,
   );
-  const mutationReportLoader = createLazyComponent(
+  const mutationReportLoader = createReactiveLazyComponent(
+    "mutation report",
     () => import("$lib/components/MutationReport.svelte"),
-    ssrOptionalViewers.mutationReport,
+    initialOptionalViewers.mutationReport,
   );
-  const fuzzJobSummaryLoader = createLazyComponent(
+  const fuzzJobSummaryLoader = createReactiveLazyComponent(
+    "fuzz summary",
     () => import("$lib/components/FuzzJobSummaryCard.svelte"),
-    ssrOptionalViewers.fuzzJobSummary,
+    initialOptionalViewers.fuzzJobSummary,
   );
-  const testReportLoader = createLazyComponent(() => import("$lib/components/TestReport.svelte"));
-  const testTimingsLoader = createLazyComponent(() => import("$lib/components/TestTimings.svelte"));
-  const cargoTimingsLoader = createLazyComponent(
+  const testReportLoader = createReactiveLazyComponent(
+    "test report",
+    () => import("$lib/components/TestReport.svelte"),
+  );
+  const testTimingsLoader = createReactiveLazyComponent(
+    "test timings",
+    () => import("$lib/components/TestTimings.svelte"),
+  );
+  const cargoTimingsLoader = createReactiveLazyComponent(
+    "cargo timings",
     () => import("$lib/components/CargoTimings.svelte"),
   );
-  const createInsightDrawerLoader = createLazyComponent(
+  const createInsightDrawerLoader = createReactiveLazyComponent(
+    "insight drawer",
     () => import("$lib/components/performance/CreateInsightDrawer.svelte"),
   );
-  const dispatchRunModalLoader = createLazyComponent(
+  const dispatchRunModalLoader = createReactiveLazyComponent(
+    "dispatch modal",
     () => import("$lib/components/DispatchRunModal.svelte"),
   );
 
-  const selectedJobForLoaders = $derived(selectedJobEntry?.job ?? null);
-  const selectedReportForLoaders = $derived(
-    selectedJobForLoaders ? timings[selectedJobForLoaders.id] : undefined,
+  const allLazyLoaders = [
+    markdownSummaryLoader,
+    mutationReportLoader,
+    fuzzJobSummaryLoader,
+    testReportLoader,
+    testTimingsLoader,
+    cargoTimingsLoader,
+    createInsightDrawerLoader,
+    dispatchRunModalLoader,
+  ] as const;
+
+  const activeSelectedJob = $derived(selectedJobEntry?.job ?? null);
+  const selectedJobReport = $derived(activeSelectedJob ? timings[activeSelectedJob.id] : undefined);
+  const selectedJobMutation = $derived(
+    activeSelectedJob
+      ? data.mutations?.find((item) => item.jobId === activeSelectedJob.id)
+      : undefined,
   );
-  const needsMarkdownSummary = $derived(
+  const selectedJobFuzzSummary = $derived(
+    activeSelectedJob ? data.fuzzSummaries?.[activeSelectedJob.id] : undefined,
+  );
+  const selectedJobCargoTimings = $derived(
+    activeSelectedJob ? (cargoTimingsByJob[activeSelectedJob.id] ?? []) : [],
+  );
+  const showSelectedJobSummary = $derived(
     Boolean(
-      selectedJobForLoaders &&
-      !selectedJobForLoaders.replacedByRunId &&
-      !selectedJobForLoaders.reusedFromRunId &&
-      selectedJobForLoaders.summary,
+      activeSelectedJob &&
+      !activeSelectedJob.replacedByRunId &&
+      !activeSelectedJob.reusedFromRunId &&
+      activeSelectedJob.summary,
     ),
   );
-  const needsMutationReport = $derived(
+  const showSelectedJobTimingsSection = $derived(
     Boolean(
-      selectedJobForLoaders &&
-      data.mutations?.some((item) => item.jobId === selectedJobForLoaders.id),
+      activeSelectedJob?.finishedAt && selectedJobReport?.attempt === activeSelectedJob.attempt,
     ),
   );
-  const needsFuzzSummary = $derived(
-    Boolean(selectedJobForLoaders && data.fuzzSummaries?.[selectedJobForLoaders.id]),
+  const selectedJobJunit = $derived(
+    showSelectedJobTimingsSection && selectedJobReport && reportHasContent(selectedJobReport.junit)
+      ? selectedJobReport.junit
+      : null,
   );
-  const needsTestReport = $derived(
+  const showSelectedJobTestTimings = $derived(
     Boolean(
-      selectedJobForLoaders?.finishedAt &&
-      selectedReportForLoaders?.attempt === selectedJobForLoaders.attempt &&
-      reportHasContent(selectedReportForLoaders.junit),
+      showSelectedJobTimingsSection && selectedJobReport && selectedJobReport.suites.length > 0,
     ),
-  );
-  const needsTestTimings = $derived(
-    Boolean(
-      selectedJobForLoaders?.finishedAt &&
-      selectedReportForLoaders?.attempt === selectedJobForLoaders.attempt &&
-      selectedReportForLoaders.suites.length > 0,
-    ),
-  );
-  const needsCargoTimings = $derived(
-    Boolean(
-      selectedJobForLoaders && (cargoTimingsByJob[selectedJobForLoaders.id]?.length ?? 0) > 0,
-    ),
-  );
-  const needsInsightDrawer = $derived(Boolean(insightDraft && data.project));
-  const needsDispatchModal = $derived(
-    Boolean(dispatchModalOpen && dispatchProject && dispatchBranch !== null),
   );
 
+  function closeInsightDrawer(): void {
+    insightDraft = null;
+    createInsightDrawerLoader.resetFailed();
+  }
+
+  function closeDispatchModal(): void {
+    dispatchModalOpen = false;
+    dispatchRunModalLoader.resetFailed();
+  }
+
+  function focusDialogOnMount(node: HTMLElement) {
+    node.focus();
+  }
+
   $effect(() => {
-    if (needsMarkdownSummary) {
+    const preloaded = data.preloadedViewers;
+    if (preloaded === undefined) {
+      return;
+    }
+    markdownSummaryLoader.seed(preloaded.markdownSummary);
+    mutationReportLoader.seed(preloaded.mutationReport);
+    fuzzJobSummaryLoader.seed(preloaded.fuzzJobSummary);
+  });
+
+  $effect(() => {
+    void runId;
+    if (showSelectedJobSummary) {
       markdownSummaryLoader.ensure();
     }
-    if (needsMutationReport) {
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobMutation !== undefined) {
       mutationReportLoader.ensure();
     }
-    if (needsFuzzSummary) {
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobFuzzSummary !== undefined) {
       fuzzJobSummaryLoader.ensure();
     }
-    if (needsTestReport) {
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobJunit !== null) {
       testReportLoader.ensure();
     }
-    if (needsTestTimings) {
+  });
+  $effect(() => {
+    void runId;
+    if (showSelectedJobTestTimings) {
       testTimingsLoader.ensure();
     }
-    if (needsCargoTimings) {
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobCargoTimings.length > 0) {
       cargoTimingsLoader.ensure();
     }
-    if (needsInsightDrawer) {
+  });
+  $effect(() => {
+    if (insightDraft !== null && data.project !== null) {
       createInsightDrawerLoader.ensure();
     }
-    if (needsDispatchModal) {
+  });
+  $effect(() => {
+    if (dispatchModalOpen && dispatchProject !== null && dispatchBranch !== null) {
       dispatchRunModalLoader.ensure();
     }
   });
@@ -466,6 +496,9 @@
   onDestroy(() => {
     destroyed = true;
     artifactRefreshThrottle.cancel();
+    for (const loader of allLazyLoaders) {
+      loader.dispose();
+    }
   });
 
   $effect(() => {
@@ -551,9 +584,12 @@
       jobSearchQuery = "";
       sidebarGroupOverrides = {};
       mobileJobsOpen = false;
-      insightDraft = null;
-      dispatchModalOpen = false;
+      closeInsightDrawer();
+      closeDispatchModal();
       dispatchSubmitting = false;
+      for (const loader of allLazyLoaders) {
+        loader.resetFailed();
+      }
     };
   });
 
@@ -1043,11 +1079,11 @@
   afterNavigate(({ from, to, type, shallow }) => {
     if (type === "enter" || (type === "goto" && shallow)) {
       if (from?.params?.id !== to?.params?.id) {
-        insightDraft = null;
+        closeInsightDrawer();
       }
       return;
     }
-    insightDraft = null;
+    closeInsightDrawer();
     if (to === null || from?.params?.id !== to?.params?.id) {
       return;
     }
@@ -1095,7 +1131,21 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || insightDraft !== null || dispatchModalOpen) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    if (insightDraft !== null) {
+      if (event.key === "Escape" && createInsightDrawerLoader.state.kind !== "loaded") {
+        event.preventDefault();
+        closeInsightDrawer();
+      }
+      return;
+    }
+    if (dispatchModalOpen) {
+      if (event.key === "Escape" && dispatchRunModalLoader.state.kind !== "loaded") {
+        event.preventDefault();
+        closeDispatchModal();
+      }
       return;
     }
     if (event.key === "Escape") {
@@ -1581,6 +1631,9 @@
       {runId}
       items={runSummaryItems}
       selectedJobId={selectedJobEntry?.job.id ?? null}
+      initialMarkdownSummary={data.preloadedViewers !== undefined
+        ? data.preloadedViewers.markdownSummary
+        : ssrOptionalViewers.markdownSummary}
       onSelectJob={(job) => void jumpToJob(job, "summary")}
     />
   {/if}
@@ -2033,10 +2086,10 @@
   {#if selectedJobEntry !== null}
     {@const selectedJob = selectedJobEntry.job}
     {@const log = logs[selectedJob.id]}
-    {@const jobCargoTimings = cargoTimingsByJob[selectedJob.id] ?? []}
-    {@const report = timings[selectedJob.id]}
-    {@const mutation = data.mutations?.find((item) => item.jobId === selectedJob.id)}
-    {@const fuzzSummary = data.fuzzSummaries?.[selectedJob.id]}
+    {@const jobCargoTimings = selectedJobCargoTimings}
+    {@const report = selectedJobReport}
+    {@const mutation = selectedJobMutation}
+    {@const fuzzSummary = selectedJobFuzzSummary}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(selectedJob.workerId, data.workerNames)}
     {@const selectedJobArtifactCount = countStepArtifactsForJob(
@@ -2419,57 +2472,57 @@
             >
               Reused from run #{selectedJob.reusedFromRunId}, which passed on the same tree →
             </a>
-          {:else if selectedJob.summary}
-            {#if markdownSummaryLoader.component}
-              {@const MarkdownSummaryView = markdownSummaryLoader.component}
+          {:else if showSelectedJobSummary && selectedJob.summary}
+            {#if markdownSummaryLoader.state.kind === "loaded"}
+              {@const MarkdownSummaryView = markdownSummaryLoader.state.component}
               <MarkdownSummaryView content={selectedJob.summary} />
-            {:else if markdownSummaryLoader.failed}
+            {:else if markdownSummaryLoader.state.kind === "failed"}
               {@render lazyViewerError("job summary", markdownSummaryLoader.retry)}
             {:else}
               {@render lazyViewerPlaceholder("Loading job summary…")}
             {/if}
           {/if}
           {#if mutation}
-            {#if mutationReportLoader.component}
-              {@const MutationReportView = mutationReportLoader.component}
+            {#if mutationReportLoader.state.kind === "loaded"}
+              {@const MutationReportView = mutationReportLoader.state.component}
               <MutationReportView
                 report={mutation}
                 onCreateInsight={data.project ? openInsightDrawer : undefined}
               />
-            {:else if mutationReportLoader.failed}
+            {:else if mutationReportLoader.state.kind === "failed"}
               {@render lazyViewerError("mutation report", mutationReportLoader.retry)}
             {:else}
               {@render lazyViewerPlaceholder("Loading mutation report…")}
             {/if}
           {/if}
           {#if fuzzSummary}
-            {#if fuzzJobSummaryLoader.component}
-              {@const FuzzJobSummaryView = fuzzJobSummaryLoader.component}
+            {#if fuzzJobSummaryLoader.state.kind === "loaded"}
+              {@const FuzzJobSummaryView = fuzzJobSummaryLoader.state.component}
               <FuzzJobSummaryView summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
-            {:else if fuzzJobSummaryLoader.failed}
+            {:else if fuzzJobSummaryLoader.state.kind === "failed"}
               {@render lazyViewerError("fuzz summary", fuzzJobSummaryLoader.retry)}
             {:else}
               {@render lazyViewerPlaceholder("Loading fuzz summary…")}
             {/if}
           {/if}
-          {#if selectedJob.finishedAt && report?.attempt === selectedJob.attempt}
-            {#if reportHasContent(report.junit)}
-              {#if testReportLoader.component}
-                {@const TestReportView = testReportLoader.component}
+          {#if showSelectedJobTimingsSection && report}
+            {#if selectedJobJunit !== null}
+              {#if testReportLoader.state.kind === "loaded"}
+                {@const TestReportView = testReportLoader.state.component}
                 {#key `${selectedJob.id}:${report.attempt}`}
-                  <TestReportView report={report.junit} />
+                  <TestReportView report={selectedJobJunit} />
                 {/key}
-              {:else if testReportLoader.failed}
+              {:else if testReportLoader.state.kind === "failed"}
                 {@render lazyViewerError("test report", testReportLoader.retry)}
               {:else}
                 {@render lazyViewerPlaceholder("Loading test report…")}
               {/if}
             {/if}
-            {#if report.suites.length > 0}
-              {#if testTimingsLoader.component}
-                {@const TestTimingsView = testTimingsLoader.component}
+            {#if showSelectedJobTestTimings}
+              {#if testTimingsLoader.state.kind === "loaded"}
+                {@const TestTimingsView = testTimingsLoader.state.component}
                 <TestTimingsView suites={report.suites} />
-              {:else if testTimingsLoader.failed}
+              {:else if testTimingsLoader.state.kind === "failed"}
                 {@render lazyViewerError("test timings", testTimingsLoader.retry)}
               {:else}
                 {@render lazyViewerPlaceholder("Loading test timings…")}
@@ -2477,12 +2530,12 @@
             {/if}
           {/if}
           {#if jobCargoTimings.length > 0}
-            {#if cargoTimingsLoader.component}
-              {@const CargoTimingsView = cargoTimingsLoader.component}
+            {#if cargoTimingsLoader.state.kind === "loaded"}
+              {@const CargoTimingsView = cargoTimingsLoader.state.component}
               {#key `${selectedJob.id}:${selectedJob.attempt}`}
                 <CargoTimingsView timings={jobCargoTimings} />
               {/key}
-            {:else if cargoTimingsLoader.failed}
+            {:else if cargoTimingsLoader.state.kind === "failed"}
               {@render lazyViewerError("cargo timings", cargoTimingsLoader.retry)}
             {:else}
               {@render lazyViewerPlaceholder("Loading cargo timings…")}
@@ -2535,9 +2588,73 @@
     </div>
   {/snippet}
 
+  {#snippet lazyOverlayModal(options: {
+    titleId: string;
+    label: string;
+    noun: string;
+    failed: boolean;
+    onRetry: () => void;
+    onClose: () => void;
+  })}
+    <div
+      role="presentation"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4
+             backdrop-blur-xs"
+      onclick={(event) => {
+        if (event.target === event.currentTarget) {
+          options.onClose();
+        }
+      }}
+    >
+      <div
+        use:focusDialogOnMount
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={options.titleId}
+        tabindex="-1"
+        class="surface-card w-full max-w-md rounded-card border border-border-default p-5
+               shadow-2xl"
+      >
+        <div class="flex items-start justify-between gap-3">
+          <h2 id={options.titleId} class="text-base font-semibold text-fg-primary">
+            {options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
+          </h2>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            aria-label={`Close ${options.label}`}
+            onclick={options.onClose}
+          >
+            <span aria-hidden="true" class="text-base leading-none">×</span>
+          </Button>
+        </div>
+        {#if options.failed}
+          <div class="mt-3">
+            <AlertBanner tone="error">
+              <p>The {options.noun} failed to load. Check your connection and try again.</p>
+            </AlertBanner>
+          </div>
+          <div class="mt-4 flex items-center justify-end gap-2">
+            <Button type="button" size="sm" variant="secondary" onclick={options.onClose}>
+              Close
+            </Button>
+            <Button type="button" size="sm" variant="primary" onclick={options.onRetry}>
+              Retry
+            </Button>
+          </div>
+        {:else}
+          <p role="status" class="mt-3 text-xs text-fg-secondary">
+            Loading {options.label}…
+          </p>
+        {/if}
+      </div>
+    </div>
+  {/snippet}
+
   {#if insightDraft && data.project}
-    {#if createInsightDrawerLoader.component}
-      {@const CreateInsightDrawerView = createInsightDrawerLoader.component}
+    {#if createInsightDrawerLoader.state.kind === "loaded"}
+      {@const CreateInsightDrawerView = createInsightDrawerLoader.state.component}
       <CreateInsightDrawerView
         projectSlug={data.project.slug}
         checkNames={[]}
@@ -2548,40 +2665,23 @@
         initialTitle={insightDraft.title}
         initialAction={insightDraft.action}
         formAction="?/createInsight"
-        onclose={() => (insightDraft = null)}
+        onclose={closeInsightDrawer}
       />
-    {:else if createInsightDrawerLoader.failed}
-      <div class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4">
-        <div class="w-full max-w-md rounded-card border border-border-default bg-surface-card p-4">
-          <AlertBanner tone="error" title="Could not load insight drawer">
-            <p>The drawer failed to load. Check your connection and try again.</p>
-            <div class="mt-3 flex items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="primary"
-                onclick={() => createInsightDrawerLoader.retry()}
-              >
-                Retry
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onclick={() => (insightDraft = null)}
-              >
-                Close
-              </Button>
-            </div>
-          </AlertBanner>
-        </div>
-      </div>
+    {:else}
+      {@render lazyOverlayModal({
+        titleId: "lazy-insight-drawer-title",
+        label: "insight drawer",
+        noun: "drawer",
+        failed: createInsightDrawerLoader.state.kind === "failed",
+        onRetry: createInsightDrawerLoader.retry,
+        onClose: closeInsightDrawer,
+      })}
     {/if}
   {/if}
 
   {#if dispatchProject && dispatchBranch !== null}
-    {#if dispatchRunModalLoader.component}
-      {@const DispatchRunModalView = dispatchRunModalLoader.component}
+    {#if dispatchRunModalLoader.state.kind === "loaded"}
+      {@const DispatchRunModalView = dispatchRunModalLoader.state.component}
       <DispatchRunModalView
         open={dispatchModalOpen}
         project={dispatchProject}
@@ -2599,34 +2699,17 @@
         onSubmitEnd={() => {
           dispatchSubmitting = false;
         }}
-        onClose={() => (dispatchModalOpen = false)}
+        onClose={closeDispatchModal}
       />
-    {:else if dispatchModalOpen && dispatchRunModalLoader.failed}
-      <div class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4">
-        <div class="w-full max-w-md rounded-card border border-border-default bg-surface-card p-4">
-          <AlertBanner tone="error" title="Could not load dispatch modal">
-            <p>The dispatch modal failed to load. Check your connection and try again.</p>
-            <div class="mt-3 flex items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="primary"
-                onclick={() => dispatchRunModalLoader.retry()}
-              >
-                Retry
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onclick={() => (dispatchModalOpen = false)}
-              >
-                Close
-              </Button>
-            </div>
-          </AlertBanner>
-        </div>
-      </div>
+    {:else if dispatchModalOpen}
+      {@render lazyOverlayModal({
+        titleId: "lazy-dispatch-modal-title",
+        label: "dispatch modal",
+        noun: "dispatch modal",
+        failed: dispatchRunModalLoader.state.kind === "failed",
+        onRetry: dispatchRunModalLoader.retry,
+        onClose: closeDispatchModal,
+      })}
     {/if}
   {/if}
 </div>

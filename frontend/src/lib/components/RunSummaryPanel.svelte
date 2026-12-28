@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { AlertBanner, Button, SectionHeading, SurfaceCard } from "$lib/components/ui";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
-  import { ssrOptionalViewers } from "$lib/runs-ssr-viewers";
+  import { ssrOptionalViewers, type MarkdownSummaryComponent } from "$lib/runs-ssr-viewers";
   import { ANNOTATION_STYLES_BY_PRIORITY, type AnnotationStyle, type JobView } from "$lib/runs";
 
   type StyleFilter = "all" | AnnotationStyle;
@@ -12,6 +13,7 @@
     items: readonly RunSummaryItem[];
     selectedJobId: string | null;
     onSelectJob: (job: JobView) => void;
+    initialMarkdownSummary?: MarkdownSummaryComponent | null;
   }
 
   const STYLE_FILTER_LABELS: Record<StyleFilter, string> = {
@@ -22,44 +24,45 @@
     info: "Info",
   };
 
-  let { runId, items, selectedJobId, onSelectJob }: Props = $props();
+  let { runId, items, selectedJobId, onSelectJob, initialMarkdownSummary }: Props = $props();
 
   let collapsed = $state(false);
   let activeStyleFilter = $state<StyleFilter>("all");
   let collapsedCardIds = $state.raw<ReadonlySet<string>>(new Set());
   let bodyElement = $state<HTMLDivElement | null>(null);
-  type MarkdownSummaryComponent = typeof import("$lib/components/MarkdownSummary.svelte").default;
-  let markdownSummaryComponent = $state.raw<MarkdownSummaryComponent | null>(
-    ssrOptionalViewers.markdownSummary,
+  const resolvedInitialMarkdownSummary = untrack(() =>
+    initialMarkdownSummary !== undefined
+      ? initialMarkdownSummary
+      : ssrOptionalViewers.markdownSummary,
   );
-  let markdownSummaryFailed = $state(false);
-  let markdownSummaryInFlight: Promise<void> | null = null;
+  let markdownSummaryState = $state.raw<LazyComponentState<MarkdownSummaryComponent>>(
+    resolvedInitialMarkdownSummary !== null
+      ? { kind: "loaded", component: resolvedInitialMarkdownSummary }
+      : { kind: "idle" },
+  );
+  const markdownSummaryLoader = createLazyComponentController<MarkdownSummaryComponent>({
+    label: "run summary markdown",
+    load: () => import("$lib/components/MarkdownSummary.svelte"),
+    initial: resolvedInitialMarkdownSummary,
+    onStateChange: (next) => {
+      markdownSummaryState = next;
+    },
+  });
 
-  function loadMarkdownSummary(): void {
-    if (markdownSummaryComponent !== null || markdownSummaryInFlight !== null) {
-      return;
-    }
-    markdownSummaryFailed = false;
-    markdownSummaryInFlight = import("$lib/components/MarkdownSummary.svelte")
-      .then((mod) => {
-        markdownSummaryComponent = mod.default;
-        markdownSummaryFailed = false;
-      })
-      .catch(() => {
-        markdownSummaryFailed = true;
-      })
-      .finally(() => {
-        markdownSummaryInFlight = null;
-      });
-  }
+  onDestroy(() => {
+    markdownSummaryLoader.dispose();
+  });
 
   $effect(() => {
+    if (initialMarkdownSummary !== undefined && initialMarkdownSummary !== null) {
+      markdownSummaryLoader.seed(initialMarkdownSummary);
+    }
+  });
+
+  $effect(() => {
+    void runId;
     if (items.length > 0) {
-      untrack(() => {
-        if (!markdownSummaryFailed) {
-          loadMarkdownSummary();
-        }
-      });
+      markdownSummaryLoader.ensure();
     }
   });
 
@@ -69,6 +72,7 @@
       collapsed = false;
       activeStyleFilter = "all";
       collapsedCardIds = new Set();
+      markdownSummaryLoader.resetFailed();
       scrollBodyToTop();
     };
   });
@@ -253,13 +257,18 @@
     </div>
     {#if !isCardCollapsed}
       <div id={cardBodyId} class="px-4 py-3.5">
-        {#if markdownSummaryComponent}
-          {@const MarkdownSummaryView = markdownSummaryComponent}
+        {#if markdownSummaryState.kind === "loaded"}
+          {@const MarkdownSummaryView = markdownSummaryState.component}
           <MarkdownSummaryView content={item.markdown} embedded={true} tableCaption={item.title} />
-        {:else if markdownSummaryFailed}
+        {:else if markdownSummaryState.kind === "failed"}
           <AlertBanner tone="error" title="Could not load summary">
             {#snippet action()}
-              <Button type="button" size="sm" variant="secondary" onclick={loadMarkdownSummary}>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onclick={markdownSummaryLoader.retry}
+              >
                 Retry
               </Button>
             {/snippet}
