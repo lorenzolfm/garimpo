@@ -1,7 +1,6 @@
-import { parseInboxQuery } from "$lib/inbox";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { parseId } from "$lib/server/ci";
-import { listInbox } from "$lib/server/inbox";
+import { listSourceChecks } from "$lib/server/inbox";
 import { loopsProblem } from "$lib/server/loops";
 import {
   decideChange,
@@ -27,9 +26,8 @@ async function part<T>(
   }
 }
 
-async function listChecks(token: string) {
-  const everything = parseInboxQuery(new URLSearchParams());
-  return (await listInbox(token, everything, "goal")).checks;
+function listChecks(token: string) {
+  return listSourceChecks(token);
 }
 
 export const load: PageServerLoad = async ({ locals }) => {

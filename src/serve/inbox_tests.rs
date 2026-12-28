@@ -511,3 +511,46 @@ async fn the_inbox_names_the_source_whose_sweep_fails_until_it_works_again() {
     assert_ne!(again.checked_at, worked.checked_at);
     bench.analyses.signals.closer.close();
 }
+
+#[tokio::test]
+async fn list_source_checks_requires_auth_and_reads_only_source_checks() {
+    let bench = Box::pin(Bench::start()).await;
+    let anonymous =
+        bench.loops.clone().list_source_checks(crate::proto::ListSourceChecksRequest {}).await;
+    assert_eq!(anonymous.unwrap_err().code(), tonic::Code::Unauthenticated);
+
+    let list_checks = async || {
+        let request = bench.analyses.with_session(crate::proto::ListSourceChecksRequest {});
+        bench.loops.clone().list_source_checks(request).await.unwrap().into_inner().checks
+    };
+    assert_eq!(list_checks().await, []);
+
+    let sentinel = database::types::inbox::CheckSource::Sentinel;
+    let worked = features::checks::worked(bench.pool(), features::checks::Success::Insights);
+    database::within(database::Budget::of(1), worked).await;
+    let failing = features::checks::failed(bench.pool(), sentinel, "Grafana timed out");
+    database::within(database::Budget::of(1), failing).await;
+
+    for table in ["sentinel_findings", "insights", "suggestions"] {
+        let sql = format!("ALTER TABLE {table} RENAME TO {table}_gone");
+        bench.client().batch_execute(&sql).await.unwrap();
+    }
+
+    let checks = list_checks().await;
+    assert_eq!(checks.len(), 2);
+    let insights = checks
+        .iter()
+        .find(|check| check.source() == crate::proto::InboxCheckSource::Insights)
+        .expect("insights check is returned");
+    assert!(insights.checked_at.is_some());
+    assert_eq!(insights.failure, None);
+
+    let sentinel_check = checks
+        .iter()
+        .find(|check| check.source() == crate::proto::InboxCheckSource::Sentinel)
+        .expect("sentinel check is returned");
+    let failure = sentinel_check.failure.as_ref().expect("sentinel failure is returned");
+    assert_eq!(failure.error, "Grafana timed out");
+    assert!(failure.since.is_some());
+    bench.analyses.signals.closer.close();
+}

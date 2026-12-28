@@ -1001,6 +1001,7 @@ fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_jso
 #[tonic::async_trait]
 impl crate::grpc::whole::public::LoopsService for Loops {
     const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(6);
+    const LIST_SOURCE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const COUNT_ACT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const GET_INBOX_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(6);
     const SET_INBOX_GRADE_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -1041,6 +1042,19 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::grpc::inbox::proto_inbox(inbox)))
+    }
+
+    async fn list_source_checks(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListSourceChecksRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListSourceChecksResponse>, tonic::Status> {
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
+        let checks = features::checks::list(&self.state.database)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListSourceChecksResponse {
+            checks: checks.into_iter().map(crate::grpc::inbox::proto_check).collect(),
+        }))
     }
 
     async fn count_act_now(
@@ -1402,11 +1416,19 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         let features::loops::LoopOutcome::Found(found) = outcome else {
             return Err(loop_not_found());
         };
+        let template = found
+            .summary
+            .found
+            .template
+            .as_deref()
+            .and_then(features::loops::templates::find)
+            .map(proto_template);
         Ok(tonic::Response::new(crate::proto::GetLoopResponse {
             project_slug: found.project.slug.as_str().to_owned(),
             r#loop: Some(proto_loop(&found.summary)),
             runs: found.runs.iter().map(|run| proto_run(run, &found.rejections)).collect(),
             suggestions: found.suggestions.iter().map(proto_suggestion).collect(),
+            template,
         }))
     }
 

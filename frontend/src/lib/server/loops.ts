@@ -330,6 +330,7 @@ export async function getLoop(token: string, loopPublicId: string) {
     loop: loopView(present(response.loop, "loop")),
     runs: response.runs.map(runView),
     suggestions: response.suggestions.map(suggestionView),
+    template: response.template ? templateView(response.template) : null,
   };
 }
 

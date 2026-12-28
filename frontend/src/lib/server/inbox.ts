@@ -319,6 +319,17 @@ export async function listInbox(
   };
 }
 
+export async function listSourceChecks(token: string): Promise<SourceCheckView[]> {
+  const client = loops();
+  const response = await unary(
+    client,
+    client.listSourceChecks,
+    {},
+    { metadata: authMetadata(token) },
+  );
+  return response.checks.map(sourceCheckView);
+}
+
 export async function getInboxSummary(
   token: string,
   options?: { timeoutMs?: number },

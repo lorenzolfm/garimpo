@@ -150,6 +150,10 @@ fn bounded(error: &str) -> database::types::NonEmptyText {
         .unwrap_or_else(|| unreachable!("the fallback has text"))
 }
 
+pub async fn list(pool: &database::Pool) -> Result<Vec<SourceCheck>, database::Error> {
+    pool.read(async |connection| database::queries::source_checks::list(connection).await).await
+}
+
 pub async fn worked(pool: &database::Pool, success: Success) {
     let source = success.source();
     let recorded = pool

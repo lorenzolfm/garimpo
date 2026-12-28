@@ -82,7 +82,7 @@ before(async () => {
   register(admin.AdminService, () => ({ publicId: "admin", totpEnabled: true }));
   register(
     loops.LoopsService,
-    noted((method) => (method === "ListInbox" ? { checks } : {})),
+    noted((method) => (method === "ListInbox" || method === "ListSourceChecks" ? { checks } : {})),
   );
   register(sentinel.SentinelService, noted(answerSentinel), false);
   register(
@@ -288,6 +288,8 @@ describe("checks page", () => {
     const body = await read();
     assert.match(body, /Failing.*Last worked .*It started to fail .*Prometheus is down/);
     assert.match(body, /CI insights<\/span>.*Never worked yet/);
+    assert.ok(calls.includes("ListSourceChecks"));
+    assert.ok(!calls.includes("ListInbox"));
   });
 
   it("still shows the rest when one part doesn't load", async () => {
@@ -296,10 +298,11 @@ describe("checks page", () => {
     assert.match(body, /Sentinel is temporarily unavailable/);
     assert.match(body, /Last worked/);
     assert.match(body, /Change threshold of api-errors/);
-    refusals = { ListInbox: { code: status.INTERNAL, message: "broken" } };
+    refusals = { ListSourceChecks: { code: status.INTERNAL, message: "broken" } };
     body = await read();
     assert.match(body, /2 of 5/);
     assert.doesNotMatch(body, /Last worked|Never worked/);
+    assert.ok(!calls.includes("ListInbox"));
   });
 
   it("links back to the inbox", async () => {
