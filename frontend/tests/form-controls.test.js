@@ -20,6 +20,8 @@ let TextareaInput;
 let SelectInput;
 /** @type {import("svelte").Component<any>} */
 let SecondFactorFields;
+/** @type {typeof import("../src/lib/components/second-factor-fields")} */
+let secondFactorFieldsLib;
 /** @type {import("svelte").Component<any>} */
 let loginPage;
 /** @type {import("svelte").Component<any>} */
@@ -47,6 +49,9 @@ before(async () => {
   SelectInput = (await vite.ssrLoadModule("/src/lib/components/ui/SelectInput.svelte")).default;
   SecondFactorFields = (await vite.ssrLoadModule("/src/lib/components/SecondFactorFields.svelte"))
     .default;
+  secondFactorFieldsLib = /** @type {typeof secondFactorFieldsLib} */ (
+    await vite.ssrLoadModule("/src/lib/components/second-factor-fields.ts")
+  );
   loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
@@ -541,5 +546,149 @@ describe("accessible form controls", () => {
           "6-Digit TOTP Code(?:<!--[^>]*-->)*</label>",
       ),
     );
+
+    const allowNoneDefault = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-default-kind",
+        codeId: "sf-default-code",
+        allowNone: true,
+        noneOptionLabel: "No second factor",
+      },
+    });
+    assert.match(allowNoneDefault.body, /<option value="none"[^>]*>No second factor<\/option>/);
+    assert.doesNotMatch(allowNoneDefault.body, /id="sf-default-code"/);
+
+    const controlledCode = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-controlled-kind",
+        codeId: "sf-controlled-code",
+        kind: "totp",
+        code: "654321",
+      },
+    });
+    assert.match(findControl(controlledCode.body, "input", "sf-controlled-code"), /value="654321"/);
+  });
+
+  it("rejects illegal SecondFactorFields prop combinations and parses kinds safely", () => {
+    assert.equal(secondFactorFieldsLib.parseSecondFactorKind("totp", false), "totp");
+    assert.equal(secondFactorFieldsLib.parseSecondFactorKind("recovery", false), "recovery");
+    assert.equal(secondFactorFieldsLib.parseSecondFactorKind("none", true), "none");
+    assert.throws(
+      () => secondFactorFieldsLib.parseSecondFactorKind("none", false),
+      /kind "none" is not allowed when allowNone is false/,
+    );
+    assert.throws(
+      () => secondFactorFieldsLib.parseSecondFactorKind("sms", true),
+      /unknown kind: sms/,
+    );
+
+    const invalidCases = [
+      {
+        label: "kind none without allowNone",
+        props: { kindId: "sf-kind", codeId: "sf-code", allowNone: false, kind: "none" },
+        pattern: /kind "none" is not allowed when allowNone is false/,
+      },
+      {
+        label: "unknown kind",
+        props: { kindId: "sf-kind", codeId: "sf-code", kind: "sms" },
+        pattern: /unknown kind: sms/,
+      },
+      {
+        label: "null kind",
+        props: { kindId: "sf-kind", codeId: "sf-code", kind: null },
+        pattern: /kind must be a string/,
+      },
+      {
+        label: "noneOptionLabel without allowNone",
+        props: { kindId: "sf-kind", codeId: "sf-code", noneOptionLabel: "None" },
+        pattern: /noneOptionLabel is only allowed when allowNone is true/,
+      },
+      {
+        label: "hiddenFallback without form field names",
+        props: {
+          enabled: false,
+          hiddenFallback: true,
+          kindId: "sf-kind",
+          codeId: "sf-code",
+        },
+        pattern: /hiddenFallback requires kindName and codeName/,
+      },
+      {
+        label: "kindName without codeName",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          kindName: "secondFactorKind",
+        },
+        pattern: /kindName and codeName must both be provided or both omitted/,
+      },
+      {
+        label: "codeName without kindName",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          codeName: "secondFactorCode",
+        },
+        pattern: /kindName and codeName must both be provided or both omitted/,
+      },
+      {
+        label: "duplicate kindName and codeName",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          kindName: "secondFactor",
+          codeName: "secondFactor",
+        },
+        pattern: /kindName and codeName must be distinct/,
+      },
+      {
+        label: "duplicate kindId and codeId",
+        props: { kindId: "same-id", codeId: "same-id" },
+        pattern: /kindId and codeId must be distinct/,
+      },
+      {
+        label: "whitespace kindId while disabled",
+        props: { enabled: false, kindId: "bad id", codeId: "sf-code" },
+        pattern: /kindId must not contain whitespace/,
+      },
+      {
+        label: "invalid layout while disabled",
+        props: { enabled: false, kindId: "sf-kind", codeId: "sf-code", layout: "horizontal" },
+        pattern: /unexpected SecondFactorLayout: horizontal/,
+      },
+      {
+        label: "invalid size while disabled",
+        props: { enabled: false, kindId: "sf-kind", codeId: "sf-code", size: "lg" },
+        pattern: /unknown FormControlSize lg/,
+      },
+      {
+        label: "null size",
+        props: { kindId: "sf-kind", codeId: "sf-code", size: null },
+        pattern: /unknown FormControlSize null/,
+      },
+      {
+        label: "blank kindLabel",
+        props: { kindId: "sf-kind", codeId: "sf-code", kindLabel: "   " },
+        pattern: /kindLabel must be non-empty/,
+      },
+      {
+        label: "blank noneOptionLabel when allowNone",
+        props: {
+          kindId: "sf-kind",
+          codeId: "sf-code",
+          allowNone: true,
+          noneOptionLabel: "   ",
+        },
+        pattern: /noneOptionLabel must be non-empty/,
+      },
+    ];
+
+    for (const entry of invalidCases) {
+      assert.throws(
+        () => render(SecondFactorFields, { props: entry.props }).body,
+        entry.pattern,
+        `SecondFactorFields must reject ${entry.label}`,
+      );
+    }
   });
 });

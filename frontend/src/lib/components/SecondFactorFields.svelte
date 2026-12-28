@@ -1,130 +1,184 @@
-<script lang="ts" generics="Kind extends 'none' | 'totp' | 'recovery' = 'totp' | 'recovery'">
+<script lang="ts">
   import { FormField, HiddenInput, SelectInput, TextInput } from "$lib/components/ui";
+  import type { FormControlSize } from "$lib/components/ui/form-control";
+  import {
+    parseSecondFactorKind,
+    resolveSecondFactorFieldsState,
+    type OptionalSecondFactorKind,
+    type RequiredSecondFactorKind,
+    type SecondFactorCodeFieldState,
+    type SecondFactorLayout,
+  } from "./second-factor-fields";
 
-  type SecondFactorLayout = "stacked" | "grid" | "inline";
-
-  interface Props {
-    kind?: Kind;
+  type BaseProps = {
     code?: string;
     enabled?: boolean;
-    hiddenFallback?: boolean;
-    allowNone?: boolean;
-    size?: "md" | "sm";
+    size?: FormControlSize;
     disabled?: boolean;
     layout?: SecondFactorLayout;
     kindId: string;
     codeId: string;
-    kindName?: string;
-    codeName?: string;
     kindLabel?: string;
-    noneOptionLabel?: string;
     totpOptionLabel?: string;
     recoveryOptionLabel?: string;
     totpLabel?: string;
     recoveryLabel?: string;
     totpPlaceholder?: string;
     recoveryPlaceholder?: string;
-    onKindChange?: (nextKind: Kind) => void;
-  }
+  };
 
-  let {
-    kind = $bindable("totp" as Kind),
-    code = $bindable(),
-    enabled = true,
-    hiddenFallback = false,
-    allowNone = false,
-    size = "md",
-    disabled = false,
-    layout = "stacked",
-    kindId,
-    codeId,
-    kindName,
-    codeName,
-    kindLabel = "Second Factor",
-    noneOptionLabel = "None",
-    totpOptionLabel = "Authenticator code (TOTP)",
-    recoveryOptionLabel = "One-time recovery code",
-    totpLabel = "6-digit TOTP code",
-    recoveryLabel = "Recovery code",
-    totpPlaceholder = "123456",
-    recoveryPlaceholder = "XXXX-XXXX-XXXX-XXXX",
-    onKindChange,
-  }: Props = $props();
+  type FormNamingProps =
+    | {
+        kindName: string;
+        codeName: string;
+        hiddenFallback?: boolean;
+      }
+    | {
+        kindName?: undefined;
+        codeName?: undefined;
+        hiddenFallback?: false;
+      };
 
-  const isTotp = $derived(kind === "totp");
-  const showCode = $derived(!allowNone || kind !== "none");
-  const codeLabel = $derived(isTotp ? totpLabel : recoveryLabel);
-  const codeAutocomplete = $derived<"one-time-code" | "off">(isTotp ? "one-time-code" : "off");
-  const codeInputMode = $derived<"numeric" | "text">(isTotp ? "numeric" : "text");
-  const codePlaceholder = $derived(isTotp ? totpPlaceholder : recoveryPlaceholder);
-  const containerClass = $derived(
-    layout === "stacked"
-      ? "space-y-2 border-t border-border-subtle pt-4"
-      : size === "sm"
-        ? "grid gap-3 sm:grid-cols-2"
-        : "grid gap-4 sm:grid-cols-2",
+  type RequiredKindProps = {
+    allowNone?: false;
+    kind?: RequiredSecondFactorKind;
+    noneOptionLabel?: never;
+    onKindChange?: (nextKind: RequiredSecondFactorKind) => void;
+  };
+
+  type OptionalKindProps = {
+    allowNone: true;
+    kind?: OptionalSecondFactorKind;
+    noneOptionLabel?: string;
+    onKindChange?: (nextKind: OptionalSecondFactorKind) => void;
+  };
+
+  type Props =
+    | (BaseProps & FormNamingProps & RequiredKindProps)
+    | (BaseProps & FormNamingProps & OptionalKindProps);
+
+  let { kind = $bindable(), code = $bindable(), ...rest }: Props = $props();
+
+  const resolved = $derived(
+    resolveSecondFactorFieldsState({
+      kind,
+      code,
+      enabled: rest.enabled,
+      hiddenFallback: rest.hiddenFallback,
+      allowNone: rest.allowNone,
+      size: rest.size,
+      disabled: rest.disabled,
+      layout: rest.layout,
+      kindId: rest.kindId,
+      codeId: rest.codeId,
+      kindName: rest.kindName,
+      codeName: rest.codeName,
+      kindLabel: rest.kindLabel,
+      noneOptionLabel: rest.noneOptionLabel,
+      totpOptionLabel: rest.totpOptionLabel,
+      recoveryOptionLabel: rest.recoveryOptionLabel,
+      totpLabel: rest.totpLabel,
+      recoveryLabel: rest.recoveryLabel,
+      totpPlaceholder: rest.totpPlaceholder,
+      recoveryPlaceholder: rest.recoveryPlaceholder,
+      onKindChange: rest.onKindChange,
+    }),
   );
+
+  function handleKindSelect(rawValue: string) {
+    if (rest.allowNone === true) {
+      const nextKind = parseSecondFactorKind(rawValue, true);
+      kind = nextKind;
+      if (nextKind === "none" && code !== undefined) {
+        code = "";
+      }
+      rest.onKindChange?.(nextKind);
+      return;
+    }
+    const nextKind = parseSecondFactorKind(rawValue, false);
+    kind = nextKind;
+    rest.onKindChange?.(nextKind);
+  }
 </script>
 
-{#snippet kindSelect(inlineLabel?: string)}
+{#snippet kindSelect(state: Extract<typeof resolved, { mode: "visible" }>, inlineLabel?: string)}
   <SelectInput
-    id={kindId}
-    name={kindName}
+    id={state.kindId}
+    name={state.kindName}
     label={inlineLabel}
-    {size}
-    {disabled}
-    bind:value={kind}
-    onchange={onKindChange ? (event) => onKindChange(event.currentTarget.value as Kind) : undefined}
+    size={state.size}
+    disabled={state.disabled}
+    bind:value={() => state.kind, handleKindSelect}
   >
-    {#if allowNone}
-      <option value="none">{noneOptionLabel}</option>
+    {#if state.noneOptionLabel !== null}
+      <option value="none">{state.noneOptionLabel}</option>
     {/if}
-    <option value="totp">{totpOptionLabel}</option>
-    <option value="recovery">{recoveryOptionLabel}</option>
+    <option value="totp">{state.totpOptionLabel}</option>
+    <option value="recovery">{state.recoveryOptionLabel}</option>
   </SelectInput>
 {/snippet}
 
-{#snippet codeInput(inlineLabel?: string)}
-  <TextInput
-    id={codeId}
-    name={codeName}
-    label={inlineLabel}
-    type="text"
-    required
-    {size}
-    mono
-    {disabled}
-    autocomplete={codeAutocomplete}
-    inputmode={codeInputMode}
-    placeholder={codePlaceholder}
-    bind:value={code}
-  />
+{#snippet codeInput(
+  state: Extract<typeof resolved, { mode: "visible" }>,
+  codeField: SecondFactorCodeFieldState,
+  inlineLabel?: string,
+)}
+  {#if code !== undefined}
+    <TextInput
+      id={state.codeId}
+      name={state.codeName}
+      label={inlineLabel}
+      type="text"
+      required
+      size={state.size}
+      mono
+      disabled={state.disabled}
+      autocomplete={codeField.autocomplete}
+      inputmode={codeField.inputmode}
+      placeholder={codeField.placeholder}
+      bind:value={code}
+    />
+  {:else}
+    <TextInput
+      id={state.codeId}
+      name={state.codeName}
+      label={inlineLabel}
+      type="text"
+      required
+      size={state.size}
+      mono
+      disabled={state.disabled}
+      autocomplete={codeField.autocomplete}
+      inputmode={codeField.inputmode}
+      placeholder={codeField.placeholder}
+    />
+  {/if}
 {/snippet}
 
-{#if enabled}
-  {#if layout === "inline"}
-    {@render kindSelect(kindLabel)}
-    {#if showCode}
-      {@render codeInput(codeLabel)}
+{#if resolved.mode === "visible"}
+  {#if resolved.layoutState.layout === "inline"}
+    {@render kindSelect(resolved, resolved.kindLabel)}
+    {#if resolved.codeField !== null}
+      {@render codeInput(resolved, resolved.codeField, resolved.codeField.label)}
     {/if}
   {:else}
-    <div class={containerClass}>
-      <FormField for={kindId} label={kindLabel} density={size}>
-        {@render kindSelect()}
+    <div class={resolved.layoutState.containerClass}>
+      <FormField for={resolved.kindId} label={resolved.kindLabel} density={resolved.size}>
+        {@render kindSelect(resolved)}
       </FormField>
 
-      {#if showCode}
+      {#if resolved.codeField !== null}
         <FormField
-          for={codeId}
-          label={codeLabel}
-          density={size}
-          class={layout === "stacked" ? "pt-1" : ""}
+          for={resolved.codeId}
+          label={resolved.codeField.label}
+          density={resolved.size}
+          class={resolved.layoutState.codeFieldClass}
         >
-          {@render codeInput()}
+          {@render codeInput(resolved, resolved.codeField)}
         </FormField>
       {/if}
     </div>
   {/if}
-{:else if hiddenFallback}
-  <HiddenInput name={kindName ?? "secondFactorKind"} value="none" />
+{:else if resolved.mode === "hidden_fallback"}
+  <HiddenInput name={resolved.kindName} value="none" />
 {/if}
