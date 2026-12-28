@@ -19,6 +19,7 @@
     type MorningBriefing,
   } from "$lib/morning-briefing";
   import MorningBriefingCards from "./MorningBriefingCards.svelte";
+  import { startVisibilityPoll } from "$lib/visibility-poll";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 10_000;
@@ -123,10 +124,10 @@
     if (paused || overview.kind !== "connected") {
       return;
     }
-    const timer = setInterval(() => {
-      void refreshBriefing();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    return startVisibilityPoll({
+      intervalMs: REFRESH_MS,
+      tick: refreshBriefing,
+    });
   });
 
   async function retry() {
