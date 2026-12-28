@@ -26,6 +26,13 @@ struct Input<'bytes> {
 }
 
 pub fn run(data: &[u8]) {
+    run_with_signer(data, crate::webauthn_response::Algorithm::sign);
+}
+
+fn run_with_signer(
+    data: &[u8],
+    mut sign: impl FnMut(crate::webauthn_response::Algorithm, &[u8], &[u8]) -> Vec<u8>,
+) {
     let Ok(input) = <Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
         arbitrary::Unstructured::new(data),
     ) else {
@@ -69,17 +76,18 @@ pub fn run(data: &[u8]) {
             crate::webauthn_response::Encoded { bytes: bytes.to_vec(), valid: false }
         },
     };
-    let signed = input.algorithm.sign(&authenticator.bytes, &client_data.bytes);
     let signature = match input.signature {
-        Signature::Signed => signed.clone(),
+        Signature::Signed => {
+            std::borrow::Cow::Owned(sign(input.algorithm, &authenticator.bytes, &client_data.bytes))
+        },
         Signature::Flipped { index, mask } => {
-            let mut flipped = signed.clone();
+            let mut flipped = sign(input.algorithm, &authenticator.bytes, &client_data.bytes);
             assert_ne!(flipped, [0_u8; 0]);
             let length = flipped.len();
             flipped[index % length] ^= mask.get();
-            flipped
+            std::borrow::Cow::Owned(flipped)
         },
-        Signature::Raw(bytes) => bytes.to_vec(),
+        Signature::Raw(bytes) => std::borrow::Cow::Borrowed(bytes),
     };
     let stored_counter = webauthn::Counter::from(input.stored_counter);
     let assertion = webauthn::Assertion {
@@ -126,7 +134,10 @@ pub fn run(data: &[u8]) {
         },
     };
     assert_eq!(Some(signed_in), expected);
-    assert_eq!(signature, signed, "only the key's own signature signs in");
+    if !matches!(input.signature, Signature::Signed) {
+        let signed = sign(input.algorithm, &authenticator.bytes, &client_data.bytes);
+        assert_eq!(signature.as_ref(), signed.as_slice(), "only the key's own signature signs in");
+    }
     assert!(crate::webauthn_response::signs_client_data(
         &client_data.bytes,
         webauthn::testing::GET,
@@ -139,4 +150,127 @@ pub fn run(data: &[u8]) {
         0
     );
     assert!(input.user_handle.is_none_or(|given| given == stored_user_handle));
+}
+
+#[cfg(test)]
+mod tests {
+    const CHALLENGE: [u8; webauthn::CHALLENGE_BYTES] = [0x11; webauthn::CHALLENGE_BYTES];
+    const STORED_COUNTER: u32 = 7;
+    const STORED_USER_HANDLE: [u8; super::USER_HANDLE_BYTES] = [0x22; super::USER_HANDLE_BYTES];
+
+    fn parse(data: &[u8]) -> super::Input<'_> {
+        <super::Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
+            arbitrary::Unstructured::new(data),
+        )
+        .unwrap()
+    }
+
+    fn valid_prefix(algorithm_byte: u8) -> Vec<u8> {
+        let mut data = Vec::with_capacity(64);
+        data.extend_from_slice(&CHALLENGE);
+        data.push(algorithm_byte);
+        data.extend_from_slice(&STORED_COUNTER.to_le_bytes());
+        data.extend_from_slice(&STORED_USER_HANDLE);
+        data.push(0);
+        data.push(0);
+        data.push(0);
+        data
+    }
+
+    fn signed_input(algorithm_byte: u8) -> Vec<u8> {
+        let mut data = valid_prefix(algorithm_byte);
+        data.extend_from_slice(&0_u32.to_le_bytes());
+        data
+    }
+
+    fn flipped_input(algorithm_byte: u8) -> Vec<u8> {
+        let mut data = valid_prefix(algorithm_byte);
+        data.extend_from_slice(&(u32::MAX / 3 + 1).to_le_bytes());
+        data.extend_from_slice(&0_usize.to_le_bytes());
+        data.push(1);
+        data
+    }
+
+    fn raw_input(algorithm_byte: u8, signature: &[u8]) -> Vec<u8> {
+        let mut data = valid_prefix(algorithm_byte);
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        data.extend_from_slice(signature);
+        data
+    }
+
+    fn valid_signature_for(algorithm: crate::webauthn_response::Algorithm) -> Vec<u8> {
+        let challenge = webauthn::Challenge::from_bytes(&CHALLENGE).unwrap();
+        let client_data = webauthn::testing::client_data_json(
+            webauthn::testing::GET,
+            &challenge,
+            crate::webauthn_response::ORIGIN,
+        );
+        let authenticator_data = webauthn::testing::authenticator_data(
+            crate::webauthn_response::RELYING_PARTY_ID,
+            webauthn::testing::SIGNED_IN,
+            STORED_COUNTER.wrapping_add(1),
+            None,
+        );
+        algorithm.sign(&authenticator_data, &client_data)
+    }
+
+    #[test]
+    fn signed_flipped_and_raw_variants_pass_assertions() {
+        for algorithm_byte in [0_u8, 1_u8] {
+            let signed = signed_input(algorithm_byte);
+            let parsed_signed = parse(&signed);
+            assert!(matches!(parsed_signed.signature, super::Signature::Signed));
+            assert!(parsed_signed.user_handle.is_none());
+            assert!(parsed_signed.client_data.is_none());
+            assert!(parsed_signed.authenticator_data.is_none());
+            let mut sign_calls = 0_usize;
+            super::run_with_signer(&signed, |algorithm, auth, client| {
+                sign_calls += 1;
+                algorithm.sign(auth, client)
+            });
+            assert_eq!(sign_calls, 1);
+            super::run(&signed);
+
+            let flipped = flipped_input(algorithm_byte);
+            assert!(matches!(parse(&flipped).signature, super::Signature::Flipped { .. }));
+            let mut flipped_sign_calls = 0_usize;
+            super::run_with_signer(&flipped, |algorithm, auth, client| {
+                flipped_sign_calls += 1;
+                algorithm.sign(auth, client)
+            });
+            assert_eq!(flipped_sign_calls, 1);
+            super::run(&flipped);
+
+            let expected_signature = valid_signature_for(parsed_signed.algorithm);
+            let raw_valid = raw_input(algorithm_byte, &expected_signature);
+            assert!(matches!(
+                parse(&raw_valid).signature,
+                super::Signature::Raw(bytes) if bytes == expected_signature.as_slice()
+            ));
+            let mut raw_valid_sign_calls = 0_usize;
+            super::run_with_signer(&raw_valid, |algorithm, auth, client| {
+                raw_valid_sign_calls += 1;
+                algorithm.sign(auth, client)
+            });
+            assert_eq!(raw_valid_sign_calls, 1);
+            super::run(&raw_valid);
+        }
+    }
+
+    #[test]
+    fn raw_rejected_inputs_bypass_signing() {
+        for algorithm_byte in [0_u8, 1_u8] {
+            for raw_bytes in [b"".as_slice(), b"not a valid signature".as_slice()] {
+                let raw_invalid = raw_input(algorithm_byte, raw_bytes);
+                assert!(matches!(
+                    parse(&raw_invalid).signature,
+                    super::Signature::Raw(bytes) if bytes == raw_bytes
+                ));
+                super::run_with_signer(&raw_invalid, |_, _, _| {
+                    panic!("Signature::Raw rejection must not call Algorithm::sign");
+                });
+                super::run(&raw_invalid);
+            }
+        }
+    }
 }
