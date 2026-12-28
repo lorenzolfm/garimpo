@@ -2,7 +2,7 @@ import type { ActionResult } from "$app/forms";
 import type { StatusTone } from "$lib/components/ui";
 import type { FailureCauseName } from "$lib/failures";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
-import { assertInvariant } from "$lib/invariant";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { jobStateLabel } from "$lib/labels";
 
 export type RunPriority = "high" | "normal" | "low";
@@ -326,27 +326,105 @@ export function jobStatusBadge(
   return { tone: stateTone(job.state), label: jobStateLabel(job.state) };
 }
 
-export type NetworkFailureSummary = {
-  readonly total: number;
-  readonly networkOnly: number;
-  readonly allNetworkOnly: boolean;
-};
+export const RUN_JOBS_MAX = 512;
+
+assertInvariant(Number.isInteger(RUN_JOBS_MAX), "RUN_JOBS_MAX must be an integer");
+assertInvariant(RUN_JOBS_MAX > 0, "RUN_JOBS_MAX must be positive");
+
+const FAILING_JOB_STATES = new Set(["failed", "crashed", "timed_out", "worker_lost", "incomplete"]);
+
+export function isFailingJobState(state: string): boolean {
+  return FAILING_JOB_STATES.has(state);
+}
+
+export type NetworkFailureSummary =
+  | { readonly kind: "none" }
+  | {
+      readonly kind: "partial";
+      readonly networkOnlyCount: number;
+      readonly failingCount: number;
+    }
+  | {
+      readonly kind: "all";
+      readonly networkOnlyCount: number;
+    };
+
+export function isNetworkOnlyFailure(
+  job: Pick<JobView, "state" | "networkFailure" | "lostLeaseTerminal">,
+): boolean {
+  assertInvariant(typeof job.state === "string", "job state must be a string");
+  assertInvariant(job.state.trim().length > 0, "job state must be non-empty");
+  return (
+    isFailingJobState(job.state) && job.networkFailure === true && job.lostLeaseTerminal !== true
+  );
+}
 
 export function summarizeNetworkFailures(
-  failingJobs: readonly Pick<JobView, "networkFailure">[],
+  failingJobs: readonly Pick<JobView, "state" | "networkFailure" | "lostLeaseTerminal">[],
 ): NetworkFailureSummary {
-  const total = failingJobs.length;
-  let networkOnly = 0;
+  assertInvariant(
+    failingJobs.length <= RUN_JOBS_MAX,
+    `failing job count ${failingJobs.length} exceeds RUN_JOBS_MAX (${RUN_JOBS_MAX})`,
+  );
+  const failingCount = failingJobs.length;
+  let networkOnlyCount = 0;
   for (const job of failingJobs) {
-    if (job.networkFailure === true) {
-      networkOnly += 1;
+    assertInvariant(
+      isFailingJobState(job.state),
+      `summarizeNetworkFailures expects failing jobs, got state ${job.state}`,
+    );
+    if (isNetworkOnlyFailure(job)) {
+      networkOnlyCount += 1;
     }
   }
-  return {
-    total,
-    networkOnly,
-    allNetworkOnly: total > 0 && networkOnly === total,
-  };
+  assertInvariant(networkOnlyCount >= 0, "networkOnlyCount must be non-negative");
+  assertInvariant(
+    networkOnlyCount <= failingCount,
+    "networkOnlyCount must not exceed failingCount",
+  );
+  if (networkOnlyCount === 0) {
+    return { kind: "none" };
+  }
+  if (networkOnlyCount === failingCount) {
+    assertInvariant(networkOnlyCount > 0, "all-network summary requires at least one failing job");
+    return { kind: "all", networkOnlyCount };
+  }
+  assertInvariant(
+    networkOnlyCount < failingCount,
+    "partial-network summary requires non-network failing jobs",
+  );
+  return { kind: "partial", networkOnlyCount, failingCount };
+}
+
+export function networkFailureBannerGuidance(
+  summary: NetworkFailureSummary,
+  runState: string,
+): string | null {
+  assertInvariant(typeof runState === "string", "runState must be a string");
+  assertInvariant(runState.trim().length > 0, "runState must be non-empty");
+  switch (summary.kind) {
+    case "none":
+    case "partial":
+      return null;
+    case "all": {
+      assertInvariant(
+        Number.isInteger(summary.networkOnlyCount),
+        "networkOnlyCount must be an integer",
+      );
+      assertInvariant(summary.networkOnlyCount > 0, "all-network summary must be non-empty");
+      const canRerunFailedRun = runState === "failed" || runState === "cancelled";
+      if (canRerunFailedRun) {
+        return summary.networkOnlyCount === 1
+          ? "This failing job hit a transient network fetch — safe to rerun failed jobs"
+          : "All failing jobs hit transient network fetches — safe to rerun failed jobs";
+      }
+      return summary.networkOnlyCount === 1
+        ? "This failing job hit a transient network fetch"
+        : "All failing jobs so far hit transient network fetches";
+    }
+    default:
+      return assertNever(summary, "NetworkFailureSummary");
+  }
 }
 
 export type JobResourceUsageView = {

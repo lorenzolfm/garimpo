@@ -825,14 +825,15 @@ describe("run detail master-detail SSR layout", () => {
     /**
      * @param {import("../src/lib/runs").JobView[]} jobs
      * @param {string | null} [initialJobId]
+     * @param {Partial<import("../src/lib/runs").RunView>} [runOverrides]
      */
-    const renderRun = (jobs, initialJobId = null) =>
+    const renderRun = (jobs, initialJobId = null, runOverrides = {}) =>
       render(runDetailPage, {
         props: {
           data: {
             initialJobId,
             pageTitle: "Run #418",
-            run: sampleRun,
+            run: { ...sampleRun, ...runOverrides },
             jobs,
             stepArtifacts: [],
             project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
@@ -846,23 +847,32 @@ describe("run detail master-detail SSR layout", () => {
       }).body;
 
     const mixedJobs = [
-      makeJob({ id: "1", name: "cargo-test", state: "failed", exitCode: 101 }),
+      makeJob({
+        id: "1",
+        name: "cargo-test",
+        state: "failed",
+        exitCode: 101,
+        networkFailure: false,
+        failureCause: "network",
+        failureLine: "net/http: TLS handshake timeout",
+      }),
       makeJob({
         id: "2",
         name: "docker-fetch",
-        state: "failed",
-        exitCode: 1,
+        state: "worker_lost",
+        exitCode: null,
+        summary: "Network failure: could not fetch flake input",
         networkFailure: true,
         failureCause: null,
       }),
       makeJob({
         id: "3",
         name: "web-build",
-        state: "failed",
-        exitCode: 1,
+        state: "worker_lost",
+        exitCode: null,
+        summary: "Network failure: binary cache returned HTTP 502",
         networkFailure: true,
         failureCause: "network",
-        failureLine: "net/http: TLS handshake timeout",
       }),
       makeJob({ id: "4", name: "lint-fmt", state: "succeeded", exitCode: 0 }),
     ];
@@ -884,16 +894,37 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(withCause, /data-network-failure-callout/);
     assert.match(withCause, /data-failure-cause="network"/);
     assert.match(withCause, /A download or a request to another service failed\./);
-    assert.match(withCause, /net\/http: TLS handshake timeout/);
     assert.equal(
       withCause.split("This job failed only on a network fetch.").length - 1,
       1,
       "network-only failure sentence should not be duplicated when failureCause is set",
     );
 
+    const failedBuildNetworkCause = renderRun(mixedJobs, "1");
+    assert.doesNotMatch(failedBuildNetworkCause, /tracking-tight">network fetch<\/span>/);
+    assert.doesNotMatch(failedBuildNetworkCause, /data-network-failure-callout/);
+    assert.match(failedBuildNetworkCause, /data-failure-cause="network"/);
+    assert.match(failedBuildNetworkCause, /net\/http: TLS handshake timeout/);
+
     const allNetworkJobs = [
-      makeJob({ id: "1", name: "docker-fetch", state: "failed", networkFailure: true }),
-      makeJob({ id: "2", name: "web-build", state: "failed", networkFailure: true }),
+      makeJob({
+        id: "1",
+        name: "docker-fetch",
+        state: "worker_lost",
+        exitCode: null,
+        summary: "Network failure: git fetch timed out",
+        networkFailure: true,
+        failureCause: "network",
+      }),
+      makeJob({
+        id: "2",
+        name: "web-build",
+        state: "worker_lost",
+        exitCode: null,
+        summary: "Network failure: binary cache returned HTTP 503",
+        networkFailure: true,
+        failureCause: "network",
+      }),
     ];
     const allNetworkBody = renderRun(allNetworkJobs, "1");
     assert.match(allNetworkBody, /2 failing jobs[\s\S]*· 2 network only/);
@@ -909,14 +940,47 @@ describe("run detail master-detail SSR layout", () => {
       /This failing job hit a transient network fetch — safe to rerun failed jobs/,
     );
 
+    const activeRunBody = renderRun(
+      [allNetworkJobs[0], makeJob({ id: "3", name: "cargo-test", state: "running" })],
+      "1",
+      { state: "running", finishedAt: null },
+    );
+    assert.match(activeRunBody, /This failing job hit a transient network fetch/);
+    assert.doesNotMatch(activeRunBody, /safe to rerun failed jobs/);
+
+    const nonFailingAndLostLeaseBody = renderRun(
+      [
+        makeJob({
+          id: "20",
+          name: "lease-lost",
+          state: "worker_lost",
+          exitCode: null,
+          lostLeaseTerminal: true,
+          networkFailure: true,
+        }),
+        makeJob({
+          id: "21",
+          name: "already-green",
+          state: "succeeded",
+          exitCode: 0,
+          networkFailure: true,
+        }),
+      ],
+      "20",
+    );
+    assert.doesNotMatch(nonFailingAndLostLeaseBody, /network only/);
+    assert.doesNotMatch(nonFailingAndLostLeaseBody, /tracking-tight">network fetch<\/span>/);
+    assert.doesNotMatch(nonFailingAndLostLeaseBody, /data-network-failure-callout/);
+    assert.doesNotMatch(nonFailingAndLostLeaseBody, />network<\/span>/);
+
     const groupedNetworkJobs = [
-      makeJob({ id: "11", name: "test/linux-a", state: "failed", networkFailure: true }),
+      makeJob({ id: "11", name: "test/linux-a", state: "worker_lost", networkFailure: true }),
       makeJob({ id: "12", name: "test/linux-b", state: "failed", networkFailure: false }),
-      makeJob({ id: "13", name: "test/darwin-a", state: "failed", networkFailure: true }),
+      makeJob({ id: "13", name: "test/darwin-a", state: "worker_lost", networkFailure: true }),
       makeJob({ id: "14", name: "build/linux-a", state: "failed", networkFailure: false }),
-      makeJob({ id: "15", name: "build/linux-b", state: "failed", networkFailure: true }),
+      makeJob({ id: "15", name: "build/linux-b", state: "worker_lost", networkFailure: true }),
       makeJob({ id: "16", name: "build/darwin-a", state: "failed", networkFailure: false }),
-      makeJob({ id: "17", name: "docker-fetch", state: "failed", networkFailure: true }),
+      makeJob({ id: "17", name: "docker-fetch", state: "worker_lost", networkFailure: true }),
     ];
     const groupedBody = renderRun(groupedNetworkJobs, "11");
     assert.match(groupedBody, /data-failing-groups/);

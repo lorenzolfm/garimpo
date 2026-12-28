@@ -69,6 +69,7 @@
     formatWorkerLabel,
     groupWaitReasons,
     hasCodeRuleWaitReason,
+    isNetworkOnlyFailure,
     isRecovering,
     isRerunnableJob,
     isTerminalRun,
@@ -77,6 +78,7 @@
     jobWait,
     jobWaitLabel,
     lostLeaseRequeues,
+    networkFailureBannerGuidance,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
@@ -245,6 +247,9 @@
   const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingNetworkSummary = $derived(summarizeNetworkFailures(failingJobs));
+  const failingNetworkGuidance = $derived(
+    networkFailureBannerGuidance(failingNetworkSummary, run.state),
+  );
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
   );
@@ -1445,6 +1450,16 @@
     />
   {/if}
 
+  {#snippet networkFailureTag()}
+    <span
+      class="shrink-0 rounded border border-status-warning-border bg-status-warning-bg
+             px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium
+             text-status-warning-text"
+    >
+      network
+    </span>
+  {/snippet}
+
   {#if failingJobs.length > 0}
     <section
       aria-label="Failing jobs summary"
@@ -1455,16 +1470,14 @@
           <span aria-hidden="true" class="h-2 w-2 shrink-0 rounded-full bg-status-error-dot"></span>
           <p class="font-mono text-xs font-semibold text-status-error-text tabular-nums">
             <span>{failingJobs.length} failing {failingJobs.length === 1 ? "job" : "jobs"}</span>
-            {#if failingNetworkSummary.networkOnly > 0}
-              <span>· {failingNetworkSummary.networkOnly} network only</span>
+            {#if failingNetworkSummary.kind !== "none"}
+              <span>· {failingNetworkSummary.networkOnlyCount} network only</span>
             {/if}
           </p>
         </div>
-        {#if failingNetworkSummary.allNetworkOnly}
+        {#if failingNetworkGuidance !== null}
           <span class="font-mono text-xs font-medium text-status-warning-text">
-            {failingJobs.length === 1
-              ? "This failing job hit a transient network fetch — safe to rerun failed jobs"
-              : "All failing jobs hit transient network fetches — safe to rerun failed jobs"}
+            {failingNetworkGuidance}
           </span>
         {:else}
           <span class="font-mono text-xs text-fg-secondary">Select a job to inspect its logs</span>
@@ -1516,14 +1529,8 @@
                           exit {item.job.exitCode}
                         </span>
                       {/if}
-                      {#if item.job.networkFailure}
-                        <span
-                          class="shrink-0 rounded border border-status-warning-border
-                                 bg-status-warning-bg px-1.5 py-0.5 font-mono text-[11px]
-                                 leading-none font-medium text-status-warning-text"
-                        >
-                          network
-                        </span>
+                      {#if isNetworkOnlyFailure(item.job)}
+                        {@render networkFailureTag()}
                       {/if}
                     </Button>
                   {/each}
@@ -1552,14 +1559,8 @@
                 {#if entry.job.exitCode !== null}
                   <span class="shrink-0 text-[11px] text-fg-muted">exit {entry.job.exitCode}</span>
                 {/if}
-                {#if entry.job.networkFailure}
-                  <span
-                    class="shrink-0 rounded border border-status-warning-border
-                           bg-status-warning-bg px-1.5 py-0.5 font-mono text-[11px] leading-none
-                           font-medium text-status-warning-text"
-                  >
-                    network
-                  </span>
+                {#if isNetworkOnlyFailure(entry.job)}
+                  {@render networkFailureTag()}
                 {/if}
               </Button>
             {/if}
@@ -1588,14 +1589,8 @@
               {#if job.exitCode !== null}
                 <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
               {/if}
-              {#if job.networkFailure}
-                <span
-                  class="shrink-0 rounded border border-status-warning-border
-                         bg-status-warning-bg px-1.5 py-0.5 font-mono text-[11px] leading-none
-                         font-medium text-status-warning-text"
-                >
-                  network
-                </span>
+              {#if isNetworkOnlyFailure(job)}
+                {@render networkFailureTag()}
               {/if}
             </Button>
           {/each}
@@ -1740,14 +1735,8 @@
           {:else}
             <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
           {/if}
-          {#if job.networkFailure}
-            <span
-              class="shrink-0 rounded border border-status-warning-border bg-status-warning-bg
-                     px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium
-                     text-status-warning-text"
-            >
-              network
-            </span>
+          {#if isNetworkOnlyFailure(job)}
+            {@render networkFailureTag()}
           {/if}
         </div>
       </div>
@@ -1908,6 +1897,8 @@
     )}
     {@const row = waterfallOverlay.rowByJobId.get(selectedJob.id)}
     {@const selectedJobBadge = jobStatusBadge(selectedJob)}
+    {@const selectedNetworkOnly = isNetworkOnlyFailure(selectedJob)}
+    {@const selectedCanRerun = run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -2001,7 +1992,7 @@
                 size="sm"
                 live={false}
               />
-              {#if selectedJob.networkFailure}
+              {#if selectedNetworkOnly}
                 <StatusBadge tone="warning" label="network fetch" size="sm" live={false} />
               {/if}
               {#if selectedRetryCountdown !== null}
@@ -2065,7 +2056,7 @@
                 variant="secondary"
                 size="sm"
               />
-              {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
+              {#if selectedCanRerun}
                 <JobRerunActions
                   job={selectedJob}
                   hasDownstream={jobs.some((job) => job.dependsOn?.includes(selectedJob.name))}
@@ -2075,7 +2066,7 @@
               {/if}
             </div>
           </header>
-          {#if selectedJob.networkFailure}
+          {#if selectedNetworkOnly}
             <div
               data-network-failure-callout
               class="flex items-center gap-2.5 border-b border-status-warning-border
@@ -2085,7 +2076,9 @@
               ></span>
               <p>
                 <span class="font-semibold">Network-only failure:</span>
-                This job failed only on a network fetch. Safe to retry without code changes.
+                This job failed only on a network fetch.{selectedCanRerun
+                  ? " Safe to retry without code changes."
+                  : ""}
               </p>
             </div>
           {/if}

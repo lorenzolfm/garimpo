@@ -1,6 +1,8 @@
 import { parseJobLineHash } from "$lib/log-line-links";
 import { parseLineFragment, type LogLineFragment } from "$lib/run-log";
-import type { JobView } from "$lib/runs";
+import { isFailingJobState, type JobView } from "$lib/runs";
+
+export { isFailingJobState };
 
 export type JobListFilter = "all" | "failed";
 
@@ -14,8 +16,6 @@ export type PopStateJobResolution =
   | { readonly kind: "keep" }
   | { readonly kind: "none" }
   | { readonly kind: "select"; readonly jobId: string };
-
-const FAILING_JOB_STATES = new Set(["failed", "crashed", "timed_out", "worker_lost", "incomplete"]);
 
 const RUNNING_JOB_STATES = new Set(["running", "leased", "stopping"]);
 
@@ -33,10 +33,6 @@ function assertValidJobId(jobId: string, context: string): string {
     throw new Error(`Invariant violation: ${context} has invalid jobId`);
   }
   return jobId;
-}
-
-export function isFailingJobState(state: string): boolean {
-  return FAILING_JOB_STATES.has(state);
 }
 
 export function isRunningJobState(state: string): boolean {
