@@ -4992,149 +4992,295 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
     });
 }
 
-#[tokio::test]
-async fn reflect_once_idle_tick_completes_read_only_within_budget_of_one() {
-    let test_db = database::testing::test_database().await;
-    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
-    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
-    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
-    let pool = db.pool();
-    let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
-    let (client, conn) =
-        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(conn);
+#[test]
+fn reflect_once_idle_tick_completes_read_only_within_budget_of_one() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
-    let tracked_at = unix_seconds(now - time::Duration::days(2));
-    client
-        .execute(
-            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
-             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
-             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
-             tracking_started_at, created_at, updated_at) \
-             VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', 'Faster build', \
-             'Cache deps', '{}', '[]', 0.8, 10, 200, to_timestamp($2) - interval '7 days', \
-             to_timestamp($2), 20, 0.1, 7, 5, 42, 'tracking', to_timestamp($2), \
-             to_timestamp($2), to_timestamp($2))",
-            &[&*project_id, &tracked_at],
-        )
-        .await
-        .unwrap();
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-    let summary =
-        database::within(database::Budget::of(1), features::insights::reflect_once(&pool, None))
-            .await
-            .unwrap();
-    assert_eq!(summary, features::insights::ReflectSummary::default());
-    close.close();
-}
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let test_db = database::testing::test_database().await;
+            let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+            let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+            let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+            let pool = db.pool();
+            let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
+            let (client, conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
 
-#[tokio::test]
-async fn reflect_once_skips_state_changed_insight_between_read_and_write() {
-    let test_db = database::testing::test_database().await;
-    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
-    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
-    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
-    let pool = db.pool();
-    let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
-    let (locker, locker_conn) =
-        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(locker_conn);
-    let (observer, observer_conn) =
-        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(observer_conn);
+            let tracked_at = unix_seconds(now - time::Duration::days(2));
+            client
+                .execute(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', \
+                     'Faster build', 'Cache deps', '{}', '[]', 0.8, 10, 200, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 42, \
+                     'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2))",
+                    &[&*project_id, &tracked_at],
+                )
+                .await
+                .unwrap();
 
-    let tracked_at = unix_seconds(now - time::Duration::days(10));
-    let insight_id: i64 = locker
-        .query_one(
-            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
-             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
-             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
-             tracking_started_at, created_at, updated_at) \
-             VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', 'Faster build', \
-             'Cache deps', '{}', '[]', 0.8, 10, 600, to_timestamp($2) - interval '7 days', \
-             to_timestamp($2), 20, 0.1, 7, 5, 43, 'tracking', to_timestamp($2), \
-             to_timestamp($2), to_timestamp($2)) RETURNING id",
-            &[&*project_id, &tracked_at],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    let jobs = [("build", "not_built", 0, 60)];
-    for hour in 0..8 {
-        let at = now - time::Duration::days(2) + time::Duration::hours(hour);
-        seed_run_with_jobs(&locker, project_id, at, &jobs).await;
-    }
+            let evaluated_tracked_at = unix_seconds(now - time::Duration::days(10));
+            let evaluated_at = unix_seconds(now - time::Duration::days(2));
+            client
+                .execute(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     result_value, result_window_start, result_window_end, result_sample_count, \
+                     evaluated_at, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'clippy', \
+                     'Faster clippy', 'Cache target', '{}', '[]', 0.8, 10, 200, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 44, \
+                     'improved', to_timestamp($2), 100, to_timestamp($2), to_timestamp($3), 10, \
+                     to_timestamp($3), to_timestamp($2), to_timestamp($3))",
+                    &[&*project_id, &evaluated_tracked_at, &evaluated_at],
+                )
+                .await
+                .unwrap();
 
-    locker.batch_execute("BEGIN").await.unwrap();
-    let held_id: i64 = locker
-        .query_one("SELECT id FROM insights WHERE id = $1 FOR UPDATE", &[&insight_id])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(held_id, insight_id);
+            tracing::callsite::rebuild_interest_cache();
+            exporter.reset();
 
-    let reflect_pool = pool.clone();
-    let reflect_task = tokio::spawn(async move {
-        database::within(
-            database::Budget::of(2),
-            features::insights::reflect_once(&reflect_pool, None),
-        )
-        .await
-    });
-
-    let mut blocked_on_update = false;
-    for _ in 0..200 {
-        let waiting: i64 = observer
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() \
-                   AND wait_event_type = 'Lock' \
-                   AND query LIKE 'UPDATE \"insights\"%'",
-                &[],
+            let summary = database::within(
+                database::Budget::of(1),
+                features::insights::reflect_once(&pool, None),
             )
             .await
-            .unwrap()
-            .get(0);
-        if waiting > 0 {
-            blocked_on_update = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(blocked_on_update, "reflect_once write transaction did not wait on row lock");
+            .unwrap();
+            assert_eq!(summary, features::insights::ReflectSummary::default());
 
-    let changed = locker
-        .execute(
-            "UPDATE insights \
-             SET state = 'no_change', \
-                 result_value = 999.0, \
-                 result_window_start = tracking_started_at, \
-                 result_window_end = to_timestamp($2), \
-                 result_sample_count = 1, \
-                 evaluated_at = to_timestamp($2), \
-                 updated_at = to_timestamp($2) \
-             WHERE id = $1",
-            &[&insight_id, &unix_seconds(now)],
-        )
-        .await
-        .unwrap();
-    assert_eq!(changed, 1);
-    locker.batch_execute("COMMIT").await.unwrap();
+            let spans = exporter.get_finished_spans().unwrap();
+            let read_txs = spans.iter().filter(|span| span.name == "read transaction").count();
+            let write_txs = spans.iter().filter(|span| span.name == "write transaction").count();
+            assert_eq!(read_txs, 1);
+            assert_eq!(write_txs, 0);
+            close.close();
+        });
+    });
+}
 
-    let summary = reflect_task.await.unwrap().unwrap();
-    assert_eq!(summary, features::insights::ReflectSummary::default());
+#[test]
+fn reflect_once_skips_state_changed_insight_between_read_and_write() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
-    let row = observer
-        .query_one(
-            "SELECT state::text, result_value, result_sample_count FROM insights WHERE id = $1",
-            &[&insight_id],
-        )
-        .await
-        .unwrap();
-    assert_eq!(row.get::<_, String>(0), "no_change");
-    assert_eq!(row.get::<_, Option<f64>>(1), Some(999.0));
-    assert_eq!(row.get::<_, Option<i32>>(2), Some(1));
-    close.close();
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let test_db = database::testing::test_database().await;
+            let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+            let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+            let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+            let pool = db.pool();
+            let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
+            let (locker, locker_conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(locker_conn);
+            let (observer, observer_conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(observer_conn);
+
+            let tracked_at = unix_seconds(now - time::Duration::days(10));
+            let tracking_id: i64 = locker
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', \
+                     'Faster build', 'Cache deps', '{}', '[]', 0.8, 10, 600, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 43, \
+                     'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2)) \
+                     RETURNING id",
+                    &[&*project_id, &tracked_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let recheck_tracked_at = unix_seconds(now - time::Duration::days(20));
+            let recheck_evaluated_at = unix_seconds(now - time::Duration::days(10));
+            let recheck_id: i64 = locker
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     result_value, result_window_start, result_window_end, result_sample_count, \
+                     evaluated_at, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', \
+                     'Keep build fast', 'Keep cache', '{}', '[]', 0.8, 10, 600, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 45, \
+                     'improved', to_timestamp($2), 60, to_timestamp($2), to_timestamp($3), 10, \
+                     to_timestamp($3), to_timestamp($2), to_timestamp($3)) \
+                     RETURNING id",
+                    &[&*project_id, &recheck_tracked_at, &recheck_evaluated_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let jobs = [("build", "not_built", 0, 60)];
+            for hour in 0..8 {
+                let at = now - time::Duration::days(2) + time::Duration::hours(hour);
+                seed_run_with_jobs(&locker, project_id, at, &jobs).await;
+            }
+
+            locker.batch_execute("BEGIN").await.unwrap();
+            let locked_ids: Vec<i64> = locker
+                .query(
+                    "SELECT id FROM insights WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                    &[&vec![tracking_id, recheck_id]],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(locked_ids, vec![tracking_id, recheck_id]);
+
+            tracing::callsite::rebuild_interest_cache();
+            exporter.reset();
+
+            let reflect_pool = pool.clone();
+            let reflect_task = tokio::spawn(async move {
+                database::within(
+                    database::Budget::of(2),
+                    features::insights::reflect_once(&reflect_pool, None),
+                )
+                .await
+            });
+
+            let mut blocked_on_update = false;
+            for _ in 0..500 {
+                let waiting: i64 = observer
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() \
+                           AND wait_event_type = 'Lock' \
+                           AND query LIKE 'UPDATE \"insights\"%'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting > 0 {
+                    blocked_on_update = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(blocked_on_update, "reflect_once write transaction did not wait on row lock");
+
+            let now_secs = unix_seconds(now);
+            let tracking_changed = locker
+                .execute(
+                    "UPDATE insights \
+                     SET state = 'no_change', \
+                         result_value = 999.0, \
+                         result_window_start = tracking_started_at, \
+                         result_window_end = to_timestamp($2), \
+                         result_sample_count = 1, \
+                         evaluated_at = to_timestamp($2), \
+                         updated_at = to_timestamp($2) \
+                     WHERE id = $1",
+                    &[&tracking_id, &now_secs],
+                )
+                .await
+                .unwrap();
+            assert_eq!(tracking_changed, 1);
+
+            let recheck_changed = locker
+                .execute(
+                    "UPDATE insights \
+                     SET state = 'worse', \
+                         result_value = 777.0, \
+                         result_window_start = tracking_started_at, \
+                         result_window_end = to_timestamp($2), \
+                         result_sample_count = 2, \
+                         evaluated_at = to_timestamp($2), \
+                         updated_at = to_timestamp($2) \
+                     WHERE id = $1",
+                    &[&recheck_id, &now_secs],
+                )
+                .await
+                .unwrap();
+            assert_eq!(recheck_changed, 1);
+            locker.batch_execute("COMMIT").await.unwrap();
+
+            let summary = reflect_task.await.unwrap().unwrap();
+            assert_eq!(summary, features::insights::ReflectSummary::default());
+
+            let tracking_row = observer
+                .query_one(
+                    "SELECT state::text, result_value, result_sample_count \
+                     FROM insights WHERE id = $1",
+                    &[&tracking_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(tracking_row.get::<_, String>(0), "no_change");
+            assert_eq!(tracking_row.get::<_, Option<f64>>(1), Some(999.0));
+            assert_eq!(tracking_row.get::<_, Option<i32>>(2), Some(1));
+
+            let recheck_row = observer
+                .query_one(
+                    "SELECT state::text, result_value, result_sample_count \
+                     FROM insights WHERE id = $1",
+                    &[&recheck_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(recheck_row.get::<_, String>(0), "worse");
+            assert_eq!(recheck_row.get::<_, Option<f64>>(1), Some(777.0));
+            assert_eq!(recheck_row.get::<_, Option<i32>>(2), Some(2));
+
+            let spans = exporter.get_finished_spans().unwrap();
+            let read_txs = spans.iter().filter(|span| span.name == "read transaction").count();
+            let write_txs = spans.iter().filter(|span| span.name == "write transaction").count();
+            let write_performance_queries = spans
+                .iter()
+                .filter(|span| span.name == "write transaction")
+                .flat_map(|span| &span.events.events)
+                .filter(|event| {
+                    event.attributes.iter().any(|kv| {
+                        kv.key.as_str() == "code.file.path"
+                            && kv.value.to_string().ends_with("database/src/queries/performance.rs")
+                    })
+                })
+                .count();
+            assert_eq!(read_txs, 1);
+            assert!(write_txs >= 1);
+            assert_eq!(write_performance_queries, 0);
+            close.close();
+        });
+    });
 }
