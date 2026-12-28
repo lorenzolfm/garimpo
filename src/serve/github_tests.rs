@@ -6036,7 +6036,7 @@ async fn succeed_leased_job(
     completed.into_inner().run.unwrap().state()
 }
 
-fn check_input(name: &str, spec: serde_json::Value) -> crate::proto::NewJobInput {
+fn check_input(name: &str, spec: &serde_json::Value) -> crate::proto::NewJobInput {
     crate::proto::NewJobInput {
         name: name.to_owned(),
         kind: Some(crate::proto::JobKindInput {
@@ -6212,8 +6212,8 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
         eval_job_id: eval_id,
         lease_id: eval.lease_id,
         jobs: vec![
-            check_input("lint", serde_json::json!({ "flake_attr": "checks.x86_64-linux.lint" })),
-            check_input("boot", serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
+            check_input("lint", &serde_json::json!({ "flake_attr": "checks.x86_64-linux.lint" })),
+            check_input("boot", &serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
         ],
         head_tree: None,
     };
@@ -6364,7 +6364,7 @@ async fn nix_daemon_loss_requeues_a_single_attempt_check_and_step_without_failin
     let eval = start_leased_job(&mut worker, &bearer).await;
     let mut jobs = vec![check_input(
         "lints",
-        serde_json::json!({ "flake_attr": "checks.x86_64-linux.lints" }),
+        &serde_json::json!({ "flake_attr": "checks.x86_64-linux.lints" }),
     )];
     jobs.extend(step_inputs(&[("package-linux", &["lints"], 1)]));
     let report = crate::proto::ReportEvalJobsRequest {
@@ -7059,11 +7059,11 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                 jobs: vec![
                     check_input(
                         "fmtRust",
-                        serde_json::json!({ "flake_attr": "checks.x86_64-linux.fmtRust" }),
+                        &serde_json::json!({ "flake_attr": "checks.x86_64-linux.fmtRust" }),
                     ),
                     check_input(
                         "clippy",
-                        serde_json::json!({ "flake_attr": "checks.x86_64-linux.clippy" }),
+                        &serde_json::json!({ "flake_attr": "checks.x86_64-linux.clippy" }),
                     ),
                     crate::proto::NewJobInput {
                         name: "lint".to_owned(),
