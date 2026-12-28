@@ -14,19 +14,25 @@ options (run):
                           folder for each run; one runner at a time (required)
   --token-file <file>     a pairing token, exchanged once for the credential; while the
                           file is missing, garimpo-analyst waits for it
-  --claude-binary <path>  path or name of the claude binary (default: claude)
-  --claude-model <model>  the model claude runs (default: claude's own)
-  --browser-binary <path>  path or name of a Chrome or Chromium that captures pages and
-                          draws designs; without it, design loops wait for a runner
-                          that has one
-  --axe-script <file>     axe-core's axe.min.js, which then checks the accessibility of
-                          the pages that a loop visits; without it, only the runner's
-                          own checks do
+  --claude-binary <path>      path or name of the claude binary (default: claude)
+  --claude-model <model>      the model claude runs (default: claude's own)
+  --model-provider <name>     harness provider: claude, anthropic, or openai
+                              (env: MODEL_PROVIDER; default: anthropic with key file,
+                              else claude)
+  --model-name <model>        model name for anthropic or openai (env: MODEL_NAME)
+  --model-api-url <url>       optional API base URL (env: MODEL_API_URL)
+  --model-api-key-file <file> file holding the provider API key (env: MODEL_API_KEY_FILE)
+  --browser-binary <path>     path or name of a Chrome or Chromium that captures pages and
+                              draws designs; without it, design loops wait for a runner
+                              that has one
+  --axe-script <file>         axe-core's axe.min.js, which then checks the accessibility of
+                              the pages that a loop visits; without it, only the runner's
+                              own checks do
 
 options (save-token):
-  --token-file <file>     where to save the token, as for run (required)";
+  --token-file <file>         where to save the token, as for run (required)";
 
-const ARGUMENTS_MAX: usize = 32;
+const ARGUMENTS_MAX: usize = 48;
 const CLAUDE_BINARY_DEFAULT: &str = "claude";
 const MODEL_BYTES_MAX: usize = 64;
 
@@ -39,6 +45,14 @@ pub enum Command {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiOptions {
+    pub provider: crate::api::Provider,
+    pub model: String,
+    pub api_url: String,
+    pub api_key_file: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
     pub server: String,
     pub mcp_url: String,
@@ -46,6 +60,7 @@ pub struct RunOptions {
     pub token_file: Option<std::path::PathBuf>,
     pub claude_binary: String,
     pub claude_model: Option<String>,
+    pub api: Option<ApiOptions>,
     pub browser_binary: Option<String>,
     pub axe_script: Option<std::path::PathBuf>,
 }
@@ -84,6 +99,17 @@ impl std::error::Error for UsageError {}
 
 impl Command {
     pub fn parse(arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, UsageError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "garimpo-analyst reads shared MODEL_* provider settings once at startup"
+        )]
+        Self::parse_with_env(arguments, std::env::var_os)
+    }
+
+    pub fn parse_with_env(
+        arguments: impl Iterator<Item = std::ffi::OsString>,
+        lookup: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self, UsageError> {
         let mut words = Vec::new();
         for argument in arguments {
             if words.len() == ARGUMENTS_MAX {
@@ -96,11 +122,27 @@ impl Command {
             None => Err(UsageError::MissingCommand),
             Some("--version") => Ok(Self::Version),
             Some("--help") => Ok(Self::Help),
-            Some("run") => Ok(Self::Run(Box::new(RunOptions::parse(words)?))),
+            Some("run") => Ok(Self::Run(Box::new(RunOptions::parse(words, lookup)?))),
             Some("save-token") => save_token(words),
             Some(other) => Err(UsageError::UnknownCommand(other.to_owned())),
         }
     }
+}
+
+fn read_env(
+    lookup: &impl Fn(&'static str) -> Option<std::ffi::OsString>,
+    name: &'static str,
+    flag: &'static str,
+) -> Result<Option<String>, UsageError> {
+    let Some(raw) = lookup(name) else {
+        return Ok(None);
+    };
+    let text = raw.into_string().map_err(|_| UsageError::Invalid {
+        flag,
+        reason: "environment value is not valid UTF-8",
+    })?;
+    let trimmed = text.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
 fn set_once(
@@ -143,14 +185,28 @@ fn is_url(raw: &str, schemes: &[&str]) -> bool {
             .any(|scheme| raw.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty()))
 }
 
+fn is_model_name(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MODEL_BYTES_MAX
+        && model.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && model.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"[]._:-".contains(&byte))
+}
+
 impl RunOptions {
-    fn parse(mut words: impl Iterator<Item = String>) -> Result<Self, UsageError> {
+    fn parse(
+        mut words: impl Iterator<Item = String>,
+        lookup: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self, UsageError> {
         let mut server = None;
         let mut mcp_url = None;
         let mut state_dir = None;
         let mut token_file = None;
         let mut claude_binary = None;
         let mut claude_model = None;
+        let mut model_provider = None;
+        let mut model_name = None;
+        let mut model_api_url = None;
+        let mut model_api_key_file = None;
         let mut browser_binary = None;
         let mut axe_script = None;
         while let Some(flag) = words.next() {
@@ -163,6 +219,16 @@ impl RunOptions {
                     set_once(&mut claude_binary, "--claude-binary", words.next())?;
                 },
                 "--claude-model" => set_once(&mut claude_model, "--claude-model", words.next())?,
+                "--model-provider" => {
+                    set_once(&mut model_provider, "--model-provider", words.next())?;
+                },
+                "--model-name" => set_once(&mut model_name, "--model-name", words.next())?,
+                "--model-api-url" => {
+                    set_once(&mut model_api_url, "--model-api-url", words.next())?;
+                },
+                "--model-api-key-file" => {
+                    set_once(&mut model_api_key_file, "--model-api-key-file", words.next())?;
+                },
                 "--browser-binary" => {
                     set_once(&mut browser_binary, "--browser-binary", words.next())?;
                 },
@@ -207,19 +273,30 @@ impl RunOptions {
                 reason: "needs --browser-binary, which opens the pages to check",
             });
         }
-        let is_model = |model: &String| {
-            model.len() <= MODEL_BYTES_MAX
-                && model.starts_with(|first: char| first.is_ascii_alphanumeric())
-                && model
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"[]._:-".contains(&byte))
-        };
-        if claude_model.as_ref().is_some_and(|model| !is_model(model)) {
+        if claude_model.as_ref().is_some_and(|model| !is_model_name(model)) {
             return Err(UsageError::Invalid {
                 flag: "--claude-model",
                 reason: "must be a model's name, as sonnet",
             });
         }
+        let provider_raw = match model_provider {
+            Some(value) => Some(value),
+            None => read_env(&lookup, "MODEL_PROVIDER", "--model-provider")?,
+        };
+        let name_raw = match model_name {
+            Some(value) => Some(value),
+            None => read_env(&lookup, "MODEL_NAME", "--model-name")?,
+        };
+        let api_url_raw = match model_api_url {
+            Some(value) => Some(value),
+            None => read_env(&lookup, "MODEL_API_URL", "--model-api-url")?,
+        };
+        let api_key_file_raw = match model_api_key_file {
+            Some(value) => Some(value),
+            None => read_env(&lookup, "MODEL_API_KEY_FILE", "--model-api-key-file")?,
+        };
+        let api =
+            parse_api_options(provider_raw.as_deref(), name_raw, api_url_raw, api_key_file_raw)?;
         Ok(Self {
             server,
             mcp_url,
@@ -227,10 +304,76 @@ impl RunOptions {
             token_file,
             claude_binary,
             claude_model,
+            api,
             browser_binary,
             axe_script,
         })
     }
+}
+
+fn parse_api_options(
+    provider_raw: Option<&str>,
+    name_raw: Option<String>,
+    api_url_raw: Option<String>,
+    api_key_file_raw: Option<String>,
+) -> Result<Option<ApiOptions>, UsageError> {
+    let provider = match provider_raw.map(|raw| raw.trim().to_ascii_lowercase()) {
+        None => {
+            if api_key_file_raw.is_none() {
+                if name_raw.is_some() {
+                    return Err(UsageError::Invalid {
+                        flag: "--model-name",
+                        reason: "requires --model-api-key-file (or MODEL_API_KEY_FILE)",
+                    });
+                }
+                if api_url_raw.is_some() {
+                    return Err(UsageError::Invalid {
+                        flag: "--model-api-url",
+                        reason: "requires --model-api-key-file (or MODEL_API_KEY_FILE)",
+                    });
+                }
+                return Ok(None);
+            }
+            crate::api::Provider::Anthropic
+        },
+        Some(ref name) if name == crate::claude::NAME => {
+            if api_key_file_raw.is_some() {
+                return Err(UsageError::Invalid {
+                    flag: "--model-api-key-file",
+                    reason: "cannot be used when --model-provider is 'claude'",
+                });
+            }
+            return Ok(None);
+        },
+        Some(ref name) => crate::api::Provider::parse(name).map_err(|_| UsageError::Invalid {
+            flag: "--model-provider",
+            reason: "must be 'claude', 'anthropic', or 'openai'",
+        })?,
+    };
+    let api_key_file = absolute(
+        "--model-api-key-file",
+        api_key_file_raw.ok_or(UsageError::Missing("--model-api-key-file"))?,
+    )?;
+    let model = name_raw.ok_or(UsageError::Missing("--model-name"))?;
+    if !is_model_name(&model) {
+        return Err(UsageError::Invalid {
+            flag: "--model-name",
+            reason: "must be a model's name, as claude-sonnet-4-20250514 or gpt-4.1",
+        });
+    }
+    let api_url = match api_url_raw {
+        Some(url) => {
+            if !is_url(&url, &["http://", "https://"]) {
+                return Err(UsageError::Invalid {
+                    flag: "--model-api-url",
+                    reason: "must be an http:// or https:// URL",
+                });
+            }
+            url
+        },
+        None => provider.default_api_url().to_owned(),
+    };
+    Ok(Some(ApiOptions { provider, model, api_url, api_key_file }))
 }
 
 #[cfg(test)]
@@ -245,12 +388,29 @@ mod tests {
     ];
 
     fn parse(words: &[&str]) -> Result<crate::options::Command, crate::options::UsageError> {
-        crate::options::Command::parse(words.iter().map(std::ffi::OsString::from))
+        crate::options::Command::parse_with_env(words.iter().map(std::ffi::OsString::from), |_| {
+            None
+        })
     }
 
     fn run(more: &[&str]) -> Result<crate::options::RunOptions, crate::options::UsageError> {
+        run_with_env(more, &[])
+    }
+
+    fn run_with_env(
+        more: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<crate::options::RunOptions, crate::options::UsageError> {
         let words = [&["run"][..], &REQUIRED, more].concat();
-        parse(&words).map(|command| match command {
+        crate::options::Command::parse_with_env(
+            words.iter().map(std::ffi::OsString::from),
+            |name| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            },
+        )
+        .map(|command| match command {
             crate::options::Command::Run(options) => *options,
             other => panic!("{other:?}"),
         })
@@ -260,7 +420,7 @@ mod tests {
     fn run_needs_both_endpoints_and_a_state_dir() {
         let options = run(&[]).unwrap();
         assert_eq!(options.claude_binary, "claude");
-        assert_eq!((options.token_file, options.claude_model), (None, None));
+        assert_eq!((options.token_file, options.claude_model, options.api), (None, None, None));
         for missing in [0, 2, 4] {
             let mut words = vec!["run"];
             words.extend(REQUIRED.iter().enumerate().filter_map(|(index, word)| {
@@ -279,6 +439,119 @@ mod tests {
         let model = run(&["--claude-model", "sonnet", "--token-file", "/run/pair"]).unwrap();
         assert_eq!(model.claude_model.as_deref(), Some("sonnet"));
         assert_eq!(model.token_file.as_deref(), Some(std::path::Path::new("/run/pair")));
+    }
+
+    #[test]
+    fn unified_model_env_and_cli_flags_configure_api_harness() {
+        let from_env = run_with_env(
+            &[],
+            &[
+                ("MODEL_PROVIDER", "openai"),
+                ("MODEL_NAME", "gpt-4.1"),
+                ("MODEL_API_KEY_FILE", "/run/secrets/openai-key"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            from_env.api,
+            Some(crate::options::ApiOptions {
+                provider: crate::api::Provider::OpenAi,
+                model: "gpt-4.1".to_owned(),
+                api_url: crate::api::OPENAI_API.to_owned(),
+                api_key_file: std::path::PathBuf::from("/run/secrets/openai-key"),
+            })
+        );
+
+        let default_anthropic = run_with_env(
+            &[],
+            &[
+                ("MODEL_NAME", "claude-sonnet-4-20250514"),
+                ("MODEL_API_KEY_FILE", "/run/secrets/anthropic-key"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            default_anthropic.api,
+            Some(crate::options::ApiOptions {
+                provider: crate::api::Provider::Anthropic,
+                model: "claude-sonnet-4-20250514".to_owned(),
+                api_url: crate::api::ANTHROPIC_API.to_owned(),
+                api_key_file: std::path::PathBuf::from("/run/secrets/anthropic-key"),
+            })
+        );
+
+        let cli_overrides_env = run_with_env(
+            &[
+                "--model-provider",
+                "anthropic",
+                "--model-name",
+                "claude-opus-4-20250514",
+                "--model-api-url",
+                "https://proxy.example/anthropic",
+                "--model-api-key-file",
+                "/run/secrets/cli-key",
+            ],
+            &[
+                ("MODEL_PROVIDER", "openai"),
+                ("MODEL_NAME", "gpt-4.1"),
+                ("MODEL_API_URL", "https://ignored.example"),
+                ("MODEL_API_KEY_FILE", "/run/secrets/env-key"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cli_overrides_env.api,
+            Some(crate::options::ApiOptions {
+                provider: crate::api::Provider::Anthropic,
+                model: "claude-opus-4-20250514".to_owned(),
+                api_url: "https://proxy.example/anthropic".to_owned(),
+                api_key_file: std::path::PathBuf::from("/run/secrets/cli-key"),
+            })
+        );
+
+        let explicit_claude =
+            run_with_env(&["--claude-model", "sonnet"], &[("MODEL_PROVIDER", "claude")]).unwrap();
+        assert_eq!(explicit_claude.api, None);
+        assert_eq!(explicit_claude.claude_model.as_deref(), Some("sonnet"));
+    }
+
+    #[test]
+    fn refuses_invalid_api_provider_configurations() {
+        assert!(run_with_env(&[], &[("MODEL_PROVIDER", "gemini")]).is_err());
+        assert!(run_with_env(&[], &[("MODEL_NAME", "gpt-4.1")]).is_err());
+        assert!(run_with_env(&[], &[("MODEL_API_URL", "https://api.openai.com")]).is_err());
+        assert!(run_with_env(&[], &[("MODEL_PROVIDER", "openai")]).is_err());
+        assert!(
+            run_with_env(&[], &[("MODEL_PROVIDER", "openai"), ("MODEL_API_KEY_FILE", "/run/key")])
+                .is_err()
+        );
+        assert!(
+            run_with_env(
+                &[],
+                &[
+                    ("MODEL_PROVIDER", "openai"),
+                    ("MODEL_NAME", "gpt-4.1"),
+                    ("MODEL_API_KEY_FILE", "relative/key"),
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            run_with_env(
+                &[],
+                &[
+                    ("MODEL_PROVIDER", "openai"),
+                    ("MODEL_NAME", "gpt-4.1"),
+                    ("MODEL_API_KEY_FILE", "/run/key"),
+                    ("MODEL_API_URL", "ftp://bad.example"),
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            run_with_env(&[], &[("MODEL_PROVIDER", "claude"), ("MODEL_API_KEY_FILE", "/run/key")])
+                .is_err()
+        );
     }
 
     #[test]

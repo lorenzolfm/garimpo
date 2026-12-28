@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod api;
 pub mod browser;
 pub mod claude;
 pub mod credential;
@@ -32,6 +33,7 @@ pub enum Error {
     WorkRoot(std::path::PathBuf, std::io::Error),
     Home,
     Browser(crate::browser::Error),
+    Api(crate::api::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -51,6 +53,7 @@ impl std::fmt::Display for Error {
                 write!(formatter, "failed to use {} for work: {error}", path.display())
             },
             Self::Browser(error) => write!(formatter, "--browser-binary: {error}"),
+            Self::Api(error) => write!(formatter, "API harness: {error}"),
             Self::Home => {
                 formatter.write_str("HOME isn't set, and a harness finds its login through it")
             },
@@ -70,8 +73,39 @@ pub fn channel(server: &str) -> Result<tonic::transport::Channel, Error> {
         .connect_lazy())
 }
 
+fn ca_cert_file_from_env() -> Option<std::path::PathBuf> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "garimpo-analyst reads TLS CA bundle path once at startup"
+    )]
+    let read = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    read("SSL_CERT_FILE").or_else(|| read("NIX_SSL_CERT_FILE")).map(std::path::PathBuf::from)
+}
+
 pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
-    let environment = crate::harness::Environment::of_this_process().ok_or(Error::Home)?;
+    let needs_home = options.api.is_none() || options.browser_binary.is_some();
+    let environment = if needs_home {
+        Some(crate::harness::Environment::of_this_process().ok_or(Error::Home)?)
+    } else {
+        None
+    };
+    let api_harness = match options.api {
+        Some(api) => {
+            let api_key = crate::api::ApiKey::read(&api.api_key_file).map_err(Error::Api)?;
+            let ca_cert_file = ca_cert_file_from_env();
+            Some(
+                crate::api::ApiHarness::new(
+                    api.provider,
+                    api.model,
+                    &api.api_url,
+                    api_key,
+                    ca_cert_file.as_deref(),
+                )
+                .map_err(Error::Api)?,
+            )
+        },
+        None => None,
+    };
     let runtime = tokio::runtime::Runtime::new().map_err(Error::Runtime)?;
     runtime.block_on(async move {
         let stop = stop_on_signals()?;
@@ -83,11 +117,12 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let browser = match options.browser_binary {
             None => None,
             Some(binary) => {
-                let chrome = crate::browser::Chrome::new(
-                    binary,
-                    environment.clone(),
-                    std::sync::Arc::clone(&work_root),
-                );
+                let env = environment
+                    .as_ref()
+                    .unwrap_or_else(|| unreachable!("browser requires HOME, checked above"))
+                    .clone();
+                let chrome =
+                    crate::browser::Chrome::new(binary, env, std::sync::Arc::clone(&work_root));
                 let chrome = match &options.axe_script {
                     None => chrome,
                     Some(script) => chrome.with_axe(script).map_err(Error::Browser)?,
@@ -107,13 +142,18 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let Some(bearer) = paired.await.map_err(Error::Credential)? else {
             return Ok(());
         };
-        let harnesses: Vec<Box<dyn crate::harness::Harness>> =
+        let harnesses: Vec<Box<dyn crate::harness::Harness>> = if let Some(harness) = api_harness {
+            vec![Box::new(harness)]
+        } else {
+            let env =
+                environment.unwrap_or_else(|| unreachable!("claude requires HOME, checked above"));
             vec![Box::new(crate::claude::Claude::new(
                 options.claude_binary,
                 options.claude_model,
-                environment,
+                env,
                 work_root,
-            ))];
+            ))]
+        };
         let settings = crate::agent::Settings::new(options.mcp_url);
         let client = crate::agent::client(channel, bearer);
         let browser = browser.as_ref().map(|chrome| -> &dyn crate::browser::Browser { chrome });
