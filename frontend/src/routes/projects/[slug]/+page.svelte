@@ -133,7 +133,7 @@
           Scheduled runs
         </a>
         <a
-          href={`/schedule?project=${encodeURIComponent(slug)}`}
+          href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
           class="inline-flex min-h-9 items-center rounded-control border
                  border-border-control bg-surface-subtle px-3.5 text-xs font-semibold
                  text-fg-primary transition-colors hover:border-fg-secondary
