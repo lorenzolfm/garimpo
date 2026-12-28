@@ -31,19 +31,9 @@
   let active = $state<number | null>(null);
   let plotElement = $state<HTMLDivElement | null>(null);
 
-  const activeIndex = $derived.by(() => {
-    if (chart === null) {
-      return 0;
-    }
-    if (active !== null && active >= 0 && active < chart.placed.length) {
-      return active;
-    }
-    return chart.placed.length - 1;
-  });
-
-  const shown = $derived(
-    active !== null && chart !== null && active >= 0 && active < chart.placed.length
-      ? chart.placed[active]
+  const scrubbedIndex = $derived(
+    chart !== null && active !== null && active >= 0 && active < chart.placed.length
+      ? active
       : null,
   );
 
@@ -61,7 +51,7 @@
     return Number.isFinite(Date.parse(iso)) ? utcTitle(iso) : undefined;
   }
 
-  function follow(event: PointerEvent & { currentTarget: HTMLElement }) {
+  function updateFromPointer(event: PointerEvent & { currentTarget: HTMLElement }) {
     if (chart === null) {
       return;
     }
@@ -73,7 +63,37 @@
     }
   }
 
-  function leave(event: PointerEvent & { currentTarget: HTMLElement }) {
+  function startScrub(event: PointerEvent & { currentTarget: HTMLElement }) {
+    if (!event.isPrimary || event.button !== 0) {
+      return;
+    }
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    updateFromPointer(event);
+  }
+
+  function moveScrub(event: PointerEvent & { currentTarget: HTMLElement }) {
+    if (!event.isPrimary) {
+      return;
+    }
+    const isCaptured =
+      event.currentTarget.hasPointerCapture?.(event.pointerId) ?? event.buttons !== 0;
+    if (event.pointerType === "mouse" || isCaptured) {
+      updateFromPointer(event);
+    }
+  }
+
+  function leaveScrub(event: PointerEvent & { currentTarget: HTMLElement }) {
+    const isCaptured = event.currentTarget.hasPointerCapture?.(event.pointerId) ?? false;
+    if (event.pointerType !== "mouse" || isCaptured) {
+      return;
+    }
+    if (typeof document !== "undefined" && document.activeElement === event.currentTarget) {
+      return;
+    }
+    active = null;
+  }
+
+  function cancelScrub(event: PointerEvent & { currentTarget: HTMLElement }) {
     if (typeof document !== "undefined" && document.activeElement === event.currentTarget) {
       return;
     }
@@ -81,10 +101,18 @@
   }
 
   function step(event: KeyboardEvent) {
-    if (chart === null) {
+    if (chart === null || event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }
-    const next = stepChartPointIndex(event.key, activeIndex, chart.placed.length);
+    if (event.key === "Escape") {
+      if (scrubbedIndex !== null) {
+        event.preventDefault();
+        active = null;
+      }
+      return;
+    }
+    const current = scrubbedIndex ?? chart.placed.length - 1;
+    const next = stepChartPointIndex(event.key, current, chart.placed.length);
     if (next === null) {
       return;
     }
@@ -92,6 +120,15 @@
     active = next;
   }
 </script>
+
+{#snippet axisBound(iso: string, labelText: string)}
+  {@const title = safeUtcTitle(iso)}
+  {#if title !== undefined}
+    <time datetime={iso} {title}>{labelText}</time>
+  {:else}
+    <span>{labelText}</span>
+  {/if}
+{/snippet}
 
 {#snippet valuesTable()}
   <details class="text-xs text-fg-secondary">
@@ -104,8 +141,8 @@
         columns={[{ label: "Time" }, { label: "Value", align: "right" }]}
         density="compact"
         variant="embedded"
+        maxHeight="sm"
         stickyHeader={true}
-        scrollClass="max-h-64 overflow-y-auto"
       >
         {#each points as point}
           <tr>
@@ -121,15 +158,19 @@
 {/snippet}
 
 {#if chart}
+  {@const pointCount = chart.placed.length}
   {@const first = chart.placed[0]}
-  {@const last = chart.placed[chart.placed.length - 1]}
-  {@const marked = shown ?? last}
+  {@const last = chart.placed[pointCount - 1]}
+  {@const markedIndex = scrubbedIndex ?? pointCount - 1}
+  {@const marked = chart.placed[markedIndex]}
+  {@const shown = scrubbedIndex === null ? null : marked}
+  {@const pointNumber = markedIndex + 1}
   {@const markedTime = formatTimestamp(marked.at, $viewerZone)}
   <figure class="space-y-2">
     <figcaption
       class="flex flex-wrap items-baseline justify-between gap-2 text-xs text-fg-secondary"
     >
-      <div class="flex flex-wrap items-baseline gap-x-2" aria-live="polite" aria-atomic="true">
+      <div class="flex flex-wrap items-baseline gap-x-2">
         <span class="text-sm font-semibold tabular-nums text-fg-primary">
           {formatPoint(marked.value)}
         </span>
@@ -138,7 +179,7 @@
           <span>(latest)</span>
         {:else}
           <span class="font-mono text-[11px] tabular-nums">
-            Point {activeIndex + 1} of {points.length}
+            Point {pointNumber} of {pointCount}
           </span>
         {/if}
       </div>
@@ -164,16 +205,17 @@
         role="slider"
         tabindex="0"
         aria-label={`Chart of ${label}: from ${formatPoint(first.value)} to ` +
-          `${formatPoint(last.value)}, ${points.length} points${lineText}. ` +
+          `${formatPoint(last.value)}, ${pointCount} points${lineText}. ` +
           "The table below has each value."}
         aria-valuemin={1}
-        aria-valuemax={points.length}
-        aria-valuenow={activeIndex + 1}
+        aria-valuemax={pointCount}
+        aria-valuenow={pointNumber}
         aria-valuetext={`${formatPoint(marked.value)} at ${markedTime}, ` +
-          `point ${activeIndex + 1} of ${points.length}`}
-        onpointermove={follow}
-        onpointerdown={follow}
-        onpointerleave={leave}
+          `point ${pointNumber} of ${pointCount}`}
+        onpointermove={moveScrub}
+        onpointerdown={startScrub}
+        onpointerleave={leaveScrub}
+        onpointercancel={cancelScrub}
         onkeydown={step}
         onblur={() => (active = null)}
       >
@@ -240,8 +282,8 @@
           class="col-start-2 mt-1 flex items-center justify-between gap-2 tabular-nums"
           aria-hidden="true"
         >
-          <time datetime={first.at} title={safeUtcTitle(first.at)}>{axisBounds[0]}</time>
-          <time datetime={last.at} title={safeUtcTitle(last.at)}>{axisBounds[1]}</time>
+          {@render axisBound(first.at, axisBounds[0])}
+          {@render axisBound(last.at, axisBounds[1])}
         </div>
       {/if}
     </div>

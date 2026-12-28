@@ -16,6 +16,7 @@
   export type DataTableColumns = readonly [DataTableColumn, ...DataTableColumn[]];
 
   export type DataTableDensity = "default" | "compact";
+  export type DataTableMaxHeight = "sm" | "md" | "lg";
 
   interface DataTableDensityStyle {
     readonly thead: string;
@@ -23,19 +24,23 @@
     readonly tbody: string;
   }
 
-  interface Props {
+  interface BaseProps {
     caption: string;
     captionVisible?: boolean;
     columns: DataTableColumns;
     density?: DataTableDensity;
     variant?: DataTableVariant;
-    stickyHeader?: boolean;
-    scrollClass?: string;
     stickyLastColumn?: boolean;
     class?: string;
     header?: Snippet;
     children: Snippet;
   }
+
+  type DataTableScrollProps =
+    | { maxHeight?: undefined; stickyHeader?: false }
+    | { maxHeight: DataTableMaxHeight; stickyHeader?: boolean };
+
+  type Props = BaseProps & DataTableScrollProps;
 
   const COLUMNS_MAX = 32;
 
@@ -45,8 +50,8 @@
     columns,
     density = "default",
     variant = "card",
+    maxHeight = undefined,
     stickyHeader = false,
-    scrollClass = "",
     stickyLastColumn = false,
     class: className = "",
     header,
@@ -105,6 +110,23 @@
     left: "",
     right: "text-right",
   };
+
+  const maxHeightClasses: Record<DataTableMaxHeight, string> = {
+    sm: "max-h-64 overflow-y-auto",
+    md: "max-h-80 overflow-y-auto",
+    lg: "max-h-96 overflow-y-auto",
+  };
+
+  function resolveMaxHeightClass(value: DataTableMaxHeight | undefined): string {
+    if (value === undefined) {
+      return "";
+    }
+    const heightClass = maxHeightClasses[value];
+    if (heightClass === undefined) {
+      throw new Error(`Invariant violation: unknown DataTableMaxHeight ${String(value)}`);
+    }
+    return heightClass;
+  }
 
   function resolveDensityStyle(value: DataTableDensity): DataTableDensityStyle {
     const style = densityStyles[value];
@@ -169,9 +191,14 @@
 
   const resolved = $derived.by(() => {
     validateTableProps(caption, columns);
+    const maxHeightClass = resolveMaxHeightClass(maxHeight);
+    if (stickyHeader && maxHeight === undefined) {
+      throw new Error("Invariant violation: DataTable stickyHeader requires maxHeight");
+    }
     return {
       style: resolveDensityStyle(density),
       variant: resolveVariant(variant),
+      maxHeightClass,
     };
   });
 </script>
@@ -182,6 +209,7 @@
   {/if}
   <div
     class="data-table-frame relative"
+    data-sticky-header={stickyHeader ? "true" : undefined}
     data-sticky-last-column={stickyLastColumn ? "true" : undefined}
     data-scroll-start={fades.showStartFade ? "true" : undefined}
     data-scroll-end={fades.showEndFade ? "true" : undefined}
@@ -204,7 +232,15 @@
         ]}
       ></div>
     {/if}
-    <div bind:this={scrollEl} onscroll={syncScrollFades} class={["overflow-x-auto", scrollClass]}>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div
+      bind:this={scrollEl}
+      onscroll={syncScrollFades}
+      tabindex={resolved.maxHeightClass ? 0 : undefined}
+      role={resolved.maxHeightClass ? "region" : undefined}
+      aria-label={resolved.maxHeightClass ? caption : undefined}
+      class={["overflow-x-auto", resolved.maxHeightClass]}
+    >
       <table class="w-full border-collapse text-left text-sm">
         <caption
           class={captionVisible
@@ -286,7 +322,16 @@
     z-index: 20;
   }
 
-  .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"] thead th:last-child,
+  .data-table-frame[data-sticky-header="true"] {
+    --sticky-header-border: inset 0 -1px 0 var(--color-border-subtle);
+  }
+
+  .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"] thead th:last-child {
+    box-shadow:
+      -8px 0 14px -8px var(--color-surface-overlay),
+      var(--sticky-header-border, 0 0 0 0 transparent);
+  }
+
   .data-table-frame[data-sticky-last-column="true"][data-scroll-end="true"]
     tbody
     :global(tr > td:last-child:not([colspan]):not(:first-child)) {

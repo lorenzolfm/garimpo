@@ -5,7 +5,7 @@ import type {
   AnalysisTriggerName,
 } from "$lib/analyses";
 import type { DesignScreenView, DesignView } from "$lib/design-canvas";
-import { formatTimestamp } from "$lib/format";
+import { formatTimestampParts } from "$lib/format";
 
 export const LOOP_NAME_MAX_LENGTH = 80;
 export const PROSE_MAX_LENGTH = 2000;
@@ -454,29 +454,39 @@ export function nearestChartPointIndex(
     return null;
   }
   const x = ((clientX - boxLeft) / boxWidth) * chartWidth;
-  let closest = 0;
-  let best = Math.abs(placed[0].x - x);
-  for (let index = 1; index < placed.length; index += 1) {
+  if (!Number.isFinite(x)) {
+    return null;
+  }
+  let closest = -1;
+  let best = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < placed.length; index += 1) {
     const distance = Math.abs(placed[index].x - x);
-    if (distance < best) {
+    if (Number.isFinite(distance) && distance < best) {
       best = distance;
       closest = index;
     }
   }
-  return closest;
+  return closest === -1 ? null : closest;
 }
 
 export function stepChartPointIndex(key: string, current: number, count: number): number | null {
-  if (count <= 0) {
+  if (!Number.isInteger(count) || count <= 0 || !Number.isInteger(current)) {
     return null;
   }
   const last = count - 1;
   const clamped = Math.max(0, Math.min(last, current));
+  const largeStep = Math.max(1, Math.round(last / 10));
   switch (key) {
     case "ArrowLeft":
+    case "ArrowDown":
       return Math.max(0, clamped - 1);
     case "ArrowRight":
+    case "ArrowUp":
       return Math.min(last, clamped + 1);
+    case "PageDown":
+      return Math.max(0, clamped - largeStep);
+    case "PageUp":
+      return Math.min(last, clamped + largeStep);
     case "Home":
       return 0;
     case "End":
@@ -491,22 +501,27 @@ export function formatChartAxisBounds(
   lastIso: string,
   zone: string,
 ): [string, string] {
-  const firstFull = formatTimestamp(firstIso, zone, "full");
-  const lastFull = formatTimestamp(lastIso, zone, "full");
-  if (firstFull === "—" || lastFull === "—") {
-    return [firstFull, lastFull];
+  const first = formatTimestampParts(firstIso, zone);
+  const last = formatTimestampParts(lastIso, zone);
+  if (first === null || last === null) {
+    const formatFallback = (parts: ReturnType<typeof formatTimestampParts>): string =>
+      parts === null
+        ? "—"
+        : `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+    return [formatFallback(first), formatFallback(last)];
   }
-  const [firstDate, firstClock] = firstFull.split(" ");
-  const [lastDate, lastClock] = lastFull.split(" ");
-  const firstHm = firstClock.slice(0, 5);
-  const lastHm = lastClock.slice(0, 5);
+  const firstDate = `${first.year}-${first.month}-${first.day}`;
+  const lastDate = `${last.year}-${last.month}-${last.day}`;
+  const firstHm = `${first.hour}:${first.minute}`;
+  const lastHm = `${last.hour}:${last.minute}`;
   if (firstDate === lastDate) {
-    const showSeconds =
-      firstHm === lastHm || firstClock.slice(6, 8) !== "00" || lastClock.slice(6, 8) !== "00";
-    return showSeconds ? [firstClock, lastClock] : [firstHm, lastHm];
+    const showSeconds = firstHm === lastHm || first.second !== "00" || last.second !== "00";
+    return showSeconds
+      ? [`${firstHm}:${first.second}`, `${lastHm}:${last.second}`]
+      : [firstHm, lastHm];
   }
-  if (firstDate.slice(0, 4) === lastDate.slice(0, 4)) {
-    return [`${firstDate.slice(5)} ${firstHm}`, `${lastDate.slice(5)} ${lastHm}`];
+  if (first.year === last.year) {
+    return [`${first.month}-${first.day} ${firstHm}`, `${last.month}-${last.day} ${lastHm}`];
   }
   return [`${firstDate} ${firstHm}`, `${lastDate} ${lastHm}`];
 }
