@@ -491,6 +491,82 @@ describe("dispatch inputs helpers and modal", () => {
     assert.match(submit[0], /\sdisabled(?:=|\s|>)/);
   });
 
+  it("renders SHA format guidance, 44px action buttons, and error banner markup", () => {
+    const project = {
+      id: "7",
+      slug: "garimpo",
+      repository: "lorenzolfm/garimpo",
+      defaultBranch: "main",
+      dispatchInputs: [],
+    };
+    const { body } = render(DispatchRunModal, {
+      props: {
+        open: true,
+        project,
+        initialBranch: "main",
+        initialSha: "22aa6a2",
+        initialProblem: "Dispatch failed: invalid commit SHA.",
+        onSubmitStart: () => true,
+        onSubmitEnd: () => {},
+        onClose: () => {},
+      },
+    });
+
+    const shaInput = /<input\b[^>]*name="sha"[^>]*>/.exec(body);
+    assert.ok(shaInput, "expected Commit SHA input");
+    assert.match(shaInput[0], /pattern="\[0-9a-fA-F\]\{40\}"/);
+    assert.match(shaInput[0], /title="[^"]*40-character hexadecimal[^"]*"/);
+    const shaDescribedBy = /aria-describedby="([^"]+)"/.exec(shaInput[0]);
+    assert.ok(shaDescribedBy, "expected aria-describedby on Commit SHA input");
+    const shaHintPattern = new RegExp(
+      `<p\\b[^>]*id="${shaDescribedBy[1]}"[^>]*>` +
+        `\\s*Full 40-char hex SHA, or leave blank\\.\\s*</p>`,
+    );
+    assert.match(body, shaHintPattern);
+
+    const closeBtn = /<button\b[^>]*aria-label="Close modal"[^>]*>/.exec(body);
+    assert.ok(closeBtn, "expected Close modal button");
+    for (const cls of ["min-h-11", "min-w-11", "px-4", "py-2.5", "text-sm"]) {
+      assert.match(closeBtn[0], new RegExp(`\\b${cls.replace(".", "\\.")}\\b`));
+    }
+
+    const cancelPattern = new RegExp(
+      `(<button\\b[^>]*type="button"[^>]*>)(?:<!--[\\s\\S]*?-->|\\s)*Cancel` +
+        `(?:<!--[\\s\\S]*?-->|\\s)*</button>`,
+    );
+    const cancelBtn = cancelPattern.exec(body);
+    assert.ok(cancelBtn, "expected Cancel button");
+    for (const cls of ["min-h-11", "px-4", "py-2.5", "text-sm"]) {
+      assert.match(cancelBtn[1], new RegExp(`\\b${cls.replace(".", "\\.")}\\b`));
+    }
+    assert.doesNotMatch(cancelBtn[1], /\b(?:py-1\.5|text-xs)\b/);
+
+    const submitBtn = /<button\b[^>]*type="submit"[^>]*>/.exec(body);
+    assert.ok(submitBtn, "expected Run now submit button");
+    for (const cls of ["min-h-11", "px-4", "py-2.5", "text-sm"]) {
+      assert.match(submitBtn[0], new RegExp(`\\b${cls.replace(".", "\\.")}\\b`));
+    }
+    assert.doesNotMatch(submitBtn[0], /\b(?:py-1\.5|text-xs)\b/);
+
+    assert.match(
+      body,
+      /<div\b[^>]*role="alert"[^>]*>[\s\S]*Dispatch failed: invalid commit SHA\.[\s\S]*<\/div>/,
+    );
+
+    const { body: cleanBody } = render(DispatchRunModal, {
+      props: {
+        open: true,
+        project,
+        initialBranch: "main",
+        initialSha: "",
+        onSubmitStart: () => true,
+        onSubmitEnd: () => {},
+        onClose: () => {},
+      },
+    });
+    assert.doesNotMatch(cleanBody, /role="alert"/);
+  });
+
   it("wires dispatch controls into project and run routes with shared server actions", async () => {
     const emptyChild = createRawSnippet(() => ({ render: () => "<div>overview</div>" }));
     const context = new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]);

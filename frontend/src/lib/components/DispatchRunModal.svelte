@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -63,6 +63,7 @@
   const subtitleId = `${uid}-subtitle`;
   const branchId = `${uid}-branch`;
   const shaId = `${uid}-sha`;
+  const shaHintId = `${uid}-sha-hint`;
 
   function resolveInitialBranch(
     target: DispatchRunProject | null,
@@ -103,6 +104,10 @@
   let loadingInputs = $state(false);
   let loadError = $state<string | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
+  let branchInputEl = $state<HTMLInputElement | undefined>(undefined);
+  let errorBannerEl = $state<HTMLDivElement | null>(null);
+  let errorSequence = $state(0);
+  let errorSequenceCounter = 0;
   let wasOpen = false;
   let previouslyFocused: HTMLElement | null = null;
   let fetchEpoch = 0;
@@ -111,6 +116,11 @@
   const trimmedBranch = $derived(branch.trim());
   const branchSynced = $derived(isDispatchBranchSynced(branch, loadedBranch));
   const submitDisabled = $derived(submitting || loadingInputs || !branchSynced);
+
+  function bumpErrorSequence() {
+    errorSequenceCounter += 1;
+    errorSequence = errorSequenceCounter;
+  }
 
   function clearBranchReloadTimer() {
     if (branchReloadTimer !== null) {
@@ -137,12 +147,17 @@
       specs = initialSpecs(project, loadedBranch);
       values = { ...defaultDispatchInputValues(specs), ...initialInputs };
       submitProblem = initialProblem;
+      if (initialProblem) {
+        bumpErrorSequence();
+      }
       reloadInputsIfUnsynced();
       if (typeof document !== "undefined") {
         previouslyFocused =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        queueMicrotask(() => {
-          dialogEl?.focus();
+        void tick().then(() => {
+          if (open) {
+            (branchInputEl ?? dialogEl)?.focus();
+          }
         });
       }
     } else if (!open && wasOpen) {
@@ -154,6 +169,13 @@
       previouslyFocused = null;
     }
     wasOpen = open;
+  });
+
+  $effect(() => {
+    if (open && (submitProblem !== null || loadError !== null)) {
+      void errorSequence;
+      errorBannerEl?.scrollIntoView?.({ block: "nearest" });
+    }
   });
 
   function scheduleBranchReload() {
@@ -191,6 +213,7 @@
       }
       if (!response.ok) {
         loadError = body.problem ?? body.error ?? "Could not load dispatch inputs for this branch.";
+        bumpErrorSequence();
         return;
       }
       const nextSpecs = body.inputs ?? [];
@@ -203,6 +226,7 @@
     } catch {
       if (epoch === fetchEpoch) {
         loadError = "Could not load dispatch inputs for this branch.";
+        bumpErrorSequence();
       }
     } finally {
       if (epoch === fetchEpoch) {
@@ -278,7 +302,8 @@
         </div>
         <Button
           variant="secondary"
-          size="sm"
+          size="md"
+          class="min-h-11 min-w-11 shrink-0"
           aria-label="Close modal"
           disabled={submitting}
           onclick={onClose}
@@ -309,6 +334,7 @@
             try {
               if (result.type === "failure" || result.type === "error") {
                 submitProblem = dispatchFailureMessage(result);
+                bumpErrorSequence();
                 return;
               }
               await update({ navigate: false });
@@ -324,24 +350,36 @@
         <HiddenInput name="projectId" value={project.id} />
 
         <div class="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
-          {#if submitProblem}
-            <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{submitProblem}</AlertBanner>
-          {/if}
-          {#if loadError}
-            <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
-              {loadError}
-              {#snippet action()}
-                <Button type="button" variant="warning" size="sm" onclick={reloadInputsIfUnsynced}>
-                  Retry
-                </Button>
-              {/snippet}
-            </AlertBanner>
+          {#if submitProblem || loadError}
+            <div bind:this={errorBannerEl} class="space-y-3">
+              {#if submitProblem}
+                <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">
+                  {submitProblem}
+                </AlertBanner>
+              {/if}
+              {#if loadError}
+                <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
+                  {loadError}
+                  {#snippet action()}
+                    <Button
+                      type="button"
+                      variant="warning"
+                      size="sm"
+                      onclick={reloadInputsIfUnsynced}
+                    >
+                      Retry
+                    </Button>
+                  {/snippet}
+                </AlertBanner>
+              {/if}
+            </div>
           {/if}
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <TextInput
               id={branchId}
               name="branch"
+              bind:element={branchInputEl}
               bind:value={branch}
               required
               size="sm"
@@ -354,17 +392,24 @@
                 {@render fieldLabel("Branch", true)}
               {/snippet}
             </TextInput>
-            <TextInput
-              id={shaId}
-              name="sha"
-              label="Commit (optional)"
-              bind:value={sha}
-              placeholder="Latest on branch"
-              pattern={"[0-9a-fA-F]{40}"}
-              size="sm"
-              mono
-              class="w-full"
-            />
+            <div class="space-y-1">
+              <TextInput
+                id={shaId}
+                name="sha"
+                label="Commit (optional)"
+                bind:value={sha}
+                placeholder="Latest on branch"
+                pattern={"[0-9a-fA-F]{40}"}
+                title="Enter a full 40-character hexadecimal commit SHA, or leave blank."
+                aria-describedby={shaHintId}
+                size="sm"
+                mono
+                class="w-full"
+              />
+              <p id={shaHintId} class="text-xs text-fg-muted">
+                Full 40-char hex SHA, or leave blank.
+              </p>
+            </div>
           </div>
 
           <div class="border-t border-border-subtle"></div>
@@ -525,13 +570,20 @@
           <Button
             type="button"
             variant="secondary"
-            size="sm"
+            size="md"
+            class="min-h-11"
             disabled={submitting}
             onclick={onClose}
           >
             Cancel
           </Button>
-          <Button type="submit" variant="primary" size="sm" disabled={submitDisabled}>
+          <Button
+            type="submit"
+            variant="primary"
+            size="md"
+            class="min-h-11"
+            disabled={submitDisabled}
+          >
             {submitting ? "Queuing…" : "Run now"}
           </Button>
         </div>
