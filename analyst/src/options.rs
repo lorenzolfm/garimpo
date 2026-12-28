@@ -34,7 +34,6 @@ options (save-token):
 
 const ARGUMENTS_MAX: usize = 48;
 const CLAUDE_BINARY_DEFAULT: &str = "claude";
-const MODEL_BYTES_MAX: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -47,20 +46,24 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiOptions {
     pub provider: crate::api::Provider,
-    pub model: String,
-    pub api_url: String,
+    pub model: crate::harness::ModelName,
+    pub api_url: crate::api::Endpoint,
     pub api_key_file: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessOptions {
+    Claude { binary: String, model: Option<crate::harness::ModelName> },
+    Api(ApiOptions),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
     pub server: String,
-    pub mcp_url: String,
+    pub mcp_url: crate::api::Endpoint,
     pub state_dir: std::path::PathBuf,
     pub token_file: Option<std::path::PathBuf>,
-    pub claude_binary: String,
-    pub claude_model: Option<String>,
-    pub api: Option<ApiOptions>,
+    pub harness: HarnessOptions,
     pub browser_binary: Option<String>,
     pub axe_script: Option<std::path::PathBuf>,
 }
@@ -185,11 +188,11 @@ fn is_url(raw: &str, schemes: &[&str]) -> bool {
             .any(|scheme| raw.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty()))
 }
 
-fn is_model_name(model: &str) -> bool {
-    !model.is_empty()
-        && model.len() <= MODEL_BYTES_MAX
-        && model.starts_with(|first: char| first.is_ascii_alphanumeric())
-        && model.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"[]._:-".contains(&byte))
+fn validate_binary(flag: &'static str, binary: &str) -> Result<(), UsageError> {
+    if binary.trim().is_empty() || binary.contains('\0') {
+        return Err(UsageError::Invalid { flag, reason: "must not be empty or contain NUL" });
+    }
+    Ok(())
 }
 
 impl RunOptions {
@@ -244,39 +247,23 @@ impl RunOptions {
                          TLS built in, so reach the gRPC port inside the cluster or the tailnet",
             });
         }
-        let mcp_url = mcp_url.ok_or(UsageError::Missing("--mcp-url"))?;
-        if !is_url(&mcp_url, &["http://", "https://"]) {
-            return Err(UsageError::Invalid {
+        let mcp_url_raw = mcp_url.ok_or(UsageError::Missing("--mcp-url"))?;
+        let mcp_url =
+            crate::api::Endpoint::parse(&mcp_url_raw).map_err(|_| UsageError::Invalid {
                 flag: "--mcp-url",
                 reason: "must be an http:// or https:// URL, as https://garimpo.example/mcp",
-            });
-        }
+            })?;
         let state_dir =
             absolute("--state-dir", state_dir.ok_or(UsageError::Missing("--state-dir"))?)?;
         let token_file = token_file.map(|raw| absolute("--token-file", raw)).transpose()?;
-        let claude_binary = claude_binary.unwrap_or_else(|| CLAUDE_BINARY_DEFAULT.to_owned());
-        for (flag, binary) in [
-            ("--claude-binary", Some(&claude_binary)),
-            ("--browser-binary", browser_binary.as_ref()),
-        ] {
-            if binary.is_some_and(|binary| binary.trim().is_empty() || binary.contains('\0')) {
-                return Err(UsageError::Invalid {
-                    flag,
-                    reason: "must not be empty or contain NUL",
-                });
-            }
+        if let Some(binary) = &browser_binary {
+            validate_binary("--browser-binary", binary)?;
         }
         let axe_script = axe_script.map(|raw| absolute("--axe-script", raw)).transpose()?;
         if axe_script.is_some() && browser_binary.is_none() {
             return Err(UsageError::Invalid {
                 flag: "--axe-script",
                 reason: "needs --browser-binary, which opens the pages to check",
-            });
-        }
-        if claude_model.as_ref().is_some_and(|model| !is_model_name(model)) {
-            return Err(UsageError::Invalid {
-                flag: "--claude-model",
-                reason: "must be a model's name, as sonnet",
             });
         }
         let provider_raw = match model_provider {
@@ -295,29 +282,27 @@ impl RunOptions {
             Some(value) => Some(value),
             None => read_env(&lookup, "MODEL_API_KEY_FILE", "--model-api-key-file")?,
         };
-        let api =
-            parse_api_options(provider_raw.as_deref(), name_raw, api_url_raw, api_key_file_raw)?;
-        Ok(Self {
-            server,
-            mcp_url,
-            state_dir,
-            token_file,
+        let harness = parse_harness_options(
             claude_binary,
             claude_model,
-            api,
-            browser_binary,
-            axe_script,
-        })
+            provider_raw.as_deref(),
+            name_raw,
+            api_url_raw,
+            api_key_file_raw,
+        )?;
+        Ok(Self { server, mcp_url, state_dir, token_file, harness, browser_binary, axe_script })
     }
 }
 
-fn parse_api_options(
+fn parse_harness_options(
+    claude_binary: Option<String>,
+    claude_model: Option<String>,
     provider_raw: Option<&str>,
     name_raw: Option<String>,
     api_url_raw: Option<String>,
     api_key_file_raw: Option<String>,
-) -> Result<Option<ApiOptions>, UsageError> {
-    let provider = match provider_raw.map(|raw| raw.trim().to_ascii_lowercase()) {
+) -> Result<HarnessOptions, UsageError> {
+    let api_provider = match provider_raw.map(|raw| raw.trim().to_ascii_lowercase()) {
         None => {
             if api_key_file_raw.is_none() {
                 if name_raw.is_some() {
@@ -332,9 +317,10 @@ fn parse_api_options(
                         reason: "requires --model-api-key-file (or MODEL_API_KEY_FILE)",
                     });
                 }
-                return Ok(None);
+                None
+            } else {
+                Some(crate::api::Provider::Anthropic)
             }
-            crate::api::Provider::Anthropic
         },
         Some(ref name) if name == crate::claude::NAME => {
             if api_key_file_raw.is_some() {
@@ -343,37 +329,69 @@ fn parse_api_options(
                     reason: "cannot be used when --model-provider is 'claude'",
                 });
             }
-            return Ok(None);
+            if name_raw.is_some() {
+                return Err(UsageError::Invalid {
+                    flag: "--model-name",
+                    reason: "cannot be used when --model-provider is 'claude'; use --claude-model",
+                });
+            }
+            if api_url_raw.is_some() {
+                return Err(UsageError::Invalid {
+                    flag: "--model-api-url",
+                    reason: "cannot be used when --model-provider is 'claude'",
+                });
+            }
+            None
         },
-        Some(ref name) => crate::api::Provider::parse(name).map_err(|_| UsageError::Invalid {
-            flag: "--model-provider",
-            reason: "must be 'claude', 'anthropic', or 'openai'",
-        })?,
+        Some(ref name) => {
+            Some(crate::api::Provider::parse(name).map_err(|_| UsageError::Invalid {
+                flag: "--model-provider",
+                reason: "must be 'claude', 'anthropic', or 'openai'",
+            })?)
+        },
     };
+    let Some(provider) = api_provider else {
+        let binary = claude_binary.unwrap_or_else(|| CLAUDE_BINARY_DEFAULT.to_owned());
+        validate_binary("--claude-binary", &binary)?;
+        let model = claude_model
+            .map(|raw| {
+                crate::harness::ModelName::parse(&raw).map_err(|_| UsageError::Invalid {
+                    flag: "--claude-model",
+                    reason: "must be a model's name, as sonnet",
+                })
+            })
+            .transpose()?;
+        return Ok(HarnessOptions::Claude { binary, model });
+    };
+    if claude_binary.is_some() {
+        return Err(UsageError::Invalid {
+            flag: "--claude-binary",
+            reason: "cannot be used with an API model provider",
+        });
+    }
+    if claude_model.is_some() {
+        return Err(UsageError::Invalid {
+            flag: "--claude-model",
+            reason: "cannot be used with an API model provider; use --model-name",
+        });
+    }
     let api_key_file = absolute(
         "--model-api-key-file",
         api_key_file_raw.ok_or(UsageError::Missing("--model-api-key-file"))?,
     )?;
-    let model = name_raw.ok_or(UsageError::Missing("--model-name"))?;
-    if !is_model_name(&model) {
-        return Err(UsageError::Invalid {
-            flag: "--model-name",
-            reason: "must be a model's name, as claude-sonnet-4-20250514 or gpt-4.1",
-        });
-    }
+    let raw_model = name_raw.ok_or(UsageError::Missing("--model-name"))?;
+    let model = crate::harness::ModelName::parse(&raw_model).map_err(|_| UsageError::Invalid {
+        flag: "--model-name",
+        reason: "must be a model's name, as claude-sonnet-4-20250514 or gpt-4.1",
+    })?;
     let api_url = match api_url_raw {
-        Some(url) => {
-            if !is_url(&url, &["http://", "https://"]) {
-                return Err(UsageError::Invalid {
-                    flag: "--model-api-url",
-                    reason: "must be an http:// or https:// URL",
-                });
-            }
-            url
-        },
-        None => provider.default_api_url().to_owned(),
+        Some(url) => crate::api::Endpoint::parse(&url).map_err(|_| UsageError::Invalid {
+            flag: "--model-api-url",
+            reason: "must be an http:// or https:// URL without query, fragment or userinfo",
+        })?,
+        None => provider.default_endpoint(),
     };
-    Ok(Some(ApiOptions { provider, model, api_url, api_key_file }))
+    Ok(HarnessOptions::Api(ApiOptions { provider, model, api_url, api_key_file }))
 }
 
 #[cfg(test)]
@@ -419,8 +437,11 @@ mod tests {
     #[test]
     fn run_needs_both_endpoints_and_a_state_dir() {
         let options = run(&[]).unwrap();
-        assert_eq!(options.claude_binary, "claude");
-        assert_eq!((options.token_file, options.claude_model, options.api), (None, None, None));
+        assert_eq!(
+            options.harness,
+            crate::options::HarnessOptions::Claude { binary: "claude".to_owned(), model: None }
+        );
+        assert_eq!(options.token_file, None);
         for missing in [0, 2, 4] {
             let mut words = vec!["run"];
             words.extend(REQUIRED.iter().enumerate().filter_map(|(index, word)| {
@@ -437,7 +458,13 @@ mod tests {
         let both = run(&[&["--browser-binary", "google-chrome"][..], &axe].concat()).unwrap();
         assert_eq!(both.axe_script.unwrap(), std::path::Path::new("/axe.min.js"));
         let model = run(&["--claude-model", "sonnet", "--token-file", "/run/pair"]).unwrap();
-        assert_eq!(model.claude_model.as_deref(), Some("sonnet"));
+        assert_eq!(
+            model.harness,
+            crate::options::HarnessOptions::Claude {
+                binary: "claude".to_owned(),
+                model: Some(crate::harness::ModelName::parse("sonnet").unwrap()),
+            }
+        );
         assert_eq!(model.token_file.as_deref(), Some(std::path::Path::new("/run/pair")));
     }
 
@@ -453,11 +480,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            from_env.api,
-            Some(crate::options::ApiOptions {
+            from_env.harness,
+            crate::options::HarnessOptions::Api(crate::options::ApiOptions {
                 provider: crate::api::Provider::OpenAi,
-                model: "gpt-4.1".to_owned(),
-                api_url: crate::api::OPENAI_API.to_owned(),
+                model: crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+                api_url: crate::api::Provider::OpenAi.default_endpoint(),
                 api_key_file: std::path::PathBuf::from("/run/secrets/openai-key"),
             })
         );
@@ -471,11 +498,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            default_anthropic.api,
-            Some(crate::options::ApiOptions {
+            default_anthropic.harness,
+            crate::options::HarnessOptions::Api(crate::options::ApiOptions {
                 provider: crate::api::Provider::Anthropic,
-                model: "claude-sonnet-4-20250514".to_owned(),
-                api_url: crate::api::ANTHROPIC_API.to_owned(),
+                model: crate::harness::ModelName::parse("claude-sonnet-4-20250514").unwrap(),
+                api_url: crate::api::Provider::Anthropic.default_endpoint(),
                 api_key_file: std::path::PathBuf::from("/run/secrets/anthropic-key"),
             })
         );
@@ -500,19 +527,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            cli_overrides_env.api,
-            Some(crate::options::ApiOptions {
+            cli_overrides_env.harness,
+            crate::options::HarnessOptions::Api(crate::options::ApiOptions {
                 provider: crate::api::Provider::Anthropic,
-                model: "claude-opus-4-20250514".to_owned(),
-                api_url: "https://proxy.example/anthropic".to_owned(),
+                model: crate::harness::ModelName::parse("claude-opus-4-20250514").unwrap(),
+                api_url: crate::api::Endpoint::parse("https://proxy.example/anthropic").unwrap(),
                 api_key_file: std::path::PathBuf::from("/run/secrets/cli-key"),
             })
         );
 
         let explicit_claude =
             run_with_env(&["--claude-model", "sonnet"], &[("MODEL_PROVIDER", "claude")]).unwrap();
-        assert_eq!(explicit_claude.api, None);
-        assert_eq!(explicit_claude.claude_model.as_deref(), Some("sonnet"));
+        assert_eq!(
+            explicit_claude.harness,
+            crate::options::HarnessOptions::Claude {
+                binary: "claude".to_owned(),
+                model: Some(crate::harness::ModelName::parse("sonnet").unwrap()),
+            }
+        );
     }
 
     #[test]
@@ -549,8 +581,52 @@ mod tests {
             .is_err()
         );
         assert!(
+            run_with_env(
+                &[],
+                &[
+                    ("MODEL_PROVIDER", "openai"),
+                    ("MODEL_NAME", "gpt-4.1"),
+                    ("MODEL_API_KEY_FILE", "/run/key"),
+                    ("MODEL_API_URL", "https://api.openai.com/v1?bad=1"),
+                ]
+            )
+            .is_err()
+        );
+        assert!(
             run_with_env(&[], &[("MODEL_PROVIDER", "claude"), ("MODEL_API_KEY_FILE", "/run/key")])
                 .is_err()
+        );
+        assert!(
+            run_with_env(&[], &[("MODEL_PROVIDER", "claude"), ("MODEL_NAME", "sonnet")]).is_err()
+        );
+        assert!(
+            run_with_env(
+                &[],
+                &[("MODEL_PROVIDER", "claude"), ("MODEL_API_URL", "https://proxy.example")]
+            )
+            .is_err()
+        );
+        assert!(
+            run_with_env(
+                &["--claude-model", "sonnet"],
+                &[
+                    ("MODEL_PROVIDER", "openai"),
+                    ("MODEL_NAME", "gpt-4.1"),
+                    ("MODEL_API_KEY_FILE", "/run/key"),
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            run_with_env(
+                &["--claude-binary", "/bin/claude"],
+                &[
+                    ("MODEL_PROVIDER", "openai"),
+                    ("MODEL_NAME", "gpt-4.1"),
+                    ("MODEL_API_KEY_FILE", "/run/key"),
+                ]
+            )
+            .is_err()
         );
     }
 

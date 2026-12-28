@@ -8,16 +8,20 @@ pub const OPENAI_NAME: &str = "openai";
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
 pub const OPENAI_API: &str = "https://api.openai.com";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
-pub const MODEL_BYTES_MAX: usize = 64;
+pub const URL_BYTES_MAX: usize = 2_048;
 
 const ANTHROPIC_PATH: &str = "/v1/messages";
 const OPENAI_PATH: &str = "/v1/chat/completions";
 const MAX_TOKENS: u32 = 8_192;
 const API_KEY_FILE_BYTES_MAX: usize = 64 * 1024;
+const API_KEY_READS_MAX: usize = API_KEY_FILE_BYTES_MAX + 1_024;
 const CA_CERT_PEM_BYTES_MAX: usize = 4 * 1024 * 1024;
+const REQUEST_BYTES_MAX: usize = 16 * 1024 * 1024;
 const RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
 const RESPONSE_FRAMES_MAX: usize = 8_192;
 const TOOL_OUTPUT_BYTES_MAX: usize = 512 * 1024;
+const TOOL_CALLS_PER_TURN_MAX: usize = 32;
+const TURNS_LIMIT_MAX: u32 = 100;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(3);
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const PAUSE_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
@@ -30,6 +34,25 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
     "/etc/pki/tls/certs/ca-bundle.crt",
     "/etc/ssl/cert.pem",
 ];
+
+const _: () = assert!(MAX_TOKENS > 0);
+const _: () = assert!(URL_BYTES_MAX > 0);
+const _: () = assert!(API_KEY_FILE_BYTES_MAX > 0);
+const _: () = assert!(API_KEY_READS_MAX > API_KEY_FILE_BYTES_MAX);
+const _: () = assert!(CA_CERT_PEM_BYTES_MAX > 0);
+const _: () = assert!(REQUEST_BYTES_MAX > 0);
+const _: () = assert!(RESPONSE_BYTES_MAX > 0);
+const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
+const _: () = assert!(TOOL_OUTPUT_BYTES_MAX > 0);
+const _: () = assert!(TOOL_OUTPUT_BYTES_MAX <= RESPONSE_BYTES_MAX);
+const _: () = assert!(TOOL_CALLS_PER_TURN_MAX > 0);
+const _: () = assert!(TURNS_LIMIT_MAX > 0);
+const _: () = assert!(!CONNECT_TIMEOUT.is_zero());
+const _: () = assert!(CONNECT_TIMEOUT.as_millis() < REQUEST_TIMEOUT.as_millis());
+const _: () = assert!(!PAUSE_DEFAULT.is_zero());
+const _: () = assert!(PAUSE_DEFAULT.as_secs() <= PAUSE_MAX.as_secs());
+const _: () = assert!(!PROVIDER_DOWN_PAUSE.is_zero());
+const _: () = assert!(PROVIDER_DOWN_PAUSE.as_secs() <= PAUSE_MAX.as_secs());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -60,6 +83,12 @@ impl Provider {
             Self::Anthropic => ANTHROPIC_API,
             Self::OpenAi => OPENAI_API,
         }
+    }
+
+    #[must_use]
+    pub fn default_endpoint(self) -> Endpoint {
+        Endpoint::parse(self.default_api_url())
+            .unwrap_or_else(|error| unreachable!("default API URL is valid: {error}"))
     }
 }
 
@@ -96,8 +125,16 @@ impl ApiKey {
         let mut file = std::fs::File::open(path)
             .map_err(|error| Error::ApiKey { reason: format!("{}: {error}", path.display()) })?;
         let mut bytes = zeroize::Zeroizing::new(vec![0_u8; API_KEY_FILE_BYTES_MAX + 1]);
+        let capacity = bytes.capacity();
         let mut len = 0_usize;
+        let mut reads = 0_usize;
         while len < bytes.len() {
+            if reads >= API_KEY_READS_MAX {
+                return Err(Error::ApiKey {
+                    reason: format!("{}: exceeded read limit", path.display()),
+                });
+            }
+            reads += 1;
             match file.read(&mut bytes[len..]) {
                 Ok(0) => break,
                 Ok(read) => len += read,
@@ -107,6 +144,8 @@ impl ApiKey {
                 },
             }
         }
+        assert_eq!(bytes.capacity(), capacity);
+        assert!(len <= bytes.len());
         if len > API_KEY_FILE_BYTES_MAX {
             return Err(Error::ApiKey {
                 reason: format!("{}: over {API_KEY_FILE_BYTES_MAX} bytes", path.display()),
@@ -154,34 +193,68 @@ impl ApiKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedUrl {
-    https: bool,
+pub struct Endpoint {
+    scheme: Scheme,
     host: String,
     port: u16,
     authority: String,
     base_path: String,
 }
 
-impl ParsedUrl {
-    fn parse(raw: &str) -> Result<Self, Error> {
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}://{}{}", self.scheme.as_str(), self.authority, self.base_path)
+    }
+}
+
+impl Endpoint {
+    pub fn parse(raw: &str) -> Result<Self, Error> {
         let err = |reason| Error::Url { url: raw.to_owned(), reason };
-        if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
+        if raw.is_empty() || raw.len() > URL_BYTES_MAX {
+            return Err(err("must be 1..=2048 bytes"));
+        }
+        if !raw.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(err("must hold printable ASCII without spaces"));
         }
-        let (https, rest) = if let Some(rest) = raw.strip_prefix("https://") {
-            (true, rest)
+        let (scheme, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+            (Scheme::Https, rest)
         } else if let Some(rest) = raw.strip_prefix("http://") {
-            (false, rest)
+            (Scheme::Http, rest)
         } else {
             return Err(err("must start with http:// or https://"));
         };
+        if rest.contains(['?', '#', '@', '\\', '"']) {
+            return Err(err("must not contain query, fragment, userinfo, backslash, or quotes"));
+        }
         let (authority_raw, path_raw) = match rest.find('/') {
             Some(index) => (&rest[..index], &rest[index..]),
             None => (rest, ""),
         };
-        if authority_raw.is_empty() || authority_raw.contains('@') {
-            return Err(err("invalid host"));
+        if authority_raw.is_empty() {
+            return Err(err("missing host"));
         }
         let (host, port_text) = if let Some(bracketed) = authority_raw.strip_prefix('[') {
             let (ipv6, tail) = bracketed.split_once(']').ok_or_else(|| err("invalid IPv6 host"))?;
@@ -192,6 +265,8 @@ impl ParsedUrl {
             } else {
                 return Err(err("invalid IPv6 authority"));
             }
+        } else if authority_raw.contains(['[', ']']) {
+            return Err(err("malformed host brackets"));
         } else if let Some((host, port)) = authority_raw.rsplit_once(':') {
             if host.contains(':') {
                 return Err(err("unbracketed IPv6 host"));
@@ -203,7 +278,7 @@ impl ParsedUrl {
         if host.is_empty() {
             return Err(err("missing host"));
         }
-        let default_port = if https { 443 } else { 80 };
+        let default_port = scheme.default_port();
         let port = match port_text {
             Some(text) => text.parse::<u16>().map_err(|_| err("invalid port"))?,
             None => default_port,
@@ -218,19 +293,33 @@ impl ParsedUrl {
         } else {
             format!("{host}:{port}")
         };
+        if http::HeaderValue::from_str(&authority).is_err() {
+            return Err(err("invalid Host header"));
+        }
         let base_path = path_raw.trim_end_matches('/').to_owned();
-        Ok(Self { https, host: host.to_owned(), port, authority, base_path })
+        if scheme == Scheme::Https
+            && rustls_pki_types::ServerName::try_from(host.to_owned()).is_err()
+        {
+            return Err(err("invalid TLS server name"));
+        }
+        let parsed = Self { scheme, host: host.to_owned(), port, authority, base_path };
+        if http::Uri::try_from(parsed.exact_path()).is_err()
+            || http::Uri::try_from(parsed.path_with_suffix("/")).is_err()
+        {
+            return Err(err("invalid URL path"));
+        }
+        assert!(parsed.port > 0);
+        assert_ne!(parsed.host, "");
+        Ok(parsed)
     }
 
-    fn connect_addr(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
+    #[must_use]
+    pub const fn is_https(&self) -> bool {
+        matches!(self.scheme, Scheme::Https)
     }
 
     fn path_with_suffix(&self, suffix: &str) -> String {
+        assert!(suffix.starts_with('/'));
         if self.base_path.is_empty() {
             suffix.to_owned()
         } else {
@@ -259,6 +348,7 @@ fn load_tls_config(ca_cert_file: Option<&std::path::Path>) -> Result<rustls::Cli
                 path.display()
             )));
         }
+        assert!(bytes.len() <= CA_CERT_PEM_BYTES_MAX);
         Ok(bytes)
     };
     let pem_bytes = if let Some(path) = ca_cert_file {
@@ -286,23 +376,23 @@ fn load_tls_config(ca_cert_file: Option<&std::path::Path>) -> Result<rustls::Cli
     if added == 0 {
         return Err(Error::Tls("CA certificate bundle contained zero certificates".to_owned()));
     }
+    assert!(added > 0);
     #[expect(deprecated, reason = "ring builds with stdenv.cc in Nix without cmake")]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    rustls::ClientConfig::builder_with_provider(provider)
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| Error::Tls(format!("TLS protocol setup: {error}")))?
         .with_root_certificates(roots)
-        .with_no_client_auth()
-        .into_ok()
+        .with_no_client_auth())
 }
 
-trait IntoOk: Sized {
-    fn into_ok<E>(self) -> Result<Self, E> {
-        Ok(self)
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
-
-impl<T> IntoOk for T {}
 
 struct HttpResponse {
     status: http::StatusCode,
@@ -313,6 +403,7 @@ struct HttpResponse {
 #[derive(Debug)]
 enum HttpError {
     Transport(String),
+    RequestTooLarge,
     BodyTooLarge,
     Timeout,
     Cancelled,
@@ -322,6 +413,7 @@ impl std::fmt::Display for HttpError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport(message) => formatter.write_str(message),
+            Self::RequestTooLarge => formatter.write_str("request body exceeded size limit"),
             Self::BodyTooLarge => formatter.write_str("response body exceeded size limit"),
             Self::Timeout => formatter.write_str("HTTP request timed out"),
             Self::Cancelled => formatter.write_str("HTTP request cancelled"),
@@ -330,7 +422,7 @@ impl std::fmt::Display for HttpError {
 }
 
 async fn post_json(
-    url: &ParsedUrl,
+    url: &Endpoint,
     path: &str,
     headers: &[(http::HeaderName, http::HeaderValue)],
     body: &serde_json::Value,
@@ -338,15 +430,21 @@ async fn post_json(
     timeout: std::time::Duration,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<HttpResponse, HttpError> {
+    assert!(path.starts_with('/'));
+    assert!(!timeout.is_zero());
     let payload =
         serde_json::to_vec(body).map_err(|error| HttpError::Transport(error.to_string()))?;
+    if payload.len() > REQUEST_BYTES_MAX {
+        return Err(HttpError::RequestTooLarge);
+    }
     let mut builder = http::Request::builder()
         .method(http::Method::POST)
         .uri(path)
         .header(http::header::HOST, &url.authority)
         .header(http::header::USER_AGENT, USER_AGENT)
         .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::ACCEPT, "application/json");
+        .header(http::header::ACCEPT, "application/json")
+        .header(http::header::CONNECTION, "close");
     for (name, value) in headers {
         builder = builder.header(name, value);
     }
@@ -357,14 +455,14 @@ async fn post_json(
     let exchange = async {
         let tcp = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            tokio::net::TcpStream::connect(url.connect_addr()),
+            tokio::net::TcpStream::connect((url.host.as_str(), url.port)),
         )
         .await
         .map_err(|_| HttpError::Timeout)?
         .map_err(|error| HttpError::Transport(error.to_string()))?;
         drop(tcp.set_nodelay(true));
 
-        let response = if url.https {
+        let (response, _driver) = if url.is_https() {
             let tls_config = tls
                 .ok_or_else(|| HttpError::Transport("TLS is not configured".to_owned()))?
                 .clone();
@@ -393,7 +491,7 @@ async fn post_json(
 async fn send_http1<S>(
     stream: S,
     request: http::Request<http_body_util::Full<bytes::Bytes>>,
-) -> Result<http::Response<hyper::body::Incoming>, HttpError>
+) -> Result<(http::Response<hyper::body::Incoming>, AbortOnDrop), HttpError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -401,12 +499,16 @@ where
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|error| HttpError::Transport(error.to_string()))?;
-    tokio::spawn(async move {
+    let driver = AbortOnDrop(tokio::spawn(async move {
         if let Err(error) = connection.await {
             tracing::debug!(%error, "HTTP/1 connection closed");
         }
-    });
-    sender.send_request(request).await.map_err(|error| HttpError::Transport(error.to_string()))
+    }));
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|error| HttpError::Transport(error.to_string()))?;
+    Ok((response, driver))
 }
 
 async fn read_response(
@@ -436,6 +538,7 @@ async fn read_response(
             collected.extend_from_slice(data);
         }
     }
+    assert!(collected.len() <= RESPONSE_BYTES_MAX);
     Ok(HttpResponse { status, retry_after, body: bytes::Bytes::from(collected) })
 }
 
@@ -504,7 +607,7 @@ fn bearer_header_from_str(token: &str) -> Result<(http::HeaderName, http::Header
 }
 
 async fn mcp_list_tools(
-    url: &ParsedUrl,
+    url: &Endpoint,
     token: &str,
     tls: Option<&std::sync::Arc<rustls::ClientConfig>>,
     cancel: &tokio_util::sync::CancellationToken,
@@ -542,19 +645,23 @@ async fn mcp_list_tools(
         .ok_or_else(|| HttpError::Transport("MCP tools/list missing result".to_owned()))?;
     let parsed: McpToolsListResult = serde_json::from_value(result)
         .map_err(|error| HttpError::Transport(format!("MCP tools/list payload: {error}")))?;
-    let specs = parsed
-        .tools
-        .into_iter()
-        .filter(|tool| is_allowed_tool(&tool.name))
-        .map(|tool| {
-            let input_schema = if tool.input_schema.is_object() {
-                tool.input_schema
-            } else {
-                serde_json::json!({ "type": "object", "properties": {} })
-            };
-            McpToolSpec { name: tool.name, description: tool.description, input_schema }
-        })
-        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut specs = Vec::with_capacity(crate::claude::READ_TOOLS.len());
+    for tool in parsed.tools {
+        if !is_allowed_tool(&tool.name) || !seen.insert(tool.name.clone()) {
+            continue;
+        }
+        let input_schema = if tool.input_schema.is_object() {
+            tool.input_schema
+        } else {
+            serde_json::json!({ "type": "object", "properties": {} })
+        };
+        specs.push(McpToolSpec { name: tool.name, description: tool.description, input_schema });
+        if specs.len() == crate::claude::READ_TOOLS.len() {
+            break;
+        }
+    }
+    assert!(specs.len() <= crate::claude::READ_TOOLS.len());
     Ok(specs)
 }
 
@@ -564,7 +671,7 @@ struct ToolOutcome {
 }
 
 async fn mcp_call_tool(
-    url: &ParsedUrl,
+    url: &Endpoint,
     token: &str,
     tls: Option<&std::sync::Arc<rustls::ClientConfig>>,
     id: u64,
@@ -572,21 +679,28 @@ async fn mcp_call_tool(
     arguments: serde_json::Value,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<ToolOutcome, HttpError> {
+    assert!(id > 0);
     if !is_allowed_tool(name) {
         return Ok(ToolOutcome {
             content: format!("tool '{name}' is not allowed"),
             is_error: true,
         });
     }
+    assert!(is_allowed_tool(name));
+    if !arguments.is_object() {
+        return Ok(ToolOutcome {
+            content: "tool arguments must be a JSON object".to_owned(),
+            is_error: true,
+        });
+    }
     let auth = bearer_header_from_str(token)?;
-    let args = if arguments.is_object() { arguments } else { serde_json::json!({}) };
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "tools/call",
         "params": {
             "name": name,
-            "arguments": args,
+            "arguments": arguments,
         },
     });
     let response = post_json(
@@ -599,6 +713,9 @@ async fn mcp_call_tool(
         cancel,
     )
     .await?;
+    if matches!(response.status, http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN) {
+        return Err(HttpError::Transport(format!("MCP server refused token: {}", response.status)));
+    }
     if !response.status.is_success() {
         return Ok(ToolOutcome {
             content: format!("MCP server returned HTTP {}", response.status),
@@ -637,17 +754,28 @@ async fn mcp_call_tool(
     };
     let mut text = String::new();
     for block in parsed.content {
-        if block.kind == "text" {
-            if !text.is_empty() {
-                text.push('\n');
+        if block.kind != "text" {
+            continue;
+        }
+        if !text.is_empty() {
+            if text.len() >= TOOL_OUTPUT_BYTES_MAX {
+                break;
             }
+            text.push('\n');
+        }
+        let remaining = TOOL_OUTPUT_BYTES_MAX.saturating_sub(text.len());
+        if remaining == 0 {
+            break;
+        }
+        if block.text.len() <= remaining {
             text.push_str(&block.text);
+        } else {
+            let end = block.text.floor_char_boundary(remaining);
+            text.push_str(&block.text[..end]);
+            break;
         }
     }
-    if text.len() > TOOL_OUTPUT_BYTES_MAX {
-        let end = text.floor_char_boundary(TOOL_OUTPUT_BYTES_MAX);
-        text.truncate(end);
-    }
+    assert!(text.len() <= TOOL_OUTPUT_BYTES_MAX);
     Ok(ToolOutcome { content: text, is_error: parsed.is_error })
 }
 
@@ -660,21 +788,14 @@ fn system_prompt(result_schema_json: &str) -> String {
     )
 }
 
-fn is_valid_model_name(model: &str) -> bool {
-    !model.is_empty()
-        && model.len() <= MODEL_BYTES_MAX
-        && model.starts_with(|first: char| first.is_ascii_alphanumeric())
-        && model.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"[]._:-".contains(&byte))
-}
-
 fn extract_json_object(text: &str, result_schema_json: &str) -> Option<String> {
     let trimmed = text.trim();
     let candidate = strip_json_fence(trimmed);
     let parsed: serde_json::Value = serde_json::from_str(candidate).ok()?;
     let object = parsed.as_object()?;
-    if let Ok(schema) = serde_json::from_str::<serde_json::Value>(result_schema_json)
-        && let Some(required) = schema.get("required").and_then(serde_json::Value::as_array)
-    {
+    let schema: serde_json::Value = serde_json::from_str(result_schema_json).ok()?;
+    let schema_object = schema.as_object()?;
+    if let Some(required) = schema_object.get("required").and_then(serde_json::Value::as_array) {
         for field in required {
             if let Some(name) = field.as_str()
                 && !object.contains_key(name)
@@ -683,21 +804,25 @@ fn extract_json_object(text: &str, result_schema_json: &str) -> Option<String> {
             }
         }
     }
-    Some(parsed.to_string())
+    let encoded = parsed.to_string();
+    assert!(encoded.starts_with('{'));
+    Some(encoded)
 }
 
 fn strip_json_fence(text: &str) -> &str {
-    if let Some(rest) = text.strip_prefix("```") {
-        let after_lang = rest
-            .strip_prefix("json")
-            .or_else(|| rest.strip_prefix("JSON"))
-            .unwrap_or(rest)
-            .trim_start_matches(['\r', '\n']);
-        if let Some(inner) = after_lang.strip_suffix("```") {
-            return inner.trim();
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    let Some(without_close) = rest.strip_suffix("```") else {
+        return text;
+    };
+    if let Some((first_line, body)) = without_close.split_once('\n') {
+        let info = first_line.trim_end_matches('\r').trim();
+        if info.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+            return body.trim();
         }
     }
-    text
+    without_close.trim()
 }
 
 fn map_provider_status(
@@ -864,8 +989,8 @@ struct OpenAiUsage {
 
 pub struct ApiHarness {
     provider: Provider,
-    model: String,
-    api_url: ParsedUrl,
+    model: crate::harness::ModelName,
+    api_url: Endpoint,
     api_key: ApiKey,
     tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
@@ -873,27 +998,33 @@ pub struct ApiHarness {
 impl ApiHarness {
     pub fn new(
         provider: Provider,
-        model: String,
-        api_url: &str,
+        model: crate::harness::ModelName,
+        api_url: Endpoint,
         api_key: ApiKey,
+        require_tls: bool,
         ca_cert_file: Option<&std::path::Path>,
     ) -> Result<Self, Error> {
-        let parsed = ParsedUrl::parse(api_url)?;
-        let tls = if parsed.https || ca_cert_file.is_some() {
+        let tls = if api_url.is_https() || require_tls || ca_cert_file.is_some() {
             Some(std::sync::Arc::new(load_tls_config(ca_cert_file)?))
         } else {
-            load_tls_config(None).ok().map(std::sync::Arc::new)
+            None
         };
-        Ok(Self { provider, model, api_url: parsed, api_key, tls })
+        if api_url.is_https() {
+            assert!(tls.is_some());
+        }
+        if require_tls {
+            assert!(tls.is_some());
+        }
+        Ok(Self { provider, model, api_url, api_key, tls })
     }
 
     fn record_model(&self, usage: &mut crate::harness::Usage, reported: Option<&str>) {
         if let Some(name) = reported
-            && is_valid_model_name(name)
+            && let Ok(valid) = crate::harness::ModelName::parse(name)
         {
-            usage.model = Some(name.to_owned());
-        } else if usage.model.is_none() && is_valid_model_name(&self.model) {
-            usage.model = Some(self.model.clone());
+            usage.model = Some(valid.into_string());
+        } else if usage.model.is_none() {
+            usage.model = Some(self.model.as_str().to_owned());
         }
     }
 
@@ -902,13 +1033,16 @@ impl ApiHarness {
         ask: &crate::harness::Ask<'_>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> crate::harness::Outcome {
-        let Ok(mcp_url) = ParsedUrl::parse(ask.mcp_url) else {
+        let Ok(mcp_url) = Endpoint::parse(ask.mcp_url) else {
             tracing::warn!(url = ask.mcp_url, "invalid MCP URL");
             return crate::harness::Outcome::Failed { usage: None };
         };
         let tools = match mcp_list_tools(&mcp_url, ask.mcp_token, self.tls.as_ref(), &cancel).await
         {
             Ok(tools) => tools,
+            Err(HttpError::Cancelled) => {
+                return crate::harness::Outcome::Failed { usage: None };
+            },
             Err(error) => {
                 tracing::warn!(%error, "failed to list MCP tools");
                 return crate::harness::Outcome::Failed { usage: None };
@@ -923,12 +1057,12 @@ impl ApiHarness {
     async fn run_anthropic(
         &self,
         ask: &crate::harness::Ask<'_>,
-        mcp_url: &ParsedUrl,
+        mcp_url: &Endpoint,
         tools: &[McpToolSpec],
         cancel: &tokio_util::sync::CancellationToken,
     ) -> crate::harness::Outcome {
         let mut usage = crate::harness::Usage {
-            model: is_valid_model_name(&self.model).then(|| self.model.clone()),
+            model: Some(self.model.as_str().to_owned()),
             ..Default::default()
         };
         let mut messages = vec![serde_json::json!({
@@ -945,12 +1079,13 @@ impl ApiHarness {
                 http::HeaderValue::from_static(ANTHROPIC_VERSION),
             ),
         ];
-        let turns_max = ask.turns_max.max(1);
+        let turns_max = ask.turns_max.clamp(1, TURNS_LIMIT_MAX);
+        assert!((1..=TURNS_LIMIT_MAX).contains(&turns_max));
         let mut call_id: u64 = 1;
 
         for _turn in 0..turns_max {
             let mut body = serde_json::json!({
-                "model": self.model,
+                "model": self.model.as_str(),
                 "max_tokens": MAX_TOKENS,
                 "system": system,
                 "messages": messages,
@@ -970,6 +1105,9 @@ impl ApiHarness {
             .await
             {
                 Ok(response) => response,
+                Err(HttpError::Cancelled) => {
+                    return crate::harness::Outcome::Failed { usage: Some(usage) };
+                },
                 Err(error) => {
                     tracing::warn!(provider = ANTHROPIC_NAME, %error, "provider request failed");
                     return crate::harness::Outcome::Failed { usage: Some(usage) };
@@ -1012,14 +1150,39 @@ impl ApiHarness {
                         }
                     },
                     Some("tool_use") => {
-                        let id = block.get("id").and_then(serde_json::Value::as_str);
-                        let name = block.get("name").and_then(serde_json::Value::as_str);
-                        let input = block
-                            .get("input")
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-                        if let (Some(id), Some(name)) = (id, name) {
-                            tool_uses.push((id.to_owned(), name.to_owned(), input));
+                        let Some(id) = block
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|id| !id.is_empty())
+                        else {
+                            tracing::warn!(provider = ANTHROPIC_NAME, "tool_use block missing id");
+                            return crate::harness::Outcome::Failed { usage: Some(usage) };
+                        };
+                        let Some(name) = block
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|name| !name.is_empty())
+                        else {
+                            tracing::warn!(
+                                provider = ANTHROPIC_NAME,
+                                "tool_use block missing name"
+                            );
+                            return crate::harness::Outcome::Failed { usage: Some(usage) };
+                        };
+                        let input = match block.get("input") {
+                            None | Some(serde_json::Value::Null) => {
+                                serde_json::Value::Object(serde_json::Map::new())
+                            },
+                            Some(value) => value.clone(),
+                        };
+                        tool_uses.push((id.to_owned(), name.to_owned(), input));
+                        if tool_uses.len() > TOOL_CALLS_PER_TURN_MAX {
+                            tracing::warn!(
+                                provider = ANTHROPIC_NAME,
+                                limit = TOOL_CALLS_PER_TURN_MAX,
+                                "turn exceeded max tool calls"
+                            );
+                            return crate::harness::Outcome::Failed { usage: Some(usage) };
                         }
                     },
                     _ => {},
@@ -1033,6 +1196,7 @@ impl ApiHarness {
                     None => crate::harness::Outcome::InvalidAnswer { usage },
                 };
             }
+            assert!(tool_uses.len() <= TOOL_CALLS_PER_TURN_MAX);
             messages.push(serde_json::json!({
                 "role": "assistant",
                 "content": parsed.content,
@@ -1052,6 +1216,9 @@ impl ApiHarness {
                 .await
                 {
                     Ok(outcome) => outcome,
+                    Err(HttpError::Cancelled) => {
+                        return crate::harness::Outcome::Failed { usage: Some(usage) };
+                    },
                     Err(error) => {
                         tracing::warn!(%error, tool = name, "MCP tool call failed");
                         return crate::harness::Outcome::Failed { usage: Some(usage) };
@@ -1076,12 +1243,12 @@ impl ApiHarness {
     async fn run_openai(
         &self,
         ask: &crate::harness::Ask<'_>,
-        mcp_url: &ParsedUrl,
+        mcp_url: &Endpoint,
         tools: &[McpToolSpec],
         cancel: &tokio_util::sync::CancellationToken,
     ) -> crate::harness::Outcome {
         let mut usage = crate::harness::Usage {
-            model: is_valid_model_name(&self.model).then(|| self.model.clone()),
+            model: Some(self.model.as_str().to_owned()),
             ..Default::default()
         };
         let mut messages = vec![
@@ -1097,12 +1264,13 @@ impl ApiHarness {
         let tool_defs = openai_tools(tools);
         let path = self.api_url.path_with_suffix(OPENAI_PATH);
         let headers = [self.api_key.bearer_header()];
-        let turns_max = ask.turns_max.max(1);
+        let turns_max = ask.turns_max.clamp(1, TURNS_LIMIT_MAX);
+        assert!((1..=TURNS_LIMIT_MAX).contains(&turns_max));
         let mut call_id: u64 = 1;
 
         for _turn in 0..turns_max {
             let mut body = serde_json::json!({
-                "model": self.model,
+                "model": self.model.as_str(),
                 "max_tokens": MAX_TOKENS,
                 "response_format": { "type": "json_object" },
                 "messages": messages,
@@ -1122,6 +1290,9 @@ impl ApiHarness {
             .await
             {
                 Ok(response) => response,
+                Err(HttpError::Cancelled) => {
+                    return crate::harness::Outcome::Failed { usage: Some(usage) };
+                },
                 Err(error) => {
                     tracing::warn!(provider = OPENAI_NAME, %error, "provider request failed");
                     return crate::harness::Outcome::Failed { usage: Some(usage) };
@@ -1160,6 +1331,23 @@ impl ApiHarness {
                     None => crate::harness::Outcome::InvalidAnswer { usage },
                 };
             }
+            if message.tool_calls.len() > TOOL_CALLS_PER_TURN_MAX {
+                tracing::warn!(
+                    provider = OPENAI_NAME,
+                    limit = TOOL_CALLS_PER_TURN_MAX,
+                    "turn exceeded max tool calls"
+                );
+                return crate::harness::Outcome::Failed { usage: Some(usage) };
+            }
+            if message
+                .tool_calls
+                .iter()
+                .any(|call| call.id.is_empty() || call.function.name.is_empty())
+            {
+                tracing::warn!(provider = OPENAI_NAME, "tool_call missing id or function name");
+                return crate::harness::Outcome::Failed { usage: Some(usage) };
+            }
+            assert!(message.tool_calls.len() <= TOOL_CALLS_PER_TURN_MAX);
             messages.push(serde_json::json!({
                 "role": "assistant",
                 "content": message.content,
@@ -1194,6 +1382,9 @@ impl ApiHarness {
                 .await
                 {
                     Ok(outcome) => outcome,
+                    Err(HttpError::Cancelled) => {
+                        return crate::harness::Outcome::Failed { usage: Some(usage) };
+                    },
                     Err(error) => {
                         tracing::warn!(
                             %error,
@@ -1203,10 +1394,15 @@ impl ApiHarness {
                         return crate::harness::Outcome::Failed { usage: Some(usage) };
                     },
                 };
+                let content = if outcome.is_error && outcome.content.is_empty() {
+                    "tool returned an error".to_owned()
+                } else {
+                    outcome.content
+                };
                 messages.push(serde_json::json!({
                     "role": "tool",
                     "tool_call_id": tool_call.id,
-                    "content": outcome.content,
+                    "content": content,
                 }));
             }
         }
@@ -1431,9 +1627,10 @@ mod tests {
 
         let harness = super::ApiHarness::new(
             super::Provider::Anthropic,
-            "claude-sonnet-4-20250514".to_owned(),
-            &provider.url,
+            crate::harness::ModelName::parse("claude-sonnet-4-20250514").unwrap(),
+            super::Endpoint::parse(&provider.url).unwrap(),
             super::ApiKey::new("sk-ant-test-key").unwrap(),
+            false,
             None,
         )
         .unwrap();
@@ -1530,9 +1727,10 @@ mod tests {
 
         let harness = super::ApiHarness::new(
             super::Provider::OpenAi,
-            "gpt-4.1".to_owned(),
-            &provider.url,
+            crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+            super::Endpoint::parse(&provider.url).unwrap(),
             super::ApiKey::new("sk-openai-test").unwrap(),
+            false,
             None,
         )
         .unwrap();
@@ -1602,9 +1800,10 @@ mod tests {
             .await;
             let harness = super::ApiHarness::new(
                 super::Provider::OpenAi,
-                "gpt-4.1".to_owned(),
-                &provider.url,
+                crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+                super::Endpoint::parse(&provider.url).unwrap(),
                 super::ApiKey::new("sk-test").unwrap(),
+                false,
                 None,
             )
             .unwrap();
@@ -1642,9 +1841,10 @@ mod tests {
         .await;
         let harness = super::ApiHarness::new(
             super::Provider::Anthropic,
-            "claude-sonnet-4-20250514".to_owned(),
-            &provider.url,
+            crate::harness::ModelName::parse("claude-sonnet-4-20250514").unwrap(),
+            super::Endpoint::parse(&provider.url).unwrap(),
             super::ApiKey::new("sk-ant-test").unwrap(),
+            false,
             None,
         )
         .unwrap();
@@ -1687,9 +1887,10 @@ mod tests {
         .await;
         let harness = super::ApiHarness::new(
             super::Provider::OpenAi,
-            "gpt-4.1".to_owned(),
-            &provider.url,
+            crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+            super::Endpoint::parse(&provider.url).unwrap(),
             super::ApiKey::new("sk-test").unwrap(),
+            false,
             None,
         )
         .unwrap();
@@ -1727,5 +1928,216 @@ mod tests {
         let loaded = super::ApiKey::read(&path).unwrap();
         drop(std::fs::remove_file(&path));
         assert_eq!(format!("{loaded:?}"), "ApiKey([REDACTED])");
+    }
+
+    #[test]
+    fn endpoint_rejects_query_fragment_userinfo_brackets_and_bad_ports() {
+        for good in [
+            "https://api.anthropic.com",
+            "https://api.openai.com:443/custom/",
+            "http://127.0.0.1:8080/mcp",
+            "http://[::1]:8080/mcp",
+            "https://[::1]/v1",
+        ] {
+            assert!(super::Endpoint::parse(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "ftp://api.openai.com",
+            "https://api.openai.com?a=1",
+            "https://api.openai.com/v1#frag",
+            "https://user:pass@api.openai.com",
+            "https://api.openai.com\\evil",
+            "https://api.openai.com:0",
+            "https://bad]host",
+            "https://bad[host",
+            "https://[]",
+            "https://\"bad\"",
+            &format!("https://example.com/{}", "a".repeat(super::URL_BYTES_MAX)),
+        ] {
+            assert!(super::Endpoint::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn require_tls_fails_fast_when_ca_file_is_missing() {
+        let missing = std::path::Path::new("/nonexistent/garimpo-ca-bundle.pem");
+        let err = super::ApiHarness::new(
+            super::Provider::OpenAi,
+            crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+            super::Endpoint::parse("http://127.0.0.1:8080").unwrap(),
+            super::ApiKey::new("sk-test").unwrap(),
+            true,
+            Some(missing),
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn strip_json_fence_and_schema_validation_handle_edge_cases() {
+        let schema = r#"{"type":"object","required":["summary"]}"#;
+        assert_eq!(
+            super::extract_json_object("```Json\n{\"summary\":\"ok\"}\n```", schema),
+            Some(r#"{"summary":"ok"}"#.to_owned())
+        );
+        assert_eq!(
+            super::extract_json_object("```\n{\"summary\":\"ok\"}\n```", schema),
+            Some(r#"{"summary":"ok"}"#.to_owned())
+        );
+        assert_eq!(super::extract_json_object(r#"{"summary":"ok"}"#, "not-json"), None);
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_use_and_excess_tool_calls_fail_cleanly() {
+        let mcp = MockServer::start(vec![mcp_tools_list_response()]).await;
+        let provider = MockServer::start(vec![MockResponse::ok(serde_json::json!({
+            "model": "claude-sonnet-4-20250514",
+            "content": [{ "type": "tool_use", "name": "list_runs", "input": {} }],
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }))])
+        .await;
+        let harness = super::ApiHarness::new(
+            super::Provider::Anthropic,
+            crate::harness::ModelName::parse("claude-sonnet-4-20250514").unwrap(),
+            super::Endpoint::parse(&provider.url).unwrap(),
+            super::ApiKey::new("sk-ant-test").unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let mcp_url = format!("{}/mcp", mcp.url);
+        let ask = crate::harness::Ask {
+            prompt: "check",
+            images: &[],
+            result_schema_json: r#"{"type":"object"}"#,
+            mcp_url: &mcp_url,
+            mcp_token: "gmcp_tok",
+            turns_max: 2,
+        };
+        let outcome = harness.run(&ask, tokio_util::sync::CancellationToken::new()).await;
+        assert!(matches!(outcome, crate::harness::Outcome::Failed { usage: Some(_) }));
+        assert_eq!(mcp.requests().len(), 1);
+
+        let too_many: Vec<serde_json::Value> = (0..=super::TOOL_CALLS_PER_TURN_MAX)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("call_{index}"),
+                    "type": "function",
+                    "function": { "name": "list_runs", "arguments": "{}" }
+                })
+            })
+            .collect();
+        let mcp_many = MockServer::start(vec![mcp_tools_list_response()]).await;
+        let provider_many = MockServer::start(vec![MockResponse::ok(serde_json::json!({
+            "model": "gpt-4.1",
+            "choices": [{ "message": { "role": "assistant", "tool_calls": too_many } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        }))])
+        .await;
+        let openai = super::ApiHarness::new(
+            super::Provider::OpenAi,
+            crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+            super::Endpoint::parse(&provider_many.url).unwrap(),
+            super::ApiKey::new("sk-test").unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let mcp_many_url = format!("{}/mcp", mcp_many.url);
+        let ask_many = crate::harness::Ask { mcp_url: &mcp_many_url, ..ask };
+        let outcome_many = openai.run(&ask_many, tokio_util::sync::CancellationToken::new()).await;
+        assert!(matches!(outcome_many, crate::harness::Outcome::Failed { usage: Some(_) }));
+        assert_eq!(mcp_many.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_object_tool_arguments_and_mcp_auth_failure_and_duplicate_tools_are_handled() {
+        let dup_tools = MockResponse::ok(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    {
+                        "name": "list_runs",
+                        "description": "first",
+                        "inputSchema": { "type": "object" }
+                    },
+                    {
+                        "name": "list_runs",
+                        "description": "dup",
+                        "inputSchema": { "type": "object" }
+                    }
+                ]
+            }
+        }));
+        let mcp = MockServer::start(vec![
+            dup_tools,
+            MockResponse::status(401, Vec::new(), serde_json::json!({ "error": "revoked" })),
+        ])
+        .await;
+        let provider = MockServer::start(vec![
+            MockResponse::ok(serde_json::json!({
+                "model": "gpt-4.1",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_bad_args",
+                            "type": "function",
+                            "function": { "name": "list_runs", "arguments": "[1,2,3]" }
+                        }]
+                    }
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })),
+            MockResponse::ok(serde_json::json!({
+                "model": "gpt-4.1",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_unauth",
+                            "type": "function",
+                            "function": { "name": "list_runs", "arguments": "{}" }
+                        }]
+                    }
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })),
+        ])
+        .await;
+        let harness = super::ApiHarness::new(
+            super::Provider::OpenAi,
+            crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+            super::Endpoint::parse(&provider.url).unwrap(),
+            super::ApiKey::new("sk-test").unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let mcp_url = format!("{}/mcp", mcp.url);
+        let ask = crate::harness::Ask {
+            prompt: "check",
+            images: &[],
+            result_schema_json: r#"{"type":"object"}"#,
+            mcp_url: &mcp_url,
+            mcp_token: "gmcp_tok",
+            turns_max: 5,
+        };
+        let outcome = harness.run(&ask, tokio_util::sync::CancellationToken::new()).await;
+        assert!(matches!(outcome, crate::harness::Outcome::Failed { usage: Some(_) }));
+        let provider_reqs = provider.requests();
+        assert_eq!(provider_reqs.len(), 2);
+        assert_eq!(provider_reqs[0].body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            provider_reqs[1].body["messages"][3]["content"],
+            "tool arguments must be a JSON object"
+        );
+        let mcp_reqs = mcp.requests();
+        assert_eq!(mcp_reqs.len(), 2);
+        assert_eq!(mcp_reqs[0].body["method"], "tools/list");
+        assert_eq!(mcp_reqs[1].body["method"], "tools/call");
     }
 }
