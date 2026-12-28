@@ -57,7 +57,6 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/MorningBriefingCards.svelte": 1,
   "routes/admin/+page.svelte": 2,
   "routes/admin/passkeys/+page.svelte": 1,
-  "routes/admin/password/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
   "routes/projects/+page.svelte": 1,
 });
