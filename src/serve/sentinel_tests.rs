@@ -318,6 +318,10 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, body: &str)
     stream.shutdown().await.unwrap();
 }
 
+pub(super) fn mid_week() -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(1_797_422_400).unwrap()
+}
+
 pub(super) struct SentinelHarness {
     router: axum::Router,
     pub(super) client:
@@ -334,6 +338,7 @@ pub(super) struct SentinelHarness {
     runtime: std::sync::Arc<garimpo::sentinel::service::SentinelRuntime>,
     test_db: database::testing::TestDatabase,
     pub(super) pool: database::Pool,
+    clock: Option<std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>>,
     tasks: stop::Tasks,
     drain: Option<stop::Drain>,
     closers: Vec<database_runtime::Closer>,
@@ -341,25 +346,49 @@ pub(super) struct SentinelHarness {
 
 impl SentinelHarness {
     pub(super) async fn start(config_toml: &str, initial_alerts: String) -> Self {
+        Self::start_with_clock(config_toml, initial_alerts, None).await
+    }
+
+    pub(super) async fn start_at(
+        config_toml: &str,
+        initial_alerts: String,
+        now: time::OffsetDateTime,
+    ) -> Self {
+        Self::start_with_clock(config_toml, initial_alerts, Some(now)).await
+    }
+
+    async fn start_with_clock(
+        config_toml: &str,
+        initial_alerts: String,
+        start_at: Option<time::OffsetDateTime>,
+    ) -> Self {
         let mocks = MockServers::start(initial_alerts).await;
         let test_db = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
-        let (public_db, close_public) = database_runtime::Database::build(
-            test_db.database_url(),
-            database_runtime::PoolOptions::new(
-                "public",
+        let clock = start_at.map(|at| std::sync::Arc::new(std::sync::Mutex::new(at)));
+        let build_db = |name: &'static str| {
+            let options = database_runtime::PoolOptions::new(
+                name,
                 std::num::NonZeroU16::new(4).unwrap(),
                 wait,
-            ),
-        );
-        let (outbox_db, close_outbox) = database_runtime::Database::build(
-            test_db.database_url(),
-            database_runtime::PoolOptions::new(
-                "outbox",
-                std::num::NonZeroU16::new(4).unwrap(),
-                wait,
-            ),
-        );
+            );
+            match &clock {
+                Some(clock) => {
+                    let shared = std::sync::Arc::clone(clock);
+                    database_runtime::Database::build_with_clock(
+                        test_db.database_url(),
+                        options,
+                        std::sync::Arc::new(move || {
+                            *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        }),
+                        database::Budgeting::Required,
+                    )
+                },
+                None => database_runtime::Database::build(test_db.database_url(), options),
+            }
+        };
+        let (public_db, close_public) = build_db("public");
+        let (outbox_db, close_outbox) = build_db("outbox");
         let (sessions, close_sessions) = database_runtime::Sessions::new(test_db.database_url());
 
         let config = std::sync::Arc::new(sentinel::config::parse(config_toml).unwrap());
@@ -474,10 +503,21 @@ impl SentinelHarness {
             runtime,
             test_db,
             pool,
+            clock,
             tasks,
             drain: Some(drain),
             closers: vec![close_public, close_outbox, close_sessions],
         }
+    }
+
+    pub(super) fn advance(&self, by: time::Duration) {
+        let clock = self.clock.as_ref().expect("SentinelHarness started without a test clock");
+        let mut guard = clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard += by;
+    }
+
+    pub(super) fn now(&self) -> time::OffsetDateTime {
+        self.pool.now().get()
     }
 
     async fn connect_grafana(
@@ -1654,7 +1694,7 @@ consecutive_failures = 2
 name = "alerts"
 min_active_minutes = 0
 "#;
-    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let mut harness = SentinelHarness::start_at(config, "[]".to_owned(), mid_week()).await;
     let (db, connection) =
         tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
@@ -1749,11 +1789,7 @@ min_active_minutes = 0
         assert_eq!(finding.kind, i32::from(crate::proto::SentinelProbeKind::Failures));
         assert!(finding.title.contains("fuzz:reader"));
         harness.mocks.set_alerts("[]".to_owned());
-        db.batch_execute(
-            "UPDATE sentinel_actions SET created_at = created_at - INTERVAL '2 hours'",
-        )
-        .await
-        .unwrap();
+        harness.advance(time::Duration::hours(2));
         let next =
             harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
         assert_eq!(next.findings_observed, 1);
