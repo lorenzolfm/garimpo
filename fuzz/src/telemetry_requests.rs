@@ -15,6 +15,16 @@ static TRACED: std::sync::LazyLock<opentelemetry_sdk::trace::SdkTracerProvider> 
         provider
     });
 
+static GRPC_REQUESTS: std::sync::LazyLock<telemetry::Requests> = std::sync::LazyLock::new(|| {
+    let meter = opentelemetry::global::meter("fuzz");
+    telemetry::Requests::grpc(&meter, METHODS.map(str::to_owned))
+});
+
+static HTTP_REQUESTS: std::sync::LazyLock<telemetry::Requests> = std::sync::LazyLock::new(|| {
+    let meter = opentelemetry::global::meter("fuzz");
+    telemetry::Requests::http(&meter, no_route)
+});
+
 #[derive(Debug, arbitrary::Arbitrary)]
 enum Header<'bytes> {
     Traceparent(&'bytes [u8]),
@@ -74,16 +84,15 @@ pub fn run(data: &[u8]) {
         response.headers_mut().insert("grpc-status", value);
     }
 
-    let meter = opentelemetry::global::meter("fuzz");
     let requests = if input.grpc {
-        telemetry::Requests::grpc(&meter, METHODS.map(str::to_owned))
+        std::sync::LazyLock::force(&GRPC_REQUESTS)
     } else {
-        telemetry::Requests::http(&meter, no_route)
+        std::sync::LazyLock::force(&HTTP_REQUESTS)
     };
     let inner = tower::service_fn(move |_: http::Request<String>| {
         std::future::ready(Ok::<_, std::convert::Infallible>(response.clone()))
     });
-    let mut traced = tower::Layer::layer(&requests, inner);
+    let mut traced = tower::Layer::layer(requests, inner);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     let future = tower::Service::call(&mut traced, request);
     let std::task::Poll::Ready(Ok(response)) = std::pin::pin!(future).poll(&mut context) else {
@@ -110,4 +119,122 @@ pub fn run(data: &[u8]) {
     }
     assert!(finished, "a string's body ends in at most one frame");
     assert_eq!(collected, b"body");
+}
+
+#[cfg(test)]
+mod tests {
+    fn parse(data: &[u8]) -> super::Input<'_> {
+        <super::Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
+            arbitrary::Unstructured::new(data),
+        )
+        .unwrap()
+    }
+
+    fn encode_input(
+        grpc: bool,
+        method: &[u8],
+        uri: &[u8],
+        status: u16,
+        grpc_status: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut front = Vec::new();
+        front.push(u8::from(grpc));
+        front.extend_from_slice(method);
+        front.extend_from_slice(uri);
+        front.push(0);
+        front.extend_from_slice(&status.to_le_bytes());
+
+        let mut back = Vec::new();
+        match grpc_status {
+            Some(value) => {
+                front.push(1);
+                front.extend_from_slice(value);
+                back.push(u8::try_from(value.len()).unwrap());
+            },
+            None => front.push(0),
+        }
+        back.push(u8::try_from(uri.len()).unwrap());
+        back.push(u8::try_from(method.len()).unwrap());
+
+        front.extend_from_slice(&back);
+        front
+    }
+
+    #[test]
+    fn repeated_runs_cover_grpc_and_http_paths() {
+        let grpc_known =
+            encode_input(true, b"POST", b"/garimpo.v1.GarimpoService/Ping", 200, Some(b"0"));
+        assert!(matches!(
+            parse(&grpc_known),
+            super::Input {
+                grpc: true,
+                method: b"POST",
+                uri: b"/garimpo.v1.GarimpoService/Ping",
+                headers,
+                status: 200,
+                grpc_status: Some(b"0"),
+            } if headers.is_empty()
+        ));
+
+        let grpc_unknown = encode_input(true, b"POST", b"/other/Method", 200, Some(b"14"));
+        assert!(matches!(
+            parse(&grpc_unknown),
+            super::Input {
+                grpc: true,
+                method: b"POST",
+                uri: b"/other/Method",
+                headers,
+                status: 200,
+                grpc_status: Some(b"14"),
+            } if headers.is_empty()
+        ));
+
+        let http_known = encode_input(false, b"GET", b"/health", 200, None);
+        assert!(matches!(
+            parse(&http_known),
+            super::Input {
+                grpc: false,
+                method: b"GET",
+                uri: b"/health",
+                headers,
+                status: 200,
+                grpc_status: None,
+            } if headers.is_empty()
+        ));
+
+        let http_error = encode_input(false, b"BREW", b"/probe", 500, None);
+        assert!(matches!(
+            parse(&http_error),
+            super::Input {
+                grpc: false,
+                method: b"BREW",
+                uri: b"/probe",
+                headers,
+                status: 500,
+                grpc_status: None,
+            } if headers.is_empty()
+        ));
+
+        let invalid_status = encode_input(false, b"GET", b"/", 0, None);
+        assert!(matches!(
+            parse(&invalid_status),
+            super::Input {
+                grpc: false,
+                method: b"GET",
+                uri: b"/",
+                headers,
+                status: 0,
+                grpc_status: None,
+            } if headers.is_empty()
+        ));
+
+        for _ in 0..4 {
+            super::run(&grpc_known);
+            super::run(&grpc_unknown);
+            super::run(&http_known);
+            super::run(&http_error);
+            super::run(&invalid_status);
+            super::run(&[]);
+        }
+    }
 }
