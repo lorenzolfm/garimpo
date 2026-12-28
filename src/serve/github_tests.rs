@@ -6376,13 +6376,19 @@ async fn nix_daemon_loss_requeues_a_single_attempt_check_and_step_without_failin
     drop(worker.report_eval_jobs(bearer_request(report, &bearer)).await.unwrap());
     succeed_leased_job(&mut worker, &bearer, &eval).await;
 
-    for (name, summary) in [
-        ("lints", "nix-store --serve: unexpected end of file"),
-        ("package-linux", "Nix daemon disconnected unexpectedly (maybe it crashed?)"),
-    ] {
+    let cases = [
+        ("lints", crate::proto::JobKind::NixBuild, "nix-store --serve: unexpected end of file"),
+        (
+            "package-linux",
+            crate::proto::JobKind::Step,
+            "Nix daemon disconnected unexpectedly (maybe it crashed?)",
+        ),
+    ];
+    for (name, kind, summary) in cases {
         let first = start_leased_job(&mut worker, &bearer).await;
         let job = first.job.unwrap();
         assert_eq!(job.name, name);
+        assert_eq!(job.kind(), kind);
         assert_eq!((job.attempt, job.max_attempts), (1, 1));
         let request = crate::proto::CompleteJobRequest {
             job_id: job.id,
@@ -6400,30 +6406,39 @@ async fn nix_daemon_loss_requeues_a_single_attempt_check_and_step_without_failin
         let response = worker.complete_job(bearer_request(request, &bearer)).await.unwrap();
         let queued = response.into_inner().job.unwrap();
         assert_eq!(queued.state(), crate::proto::JobState::Queued);
-        assert_eq!(queued.max_attempts, 2);
+        assert_eq!(queued.id, job.id);
+        assert_eq!((queued.attempt, queued.max_attempts), (1, 2));
 
         let retry = start_leased_job(&mut worker, &bearer).await;
         let next = retry.job.as_ref().unwrap();
-        assert_eq!((next.id, next.attempt), (job.id, 2));
+        assert_eq!(next.id, job.id);
+        assert_eq!((next.attempt, next.max_attempts), (2, 2));
         succeed_leased_job(&mut worker, &bearer, &retry).await;
     }
 
     let run = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
     assert_eq!(run.run.unwrap().state(), crate::proto::RunState::Succeeded);
-    for name in ["lints", "package-linux"] {
+    for (name, _, summary) in cases {
         let job = run.jobs.iter().find(|job| job.name == name).unwrap();
         assert_eq!(job.state(), crate::proto::JobState::Succeeded);
         assert_eq!(job.earlier_attempts.len(), 1);
         let earlier = &job.earlier_attempts[0];
+        assert_eq!(earlier.attempt, 1);
+        assert_eq!(earlier.line.as_deref(), Some(summary));
         assert_eq!(earlier.retry(), crate::proto::JobRetryKind::Automatic);
         assert_eq!(earlier.cause(), crate::proto::FailureCause::Infrastructure);
     }
+    let expected = ["garimpo / lints", "garimpo / package-linux", "garimpo / all"];
     tokio::time::timeout(WAIT_MAX, async {
         loop {
             let checks = harness.mock_state.recorded().await;
-            assert!(!checks.iter().any(|check| check.body["conclusion"] == "failure"));
-            if checks.iter().any(|check| {
-                check.body["name"] == "garimpo / all" && check.body["conclusion"] == "success"
+            for check in &checks {
+                assert_ne!(check.body["conclusion"], "failure", "{}", check.body["name"]);
+            }
+            if expected.iter().all(|&name| {
+                checks.iter().any(|check| {
+                    check.body["name"] == name && check.body["conclusion"] == "success"
+                })
             }) {
                 return;
             }
@@ -6431,7 +6446,7 @@ async fn nix_daemon_loss_requeues_a_single_attempt_check_and_step_without_failin
         }
     })
     .await
-    .unwrap();
+    .expect("both retried jobs and the aggregate check should report success");
 }
 
 #[tokio::test(flavor = "multi_thread")]
