@@ -1,13 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import {
-    AlertBanner,
-    Button,
-    FormField,
-    SelectInput,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
+  import { AlertBanner, Button, FormField, SurfaceCard, TextInput } from "$lib/components/ui";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -84,39 +78,16 @@
         />
       </FormField>
 
-      {#if totpEnabled}
-        <div class="space-y-2 border-t border-border-subtle pt-4">
-          <FormField for="secondFactorKind" label="Second Factor">
-            <SelectInput
-              id="secondFactorKind"
-              name="secondFactorKind"
-              bind:value={secondFactorKind}
-            >
-              <option value="totp">Authenticator code (TOTP)</option>
-              <option value="recovery">One-time recovery code</option>
-            </SelectInput>
-          </FormField>
-
-          <FormField
-            for="secondFactorCode"
-            label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-            class="pt-1"
-          >
-            <TextInput
-              id="secondFactorCode"
-              name="secondFactorCode"
-              type="text"
-              required
-              mono
-              autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
-              inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
-              placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-            />
-          </FormField>
-        </div>
-      {:else}
-        <input type="hidden" name="secondFactorKind" value="none" />
-      {/if}
+      <SecondFactorFields
+        enabled={totpEnabled}
+        hiddenFallback
+        kindId="secondFactorKind"
+        codeId="secondFactorCode"
+        kindName="secondFactorKind"
+        codeName="secondFactorCode"
+        layout="stacked"
+        bind:kind={secondFactorKind}
+      />
 
       <Button type="submit" variant="primary" fullWidth disabled={submitting}>
         {submitting ? "Updating password..." : "Update password"}

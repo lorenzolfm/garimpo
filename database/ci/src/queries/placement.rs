@@ -92,6 +92,7 @@ impl PlacementJob {
 struct CommitOrigin {
     project: crate::types::ProjectSlug,
     pusher: crate::types::CommitPusher,
+    vouched_by_person: Option<crate::types::Tautology>,
 }
 
 #[derive(Default)]
@@ -625,6 +626,7 @@ struct RunOriginRow {
     project: crate::types::ProjectSlug,
     #[diesel(select_expression = crate::schema::commit_pushes::pusher.nullable())]
     pusher: Option<crate::types::CommitPusher>,
+    vouched_by_person: Option<crate::types::Tautology>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -721,8 +723,12 @@ impl JobFacts {
                 .load_at_most(connection, runs_max)
                 .await?;
             facts.origins.extend(origins.into_iter().map(|row| {
-                let pusher = row.pusher.unwrap_or(crate::types::CommitPusher::Unknown);
-                (row.id, CommitOrigin { project: row.project, pusher })
+                let origin = CommitOrigin {
+                    project: row.project,
+                    pusher: row.pusher.unwrap_or(crate::types::CommitPusher::Unknown),
+                    vouched_by_person: row.vouched_by_person,
+                };
+                (row.id, origin)
             }));
             let job_ids: Vec<crate::types::JobId> = chunk.iter().map(|job| job.id).collect();
             let held: Vec<HeldRow> = crate::schema::job_worker_gate_releases::table
@@ -798,7 +804,7 @@ impl JobFacts {
 
     fn accepts(&self, worker: &crate::queries::ci_workers::Worker, job: &PlacementJob) -> bool {
         let origin = self.origin(job);
-        worker.code_rule.accepts(&origin.project, origin.pusher)
+        worker.code_rule.accepts(&origin.project, origin.pusher, origin.vouched_by_person)
     }
 
     fn is_held(&self, worker: &crate::queries::ci_workers::Worker, job: &PlacementJob) -> bool {

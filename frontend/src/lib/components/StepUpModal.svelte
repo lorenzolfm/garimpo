@@ -34,9 +34,10 @@
 </script>
 
 <script lang="ts">
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
-  import { AlertBanner, Button, SelectInput, TextInput } from "$lib/components/ui";
+  import { AlertBanner, Button, TextInput } from "$lib/components/ui";
   import { trapDialogTabKey } from "$lib/focus-trap";
   import { assertInvariant } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
@@ -394,33 +395,23 @@
                 bind:value={password}
               />
 
-              {#if totpEnabled}
-                <SelectInput
-                  id={secondFactorKindId}
-                  label="Second Factor"
-                  disabled={submitting}
-                  bind:value={selectedSecondFactor}
-                  onchange={() => {
-                    secondFactorCode = "";
-                  }}
-                >
-                  <option value="totp">TOTP code</option>
-                  <option value="recovery">Recovery code</option>
-                </SelectInput>
-
-                <TextInput
-                  id={secondFactorCodeId}
-                  label={selectedSecondFactor === "totp" ? "6-Digit TOTP Code" : "Recovery Code"}
-                  type="text"
-                  mono
-                  inputmode={selectedSecondFactor === "totp" ? "numeric" : "text"}
-                  autocomplete={selectedSecondFactor === "totp" ? "one-time-code" : "off"}
-                  required
-                  disabled={submitting}
-                  bind:value={secondFactorCode}
-                  placeholder={selectedSecondFactor === "totp" ? "123456" : "Enter recovery code"}
-                />
-              {/if}
+              <SecondFactorFields
+                enabled={totpEnabled}
+                kindId={secondFactorKindId}
+                codeId={secondFactorCodeId}
+                layout="inline"
+                disabled={submitting}
+                totpOptionLabel="TOTP code"
+                recoveryOptionLabel="Recovery code"
+                totpLabel="6-Digit TOTP Code"
+                recoveryLabel="Recovery Code"
+                recoveryPlaceholder="Enter recovery code"
+                bind:kind={selectedSecondFactor}
+                bind:code={secondFactorCode}
+                onKindChange={() => {
+                  secondFactorCode = "";
+                }}
+              />
             </div>
           {/if}
         </div>

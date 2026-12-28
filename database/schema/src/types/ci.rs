@@ -903,10 +903,13 @@ impl CodeRule {
         &self,
         project: &crate::types::ProjectSlug,
         pusher: crate::types::CommitPusher,
+        vouched_by_person: Option<crate::types::Tautology>,
     ) -> bool {
         match self {
             Self::AnyRun => true,
-            Self::PersonPushed => pusher == crate::types::CommitPusher::Person,
+            Self::PersonPushed => {
+                pusher == crate::types::CommitPusher::Person || vouched_by_person.is_some()
+            },
             Self::NamedProjects(projects) => projects.0.contains(project),
         }
     }
@@ -916,7 +919,9 @@ impl std::fmt::Display for CodeRule {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AnyRun => formatter.write_str("any run"),
-            Self::PersonPushed => formatter.write_str("commits a person pushed"),
+            Self::PersonPushed => {
+                formatter.write_str("commits a person pushed and held runs a person started")
+            },
             Self::NamedProjects(projects) if projects.0.is_empty() => {
                 formatter.write_str("nothing")
             },

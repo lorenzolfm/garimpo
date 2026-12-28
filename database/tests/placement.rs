@@ -399,6 +399,61 @@ impl Fleet {
         Ok(run.run.id)
     }
 
+    async fn hold_bot_pull_requests(&self) -> TestResult {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let updated =
+            client.execute("UPDATE projects SET hold_bot_pull_requests = TRUE", &[]).await?;
+        assert_eq!(updated, 1);
+        Ok(())
+    }
+
+    async fn held_run(
+        &self,
+        seed: u32,
+        jobs: Vec<database::queries::ci_runs::NewJobSpec>,
+    ) -> Result<database::types::RunId, Box<dyn std::error::Error>> {
+        let input = database::queries::ci_runs::CreateRunInput {
+            project_id: self.project,
+            trigger: database::queries::ci_runs::RunTrigger::PullRequest {
+                sender_is_bot: Some(true),
+                pr_number: database::types::PositiveInteger::try_from(i32::try_from(seed)?)?,
+                base_sha: commit(0)?,
+            },
+            ref_name: database::types::GitRefName::try_from(format!("refs/pull/{seed}/head"))?,
+            head_sha: commit(seed)?,
+            actor: database::types::GithubActor::try_from("example-bot[bot]")?,
+            jobs,
+        };
+        let created = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::create_webhook_run(connection, &input).await
+            })
+            .await?;
+        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+            return Err(format!("expected Created, got {created:?}").into());
+        };
+        assert_eq!(run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
+        Ok(run.run.id)
+    }
+
+    async fn start_held(
+        &self,
+        run: database::types::RunId,
+        start: database::queries::ci_runs::HeldRunStart,
+    ) -> TestResult {
+        let released = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::release_held_run(connection, run, start).await
+            })
+            .await?;
+        assert!(released.is_some());
+        Ok(())
+    }
+
     async fn ask_lane(
         &self,
         worker: database::types::WorkerId,
@@ -954,6 +1009,75 @@ async fn a_refused_commit_never_reaches_the_restricted_worker() -> TestResult {
     fleet.heartbeat(desktop, Some(free(60, 32))).await?;
     let (name, _) = fleet.ask(desktop).await?.ok_or("a person's commit is accepted")?;
     assert_eq!(name, "person");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_person_who_starts_a_held_run_vouches_for_its_commit_in_that_run_only() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let laptop = fleet.pair("laptop", &database::types::ci::CodeRule::PersonPushed).await?;
+    fleet.hold_bot_pull_requests().await?;
+    let refused = "laptop does not accept this commit: a bot pushed it";
+
+    fleet.pushed_by(1, database::types::CommitPusher::Bot).await?;
+    let by_webhook = fleet.held_run(1, vec![build("webhook")?]).await?;
+    fleet.start_held(by_webhook, database::queries::ci_runs::HeldRunStart::ByWebhook).await?;
+    assert_eq!(fleet.ask(laptop).await?, None);
+    assert_eq!(fleet.waits(by_webhook).await?, [Some(refused.to_owned())]);
+
+    fleet.pushed_by(2, database::types::CommitPusher::Bot).await?;
+    let by_person = fleet.held_run(2, vec![build("person")?]).await?;
+    assert_eq!(fleet.ask(laptop).await?, None, "a held run waits for a person");
+    fleet.start_held(by_person, database::queries::ci_runs::HeldRunStart::ByPerson).await?;
+    assert_eq!(fleet.waits(by_person).await?, [None]);
+    let (name, _) = fleet.ask(laptop).await?.ok_or("a vouched run reaches the laptop")?;
+    assert_eq!(name, "person");
+
+    let same_commit = fleet.run(2, vec![build("again")?]).await?;
+    assert_eq!(fleet.ask(laptop).await?, None, "the commit is still the bot's in other runs");
+    assert_eq!(fleet.waits(same_commit).await?, [Some(refused.to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_release_can_change_whether_a_person_vouched() -> TestResult {
+    let fleet = Fleet::new().await?;
+    fleet.hold_bot_pull_requests().await?;
+    let by_webhook = fleet.held_run(1, vec![build("webhook")?]).await?;
+    fleet.start_held(by_webhook, database::queries::ci_runs::HeldRunStart::ByWebhook).await?;
+    let (client, connection) =
+        tokio_postgres::connect(fleet.test_database.url(), tokio_postgres::NoTls).await?;
+    drop(tokio::spawn(connection));
+    let error = client
+        .execute("UPDATE runs SET vouched_by_person = TRUE WHERE id = $1", &[&*by_webhook])
+        .await
+        .expect_err("a webhook release cannot be vouched for later");
+    assert_eq!(error.as_db_error().and_then(|e| e.constraint()), Some("runs_check_vouch"));
+
+    let by_person = fleet.held_run(2, vec![build("person")?]).await?;
+    fleet.start_held(by_person, database::queries::ci_runs::HeldRunStart::ByPerson).await?;
+    let error = client
+        .execute("UPDATE runs SET vouched_by_person = NULL WHERE id = $1", &[&*by_person])
+        .await
+        .expect_err("the vouch stays with the run");
+    assert_eq!(error.as_db_error().and_then(|e| e.constraint()), Some("runs_check_vouch"));
+    let laptop = fleet.pair("laptop", &database::types::ci::CodeRule::PersonPushed).await?;
+    assert_eq!(fleet.waits(by_person).await?, [None]);
+    let (name, _) = fleet.ask(laptop).await?.ok_or("a vouch covers an unknown pusher")?;
+    assert_eq!(name, "person");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_vouched_run_does_not_widen_a_list_of_named_projects() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let projects = database::types::ci::CodeProjects::parse(vec!["elo".to_owned()])?;
+    let rule = database::types::ci::CodeRule::NamedProjects(projects);
+    let picky = fleet.pair("picky", &rule).await?;
+    fleet.hold_bot_pull_requests().await?;
+    let run = fleet.held_run(1, vec![build("test")?]).await?;
+    fleet.start_held(run, database::queries::ci_runs::HeldRunStart::ByPerson).await?;
+    assert_eq!(fleet.ask(picky).await?, None);
     Ok(())
 }
 

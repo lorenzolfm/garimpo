@@ -1,7 +1,11 @@
+import { assertInvariant, assertNever } from "$lib/invariant";
+
 export const SECRETS_PER_PROJECT_MAX = 128;
 export const PROJECT_SECRET_PLAINTEXT_BYTES_MAX = 65_536;
 
 export type SecretFormMode = "create" | "rotate";
+export type SecretPanelMode = "closed" | SecretFormMode | "delete";
+export type SecretPendingMutation = "save" | "delete" | null;
 
 export type ProjectSecretMetaView = {
   id: string;
@@ -120,4 +124,59 @@ export function validateSecretValue(raw: string): SecretValidationResult<Uint8Ar
     };
   }
   return { ok: true, value: bytes };
+}
+
+export function canSubmitSecretSave(input: {
+  pending: SecretPendingMutation;
+  valueTooLarge: boolean;
+  secretsProblem: string | null;
+}): boolean {
+  assertInvariant(typeof input.valueTooLarge === "boolean", "valueTooLarge must be a boolean");
+  assertInvariant(
+    input.pending === null || input.pending === "save" || input.pending === "delete",
+    `unexpected pending mutation: ${String(input.pending)}`,
+  );
+  if (input.pending !== null) {
+    return false;
+  }
+  if (input.valueTooLarge) {
+    return false;
+  }
+  return input.secretsProblem === null;
+}
+
+export function shouldDismissSecretPanelOnEscape(input: {
+  panelMode: SecretPanelMode;
+  pending: SecretPendingMutation;
+  key: string;
+  isComposing: boolean;
+  defaultPrevented: boolean;
+  externalDialogOpen: boolean;
+  focusInsideDeleteControls: boolean;
+}): boolean {
+  assertInvariant(typeof input.key === "string", "key must be a string");
+  assertInvariant(
+    input.pending === null || input.pending === "save" || input.pending === "delete",
+    `unexpected pending mutation: ${String(input.pending)}`,
+  );
+  if (input.key !== "Escape") {
+    return false;
+  }
+  if (input.isComposing || input.defaultPrevented) {
+    return false;
+  }
+  if (input.pending !== null || input.externalDialogOpen) {
+    return false;
+  }
+  switch (input.panelMode) {
+    case "closed":
+      return false;
+    case "create":
+    case "rotate":
+      return true;
+    case "delete":
+      return input.focusInsideDeleteControls;
+    default:
+      return assertNever(input.panelMode, "SecretPanelMode");
+  }
 }

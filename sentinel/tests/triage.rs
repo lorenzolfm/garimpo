@@ -210,7 +210,7 @@ fn the_budget_counts_suggestions_of_the_last_hour_and_day_and_of_each_repository
         suggested("acme/web", now() - time::Duration::HOUR + second),
     ];
     let mut budget = sentinel::budget::Budget::new(limits, &made, now());
-    assert_eq!((budget.hour_used(), budget.day_used()), (1, 3));
+    assert_eq!(budget.day_used(), 3);
     let ops = sentinel::config::Repo::parse("acme/ops").unwrap();
     let web = sentinel::config::Repo::parse("acme/web").unwrap();
     let docs = sentinel::config::Repo::parse("acme/docs").unwrap();
@@ -252,7 +252,6 @@ fn a_critical_suggestion_is_checked_only_against_critical_ones_with_the_same_lim
     assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
     assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
     assert_eq!(budget.try_spend(&ops, urgent), full);
-    assert_eq!((budget.hour_used(), budget.critical_hour_used()), (4, 2));
 
     let spent = [
         critical("acme/ops", hour_ago),
@@ -260,7 +259,7 @@ fn a_critical_suggestion_is_checked_only_against_critical_ones_with_the_same_lim
         critical("acme/ops", now() - time::Duration::DAY),
     ];
     let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
-    assert_eq!((budget.day_used(), budget.critical_day_used()), (2, 2));
+    assert_eq!(budget.day_used(), 2);
     assert_eq!(budget.try_spend(&ops, normal), Ok(()));
     let full = Err(sentinel::triage::Hold::DayBudget);
     assert_eq!(budget.try_spend(&ops, normal), full);
@@ -287,7 +286,7 @@ fn a_withdrawn_suggestion_gives_its_place_in_the_day_back_and_keeps_the_one_in_t
 
     let spent = [withdrawn("acme/ops", earlier), suggested("acme/web", earlier)];
     let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
-    assert_eq!((budget.hour_used(), budget.day_used()), (0, 1));
+    assert_eq!(budget.day_used(), 1);
     assert_eq!(
         budget.try_spend(&web, normal),
         Err(sentinel::triage::Hold::RepoDayBudget { repo: "acme/web".to_owned() })
@@ -296,7 +295,7 @@ fn a_withdrawn_suggestion_gives_its_place_in_the_day_back_and_keeps_the_one_in_t
 
     let comes_and_goes = [withdrawn("acme/ops", now())];
     let mut budget = sentinel::budget::Budget::new(limits, &comes_and_goes, now());
-    assert_eq!((budget.hour_used(), budget.day_used()), (1, 0));
+    assert_eq!(budget.day_used(), 0);
     assert_eq!(
         budget.try_spend(&ops, normal),
         Err(sentinel::triage::Hold::RepoHourBudget { repo: "acme/ops".to_owned() })

@@ -41,6 +41,13 @@ impl Watched {
         Self { harness, token }
     }
 
+    async fn start_at(alerts: &[(&str, &str, &str)], now: time::OffsetDateTime) -> Self {
+        let alerts = crate::serve::sentinel_tests::alerts_json(alerts);
+        let harness = Harness::start_at(CONFIG, alerts, now).await;
+        let token = crate::serve::sentinel_tests::mint_full_admin_token(&harness.pool).await;
+        Self { harness, token }
+    }
+
     fn signed<T>(&self, message: T) -> tonic::Request<T> {
         crate::serve::sentinel_tests::with_admin_bearer(message, &self.token)
     }
@@ -285,7 +292,8 @@ async fn a_sweep_that_began_before_the_unmute_does_not_hold_the_finding_as_muted
 
 #[tokio::test]
 async fn an_unmuted_finding_waits_for_the_next_sweep_and_stops_counting_as_refused() {
-    let mut watched = Watched::start(&[("PoolEmpty", "payroll", "critical")]).await;
+    let mid_week = crate::serve::sentinel_tests::mid_week();
+    let mut watched = Watched::start_at(&[("PoolEmpty", "payroll", "critical")], mid_week).await;
     let fingerprint = watched.harness.sweep().await.actions[0].fingerprint.clone();
     let item = finding(&fingerprint);
     let refused = watched.unmute(item.clone()).await.unwrap_err();
@@ -323,7 +331,8 @@ async fn an_unmuted_finding_waits_for_the_next_sweep_and_stops_counting_as_refus
     let critical = "UPDATE sentinel_actions SET grade = NULL WHERE kind = 'open'";
     watched.harness.sql().await.execute(critical, &[]).await.unwrap();
     watched.harness.sql().await.execute(YESTERDAY, &[]).await.unwrap();
-    assert_eq!(watched.harness.sweep().await.tally.unwrap().opened, 1);
+    let swept = watched.harness.sweep().await.tally.unwrap();
+    assert_eq!((swept.opened, swept.held), (1, 0));
     watched.harness.stop().await;
 }
 

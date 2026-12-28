@@ -14,7 +14,7 @@ export const NO_SCROLL_FADES: ScrollFades = Object.freeze({
   showEndFade: false,
 });
 
-const SCROLL_FADE_EPSILON_PX = 1;
+export const SCROLL_FADE_EPSILON_PX = 1;
 
 function computeScrollFades(metrics: ScrollAxisMetrics): ScrollFades {
   const { scrollOffset, clientLength, scrollLength } = metrics;
