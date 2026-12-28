@@ -456,7 +456,9 @@ Start a manual CI run for a verified, trusted GitHub push. Shares the rolling ho
 **Preconditions:** Requires an enabled project, configured GitHub App + webhook, GitHub ref resolution matching the project repository, and a recorded signed push webhook from a sender still trusted by both `GITHUB_TRUSTED_SENDERS` and the project's trust policy. Explicit SHAs run under `refs/commits/<sha>`.
 
 If the commit has a [held run](gitops-runbook.md#hold-bot-pull-requests), `trigger_run` starts that
-run and returns its ID. It creates no second run, and doesn't need the recorded push.
+run and returns its ID. It creates no second run, and doesn't need the recorded push. It also
+[vouches for the commit](design/008-placement.md#2-whose-code-a-worker-accepts), so workers that
+accept only commits that a person pushed can build that run.
 
 **Returns:** `{ run_id }`.
 

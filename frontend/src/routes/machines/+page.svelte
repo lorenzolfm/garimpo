@@ -540,7 +540,7 @@
 
 {#snippet codeRuleOptions()}
   <option value="named-projects">only projects</option>
-  <option value="person-pushed">person-pushed commits</option>
+  <option value="person-pushed">{formatCodeRule({ kind: "person-pushed", projects: [] })}</option>
   <option value="any-run">any run</option>
 {/snippet}
 

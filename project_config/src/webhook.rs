@@ -1203,6 +1203,7 @@ pub const RUN_COMMENT: &str = "/garimpo run";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunComment {
+    pub created_at: time::OffsetDateTime,
     pub repository_id: std::num::NonZeroU64,
     pub repo_url: String,
     pub number: std::num::NonZeroU64,
@@ -1227,6 +1228,7 @@ struct RawCommentedIssue {
 
 #[derive(serde::Deserialize)]
 struct RawIssueComment {
+    created_at: String,
     body: Option<String>,
     author_association: Option<String>,
     user: Option<RawSender>,
@@ -1264,7 +1266,12 @@ pub fn parse_run_comment(event_name: &str, payload: &[u8]) -> Option<RunComment>
         WebhookParseError::InvalidRepositoryId,
     )
     .ok()??;
-    Some(RunComment { repository_id, repo_url, number, sender_login })
+    let created_at = time::OffsetDateTime::parse(
+        &comment.created_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    Some(RunComment { created_at, repository_id, repo_url, number, sender_login })
 }
 
 #[must_use]

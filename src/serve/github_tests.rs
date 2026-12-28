@@ -9266,12 +9266,23 @@ default_labels = ["homelab-2"]
     }
 }
 
-fn run_comment(number: u64, sender: &str, kind: &str, body: &str) -> serde_json::Value {
+fn run_comment(
+    number: u64,
+    sender: &str,
+    kind: &str,
+    body: &str,
+    seconds: i64,
+) -> serde_json::Value {
+    let created_at = time::OffsetDateTime::from_unix_timestamp(seconds)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
     serde_json::json!({
         "action": "created",
         "issue": { "number": number, "state": "open", "pull_request": {} },
         "comment": {
             "body": body,
+            "created_at": created_at,
             "author_association": "OWNER",
             "user": { "login": sender, "type": kind }
         },
@@ -9289,6 +9300,17 @@ async fn deliver_comment(
     comment: &serde_json::Value,
 ) -> serde_json::Value {
     deliver_webhook(harness, "issue_comment", serde_json::to_vec(comment).unwrap()).await
+}
+
+async fn vouched_by_person(harness: &WalkingHarness, run_id: i64) -> bool {
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .query_one("SELECT vouched_by_person IS NOT NULL FROM runs WHERE id = $1", &[&run_id])
+        .await
+        .unwrap()
+        .get(0)
 }
 
 async fn read_run(control: &mut ControlClient, run_id: i64) -> crate::proto::Run {
@@ -9354,16 +9376,19 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
     assert_run_held(&mut control, second).await;
     wait_for_held_check(&harness, second).await;
 
+    let created = read_run(&mut control, second).await.created_at.unwrap().seconds;
+    let after = created + 1;
     let command = "/garimpo run";
-    let mut reader = run_comment(10, HELD_PERSON, "User", command);
+    let mut reader = run_comment(10, HELD_PERSON, "User", command, after);
     reader["comment"]["author_association"] = serde_json::json!("CONTRIBUTOR");
-    let mut edited = run_comment(10, HELD_PERSON, "User", command);
+    let mut edited = run_comment(10, HELD_PERSON, "User", command, after);
     edited["action"] = serde_json::json!("edited");
     for refused in [
-        run_comment(10, HELD_BOT, "Bot", command),
-        run_comment(10, "outsider", "User", command),
-        run_comment(10, HELD_PERSON, "User", "please /garimpo run"),
-        run_comment(11, HELD_PERSON, "User", command),
+        run_comment(10, HELD_PERSON, "User", command, created - 1),
+        run_comment(10, HELD_BOT, "Bot", command, after),
+        run_comment(10, "outsider", "User", command, after),
+        run_comment(10, HELD_PERSON, "User", "please /garimpo run", after),
+        run_comment(11, HELD_PERSON, "User", command, after),
         reader,
         edited,
     ] {
@@ -9371,11 +9396,12 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
         assert_run_held(&mut control, second).await;
     }
 
-    let comment = run_comment(10, HELD_PERSON, "User", command);
+    let comment = run_comment(10, HELD_PERSON, "User", command, after);
     assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), second);
     let released = assert_run_queued(&mut control, second).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
     assert!(released.activity.unwrap().released_at.is_some());
+    assert!(vouched_by_person(&harness, second).await);
     assert_ignored(&deliver_comment(&harness, &comment).await);
 
     let third = push(HELD_BOT, "3").await;
@@ -9426,7 +9452,8 @@ async fn a_run_comment_whose_transaction_conflicts_then_deadlocks_still_starts_t
         .await
         .unwrap();
 
-    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run");
+    let created = read_run(&mut control, run_id).await.created_at.unwrap().seconds;
+    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run", created + 1);
     assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), run_id);
 
     let tried = client.query_one("SELECT last_value FROM deliveries_tried", &[]).await.unwrap();
@@ -9475,6 +9502,7 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
     assert_eq!(response["result"]["isError"], false, "{response}");
     let released = assert_run_queued(&mut control, runs[0]).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
+    assert!(vouched_by_person(&harness, runs[0]).await);
     for run_id in &runs {
         let response = crate::serve::mcp_tests::call_tool(
             &router,
@@ -9527,12 +9555,38 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
     assert_eq!(started.id, runs[1]);
     let released = assert_run_queued(&mut control, runs[1]).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
+    assert!(vouched_by_person(&harness, runs[1]).await);
     assert_eq!(harness.count_runs(&mut control, project_id).await, runs.len());
 
     declare_held_project(&harness, "gate", true).await;
     for run_id in &runs {
         assert_run_queued(&mut control, *run_id).await;
     }
+}
+
+#[tokio::test]
+async fn a_person_who_reopens_a_bots_pull_request_starts_its_held_run_without_vouching() {
+    let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    declare_held_project(&harness, "gate", true).await;
+    let head_sha = "1".repeat(40);
+    let pushed = push_to_pull_request(&harness, 10, HELD_BOT, &head_sha).await;
+    let run_id = accepted_run_id(&pushed);
+    assert_run_held(&mut control, run_id).await;
+
+    let head_repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": HELD_PERSON } });
+    let base = "b".repeat(40);
+    let body = pr_payload(REPO_ID, &head_repo, HELD_PERSON, HELD_BOT, 10, &head_sha, &base);
+    let mut reopened: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    reopened["action"] = serde_json::json!("reopened");
+    reopened["sender"] = serde_json::json!({ "login": HELD_PERSON, "type": "User" });
+    let response =
+        deliver_webhook(&harness, "pull_request", serde_json::to_vec(&reopened).unwrap()).await;
+    assert_deduplicated(&response, run_id);
+
+    assert_run_queued(&mut control, run_id).await;
+    assert!(!vouched_by_person(&harness, run_id).await);
 }
 
 #[tokio::test]

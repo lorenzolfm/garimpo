@@ -777,7 +777,8 @@ garimpo admin worker update --machine desktop --accept-project elo --accept-proj
 
 - `--accept any-run`: every run that garimpo runs.
 - `--accept person-pushed`: only commits that a person pushed, never one that a bot pushed or
-  whose pusher garimpo did not see.
+  whose pusher garimpo did not see. The exception is a
+  [held run](gitops-runbook.md#hold-bot-pull-requests) that a person started: they vouch for it.
 - `--accept-project <slug>`: every run of the named projects, whoever pushed it.
 - `--accept nothing`: no job at all.
 
