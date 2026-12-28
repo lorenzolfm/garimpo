@@ -779,14 +779,12 @@ async fn of_project_and_enqueue_due_run_constant_statement_counts() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
     let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(spans.clone())
         .build();
     let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("loops-test"));
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
 
     let bench = Box::pin(Bench::start()).await;
     let project_slug: database::types::ProjectSlug = "elo".parse().unwrap();
@@ -812,7 +810,7 @@ async fn of_project_and_enqueue_due_run_constant_statement_counts() {
     let features::loops::ProjectLoopsOutcome::Found(found) = empty_project else {
         panic!("expected project to be found");
     };
-    assert!(found.loops.is_empty());
+    assert_eq!(found.loops, []);
     assert_eq!(count_statements(), 3, "empty project should run 3 statements");
 
     spans.reset();
@@ -870,4 +868,5 @@ async fn of_project_and_enqueue_due_run_constant_statement_counts() {
     );
 
     bench.analyses.signals.closer.close();
+    drop(subscriber);
 }

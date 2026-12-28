@@ -352,19 +352,23 @@ pub async fn count_new_for_loops(
     if loop_ids.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
+    let count = u16::try_from(loop_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by ACTIVE_LOOPS_MAX"));
     let rows: Vec<LoopNewSuggestionCount> = crate::schema::suggestions::table
         .filter(crate::schema::suggestions::loop_id.eq_any(loop_ids))
         .filter(crate::schema::suggestions::state.eq(crate::types::loops::SuggestionState::New))
         .group_by(crate::schema::suggestions::loop_id)
         .select(LoopNewSuggestionCount::as_select())
-        .load_up_to(connection, const { nonzero(crate::queries::loops::ACTIVE_LOOPS_MAX) })
+        .load_at_most(connection, count)
         .await?;
     let mut by_loop = std::collections::BTreeMap::new();
     for row in rows {
+        assert!(row.count >= 1, "GROUP BY count(*) is positive: {}", row.count);
         let count = u32::try_from(row.count)
             .unwrap_or_else(|_| unreachable!("a count of {} suggestions", row.count));
-        by_loop.insert(row.loop_id, count);
+        assert!(by_loop.insert(row.loop_id, count).is_none(), "grouped by loop_id");
     }
+    assert!(by_loop.len() <= loop_ids.len());
     Ok(by_loop)
 }
 

@@ -448,8 +448,13 @@ mod tests {
 
         let latest_null_cost =
             insert_analysis(null_cost, "completed", Some(analyst_id), 10, 5, None, 3).await;
+        let large_half: i64 = (i64::MAX / 2) + 100;
+        let _large_first =
+            insert_analysis(zero_cost, "completed", Some(analyst_id), large_half, 0, Some(0), 2)
+                .await;
         let latest_zero_cost =
-            insert_analysis(zero_cost, "completed", Some(analyst_id), 20, 0, Some(0), 1).await;
+            insert_analysis(zero_cost, "completed", Some(analyst_id), large_half, 0, Some(0), 1)
+                .await;
 
         let add_suggestion = async |loop_id: database::types::LoopId,
                                     analysis_id: i64,
@@ -490,6 +495,40 @@ mod tests {
         add_suggestion(null_cost, latest_null_cost, "Gone", true).await;
         add_suggestion(zero_cost, latest_zero_cost, "Fresh", false).await;
 
+        let revise_sql = format!(
+            "WITH target AS (
+                 SELECT id FROM suggestions WHERE loop_id = {} AND title = 'One'
+             ),
+             page AS (
+                 INSERT INTO design_pages (suggestion_id, url, system_json, captured_at)
+                 SELECT id, 'https://elo.example/', '{{}}', now() FROM target
+                 RETURNING suggestion_id
+             ),
+             version AS (
+                 INSERT INTO design_versions (public_id, suggestion_id, position, number,
+                     analysis_id, rationale, improves_clarity, improves_conversion,
+                     improves_accessibility, improves_consistency, html, css, findings_json,
+                     created_at)
+                 SELECT uuidv7(), suggestion_id, 0, 1, {latest_mixed}, 'Cleaner.', true, false,
+                     false, false, '<main>ok</main>', '', '[]', now()
+                   FROM page
+                 RETURNING id
+             )
+             INSERT INTO analyses (public_id, project_id, kind, trigger, loop_id,
+                 revises_version_id, state, attempts, analyst_id, harness, summary,
+                 input_tokens, output_tokens, cost_microusd, requested_at, finished_at,
+                 tour_json)
+             SELECT uuidv7(), projects.id, 'revise', 'manual', {}, version.id, 'completed', 1,
+                 {analyst_id}, 'claude', 'Revised.', 50, 10, 25,
+                 now() - INTERVAL '1 hour', now(), '[]'
+               FROM projects, version WHERE projects.slug = 'elo'",
+            *mixed, *mixed
+        );
+        client.batch_execute(&revise_sql).await.unwrap();
+
+        let expected_large_tokens = u64::try_from(large_half).unwrap() * 2;
+        assert!(expected_large_tokens > u64::try_from(i64::MAX).unwrap());
+
         pool.read(async move |connection| {
             let since = connection.now().get() - time::Duration::days(7);
 
@@ -517,9 +556,9 @@ mod tests {
             assert_eq!(
                 used.get(&mixed).copied(),
                 Some(database::queries::loops::Used {
-                    runs: 2,
-                    tokens: 490,
-                    cost_microusd: Some(200),
+                    runs: 3,
+                    tokens: 550,
+                    cost_microusd: Some(225),
                 })
             );
             assert_eq!(
@@ -529,12 +568,18 @@ mod tests {
             assert_eq!(
                 used.get(&zero_cost).copied(),
                 Some(database::queries::loops::Used {
-                    runs: 1,
-                    tokens: 20,
+                    runs: 2,
+                    tokens: expected_large_tokens,
                     cost_microusd: Some(0),
                 })
             );
             assert!(!used.contains_key(&empty));
+
+            let dup_used =
+                database::queries::loops::used_since_for_loops(connection, &[mixed, mixed], since)
+                    .await?;
+            assert_eq!(dup_used.len(), 1);
+            assert_eq!(dup_used.get(&mixed), used.get(&mixed));
 
             for &loop_id in &ids {
                 let single =

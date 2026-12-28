@@ -420,3 +420,105 @@ diesel::define_sql_function! {
         other_author: crate::schema::sql_types::PullRequestAuthor,
     ) -> PullRequestAuthorCountSql;
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pg_numeric_to_u64_saturating_decodes_zero_multi_group_trailing_zeros_and_overflow() {
+        let positive = |weight, digits| diesel::pg::data_types::PgNumeric::Positive {
+            weight,
+            scale: 0,
+            digits,
+        };
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(0, vec![])), 0);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(0, vec![42])), 42);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(1, vec![1])), 10_000);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(2, vec![1])), 100_000_000);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(1, vec![1, 23])), 10_023);
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1844, 6744, 737, 955, 1614])),
+            u64::MAX - 1
+        );
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1844, 6744, 737, 955, 1615])),
+            u64::MAX
+        );
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1844, 6744, 737, 955, 1616])),
+            u64::MAX
+        );
+        assert_eq!(
+            super::pg_numeric_to_u64_saturating(positive(4, vec![1])),
+            10_000_000_000_000_000
+        );
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(5, vec![1])), u64::MAX);
+        assert_eq!(super::pg_numeric_to_u64_saturating(positive(100, vec![1])), u64::MAX);
+    }
+
+    #[test]
+    #[should_panic = "SUM(non_negative_bigint) is never negative or NaN"]
+    fn pg_numeric_to_u64_saturating_rejects_negative() {
+        let value =
+            super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Negative {
+                weight: 0,
+                scale: 0,
+                digits: vec![1],
+            });
+        unreachable!("unexpected value {value}");
+    }
+
+    #[test]
+    #[should_panic = "SUM(non_negative_bigint) is never negative or NaN"]
+    fn pg_numeric_to_u64_saturating_rejects_nan() {
+        let value = super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::NaN);
+        unreachable!("unexpected value {value}");
+    }
+
+    #[test]
+    #[should_panic = "SUM(non_negative_bigint) has zero fractional scale"]
+    fn pg_numeric_to_u64_saturating_rejects_fractional_scale() {
+        let value =
+            super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+                weight: 0,
+                scale: 1,
+                digits: vec![1],
+            });
+        unreachable!("unexpected value {value}");
+    }
+
+    #[test]
+    #[should_panic = "integer SUM(non_negative_bigint) has non-negative weight"]
+    fn pg_numeric_to_u64_saturating_rejects_negative_weight() {
+        let value =
+            super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+                weight: -1,
+                scale: 0,
+                digits: vec![1],
+            });
+        unreachable!("unexpected value {value}");
+    }
+
+    #[test]
+    #[should_panic = "integer SUM(non_negative_bigint) has no fractional groups"]
+    fn pg_numeric_to_u64_saturating_rejects_fractional_groups() {
+        let value =
+            super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+                weight: 0,
+                scale: 0,
+                digits: vec![1, 2],
+            });
+        unreachable!("unexpected value {value}");
+    }
+
+    #[test]
+    #[should_panic = "PgNumeric digit is base 10000"]
+    fn pg_numeric_to_u64_saturating_rejects_out_of_range_digit() {
+        let value =
+            super::pg_numeric_to_u64_saturating(diesel::pg::data_types::PgNumeric::Positive {
+                weight: 0,
+                scale: 0,
+                digits: vec![10_000],
+            });
+        unreachable!("unexpected value {value}");
+    }
+}

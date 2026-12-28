@@ -9,6 +9,8 @@ pub const CONTEXT_ITEMS_PER_PROJECT_MAX: u16 = 20;
 pub const ACTIVE_LOOPS_MAX: u16 = 1_000;
 pub const RUNS_LISTED_MAX: u16 = 20;
 
+const _: () = assert!(LOOPS_PER_PROJECT_MAX <= ACTIVE_LOOPS_MAX);
+
 const fn nonzero(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
         Some(value) => value,
@@ -305,21 +307,24 @@ pub async fn last_runs_for_loops(
     if loop_ids.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
+    let count = u16::try_from(loop_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by ACTIVE_LOOPS_MAX"));
     let rows = crate::schema::analyses::table
         .filter(crate::schema::analyses::loop_id.eq_any(loop_ids))
         .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Suggest))
         .distinct_on(crate::schema::analyses::loop_id)
         .order((crate::schema::analyses::loop_id.asc(), crate::schema::analyses::id.desc()))
         .select(crate::queries::analyses::Analysis::as_select())
-        .load_up_to(connection, const { nonzero(ACTIVE_LOOPS_MAX) })
+        .load_at_most(connection, count)
         .await?;
     let mut by_loop = std::collections::BTreeMap::new();
     for row in rows {
         let Some(loop_id) = row.loop_id else {
             unreachable!("filtered by loop_id = ANY($1)");
         };
-        by_loop.insert(loop_id, row);
+        assert!(by_loop.insert(loop_id, row).is_none(), "distinct on loop_id");
     }
+    assert!(by_loop.len() <= loop_ids.len());
     Ok(by_loop)
 }
 
@@ -338,21 +343,24 @@ pub async fn last_run_requested_at_for_loops(
     if loop_ids.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
+    let count = u16::try_from(loop_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by ACTIVE_LOOPS_MAX"));
     let rows: Vec<LoopLastRunRequestedAt> = crate::schema::analyses::table
         .filter(crate::schema::analyses::loop_id.eq_any(loop_ids))
         .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Suggest))
         .distinct_on(crate::schema::analyses::loop_id)
         .order((crate::schema::analyses::loop_id.asc(), crate::schema::analyses::id.desc()))
         .select(LoopLastRunRequestedAt::as_select())
-        .load_up_to(connection, const { nonzero(ACTIVE_LOOPS_MAX) })
+        .load_at_most(connection, count)
         .await?;
     let mut by_loop = std::collections::BTreeMap::new();
     for row in rows {
         let Some(loop_id) = row.loop_id else {
             unreachable!("filtered by loop_id = ANY($1)");
         };
-        by_loop.insert(loop_id, row.requested_at);
+        assert!(by_loop.insert(loop_id, row.requested_at).is_none(), "distinct on loop_id");
     }
+    assert!(by_loop.len() <= loop_ids.len());
     Ok(by_loop)
 }
 
@@ -410,6 +418,8 @@ pub async fn used_since_for_loops(
     if loop_ids.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
+    let count = u16::try_from(loop_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by ACTIVE_LOOPS_MAX"));
     let never_ran = crate::schema::analyses::state
         .eq(crate::types::analyses::AnalysisState::Cancelled)
         .and(crate::schema::analyses::analyst_id.is_null());
@@ -419,28 +429,31 @@ pub async fn used_since_for_loops(
         .filter(diesel::dsl::not(never_ran))
         .group_by(crate::schema::analyses::loop_id)
         .select(LoopUseRow::as_select())
-        .load_up_to(connection, const { nonzero(ACTIVE_LOOPS_MAX) })
+        .load_at_most(connection, count)
         .await?;
     let mut by_loop = std::collections::BTreeMap::new();
     for row in rows {
         let Some(loop_id) = row.loop_id else {
             unreachable!("filtered by loop_id = ANY($1)");
         };
-        assert!(row.runs >= 0, "count(*) is non-negative: {}", row.runs);
+        assert!(row.runs >= 1, "GROUP BY count(*) is positive: {}", row.runs);
         let runs = u32::try_from(row.runs).unwrap_or(u32::MAX);
-        let input_tokens = row
-            .input_tokens
-            .map_or(0, database_schema::sql_functions::pg_numeric_to_u64_saturating);
-        let output_tokens = row
-            .output_tokens
-            .map_or(0, database_schema::sql_functions::pg_numeric_to_u64_saturating);
+        let Some(input_tokens) = row.input_tokens else {
+            unreachable!("SUM(NOT NULL input_tokens) over a non-empty group is non-null");
+        };
+        let Some(output_tokens) = row.output_tokens else {
+            unreachable!("SUM(NOT NULL output_tokens) over a non-empty group is non-null");
+        };
+        let input_tokens =
+            database_schema::sql_functions::pg_numeric_to_u64_saturating(input_tokens);
+        let output_tokens =
+            database_schema::sql_functions::pg_numeric_to_u64_saturating(output_tokens);
         let cost_microusd =
             row.cost_microusd.map(database_schema::sql_functions::pg_numeric_to_u64_saturating);
-        by_loop.insert(
-            loop_id,
-            Used { runs, tokens: input_tokens.saturating_add(output_tokens), cost_microusd },
-        );
+        let used = Used { runs, tokens: input_tokens.saturating_add(output_tokens), cost_microusd };
+        assert!(by_loop.insert(loop_id, used).is_none(), "grouped by loop_id");
     }
+    assert!(by_loop.len() <= loop_ids.len());
     Ok(by_loop)
 }
 
@@ -449,8 +462,10 @@ pub async fn used_since(
     loop_id: crate::types::LoopId,
     since: time::OffsetDateTime,
 ) -> Result<Used, crate::Error> {
-    let used = used_since_for_loops(connection, &[loop_id], since).await?;
-    Ok(used.get(&loop_id).copied().unwrap_or_default())
+    let mut used = used_since_for_loops(connection, &[loop_id], since).await?;
+    let found = used.remove(&loop_id).unwrap_or_default();
+    assert!(used.is_empty());
+    Ok(found)
 }
 
 #[derive(

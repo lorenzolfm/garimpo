@@ -85,7 +85,7 @@ pub async fn of_project(
                 .await?;
             let new_suggestions =
                 database::queries::suggestions::count_new_for_loops(connection, &loop_ids).await?;
-            found_loops
+            let loops: Vec<LoopSummary> = found_loops
                 .into_iter()
                 .map(|found| {
                     let id = found.id;
@@ -96,7 +96,9 @@ pub async fn of_project(
                         found,
                     }
                 })
-                .collect()
+                .collect();
+            assert!(last_runs.is_empty());
+            loops
         };
         Ok(ProjectLoopsOutcome::Found(Box::new(ProjectLoops {
             project: ProjectRef { public_id: project.public_id, slug: project.slug },
@@ -326,24 +328,42 @@ fn look(found: &database::queries::loops::Loop) -> database::queries::analyses::
     }
 }
 
+enum EnqueueOutcome {
+    Queued(Box<database::queries::analyses::Analysis>),
+    AlreadyOpen(Box<database::queries::analyses::Analysis>),
+    BudgetSpent(Spent),
+}
+
+impl From<EnqueueOutcome> for RunOutcome {
+    fn from(outcome: EnqueueOutcome) -> Self {
+        match outcome {
+            EnqueueOutcome::Queued(analysis) => Self::Queued(analysis),
+            EnqueueOutcome::AlreadyOpen(analysis) => Self::AlreadyOpen(analysis),
+            EnqueueOutcome::BudgetSpent(spent) => Self::BudgetSpent(spent),
+        }
+    }
+}
+
 async fn enqueue_with_used(
     connection: &mut database::WriteConnection<'_>,
     found: &database::queries::loops::Loop,
     used: &database::queries::loops::Used,
     ask: database::queries::analyses::Ask,
     trigger: database::types::analyses::AnalysisTrigger,
-) -> Result<RunOutcome, database::Error> {
+) -> Result<EnqueueOutcome, database::Error> {
     assert_eq!(ask.loop_id(), Some(found.id));
     if let Some(spent) = spent(found, used) {
-        return Ok(RunOutcome::BudgetSpent(spent));
+        return Ok(EnqueueOutcome::BudgetSpent(spent));
     }
     let new =
         database::queries::analyses::NewAnalysis { project_id: found.project_id, ask, trigger };
     Ok(match crate::analyses::enqueue_within_budget(connection, &new).await? {
-        crate::analyses::RequestOutcome::Queued(analysis) => RunOutcome::Queued(analysis),
-        crate::analyses::RequestOutcome::AlreadyOpen(analysis) => RunOutcome::AlreadyOpen(analysis),
+        crate::analyses::RequestOutcome::Queued(analysis) => EnqueueOutcome::Queued(analysis),
+        crate::analyses::RequestOutcome::AlreadyOpen(analysis) => {
+            EnqueueOutcome::AlreadyOpen(analysis)
+        },
         crate::analyses::RequestOutcome::BudgetSpent(spent) => {
-            RunOutcome::BudgetSpent(Spent::Analyses(spent))
+            EnqueueOutcome::BudgetSpent(Spent::Analyses(spent))
         },
         crate::analyses::RequestOutcome::ProjectNotFound
         | crate::analyses::RequestOutcome::ProjectDisabled
@@ -360,7 +380,7 @@ async fn enqueue(
     found: &database::queries::loops::Loop,
     ask: database::queries::analyses::Ask,
     trigger: database::types::analyses::AnalysisTrigger,
-) -> Result<RunOutcome, database::Error> {
+) -> Result<EnqueueOutcome, database::Error> {
     let used = used(connection, found.id).await?;
     enqueue_with_used(connection, found, &used, ask, trigger).await
 }
@@ -385,7 +405,7 @@ pub async fn run(
             return Ok(RunOutcome::AlreadyOpen(Box::new(open)));
         }
         let manual = database::types::analyses::AnalysisTrigger::Manual;
-        enqueue(connection, &found, look(&found), manual).await
+        Ok(enqueue(connection, &found, look(&found), manual).await?.into())
     })
     .await
 }
@@ -440,12 +460,9 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             let used = used_by_loop.get(&found.id).copied().unwrap_or_default();
             let cadence = database::types::analyses::AnalysisTrigger::Cadence;
             match enqueue_with_used(connection, &found, &used, look(&found), cadence).await? {
-                RunOutcome::Queued(_) => enqueued.runs += 1,
-                RunOutcome::BudgetSpent(_) => enqueued.over_budget += 1,
-                RunOutcome::AlreadyOpen(_)
-                | RunOutcome::NotFound
-                | RunOutcome::Paused
-                | RunOutcome::ProjectDisabled => {},
+                EnqueueOutcome::Queued(_) => enqueued.runs += 1,
+                EnqueueOutcome::BudgetSpent(_) => enqueued.over_budget += 1,
+                EnqueueOutcome::AlreadyOpen(_) => {},
             }
         }
         Ok(enqueued)
@@ -720,7 +737,7 @@ pub async fn revise(
         let ask =
             database::queries::analyses::Ask::Revise { loop_id: asked.id, version_id: version.id };
         let manual = database::types::analyses::AnalysisTrigger::Manual;
-        Ok(ReviseOutcome::Run(Box::new(enqueue(connection, &asked, ask, manual).await?)))
+        Ok(ReviseOutcome::Run(Box::new(enqueue(connection, &asked, ask, manual).await?.into())))
     })
     .await
 }
