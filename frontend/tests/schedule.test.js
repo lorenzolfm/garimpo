@@ -2302,6 +2302,102 @@ describe("schedule SSR and accessibility", () => {
     assert.match(emptyFiltered.body, /Clear filters/);
   });
 
+  it("hides the empty-slots banner for a project-only filter with visible CI runs", () => {
+    /** @param {Record<string, unknown>} overrides */
+    const renderWith = (overrides) =>
+      render(schedulePage, {
+        props: {
+          data: {
+            pageTitle: "Schedule",
+            problem: null,
+            ciSchedules: [],
+            ciSchedulesProblem: null,
+            ciScheduleRuns: [],
+            ciScheduleRunsProblem: null,
+            loadedAt: "2026-12-17T08:00:00.000Z",
+            weekStart: "2026-12-14",
+            machineFilter: null,
+            projectFilter: "elo",
+            kindFilter: null,
+            selectedSlotId: null,
+            selectedSlotState: { kind: "none" },
+            queryPrefill: { openBooking: false },
+            projects: [],
+            workers: [],
+            schedules: [],
+            slots: [],
+            ...overrides,
+          },
+          form: null,
+        },
+      });
+
+    const eachCiRun = {
+      schedulePublicId: "01950000-0000-7000-8000-000000000901",
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "nightly-check",
+      cronExpression: "0 3 * * *",
+      branch: "main",
+      timeZone: "UTC",
+      runs: {
+        kind: "each",
+        occurrences: [{ scheduledAt: "2026-12-17T03:00:00.000Z", outcome: { kind: "upcoming" } }],
+      },
+    };
+
+    const hourlyCiRun = {
+      schedulePublicId: "01950000-0000-7000-8000-000000000902",
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "frequent-smoke",
+      cronExpression: "*/15 * * * *",
+      branch: "main",
+      timeZone: "UTC",
+      runs: {
+        kind: "hourly",
+        hours: [
+          {
+            startsAt: "2026-12-17T03:00:00.000Z",
+            upcoming: 4,
+            started: 0,
+            skipped: 0,
+            missed: 0,
+          },
+        ],
+      },
+    };
+
+    const projectOnlyEach = renderWith({ ciScheduleRuns: [eachCiRun] });
+    assert.doesNotMatch(projectOnlyEach.body, /No slots match the current filters/);
+
+    const projectOnlyHourly = renderWith({ ciScheduleRuns: [hourlyCiRun] });
+    assert.doesNotMatch(projectOnlyHourly.body, /No slots match the current filters/);
+
+    const projectOnlyEmptyRuns = renderWith({ ciScheduleRuns: [] });
+    assert.match(projectOnlyEmptyRuns.body, /No slots match the current filters/);
+
+    const projectOnlyEmptyOccurrences = renderWith({
+      ciScheduleRuns: [
+        { ...eachCiRun, runs: { kind: "each", occurrences: [] } },
+        { ...hourlyCiRun, runs: { kind: "hourly", hours: [] } },
+      ],
+    });
+    assert.match(projectOnlyEmptyOccurrences.body, /No slots match the current filters/);
+
+    const withMachineFilter = renderWith({
+      machineFilter: "m1",
+      ciScheduleRuns: [eachCiRun],
+    });
+    assert.match(withMachineFilter.body, /No slots match the current filters/);
+
+    const withKindFilter = renderWith({
+      kindFilter: "fuzz",
+      ciScheduleRuns: [eachCiRun],
+    });
+    assert.match(withKindFilter.body, /No slots match the current filters/);
+  });
+
   describe("week calendar", () => {
     const WEEK_START = "2026-12-21";
     const THURSDAY = "2026-12-24";

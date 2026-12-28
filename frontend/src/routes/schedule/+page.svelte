@@ -435,6 +435,21 @@
   const filteredCiScheduleRuns = $derived(
     filterCiSchedulesByProject(data.ciScheduleRuns, activeFilters.project),
   );
+  const hasVisibleCiScheduleRuns = $derived(
+    filteredCiScheduleRuns.some((schedule) =>
+      schedule.runs.kind === "each"
+        ? schedule.runs.occurrences.length > 0
+        : schedule.runs.hours.length > 0,
+    ),
+  );
+  const isProjectOnlyFilter = $derived(
+    Boolean(activeFilters.project) && !activeFilters.machine && !activeFilters.kind,
+  );
+  const showEmptySlotsBanner = $derived(
+    hasActiveFilters &&
+      filteredSlots.length === 0 &&
+      !(isProjectOnlyFilter && hasVisibleCiScheduleRuns),
+  );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
   const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
@@ -1101,7 +1116,7 @@
       </div>
     </div>
 
-    {#if hasActiveFilters && filteredSlots.length === 0}
+    {#if showEmptySlotsBanner}
       <AlertBanner tone="status">
         No slots match the current filters ({activeFilterSummary}).
         {#snippet action()}
