@@ -1,6 +1,7 @@
 <script lang="ts">
   import { StateIcon } from "$lib/components/ui";
   import type { InboxGradeName, InboxStateName } from "$lib/inbox";
+  import { assertInvariant } from "$lib/invariant";
   import { isLifecycleState } from "$lib/visual-system";
 
   type GroupIcon = "reliability" | "delivery" | "tests" | "performance" | "loop" | "project";
@@ -41,6 +42,13 @@
     project: ["M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"],
     expand: ["M6 9l6 6 6-6"],
   };
+  const nonStatePaths = $derived.by(() => {
+    if (isLifecycleState(name)) {
+      return null;
+    }
+    assertInvariant(Object.hasOwn(PATHS, name), `unknown InboxIconName ${String(name)}`);
+    return PATHS[name];
+  });
 </script>
 
 {#if isLifecycleState(name)}
@@ -56,7 +64,7 @@
     stroke-linejoin="round"
     aria-hidden="true"
   >
-    {#each PATHS[name] as d (d)}
+    {#each nonStatePaths ?? [] as d (d)}
       <path {d} />
     {/each}
   </svg>

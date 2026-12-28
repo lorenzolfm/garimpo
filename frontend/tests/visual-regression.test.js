@@ -8,7 +8,19 @@ import { startFakeGarimpo, token } from "./fake-garimpo.js";
 
 const execFileAsync = promisify(execFile);
 
-const PLAYWRIGHT_CANDIDATES = ["/opt/jules/playwright/bin/python", "python3"];
+const PLAYWRIGHT_CANDIDATES = [
+  ...(process.env.PLAYWRIGHT_PYTHON ? [process.env.PLAYWRIGHT_PYTHON] : []),
+  "/opt/jules/playwright/bin/python",
+  "python3",
+];
+const chromePath = existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : "";
+
+const PLAYWRIGHT_PROBE =
+  "import os, sys; from playwright.sync_api import sync_playwright; " +
+  "p = sync_playwright().start(); " +
+  "exe = sys.argv[1] or p.chromium.executable_path; " +
+  "p.stop(); " +
+  "sys.exit(0 if exe and os.path.exists(exe) else 1)";
 
 /** @returns {string | null} */
 function findPlaywrightPython() {
@@ -16,8 +28,9 @@ function findPlaywrightPython() {
     if (candidate.startsWith("/") && !existsSync(candidate)) {
       continue;
     }
-    const probe = spawnSync(candidate, ["-c", "import playwright.sync_api"], {
+    const probe = spawnSync(candidate, ["-c", PLAYWRIGHT_PROBE, chromePath], {
       stdio: "ignore",
+      timeout: 10_000,
     });
     if (probe.status === 0) {
       return candidate;
@@ -27,7 +40,6 @@ function findPlaywrightPython() {
 }
 
 const playwrightPython = findPlaywrightPython();
-const chromePath = existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : "";
 
 /** @param {number} minutesAgo */
 function ts(minutesAgo) {
@@ -49,11 +61,7 @@ origin = sys.argv[1]
 session_token = sys.argv[2]
 chrome_path = sys.argv[3]
 shot_dir = sys.argv[4]
-
-viewports = [
-    ("1280", 1280, 771),
-    ("1440", 1440, 900),
-]
+viewports = json.loads(sys.argv[5])
 
 routes = [
     ("inbox", "/inbox"),
@@ -68,7 +76,10 @@ with sync_playwright() as p:
         launch_kwargs["executable_path"] = chrome_path
     browser = p.chromium.launch(**launch_kwargs)
     try:
-        for vp_name, width, height in viewports:
+        for vp in viewports:
+            vp_name = vp["name"]
+            width = vp["width"]
+            height = vp["height"]
             context = browser.new_context(viewport={"width": width, "height": height})
             context.add_cookies([
                 {
@@ -79,7 +90,10 @@ with sync_playwright() as p:
             ])
             page = context.new_page()
             for route_name, route_path in routes:
-                page.goto(f"{origin}{route_path}", wait_until="load")
+                page_errors = []
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                response = page.goto(f"{origin}{route_path}", wait_until="load")
+                status = response.status if response is not None else None
                 page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
                 page.wait_for_timeout(350)
                 metrics = page.evaluate("""() => {
@@ -100,6 +114,8 @@ with sync_playwright() as p:
                         cardCount: cardHeadings.length,
                     };
                 }""")
+                metrics["status"] = status
+                metrics["pageErrors"] = page_errors
                 key = f"{route_name}-{vp_name}"
                 results[key] = metrics
                 if shot_dir:
@@ -236,25 +252,20 @@ describe("visual regression at 1280px and 1440px", () => {
           pendingByKind: { findings: 3, insights: 2, suggestions: 0 },
         };
       }
-      if (method === "ListInboxChecks") {
-        return {
-          checks: [
-            { source: loops.InboxSource.SENTINEL, lastRunAt: ts(12) },
-            { source: loops.InboxSource.INSIGHTS, lastRunAt: ts(15) },
-          ],
-        };
-      }
       if (method === "ListInbox") {
         return {
-          grouping: loops.InboxGrouping.GOAL,
-          tray: loops.InboxTray.NEEDS_YOU,
           actNow: [mkRow([criticalMember], { startedAt: ts(240) })],
           actNowTotal: 1,
+          checks: [
+            { source: loops.InboxCheckSource.SENTINEL, checkedAt: ts(12) },
+            { source: loops.InboxCheckSource.INSIGHTS, checkedAt: ts(15) },
+          ],
           groups: [
             {
               key: "reliability",
               name: "Reliability",
               suggested: 1,
+              held: 0,
               inProgress: 2,
               readyForReview: 0,
               newByDay: [0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1],
@@ -265,6 +276,7 @@ describe("visual regression at 1280px and 1440px", () => {
               key: "performance",
               name: "Performance",
               suggested: 0,
+              held: 0,
               inProgress: 0,
               readyForReview: 1,
               newByDay: [0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0],
@@ -278,9 +290,7 @@ describe("visual regression at 1280px and 1440px", () => {
           inFlight: 2,
           snoozed: 1,
           done: 14,
-          total: 4,
-          page: 1,
-          perPage: 25,
+          projectSlugs: ["garimpo"],
           missing: [],
         };
       }
@@ -300,7 +310,8 @@ describe("visual regression at 1280px and 1440px", () => {
                 os: types.WorkerOs.LINUX,
                 arch: types.WorkerArch.X86_64,
                 maxConcurrency: 8,
-                activeJobs: 2,
+                paused: false,
+                acceptingWork: true,
                 lastHeartbeatAt: ts(1),
                 createdAt: ts(1440),
               },
@@ -309,9 +320,10 @@ describe("visual regression at 1280px and 1440px", () => {
                 name: "builder-02",
                 status: types.WorkerStatus.ONLINE,
                 os: types.WorkerOs.LINUX,
-                arch: types.WorkerArch.ARM64,
+                arch: types.WorkerArch.AARCH64,
                 maxConcurrency: 8,
-                activeJobs: 0,
+                paused: false,
+                acceptingWork: true,
                 lastHeartbeatAt: ts(2),
                 createdAt: ts(1440),
               },
@@ -462,19 +474,31 @@ describe("visual regression at 1280px and 1440px", () => {
       return;
     }
 
+    const visualSystem = await garimpo.vite.ssrLoadModule("/src/lib/visual-system.ts");
     const shotDir = process.env.CAPTURE_SCREENSHOT_DIR
       ? path.resolve(process.env.CAPTURE_SCREENSHOT_DIR)
       : "";
     const { stdout } = await execFileAsync(
       playwrightPython,
-      ["-c", PYTHON_DRIVER, garimpo.origin, token, chromePath, shotDir],
+      [
+        "-c",
+        PYTHON_DRIVER,
+        garimpo.origin,
+        token,
+        chromePath,
+        shotDir,
+        JSON.stringify(visualSystem.VISUAL_VIEWPORTS),
+      ],
       { encoding: "utf8", timeout: 60_000 },
     );
     const metrics = JSON.parse(stdout);
+    const maxRowHeightAllowed = visualSystem.COMPACT_ROW_MAX_HEIGHT_PX + 0.5;
 
-    for (const vp of ["1280", "1440"]) {
+    for (const { name: vp } of visualSystem.VISUAL_VIEWPORTS) {
       const inbox = metrics[`inbox-${vp}`];
       assert.ok(inbox, `missing metrics for inbox-${vp}`);
+      assert.equal(inbox.status, 200, `inbox-${vp} returned HTTP ${inbox.status}`);
+      assert.deepEqual(inbox.pageErrors, [], `inbox-${vp} page errors`);
       assert.ok(
         inbox.scrollWidth <= inbox.clientWidth,
         `inbox-${vp} horizontal overflow: ${inbox.scrollWidth} > ${inbox.clientWidth}`,
@@ -488,13 +512,16 @@ describe("visual regression at 1280px and 1440px", () => {
         inbox.firstRowTop !== null && inbox.firstRowTop < 320,
         `inbox-${vp} first row should start above 320px, got ${inbox.firstRowTop}px`,
       );
+      const maxPx = visualSystem.COMPACT_ROW_MAX_HEIGHT_PX;
       assert.ok(
-        inbox.maxRowHeight <= 40.5,
-        `inbox-${vp} collapsed desktop rows must be <= 40px, got ${inbox.maxRowHeight}px`,
+        inbox.maxRowHeight <= maxRowHeightAllowed,
+        `inbox-${vp} collapsed desktop rows must be <= ${maxPx}px, got ${inbox.maxRowHeight}px`,
       );
 
       const home = metrics[`home-${vp}`];
       assert.ok(home, `missing metrics for home-${vp}`);
+      assert.equal(home.status, 200, `home-${vp} returned HTTP ${home.status}`);
+      assert.deepEqual(home.pageErrors, [], `home-${vp} page errors`);
       assert.ok(
         home.scrollWidth <= home.clientWidth,
         `home-${vp} horizontal overflow: ${home.scrollWidth} > ${home.clientWidth}`,

@@ -11,9 +11,10 @@
     capacityStatusBadge,
     slotStatusTone,
     type BriefingViewState,
+    type CapacityStatusBadge,
   } from "$lib/morning-briefing";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
-  import { runLifecycleState } from "$lib/visual-system";
+  import type { LifecycleState } from "$lib/visual-system";
 
   interface Props {
     state: BriefingViewState;
@@ -45,6 +46,21 @@
   function configSyncBadgeLabel(count: number): string {
     return `${count} config sync ${count === 1 ? "error" : "errors"}`;
   }
+
+  function capacityBadgeState(badge: CapacityStatusBadge): LifecycleState {
+    if (badge.tone === "ok") {
+      return "online";
+    }
+    return badge.label === "0 ready" ? "held" : "offline";
+  }
+
+  const loadingStatusLabel = $derived(
+    state.kind === "loading"
+      ? "Loading morning briefing…"
+      : state.kind === "checking"
+        ? "Checking control plane status…"
+        : null,
+  );
 </script>
 
 {#snippet inlineError(problem: string, retryLabel: string)}
@@ -76,14 +92,7 @@
   {#if state.kind === "disconnected"}
     <p class="mt-4 text-sm leading-relaxed text-fg-muted">Status unavailable while disconnected.</p>
   {:else}
-    <Skeleton
-      active
-      variant="briefing"
-      count={2}
-      label={state.kind === "loading"
-        ? "Loading morning briefing…"
-        : "Checking control plane status…"}
-    />
+    <Skeleton active variant="briefing" count={2} />
   {/if}
 {/snippet}
 
@@ -91,6 +100,9 @@
   aria-label="Morning Briefing"
   class="mt-5 grid grid-cols-1 items-stretch gap-4 md:grid-cols-2 lg:grid-cols-6"
 >
+  {#if loadingStatusLabel !== null}
+    <span role="status" class="sr-only">{loadingStatusLabel}</span>
+  {/if}
   <SurfaceCard padding="sm" class={[cardClass, "lg:col-span-2"].join(" ")}>
     <div>
       <div class="flex items-center justify-between gap-3">
@@ -147,7 +159,7 @@
                 size="sm"
                 live={false}
                 tone={badge.tone}
-                state={badge.tone === "ok" ? "online" : "offline"}
+                state={capacityBadgeState(badge)}
                 label={badge.label}
               />
             </div>
@@ -341,7 +353,7 @@
                         size="sm"
                         live={false}
                         tone={stateTone(run.state)}
-                        state={runLifecycleState(run.state)}
+                        state={run.state}
                         label={runStateLabel(run.state)}
                       />
                     </div>
@@ -569,7 +581,7 @@
                 size="sm"
                 live={false}
                 tone={findings.openCount > 0 ? "warning" : "ok"}
-                state={findings.openCount > 0 ? "got-worse" : "ok"}
+                state={findings.openCount > 0 ? "error" : "ok"}
                 label={`${findings.openCount}${findings.hasMore ? "+" : ""} open`}
               />
               {#if findings.items.length === 0 && findings.openCount === 0}

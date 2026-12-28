@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { lifecycleVisual, type LifecycleState } from "$lib/visual-system";
+  import { assertInvariant } from "$lib/invariant";
+  import { isLifecycleState, lifecycleVisual, type LifecycleState } from "$lib/visual-system";
   import type { ClassValue } from "svelte/elements";
 
   export type StateIconName = LifecycleState;
@@ -31,6 +32,7 @@
     "M12 16h.01",
   ] as const;
   const PAUSE_CIRCLE = ["M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0", "M10 9v6", "M14 9v6"] as const;
+  const STOP_CIRCLE = ["M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0", "M9 9h6v6H9z"] as const;
   const X_CIRCLE = ["M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0", "M15 9l-6 6", "M9 9l6 6"] as const;
 
   const PATHS: Readonly<Record<StateIconName, readonly string[]>> = {
@@ -55,7 +57,7 @@
     snoozed: ["M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"],
     muted: ["M11 5 6 9H2v6h4l5 4z", "M22 9l-6 6", "M16 9l6 6"],
     closed: CHECK_CIRCLE,
-    stopped: ["M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0", "M9 9h6v6H9z"],
+    stopped: STOP_CIRCLE,
     resolved: ["M20 6 9 17l-5-5"],
     dismissed: X_CIRCLE,
     done: CHECK_CIRCLE,
@@ -64,8 +66,10 @@
     crashed: ALERT_CIRCLE,
     timed_out: ALERT_CIRCLE,
     worker_lost: ALERT_CIRCLE,
+    incomplete: ALERT_CIRCLE,
     running: CLOCK,
     leased: CLOCK,
+    stopping: STOP_CIRCLE,
     active: CLOCK,
     queued: PAUSE_CIRCLE,
     pending: PAUSE_CIRCLE,
@@ -85,12 +89,28 @@
     offline: ["M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0", "M8 12h8"],
   };
 
-  const visual = $derived(lifecycleVisual(state));
-  const paths = $derived(PATHS[state]);
+  const resolved = $derived.by(() => {
+    assertInvariant(isLifecycleState(state), `unknown LifecycleState ${String(state)}`);
+    assertInvariant(
+      label === undefined || label.trim().length > 0,
+      "StateIcon label must be non-empty when provided",
+    );
+    assertInvariant(
+      title === undefined || title.trim().length > 0,
+      "StateIcon title must be non-empty when provided",
+    );
+    const paths = PATHS[state];
+    assertInvariant(paths.length > 0, `StateIcon paths missing for ${state}`);
+    return {
+      visual: lifecycleVisual(state),
+      paths,
+      hasAccessibleName: label !== undefined || title !== undefined,
+    };
+  });
 </script>
 
 <svg
-  class={["shrink-0", colored && visual.textClass, className]}
+  class={["shrink-0", colored && resolved.visual.textClass, className]}
   viewBox="0 0 24 24"
   fill="none"
   stroke="currentColor"
@@ -98,14 +118,14 @@
   stroke-linecap="round"
   stroke-linejoin="round"
   data-state-icon={state}
-  aria-hidden={label ? undefined : "true"}
-  role={label ? "img" : undefined}
+  aria-hidden={resolved.hasAccessibleName ? undefined : "true"}
+  role={resolved.hasAccessibleName ? "img" : undefined}
   aria-label={label}
 >
   {#if title}
     <title>{title}</title>
   {/if}
-  {#each paths as d (d)}
+  {#each resolved.paths as d (d)}
     <path {d} />
   {/each}
 </svg>

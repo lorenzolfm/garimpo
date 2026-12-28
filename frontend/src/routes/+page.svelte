@@ -5,6 +5,7 @@
     type BackendStatus,
     deriveOverviewState,
     makeBackendErrorStatus,
+    overviewBadgeState,
   } from "$lib/backend-status";
   import {
     AlertBanner,
@@ -151,14 +152,7 @@
 <PageHeader title="Morning Briefing">
   {#snippet status()}
     <div class="flex flex-wrap items-center gap-2.5">
-      <StatusBadge
-        {...overview.badge}
-        state={overview.kind === "connected"
-          ? "online"
-          : overview.kind === "error"
-            ? "failed"
-            : "in-progress"}
-      />
+      <StatusBadge {...overview.badge} state={overviewBadgeState(overview)} />
       {#if overview.kind === "connected"}
         <LiveRefreshControl
           {paused}

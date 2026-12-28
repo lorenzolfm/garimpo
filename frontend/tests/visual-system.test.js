@@ -20,11 +20,13 @@ let PageHeader;
 let Skeleton;
 /** @type {import("svelte").Component<any>} */
 let InboxRow;
+/** @type {import("svelte").Component<any>} */
+let StatusBadge;
 
 before(async () => {
   vite = await createServer({
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
@@ -37,6 +39,7 @@ before(async () => {
   PageHeader = (await vite.ssrLoadModule("/src/lib/components/ui/PageHeader.svelte")).default;
   Skeleton = (await vite.ssrLoadModule("/src/lib/components/ui/Skeleton.svelte")).default;
   InboxRow = (await vite.ssrLoadModule("/src/lib/components/inbox/InboxRow.svelte")).default;
+  StatusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
 });
 
 after(async () => {
@@ -61,7 +64,13 @@ describe("visual-system constants", () => {
     assert.equal(visualSystem.runLifecycleState("failed"), "failed");
     assert.equal(visualSystem.runLifecycleState("running"), "running");
     assert.equal(visualSystem.runLifecycleState("queued"), "queued");
-    assert.equal(visualSystem.runLifecycleState("unknown_state"), "done");
+    assert.equal(visualSystem.runLifecycleState("stopping"), "stopping");
+    assert.equal(visualSystem.runLifecycleState("incomplete"), "incomplete");
+    assert.equal(visualSystem.runLifecycleState("unknown_state"), null);
+    assert.throws(
+      () => visualSystem.lifecycleVisual(/** @type {any} */ ("unknown_state")),
+      /unknown LifecycleState/,
+    );
   });
 });
 
@@ -89,10 +98,34 @@ describe("StateIcon and InboxIcon delegation", () => {
     assert.equal(new Set(rendered.values()).size, familyStates.length);
   });
 
-  it("exposes accessible label when label prop is provided", () => {
+  it("exposes label or title without hiding titled SVGs and rejects invalid props", () => {
     const { body } = render(StateIcon, { props: { state: "failed", label: "Failed run" } });
     assert.match(body, /role="img"/);
     assert.match(body, /aria-label="Failed run"/);
+    assert.doesNotMatch(body, /aria-hidden="true"/);
+
+    const titled = render(StateIcon, { props: { state: "stopping", title: "Stopping job" } });
+    assert.match(titled.body, /<title>Stopping job<\/title>/);
+    assert.match(titled.body, /role="img"/);
+    assert.doesNotMatch(titled.body, /aria-hidden="true"/);
+
+    assert.throws(
+      () => render(StateIcon, { props: { state: "unknown_state" } }).body,
+      /unknown LifecycleState/,
+    );
+    assert.throws(
+      () => render(StateIcon, { props: { state: "failed", label: "   " } }).body,
+      /label must be non-empty/,
+    );
+    assert.throws(
+      () => render(StateIcon, { props: { state: "failed", title: "   " } }).body,
+      /title must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(StatusBadge, { props: { tone: "ok", label: "Ok", state: "unknown_state" } }).body,
+      /unknown LifecycleState/,
+    );
   });
 
   it("delegates lifecycle states in InboxIcon to StateIcon", () => {
@@ -128,25 +161,60 @@ describe("PageHeader", () => {
     assert.match(body, /<select>/);
     assert.match(body, /Check now/);
     assert.match(body, /3 open/);
+    assert.throws(() => render(PageHeader, { props: { title: "   " } }).body, /title must be/);
+    assert.throws(
+      () => render(PageHeader, { props: { title: "Inbox", titleId: " " } }).body,
+      /titleId must be/,
+    );
   });
 });
 
 describe("Skeleton", () => {
   it("hides visual placeholder blocks before the 200ms delay while announcing status", () => {
+    const content = createRawSnippet(() => ({ render: () => "<p>Existing rows</p>" }));
     const { body } = render(Skeleton, {
-      props: { variant: "row", count: 4, label: "Loading inbox…" },
+      props: { variant: "row", count: 4, label: "Loading inbox…", children: content },
     });
     assert.match(body, /role="status"/);
     assert.match(body, /class="sr-only">Loading inbox…<\/span>/);
     assert.doesNotMatch(body, /animate-pulse/);
+    assert.match(body, /Existing rows/);
+
+    const idle = render(Skeleton, {
+      props: { active: false, label: "Loading inbox…", children: content },
+    });
+    assert.match(idle.body, /<span role="status" class="sr-only"><\/span>/);
+    assert.match(idle.body, /Existing rows/);
   });
 
   it("renders motion-safe animated placeholders immediately when delayMs is 0", () => {
+    const content = createRawSnippet(() => ({ render: () => "<p>Stale content</p>" }));
     const { body } = render(Skeleton, {
-      props: { variant: "card", count: 3, delayMs: 0, label: "Loading briefing…" },
+      props: {
+        variant: "card",
+        count: 3,
+        delayMs: 0,
+        label: "Loading briefing…",
+        children: content,
+      },
     });
     assert.match(body, /motion-safe:animate-pulse/);
     assert.match(body, /aria-hidden="true"/);
+    assert.doesNotMatch(body, /Stale content/);
+  });
+
+  it("rejects out-of-range counts, invalid delays, blank labels, and unknown variants", () => {
+    for (const count of [0, -1, 1.5, Number.NaN, visualSystem.SKELETON_COUNT_MAX + 1]) {
+      assert.throws(() => render(Skeleton, { props: { count } }).body, /Skeleton count/);
+    }
+    for (const delayMs of [-1, Number.NaN, Number.POSITIVE_INFINITY, 999_999]) {
+      assert.throws(() => render(Skeleton, { props: { delayMs } }).body, /Skeleton delayMs/);
+    }
+    assert.throws(() => render(Skeleton, { props: { label: "   " } }).body, /Skeleton label/);
+    assert.throws(
+      () => render(Skeleton, { props: { variant: "unknown" } }).body,
+      /unexpected SkeletonVariant/,
+    );
   });
 });
 
@@ -191,7 +259,7 @@ describe("InboxRow compact layout and expandable details", () => {
         gradeAction: "?/grade",
       },
     });
-    assert.match(body, /sm:h-10/);
+    assert.match(body, /sm:min-h-10/);
     assert.match(body, /bg-accent\b/);
     assert.match(body, /aria-label="Start: Disk usage at 94% on media"/);
     assert.doesNotMatch(body, /Prune old container images/);
@@ -210,5 +278,29 @@ describe("InboxRow compact layout and expandable details", () => {
     assert.match(body, /<dt[^>]*>Fix<\/dt>/);
     assert.match(body, /Prune old container images/);
     assert.match(body, /Started right after backup job ran\./);
+
+    const multiMemberRow = {
+      ...sampleRow,
+      recommendedFix: null,
+      members: [
+        sampleRow.members[0],
+        {
+          ...sampleRow.members[0],
+          kind: "insight",
+          id: "12",
+          title: "Clean the disk",
+          recommendedFix: null,
+        },
+      ],
+    };
+    const multi = render(InboxRow, {
+      props: {
+        row: multiMemberRow,
+        now: Date.parse("2023-11-14T22:13:20.000Z"),
+        gradeAction: "?/grade",
+        open: true,
+      },
+    });
+    assert.equal(multi.body.match(/Prune old container images/g)?.length, 1);
   });
 });

@@ -139,7 +139,7 @@
 <li data-inbox-row class="group/row border-t border-border-subtle first:border-t-0">
   <div
     class="flex flex-wrap items-center gap-x-2.5 px-3.5 py-0.5 hover:bg-surface-subtle
-           sm:h-10 sm:flex-nowrap sm:py-0"
+           sm:min-h-10 sm:flex-nowrap sm:py-0"
   >
     {@render stateIcon(head)}
     <div class="min-w-0 flex-1">
@@ -171,7 +171,7 @@
           {comebacksText(head.comebacks)}
         </span>
       {/if}
-      {#if place && row.problems === 1}
+      {#if place}
         <span class="sr-only">{kindLabel}</span>
       {/if}
       <span
@@ -208,7 +208,7 @@
           size="sm"
           aria-label={`Start: ${row.title}`}
           class={[
-            "min-h-11 px-3 py-0 text-xs transition-opacity sm:min-h-6 sm:px-2.5",
+            "min-h-11 px-3 py-0 text-xs transition-opacity sm:min-h-6 sm:px-2.5 sm:py-0",
             "opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100",
             "[@media(hover:none)]:opacity-100",
           ]}
@@ -238,10 +238,10 @@
       {#if row.note}
         <p class="max-w-3xl text-xs wrap-anywhere text-fg-secondary">{row.note}</p>
       {/if}
-      {#if row.members.length > 1 && fix}
+      {#if row.members.length > 1 && row.recommendedFix}
         <p class="text-xs wrap-anywhere text-fg-secondary">
           <span class="font-medium text-fg-primary">Fix:</span>
-          {fix}
+          {row.recommendedFix}
         </p>
       {/if}
       {#if row.members.length === 1}

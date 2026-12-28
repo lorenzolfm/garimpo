@@ -474,19 +474,29 @@ describe("design system token and primitive guard", () => {
     );
   });
 
-  it("keeps the written visual system spec and typed token constants in sync", async () => {
-    const specPath = path.resolve(SRC_DIR, "../../docs/design/014-visual-system.md");
+  it("keeps visual-system primitives and typed token constants in sync with app.css", async () => {
     const tokensPath = path.join(SRC_DIR, "lib", "visual-system.ts");
-    const [spec, tokenSource] = await Promise.all([
-      readFile(specPath, "utf8"),
+    const uiIndexPath = path.join(SRC_DIR, "lib", "components", "ui", "index.ts");
+    const [css, tokenSource, uiIndex] = await Promise.all([
+      readFile(APP_CSS_PATH, "utf8"),
       readFile(tokensPath, "utf8"),
+      readFile(uiIndexPath, "utf8"),
     ]);
-    assert.match(spec, /--color-accent/);
-    assert.match(spec, /StateIcon\.svelte/);
-    assert.match(spec, /Skeleton\.svelte/);
-    assert.match(spec, /PageHeader\.svelte/);
+    assert.match(css, /^\s*--color-accent\s*:/m);
+    assert.match(uiIndex, /export \{ default as StateIcon \} from "\.\/StateIcon\.svelte";/);
+    assert.match(uiIndex, /export \{ default as Skeleton \} from "\.\/Skeleton\.svelte";/);
+    assert.match(uiIndex, /export \{ default as PageHeader \} from "\.\/PageHeader\.svelte";/);
     assert.match(tokenSource, /COMPACT_ROW_MAX_HEIGHT_PX = 40/);
     assert.match(tokenSource, /SKELETON_DELAY_MS = 200/);
     assert.match(tokenSource, /LIFECYCLE_VISUALS/);
+    for (const allowedFile of ACCENT_ALLOWED_FILES) {
+      if (allowedFile === "error.html") {
+        continue;
+      }
+      assert.ok(
+        tokenSource.includes(`"${allowedFile}"`),
+        `expected visual-system.ts PRIMARY_ACTION_RULE.allowedSources to list ${allowedFile}`,
+      );
+    }
   });
 });

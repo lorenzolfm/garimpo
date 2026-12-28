@@ -1,12 +1,23 @@
 import type { InboxStateName } from "$lib/inbox";
+import { assertInvariant } from "$lib/invariant";
 import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 
 export const COMPACT_ROW_MAX_HEIGHT_PX = 40;
 export const SKELETON_DELAY_MS = 200;
+export const SKELETON_DELAY_MS_MAX = 10_000;
+export const SKELETON_COUNT_MAX = 32;
 export const VISUAL_VIEWPORTS = [
   { name: "desktop-1280", width: 1280, height: 771 },
   { name: "desktop-1440", width: 1440, height: 900 },
 ] as const;
+
+assertInvariant(COMPACT_ROW_MAX_HEIGHT_PX > 0, "COMPACT_ROW_MAX_HEIGHT_PX must be positive");
+assertInvariant(
+  SKELETON_DELAY_MS >= 0 && SKELETON_DELAY_MS <= SKELETON_DELAY_MS_MAX,
+  "SKELETON_DELAY_MS must be within [0, SKELETON_DELAY_MS_MAX]",
+);
+assertInvariant(SKELETON_COUNT_MAX > 0, "SKELETON_COUNT_MAX must be positive");
+assertInvariant(VISUAL_VIEWPORTS.length > 0, "VISUAL_VIEWPORTS must not be empty");
 
 export const PRIMARY_ACTION_RULE = {
   buttonVariant: "primary" as const,
@@ -59,6 +70,8 @@ export type ExtraLifecycleState =
   | "crashed"
   | "timed_out"
   | "worker_lost"
+  | "stopping"
+  | "incomplete"
   | "active"
   | "scheduled"
   | "online"
@@ -105,6 +118,7 @@ export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>
   verifying: visual("in-progress", "info", "Verifying"),
   running: visual("in-progress", "info", "Running"),
   leased: visual("in-progress", "info", "Leased"),
+  stopping: visual("in-progress", "info", "Stopping"),
   active: visual("in-progress", "info", "Active"),
 
   "ready-for-review": visual("ready-for-review", "ok", "Ready for review"),
@@ -133,24 +147,25 @@ export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>
   crashed: visual("failed", "error", "Crashed"),
   timed_out: visual("failed", "error", "Timed out"),
   worker_lost: visual("failed", "error", "Worker lost"),
+  incomplete: visual("failed", "error", "Incomplete"),
   error: visual("failed", "error", "Error"),
 };
 
 export function isLifecycleState(value: string): value is LifecycleState {
+  assertInvariant(typeof value === "string", "lifecycle state must be a string");
   return Object.hasOwn(LIFECYCLE_VISUALS, value);
 }
 
 export function lifecycleVisual(state: LifecycleState): LifecycleVisual {
+  assertInvariant(isLifecycleState(state), `unknown LifecycleState ${String(state)}`);
   return LIFECYCLE_VISUALS[state];
 }
 
 export function lifecycleTone(state: LifecycleState): StatusTone {
-  return LIFECYCLE_VISUALS[state].tone;
+  return lifecycleVisual(state).tone;
 }
 
-export function runLifecycleState(state: string): LifecycleState {
-  if (isLifecycleState(state)) {
-    return state;
-  }
-  return "done";
+export function runLifecycleState(state: string): LifecycleState | null {
+  assertInvariant(typeof state === "string", "run lifecycle state must be a string");
+  return isLifecycleState(state) ? state : null;
 }

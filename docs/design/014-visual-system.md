@@ -40,15 +40,16 @@ Every lifecycle state maps to one semantic color family and one icon from `State
 
 - **Suggested** (`warning`, `--color-status-warning-*`, lightbulb/pause/question): `suggested`,
   `held`, `reflect`, `cant-tell`, `queued`, `pending`, `waiting`.
-- **In progress** (`info`, `--color-status-info-*`, clock/pulse/trend): `in-progress`, `filing`,
-  `filed`, `measuring`, `verifying`, `running`, `leased`, `active`.
+- **In progress** (`info`, `--color-status-info-*`, clock/stop/trend): `in-progress`, `filing`,
+  `filed`, `measuring`, `verifying`, `running`, `leased`, `stopping`, `active`.
 - **Ready for review** (`ok`, `--color-status-ok-*`, eye/shield-check): `ready-for-review`,
   `fixed`, `succeeded`, `ok`, `online`.
 - **Done / neutral** (`neutral`, `--color-status-neutral-*`, check/moon/mute/stop): `done`,
-  `closed`, `resolved`, `dismissed`, `snoozed`, `muted`, `stopped`, `cancelled`, `skipped`,
-  `scheduled`.
+  `closed`, `resolved`, `dismissed`, `snoozed`, `muted`, `stopped`, `cancelled`, `preempted`,
+  `skipped`, `scheduled`, `offline`.
 - **Failed / urgent** (`error`, `--color-status-error-*`, alert/trend-down/play): `failed`,
-  `got-worse`, `not-fixed`, `check-now`, `crashed`, `timed_out`, `worker_lost`, `error`.
+  `got-worse`, `not-fixed`, `check-now`, `crashed`, `timed_out`, `worker_lost`, `incomplete`,
+  `error`.
 
 ## 2. Shared Visual Primitives
 
@@ -87,10 +88,10 @@ live in `frontend/src/lib/components/ui/` and are re-exported from
   `--color-surface` cards and `--color-surface-subtle` hover/header tints.
 - **Restrained heading hierarchy**: Page titles use tight tracking (`tracking-tight`), semibold
   weight (`text-[22px] leading-7`), and clear contrast without oversized hero cards.
-- **Dense list rows**: Collapsed desktop rows in `InboxRow.svelte` measure `40px` or less
-  (`sm:h-10`), displaying state icon, single-line truncated title, at most two compact chips,
-  relative time, hover/focus-ready primary `Start` action, and expand chevron. Secondary `Fix` and
-  note blocks live inside the expandable details panel.
+- **Dense list rows**: Collapsed desktop rows in `InboxRow.svelte` measure `40px` at default text
+  size (`sm:min-h-10`), displaying state icon, single-line truncated title, at most two compact
+  chips, relative time, hover/focus-ready primary `Start` action, and expand chevron. Secondary
+  `Fix` and note blocks live inside the expandable details panel.
 - **Touch targets and keyboard access**: Narrow mobile viewports preserve `44px` (`min-h-11`) touch
   targets. Keyboard shortcuts (`j`, `k`, `Enter`, `/`, `?`) and high-contrast focus rings remain
   intact.

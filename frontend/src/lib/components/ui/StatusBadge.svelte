@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { LifecycleState } from "$lib/visual-system";
+  import { isLifecycleState, type LifecycleState } from "$lib/visual-system";
   import StateIcon from "./StateIcon.svelte";
 
   export type StatusTone = "ok" | "error" | "warning" | "info" | "neutral";
@@ -79,6 +79,9 @@
     if (sizeStyle === undefined) {
       throw new Error(`Invariant violation: unknown StatusSize ${String(size)}`);
     }
+    if (state !== undefined && !isLifecycleState(state)) {
+      throw new Error(`Invariant violation: unknown LifecycleState ${String(state)}`);
+    }
     return { toneStyle, sizeStyle };
   });
 </script>
@@ -96,7 +99,7 @@
     <StateIcon
       {state}
       colored={false}
-      class={[resolved.sizeStyle.icon, pulse && "animate-pulse"]}
+      class={[resolved.sizeStyle.icon, pulse && "motion-safe:animate-pulse"]}
     />
   {:else}
     <span
@@ -105,7 +108,7 @@
         "shrink-0 rounded-full",
         resolved.sizeStyle.dot,
         resolved.toneStyle.dot,
-        pulse && "animate-pulse",
+        pulse && "motion-safe:animate-pulse",
       ]}
     ></span>
   {/if}

@@ -35,12 +35,12 @@
   open={isOpen}
   ontoggle={(event) => ontoggle(event.currentTarget.open)}
   data-group={group.key}
-  class="group/card surface-card overflow-hidden rounded-card border border-border-subtle"
+  class="group/card surface-card rounded-card border border-border-subtle"
 >
   <summary
     class="flex min-h-10 cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1.5
-           bg-surface-subtle px-3.5 py-2 hover:bg-surface-elevated
-           [&::-webkit-details-marker]:hidden"
+           rounded-card bg-surface-subtle px-3.5 py-2 hover:bg-surface-elevated
+           group-open/card:rounded-b-none [&::-webkit-details-marker]:hidden"
   >
     <span class="flex min-w-0 items-center gap-2">
       <InboxIcon name={icon} class="h-4 w-4 text-fg-primary" />

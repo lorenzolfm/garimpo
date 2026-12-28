@@ -324,7 +324,7 @@
       </h2>
       <ul
         aria-labelledby="act-now"
-        class="surface-card overflow-hidden rounded-card border border-status-error-border"
+        class="surface-card rounded-card border border-status-error-border"
       >
         {#each data.actNow as row (rowKey(row))}
           <InboxRow {row} {now} {gradeAction} isPinned />
@@ -355,90 +355,90 @@
     {/if}
   </section>
 
-  <Skeleton active={isLoading} variant="inbox" count={4} label="Loading the inbox…" />
-
   <div aria-busy={isLoading} class="space-y-4">
-    {#if query.group !== null}
-      <p class="text-sm"><a class={link} href={inboxHref(query)}>← Every group</a></p>
-    {/if}
-    {#if data.groups.length > 0}
-      {#each data.groups as group (group.key)}
-        <InboxCard
-          {group}
-          {now}
-          {gradeAction}
-          showAllHref={query.group === null ? inboxHref(query, { group: group.key }) : null}
-          isOpen={query.group !== null || !collapsed.includes(group.key)}
-          ontoggle={(isOpen) => query.group === null && remember(group.key, isOpen)}
-        />
-      {/each}
-      {#if openGroup && openGroup.rowsTotal > 0}
-        {@const first = query.skip + 1}
-        {@const last = query.skip + openGroup.rows.length}
-        <nav aria-label="Pages of the group" class="flex flex-wrap items-center gap-4 text-sm">
-          {#if query.skip > 0}
-            <a
-              class={link}
-              href={inboxHref(query, {
-                group: query.group,
-                skip: Math.max(0, query.skip - ROWS_PER_PAGE),
-              })}>Previous</a
-            >
-          {/if}
-          <span class="text-fg-secondary">
-            {openGroup.rows.length > 0 ? `${first}–${last}` : "None"} of {openGroup.rowsTotal}
-          </span>
-          {#if last < openGroup.rowsTotal && openGroup.rows.length > 0}
-            <a class={link} href={inboxHref(query, { group: query.group, skip: last })}>Next</a>
-          {/if}
-        </nav>
+    <Skeleton active={isLoading} variant="inbox" count={4} label="Loading the inbox…">
+      {#if query.group !== null}
+        <p class="text-sm"><a class={link} href={inboxHref(query)}>← Every group</a></p>
       {/if}
-    {:else}
-      <SurfaceCard as="section" ariaLabelledby="empty-inbox" class="space-y-2">
-        <h2 id="empty-inbox" class="text-lg font-semibold">
-          {#if isFiltered(query) || query.group !== null}
-            {data.stopped.length > 0 ? "Nothing that needs you matches" : "Nothing matches"}
-          {:else if missing.length > 0}
-            Nothing from the sources that loaded
-          {:else if query.tray === "needs-you"}
-            {data.actNow.length > 0 ? "Nothing else needs you" : "Nothing needs you"}
-          {:else if query.tray === "in-flight"}
-            {data.actNow.length > 0 ? "Nothing else is in flight" : "Nothing is in flight"}
-          {:else if query.tray === "snoozed"}
-            Nothing is snoozed
-          {:else}
-            Nothing is done yet
-          {/if}
-        </h2>
-        <p class="text-sm text-fg-secondary">
-          {#if isFiltered(query) || query.group !== null}
-            <a class={link} href={inboxHref(parseInboxQuery(new URLSearchParams()))}>
-              Clear the search and the filters
-            </a>
-            to see everything that needs you.
-          {:else if missing.length > 0}
-            {missing.join(" and ")} may have more. Reload the page to try again.
-          {:else if query.tray === "needs-you"}
-            Sentinel, CI insights and loops put what they find here. Open a
-            <a class={link} href="/projects">project</a> and its Loops tab to add a loop.
-          {:else if query.tray === "in-flight"}
-            An item comes here when its issue is filed, and leaves when its pull request is ready.
-          {:else if query.tray === "snoozed"}
-            A finding that you snooze waits here until its time is up.
-          {:else}
-            What was fixed, dismissed or muted ends here. You can unmute a finding on its page.
-          {/if}
-        </p>
-      </SurfaceCard>
-    {/if}
-    {#if data.stopped.length > 0}
-      <StoppedGroup
-        rows={data.stopped}
-        total={data.stoppedTotal}
-        {now}
-        allHref={inboxHref(query, { tray: "done", state: "stopped" })}
-      />
-    {/if}
+      {#if data.groups.length > 0}
+        {#each data.groups as group (group.key)}
+          <InboxCard
+            {group}
+            {now}
+            {gradeAction}
+            showAllHref={query.group === null ? inboxHref(query, { group: group.key }) : null}
+            isOpen={query.group !== null || !collapsed.includes(group.key)}
+            ontoggle={(isOpen) => query.group === null && remember(group.key, isOpen)}
+          />
+        {/each}
+        {#if openGroup && openGroup.rowsTotal > 0}
+          {@const first = query.skip + 1}
+          {@const last = query.skip + openGroup.rows.length}
+          <nav aria-label="Pages of the group" class="flex flex-wrap items-center gap-4 text-sm">
+            {#if query.skip > 0}
+              <a
+                class={link}
+                href={inboxHref(query, {
+                  group: query.group,
+                  skip: Math.max(0, query.skip - ROWS_PER_PAGE),
+                })}>Previous</a
+              >
+            {/if}
+            <span class="text-fg-secondary">
+              {openGroup.rows.length > 0 ? `${first}–${last}` : "None"} of {openGroup.rowsTotal}
+            </span>
+            {#if last < openGroup.rowsTotal && openGroup.rows.length > 0}
+              <a class={link} href={inboxHref(query, { group: query.group, skip: last })}>Next</a>
+            {/if}
+          </nav>
+        {/if}
+      {:else}
+        <SurfaceCard as="section" ariaLabelledby="empty-inbox" class="space-y-2">
+          <h2 id="empty-inbox" class="text-lg font-semibold">
+            {#if isFiltered(query) || query.group !== null}
+              {data.stopped.length > 0 ? "Nothing that needs you matches" : "Nothing matches"}
+            {:else if missing.length > 0}
+              Nothing from the sources that loaded
+            {:else if query.tray === "needs-you"}
+              {data.actNow.length > 0 ? "Nothing else needs you" : "Nothing needs you"}
+            {:else if query.tray === "in-flight"}
+              {data.actNow.length > 0 ? "Nothing else is in flight" : "Nothing is in flight"}
+            {:else if query.tray === "snoozed"}
+              Nothing is snoozed
+            {:else}
+              Nothing is done yet
+            {/if}
+          </h2>
+          <p class="text-sm text-fg-secondary">
+            {#if isFiltered(query) || query.group !== null}
+              <a class={link} href={inboxHref(parseInboxQuery(new URLSearchParams()))}>
+                Clear the search and the filters
+              </a>
+              to see everything that needs you.
+            {:else if missing.length > 0}
+              {missing.join(" and ")} may have more. Reload the page to try again.
+            {:else if query.tray === "needs-you"}
+              Sentinel, CI insights and loops put what they find here. Open a
+              <a class={link} href="/projects">project</a> and its Loops tab to add a loop.
+            {:else if query.tray === "in-flight"}
+              An item comes here when its issue is filed, and leaves when its pull request is ready.
+            {:else if query.tray === "snoozed"}
+              A finding that you snooze waits here until its time is up.
+            {:else}
+              What was fixed, dismissed or muted ends here. You can unmute a finding on its page.
+            {/if}
+          </p>
+        </SurfaceCard>
+      {/if}
+      {#if data.stopped.length > 0}
+        <StoppedGroup
+          rows={data.stopped}
+          total={data.stoppedTotal}
+          {now}
+          allHref={inboxHref(query, { tray: "done", state: "stopped" })}
+        />
+      {/if}
+    </Skeleton>
   </div>
 
   <footer
