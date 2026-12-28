@@ -40,16 +40,19 @@
   });
   const time = $derived(entry.kind === "run" ? formatMinuteOfDay(entry.minuteOfDay) : null);
   const cron = $derived(entry.label === entry.cronExpression ? null : entry.cronExpression);
-  const accessibleLabel = $derived(
-    `CI schedule ${[entry.label, entry.projectSlug, time ?? cron].filter(Boolean).join(", ")} ` +
-      `on ${dayLabel}: ${status.label}`,
-  );
   const scheduleTime = $derived(
     entry.kind === "run" &&
       entry.timeZone !== browserTimeZone &&
       isValidIanaTimeZone(entry.timeZone)
       ? `${formatDateTimeInZone(entry.scheduledAt, entry.timeZone)} ${entry.timeZone}`
       : null,
+  );
+  const accessibleDetails = $derived(
+    [time !== null ? cron : null, scheduleTime].filter((part): part is string => part !== null),
+  );
+  const accessibleLabel = $derived(
+    `CI schedule ${[entry.label, entry.projectSlug, time ?? cron].filter(Boolean).join(", ")} ` +
+      `on ${dayLabel}: ${[status.label, ...accessibleDetails].join(", ")}`,
   );
   const hoverText = $derived(
     [entry.label, entry.projectSlug, cron, scheduleTime, status.label]
@@ -94,6 +97,19 @@
       <span>{status.label}</span>
     </span>
   </span>
+  {#if !compact && (cron !== null || scheduleTime !== null)}
+    <span
+      class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 font-mono text-[11px]
+             text-fg-secondary"
+    >
+      {#if cron !== null}
+        <span>{cron}</span>
+      {/if}
+      {#if scheduleTime !== null}
+        <span>{scheduleTime}</span>
+      {/if}
+    </span>
+  {/if}
 {/snippet}
 
 {#if href !== null}
@@ -101,7 +117,7 @@
     {@render content()}
   </a>
 {:else}
-  <div title={hoverText} class={boxClass}>
+  <div role="group" aria-label={accessibleLabel} title={hoverText} class={boxClass}>
     {@render content()}
   </div>
 {/if}

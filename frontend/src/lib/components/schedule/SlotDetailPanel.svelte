@@ -130,6 +130,7 @@
     slot.kind === "mutation" ? `${projectHref}/mutants` : `${projectHref}/fuzzing`,
   );
   const kindLinkLabel = $derived(slot.kind === "mutation" ? "Mutant queue" : "Fuzzing");
+  const logLinkLabel = $derived(slot.status === "active" ? "Live log" : "View log");
 
   let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -520,11 +521,11 @@
               {#if runIdForLinks}
                 <a
                   href={`/runs/${runIdForLinks}#job-${job.id}`}
-                  aria-label={`Live log for ${job.targetName}`}
+                  aria-label={`${logLinkLabel} for ${job.targetName}`}
                   class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
                          hover:decoration-2"
                 >
-                  {slot.status === "active" ? "Live log" : "View log"}
+                  {logLinkLabel}
                 </a>
               {:else}
                 <span class="font-mono text-xs text-fg-muted">—</span>

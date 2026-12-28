@@ -1,4 +1,21 @@
+<script module lang="ts">
+  export function shouldCloseOverflowOnFocusOut(
+    isOpen: boolean,
+    rootElement: Pick<Node, "contains"> | undefined,
+    relatedTarget: EventTarget | null,
+  ): boolean {
+    if (!isOpen || !rootElement || relatedTarget === null) {
+      return false;
+    }
+    if (typeof Node !== "undefined" && !(relatedTarget instanceof Node)) {
+      return false;
+    }
+    return !rootElement.contains(relatedTarget as Node);
+  }
+</script>
+
 <script lang="ts">
+  import { tick } from "svelte";
   import { Button, StatusBadge } from "$lib/components/ui";
   import {
     SLOT_STATE_VISUALS,
@@ -36,14 +53,31 @@
   let open = $state(false);
   let root = $state<HTMLDivElement | undefined>(undefined);
   let trigger = $state<HTMLButtonElement | undefined>(undefined);
+  let closeButton = $state<HTMLButtonElement | undefined>(undefined);
 
   const header = $derived(formatDayHeader(dateKey));
   const popoverId = $derived(`${group.id}-popover`);
   const slotNoun = $derived(group.hiddenCount === 1 ? "slot" : "slots");
 
+  async function toggleOpen() {
+    open = !open;
+    if (open) {
+      await tick();
+      if (open) {
+        closeButton?.focus();
+      }
+    }
+  }
+
   function closeAndRestoreFocus() {
     open = false;
     trigger?.focus();
+  }
+
+  function handleFocusOut(event: FocusEvent) {
+    if (shouldCloseOverflowOnFocusOut(open, root, event.relatedTarget)) {
+      open = false;
+    }
   }
 
   function selectSlot() {
@@ -72,6 +106,7 @@
 
 <div
   bind:this={root}
+  onfocusout={handleFocusOut}
   class={["absolute right-1", open ? "z-40" : "z-30"]}
   style={`top: ${topPx.toFixed(1)}px;`}
 >
@@ -82,7 +117,7 @@
     aria-controls={popoverId}
     aria-haspopup="dialog"
     aria-label={`+${group.hiddenCount} more overlapping ${slotNoun} on ${header.fullLabel}`}
-    onclick={() => (open = !open)}
+    onclick={() => void toggleOpen()}
     class="rounded-control border border-border-control bg-surface-elevated px-2 py-0.5 font-mono
            text-[11px] font-medium text-fg-primary shadow-sm hover:border-fg-secondary"
   >
@@ -93,6 +128,7 @@
     <div
       id={popoverId}
       role="dialog"
+      tabindex="-1"
       aria-label={`Overlapping slots on ${header.fullLabel}`}
       class={[
         "absolute w-72 rounded-lg border border-border-strong bg-surface-elevated p-2.5 shadow-lg",
@@ -108,6 +144,7 @@
           {header.monthDay}
         </span>
         <Button
+          bind:element={closeButton}
           variant="plain"
           aria-label="Close overlapping slots"
           onclick={closeAndRestoreFocus}
