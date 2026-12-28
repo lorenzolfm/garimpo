@@ -206,6 +206,7 @@ let
       }
 
       ATOMIC_COPY_SEQ=0
+      active_stage_dir=""
 
       atomic_copy() {
         local src="$1" dst="$2" dst_dir tmp_dst
@@ -350,29 +351,54 @@ let
       }
 
       publish_corpus_chunk() {
+        local LC_ALL=C
         local dest_dir="$1" chunk_file="$2" stage_dir i
-        local -n srcs="$3" shas="$4"
+        local -n _publish_srcs="$3" _publish_shas="$4"
+        [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
+          die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
+        [ -n "$chunk_file" ] || die 1 "internal invariant: empty corpus chunk_file"
+        [ "''${#_publish_srcs[@]}" -gt 0 ] ||
+          die 1 "internal invariant: empty corpus chunk"
+        [ "''${#_publish_srcs[@]}" -le "$CORPUS_MERGE_CHUNK_SIZE" ] ||
+          die 1 "internal invariant: corpus chunk exceeds limit ($CORPUS_MERGE_CHUNK_SIZE)"
+        [ "''${#_publish_srcs[@]}" -eq "''${#_publish_shas[@]}" ] ||
+          die 1 "internal invariant: corpus chunk array length mismatch"
         stage_dir="$(mktemp --directory "$dest_dir/.stage.XXXXXX")"
-        cleanup_paths+=("$stage_dir")
+        active_stage_dir="$stage_dir"
         if [ -n "$worker_uid" ]; then
           if ! setfacl -P --remove-default -- "$stage_dir"; then
             rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
             die 1 "cannot clear default ACL on corpus staging directory: $stage_dir"
           fi
         fi
-        for ((i = 0; i < ''${#srcs[@]}; i++)); do
-          printf '%s\0%s\0' "''${srcs[i]}" "$stage_dir/''${shas[i]}"
+        for ((i = 0; i < ''${#_publish_srcs[@]}; i++)); do
+          printf '%s\0%s\0' "''${_publish_srcs[i]}" "$stage_dir/''${_publish_shas[i]}"
         done > "$chunk_file"
-        xargs --null --no-run-if-empty --max-args=2 --max-procs="$CORPUS_MERGE_COPY_PROCS" \
-          cp --no-dereference --no-preserve=mode,ownership -- < "$chunk_file"
+        if ! xargs --null --no-run-if-empty --max-args=2 --max-procs="$CORPUS_MERGE_COPY_PROCS" \
+          cp --no-dereference --no-preserve=mode,ownership -- < "$chunk_file"; then
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+          die 1 "failed to copy corpus chunk into staging directory: $stage_dir"
+        fi
         if find -P "$stage_dir" -mindepth 1 \( -type l -o ! -type f \) \
           -print -quit | grep --quiet .; then
           rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
           die 1 "refusing symlink or non-regular file after corpus copy: $stage_dir"
         fi
-        find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
-          xargs --null --no-run-if-empty mv --force --target-directory="$dest_dir" --
-        rm --recursive --force -- "$stage_dir"
+        if ! find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+          xargs --null --no-run-if-empty mv --force --target-directory="$dest_dir" --; then
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+          die 1 "failed to publish corpus chunk into $dest_dir"
+        fi
+        if ! rmdir -- "$stage_dir"; then
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+          die 1 "internal invariant: corpus staging directory not empty after move: $stage_dir"
+        fi
+        active_stage_dir=""
       }
 
       merge_corpus() {
@@ -417,24 +443,18 @@ let
             fi
             seen_sha["$sha"]=1
             if [ ! -f "$dest_path" ]; then
-              if [ "$chunk_count" -eq 0 ] && [ -n "$deadline" ] &&
-                [ "$SECONDS" -ge "$deadline" ]; then
+              if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
                 printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
                   "$copied" >&2
+                chunk_srcs=()
+                chunk_shas=()
+                chunk_count=0
                 break
               fi
               chunk_srcs+=("$input")
               chunk_shas+=("$sha")
               chunk_count=$((chunk_count + 1))
               if [ "$chunk_count" -ge "$CORPUS_MERGE_CHUNK_SIZE" ]; then
-                if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
-                  printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
-                    "$copied" >&2
-                  chunk_srcs=()
-                  chunk_shas=()
-                  chunk_count=0
-                  break
-                fi
                 publish_corpus_chunk "$dest_dir" "$chunk_file" chunk_srcs chunk_shas
                 copied=$((copied + chunk_count))
                 chunk_srcs=()
@@ -461,7 +481,7 @@ let
         local out_root="$1" report_dir="$2"
         local src_dir="" diff_file rel_path rel_dir list_file validated_list stage_dir
         local src_parent dst_parent count=0
-        local -A ensured_dirs=() target_dirs=()
+        local -A target_dirs=()
         [ -d "$out_root" ] && [ ! -L "$out_root" ] ||
           die 1 "internal invariant: invalid mutants out_root: $out_root"
         [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
@@ -511,14 +531,14 @@ let
               die 1 "internal invariant: unsafe diff relative path: $rel_path"
             fi
             rel_dir="''${rel_path%/*}"
-            if [ -z "''${ensured_dirs[$rel_dir]:-}" ]; then
+            if [ -z "''${target_dirs[$rel_dir]:-}" ]; then
               ensure_diff_dir "$report_dir" "$rel_path"
-              ensured_dirs["$rel_dir"]=1
+              target_dirs["$rel_dir"]=1
             fi
-            if [ -L "$report_dir/$rel_path" ] || [ -d "$report_dir/$rel_path" ]; then
-              die 1 "refusing symlink or directory destination: $report_dir/$rel_path"
+            if [ -L "$report_dir/$rel_path" ] ||
+              { [ -e "$report_dir/$rel_path" ] && [ ! -f "$report_dir/$rel_path" ]; }; then
+              die 1 "destination path is not a regular file: $report_dir/$rel_path"
             fi
-            target_dirs["$rel_dir"]=1
             printf '%s\0' "$rel_path"
           done < "$list_file" >> "$validated_list"
           rm --force -- "$list_file"
@@ -541,8 +561,9 @@ let
             [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
             die 1 "internal invariant: unsafe top-level diff path: $rel_path"
           fi
-          if [ -L "$report_dir/$rel_path" ] || [ -d "$report_dir/$rel_path" ]; then
-            die 1 "refusing symlink or directory destination: $report_dir/$rel_path"
+          if [ -L "$report_dir/$rel_path" ] ||
+            { [ -e "$report_dir/$rel_path" ] && [ ! -f "$report_dir/$rel_path" ]; }; then
+            die 1 "destination path is not a regular file: $report_dir/$rel_path"
           fi
           target_dirs["."]=1
           printf '%s\0' "$rel_path"
@@ -551,17 +572,29 @@ let
 
         if [ -s "$validated_list" ]; then
           stage_dir="$(mktemp --directory "$report_dir/.stage.XXXXXX")"
-          cleanup_paths+=("$stage_dir")
-          (
-            cd "$src_dir"
+          active_stage_dir="$stage_dir"
+          if [ -n "$worker_uid" ]; then
+            if ! setfacl -P --remove-default -- "$stage_dir"; then
+              rm --recursive --force -- "$stage_dir"
+              active_stage_dir=""
+              die 1 "cannot clear default ACL on mutation staging directory: $stage_dir"
+            fi
+          fi
+          if ! (
+            cd -- "$src_dir"
             xargs --null --no-run-if-empty \
               cp --no-dereference --no-preserve=mode,ownership --parents \
                 --target-directory="$stage_dir" -- < "$validated_list"
-          )
+          ); then
+            rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
+            die 1 "failed to stage mutation diffs into $stage_dir"
+          fi
           if find -P "$stage_dir" -mindepth 1 \
             \( -type l -o \( ! -type f -a ! -type d \) \) \
             -print -quit | grep --quiet .; then
             rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
             die 1 "refusing symlink or non-regular file after diff copy: $stage_dir"
           fi
           if [ -n "$worker_uid" ]; then
@@ -569,6 +602,7 @@ let
               xargs --null --no-run-if-empty \
                 setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" --; then
               rm --recursive --force -- "$stage_dir"
+              active_stage_dir=""
               die 1 "cannot grant worker read access to staged mutation diffs"
             fi
           fi
@@ -580,10 +614,20 @@ let
               src_parent="$stage_dir/$rel_dir"
               dst_parent="$report_dir/$rel_dir"
             fi
-            find -P "$src_parent" -maxdepth 1 -type f -print0 |
-              xargs --null --no-run-if-empty mv --force --target-directory="$dst_parent" --
+            if ! find -P "$src_parent" -mindepth 1 -maxdepth 1 -type f -print0 |
+              xargs --null --no-run-if-empty mv --force --target-directory="$dst_parent" --; then
+              rm --recursive --force -- "$stage_dir"
+              active_stage_dir=""
+              die 1 "failed to publish mutation diffs into $dst_parent"
+            fi
           done
+          if find -P "$stage_dir" -mindepth 1 ! -type d -print -quit | grep --quiet .; then
+            rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
+            die 1 "internal invariant: staged mutation diffs remained after move: $stage_dir"
+          fi
           rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
         fi
         rm --force -- "$validated_list"
 
@@ -615,8 +659,11 @@ let
       }
 
       snapshot_mutation_outputs() {
+        local LC_ALL=C
         local src_dir="$1/mutants.out" report_dir="$2"
-        local list_file unseen_file diff_file base dst_path count=0
+        local list_file unseen_file diff_file base dst_path stage_dir find_status count=0
+        [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
+          die 1 "internal invariant: invalid snapshot report_dir: $report_dir"
         if [ -L "$src_dir" ] || [ ! -f "$src_dir/outcomes.json" ]; then
           return 0
         fi
@@ -624,10 +671,19 @@ let
           snapshot_json "$src_dir/mutants.json" "$report_dir/mutants.json"
         fi
         if [ -d "$src_dir/diff" ] && [ ! -L "$src_dir/diff" ]; then
+          if [ -L "$report_dir/diff" ]; then
+            die 1 "refusing symlink output directory: $report_dir/diff"
+          fi
           list_file="$(mktemp "$run_tmp/snapshot-list.XXXXXX")"
           unseen_file="$(mktemp "$run_tmp/snapshot-unseen.XXXXXX")"
-          find -P "$src_dir/diff" -mindepth 1 -maxdepth 1 -type f ! -name '.*' \
-            -name '*.diff' -print0 > "$list_file"
+          {
+            find_status=0
+            find -P "$src_dir/diff" -mindepth 1 -maxdepth 1 -type f ! -name '.*' \
+              -name '*.diff' -print0 || find_status=$?
+            if [ "$find_status" -ne 0 ] && [ "$find_status" -ne 141 ]; then
+              exit "$find_status"
+            fi
+          } | head --zero-terminated --lines="$MUTATION_DIFFS_MAX" > "$list_file"
           while IFS= read -r -d "" diff_file; do
             count=$((count + 1))
             if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
@@ -635,8 +691,8 @@ let
             fi
             base="''${diff_file##*/}"
             dst_path="$report_dir/diff/$base"
-            if [ -L "$dst_path" ] || [ -d "$dst_path" ]; then
-              die 1 "refusing symlink or directory destination: $dst_path"
+            if [ -L "$dst_path" ] || { [ -e "$dst_path" ] && [ ! -f "$dst_path" ]; }; then
+              die 1 "destination path is not a regular file: $dst_path"
             fi
             if [ ! -e "$dst_path" ] && [ ! -L "$diff_file" ] && [ -f "$diff_file" ]; then
               printf '%s\0' "$diff_file"
@@ -644,28 +700,49 @@ let
           done < "$list_file" > "$unseen_file"
           if [ -s "$unseen_file" ]; then
             ensure_diff_dir "$report_dir" "diff/snapshot.diff"
-            snapshot_stage_dir="$(mktemp --directory "$report_dir/.stage.XXXXXX")"
-            xargs --null --no-run-if-empty \
+            stage_dir="$(mktemp --directory "$report_dir/.stage.XXXXXX")"
+            snapshot_stage_dir="$stage_dir"
+            if [ -n "$worker_uid" ]; then
+              if ! setfacl -P --remove-default -- "$stage_dir"; then
+                rm --recursive --force -- "$stage_dir"
+                snapshot_stage_dir=""
+                die 1 "cannot clear default ACL on snapshot staging directory: $stage_dir"
+              fi
+            fi
+            if ! xargs --null --no-run-if-empty \
               cp --no-dereference --no-preserve=mode,ownership \
-                --target-directory="$snapshot_stage_dir" -- < "$unseen_file"
-            if find -P "$snapshot_stage_dir" -mindepth 1 \
+                --target-directory="$stage_dir" -- < "$unseen_file"; then
+              rm --recursive --force -- "$stage_dir"
+              snapshot_stage_dir=""
+              die 1 "failed to stage snapshot diffs into $stage_dir"
+            fi
+            if find -P "$stage_dir" -mindepth 1 \
               \( -type l -o ! -type f \) -print -quit | grep --quiet .; then
-              rm --recursive --force -- "$snapshot_stage_dir"
+              rm --recursive --force -- "$stage_dir"
               snapshot_stage_dir=""
               die 1 "refusing symlink or non-regular file in snapshot staging"
             fi
             if [ -n "$worker_uid" ]; then
-              if ! find -P "$snapshot_stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+              if ! find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
                 xargs --null --no-run-if-empty \
                   setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" --; then
-                rm --recursive --force -- "$snapshot_stage_dir"
+                rm --recursive --force -- "$stage_dir"
                 snapshot_stage_dir=""
                 die 1 "cannot grant worker read access to staged snapshot diffs"
               fi
             fi
-            find -P "$snapshot_stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
-              xargs --null --no-run-if-empty mv --force --target-directory="$report_dir/diff" --
-            rm --recursive --force -- "$snapshot_stage_dir"
+            if ! find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+              xargs --null --no-run-if-empty mv --force \
+                --target-directory="$report_dir/diff" --; then
+              rm --recursive --force -- "$stage_dir"
+              snapshot_stage_dir=""
+              die 1 "failed to publish snapshot diffs into $report_dir/diff"
+            fi
+            if ! rmdir -- "$stage_dir"; then
+              rm --recursive --force -- "$stage_dir"
+              snapshot_stage_dir=""
+              die 1 "internal invariant: snapshot staging directory not empty after move"
+            fi
             snapshot_stage_dir=""
           fi
           rm --force -- "$list_file" "$unseen_file"
@@ -749,7 +826,6 @@ let
       watchdog_pid=""
       tee_pid=""
       diag_pid=""
-      snapshot_stage_dir=""
       termination_signal=""
       signal_count=0
       signal_forwarded=0
@@ -851,6 +927,10 @@ let
           kill -KILL "$diag_pid" 2>/dev/null || true
           wait "$diag_pid" 2>/dev/null || true
           diag_pid=""
+        fi
+        if [ -n "$active_stage_dir" ]; then
+          rm --recursive --force -- "$active_stage_dir"
+          active_stage_dir=""
         fi
         if [ "''${#cleanup_paths[@]}" -gt 0 ]; then
           rm --recursive --force -- "''${cleanup_paths[@]}"
@@ -2140,6 +2220,30 @@ let
             "$dl_err" || fail "missing deadline stop diagnostic"
           assert_eq "$(find "$dest_dl" -name '.stage.*' | wc -l)" "0" \
             "no leftover stage dirs after deadline stop"
+
+          local dest_fail="$root/dest-fail" fail_err="$root/fail.err"
+          mkdir --parents "$dest_fail"
+          status=0
+          (
+            fn_src=""
+            while IFS= read -r line; do
+              if [ "$line" = 'if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then' ]; then
+                break
+              fi
+              fn_src+="$line"$'\n'
+            done < "$(command -v garimpo-job-run)"
+            eval "$fn_src"
+            run_tmp="$tmp"
+            worker_uid=""
+            bad_srcs=("$root/missing-source")
+            bad_shas=("$sha_u0")
+            publish_corpus_chunk "$dest_fail" "$tmp/fail-chunk" bad_srcs bad_shas
+          ) 2> "$fail_err" || status=$?
+          assert_eq "$status" "1" "publish_corpus_chunk copy failure exits 1, not xargs 123"
+          grep --quiet --fixed-strings "failed to copy corpus chunk" "$fail_err" ||
+            fail "missing corpus chunk failure diagnostic"
+          assert_eq "$(find "$dest_fail" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after publish_corpus_chunk copy failure"
         }
 
         test_mutation_diff_batch_modes_and_symlinks() {
@@ -2196,6 +2300,49 @@ let
           assert_eq "$(cat "$secret")" "keep-secret" "symlink diff target untouched"
           assert_eq "$(find "$link_report" -name '.stage.*' | wc -l)" "0" \
             "no leftover stage dirs after symlink diff failure"
+
+          local fifo_report="$data/projects/elo/reports/mut-batch-fifo"
+          mkdir --parents "$fifo_report/diff"
+          mkfifo "$fifo_report/diff/0000.diff"
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-batch-fifo" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="batch" \
+            garimpo-job-run ${mockMutants} > /dev/null 2>&1 || status=$?
+
+          assert_eq "$status" "1" "fifo diff destination should fail with exit 1"
+          assert_eq "$(find "$fifo_report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after fifo diff failure"
+
+          local snap_out="$root/snap-out" snap_report="$root/snap-report"
+          local snap_outside="$root/snap-out-dir"
+          mkdir --parents "$snap_out/mutants.out/diff" "$snap_report" "$snap_outside"
+          printf '{"outcomes":[]}\n' > "$snap_out/mutants.out/outcomes.json"
+          printf -- '--- a\n' > "$snap_out/mutants.out/diff/0001.diff"
+          ln -s "$snap_outside" "$snap_report/diff"
+          status=0
+          (
+            fn_src=""
+            while IFS= read -r line; do
+              if [ "$line" = 'if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then' ]; then
+                break
+              fi
+              fn_src+="$line"$'\n'
+            done < "$(command -v garimpo-job-run)"
+            eval "$fn_src"
+            run_tmp="$tmp"
+            worker_uid=""
+            snapshot_stage_dir=""
+            snapshot_mutation_outputs "$snap_out" "$snap_report"
+          ) > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "1" "snapshot rejects symlinked report diff directory"
+          assert_eq "$(find "$snap_outside" -mindepth 1 | wc -l)" "0" \
+            "snapshot did not write through symlinked diff directory"
         }
 
         test_fuzz_normal_and_corpus_merge
