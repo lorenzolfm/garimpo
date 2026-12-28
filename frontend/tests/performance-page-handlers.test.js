@@ -25,18 +25,21 @@ after(async () => {
 describe("syncSelectedCheckQuery", () => {
   const series = [{ checkName: "clippy" }, { checkName: "nextest" }];
 
-  it("updates local selection and syncs check query while preserving existing params", () => {
+  it("updates local selection and syncs check query without mutating currentUrl", () => {
     /** @type {string | null} */
     let selected = null;
     /** @type {Array<{ url: URL; state: { tab: string } }>} */
     const calls = [];
     const pageState = { tab: "checks" };
+    const currentUrl = new URL(
+      "https://garimpo.test/performance?project=core&days=30&check=clippy#chart",
+    );
 
-    const updated = perfLib.syncSelectedCheckQuery({
+    const outcome = perfLib.syncSelectedCheckQuery({
       checkName: "nextest",
       checkDurationSeries: series,
       selectedCheckName: "clippy",
-      currentUrlHref: "https://garimpo.test/performance?project=core&days=30&check=clippy#chart",
+      currentUrl,
       pageState,
       onSelect: (nextCheck) => {
         selected = nextCheck;
@@ -46,22 +49,26 @@ describe("syncSelectedCheckQuery", () => {
       },
     });
 
-    assert.equal(updated, true);
+    assert.equal(outcome, "synced");
     assert.equal(selected, "nextest");
     assert.equal(calls.length, 1);
     assert.equal(
       calls[0].url.href,
       "https://garimpo.test/performance?project=core&days=30&check=nextest#chart",
     );
+    assert.equal(
+      currentUrl.href,
+      "https://garimpo.test/performance?project=core&days=30&check=clippy#chart",
+    );
     assert.equal(calls[0].state, pageState);
   });
 
-  it("is a no-op when series is null, checkName is unknown, or selection is unchanged", () => {
+  it("returns unchanged when series is empty, checkName is unknown, or selection matches", () => {
     let selectCalls = 0;
     let replaceCalls = 0;
 
     const base = {
-      currentUrlHref: "https://garimpo.test/performance?days=30",
+      currentUrl: new URL("https://garimpo.test/performance?days=30"),
       pageState: {},
       onSelect: () => {
         selectCalls += 1;
@@ -75,10 +82,10 @@ describe("syncSelectedCheckQuery", () => {
       perfLib.syncSelectedCheckQuery({
         ...base,
         checkName: "clippy",
-        checkDurationSeries: null,
+        checkDurationSeries: [],
         selectedCheckName: null,
       }),
-      false,
+      "unchanged",
     );
     assert.equal(
       perfLib.syncSelectedCheckQuery({
@@ -87,7 +94,7 @@ describe("syncSelectedCheckQuery", () => {
         checkDurationSeries: series,
         selectedCheckName: "clippy",
       }),
-      false,
+      "unchanged",
     );
     assert.equal(
       perfLib.syncSelectedCheckQuery({
@@ -96,43 +103,14 @@ describe("syncSelectedCheckQuery", () => {
         checkDurationSeries: series,
         selectedCheckName: "clippy",
       }),
-      false,
+      "unchanged",
     );
 
     assert.equal(selectCalls, 0);
     assert.equal(replaceCalls, 0);
   });
 
-  it("still updates local selection when replaceState throws", () => {
-    /** @type {string | null} */
-    let selected = null;
-    /** @type {unknown[]} */
-    const logged = [];
-    const boom = new Error("history unavailable");
-
-    const updated = perfLib.syncSelectedCheckQuery({
-      checkName: "nextest",
-      checkDurationSeries: series,
-      selectedCheckName: "clippy",
-      currentUrlHref: "https://garimpo.test/projects/core/observability?days=14",
-      pageState: {},
-      onSelect: (nextCheck) => {
-        selected = nextCheck;
-      },
-      replaceState: () => {
-        throw boom;
-      },
-      onError: (caught) => {
-        logged.push(caught);
-      },
-    });
-
-    assert.equal(updated, true);
-    assert.equal(selected, "nextest");
-    assert.deepEqual(logged, [boom]);
-  });
-
-  it("falls back to console.error when replaceState throws and onError is omitted", () => {
+  it("keeps local selection, logs, and reports url_sync_failed when replaceState throws", () => {
     /** @type {string | null} */
     let selected = null;
     /** @type {unknown[][]} */
@@ -144,11 +122,11 @@ describe("syncSelectedCheckQuery", () => {
     };
 
     try {
-      const updated = perfLib.syncSelectedCheckQuery({
+      const outcome = perfLib.syncSelectedCheckQuery({
         checkName: "clippy",
         checkDurationSeries: series,
         selectedCheckName: null,
-        currentUrlHref: "https://garimpo.test/performance",
+        currentUrl: new URL("https://garimpo.test/performance"),
         pageState: {},
         onSelect: (nextCheck) => {
           selected = nextCheck;
@@ -157,13 +135,48 @@ describe("syncSelectedCheckQuery", () => {
           throw boom;
         },
       });
-      assert.equal(updated, true);
+      assert.equal(outcome, "url_sync_failed");
     } finally {
       console.error = originalError;
     }
 
     assert.equal(selected, "clippy");
     assert.deepEqual(consoleCalls, [["Failed to sync selected check to URL:", boom]]);
+  });
+
+  it("rejects invalid currentUrl without invoking onSelect", () => {
+    let selectCalls = 0;
+    assert.throws(
+      () =>
+        perfLib.syncSelectedCheckQuery({
+          checkName: "clippy",
+          checkDurationSeries: series,
+          selectedCheckName: null,
+          currentUrl: /** @type {URL} */ (/** @type {unknown} */ ("not-a-url")),
+          pageState: {},
+          onSelect: () => {
+            selectCalls += 1;
+          },
+          replaceState: () => {},
+        }),
+      /Invariant violation: currentUrl must be a URL/,
+    );
+    assert.throws(
+      () =>
+        perfLib.syncSelectedCheckQuery({
+          checkName: "clippy",
+          checkDurationSeries: series,
+          selectedCheckName: null,
+          currentUrl: /** @type {URL} */ (/** @type {unknown} */ ({ href: "not-a-url" })),
+          pageState: {},
+          onSelect: () => {
+            selectCalls += 1;
+          },
+          replaceState: () => {},
+        }),
+      TypeError,
+    );
+    assert.equal(selectCalls, 0);
   });
 });
 
@@ -174,10 +187,9 @@ describe("runRetryInvalidation", () => {
     let clearCalls = 0;
     let failureCalls = 0;
 
-    const succeeded = await perfLib.runRetryInvalidation({
+    const outcome = await perfLib.runRetryInvalidation({
       isPending: true,
-      dependency: "garimpo:performance",
-      errorLabel: "Retry performance load failed:",
+      dependency: perfLib.PERFORMANCE_DEPENDENCY,
       invalidate: async () => {
         invalidateCalls += 1;
       },
@@ -192,7 +204,7 @@ describe("runRetryInvalidation", () => {
       },
     });
 
-    assert.equal(succeeded, false);
+    assert.equal(outcome, "skipped");
     assert.equal(invalidateCalls, 0);
     assert.equal(retryingCalls, 0);
     assert.equal(clearCalls, 0);
@@ -207,10 +219,9 @@ describe("runRetryInvalidation", () => {
     /** @type {string[]} */
     const failures = [];
 
-    const succeeded = await perfLib.runRetryInvalidation({
+    const outcome = await perfLib.runRetryInvalidation({
       isPending: false,
-      dependency: "garimpo:performance",
-      errorLabel: "Retry performance load failed:",
+      dependency: perfLib.PERFORMANCE_DEPENDENCY,
       invalidate: async (dep) => {
         events.push("invalidate");
         dependencies.push(dep);
@@ -226,44 +237,48 @@ describe("runRetryInvalidation", () => {
       },
     });
 
-    assert.equal(succeeded, true);
+    assert.equal(outcome, "succeeded");
     assert.deepEqual(dependencies, ["garimpo:performance"]);
     assert.deepEqual(events, ["retrying:true", "clearFailure", "invalidate", "retrying:false"]);
     assert.deepEqual(failures, []);
   });
 
-  it("passes trimmed Error message to onFailure and resets retrying in finally", async () => {
+  it("passes trimmed Error message to onFailure and resets retrying", async () => {
     /** @type {boolean[]} */
     const retryingStates = [];
     /** @type {string[]} */
     const failures = [];
-    /** @type {Array<[string, unknown]>} */
-    const errors = [];
+    /** @type {unknown[][]} */
+    const consoleCalls = [];
+    const originalError = console.error;
     const boom = new Error("  upstream timeout  ");
+    console.error = (...args) => {
+      consoleCalls.push(args);
+    };
 
-    const succeeded = await perfLib.runRetryInvalidation({
-      isPending: false,
-      dependency: "garimpo:project-observability",
-      errorLabel: "Retry observability load failed:",
-      invalidate: async () => {
-        throw boom;
-      },
-      setRetrying: (value) => {
-        retryingStates.push(value);
-      },
-      clearFailure: () => {},
-      onFailure: (message) => {
-        failures.push(message);
-      },
-      onError: (label, caught) => {
-        errors.push([label, caught]);
-      },
-    });
+    try {
+      const outcome = await perfLib.runRetryInvalidation({
+        isPending: false,
+        dependency: perfLib.PROJECT_OBSERVABILITY_DEPENDENCY,
+        invalidate: async () => {
+          throw boom;
+        },
+        setRetrying: (value) => {
+          retryingStates.push(value);
+        },
+        clearFailure: () => {},
+        onFailure: (message) => {
+          failures.push(message);
+        },
+      });
+      assert.equal(outcome, "failed");
+    } finally {
+      console.error = originalError;
+    }
 
-    assert.equal(succeeded, false);
     assert.deepEqual(retryingStates, [true, false]);
     assert.deepEqual(failures, ["upstream timeout"]);
-    assert.deepEqual(errors, [["Retry observability load failed:", boom]]);
+    assert.deepEqual(consoleCalls, [["Retry observability load failed:", boom]]);
   });
 
   it("falls back to default error message for blank or non-Error throws", async () => {
@@ -280,10 +295,9 @@ describe("runRetryInvalidation", () => {
       };
 
       try {
-        const succeeded = await perfLib.runRetryInvalidation({
+        const outcome = await perfLib.runRetryInvalidation({
           isPending: false,
-          dependency: "garimpo:performance",
-          errorLabel: "Retry performance load failed:",
+          dependency: perfLib.PERFORMANCE_DEPENDENCY,
           invalidate: async () => {
             throw thrown;
           },
@@ -295,7 +309,7 @@ describe("runRetryInvalidation", () => {
             failures.push(message);
           },
         });
-        assert.equal(succeeded, false);
+        assert.equal(outcome, "failed");
       } finally {
         console.error = originalError;
       }
@@ -304,5 +318,54 @@ describe("runRetryInvalidation", () => {
       assert.deepEqual(failures, ["Retry request failed."]);
       assert.deepEqual(consoleCalls, [["Retry performance load failed:", thrown]]);
     }
+  });
+
+  it("resets retrying in finally even if clearFailure throws", async () => {
+    /** @type {boolean[]} */
+    const retryingStates = [];
+    let invalidateCalls = 0;
+
+    await assert.rejects(
+      () =>
+        perfLib.runRetryInvalidation({
+          isPending: false,
+          dependency: perfLib.PERFORMANCE_DEPENDENCY,
+          invalidate: async () => {
+            invalidateCalls += 1;
+          },
+          setRetrying: (value) => {
+            retryingStates.push(value);
+          },
+          clearFailure: () => {
+            throw new Error("clear failed");
+          },
+          onFailure: () => {},
+        }),
+      /clear failed/,
+    );
+
+    assert.deepEqual(retryingStates, [true, false]);
+    assert.equal(invalidateCalls, 0);
+  });
+
+  it("rejects unknown dependency keys via invariant check", async () => {
+    let retryingCalls = 0;
+    await assert.rejects(
+      () =>
+        perfLib.runRetryInvalidation({
+          isPending: false,
+          dependency: /** @type {import("../src/lib/performance").PerformanceDependency} */ (
+            /** @type {unknown} */ ("garimpo:unknown")
+          ),
+          invalidate: async () => {},
+          setRetrying: () => {
+            retryingCalls += 1;
+          },
+          clearFailure: () => {},
+          onFailure: () => {},
+        }),
+      /Invariant violation: unknown performance dependency/,
+    );
+    assert.equal(retryingCalls, 0);
   });
 });

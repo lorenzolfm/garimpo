@@ -6,6 +6,7 @@
   import { AlertBanner, Button, PageHeader, SelectInput, SurfaceCard } from "$lib/components/ui";
   import { writeFailureTrendFilter, type FailureTrendFilter } from "$lib/failures";
   import {
+    PERFORMANCE_DEPENDENCY,
     resolveActiveCheck,
     runRetryInvalidation,
     syncSelectedCheckQuery,
@@ -82,11 +83,12 @@
   }
 
   function selectCheck(checkName: string): void {
+    if (readyPerformance === null) return;
     syncSelectedCheckQuery({
       checkName,
-      checkDurationSeries: readyPerformance?.checkDurationSeries ?? null,
+      checkDurationSeries: readyPerformance.checkDurationSeries,
       selectedCheckName,
-      currentUrlHref: page.url.href,
+      currentUrl: page.url,
       pageState: page.state,
       onSelect: (nextCheck) => {
         localCheckSelection = nextCheck;
@@ -96,10 +98,10 @@
   }
 
   async function retry(): Promise<void> {
+    const attemptData = data;
     await runRetryInvalidation({
       isPending,
-      dependency: "garimpo:performance",
-      errorLabel: "Retry performance load failed:",
+      dependency: PERFORMANCE_DEPENDENCY,
       invalidate,
       setRetrying: (value) => {
         retrying = value;
@@ -108,7 +110,9 @@
         retryFailure = null;
       },
       onFailure: (message) => {
-        retryFailure = { data, message };
+        if (data === attemptData) {
+          retryFailure = { data: attemptData, message };
+        }
       },
     });
   }

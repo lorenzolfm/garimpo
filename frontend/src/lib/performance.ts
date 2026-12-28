@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
+import { assertInvariant } from "./invariant.ts";
 import { parseMachineName, type WorkerStatusName } from "./machines.ts";
 
 export const INSIGHT_STATES = Object.freeze([
@@ -433,70 +434,114 @@ export function resolveActiveCheck(
 
 export const DEFAULT_RETRY_ERROR_MESSAGE = "Retry request failed.";
 
+export const PERFORMANCE_DEPENDENCY = "garimpo:performance";
+export const PROJECT_OBSERVABILITY_DEPENDENCY = "garimpo:project-observability";
+
+export type PerformanceDependency =
+  typeof PERFORMANCE_DEPENDENCY | typeof PROJECT_OBSERVABILITY_DEPENDENCY;
+
+const RETRY_ERROR_LABELS: Readonly<Record<PerformanceDependency, string>> = Object.freeze({
+  [PERFORMANCE_DEPENDENCY]: "Retry performance load failed:",
+  [PROJECT_OBSERVABILITY_DEPENDENCY]: "Retry observability load failed:",
+});
+
+assertInvariant(
+  DEFAULT_RETRY_ERROR_MESSAGE.trim().length > 0,
+  "DEFAULT_RETRY_ERROR_MESSAGE must be non-empty",
+);
+
+function isPerformanceDependency(value: string): value is PerformanceDependency {
+  return Object.hasOwn(RETRY_ERROR_LABELS, value);
+}
+
+export type ReadonlyUrl = Readonly<Omit<URL, "searchParams">>;
+
+export type SelectedCheckQuerySyncResult = "unchanged" | "synced" | "url_sync_failed";
+
 export type SyncSelectedCheckQueryOptions<TState> = {
-  checkName: string;
-  checkDurationSeries: readonly Pick<CheckDurationView, "checkName">[] | null;
-  selectedCheckName: string | null;
-  currentUrlHref: string;
-  pageState: TState;
-  onSelect: (checkName: string) => void;
-  replaceState: (url: URL, state: TState) => void;
-  onError?: (caught: unknown) => void;
+  readonly checkName: string;
+  readonly checkDurationSeries: readonly Pick<CheckDurationView, "checkName">[];
+  readonly selectedCheckName: string | null;
+  readonly currentUrl: ReadonlyUrl;
+  readonly pageState: TState;
+  readonly onSelect: (checkName: string) => void;
+  readonly replaceState: (url: URL, state: TState) => void;
 };
 
 export function syncSelectedCheckQuery<TState>(
   options: SyncSelectedCheckQueryOptions<TState>,
-): boolean {
-  if (options.checkDurationSeries === null) return false;
+): SelectedCheckQuerySyncResult {
+  assertInvariant(
+    Array.isArray(options.checkDurationSeries),
+    "checkDurationSeries must be an array",
+  );
+  assertInvariant(
+    typeof options.currentUrl === "object" &&
+      options.currentUrl !== null &&
+      typeof options.currentUrl.href === "string" &&
+      options.currentUrl.href.length > 0,
+    "currentUrl must be a URL",
+  );
+  if (options.selectedCheckName === options.checkName) return "unchanged";
   if (!options.checkDurationSeries.some((item) => item.checkName === options.checkName)) {
-    return false;
+    return "unchanged";
   }
-  if (options.selectedCheckName === options.checkName) return false;
-  options.onSelect(options.checkName);
-  const nextUrl = new URL(options.currentUrlHref);
+  const nextUrl = new URL(options.currentUrl.href);
   nextUrl.searchParams.set("check", options.checkName);
+  assertInvariant(
+    nextUrl.searchParams.get("check") === options.checkName,
+    "synced URL check query parameter must match selected check",
+  );
+  options.onSelect(options.checkName);
   try {
     options.replaceState(nextUrl, options.pageState);
+    return "synced";
   } catch (caught) {
-    if (options.onError) {
-      options.onError(caught);
-    } else {
-      console.error("Failed to sync selected check to URL:", caught);
-    }
+    console.error("Failed to sync selected check to URL:", caught);
+    return "url_sync_failed";
   }
-  return true;
 }
 
+export type RetryInvalidationResult = "skipped" | "succeeded" | "failed";
+
 export type RunRetryInvalidationOptions = {
-  isPending: boolean;
-  dependency: string;
-  errorLabel: string;
-  invalidate: (dependency: string) => Promise<void>;
-  setRetrying: (retrying: boolean) => void;
-  clearFailure: () => void;
-  onFailure: (message: string) => void;
-  onError?: (label: string, caught: unknown) => void;
+  readonly isPending: boolean;
+  readonly dependency: PerformanceDependency;
+  readonly invalidate: (dependency: PerformanceDependency) => Promise<void>;
+  readonly setRetrying: (retrying: boolean) => void;
+  readonly clearFailure: () => void;
+  readonly onFailure: (message: string) => void;
 };
 
-export async function runRetryInvalidation(options: RunRetryInvalidationOptions): Promise<boolean> {
-  if (options.isPending) return false;
+function formatRetryErrorMessage(caught: unknown): string {
+  const trimmed = caught instanceof Error ? caught.message.trim() : "";
+  const message = trimmed.length > 0 ? trimmed : DEFAULT_RETRY_ERROR_MESSAGE;
+  assertInvariant(message.length > 0, "retry error message must be non-empty");
+  return message;
+}
+
+export async function runRetryInvalidation(
+  options: RunRetryInvalidationOptions,
+): Promise<RetryInvalidationResult> {
+  assertInvariant(typeof options.isPending === "boolean", "isPending must be a boolean");
+  assertInvariant(
+    isPerformanceDependency(options.dependency),
+    `unknown performance dependency: ${String(options.dependency)}`,
+  );
+  if (options.isPending) return "skipped";
+  const errorLabel = RETRY_ERROR_LABELS[options.dependency];
+  assertInvariant(errorLabel.trim().length > 0, "retry error label must be non-empty");
   options.setRetrying(true);
-  options.clearFailure();
   try {
-    await options.invalidate(options.dependency);
-    return true;
-  } catch (caught) {
-    if (options.onError) {
-      options.onError(options.errorLabel, caught);
-    } else {
-      console.error(options.errorLabel, caught);
+    options.clearFailure();
+    try {
+      await options.invalidate(options.dependency);
+      return "succeeded";
+    } catch (caught) {
+      console.error(errorLabel, caught);
+      options.onFailure(formatRetryErrorMessage(caught));
+      return "failed";
     }
-    const message =
-      caught instanceof Error && caught.message.trim().length > 0
-        ? caught.message.trim()
-        : DEFAULT_RETRY_ERROR_MESSAGE;
-    options.onFailure(message);
-    return false;
   } finally {
     options.setRetrying(false);
   }

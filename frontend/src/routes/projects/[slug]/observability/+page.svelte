@@ -43,6 +43,7 @@
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { itemHref, severityLabel } from "$lib/inbox";
   import {
+    PROJECT_OBSERVABILITY_DEPENDENCY,
     resolveActiveCheck,
     runRetryInvalidation,
     syncSelectedCheckQuery,
@@ -124,11 +125,12 @@
   }
 
   function selectCheck(checkName: string): void {
+    if (readyPerformance === null) return;
     syncSelectedCheckQuery({
       checkName,
-      checkDurationSeries: readyPerformance?.checkDurationSeries ?? null,
+      checkDurationSeries: readyPerformance.checkDurationSeries,
       selectedCheckName,
-      currentUrlHref: page.url.href,
+      currentUrl: page.url,
       pageState: page.state,
       onSelect: (nextCheck) => {
         localCheckSelection = nextCheck;
@@ -138,10 +140,10 @@
   }
 
   async function retry(): Promise<void> {
+    const attemptData = data;
     await runRetryInvalidation({
       isPending,
-      dependency: "garimpo:project-observability",
-      errorLabel: "Retry observability load failed:",
+      dependency: PROJECT_OBSERVABILITY_DEPENDENCY,
       invalidate,
       setRetrying: (value) => {
         retrying = value;
@@ -150,7 +152,9 @@
         retryFailure = null;
       },
       onFailure: (message) => {
-        retryFailure = { data, message };
+        if (data === attemptData) {
+          retryFailure = { data: attemptData, message };
+        }
       },
     });
   }
