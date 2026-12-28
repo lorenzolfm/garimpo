@@ -1180,8 +1180,12 @@ describe("item helpers", () => {
       reason: /** @type {const} */ ("expected"),
       note: "Planned maintenance window.",
     };
-    assert.deepEqual(lib.archiveAfterSubmit(draft, "failure"), draft);
-    assert.deepEqual(lib.archiveAfterSubmit(draft, "error"), draft);
+    const afterFailure = lib.archiveAfterSubmit(draft, "failure");
+    assert.deepEqual(afterFailure, draft);
+    assert.notEqual(afterFailure, draft);
+    const afterError = lib.archiveAfterSubmit(draft, "error");
+    assert.deepEqual(afterError, draft);
+    assert.notEqual(afterError, draft);
     assert.deepEqual(lib.archiveAfterSubmit(draft, "success"), {
       isOpen: false,
       reason: null,
@@ -1192,12 +1196,52 @@ describe("item helpers", () => {
       reason: null,
       note: "",
     });
+    assert.throws(
+      () => lib.archiveAfterSubmit({ isOpen: false, reason: null, note: "" }, "failure"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        lib.archiveAfterSubmit(
+          {
+            isOpen: true,
+            reason: /** @type {any} */ ("bogus"),
+            note: "",
+          },
+          "failure",
+        ),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => lib.archiveAfterSubmit(draft, /** @type {any} */ ("unexpected")),
+      /Invariant violation/,
+    );
   });
 
-  it("dismisses archive on Escape when idle and focuses a connected trigger", () => {
-    assert.equal(lib.shouldDismissArchiveOnKey("Escape", false), true);
-    assert.equal(lib.shouldDismissArchiveOnKey("Escape", true), false);
-    assert.equal(lib.shouldDismissArchiveOnKey("Enter", false), false);
+  it("dismisses archive on bare Escape when open and idle, and focuses a connected trigger", () => {
+    assert.equal(lib.shouldDismissArchiveOnKey({ key: "Escape" }, true, "none"), true);
+    assert.equal(lib.shouldDismissArchiveOnKey({ key: "Escape" }, false, "none"), false);
+    assert.equal(lib.shouldDismissArchiveOnKey({ key: "Escape" }, true, "action"), false);
+    assert.equal(lib.shouldDismissArchiveOnKey({ key: "Escape" }, true, "archive"), false);
+    assert.equal(
+      lib.shouldDismissArchiveOnKey({ key: "Escape", isComposing: true }, true, "none"),
+      false,
+    );
+    assert.equal(
+      lib.shouldDismissArchiveOnKey({ key: "Escape", defaultPrevented: true }, true, "none"),
+      false,
+    );
+    for (const modifier of ["altKey", "ctrlKey", "metaKey", "shiftKey"]) {
+      assert.equal(
+        lib.shouldDismissArchiveOnKey({ key: "Escape", [modifier]: true }, true, "none"),
+        false,
+      );
+    }
+    assert.equal(lib.shouldDismissArchiveOnKey({ key: "Enter" }, true, "none"), false);
+    assert.throws(
+      () => lib.shouldDismissArchiveOnKey({ key: "Escape" }, true, /** @type {any} */ ("other")),
+      /Invariant violation/,
+    );
 
     let focused = 0;
     const connected = { isConnected: true, focus: () => (focused += 1) };
@@ -1210,7 +1254,7 @@ describe("item helpers", () => {
     assert.equal(focused, 1);
   });
 
-  it("isolates sibling actions from archive draft and wires note/focus", async () => {
+  it("isolates sibling actions from archive draft and wires note/focus/pending", async () => {
     const { readFile } = await import("node:fs/promises");
     const source = await readFile(
       new URL("../src/lib/components/inbox/ItemHeader.svelte", import.meta.url),
@@ -1226,8 +1270,19 @@ describe("item helpers", () => {
           "[\\s\\S]*?onkeydown=\\{handleArchiveKeydown\\}",
       ),
     );
-    assert.match(source, /<Button[\s\S]*?bind:element=\{archiveButton\}[\s\S]*?>\s*Archive/);
+    assert.match(
+      source,
+      new RegExp(
+        "<Button[\\s\\S]*?bind:element=\\{archiveButton\\}" +
+          "[\\s\\S]*?disabled=\\{isPending\\}[\\s\\S]*?>\\s*Archive",
+      ),
+    );
+    assert.match(source, /\{#if isArchiveOpen\}/);
     assert.match(source, /<TextInput[\s\S]*?name="note"[\s\S]*?bind:value=\{note\}/);
-    assert.match(source, /onclick=\{\(\) => void closeArchive\(true\)\}/);
+    assert.match(source, /\{isArchivingPending \? "Archiving…" : "Archive it"\}/);
+    assert.match(
+      source,
+      /disabled=\{isPending\}[\s\S]*?onclick=\{\(\) => void closeArchiveAndRestoreFocus\(\)\}/,
+    );
   });
 });
