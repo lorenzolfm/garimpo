@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { assertNever } from "$lib/invariant";
   import {
     ciCalendarFrequentStatus,
     ciCalendarRunStatus,
     formatDateTimeInZone,
     formatMinuteOfDay,
+    isDifferentTimeZone,
     isValidIanaTimeZone,
     type CiCalendarEntry,
     type CiCalendarStatus,
@@ -40,17 +42,28 @@
   });
   const time = $derived(entry.kind === "run" ? formatMinuteOfDay(entry.minuteOfDay) : null);
   const cron = $derived(entry.label === entry.cronExpression ? null : entry.cronExpression);
-  const accessibleLabel = $derived(
-    `CI schedule ${[entry.label, entry.projectSlug, time ?? cron].filter(Boolean).join(", ")} ` +
-      `on ${dayLabel}: ${status.label}`,
-  );
   const scheduleTime = $derived(
     entry.kind === "run" &&
-      entry.timeZone !== browserTimeZone &&
+      isDifferentTimeZone(entry.timeZone, browserTimeZone) &&
       isValidIanaTimeZone(entry.timeZone)
       ? `${formatDateTimeInZone(entry.scheduledAt, entry.timeZone)} ${entry.timeZone}`
       : null,
   );
+  const accessibleLabel = $derived.by(() => {
+    switch (entry.kind) {
+      case "run": {
+        const heading = [entry.label, entry.projectSlug, time].filter(Boolean).join(", ");
+        const details = [status.label, cron, scheduleTime].filter(Boolean).join(", ");
+        return `CI schedule ${heading} on ${dayLabel}: ${details}`;
+      }
+      case "frequent": {
+        const heading = [entry.label, entry.projectSlug, cron].filter(Boolean).join(", ");
+        return `CI schedule ${heading} on ${dayLabel}: ${status.label}`;
+      }
+      default:
+        return assertNever(entry);
+    }
+  });
   const hoverText = $derived(
     [entry.label, entry.projectSlug, cron, scheduleTime, status.label]
       .filter((part) => part !== null)
@@ -94,6 +107,19 @@
       <span>{status.label}</span>
     </span>
   </span>
+  {#if !compact && (cron !== null || scheduleTime !== null)}
+    <span
+      class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]
+             text-fg-secondary"
+    >
+      {#if cron !== null}
+        <span>{cron}</span>
+      {/if}
+      {#if scheduleTime !== null}
+        <span>{scheduleTime}</span>
+      {/if}
+    </span>
+  {/if}
 {/snippet}
 
 {#if href !== null}
@@ -101,7 +127,7 @@
     {@render content()}
   </a>
 {:else}
-  <div title={hoverText} class={boxClass}>
+  <div role="group" aria-label={accessibleLabel} title={hoverText} class={boxClass}>
     {@render content()}
   </div>
 {/if}
