@@ -1,11 +1,17 @@
 <script module lang="ts">
-  import { horizontalScrollFades } from "$lib/scroll-fades";
+  import { horizontalScrollFades, SCROLL_FADE_EPSILON_PX } from "$lib/scroll-fades";
 
-  export interface TableScrollState {
-    readonly canScroll: boolean;
-    readonly showStartFade: boolean;
-    readonly showEndFade: boolean;
-  }
+  export type TableScrollState =
+    | {
+        readonly canScroll: false;
+        readonly showStartFade: false;
+        readonly showEndFade: false;
+      }
+    | {
+        readonly canScroll: true;
+        readonly showStartFade: boolean;
+        readonly showEndFade: boolean;
+      };
 
   export const NO_TABLE_SCROLL_STATE: TableScrollState = Object.freeze({
     canScroll: false,
@@ -13,18 +19,63 @@
     showEndFade: false,
   });
 
-  const OVERFLOW_EPSILON_PX = 1;
+  export type TableTooltipReason = "hover" | "focus" | "hover-focus" | "pinned";
+
+  export type TableTooltipState =
+    | { readonly kind: "closed" }
+    | {
+        readonly kind: "open";
+        readonly columnIndex: number;
+        readonly reason: TableTooltipReason;
+      };
+
+  export const CLOSED_TABLE_TOOLTIP_STATE: TableTooltipState = Object.freeze({
+    kind: "closed",
+  });
+
+  export type TableTooltipEvent =
+    | { readonly kind: "mouse_enter"; readonly columnIndex: number }
+    | { readonly kind: "mouse_leave"; readonly columnIndex: number }
+    | { readonly kind: "focus"; readonly columnIndex: number }
+    | { readonly kind: "blur"; readonly columnIndex: number }
+    | { readonly kind: "toggle"; readonly columnIndex: number }
+    | { readonly kind: "dismiss" };
+
+  const COLUMNS_MAX = 32;
 
   type HorizontalScrollMetrics = Pick<HTMLElement, "scrollLeft" | "clientWidth" | "scrollWidth">;
 
+  function assertValidColumnCount(columnCount: number): void {
+    if (!Number.isInteger(columnCount) || columnCount <= 0 || columnCount > COLUMNS_MAX) {
+      throw new Error(
+        `Invariant violation: DataTable column count ${String(columnCount)} ` +
+          `must be in 1..=${COLUMNS_MAX}`,
+      );
+    }
+  }
+
+  function assertValidColumnIndex(columnIndex: number, columnCount: number): void {
+    if (!Number.isInteger(columnIndex) || columnIndex < 0 || columnIndex >= columnCount) {
+      throw new Error(
+        `Invariant violation: DataTable column index ${String(columnIndex)} ` +
+          `out of range 0..${columnCount}`,
+      );
+    }
+  }
+
+  function assertNeverTooltipEvent(event: never): never {
+    throw new Error(`Invariant violation: unknown TableTooltipEvent ${String(event)}`);
+  }
+
   export function measureTableScroll(metrics: HorizontalScrollMetrics): TableScrollState {
-    const { clientWidth, scrollWidth } = metrics;
-    if (
-      !Number.isFinite(clientWidth) ||
-      !Number.isFinite(scrollWidth) ||
-      clientWidth <= 0 ||
-      scrollWidth <= clientWidth + OVERFLOW_EPSILON_PX
-    ) {
+    if (metrics === null || typeof metrics !== "object") {
+      throw new Error("Invariant violation: measureTableScroll requires a metrics object");
+    }
+
+    const { scrollLeft, clientWidth, scrollWidth } = metrics;
+    const finiteMetrics =
+      Number.isFinite(scrollLeft) && Number.isFinite(clientWidth) && Number.isFinite(scrollWidth);
+    if (!finiteMetrics || clientWidth <= 0 || scrollWidth <= clientWidth + SCROLL_FADE_EPSILON_PX) {
       return NO_TABLE_SCROLL_STATE;
     }
 
@@ -35,10 +86,97 @@
       showEndFade: fades.showEndFade,
     };
   }
+
+  export function transitionTableTooltip(
+    state: TableTooltipState,
+    event: TableTooltipEvent,
+    columnCount: number,
+  ): TableTooltipState {
+    assertValidColumnCount(columnCount);
+    if (state.kind === "open") {
+      assertValidColumnIndex(state.columnIndex, columnCount);
+    }
+
+    let next: TableTooltipState;
+    switch (event.kind) {
+      case "dismiss":
+        next = CLOSED_TABLE_TOOLTIP_STATE;
+        break;
+      case "mouse_enter": {
+        assertValidColumnIndex(event.columnIndex, columnCount);
+        if (state.kind === "open" && state.columnIndex === event.columnIndex) {
+          next =
+            state.reason === "focus"
+              ? { kind: "open", columnIndex: event.columnIndex, reason: "hover-focus" }
+              : state;
+        } else {
+          next = { kind: "open", columnIndex: event.columnIndex, reason: "hover" };
+        }
+        break;
+      }
+      case "mouse_leave": {
+        assertValidColumnIndex(event.columnIndex, columnCount);
+        if (state.kind !== "open" || state.columnIndex !== event.columnIndex) {
+          next = state;
+        } else if (state.reason === "hover") {
+          next = CLOSED_TABLE_TOOLTIP_STATE;
+        } else if (state.reason === "hover-focus") {
+          next = { kind: "open", columnIndex: event.columnIndex, reason: "focus" };
+        } else {
+          next = state;
+        }
+        break;
+      }
+      case "focus": {
+        assertValidColumnIndex(event.columnIndex, columnCount);
+        if (state.kind === "open" && state.columnIndex === event.columnIndex) {
+          next =
+            state.reason === "hover"
+              ? { kind: "open", columnIndex: event.columnIndex, reason: "hover-focus" }
+              : state;
+        } else {
+          next = { kind: "open", columnIndex: event.columnIndex, reason: "focus" };
+        }
+        break;
+      }
+      case "blur": {
+        assertValidColumnIndex(event.columnIndex, columnCount);
+        if (state.kind !== "open" || state.columnIndex !== event.columnIndex) {
+          next = state;
+        } else if (state.reason === "hover-focus") {
+          next = { kind: "open", columnIndex: event.columnIndex, reason: "hover" };
+        } else if (state.reason === "focus" || state.reason === "pinned") {
+          next = CLOSED_TABLE_TOOLTIP_STATE;
+        } else {
+          next = state;
+        }
+        break;
+      }
+      case "toggle": {
+        assertValidColumnIndex(event.columnIndex, columnCount);
+        if (state.kind === "open" && state.columnIndex === event.columnIndex) {
+          next =
+            state.reason === "hover"
+              ? { kind: "open", columnIndex: event.columnIndex, reason: "pinned" }
+              : CLOSED_TABLE_TOOLTIP_STATE;
+        } else {
+          next = { kind: "open", columnIndex: event.columnIndex, reason: "pinned" };
+        }
+        break;
+      }
+      default:
+        return assertNeverTooltipEvent(event);
+    }
+
+    if (next.kind === "open") {
+      assertValidColumnIndex(next.columnIndex, columnCount);
+    }
+    return next;
+  }
 </script>
 
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import SurfaceCard from "./SurfaceCard.svelte";
 
   export type DataTableAlign = "left" | "right";
@@ -80,8 +218,6 @@
 
   type Props = BaseProps & DataTableScrollProps;
 
-  const COLUMNS_MAX = 32;
-
   let {
     caption,
     captionVisible = false,
@@ -101,12 +237,7 @@
   let scrollContainerEl = $state<HTMLDivElement | undefined>(undefined);
   let tableEl = $state<HTMLTableElement | undefined>(undefined);
   let scrollState = $state.raw<TableScrollState>(NO_TABLE_SCROLL_STATE);
-
-  let focusedTooltipIndex = $state<number | null>(null);
-  let hoveredTooltipIndex = $state<number | null>(null);
-  let toggledTooltipIndex = $state<number | null>(null);
-  let dismissedTooltipIndex = $state<number | null>(null);
-  let pointerFocusedTooltip = false;
+  let tooltipState = $state.raw<TableTooltipState>(CLOSED_TABLE_TOOLTIP_STATE);
 
   const densityStyles: Record<DataTableDensity, DataTableDensityStyle> = {
     default: {
@@ -207,15 +338,12 @@
   }
 
   function updateScrollState() {
-    if (!scrollContainerEl) {
-      scrollState = NO_TABLE_SCROLL_STATE;
-      return;
-    }
-    const next = measureTableScroll(scrollContainerEl);
+    const current = untrack(() => scrollState);
+    const next = scrollContainerEl ? measureTableScroll(scrollContainerEl) : NO_TABLE_SCROLL_STATE;
     if (
-      next.canScroll !== scrollState.canScroll ||
-      next.showStartFade !== scrollState.showStartFade ||
-      next.showEndFade !== scrollState.showEndFade
+      next.canScroll !== current.canScroll ||
+      next.showStartFade !== current.showStartFade ||
+      next.showEndFade !== current.showEndFade
     ) {
       scrollState = next;
     }
@@ -224,7 +352,6 @@
   $effect(() => {
     const scroller = scrollContainerEl;
     const table = tableEl;
-    void columns;
     if (!scroller) {
       scrollState = NO_TABLE_SCROLL_STATE;
       return;
@@ -233,113 +360,106 @@
     updateScrollState();
     scroller.addEventListener("scroll", updateScrollState, { passive: true });
 
+    let observer: ResizeObserver | undefined;
+    let listeningWindowResize = false;
     if (typeof ResizeObserver !== "undefined") {
-      const observer = new ResizeObserver(() => {
+      observer = new ResizeObserver(() => {
         updateScrollState();
       });
       observer.observe(scroller);
       if (table) {
         observer.observe(table);
       }
-      return () => {
-        scroller.removeEventListener("scroll", updateScrollState);
-        observer.disconnect();
-      };
-    }
-
-    if (typeof window !== "undefined") {
+    } else if (typeof window !== "undefined") {
       window.addEventListener("resize", updateScrollState);
-      return () => {
-        scroller.removeEventListener("scroll", updateScrollState);
-        window.removeEventListener("resize", updateScrollState);
-      };
+      listeningWindowResize = true;
     }
 
     return () => {
       scroller.removeEventListener("scroll", updateScrollState);
+      if (observer) {
+        observer.disconnect();
+      }
+      if (listeningWindowResize) {
+        window.removeEventListener("resize", updateScrollState);
+      }
+    };
+  });
+
+  $effect(() => {
+    const currentColumns = columns;
+    untrack(() => {
+      updateScrollState();
+      if (tooltipState.kind === "open") {
+        const activeColumn = currentColumns[tooltipState.columnIndex];
+        if (!activeColumn || activeColumn.title === undefined) {
+          tooltipState = CLOSED_TABLE_TOOLTIP_STATE;
+        }
+      }
+    });
+  });
+
+  $effect(() => {
+    if (tooltipState.kind !== "open" || typeof window === "undefined") {
+      return;
+    }
+    const activeIndex = tooltipState.columnIndex;
+
+    function handleWindowKeydown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        dispatchTooltip({ kind: "dismiss" });
+      }
+    }
+
+    function handleWindowPointerDown(event: PointerEvent) {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        dispatchTooltip({ kind: "dismiss" });
+        return;
+      }
+      const wrapper = tableEl?.tHead?.querySelector(`[data-col-tooltip="${activeIndex}"]`);
+      if (!wrapper || !wrapper.contains(target)) {
+        dispatchTooltip({ kind: "dismiss" });
+      }
+    }
+
+    window.addEventListener("keydown", handleWindowKeydown);
+    window.addEventListener("pointerdown", handleWindowPointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleWindowKeydown);
+      window.removeEventListener("pointerdown", handleWindowPointerDown);
     };
   });
 
   function isTooltipOpen(index: number): boolean {
-    return (
-      dismissedTooltipIndex !== index &&
-      (focusedTooltipIndex === index ||
-        hoveredTooltipIndex === index ||
-        toggledTooltipIndex === index)
-    );
+    return tooltipState.kind === "open" && tooltipState.columnIndex === index;
   }
 
-  function handleTooltipPointerDown() {
-    pointerFocusedTooltip = true;
+  function dispatchTooltip(event: TableTooltipEvent) {
+    const current = untrack(() => tooltipState);
+    const next = transitionTableTooltip(current, event, columns.length);
+    if (
+      next.kind !== current.kind ||
+      (next.kind === "open" &&
+        current.kind === "open" &&
+        (next.columnIndex !== current.columnIndex || next.reason !== current.reason))
+    ) {
+      tooltipState = next;
+    }
   }
 
-  function handleTooltipFocus(index: number) {
-    if (pointerFocusedTooltip) {
+  function handleTooltipFocus(event: FocusEvent, index: number) {
+    const target = event.currentTarget;
+    if (target instanceof HTMLElement && !target.matches(":focus-visible")) {
       return;
     }
-    focusedTooltipIndex = index;
-    if (dismissedTooltipIndex === index) {
-      dismissedTooltipIndex = null;
-    }
-  }
-
-  function handleTooltipBlur(index: number) {
-    pointerFocusedTooltip = false;
-    if (focusedTooltipIndex === index) {
-      focusedTooltipIndex = null;
-    }
-    if (toggledTooltipIndex === index) {
-      toggledTooltipIndex = null;
-    }
-    if (dismissedTooltipIndex === index) {
-      dismissedTooltipIndex = null;
-    }
-  }
-
-  function handleTooltipClick(index: number) {
-    pointerFocusedTooltip = false;
-    if (toggledTooltipIndex === index) {
-      toggledTooltipIndex = null;
-      if (focusedTooltipIndex === index) {
-        focusedTooltipIndex = null;
-      }
-      if (hoveredTooltipIndex === index) {
-        hoveredTooltipIndex = null;
-      }
-    } else {
-      toggledTooltipIndex = index;
-      if (dismissedTooltipIndex === index) {
-        dismissedTooltipIndex = null;
-      }
-    }
+    dispatchTooltip({ kind: "focus", columnIndex: index });
   }
 
   function handleTooltipKeydown(event: KeyboardEvent, index: number) {
     if (event.key === "Escape" && isTooltipOpen(index)) {
       event.stopPropagation();
-      dismissedTooltipIndex = index;
-      if (focusedTooltipIndex === index) {
-        focusedTooltipIndex = null;
-      }
-      if (hoveredTooltipIndex === index) {
-        hoveredTooltipIndex = null;
-      }
-      if (toggledTooltipIndex === index) {
-        toggledTooltipIndex = null;
-      }
-    }
-  }
-
-  function handleTooltipMouseEnter(index: number) {
-    hoveredTooltipIndex = index;
-    if (dismissedTooltipIndex === index) {
-      dismissedTooltipIndex = null;
-    }
-  }
-
-  function handleTooltipMouseLeave(index: number) {
-    if (hoveredTooltipIndex === index) {
-      hoveredTooltipIndex = null;
+      dispatchTooltip({ kind: "dismiss" });
     }
   }
 
@@ -399,6 +519,7 @@
                 <th
                   scope="col"
                   title={column.title}
+                  data-tooltip-open={open ? "true" : undefined}
                   class={[
                     resolved.style.headerCell,
                     resolveAlignClass(column.align),
@@ -410,12 +531,15 @@
                 >
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
                   <span
+                    data-col-tooltip={index}
                     class={[
                       "relative inline-flex items-center gap-1.5",
                       column.align === "right" && "justify-end",
                     ]}
-                    onmouseenter={() => handleTooltipMouseEnter(index)}
-                    onmouseleave={() => handleTooltipMouseLeave(index)}
+                    onmouseenter={() =>
+                      dispatchTooltip({ kind: "mouse_enter", columnIndex: index })}
+                    onmouseleave={() =>
+                      dispatchTooltip({ kind: "mouse_leave", columnIndex: index })}
                   >
                     <span>{column.label}</span>
                     <button
@@ -423,13 +547,12 @@
                       aria-label={`${column.label} info`}
                       aria-describedby={tooltipId}
                       aria-expanded={open ? "true" : "false"}
-                      onpointerdown={handleTooltipPointerDown}
-                      onfocus={() => handleTooltipFocus(index)}
-                      onblur={() => handleTooltipBlur(index)}
-                      onclick={() => handleTooltipClick(index)}
+                      onfocus={(event) => handleTooltipFocus(event, index)}
+                      onblur={() => dispatchTooltip({ kind: "blur", columnIndex: index })}
+                      onclick={() => dispatchTooltip({ kind: "toggle", columnIndex: index })}
                       onkeydown={(event) => handleTooltipKeydown(event, index)}
-                      class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full
-                             text-fg-muted transition-colors hover:text-fg-primary
+                      class="-my-1 inline-flex h-6 w-6 shrink-0 items-center justify-center
+                             rounded-full text-fg-muted transition-colors hover:text-fg-primary
                              focus-visible:text-fg-primary"
                     >
                       <svg
@@ -454,7 +577,7 @@
                           "font-normal tracking-normal normal-case whitespace-normal " +
                           "transition-opacity duration-150",
                         column.align === "right" ? "right-0" : "left-0",
-                        open ? "opacity-100" : "pointer-events-none opacity-0",
+                        open ? "visible opacity-100" : "invisible pointer-events-none opacity-0",
                       ]}
                     >
                       <span
@@ -519,6 +642,17 @@
 {/if}
 
 <style>
+  .data-table-frame thead th[data-tooltip-open="true"] {
+    position: relative;
+    z-index: 30;
+  }
+
+  .data-table-frame[data-sticky-header="true"] thead th[data-tooltip-open="true"],
+  .data-table-frame[data-sticky-last-column="true"] thead th:last-child[data-tooltip-open="true"] {
+    position: sticky;
+    z-index: 30;
+  }
+
   .data-table-frame[data-sticky-last-column="true"] thead th:last-child,
   .data-table-frame[data-sticky-last-column="true"]
     tbody

@@ -29,6 +29,10 @@ let projectsPage;
 let dataTable;
 /** @type {typeof import("../src/lib/components/ui/DataTable.svelte").measureTableScroll} */
 let measureTableScroll;
+/** @type {typeof import("../src/lib/components/ui/DataTable.svelte").transitionTableTooltip} */
+let transitionTableTooltip;
+/** @type {typeof import("../src/lib/components/ui/DataTable.svelte").CLOSED_TABLE_TOOLTIP_STATE} */
+let closedTableTooltipState;
 /** @type {import("svelte").Component<any>} */
 let statusBadge;
 
@@ -48,6 +52,8 @@ before(async () => {
   const dataTableModule = await vite.ssrLoadModule("/src/lib/components/ui/DataTable.svelte");
   dataTable = dataTableModule.default;
   measureTableScroll = dataTableModule.measureTableScroll;
+  transitionTableTooltip = dataTableModule.transitionTableTooltip;
+  closedTableTooltipState = dataTableModule.CLOSED_TABLE_TOOLTIP_STATE;
   statusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
 });
 
@@ -371,7 +377,9 @@ describe("DataTable semantics", () => {
       [338, 342, 680, true, true, false],
       [1, 342, 344, true, false, false],
       [0, 0, 0, false, false, false],
-      [Number.NaN, 342, 680, true, false, false],
+      [0, -10, 680, false, false, false],
+      [Number.NaN, 342, 680, false, false, false],
+      [Number.POSITIVE_INFINITY, 342, 680, false, false, false],
       [0, Number.NaN, 680, false, false, false],
     ];
 
@@ -389,6 +397,68 @@ describe("DataTable semantics", () => {
         showEndFade,
       });
     }
+  });
+
+  it("transitions column tooltip state without dual-open or stuck-toggle states", () => {
+    const columnCount = 3;
+
+    // Hover -> pin on click -> stays open on mouse leave -> closes on second click.
+    let state = transitionTableTooltip(
+      closedTableTooltipState,
+      { kind: "mouse_enter", columnIndex: 0 },
+      columnCount,
+    );
+    assert.deepEqual(state, { kind: "open", columnIndex: 0, reason: "hover" });
+
+    state = transitionTableTooltip(state, { kind: "toggle", columnIndex: 0 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 0, reason: "pinned" });
+
+    state = transitionTableTooltip(state, { kind: "mouse_leave", columnIndex: 0 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 0, reason: "pinned" });
+
+    state = transitionTableTooltip(state, { kind: "toggle", columnIndex: 0 }, columnCount);
+    assert.deepEqual(state, closedTableTooltipState);
+
+    // Keyboard focus opens and first toggle closes immediately; focus + hover retains active cue.
+    state = transitionTableTooltip(
+      closedTableTooltipState,
+      { kind: "focus", columnIndex: 1 },
+      columnCount,
+    );
+    assert.deepEqual(state, { kind: "open", columnIndex: 1, reason: "focus" });
+
+    assert.deepEqual(
+      transitionTableTooltip(state, { kind: "toggle", columnIndex: 1 }, columnCount),
+      closedTableTooltipState,
+    );
+
+    state = transitionTableTooltip(state, { kind: "mouse_enter", columnIndex: 1 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 1, reason: "hover-focus" });
+
+    state = transitionTableTooltip(state, { kind: "blur", columnIndex: 1 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 1, reason: "hover" });
+
+    // Switching to another column replaces the active tooltip; dismiss closes any state.
+    state = transitionTableTooltip(state, { kind: "mouse_enter", columnIndex: 2 }, columnCount);
+    assert.deepEqual(state, { kind: "open", columnIndex: 2, reason: "hover" });
+
+    state = transitionTableTooltip(state, { kind: "dismiss" }, columnCount);
+    assert.deepEqual(state, closedTableTooltipState);
+
+    // Rejects out-of-range column indices and invalid column counts.
+    assert.throws(
+      () =>
+        transitionTableTooltip(
+          closedTableTooltipState,
+          { kind: "focus", columnIndex: 3 },
+          columnCount,
+        ),
+      /out of range/,
+    );
+    assert.throws(
+      () => transitionTableTooltip(closedTableTooltipState, { kind: "dismiss" }, 0),
+      /column count/,
+    );
   });
 
   it("exposes keyboard-focusable info tooltips only for columns with title descriptions", () => {
@@ -424,7 +494,8 @@ describe("DataTable semantics", () => {
     assert.match(
       body,
       new RegExp(
-        `<span[^>]*\\bid="${escapeRegExp(tooltipId)}"[^>]*\\brole="tooltip"[^>]*>` +
+        `<span[^>]*\\bid="${escapeRegExp(tooltipId)}"[^>]*\\brole="tooltip"[^>]*` +
+          `class="[^"]*\\binvisible\\b[^"]*"[^>]*>` +
           `[\\s\\S]*?Median of up to three earlier main runs[\\s\\S]*?<\\/span>`,
       ),
     );
