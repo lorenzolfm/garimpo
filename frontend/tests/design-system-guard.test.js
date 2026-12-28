@@ -53,13 +53,21 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
  */
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/+error.svelte": 1,
-  "routes/+page.svelte": 1,
-  "routes/MorningBriefingCards.svelte": 1,
   "routes/admin/+page.svelte": 2,
   "routes/admin/passkeys/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
   "routes/projects/+page.svelte": 1,
 });
+
+const ACCENT_TOKEN_PATTERN =
+  /(?:^|[\s"'`{:!(])((?:[a-z]+-accent(?:-[a-z]+)?)|--color-accent|--yellow)(?![\w-])/g;
+
+const ACCENT_ALLOWED_FILES = new Set([
+  "error.html",
+  "lib/components/BrandMark.svelte",
+  "lib/components/ui/Button.svelte",
+  "routes/+error.svelte",
+]);
 
 /**
  * @param {string} rootDir
@@ -444,5 +452,51 @@ describe("design system token and primitive guard", () => {
       "SelectInput sets one font for every dropdown, and its padding keeps the text clear of the " +
         `chevron:\n${violations.join("\n")}`,
     );
+  });
+
+  it("restricts brand yellow accent usage to primary action controls and BrandMark", async () => {
+    const files = await listSourceFiles(SRC_DIR);
+    /** @type {string[]} */
+    const violations = [];
+    for (const file of files) {
+      const relative = path.relative(SRC_DIR, file).split(path.sep).join("/");
+      if (ACCENT_ALLOWED_FILES.has(relative)) {
+        continue;
+      }
+      const content = await readFile(file, "utf8");
+      violations.push(...findMatchesByLine(relative, content, ACCENT_TOKEN_PATTERN));
+    }
+    assert.deepEqual(
+      violations,
+      [],
+      "Brand yellow accent tokens are reserved for primary Button actions and BrandMark:\n" +
+        violations.join("\n"),
+    );
+  });
+
+  it("keeps visual-system primitives and typed token constants in sync with app.css", async () => {
+    const tokensPath = path.join(SRC_DIR, "lib", "visual-system.ts");
+    const uiIndexPath = path.join(SRC_DIR, "lib", "components", "ui", "index.ts");
+    const [css, tokenSource, uiIndex] = await Promise.all([
+      readFile(APP_CSS_PATH, "utf8"),
+      readFile(tokensPath, "utf8"),
+      readFile(uiIndexPath, "utf8"),
+    ]);
+    assert.match(css, /^\s*--color-accent\s*:/m);
+    assert.match(uiIndex, /export \{ default as StateIcon \} from "\.\/StateIcon\.svelte";/);
+    assert.match(uiIndex, /export \{ default as Skeleton \} from "\.\/Skeleton\.svelte";/);
+    assert.match(uiIndex, /export \{ default as PageHeader \} from "\.\/PageHeader\.svelte";/);
+    assert.match(tokenSource, /COMPACT_ROW_MAX_HEIGHT_PX = 40/);
+    assert.match(tokenSource, /SKELETON_DELAY_MS = 200/);
+    assert.match(tokenSource, /LIFECYCLE_VISUALS/);
+    for (const allowedFile of ACCENT_ALLOWED_FILES) {
+      if (allowedFile === "error.html") {
+        continue;
+      }
+      assert.ok(
+        tokenSource.includes(`"${allowedFile}"`),
+        `expected visual-system.ts PRIMARY_ACTION_RULE.allowedSources to list ${allowedFile}`,
+      );
+    }
   });
 });

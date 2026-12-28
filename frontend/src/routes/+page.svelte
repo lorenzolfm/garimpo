@@ -5,9 +5,11 @@
     type BackendStatus,
     deriveOverviewState,
     makeBackendErrorStatus,
+    overviewBadgeState,
   } from "$lib/backend-status";
   import {
     AlertBanner,
+    Button,
     LiveRefreshControl,
     PageHeader,
     StatusBadge,
@@ -148,11 +150,9 @@
 </script>
 
 <PageHeader title="Morning Briefing">
-  Live fleet capacity, active runs, default-branch health, insights, sentinel alerts, and upcoming
-  scheduled windows.
   {#snippet status()}
-    <div class="flex flex-wrap items-center gap-3">
-      <StatusBadge {...overview.badge} />
+    <div class="flex flex-wrap items-center gap-2.5">
+      <StatusBadge {...overview.badge} state={overviewBadgeState(overview)} />
       {#if overview.kind === "connected"}
         <LiveRefreshControl
           {paused}
@@ -161,17 +161,16 @@
           onRefresh={() => void refreshBriefing()}
         />
       {:else if overview.kind === "error"}
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={retry}
           aria-disabled={overview.checking}
-          class="shrink-0 rounded-control border border-border-control bg-surface-elevated
-                 px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-fg-secondary hover:bg-surface aria-disabled:cursor-wait
-                 aria-disabled:opacity-70"
+          class="shrink-0 aria-disabled:cursor-wait aria-disabled:opacity-70"
         >
           {overview.checking ? "Checking…" : "Retry connection"}
-        </button>
+        </Button>
       {/if}
     </div>
   {/snippet}
