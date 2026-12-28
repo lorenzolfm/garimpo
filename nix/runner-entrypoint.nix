@@ -23,6 +23,8 @@ let
       readonly LOG_TAIL_BYTES_MAX=1048576
       readonly CRASH_ARTIFACTS_MAX=4096
       readonly CORPUS_FILES_MAX=100000
+      readonly CORPUS_MERGE_CHUNK_SIZE=256
+      readonly CORPUS_MERGE_COPY_PROCS=4
       readonly MUTATION_DIFFS_MAX=100000
       readonly MUTATION_DIFF_DEPTH_MAX=4
       readonly WAIT_INTERRUPTS_MAX=1024
@@ -347,16 +349,46 @@ let
         rm --force -- "$list_file" "$hashes_file"
       }
 
+      publish_corpus_chunk() {
+        local dest_dir="$1" chunk_file="$2" stage_dir i
+        local -n srcs="$3" shas="$4"
+        stage_dir="$(mktemp --directory "$dest_dir/.stage.XXXXXX")"
+        cleanup_paths+=("$stage_dir")
+        if [ -n "$worker_uid" ]; then
+          if ! setfacl -P --remove-default -- "$stage_dir"; then
+            rm --recursive --force -- "$stage_dir"
+            die 1 "cannot clear default ACL on corpus staging directory: $stage_dir"
+          fi
+        fi
+        for ((i = 0; i < ''${#srcs[@]}; i++)); do
+          printf '%s\0%s\0' "''${srcs[i]}" "$stage_dir/''${shas[i]}"
+        done > "$chunk_file"
+        xargs --null --no-run-if-empty --max-args=2 --max-procs="$CORPUS_MERGE_COPY_PROCS" \
+          cp --no-dereference --no-preserve=mode,ownership -- < "$chunk_file"
+        if find -P "$stage_dir" -mindepth 1 \( -type l -o ! -type f \) \
+          -print -quit | grep --quiet .; then
+          rm --recursive --force -- "$stage_dir"
+          die 1 "refusing symlink or non-regular file after corpus copy: $stage_dir"
+        fi
+        find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+          xargs --null --no-run-if-empty mv --force --target-directory="$dest_dir" --
+        rm --recursive --force -- "$stage_dir"
+      }
+
       merge_corpus() {
         local LC_ALL=C
         local work_dir="$1" dest_dir="$2" deadline="''${3:-}"
-        local entry input sha dest_path list_file hashes_file count=0 copied=0
+        local entry input sha dest_path list_file hashes_file chunk_file
+        local count=0 copied=0 chunk_count=0
+        local -A seen_sha=()
+        local chunk_srcs=() chunk_shas=()
         [ -d "$work_dir" ] && [ ! -L "$work_dir" ] ||
           die 1 "internal invariant: invalid work_dir: $work_dir"
         [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
           die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
         list_file="$(mktemp "$run_tmp/corpus-list.XXXXXX")"
         hashes_file="$(mktemp "$run_tmp/corpus-hashes.XXXXXX")"
+        chunk_file="$(mktemp "$run_tmp/corpus-chunk.XXXXXX")"
         find -P "$work_dir" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
           -o \( -type f -print0 \) |
           head --zero-terminated --lines="$((CORPUS_FILES_MAX + 1))" |
@@ -380,24 +412,56 @@ let
             if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
               die 1 "destination path is not a regular file: $dest_path"
             fi
+            if [ -n "''${seen_sha[$sha]:-}" ]; then
+              continue
+            fi
+            seen_sha["$sha"]=1
             if [ ! -f "$dest_path" ]; then
-              if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+              if [ "$chunk_count" -eq 0 ] && [ -n "$deadline" ] &&
+                [ "$SECONDS" -ge "$deadline" ]; then
                 printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
                   "$copied" >&2
                 break
               fi
-              atomic_copy "$input" "$dest_path" private
-              copied=$((copied + 1))
+              chunk_srcs+=("$input")
+              chunk_shas+=("$sha")
+              chunk_count=$((chunk_count + 1))
+              if [ "$chunk_count" -ge "$CORPUS_MERGE_CHUNK_SIZE" ]; then
+                if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+                  printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
+                    "$copied" >&2
+                  chunk_srcs=()
+                  chunk_shas=()
+                  chunk_count=0
+                  break
+                fi
+                publish_corpus_chunk "$dest_dir" "$chunk_file" chunk_srcs chunk_shas
+                copied=$((copied + chunk_count))
+                chunk_srcs=()
+                chunk_shas=()
+                chunk_count=0
+              fi
             fi
           done < "$hashes_file"
+          if [ "$chunk_count" -gt 0 ]; then
+            if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+              printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
+                "$copied" >&2
+            else
+              publish_corpus_chunk "$dest_dir" "$chunk_file" chunk_srcs chunk_shas
+              copied=$((copied + chunk_count))
+            fi
+          fi
         fi
-        rm --force -- "$list_file" "$hashes_file"
+        rm --force -- "$list_file" "$hashes_file" "$chunk_file"
       }
 
       copy_mutation_outputs() {
         local LC_ALL=C
         local out_root="$1" report_dir="$2"
-        local src_dir="" diff_file rel_path list_file count=0
+        local src_dir="" diff_file rel_path rel_dir list_file validated_list stage_dir
+        local src_parent dst_parent count=0
+        local -A ensured_dirs=() target_dirs=()
         [ -d "$out_root" ] && [ ! -L "$out_root" ] ||
           die 1 "internal invariant: invalid mutants out_root: $out_root"
         [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
@@ -424,6 +488,8 @@ let
         if [ -L "$src_dir/diff" ]; then
           die 1 "refusing symlink mutation diff directory: $src_dir/diff"
         fi
+
+        validated_list="$(mktemp "$run_tmp/validated-diffs.XXXXXX")"
         if [ -d "$src_dir/diff" ]; then
           list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
           find -P "$src_dir/diff" -mindepth 1 -maxdepth "$MUTATION_DIFF_DEPTH_MAX" \
@@ -436,14 +502,25 @@ let
             if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
               die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
             fi
+            if [ -L "$diff_file" ] || [ ! -f "$diff_file" ]; then
+              die 1 "refusing to copy symlink or non-regular source: $diff_file"
+            fi
             rel_path="''${diff_file#"$src_dir"/}"
             if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
               [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
               die 1 "internal invariant: unsafe diff relative path: $rel_path"
             fi
-            ensure_diff_dir "$report_dir" "$rel_path"
-            atomic_copy "$diff_file" "$report_dir/$rel_path" worker
-          done < "$list_file"
+            rel_dir="''${rel_path%/*}"
+            if [ -z "''${ensured_dirs[$rel_dir]:-}" ]; then
+              ensure_diff_dir "$report_dir" "$rel_path"
+              ensured_dirs["$rel_dir"]=1
+            fi
+            if [ -L "$report_dir/$rel_path" ] || [ -d "$report_dir/$rel_path" ]; then
+              die 1 "refusing symlink or directory destination: $report_dir/$rel_path"
+            fi
+            target_dirs["$rel_dir"]=1
+            printf '%s\0' "$rel_path"
+          done < "$list_file" >> "$validated_list"
           rm --force -- "$list_file"
         fi
 
@@ -456,14 +533,59 @@ let
           if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
             die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
           fi
+          if [ -L "$diff_file" ] || [ ! -f "$diff_file" ]; then
+            die 1 "refusing to copy symlink or non-regular source: $diff_file"
+          fi
           rel_path="''${diff_file#"$src_dir"/}"
           if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
             [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
             die 1 "internal invariant: unsafe top-level diff path: $rel_path"
           fi
-          atomic_copy "$diff_file" "$report_dir/$rel_path" worker
-        done < "$list_file"
+          if [ -L "$report_dir/$rel_path" ] || [ -d "$report_dir/$rel_path" ]; then
+            die 1 "refusing symlink or directory destination: $report_dir/$rel_path"
+          fi
+          target_dirs["."]=1
+          printf '%s\0' "$rel_path"
+        done < "$list_file" >> "$validated_list"
         rm --force -- "$list_file"
+
+        if [ -s "$validated_list" ]; then
+          stage_dir="$(mktemp --directory "$report_dir/.stage.XXXXXX")"
+          cleanup_paths+=("$stage_dir")
+          (
+            cd "$src_dir"
+            xargs --null --no-run-if-empty \
+              cp --no-dereference --no-preserve=mode,ownership --parents \
+                --target-directory="$stage_dir" -- < "$validated_list"
+          )
+          if find -P "$stage_dir" -mindepth 1 \
+            \( -type l -o \( ! -type f -a ! -type d \) \) \
+            -print -quit | grep --quiet .; then
+            rm --recursive --force -- "$stage_dir"
+            die 1 "refusing symlink or non-regular file after diff copy: $stage_dir"
+          fi
+          if [ -n "$worker_uid" ]; then
+            if ! find -P "$stage_dir" -type f -print0 |
+              xargs --null --no-run-if-empty \
+                setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" --; then
+              rm --recursive --force -- "$stage_dir"
+              die 1 "cannot grant worker read access to staged mutation diffs"
+            fi
+          fi
+          for rel_dir in "''${!target_dirs[@]}"; do
+            if [ "$rel_dir" = "." ]; then
+              src_parent="$stage_dir"
+              dst_parent="$report_dir"
+            else
+              src_parent="$stage_dir/$rel_dir"
+              dst_parent="$report_dir/$rel_dir"
+            fi
+            find -P "$src_parent" -maxdepth 1 -type f -print0 |
+              xargs --null --no-run-if-empty mv --force --target-directory="$dst_parent" --
+          done
+          rm --recursive --force -- "$stage_dir"
+        fi
+        rm --force -- "$validated_list"
 
         if [ -L "$src_dir/missed.txt" ]; then
           die 1 "refusing symlink mutation output: $src_dir/missed.txt"
@@ -493,7 +615,8 @@ let
       }
 
       snapshot_mutation_outputs() {
-        local src_dir="$1/mutants.out" report_dir="$2" list_file diff_file count=0
+        local src_dir="$1/mutants.out" report_dir="$2"
+        local list_file unseen_file diff_file base dst_path count=0
         if [ -L "$src_dir" ] || [ ! -f "$src_dir/outcomes.json" ]; then
           return 0
         fi
@@ -502,19 +625,50 @@ let
         fi
         if [ -d "$src_dir/diff" ] && [ ! -L "$src_dir/diff" ]; then
           list_file="$(mktemp "$run_tmp/snapshot-list.XXXXXX")"
-          find -P "$src_dir/diff" -mindepth 1 -maxdepth 1 -type f -name '*.diff' -print0 \
-            > "$list_file"
+          unseen_file="$(mktemp "$run_tmp/snapshot-unseen.XXXXXX")"
+          find -P "$src_dir/diff" -mindepth 1 -maxdepth 1 -type f ! -name '.*' \
+            -name '*.diff' -print0 > "$list_file"
           while IFS= read -r -d "" diff_file; do
             count=$((count + 1))
             if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
               break
             fi
-            if [ ! -e "$report_dir/diff/''${diff_file##*/}" ]; then
-              ensure_diff_dir "$report_dir" "diff/''${diff_file##*/}"
-              atomic_copy "$diff_file" "$report_dir/diff/''${diff_file##*/}" worker
+            base="''${diff_file##*/}"
+            dst_path="$report_dir/diff/$base"
+            if [ -L "$dst_path" ] || [ -d "$dst_path" ]; then
+              die 1 "refusing symlink or directory destination: $dst_path"
             fi
-          done < "$list_file"
-          rm --force -- "$list_file"
+            if [ ! -e "$dst_path" ] && [ ! -L "$diff_file" ] && [ -f "$diff_file" ]; then
+              printf '%s\0' "$diff_file"
+            fi
+          done < "$list_file" > "$unseen_file"
+          if [ -s "$unseen_file" ]; then
+            ensure_diff_dir "$report_dir" "diff/snapshot.diff"
+            snapshot_stage_dir="$(mktemp --directory "$report_dir/.stage.XXXXXX")"
+            xargs --null --no-run-if-empty \
+              cp --no-dereference --no-preserve=mode,ownership \
+                --target-directory="$snapshot_stage_dir" -- < "$unseen_file"
+            if find -P "$snapshot_stage_dir" -mindepth 1 \
+              \( -type l -o ! -type f \) -print -quit | grep --quiet .; then
+              rm --recursive --force -- "$snapshot_stage_dir"
+              snapshot_stage_dir=""
+              die 1 "refusing symlink or non-regular file in snapshot staging"
+            fi
+            if [ -n "$worker_uid" ]; then
+              if ! find -P "$snapshot_stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+                xargs --null --no-run-if-empty \
+                  setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" --; then
+                rm --recursive --force -- "$snapshot_stage_dir"
+                snapshot_stage_dir=""
+                die 1 "cannot grant worker read access to staged snapshot diffs"
+              fi
+            fi
+            find -P "$snapshot_stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+              xargs --null --no-run-if-empty mv --force --target-directory="$report_dir/diff" --
+            rm --recursive --force -- "$snapshot_stage_dir"
+            snapshot_stage_dir=""
+          fi
+          rm --force -- "$list_file" "$unseen_file"
         fi
         snapshot_json "$src_dir/outcomes.json" "$report_dir/outcomes.json"
       }
@@ -595,6 +749,7 @@ let
       watchdog_pid=""
       tee_pid=""
       diag_pid=""
+      snapshot_stage_dir=""
       termination_signal=""
       signal_count=0
       signal_forwarded=0
@@ -639,13 +794,20 @@ let
         (
           sleep_pid=""
           is_stopping=0
+          snapshot_stage_dir=""
+          cleanup_snapshots() {
+            if [ -n "$snapshot_stage_dir" ]; then
+              rm --recursive --force -- "$snapshot_stage_dir"
+              snapshot_stage_dir=""
+            fi
+          }
           on_snapshots_stop() {
             is_stopping=1
             if [ -n "$sleep_pid" ]; then
               kill -TERM "$sleep_pid" 2>/dev/null || true
             fi
           }
-          trap - EXIT
+          trap cleanup_snapshots EXIT
           trap on_snapshots_stop TERM INT
           pause="$SNAPSHOT_FIRST_SECONDS"
           while [ "$is_stopping" -eq 0 ] && kill -0 "$$" 2>/dev/null; do
@@ -1071,6 +1233,20 @@ let
         done
         exit 0
         ;;
+      corpus_batch)
+        i=0
+        while [ "$i" -lt 270 ]; do
+          printf 'unique-seed-%04d' "$i" > "$work_corpus/u_$i"
+          i=$((i + 1))
+        done
+        chmod 0666 "$work_corpus/u_0"
+        printf 'duplicate-seed' > "$work_corpus/dup_a"
+        printf 'duplicate-seed' > "$work_corpus/dup_b"
+        printf 'duplicate-seed' > "$work_corpus/dup_c"
+        printf 'already-present' > "$work_corpus/existing"
+        printf '%s\n' '#274 DONE cov: 50 ft: 80 corp: 274/4096b exec/s: 512 rss: 32Mb'
+        exit 0
+        ;;
       sigterm_stubborn)
         trap "" TERM
         mkdir --parents "$out_dir/mutants.out"
@@ -1132,6 +1308,27 @@ let
         printf -- '--- flat\n' > "$out_dir/diff/0002.diff"
         printf -- '--- hidden\n' > "$out_dir/.hidden.diff"
         exit 0
+        ;;
+      batch)
+        mkdir --parents "$out_dir/mutants.out/diff/sub" "$out_dir/mutants.out/diff/a/b/c"
+        printf '[{}]\n' > "$out_dir/mutants.out/mutants.json"
+        printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
+          > "$out_dir/mutants.out/outcomes.json"
+        i=0
+        while [ "$i" -lt 12 ]; do
+          printf -- '--- a/f%d\n+++ b/f%d\n' "$i" "$i" \
+            > "$out_dir/mutants.out/diff/$(printf '%04d.diff' "$i")"
+          i=$((i + 1))
+        done
+        chmod 0666 "$out_dir/mutants.out/diff/0000.diff"
+        printf 'nested diff\n' > "$out_dir/mutants.out/diff/sub/nested.diff"
+        printf 'deep diff\n' > "$out_dir/mutants.out/diff/a/b/c/deep.diff"
+        printf 'top diff 1\n' > "$out_dir/mutants.out/top-1.diff"
+        printf 'top diff 2\n' > "$out_dir/mutants.out/top-2.diff"
+        chmod 0666 "$out_dir/mutants.out/top-1.diff"
+        printf 'src/lib.rs:10: missed\n' > "$out_dir/mutants.out/missed.txt"
+        chmod 0666 "$out_dir/mutants.out/missed.txt"
+        exit 2
         ;;
       symlink)
         mkdir --parents "$out_dir/mutants.out"
@@ -1695,6 +1892,9 @@ let
           [ -f "$report/mutants.json" ] || fail "snapshot has no mutants.json"
           [ -f "$report/diff/0001.diff" ] || fail "snapshot has no diff"
 
+          assert_eq "$(find "$report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover snapshot stage dirs"
+
           for ((step = 0; step < 800; step++)); do
             kill -0 "$reader" 2>/dev/null || break
             sleep 0.05
@@ -1862,11 +2062,149 @@ let
             garimpo-job-run ${mockMutants} --output /tmp/other
         }
 
+        test_fuzz_corpus_batch_dedup_modes_and_deadline() {
+          local root data tmp status=0 corpus_dir sha_dup sha_existing sha_u0 mode
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-batch.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          corpus_dir="$data/projects/elo/corpus/batch_target"
+          mkdir --parents "$corpus_dir" "$tmp"
+          sha_existing="$(printf 'already-present' | sha256sum | cut --delimiter=' ' --fields=1)"
+          printf 'already-present' > "$corpus_dir/$sha_existing"
+
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-batch-1" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="batch_target" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="a1b2c3d4" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="45" \
+          MOCK_MODE="corpus_batch" \
+            garimpo-job-run ${mockFuzz} || status=$?
+
+          assert_eq "$status" "0" "corpus batch exit code"
+          assert_eq "$(find "$corpus_dir" -maxdepth 1 -type f | wc -l)" "272" \
+            "deduped multi-chunk corpus count"
+          sha_dup="$(printf 'duplicate-seed' | sha256sum | cut --delimiter=' ' --fields=1)"
+          sha_u0="$(printf 'unique-seed-0000' | sha256sum | cut --delimiter=' ' --fields=1)"
+          [ -f "$corpus_dir/$sha_dup" ] || fail "missing deduplicated corpus file"
+          mode="$(stat --format='%a' "$corpus_dir/$sha_u0")"
+          assert_eq "$mode" "600" "corpus file mode stripped from 0666 to 0600"
+          assert_eq "$(find "$corpus_dir" -name '.stage.*' | wc -l)" "0" \
+            "no leftover corpus stage dirs"
+
+          local symlink_corpus="$data/projects/elo/corpus/symlink_target"
+          local secret="$root/secret.txt"
+          mkdir --parents "$symlink_corpus"
+          printf 'secret' > "$secret"
+          ln -s "$secret" "$symlink_corpus/$sha_u0"
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-batch-symlink" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="symlink_target" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="a1b2c3d4" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="45" \
+          MOCK_MODE="corpus_batch" \
+            garimpo-job-run ${mockFuzz} > /dev/null 2>&1 || status=$?
+
+          assert_eq "$status" "1" "symlink corpus destination should fail with exit 1"
+          assert_eq "$(cat "$secret")" "secret" "symlink corpus target untouched"
+          assert_eq "$(find "$symlink_corpus" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after symlink corpus failure"
+
+          local work_dl="$root/work-dl" dest_dl="$root/dest-dl" dl_err="$root/dl.err"
+          mkdir --parents "$work_dl" "$dest_dl"
+          printf 'dl-seed-1' > "$work_dl/s1"
+          printf 'dl-seed-2' > "$work_dl/s2"
+          (
+            fn_src=""
+            while IFS= read -r line; do
+              if [ "$line" = 'if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then' ]; then
+                break
+              fi
+              fn_src+="$line"$'\n'
+            done < "$(command -v garimpo-job-run)"
+            eval "$fn_src"
+            run_tmp="$tmp"
+            worker_uid=""
+            cleanup_paths=()
+            merge_corpus "$work_dl" "$dest_dl" "$SECONDS" 2> "$dl_err"
+          )
+          assert_eq "$(find "$dest_dl" -maxdepth 1 -type f | wc -l)" "0" \
+            "expired deadline copies zero corpus files"
+          grep --quiet --fixed-strings "corpus merge stopped at deadline after 0 new files" \
+            "$dl_err" || fail "missing deadline stop diagnostic"
+          assert_eq "$(find "$dest_dl" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after deadline stop"
+        }
+
+        test_mutation_diff_batch_modes_and_symlinks() {
+          local root data tmp report secret status=0 mode
+          root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-batch.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          report="$data/projects/elo/reports/mut-batch-1"
+          secret="$root/secret.txt"
+          mkdir --parents "$data" "$tmp"
+          printf 'keep-secret\n' > "$secret"
+
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-batch-1" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="batch" \
+            garimpo-job-run ${mockMutants} || status=$?
+
+          assert_eq "$status" "2" "batched mutation exit code"
+          assert_eq "$(find "$report/diff" -type f | wc -l)" "14" \
+            "nested and flat diff count under diff/"
+          [ -f "$report/diff/sub/nested.diff" ] || fail "missing nested diff"
+          [ -f "$report/diff/a/b/c/deep.diff" ] || fail "missing deep diff"
+          [ -f "$report/top-1.diff" ] || fail "missing top-level diff 1"
+          [ -f "$report/top-2.diff" ] || fail "missing top-level diff 2"
+          mode="$(stat --format='%a' "$report/diff/0000.diff")"
+          assert_eq "$mode" "600" "batched diff mode stripped from 0666 to 0600"
+          mode="$(stat --format='%a' "$report/top-1.diff")"
+          assert_eq "$mode" "600" "top-level diff mode stripped from 0666 to 0600"
+          mode="$(stat --format='%a' "$report/missed.txt")"
+          assert_eq "$mode" "600" "missed.txt mode stripped from 0666 to 0600"
+          assert_eq "$(find "$report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover mutation stage dirs"
+
+          local link_report="$data/projects/elo/reports/mut-batch-link"
+          mkdir --parents "$link_report/diff"
+          ln -s "$secret" "$link_report/diff/0000.diff"
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-batch-link" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="batch" \
+            garimpo-job-run ${mockMutants} > /dev/null 2>&1 || status=$?
+
+          assert_eq "$status" "1" "symlink diff destination should fail with exit 1"
+          assert_eq "$(cat "$secret")" "keep-secret" "symlink diff target untouched"
+          assert_eq "$(find "$link_report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after symlink diff failure"
+        }
+
         test_fuzz_normal_and_corpus_merge
         test_fuzz_crashes_hashing_and_classification
         test_fuzz_sigterm_forwarding
         test_fuzz_budget_watchdog_and_merge_reserve
+        test_fuzz_corpus_batch_dedup_modes_and_deadline
         test_mutation_outputs_and_cargo_subcommand
+        test_mutation_diff_batch_modes_and_symlinks
         test_mutation_sigterm_forwarding
         test_mutation_sigterm_stubborn_child
         test_mutation_keeps_results_when_killed
