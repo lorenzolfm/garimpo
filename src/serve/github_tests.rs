@@ -262,23 +262,36 @@ async fn mock_github_handler(
         };
     }
 
-    if method == axum::http::Method::GET && path == "/repos/lorenzolfm/garimpo/pulls" {
+    if method == axum::http::Method::POST
+        && path == "/graphql"
+        && parsed["query"].as_str().is_some_and(|query| query.contains("pullRequests("))
+    {
         assert_eq!(auth, "Bearer ghs_short_lived_clone_token_ci_read_only");
-        let query = uri.query().unwrap();
-        assert!(query.contains("state=open"));
-        let parameter = |key: &str| {
-            query
-                .split('&')
-                .find_map(|part| part.strip_prefix(key))
-                .unwrap()
-                .parse::<usize>()
-                .unwrap()
-        };
-        let size = parameter("per_page=");
-        let offset = (parameter("page=") - 1) * size;
+        let variables = &parsed["variables"];
+        assert_eq!(variables["owner"], "lorenzolfm");
+        assert_eq!(variables["repo"], "garimpo");
+        let size = usize::try_from(variables["size"].as_u64().unwrap()).unwrap();
+        let after = variables["after"].as_str().map_or(0, |v| v.parse::<u64>().unwrap());
         let pulls = state.open_pulls.lock().await;
-        let page: Vec<_> = pulls.iter().skip(offset).take(size).cloned().collect();
-        return axum::Json(page).into_response();
+        let mut remaining = pulls.iter().filter(|pull| pull["number"].as_u64().unwrap() > after);
+        let nodes: Vec<_> = remaining
+            .by_ref()
+            .take(size)
+            .map(|pull| {
+                serde_json::json!({
+                    "number": pull["number"],
+                    "headRefOid": pull["head"]["sha"],
+                    "updatedAt": pull["updated_at"],
+                    "body": pull["body"],
+                })
+            })
+            .collect();
+        let end = nodes.last().map(|node| node["number"].to_string());
+        return axum::Json(serde_json::json!({"data":{"repository":{"pullRequests":{
+            "nodes": nodes,
+            "pageInfo":{"hasNextPage":remaining.next().is_some(), "endCursor":end}
+        }}}}))
+        .into_response();
     }
 
     if method == axum::http::Method::GET

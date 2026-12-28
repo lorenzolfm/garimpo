@@ -48,6 +48,10 @@ fn without_comments(body: &str) -> std::borrow::Cow<'_, str> {
         if start < from {
             continue;
         }
+        let escapes = body[..start].bytes().rev().take_while(|byte| *byte == b'\\').count();
+        if !escapes.is_multiple_of(2) {
+            continue;
+        }
         while code.next_if(|span| span.end <= start).is_some() {}
         if code.peek().is_some_and(|span| span.contains(&start)) {
             continue;
@@ -122,13 +126,22 @@ pub fn unchecked(body: &str) -> Option<String> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Update {
     pub project_id: i64,
+    #[serde(flatten)]
     pub work: Work,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value")]
 pub enum Work {
-    Backfill(std::num::NonZeroU16),
+    Backfill(Option<Cursor>),
+    Refresh(Option<String>),
     Report(String),
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Cursor {
+    pub page: std::num::NonZeroU16,
+    pub after: String,
 }
 
 impl crate::outbox::Message for Update {
@@ -151,21 +164,55 @@ async fn enqueue(
 pub async fn backfill(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
-    page: std::num::NonZeroU16,
+    cursor: Option<Cursor>,
 ) -> Result<(), database::Error> {
-    enqueue(connection, project_id, Work::Backfill(page)).await
+    enqueue(connection, project_id, Work::Backfill(cursor)).await
+}
+
+pub async fn refresh(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    after: Option<database::types::Commit>,
+) -> Result<(), database::Error> {
+    enqueue(connection, project_id, Work::Refresh(after.map(|head| head.as_str().to_owned()))).await
+}
+
+pub async fn refresh_locked(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    after: Option<database::types::Commit>,
+) -> Result<(), database::Error> {
+    let heads = database::queries::before_merge::open_heads(connection, project_id, after).await?;
+    for head in &heads {
+        enqueue(connection, project_id, Work::Report(head.as_str().to_owned())).await?;
+    }
+    if heads.len() == usize::from(database::queries::before_merge::HEADS_PER_PAGE.get()) {
+        refresh(connection, project_id, heads.last().copied()).await?;
+    }
+    Ok(())
 }
 
 pub async fn observe_locked(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
-    snapshots: &[database::queries::before_merge::Snapshot],
+    snapshot: &database::queries::before_merge::Snapshot,
 ) -> Result<(), database::Error> {
-    let mut heads = std::collections::BTreeSet::new();
-    for snapshot in snapshots {
-        heads.extend(
-            database::queries::before_merge::observe(connection, project_id, snapshot).await?,
-        );
+    let heads = database::queries::before_merge::observe(connection, project_id, snapshot).await?;
+    if heads.is_empty() {
+        return Ok(());
+    }
+    if database::queries::outbox::has_live_matching(
+        connection,
+        <Update as crate::outbox::Message>::ADDRESS,
+        database::queries::outbox::LiveMessages::All,
+        "project_id",
+        &[(*project_id).to_string()],
+        "kind",
+        &["Backfill"],
+    )
+    .await?
+    {
+        return Ok(());
     }
     for head in heads {
         enqueue(connection, project_id, Work::Report(head.as_str().to_owned())).await?;
@@ -201,6 +248,8 @@ mod tests {
     fn comments_can_start_mid_line_and_fences_can_contain_comment_delimiters() {
         let body = "# Before merge\ntext <!--\n- [ ] ignored\n-->\n\n```\n<!--\n```\n- [ ] real";
         assert_eq!(crate::before_merge::unchecked(body).as_deref(), Some("real"));
+        let escaped = "# Before merge\nLiteral \\<!--\n- [ ] real";
+        assert_eq!(crate::before_merge::unchecked(escaped).as_deref(), Some("real"));
         let nested = "# Before merge\n- [ ] parent\n  ~~~\n  - [ ] ignored\n  ~~~";
         assert_eq!(crate::before_merge::unchecked(nested).as_deref(), Some("parent"));
     }

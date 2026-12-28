@@ -7,6 +7,7 @@ use diesel::query_dsl::QueryDsl as _;
 #[diesel(table_name = crate::schema::projects)]
 pub struct EnabledProject {
     pub id: crate::types::ProjectId,
+    pub mode: Option<crate::types::ProjectMode>,
     pub github_repo_id: Option<crate::types::PositiveBigint>,
 }
 
@@ -41,8 +42,55 @@ pub async fn lock_enabled(
 pub struct Snapshot {
     pub number: crate::types::PositiveBigint,
     pub github_updated_at: time::OffsetDateTime,
-    pub head_sha: Option<crate::types::Commit>,
-    pub unchecked: Option<String>,
+    head_sha: Option<crate::types::Commit>,
+    unchecked: Option<String>,
+}
+
+impl Snapshot {
+    #[must_use]
+    pub fn open(
+        number: crate::types::PositiveBigint,
+        github_updated_at: time::OffsetDateTime,
+        head: crate::types::Commit,
+        unchecked: Option<String>,
+    ) -> Self {
+        Self { number, github_updated_at, head_sha: Some(head), unchecked }
+    }
+
+    #[must_use]
+    pub fn closed(
+        number: crate::types::PositiveBigint,
+        github_updated_at: time::OffsetDateTime,
+    ) -> Self {
+        Self { number, github_updated_at, head_sha: None, unchecked: None }
+    }
+
+    #[must_use]
+    pub fn unchecked(&self) -> Option<&str> {
+        self.unchecked.as_deref()
+    }
+}
+
+pub const HEADS_PER_PAGE: std::num::NonZeroU16 = std::num::NonZeroU16::new(20).unwrap();
+
+pub async fn open_heads(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    after: Option<crate::types::Commit>,
+) -> Result<Vec<crate::types::Commit>, crate::Error> {
+    use diesel::expression_methods::NullableExpressionMethods as _;
+
+    let mut query = crate::schema::before_merge_pull_requests::table
+        .filter(crate::schema::before_merge_pull_requests::project_id.eq(project_id))
+        .filter(crate::schema::before_merge_pull_requests::head_sha.is_not_null())
+        .select(crate::schema::before_merge_pull_requests::head_sha.assume_not_null())
+        .distinct()
+        .order(crate::schema::before_merge_pull_requests::head_sha.asc())
+        .into_boxed();
+    if let Some(head) = after {
+        query = query.filter(crate::schema::before_merge_pull_requests::head_sha.gt(head));
+    }
+    query.load_up_to(connection, HEADS_PER_PAGE).await
 }
 
 pub async fn observe(

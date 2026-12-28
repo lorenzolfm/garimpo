@@ -370,17 +370,17 @@ pub async fn reconcile_declared_projects(
                 ..
             } = &outcome
             {
-                for project in upserted.iter().filter(|project| {
-                    project.enabled
-                        && project.before_merge_check
-                        && !checking.iter().any(|prior| prior.id == project.id)
-                }) {
-                    crate::before_merge::backfill(
-                        connection,
-                        project.id,
-                        std::num::NonZeroU16::MIN,
-                    )
-                    .await?;
+                for project in upserted.iter().filter(|p| p.enabled && p.before_merge_check) {
+                    match checking.iter().find(|prior| prior.id == project.id) {
+                        None => crate::before_merge::backfill(connection, project.id, None).await?,
+                        Some(prior)
+                            if database::types::ProjectMode::from_stored(prior.mode)
+                                != project.mode =>
+                        {
+                            crate::before_merge::refresh(connection, project.id, None).await?;
+                        },
+                        Some(_) => {},
+                    }
                 }
                 for project in upserted.iter().filter(|project| project.hold_bot_pull_requests) {
                     crate::github::hold_pending_bot_runs(connection, project).await?;

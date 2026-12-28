@@ -707,6 +707,14 @@ fn checklist(number: u64, head: &str, action: &str, second: u8, body: &str) -> s
 }
 
 async fn set_before_merge(harness: &crate::serve::github_tests::WalkingHarness, enabled: bool) {
+    configure_checklist(harness, enabled, "gate").await;
+}
+
+async fn configure_checklist(
+    harness: &crate::serve::github_tests::WalkingHarness,
+    enabled: bool,
+    mode: &str,
+) {
     let repo = crate::serve::github_tests::REPO_ID;
     let installation = crate::serve::github_tests::INSTALLATION_ID;
     let projects = format!(
@@ -717,7 +725,7 @@ github_repo_id = {repo}
 installation_id = {installation}
 trusted_authors = ["lorenzolfm", "example-bot[bot]"]
 default_labels = ["homelab-2"]
-mode = "gate"
+mode = "{mode}"
 hold_bot_pull_requests = true
 before_merge_check = {enabled}
 "#
@@ -879,7 +887,8 @@ async fn before_merge_finds_a_blocker_on_the_second_page_and_forgets_it_when_dis
     *harness.mock_state.open_pulls.lock().await = pulls;
     set_before_merge(harness, true).await;
     let checks = reports(harness, recovery.project).await;
-    assert_eq!(checks.last().unwrap().body["output"]["summary"], "- #22 — do this");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].body["output"]["summary"], "- #22 — do this");
     set_before_merge(harness, true).await;
     assert_eq!(reports(harness, recovery.project).await.len(), checks.len());
     set_before_merge(harness, false).await;
@@ -889,4 +898,39 @@ async fn before_merge_finds_a_blocker_on_the_second_page_and_forgets_it_when_dis
     let latest = checks.last().unwrap();
     assert_eq!(latest.method, "PATCH");
     assert_eq!(latest.body["conclusion"], "success");
+}
+
+#[tokio::test]
+async fn before_merge_refreshes_existing_checks_when_the_mode_changes() {
+    let recovery = Recovery::start().await;
+    let harness = &recovery.harness;
+    let open = checklist(7, &"a".repeat(40), "opened", 1, "# Before merge\n- [ ] deploy");
+    harness.mock_state.open_pulls.lock().await.push(open["pull_request"].clone());
+    for (index, (mode, expected)) in
+        [("shadow", "neutral"), ("gate", "failure"), ("shadow", "neutral")].iter().enumerate()
+    {
+        configure_checklist(harness, true, mode).await;
+        let checks = reports(harness, recovery.project).await;
+        assert_eq!(checks.len(), index + 1);
+        assert_eq!(checks[index].body["conclusion"], *expected);
+        if index > 0 {
+            assert_eq!(checks[index].method, "PATCH");
+        }
+    }
+}
+
+#[tokio::test]
+async fn before_merge_backfills_multiple_pages_of_distinct_heads() {
+    let recovery = Recovery::start().await;
+    let harness = &recovery.harness;
+    let count = u64::from(database::queries::before_merge::HEADS_PER_PAGE.get()) + 1;
+    *harness.mock_state.open_pulls.lock().await = (1..=count)
+        .map(|number| {
+            checklist(number, &format!("{number:040x}"), "opened", 1, "")["pull_request"].clone()
+        })
+        .collect();
+    set_before_merge(harness, true).await;
+    let checks = reports(harness, recovery.project).await;
+    assert_eq!(checks.len(), usize::try_from(count).unwrap());
+    assert_eq!(checks.last().unwrap().body["head_sha"], format!("{count:040x}"));
 }

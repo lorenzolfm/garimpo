@@ -2571,22 +2571,26 @@ async fn observe_pull_request_webhook_in_tx(
     if matches!(action, Some("opened" | "reopened" | "synchronize" | "edited" | "closed"))
         && database::queries::before_merge::lock_enabled(connection, project_id).await?
     {
-        let open = record.state == database::types::PullRequestState::Open;
-        let head_sha =
-            pr.head.and_then(|head| database::types::Commit::try_from(head.sha.as_str()).ok());
-        if !open || head_sha.is_some() {
-            let snapshot = database::queries::before_merge::Snapshot {
-                number: record.number,
-                github_updated_at: record.github_updated_at,
-                head_sha: head_sha.filter(|_| open),
-                unchecked: pr
-                    .body
-                    .as_deref()
-                    .filter(|_| open)
-                    .and_then(crate::before_merge::unchecked),
+        let snapshot = if record.state == database::types::PullRequestState::Open {
+            let Some(head) =
+                pr.head.and_then(|head| database::types::Commit::try_from(head.sha.as_str()).ok())
+            else {
+                tracing::warn!(project_id = *project_id, "missing or invalid checklist head");
+                return Ok(());
             };
-            crate::before_merge::observe_locked(connection, project_id, &[snapshot]).await?;
-        }
+            database::queries::before_merge::Snapshot::open(
+                record.number,
+                record.github_updated_at,
+                head,
+                pr.body.as_deref().and_then(crate::before_merge::unchecked),
+            )
+        } else {
+            database::queries::before_merge::Snapshot::closed(
+                record.number,
+                record.github_updated_at,
+            )
+        };
+        crate::before_merge::observe_locked(connection, project_id, &snapshot).await?;
     }
     if crate::machine_minutes::is_label_change(event_name.as_str(), action) {
         crate::machine_minutes::enqueue_for_label_change(connection, project_id, record.number)

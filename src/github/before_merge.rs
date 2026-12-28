@@ -1,11 +1,19 @@
 const PAGE_SIZE: usize = 20;
+const CURSOR_BYTES_MAX: usize = 1024;
+
+const _: () = assert!(PAGE_SIZE > 0 && PAGE_SIZE <= 100);
+const _: () = assert!(CURSOR_BYTES_MAX * 6 + 256 < database::queries::outbox::PAYLOAD_SIZE_MAX);
 
 pub enum Plan {
     Skip,
     Page {
         project_id: database::types::ProjectId,
         snapshots: Vec<database::queries::before_merge::Snapshot>,
-        next: Option<std::num::NonZeroU16>,
+        next: Option<features::before_merge::Cursor>,
+    },
+    Refresh {
+        project_id: database::types::ProjectId,
+        after: Option<database::types::Commit>,
     },
     Created {
         project_id: database::types::ProjectId,
@@ -15,59 +23,104 @@ pub enum Plan {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PullRequest {
     number: i64,
     updated_at: String,
-    head: Head,
-    body: Option<String>,
+    head_ref_oid: String,
+    body: String,
 }
 
 #[derive(serde::Deserialize)]
-struct Head {
-    sha: String,
+#[serde(rename_all = "camelCase")]
+struct Page {
+    nodes: Vec<PullRequest>,
+    page_info: PageInfo,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
 }
 
 async fn backfill(
     github: &crate::github::Client,
     project: &database::queries::ci_projects::Project,
-    page: std::num::NonZeroU16,
+    cursor: Option<features::before_merge::Cursor>,
 ) -> Result<Plan, crate::outbox::Error> {
-    let path = format!(
-        "/repos/{}/{}/pulls?state=open&sort=created&direction=asc&per_page={PAGE_SIZE}&page={page}",
-        project.github_owner.as_str(),
-        project.github_repo.as_str()
-    );
+    let query = serde_json::json!({
+        "query": r"query($owner:String!, $repo:String!, $size:Int!, $after:String) {
+            repository(owner:$owner, name:$repo) {
+                pullRequests(states:[OPEN], first:$size, after:$after,
+                             orderBy:{field:CREATED_AT, direction:ASC}) {
+                    nodes { number updatedAt headRefOid body }
+                    pageInfo { hasNextPage endCursor }
+                }
+            }
+        }",
+        "variables": {
+            "owner": project.github_owner.as_str(),
+            "repo": project.github_repo.as_str(),
+            "size": PAGE_SIZE,
+            "after": cursor.as_ref().map(|position| position.after.as_str()),
+        }
+    });
     let read = crate::github::client::RepoRead {
         scope: crate::github::client::RepoTokenScope::PullRequestsRead,
-        path: &path,
-        graphql: None,
+        path: "/graphql",
+        graphql: Some(&query),
     };
-    let response = github
+    let mut response = github
         .read_repository(&project.github_owner, &project.github_repo, project.installation_id, read)
         .await
         .map_err(|error| error.operator_summary())?;
-    let pulls: Vec<PullRequest> =
-        serde_json::from_value(response).map_err(|_| "invalid open pull request page")?;
-    if pulls.len() > PAGE_SIZE {
+    if response.get("errors").is_some() {
+        return Err("incomplete open pull request page".into());
+    }
+    let Page { nodes, page_info } = serde_json::from_value(
+        response
+            .pointer_mut("/data/repository/pullRequests")
+            .ok_or("missing open pull request page")?
+            .take(),
+    )
+    .map_err(|_| "invalid open pull request page")?;
+    if nodes.len() > PAGE_SIZE {
         return Err("oversized open pull request page".into());
     }
-    let next = if pulls.len() == PAGE_SIZE {
-        Some(page.checked_add(1).ok_or("too many open pull request pages")?)
+    let next = if page_info.has_next_page {
+        if nodes.is_empty() {
+            return Err("empty nonterminal pull request page".into());
+        }
+        let after = page_info
+            .end_cursor
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= CURSOR_BYTES_MAX
+                    && cursor.as_ref().is_none_or(|prior| prior.after != *value)
+            })
+            .ok_or("invalid open pull request cursor")?;
+        let page = cursor.map_or(std::num::NonZeroU16::MIN, |prior| prior.page);
+        Some(features::before_merge::Cursor {
+            page: page.checked_add(1).ok_or("too many open pull request pages")?,
+            after,
+        })
     } else {
         None
     };
-    let mut snapshots = Vec::with_capacity(pulls.len());
-    for pull in pulls {
+    let mut snapshots = Vec::with_capacity(nodes.len());
+    for pull in nodes {
         let github_updated_at = time::OffsetDateTime::parse(
             &pull.updated_at,
             &time::format_description::well_known::Rfc3339,
         )?;
-        snapshots.push(database::queries::before_merge::Snapshot {
-            number: database::types::PositiveBigint::try_from(pull.number)?,
-            head_sha: Some(database::types::Commit::try_from(pull.head.sha.as_str())?),
+        snapshots.push(database::queries::before_merge::Snapshot::open(
+            database::types::PositiveBigint::try_from(pull.number)?,
             github_updated_at,
-            unchecked: pull.body.as_deref().and_then(features::before_merge::unchecked),
-        });
+            database::types::Commit::try_from(pull.head_ref_oid.as_str())?,
+            features::before_merge::unchecked(&pull.body),
+        ));
     }
     Ok(Plan::Page { project_id: project.id, snapshots, next })
 }
@@ -76,7 +129,7 @@ fn render(
     snapshots: &[database::queries::before_merge::Snapshot],
 ) -> (features::github::CheckRunConclusion, crate::github::CheckRunOutput) {
     let mut tasks = snapshots.iter().flat_map(|snapshot| {
-        snapshot.unchecked.iter().flat_map(move |items| {
+        snapshot.unchecked().into_iter().flat_map(move |items| {
             items.lines().map(move |item| format!("- #{} — {item}", *snapshot.number))
         })
     });
@@ -169,7 +222,7 @@ impl crate::outbox::Prepared for features::before_merge::Update {
         message: Self,
     ) -> Result<Self::Plan, crate::outbox::Error> {
         let Some(github) = context.github else {
-            return Ok(Plan::Skip);
+            return Err("GitHub App is not configured for checklist updates".into());
         };
         let project_id = database::types::ProjectId::try_from(message.project_id)?;
         let pool = context.database.pool();
@@ -184,6 +237,10 @@ impl crate::outbox::Prepared for features::before_merge::Update {
         };
         match message.work {
             features::before_merge::Work::Backfill(page) => backfill(&github, &project, page).await,
+            features::before_merge::Work::Refresh(after) => Ok(Plan::Refresh {
+                project_id,
+                after: after.as_deref().map(database::types::Commit::try_from).transpose()?,
+            }),
             features::before_merge::Work::Report(sha) => {
                 report(&github, &pool, &project, database::types::Commit::try_from(sha.as_str())?)
                     .await
@@ -201,13 +258,24 @@ impl crate::outbox::Prepared for features::before_merge::Update {
                 database::queries::before_merge::remember(connection, *project_id, *head, *id)
                     .await?;
             },
+            Plan::Refresh { project_id, after } => {
+                if database::queries::before_merge::lock_enabled(connection, *project_id).await? {
+                    features::before_merge::refresh_locked(connection, *project_id, *after).await?;
+                }
+            },
             Plan::Page { project_id, snapshots, next } => {
                 if !database::queries::before_merge::lock_enabled(connection, *project_id).await? {
                     return Ok(());
                 }
-                features::before_merge::observe_locked(connection, *project_id, snapshots).await?;
-                if let Some(page) = next {
-                    features::before_merge::backfill(connection, *project_id, *page).await?;
+                for snapshot in snapshots {
+                    database::queries::before_merge::observe(connection, *project_id, snapshot)
+                        .await?;
+                }
+                if let Some(cursor) = next {
+                    features::before_merge::backfill(connection, *project_id, Some(cursor.clone()))
+                        .await?;
+                } else {
+                    features::before_merge::refresh_locked(connection, *project_id, None).await?;
                 }
             },
         }
