@@ -989,10 +989,19 @@ pub struct BatchTickSummary {
 pub(super) async fn transition_running_job_to_stopping(
     connection: &mut crate::WriteConnection<'_>,
     job_id: crate::types::JobId,
-    lease_id: crate::types::NonNegativeBigint,
-    next_expiry: time::OffsetDateTime,
-) -> Result<usize, crate::Error> {
+    lease_id: crate::types::LeaseId,
+    current_expiry: time::OffsetDateTime,
+    grace: time::Duration,
+) -> Result<bool, crate::Error> {
+    assert!(grace.is_positive(), "grace period must be positive");
     let now = connection.now();
+    let min_expiry = now
+        .get()
+        .checked_add(grace)
+        .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
+    let next_expiry = current_expiry.max(min_expiry);
+    assert!(next_expiry >= current_expiry);
+    assert!(next_expiry > now.get());
     diesel::update(
         crate::schema::jobs::table.filter(
             crate::schema::jobs::id
@@ -1007,7 +1016,7 @@ pub(super) async fn transition_running_job_to_stopping(
         crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
         crate::schema::jobs::updated_at.eq(now),
     ))
-    .execute_at_most(connection, 1)
+    .execute_at_most_one(connection)
     .await
 }
 
@@ -1042,18 +1051,25 @@ pub async fn tick_expired_batch_jobs(
     for job in expired {
         match job.state {
             crate::types::JobState::Running => {
-                let next_expiry = now
-                    .get()
-                    .checked_add(grace)
-                    .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
-                let updated = transition_running_job_to_stopping(
+                let lease_id =
+                    crate::types::LeaseId::try_from(*job.lease_id).unwrap_or_else(|_| {
+                        unreachable!("jobs_state guarantees running jobs have lease_id > 0")
+                    });
+                let Some(current_expiry) = job.lease_expires_at else {
+                    unreachable!("jobs_state guarantees running jobs have lease_expires_at");
+                };
+                assert!(current_expiry <= now.get());
+                if transition_running_job_to_stopping(
                     connection,
                     job.id,
-                    job.lease_id,
-                    next_expiry,
+                    lease_id,
+                    current_expiry,
+                    grace,
                 )
-                .await?;
-                moved_to_stopping = moved_to_stopping.saturating_add(updated);
+                .await?
+                {
+                    moved_to_stopping = moved_to_stopping.saturating_add(1);
+                }
             },
             crate::types::JobState::Stopping => {
                 let summary =
