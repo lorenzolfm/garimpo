@@ -8,7 +8,7 @@ pub const SWEEP_OVERLAP: time::Duration = time::Duration::hours(1);
 const LOOKUPS_PER_SWEEP_MAX: u16 = (DELIVERY_PAGES_MAX * DELIVERIES_PER_PAGE as u16)
     .div_ceil(database::queries::github_webhook_deliveries::RECORDED_LOOKUP_MAX);
 
-pub const SWEEP_TRANSACTIONS_MAX: u16 = LOOKUPS_PER_SWEEP_MAX + RECOVERIES_PER_SWEEP_MAX;
+pub const SWEEP_TRANSACTIONS_MAX: u16 = 1 + LOOKUPS_PER_SWEEP_MAX + RECOVERIES_PER_SWEEP_MAX;
 
 const _: () = assert!(DELIVERIES_PER_PAGE > 0 && DELIVERIES_PER_PAGE <= 100);
 const _: () = assert!(DELIVERY_PAGES_MAX > 0);
@@ -21,18 +21,24 @@ pub struct HookDelivery {
     pub guid: database::queries::github_webhook_deliveries::WebhookDeliveryId,
     pub event: database::queries::github_webhook_deliveries::WebhookEventName,
     pub action: Option<String>,
+    pub repository_id: Option<i64>,
     pub delivered_at: time::OffsetDateTime,
     pub status_code: Option<i64>,
 }
 
 impl HookDelivery {
     #[must_use]
-    pub fn may_be_missed(&self) -> bool {
+    pub fn may_be_missed(&self, checking: &std::collections::BTreeSet<i64>) -> bool {
         let answered = self.status_code.is_some_and(|code| (200..500).contains(&code));
         let (event, action) = (self.event.as_str(), self.action.as_deref());
         !answered
             && (project_config::github_event_may_start_ci(event, action)
-                || crate::machine_minutes::is_label_change(event, action))
+                || crate::machine_minutes::is_label_change(event, action)
+                || (event == "pull_request"
+                    && matches!(action, Some("edited" | "closed"))
+                    && self
+                        .repository_id
+                        .map_or(!checking.is_empty(), |id| checking.contains(&id))))
     }
 }
 
@@ -166,7 +172,13 @@ async fn sweep(
     trusted_senders: &crate::github::TrustedSenders,
     since: time::OffsetDateTime,
 ) -> Result<Swept, SweepError> {
-    let Scan { scanned, missed, end } = scan(github, since).await?;
+    let projects = pool
+        .read(async |connection| {
+            database::queries::before_merge::enabled_projects(connection).await
+        })
+        .await?;
+    let checking = projects.iter().filter_map(|p| p.github_repo_id.map(|id| *id)).collect();
+    let Scan { scanned, missed, end } = scan(github, since, &checking).await?;
     let mut missed = without_recorded(pool, missed).await?;
     missed.sort_by_key(|missed| std::cmp::Reverse(missed.delivery.delivered_at));
     let (taken, left) = missed.split_at(missed.len().min(usize::from(RECOVERIES_PER_SWEEP_MAX)));
@@ -206,6 +218,7 @@ fn count(length: usize) -> u32 {
 async fn scan(
     github: &dyn HookDeliveries,
     since: time::OffsetDateTime,
+    checking: &std::collections::BTreeSet<i64>,
 ) -> Result<Scan, SweepError> {
     let mut scanned: u32 = 0;
     let mut missed = std::collections::BTreeMap::new();
@@ -232,7 +245,7 @@ async fn scan(
                 continue;
             }
             scanned += 1;
-            if delivery.may_be_missed() {
+            if delivery.may_be_missed(checking) {
                 keep_earliest(&mut missed, delivery);
             }
         }

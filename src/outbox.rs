@@ -285,8 +285,7 @@ const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
 
-const WRITE_PERMITS: std::num::NonZeroU16 =
-    std::num::NonZeroU16::new(features::outbox::SLOTS_MAX).unwrap();
+pub const WRITE_PERMITS: std::num::NonZeroU16 = std::num::NonZeroU16::new(8).unwrap();
 
 pub struct Outbox {
     handlers: Vec<&'static Handler>,

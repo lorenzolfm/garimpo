@@ -14,6 +14,7 @@ const _: () = assert!(DISABLE_BATCH_MAX >= DECLARED_PROJECTS_MAX);
 const _: () = assert!(DECLARED_PROJECTS_MAX.checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY).is_some());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "each is an independent project setting")]
 pub struct Project {
     pub id: crate::types::ProjectId,
     pub slug: crate::types::ProjectSlug,
@@ -32,6 +33,7 @@ pub struct Project {
     pub enabled: bool,
     pub managed_in_git: bool,
     pub hold_bot_pull_requests: bool,
+    pub before_merge_check: bool,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -90,6 +92,7 @@ struct ProjectRow {
     enabled: bool,
     managed_in_git: Option<crate::types::Tautology>,
     hold_bot_pull_requests: Option<crate::types::Tautology>,
+    before_merge_check: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
     updated_at: time::OffsetDateTime,
 }
@@ -116,6 +119,7 @@ impl Project {
             enabled,
             managed_in_git,
             hold_bot_pull_requests,
+            before_merge_check,
             created_at,
             updated_at,
         } = row;
@@ -147,6 +151,7 @@ impl Project {
             enabled,
             managed_in_git: managed_in_git.is_some(),
             hold_bot_pull_requests: hold_bot_pull_requests.is_some(),
+            before_merge_check: before_merge_check.is_some(),
             created_at,
             updated_at,
         })
@@ -397,6 +402,7 @@ pub struct DeclaredProject {
     pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub cache_push_branches: crate::types::ci::CachePushBranches,
     pub hold_bot_pull_requests: bool,
+    pub before_merge_check: bool,
     pub raise_pull_requests: bool,
     pub reuse_pull_request_results: bool,
     pub enabled: bool,
@@ -705,6 +711,8 @@ pub async fn reconcile_git_projects(
                     crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                     crate::schema::projects::hold_bot_pull_requests
                         .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
+                    crate::schema::projects::before_merge_check
+                        .eq(entry.before_merge_check.then_some(crate::types::Tautology)),
                     crate::schema::projects::raise_pull_requests
                         .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
                     crate::schema::projects::ignore_pull_request_results
@@ -744,6 +752,8 @@ pub async fn reconcile_git_projects(
                         crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
                         crate::schema::projects::hold_bot_pull_requests
                             .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
+                        crate::schema::projects::before_merge_check
+                            .eq(entry.before_merge_check.then_some(crate::types::Tautology)),
                         crate::schema::projects::raise_pull_requests
                             .eq(entry.raise_pull_requests.then_some(crate::types::Tautology)),
                         crate::schema::projects::ignore_pull_request_results

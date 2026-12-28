@@ -151,6 +151,7 @@ struct MockGithubState {
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    open_pulls: tokio::sync::Mutex<Vec<serde_json::Value>>,
     pull_request_labels: tokio::sync::Mutex<std::collections::BTreeMap<u64, Vec<String>>>,
     hook: webhook_recovery::MockHook,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
@@ -181,6 +182,7 @@ impl MockGithubState {
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            open_pulls: tokio::sync::Mutex::new(Vec::new()),
             pull_request_labels: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             hook: webhook_recovery::MockHook::default(),
             verifier,
@@ -258,6 +260,25 @@ async fn mock_github_handler(
             )
                 .into_response(),
         };
+    }
+
+    if method == axum::http::Method::GET && path == "/repos/lorenzolfm/garimpo/pulls" {
+        assert_eq!(auth, "Bearer ghs_short_lived_clone_token_ci_read_only");
+        let query = uri.query().unwrap();
+        assert!(query.contains("state=open"));
+        let parameter = |key: &str| {
+            query
+                .split('&')
+                .find_map(|part| part.strip_prefix(key))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let size = parameter("per_page=");
+        let offset = (parameter("page=") - 1) * size;
+        let pulls = state.open_pulls.lock().await;
+        let page: Vec<_> = pulls.iter().skip(offset).take(size).cloned().collect();
+        return axum::Json(page).into_response();
     }
 
     if method == axum::http::Method::GET
