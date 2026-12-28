@@ -8,10 +8,14 @@
   import {
     createKeyboardShortcutRouter,
     filterQuickJumpSections,
+    formatQuickJumpResultCount,
+    getFocusableElements,
     hasExternalOpenDialog,
+    lockDocumentScroll,
     NAV_SECTIONS,
     PRIMARY_NAV_SECTIONS,
     resolveMenuTabFocusTarget,
+    resolveQuickJumpOptionIndex,
     SECONDARY_NAV_SECTIONS,
     trapFocusInContainer,
     type NavSection,
@@ -79,11 +83,15 @@
   const isQuickJumpOpen = $derived(isAuthenticated && overlay.kind === "quick-jump");
   const isShortcutHelpOpen = $derived(isAuthenticated && overlay.kind === "shortcut-help");
   const isDialogOpen = $derived(isQuickJumpOpen || isShortcutHelpOpen);
+  const isModalOverlayOpen = $derived(isDialogOpen || isMobileMenuOpen);
   const activeSecondarySection = $derived(
     SECONDARY_NAV_SECTIONS.find((section) => isSectionActive(section)),
   );
   const quickJumpQuery = $derived(overlay.kind === "quick-jump" ? overlay.query : "");
   const filteredSections = $derived(filterQuickJumpSections(sections, quickJumpQuery));
+  const quickJumpResultCount = $derived(
+    formatQuickJumpResultCount(filteredSections.length, quickJumpQuery),
+  );
   const clampedQuickJumpIndex = $derived(
     overlay.kind !== "quick-jump" || filteredSections.length === 0
       ? -1
@@ -108,8 +116,8 @@
     if (destroyed || !isMobileMenuOpen) {
       return;
     }
-    const firstLink = mobileNavElement?.querySelector<HTMLElement>("a[href]");
-    firstLink?.focus();
+    const firstFocusable = getFocusableElements<HTMLElement>(mobileNavElement)[0];
+    firstFocusable?.focus();
   }
 
   function closeMobileMenu(restoreFocus: boolean) {
@@ -117,8 +125,13 @@
       return;
     }
     overlay = { kind: "closed" };
-    if (restoreFocus && menuButton?.isConnected) {
-      menuButton.focus();
+    if (restoreFocus) {
+      const target = menuButton;
+      void tick().then(() => {
+        if (!destroyed && overlay.kind === "closed" && target?.isConnected) {
+          target.focus();
+        }
+      });
     }
   }
 
@@ -269,8 +282,12 @@
     }
     const target = overlay.previousFocus;
     overlay = { kind: "closed" };
-    if (restoreFocus && target?.isConnected) {
-      target.focus();
+    if (restoreFocus && target) {
+      void tick().then(() => {
+        if (!destroyed && overlay.kind === "closed" && target.isConnected) {
+          target.focus();
+        }
+      });
     }
   }
 
@@ -350,6 +367,13 @@
   afterNavigate(() => {
     overlay = { kind: "closed" };
     shortcutRouter.reset();
+  });
+
+  $effect(() => {
+    if (!isModalOverlayOpen) {
+      return;
+    }
+    return lockDocumentScroll(document);
   });
 
   $effect(() => {
@@ -450,19 +474,17 @@
     if (event.isComposing || overlay.kind !== "quick-jump") {
       return;
     }
-    if (event.key === "ArrowDown") {
+    const nextIndex = resolveQuickJumpOptionIndex(
+      clampedQuickJumpIndex,
+      filteredSections.length,
+      event.key,
+    );
+    if (nextIndex !== null) {
       event.preventDefault();
-      if (filteredSections.length > 0) {
-        overlay.selectedIndex = (clampedQuickJumpIndex + 1) % filteredSections.length;
-        void tick().then(scrollSelectedQuickJumpIntoView);
-      }
-    } else if (event.key === "ArrowUp") {
+      overlay.selectedIndex = nextIndex;
+      void tick().then(scrollSelectedQuickJumpIntoView);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      if (filteredSections.length > 0) {
-        overlay.selectedIndex =
-          (clampedQuickJumpIndex - 1 + filteredSections.length) % filteredSections.length;
-        void tick().then(scrollSelectedQuickJumpIntoView);
-      }
     } else if (event.key === "Enter") {
       const selected = filteredSections[clampedQuickJumpIndex];
       if (selected) {
@@ -560,6 +582,7 @@
 <div class="min-h-screen">
   <a
     href="#main-content"
+    inert={isModalOverlayOpen}
     class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
            focus:inline-flex focus:items-center focus:rounded-control focus:bg-fg-primary
            focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
@@ -571,6 +594,7 @@
 
   <header
     bind:this={headerElement}
+    inert={isDialogOpen}
     class="sticky top-0 z-30 border-b border-border-subtle bg-surface-header/80 backdrop-blur-md"
   >
     <div
@@ -835,9 +859,26 @@
           bind:this={mobileNavElement}
           id="mobile-primary-nav"
           aria-label="Mobile primary"
-          class="max-h-[calc(100dvh-4rem)] overflow-y-auto border-t border-border-subtle bg-surface
-                 px-4 py-3 sm:px-6 lg:hidden"
+          class="max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-t
+                 border-border-subtle bg-surface px-4 py-3 sm:px-6 lg:hidden"
         >
+          <div
+            class="mb-2.5 flex items-center justify-between gap-3 border-b border-border-subtle
+                   pb-2.5"
+          >
+            <span class="font-mono text-xs font-semibold tracking-wider text-fg-muted uppercase">
+              Navigation
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="Close navigation menu"
+              onclick={() => closeMobileMenu(true)}
+              class="min-h-11 px-3 text-fg-secondary hover:text-fg-primary sm:min-h-9"
+            >
+              Close
+            </Button>
+          </div>
           <div class="flex flex-col gap-1">
             {#each sections as section (section.href)}
               {@const active = isSectionActive(section)}
@@ -944,9 +985,19 @@
     {/if}
   </header>
 
+  {#if isMobileMenuOpen}
+    <div
+      aria-hidden="true"
+      data-mobile-nav-backdrop
+      class="fixed inset-0 z-20 bg-surface-overlay backdrop-blur-xs lg:hidden"
+      onclick={() => closeMobileMenu(false)}
+    ></div>
+  {/if}
+
   <main
     id="main-content"
     tabindex="-1"
+    inert={isModalOverlayOpen}
     class="mx-auto max-w-6xl scroll-mt-16 px-4 py-10 sm:px-6 lg:px-8 lg:py-12"
   >
     {@render children()}
@@ -970,19 +1021,30 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="quick-jump-title"
-        class="flex max-h-full w-full max-w-lg flex-col overflow-y-auto rounded-card border
-               border-border-default bg-surface p-4 shadow-2xl"
+        class="flex max-h-full w-full max-w-lg flex-col overflow-y-auto overscroll-contain
+               rounded-card border border-border-default bg-surface p-4 shadow-2xl"
       >
         <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-3">
           <h2 id="quick-jump-title" class="text-sm font-semibold text-fg-primary">Quick jump</h2>
-          <Button
-            variant="secondary"
-            size="sm"
-            aria-label="Close quick jump"
-            onclick={() => closeDialog(true)}
-          >
-            Esc
-          </Button>
+          <div class="flex items-center gap-3">
+            <span
+              id="quick-jump-status"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              class="font-mono text-xs text-fg-muted"
+            >
+              {quickJumpResultCount}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="Close quick jump"
+              onclick={() => closeDialog(true)}
+            >
+              Esc
+            </Button>
+          </div>
         </div>
 
         <div class="mt-3">
@@ -1018,6 +1080,7 @@
                   <a
                     id={`quick-jump-option-${section.chordKey}`}
                     role="option"
+                    tabindex="-1"
                     aria-selected={selected}
                     href={section.href}
                     data-selected={selected ? "true" : undefined}
@@ -1052,6 +1115,18 @@
             </ul>
           {/if}
         </div>
+
+        <div
+          aria-hidden="true"
+          class="-mx-4 -mb-4 mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t
+                 border-border-subtle bg-surface-subtle px-4 py-2.5 font-mono text-[11px]
+                 text-fg-muted"
+        >
+          <span>↑↓ Move</span>
+          <span>Home/End Jump</span>
+          <span>Enter Open</span>
+          <span>Tab Close</span>
+        </div>
       </div>
     </div>
   {:else if isShortcutHelpOpen}
@@ -1072,8 +1147,8 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="shortcut-help-title"
-        class="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-card border
-               border-border-default bg-surface p-5 shadow-2xl"
+        class="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto overscroll-contain
+               rounded-card border border-border-default bg-surface p-5 shadow-2xl"
       >
         <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-3">
           <h2 id="shortcut-help-title" class="text-base font-semibold text-fg-primary">

@@ -285,6 +285,84 @@ export function filterQuickJumpSections(
   });
 }
 
+export function resolveQuickJumpOptionIndex(
+  currentIndex: number,
+  count: number,
+  key: string,
+): number | null {
+  assertInvariant(
+    Number.isInteger(count) && count >= 0,
+    `count must be a non-negative integer, got ${count}`,
+  );
+  if (count === 0) {
+    return null;
+  }
+  const clamped = Math.max(0, Math.min(currentIndex, count - 1));
+  if (key === "ArrowDown") {
+    return (clamped + 1) % count;
+  }
+  if (key === "ArrowUp") {
+    return (clamped - 1 + count) % count;
+  }
+  if (key === "Home") {
+    return 0;
+  }
+  if (key === "End") {
+    return count - 1;
+  }
+  return null;
+}
+
+export function formatQuickJumpResultCount(count: number, query: string): string {
+  assertInvariant(
+    Number.isInteger(count) && count >= 0,
+    `count must be a non-negative integer, got ${count}`,
+  );
+  assertInvariant(typeof query === "string", "query must be a string");
+  if (query.trim().length > 0) {
+    return `${count} matching`;
+  }
+  return count === 1 ? "1 section" : `${count} sections`;
+}
+
+export interface ScrollLockElementLike {
+  style: { overflow: string };
+}
+
+export interface ScrollLockDocumentLike {
+  documentElement?: ScrollLockElementLike | null;
+  body?: ScrollLockElementLike | null;
+}
+
+export function lockDocumentScroll(doc: ScrollLockDocumentLike | null | undefined): () => void {
+  if (!doc) {
+    return () => {};
+  }
+  const html = doc.documentElement ?? null;
+  const body = doc.body ?? null;
+  const prevHtmlOverflow = html ? html.style.overflow : "";
+  const prevBodyOverflow = body ? body.style.overflow : "";
+  if (html) {
+    html.style.overflow = "hidden";
+  }
+  if (body) {
+    body.style.overflow = "hidden";
+  }
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    if (html) {
+      html.style.overflow = prevHtmlOverflow;
+    }
+    if (body) {
+      body.style.overflow = prevBodyOverflow;
+    }
+  };
+}
+
 export interface KeyboardShortcutRouterOptions<TimerId = ReturnType<typeof setTimeout>> {
   isEnabled: () => boolean;
   hasOpenDialog: () => boolean;
