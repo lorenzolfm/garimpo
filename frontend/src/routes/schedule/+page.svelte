@@ -814,8 +814,8 @@
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-status-info-border bg-status-info-bg p-3.5 transition-colors
-                   hover:border-status-info-dot/70"
+                   border-status-info-dot bg-status-info-bg p-3.5 transition-colors
+                   hover:border-status-info-text"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span
@@ -868,8 +868,8 @@
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-status-warning-border bg-status-warning-bg p-3.5 transition-colors
-                   hover:border-status-warning-dot/70"
+                   border-status-warning-dot bg-status-warning-bg p-3.5 transition-colors
+                   hover:border-status-warning-text"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono text-xs font-semibold text-status-warning-text">

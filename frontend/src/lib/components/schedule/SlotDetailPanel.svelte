@@ -411,7 +411,7 @@
           size="sm"
           disabled={pendingAction !== null}
           onclick={() => void openCancelConfirmation()}
-          class="min-h-10 bg-surface-elevated hover:border-status-error-border
+          class="min-h-10 bg-surface-elevated hover:border-status-error-dot
                  hover:text-status-error-text"
         >
           {cancelLabel}
