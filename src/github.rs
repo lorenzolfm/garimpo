@@ -1106,7 +1106,6 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                         project,
                         targets,
                     } => {
-                        assert_ne!(targets.len(), 0);
                         tracing::info!(
                             project_id = *project.id,
                             slug = &*project.slug,

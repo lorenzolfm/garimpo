@@ -1,40 +1,21 @@
-use base64::Engine as _;
-
 pub const LIST_LIMIT_DEFAULT: u16 = 100;
 pub const LIST_LIMIT_MAX: u16 = 500;
 pub const PAIRING_TOKEN_TTL_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
 
-#[derive(Debug)]
-pub enum Error {
-    Database(database::Error),
-    Random(getrandom::Error),
-}
+const _: () = assert!(
+    crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES <= database::types::ci::CI_TOKEN_TEXT_BYTES_MAX
+);
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Random(error) => write!(formatter, "failed to generate random token: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<database::Error> for Error {
-    fn from(error: database::Error) -> Self {
-        Self::Database(error)
-    }
-}
+pub type Error = crate::mcp_tokens::Error;
 
 fn generate_token()
 -> Result<(zeroize::Zeroizing<String>, database::types::ci::CiTokenDigest), Error> {
-    let mut raw = zeroize::Zeroizing::new([0_u8; database::types::ci::CI_TOKEN_BYTES]);
-    getrandom::fill(&mut *raw).map_err(Error::Random)?;
-    let encoded =
-        zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*raw));
-    let digest = database::types::ci::CiTokenDigest::from_token_bytes(encoded.as_bytes());
-    Ok((encoded, digest))
+    let token = crate::mcp_tokens::generate_random_token(None)?;
+    assert!(!token.is_empty());
+    assert_eq!(token.len(), crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES);
+    assert!(token.len() <= database::types::ci::CI_TOKEN_TEXT_BYTES_MAX);
+    let digest = database::types::ci::CiTokenDigest::from_token_bytes(token.as_bytes());
+    Ok((token, digest))
 }
 
 #[must_use]

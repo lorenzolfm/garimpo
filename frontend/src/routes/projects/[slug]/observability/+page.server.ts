@@ -12,6 +12,7 @@ import {
   type ProbeFeedView,
 } from "$lib/observability";
 import {
+  PROJECT_OBSERVABILITY_DEPENDENCY,
   parseCheckName,
   parseWindowDays,
   resolveServerSelectedCheck,
@@ -111,7 +112,7 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
   if (!isValidProjectSlug(slug)) {
     error(404, "No such project.");
   }
-  depends("garimpo:project-observability");
+  depends(PROJECT_OBSERVABILITY_DEPENDENCY);
   const { project } = await parent();
   const windowDays: WindowDays = parseWindowDays(url.searchParams.get("days"));
   const requestedCheck = parseCheckName(url.searchParams.get("check"));

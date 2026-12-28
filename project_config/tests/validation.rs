@@ -197,17 +197,33 @@ fn rejects_config_exceeding_byte_limit_and_accepts_exact_limit() {
 }
 
 #[test]
-fn rejects_empty_target_list_and_too_many_targets() {
-    let empty_input = r#"
+fn accepts_schedules_without_targets_and_rejects_a_config_with_neither() {
+    let neither = r#"
 [project]
-slug = "empty"
-repo_url = "https://github.com/lorenzolfm/empty"
+slug = "nightly"
+repo_url = "https://github.com/lorenzolfm/nightly"
 default_branch = "main"
 "#;
+    let error = project_config::parse(neither).unwrap_err();
+    assert_eq!(error.as_ref(), [project_config::ValidationError::NoTargetsOrSchedules]);
+    assert!(error.to_string().contains("triggers.schedules"), "{error}");
 
-    let error = project_config::parse(empty_input).unwrap_err();
-    assert_eq!(error.as_ref(), [project_config::ValidationError::NoTargets]);
+    let scheduled = format!("{neither}\n[[triggers.schedules]]\ncron = \"0 1 * * *\"\n");
+    let config = project_config::parse(&scheduled).unwrap();
+    assert_eq!(config.fuzz_targets(), []);
+    assert_eq!(config.mutation_targets(), []);
+    assert_eq!(config.triggers().schedules().len(), 1);
 
+    let bad_schedule = scheduled.replace("0 1 * * *", "* * * * *");
+    let error = project_config::parse(&bad_schedule).unwrap_err();
+    assert!(
+        !error.as_ref().contains(&project_config::ValidationError::NoTargetsOrSchedules),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_too_many_targets() {
     let mut parts = vec![String::from(
         "[project]\nslug = \"many\"\nrepo_url = \"https://github.com/org/many\"\n\
          default_branch = \"main\"\n",

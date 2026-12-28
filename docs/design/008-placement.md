@@ -704,14 +704,25 @@ The worker reads these signals every 5 seconds:
 | `ioStallPercent` | 20 | 40 | 16 | `full avg10` of `/proc/pressure/io` (Linux) |
 | `loadPercent` | 150 | 250 | 120 | Load of 1 minute as a percent of the cores (macOS) |
 
-1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. It takes jobs
-   again once every signal has stayed clear for 1 minute.
+1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. Each signal has a
+   hold of its own, which ends when that signal is clear: for the disk at the first check, for the
+   others after 1 minute, because they go up and down. A signal that only comes near its limit
+   prolongs no other hold. The worker takes jobs again when no hold is left.
 2. **Shed:** after two checks in a row at the second limit, it gives back the job that is cheapest to
    redo, then looks again after 20 seconds. Builds go first, then batch jobs, downloads and
    evaluations, and among builds the one that started last goes first, because it loses the least work.
 3. **Stop everything:** only for the owner's hard vetoes, which are the availability gate's checks (a
    game, a recording, a backup, `systemd-inhibit`, the GPU, battery power) and a pause. The gate is
    checked every 5 seconds, 15 with the GPU check and on macOS.
+
+The gate's reason shows the worst hold with its value at the last check, for example
+`disk 79% full, limit 80%, jobs again below 78% (/nix/store)`. The path is the fuller of the two disks
+that the worker measures, `/nix/store` and its state directory. The heartbeat measures the same two in
+the same way, as `nix_store_disk_free_mib` and `disk_free_mib`. It also reports `/` as
+`root_disk_free_mib`, which starts no hold. On Linux the percentage is the one of `df`. On macOS it
+counts the whole APFS container, because its volumes share the free space. The worker's log has a line
+when a hold opens and one when it ends, with the value that opened it (`opened_with`) and the value now
+(`now`). A hold whose signal can't be read any more ends after 1 minute, and that line has no `now`.
 
 With budgets, the gate no longer checks the disk or the owner's idle time by default. Each check is
 still there for a host that sets it, and then stops everything as before.

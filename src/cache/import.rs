@@ -168,23 +168,22 @@ fn query_local_closure(paths: &[String]) -> Result<Vec<LocalPathInfo>, String> {
 fn dump_and_compress_nar(
     store: &crate::cache::store::LocalNarStore,
     info: &LocalPathInfo,
-) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint), String> {
+) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint, std::fs::File), String>
+{
     let (temp_path, temp_file) = store
         .allocate_temp_file()
         .map_err(|error| format!("{}: creating temporary NAR file: {error}", info.store_path))?;
-    let outcome = dump_and_compress_into_file(&temp_path, temp_file, store, info);
-    if outcome.is_err() {
-        drop(std::fs::remove_file(&temp_path));
-    }
-    outcome
+    let temp = crate::cache::store::TempFileGuard::new(temp_path);
+    dump_and_compress_into_file(temp, temp_file, store, info)
 }
 
 fn dump_and_compress_into_file(
-    temp_path: &std::path::Path,
+    temp: crate::cache::store::TempFileGuard,
     temp_file: std::fs::File,
     store: &crate::cache::store::LocalNarStore,
     info: &LocalPathInfo,
-) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint), String> {
+) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint, std::fs::File), String>
+{
     let mut child = std::process::Command::new("nix")
         .args([
             "--extra-experimental-features",
@@ -295,13 +294,15 @@ fn dump_and_compress_into_file(
     let file_size = database::types::PositiveBigint::try_from(file_size_signed)
         .map_err(|_| format!("{}: compressed NAR is empty", info.store_path))?;
 
-    match store
-        .place_compressed_nar_from_temp(temp_path, &info.nar_sha256)
-        .map_err(|error| format!("{}: storing compressed NAR: {error}", info.store_path))?
-    {
-        crate::cache::store::PlacedNar::PlacedNew => Ok((file_sha256, file_size)),
+    let verified = crate::cache::store::VerifiedTempNar::lock(temp, file)
+        .map_err(|error| format!("{}: locking compressed NAR: {error}", info.store_path))?;
+    let (placed, guard) = store
+        .place_locked_nar_from_temp(verified, &info.nar_sha256)
+        .map_err(|error| format!("{}: storing compressed NAR: {error}", info.store_path))?;
+    match placed {
+        crate::cache::store::PlacedNar::PlacedNew => Ok((file_sha256, file_size, guard)),
         crate::cache::store::PlacedNar::AlreadyExisted { file_sha256, file_size } => {
-            Ok((file_sha256, file_size))
+            Ok((file_sha256, file_size, guard))
         },
     }
 }
@@ -323,10 +324,6 @@ pub async fn import_closure(
         ),
         None => None,
     };
-    let guard = store
-        .lock(crate::cache::store::LockMode::Shared)
-        .await
-        .map_err(|error| error.to_string())?;
     let cache = database::within(database::Budget::of(1), async {
         match key {
             Some(key) if key.name() == cache_name => key.ensure_cache(pool, cipher).await,
@@ -357,32 +354,41 @@ pub async fn import_closure(
             continue;
         }
 
-        let existing = database::within(
-            database::Budget::of(1),
-            features::nix_cache::find_existing_nar(pool, &info.nar_sha256),
-        )
-        .await
-        .map_err(|error| format!("{}: checking existing NAR: {error}", info.store_path))?;
-        let (file_sha256, file_size) = match existing {
-            features::nix_cache::ExistingNarOutcome::Found(nar)
-                if store.nar_exists(&info.nar_sha256).map_err(|error| {
-                    format!("{}: checking NAR file: {error}", info.store_path)
-                })? =>
+        let store_clone = store.clone();
+        let nar_sha256 = info.nar_sha256;
+        let existing_guard =
+            tokio::task::spawn_blocking(move || store_clone.lock_existing_nar(&nar_sha256))
+                .await
+                .map_err(|error| format!("{}: NAR lock task failed: {error}", info.store_path))?
+                .map_err(|error| format!("{}: locking NAR file: {error}", info.store_path))?;
+        let existing = match existing_guard {
+            Some(guard) => match database::within(
+                database::Budget::of(1),
+                features::nix_cache::find_existing_nar(pool, &info.nar_sha256),
+            )
+            .await
+            .map_err(|error| format!("{}: checking existing NAR: {error}", info.store_path))?
             {
-                (nar.file_sha256, nar.file_size)
+                features::nix_cache::ExistingNarOutcome::Found(nar) => {
+                    Some((nar.file_sha256, nar.file_size, guard))
+                },
+                features::nix_cache::ExistingNarOutcome::Missing => {
+                    drop(guard);
+                    None
+                },
             },
-            features::nix_cache::ExistingNarOutcome::Found(_)
-            | features::nix_cache::ExistingNarOutcome::Missing => {
-                let store_clone = store.clone();
-                let info_clone = info.clone();
-                tokio::task::spawn_blocking(move || {
-                    dump_and_compress_nar(&store_clone, &info_clone)
-                })
+            None => None,
+        };
+        let (file_sha256, file_size, nar_guard) = if let Some(found) = existing {
+            found
+        } else {
+            let store_clone = store.clone();
+            let info_clone = info.clone();
+            tokio::task::spawn_blocking(move || dump_and_compress_nar(&store_clone, &info_clone))
                 .await
                 .map_err(|error| {
                     format!("{}: NAR compression task failed: {error}", info.store_path)
                 })??
-            },
         };
 
         let input = database::queries::nix_cache::RecordNarinfoInput {
@@ -398,13 +404,14 @@ pub async fn import_closure(
             signatures: info.signatures,
             ca: info.ca,
         };
-        match database::within(
+        let outcome = database::within(
             database::Budget::of(1),
             features::nix_cache::record_narinfo(pool, input),
         )
         .await
-        .map_err(|error| format!("{}: recording narinfo: {error}", info.store_path))?
-        {
+        .map_err(|error| format!("{}: recording narinfo: {error}", info.store_path))?;
+        drop(nar_guard);
+        match outcome {
             features::nix_cache::RecordNarinfoOutcome::Inserted => imported += 1,
             features::nix_cache::RecordNarinfoOutcome::AlreadyPresent => skipped += 1,
             features::nix_cache::RecordNarinfoOutcome::NarMetadataMismatch => {
@@ -416,7 +423,6 @@ pub async fn import_closure(
         }
     }
 
-    drop(guard);
     Ok(ImportSummary { cache_name: cache.name, public_key, imported, skipped })
 }
 

@@ -6112,14 +6112,8 @@ async fn succeed_leased_job(
     completed.into_inner().run.unwrap().state()
 }
 
-async fn report_steps(
-    worker: &mut WorkerClient,
-    bearer: &str,
-    head_tree: &str,
-    steps: &[(&str, &[&str], u8)],
-) -> Vec<crate::proto::Job> {
-    let eval = start_leased_job(worker, bearer).await;
-    let jobs = steps
+fn step_inputs(steps: &[(&str, &[&str], u8)]) -> Vec<crate::proto::NewJobInput> {
+    steps
         .iter()
         .map(|&(name, needs, key)| crate::proto::NewJobInput {
             name: name.to_owned(),
@@ -6135,16 +6129,51 @@ async fn report_steps(
             max_attempts: Some(1),
             reuse_key: Some(vec![key; 32]),
         })
-        .collect();
+        .collect()
+}
+
+async fn report_steps(
+    worker: &mut WorkerClient,
+    bearer: &str,
+    head_tree: &str,
+    steps: &[(&str, &[&str], u8)],
+) -> Vec<crate::proto::Job> {
+    let eval = start_leased_job(worker, bearer).await;
     let request = crate::proto::ReportEvalJobsRequest {
         eval_job_id: eval.job.as_ref().unwrap().id,
         lease_id: eval.lease_id,
-        jobs,
+        jobs: step_inputs(steps),
         head_tree: Some(head_tree.to_owned()),
     };
     let reported = worker.report_eval_jobs(bearer_request(request, bearer)).await.unwrap();
     succeed_leased_job(worker, bearer, &eval).await;
     reported.into_inner().jobs
+}
+
+#[tokio::test]
+async fn a_repeated_evaluation_that_drops_a_dependency_is_refused_by_name() {
+    let harness = WalkingHarness::start(false).await;
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+    accepted_run_id(&push_commit(&harness, "main", &"c".repeat(40)).await);
+    let eval = start_leased_job(&mut worker, &bearer).await;
+    let mut report = crate::proto::ReportEvalJobsRequest {
+        eval_job_id: eval.job.as_ref().unwrap().id,
+        lease_id: eval.lease_id,
+        jobs: step_inputs(&[("test", &[], 1), ("release", &["test"], 2)]),
+        head_tree: None,
+    };
+    for _ in 0..2 {
+        let reported = worker.report_eval_jobs(bearer_request(report.clone(), &bearer)).await;
+        assert_eq!(reported.unwrap().into_inner().jobs.len(), 2);
+    }
+    report.jobs[1].depends_on.clear();
+    let refused = worker.report_eval_jobs(bearer_request(report, &bearer)).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        refused.message(),
+        "reported jobs differ from those that the run already has: `release` no longer depends on \
+         `test`"
+    );
 }
 
 #[tokio::test]
@@ -8350,6 +8379,114 @@ visibility = \"private\"
     .await
     .unwrap();
     assert_eq!(enqueued_again, 0);
+}
+
+#[tokio::test]
+async fn boot_syncs_schedule_only_configs_that_an_older_server_refused() {
+    const SLUGS: [&str; 2] = ["never-synced", "once-synced"];
+    let harness = WalkingHarness::start(false).await;
+    let pool = harness.public_db.pool();
+    let raw_projects = format!(
+        "\
+[defaults]
+installation_id = {INSTALLATION_ID}
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"never-synced\"
+repo = \"lorenzolfm/never-synced\"
+github_repo_id = 515161
+
+[[projects]]
+slug = \"once-synced\"
+repo = \"lorenzolfm/once-synced\"
+github_repo_id = 515162
+"
+    );
+    let declared = features::ci_projects::parse_projects_toml(&raw_projects).unwrap();
+    let reconciled = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_declared_projects(&pool, declared),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reconciled, features::ci_projects::ReconcileDeclaredOutcome::Reconciled(_)));
+    let with_target = sample_project_garimpo_toml("once-synced", &["frame"]);
+    let synced = database::within(
+        database::Budget::of(1),
+        features::projects::sync_config(&pool, "once-synced".parse().unwrap(), &with_target),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(synced, features::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+    let mut ids = Vec::new();
+    for slug in SLUGS {
+        let scheduled = format!(
+            "{}[[triggers.schedules]]\nname = \"nightly\"\ncron = \"0 1 * * *\"\n",
+            sample_project_garimpo_toml(slug, &[]),
+        );
+        harness.mock_state.files.lock().await.insert(
+            (format!("lorenzolfm/{slug}"), "garimpo.toml".to_owned(), "main".to_owned()),
+            scheduled,
+        );
+        let refused = database::within(
+            database::Budget::of(1),
+            pool.write(async |connection| {
+                let slug = slug.parse().unwrap();
+                let project =
+                    database::queries::projects::get_by_slug(connection, &slug).await?.unwrap();
+                database::queries::projects::record_config_sync_error(
+                    connection,
+                    project.id,
+                    "config must declare at least one fuzz_targets or mutation_targets entry",
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+        ids.push(refused.id);
+    }
+
+    let enqueue = || {
+        database::within(
+            database::Budget::of(1),
+            features::projects::enqueue_unsynced_config_syncs(&pool),
+        )
+    };
+    assert_eq!(enqueue().await.unwrap(), 2);
+
+    let mut target_counts = Vec::new();
+    for id in ids {
+        wait_until_handled::<features::github::SyncProjectConfig>(
+            &pool,
+            "project_id",
+            &id.to_string(),
+        )
+        .await;
+        let (project, targets, schedules) = database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                let project =
+                    database::queries::projects::get_by_id(connection, id).await?.unwrap();
+                let targets =
+                    database::queries::projects::list_targets_for_project(connection, id).await?;
+                let schedules =
+                    database::queries::ci_schedules::list_for_project(connection, id).await?;
+                Ok((project, targets, schedules))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(project.config_sync_error, None, "{}", &*project.slug);
+        assert_eq!(schedules.len(), 1, "{}", &*project.slug);
+        assert_eq!(schedules[0].name.as_deref(), Some("nightly"));
+        assert!(targets.iter().all(|target| !target.enabled), "{targets:?}");
+        target_counts.push(targets.len());
+    }
+    assert_eq!(target_counts, [0, 1]);
+    assert_eq!(enqueue().await.unwrap(), 0);
 }
 
 async fn mcp_router(harness: &WalkingHarness) -> axum::Router {
