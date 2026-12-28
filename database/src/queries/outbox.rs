@@ -674,9 +674,10 @@ pub async fn send_many(
     policy: Policy,
     concurrency: Concurrency,
 ) -> Result<Vec<MessageId>, crate::Error> {
-    if payloads.is_empty() {
-        return Ok(Vec::new());
-    }
+    let (first, rest) = match payloads {
+        [] => return Ok(Vec::new()),
+        [first, rest @ ..] => (first, rest),
+    };
     assert!(
         payloads.len() <= usize::from(SEND_BATCH_MAX),
         "send_many exceeded SEND_BATCH_MAX: {}",
@@ -698,36 +699,44 @@ pub async fn send_many(
     };
     let (tries_max, pause_first, pause_max) = policy.columns();
     let stored_kind = kind.stored();
-    let rows: Vec<_> = payloads
-        .iter()
-        .map(|payload| {
-            (
-                crate::schema::outbox::address.eq(address),
-                crate::schema::outbox::payload.eq(payload),
-                crate::schema::outbox::created_at.eq(now),
-                crate::schema::outbox::attempts.eq(none_yet),
-                crate::schema::outbox::available_at.eq(now),
-                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
-                crate::schema::outbox::last_error.eq(None::<OutboxError>),
-                crate::schema::outbox::dead_at.eq(None::<crate::TransactionAt>),
-                crate::schema::outbox::expires_at.eq(expires_at),
-                crate::schema::outbox::expired_at.eq(None::<crate::TransactionAt>),
-                crate::schema::outbox::tries_max.eq(tries_max),
-                crate::schema::outbox::pause_first_ms.eq(pause_first),
-                crate::schema::outbox::pause_max_ms.eq(pause_max),
-                crate::schema::outbox::revivals.eq(never_revived),
-                crate::schema::outbox::kind.eq(stored_kind),
-                crate::schema::outbox::concurrency.eq(concurrency),
-            )
-        })
-        .collect();
-    let count =
-        u16::try_from(rows.len()).unwrap_or_else(|_| unreachable!("checked <= SEND_BATCH_MAX"));
-    let ids: Vec<MessageId> = diesel::insert_into(crate::schema::outbox::table)
-        .values(rows)
-        .returning(crate::schema::outbox::id)
-        .get_exact(connection, count)
-        .await?;
+    let row = |payload| {
+        (
+            crate::schema::outbox::address.eq(address),
+            crate::schema::outbox::payload.eq(payload),
+            crate::schema::outbox::created_at.eq(now),
+            crate::schema::outbox::attempts.eq(none_yet),
+            crate::schema::outbox::available_at.eq(now),
+            crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+            crate::schema::outbox::last_error.eq(None::<OutboxError>),
+            crate::schema::outbox::dead_at.eq(None::<crate::TransactionAt>),
+            crate::schema::outbox::expires_at.eq(expires_at),
+            crate::schema::outbox::expired_at.eq(None::<crate::TransactionAt>),
+            crate::schema::outbox::tries_max.eq(tries_max),
+            crate::schema::outbox::pause_first_ms.eq(pause_first),
+            crate::schema::outbox::pause_max_ms.eq(pause_max),
+            crate::schema::outbox::revivals.eq(never_revived),
+            crate::schema::outbox::kind.eq(stored_kind),
+            crate::schema::outbox::concurrency.eq(concurrency),
+        )
+    };
+    let ids: Vec<MessageId> = if rest.is_empty() {
+        let id: MessageId = diesel::insert_into(crate::schema::outbox::table)
+            .values(row(first))
+            .returning(crate::schema::outbox::id)
+            .get_one(connection)
+            .await?;
+        vec![id]
+    } else {
+        let rows: Vec<_> = payloads.iter().map(row).collect();
+        let count =
+            u16::try_from(rows.len()).unwrap_or_else(|_| unreachable!("checked <= SEND_BATCH_MAX"));
+        diesel::insert_into(crate::schema::outbox::table)
+            .values(rows)
+            .returning(crate::schema::outbox::id)
+            .get_exact(connection, count)
+            .await?
+    };
+    assert_eq!(ids.len(), payloads.len());
     crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
     Ok(ids)
 }
