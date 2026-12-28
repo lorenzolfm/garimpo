@@ -1118,7 +1118,7 @@ async fn schedule_create_slot_booking_conflict_cancellation_and_audit_attributio
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let writer_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 24);
 
     let project = upsert_test_project(&pool, "garimpo", 301, true).await;
     let disabled = upsert_test_project(&pool, "archived", 302, false).await;

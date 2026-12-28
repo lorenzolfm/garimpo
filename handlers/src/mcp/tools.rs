@@ -1482,8 +1482,8 @@ pub(crate) struct CancelSlotOutput {
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct SetScheduleEnabledOutput {
     pub(crate) schedule: McpScheduleOutput,
-    pub(crate) removed_future_slots_count: usize,
-    pub(crate) materialized_slots_count: usize,
+    pub(crate) removed_future_slots_count: u16,
+    pub(crate) materialized_slots_count: u16,
     pub(crate) actor: String,
 }
 
@@ -3306,12 +3306,17 @@ async fn execute_write(
             let output = CancelSlotOutput { slot: map_slot_view(&slot), actor };
             Ok(encode_output(output))
         },
-        Ok(features::mcp::WriteOutcome::ScheduleToggled {
-            schedule,
-            removed_future_slots_count,
-            materialized_slots_count,
-            actor,
-        }) => {
+        Ok(features::mcp::WriteOutcome::ScheduleToggled { schedule, slots, actor }) => {
+            let (removed_future_slots_count, materialized_slots_count) = match slots {
+                features::schedules::ScheduleToggleSlots::Enabled { materialized_count } => {
+                    assert!(schedule.schedule.enabled);
+                    (0, materialized_count)
+                },
+                features::schedules::ScheduleToggleSlots::Disabled { removed_future_count } => {
+                    assert!(!schedule.schedule.enabled);
+                    (removed_future_count, 0)
+                },
+            };
             let output = SetScheduleEnabledOutput {
                 schedule: map_schedule_row(
                     &schedule.schedule,

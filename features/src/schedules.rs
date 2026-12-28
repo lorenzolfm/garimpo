@@ -192,13 +192,16 @@ pub enum SetScheduleEnabledOutcome {
 }
 
 #[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleToggleSlots {
+    Enabled { materialized_count: u16 },
+    Disabled { removed_future_count: u16 },
+}
+
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SetScheduleEnabledTxOutcome {
-    Updated {
-        schedule: Box<ScheduleView>,
-        removed_future_slots_count: usize,
-        materialized_slots_count: usize,
-    },
+    Updated { schedule: Box<ScheduleView>, slots: ScheduleToggleSlots },
     NotFound,
     ProjectDisabled,
     TargetExceedsBatchLane(String),
@@ -1017,22 +1020,22 @@ pub(crate) async fn set_schedule_enabled_in_tx(
     else {
         unreachable!("schedules.project_id references an existing project");
     };
-    if enabled && !project.enabled {
-        return Ok(SetScheduleEnabledTxOutcome::ProjectDisabled);
-    }
-    if enabled
-        && let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
+
+    let (updated, slots) = if enabled {
+        if !project.enabled {
+            return Ok(SetScheduleEnabledTxOutcome::ProjectDisabled);
+        }
+        if let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
             connection,
             project.id,
             existing.kind,
             &existing.capacity_unit,
         )
         .await?
-    {
-        return Ok(SetScheduleEnabledTxOutcome::TargetExceedsBatchLane(reason));
-    }
+        {
+            return Ok(SetScheduleEnabledTxOutcome::TargetExceedsBatchLane(reason));
+        }
 
-    let planned = if enabled {
         let today = database::queries::schedules::local_date_in_time_zone(
             connection,
             now,
@@ -1063,13 +1066,35 @@ pub(crate) async fn set_schedule_enabled_in_tx(
         {
             return Ok(SetScheduleEnabledTxOutcome::Conflict(conflict));
         }
-        planned
-    } else {
-        Vec::new()
-    };
+        assert!(planned.len() <= database::queries::schedules::MATERIALIZE_DATES_MAX);
+        let materialized_count = u16::try_from(planned.len())
+            .unwrap_or_else(|_| unreachable!("bounded by MATERIALIZE_DATES_MAX"));
 
-    let removed_future_slots_count = if enabled {
-        0
+        let updated =
+            database::queries::schedules::set_schedule_enabled(connection, existing.id, true)
+                .await?;
+        assert_eq!(updated.id, existing.id);
+        assert!(updated.enabled);
+        for occurrence in planned {
+            drop(
+                database::queries::schedules::insert_slot(
+                    connection,
+                    &database::queries::schedules::NewSlot {
+                        origin: database::queries::schedules::SlotOrigin::Schedule {
+                            schedule_id: updated.id,
+                            schedule_date: occurrence.schedule_date,
+                        },
+                        project_id: project.id,
+                        kind: updated.kind,
+                        capacity_unit: updated.capacity_unit.clone(),
+                        starts_at: occurrence.starts_at,
+                        ends_at: occurrence.ends_at,
+                    },
+                )
+                .await?,
+            );
+        }
+        (updated, ScheduleToggleSlots::Enabled { materialized_count })
     } else {
         let deleted = database::queries::schedules::delete_untouched_future_schedule_slots(
             connection,
@@ -1077,44 +1102,27 @@ pub(crate) async fn set_schedule_enabled_in_tx(
             now,
         )
         .await?;
+        assert!(deleted <= usize::from(database::queries::schedules::DELETE_SCHEDULE_SLOTS_MAX));
+        let removed_future_count = u16::try_from(deleted)
+            .unwrap_or_else(|_| unreachable!("bounded by DELETE_SCHEDULE_SLOTS_MAX"));
         tracing::debug!(
             schedule_id = *existing.id,
             deleted,
             "removed untouched future schedule slots while disabling schedule",
         );
-        deleted
+        let updated =
+            database::queries::schedules::set_schedule_enabled(connection, existing.id, false)
+                .await?;
+        assert_eq!(updated.id, existing.id);
+        assert!(!updated.enabled);
+        (updated, ScheduleToggleSlots::Disabled { removed_future_count })
     };
-    let updated =
-        database::queries::schedules::set_schedule_enabled(connection, existing.id, enabled)
-            .await?;
-    let materialized_slots_count = planned.len();
-    for occurrence in planned {
-        drop(
-            database::queries::schedules::insert_slot(
-                connection,
-                &database::queries::schedules::NewSlot {
-                    origin: database::queries::schedules::SlotOrigin::Schedule {
-                        schedule_id: updated.id,
-                        schedule_date: occurrence.schedule_date,
-                    },
-                    project_id: project.id,
-                    kind: updated.kind,
-                    capacity_unit: updated.capacity_unit.clone(),
-                    starts_at: occurrence.starts_at,
-                    ends_at: occurrence.ends_at,
-                },
-            )
-            .await?,
-        );
-    }
+
     let mut schedule_views = enrich_schedule_views(connection, vec![updated]).await?;
     let view =
         schedule_views.pop().unwrap_or_else(|| unreachable!("one schedule row produces one view"));
-    Ok(SetScheduleEnabledTxOutcome::Updated {
-        schedule: Box::new(view),
-        removed_future_slots_count,
-        materialized_slots_count,
-    })
+    assert_eq!(view.schedule.enabled, enabled);
+    Ok(SetScheduleEnabledTxOutcome::Updated { schedule: Box::new(view), slots })
 }
 
 pub async fn set_schedule_enabled(

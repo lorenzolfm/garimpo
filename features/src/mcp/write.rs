@@ -238,8 +238,7 @@ pub enum WriteOutcome {
     },
     ScheduleToggled {
         schedule: Box<crate::schedules::ScheduleView>,
-        removed_future_slots_count: usize,
-        materialized_slots_count: usize,
+        slots: crate::schedules::ScheduleToggleSlots,
         actor: String,
     },
     ObservabilitySaved {
@@ -706,15 +705,9 @@ async fn apply(
             )
             .await?;
             Ok(match outcome {
-                crate::schedules::SetScheduleEnabledTxOutcome::Updated {
-                    schedule,
-                    removed_future_slots_count,
-                    materialized_slots_count,
-                } => WriteOutcome::ScheduleToggled {
-                    schedule,
-                    removed_future_slots_count,
-                    materialized_slots_count,
-                    actor: actor.to_owned(),
+                crate::schedules::SetScheduleEnabledTxOutcome::Updated { schedule, slots } => {
+                    assert_eq!(schedule.schedule.enabled, req.enabled);
+                    WriteOutcome::ScheduleToggled { schedule, slots, actor: actor.to_owned() }
                 },
                 crate::schedules::SetScheduleEnabledTxOutcome::NotFound => {
                     WriteOutcome::NotFound("schedule not found")

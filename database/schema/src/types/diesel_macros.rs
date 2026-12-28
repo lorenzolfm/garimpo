@@ -736,7 +736,8 @@ mod tests {
         assert_encodes::<ScheduleToolSql, ScheduleTool>(&ScheduleTool::BookSlot);
         assert_eq!(
             refused::<ScheduleToolSql, ScheduleTool>(b"bad"),
-            "schedule tool must be 'create_schedule', 'book_slot', or 'cancel_slot'"
+            "schedule tool must be 'create_schedule', 'book_slot', 'cancel_slot', or \
+             'set_schedule_enabled'"
         );
 
         assert_eq!(

@@ -2407,7 +2407,10 @@ mod tests {
             (
                 "set_schedule_enabled",
                 serde_json::to_value(crate::mcp::tools::SetScheduleEnabledOutput {
-                    schedule: sample_schedule(),
+                    schedule: crate::mcp::tools::McpScheduleOutput {
+                        enabled: false,
+                        ..sample_schedule()
+                    },
                     removed_future_slots_count: 2,
                     materialized_slots_count: 0,
                     actor: "mcp:planner".to_owned(),
@@ -2415,8 +2418,8 @@ mod tests {
                 .unwrap(),
                 &[
                     ("actor", "String"),
-                    ("materialized_slots_count", "usize"),
-                    ("removed_future_slots_count", "usize"),
+                    ("materialized_slots_count", "u16"),
+                    ("removed_future_slots_count", "u16"),
                     ("schedule", "McpScheduleOutput"),
                     ("schedule.capacity_unit", "String"),
                     ("schedule.created_at", "String"),
