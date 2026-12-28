@@ -52,11 +52,11 @@ record frontend frontend/a.ts
 record migration migrations/2026-01-02-000000-0000_two/up.sql
 record runner runner/src/lib.rs
 record analyst analyst/src/lib.rs
+record observer worker/src/daemon_observer.rs
 record proto proto/worker.proto
 git mv worker/src/lib.rs docs.md
 record moved
 record edited migrations/2026-01-01-000000-0000_one/up.sql
-record observer worker/src/daemon_observer.rs
 record tip frontend/a.ts
 git switch --quiet --create other "${commits[old]}"
 record unrelated frontend/b.ts
@@ -78,7 +78,7 @@ homelab() {
   mkdir "$FAKES"
   git init --quiet "$work/homelab"
   cd "$work/homelab"
-  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site "$(dirname "$OBSERVER")"
+  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site
   cp "$image_deploy" .github/scripts/image_deploy.py
   {
     pin '          image' garimpo "$1"
@@ -299,9 +299,9 @@ expect_merges 1
 expect_published
 
 current="only the frontend changed, on the tip of main"
-homelab observer observer observer
+homelab edited edited edited
 deploy tip
-expect tip observer observer
+expect tip edited edited
 expect_merges 1
 expect_tags deployed "${commits[tip]}" "sha-${commits[tip]}" main
 
@@ -361,24 +361,14 @@ homelab migration old old
 deploy runner
 expect runner runner old
 expect_merges 1
-
 expect_observer old
-
-current="the observer is still in homelab's apps/github-runner"
-OBSERVER=apps/github-runner/app.yaml
-homelab migration old old
-deploy runner
-expect runner runner old
-expect_merges 1
-expect_observer old
-OBSERVER=apps/garimpo/nix-daemon.yaml
 
 current="the worker changed again and the observer lags behind it"
-homelab runner runner old old
-deploy proto
-expect proto proto proto
+homelab proto proto proto observer
+deploy moved
+expect moved moved proto
 expect_merges 1
-expect_observer old
+expect_observer observer
 
 current="only the server changed and the observer lags behind the worker"
 homelab old old old base
@@ -388,11 +378,18 @@ expect_merges 1
 expect_observer base
 
 current="the observer changed"
-homelab edited edited edited old
+homelab analyst analyst analyst old
 deploy observer
-expect observer observer edited
+expect observer observer analyst
 expect_merges 1
 expect_observer observer
+
+current="the observer changed before the commit that the worker is at"
+homelab observer observer observer old
+deploy proto
+expect proto proto proto
+expect_merges 1
+expect_observer proto
 
 current="the worker changed before homelab added the observer"
 homelab migration old old
@@ -519,7 +516,7 @@ refuse "homelab's pins of garimpo-worker disagree"
 edit "only the observer pins the worker" worker.yaml '1,3d'
 refuse 'apps/garimpo/worker.yaml in homelab does not pin garimpo-worker'
 edit "the observer is unrelated" nix-daemon.yaml "s/${commits[old]}/${commits[unrelated]}/"
-refuse 'homelab pins the observer at'
+refuse 'homelab pins observer at'
 edit "the observer has no digest" nix-daemon.yaml 's/@.*//'
 refuse 'a pin that is not <commit>@<digest>'
 edit "the observer's pins disagree" nix-daemon.yaml "\$a $(pin image garimpo-worker base)"
@@ -571,7 +568,7 @@ for image in "${deployed[@]}"; do
 done
 
 current="a main tag fails"
-homelab observer observer observer
+homelab edited edited edited
 deploy tip FAIL_PUSH='/garimpo-web:main$'
 expect_stop refused
 

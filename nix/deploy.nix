@@ -26,23 +26,14 @@ let
         "rust-toolchain.toml"
       ]
     );
+  observerInputs = [
+    "worker/src/daemon_observer.rs"
+    "worker/src/headroom.rs"
+    "worker/src/resources.rs"
+  ];
   inputs = {
     WORKER_INPUTS = inputsOf "worker" "nix/worker-image.nix";
-    OBSERVER_INPUTS = lib.concatStringsSep " " (
-      map
-        (
-          file:
-          assert lib.assertMsg (builtins.pathExists (
-            root + "/${file}"
-          )) "nix/deploy.nix: no observer source ${file}";
-          file
-        )
-        [
-          "worker/src/daemon_observer.rs"
-          "worker/src/headroom.rs"
-          "worker/src/resources.rs"
-        ]
-    );
+    OBSERVER_INPUTS = lib.concatStringsSep " " observerInputs;
     ANALYST_INPUTS = inputsOf "analyst" "nix/analyst-image.nix";
   };
   migrationsOnlyGrow = import ./migrations-only-grow.nix { inherit pkgs; };
@@ -103,5 +94,6 @@ in
     images = lib.attrNames images;
     publicPackages = lib.attrNames publicPackages;
     batchImages = lib.attrNames batchImages;
+    missingInputs = lib.filter (file: !builtins.pathExists (root + "/${file}")) observerInputs;
   };
 }

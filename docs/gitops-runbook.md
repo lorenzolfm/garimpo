@@ -674,5 +674,7 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
 3. It runs on GitHub's machines, so homelab-2 can be down. The checks take about an hour if the
    dependencies or anything in `nix/` changed since the last cached build, and less otherwise. A push
    to `main` with such a change and a job every five days keep that cache warm.
+4. If the worker moves, the Nix daemon's observer moves too, even if its code is the same. That
+   restarts the daemon and fails every build in it.
 
 This needs `HOMELAB_REPO_TOKEN` in the repository's GitHub secrets, so keep it there after the switch.

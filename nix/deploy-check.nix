@@ -7,6 +7,7 @@
   images,
   publicPackages,
   batchImages,
+  missingInputs,
 }:
 let
   inherit (pkgs) lib;
@@ -84,6 +85,8 @@ let
         mirrored = "--keep-observer" not in arguments and not os.environ.get("LEGACY_HOMELAB")
         if manifest == "apps/garimpo/worker.yaml" and mirrored:
             pins.append(f"{os.environ['OBSERVER']}={image}")
+    if "--keep-observer" in arguments:
+        assert any(pin.startswith("apps/garimpo/worker.yaml=") for pin in pins)
     if merge == "refused":
         sys.exit("the pull request was refused")
 
@@ -162,11 +165,16 @@ in
     DEPLOY_IMAGES = fakes "fake-images" images;
     DEPLOY_PACKAGES = fakes "fake-public-packages" publicPackages;
     DEPLOY_SECRETS = secretsOf "deploy";
+    MISSING_INPUTS = lib.concatStringsSep " " missingInputs;
     PUBLISH = pkgs.writeText "publish-batch-images.sh" scripts.publish-batch-images;
     PUBLISH_IMAGES = fakes "fake-batch-images" batchImages;
     PUBLISH_SECRETS = secretsOf "publish-batch-images";
   };
   text = ''
+    if [ -n "$MISSING_INPUTS" ]; then
+      echo "nix/deploy.nix: the observer has no source $MISSING_INPUTS" >&2
+      exit 1
+    fi
     bash ${./deploy-check.sh} ${imageDeploy}
     PATH="${nix}/bin:$PATH" bash ${./evaluate-first-check.sh} ${../scripts/evaluate-first.sh}
   '';

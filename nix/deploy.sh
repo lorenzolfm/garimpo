@@ -13,9 +13,8 @@ declare -A manifests=(
   [garimpo-worker]=apps/garimpo/worker.yaml
   [garimpo-analyst]=apps/garimpo/analyst.yaml
 )
-observer_manifests=(apps/garimpo/nix-daemon.yaml apps/github-runner/app.yaml)
+observer_manifest=apps/garimpo/nix-daemon.yaml
 declare -A pinned=()
-observer=
 moves=()
 
 with_homelab_token() {
@@ -33,7 +32,6 @@ read_pins() {
   pattern+='(sha-)?([0-9a-f]{40}@sha256:[0-9a-f]{64})[[:space:]]*$'
   local -A found=()
   pinned=()
-  observer=
   lines="$(
     cd "$homelab"
     grep --recursive --extended-regexp --include='*.yaml' --include='*.yml' \
@@ -47,19 +45,16 @@ read_pins() {
       stop "homelab has a pin that is not <commit>@<digest>: $line"
     fi
     name="${BASH_REMATCH[4]}"
-    if [ "${BASH_REMATCH[1]}" = "${manifests[$name]:-}" ]; then
-      pinned[$name]="${BASH_REMATCH[6]%%@*}"
-    elif [ "$name" = garimpo-worker ] &&
-      [[ " ${observer_manifests[*]} " == *" ${BASH_REMATCH[1]} "* ]]; then
+    if [ "$name" = garimpo-worker ] && [ "${BASH_REMATCH[1]}" = "$observer_manifest" ]; then
       name=observer
-      observer="${BASH_REMATCH[6]%%@*}"
-    else
+    elif [ "${BASH_REMATCH[1]}" != "${manifests[$name]:-}" ]; then
       stop "homelab pins $name outside ${manifests[$name]:-its manifests}: $line"
     fi
     if [ "${found[$name]:-${BASH_REMATCH[6]}}" != "${BASH_REMATCH[6]}" ]; then
       stop "homelab's pins of $name disagree: ${found[$name]} and ${BASH_REMATCH[6]}"
     fi
     found[$name]="${BASH_REMATCH[6]}"
+    pinned[$name]="${BASH_REMATCH[6]%%@*}"
   done <<<"$lines"
 
   for name in "${!manifests[@]}"; do
@@ -117,10 +112,6 @@ check_homelab() {
     fi
   done
 
-  if [ -n "$observer" ] && ! is_ancestor "$observer" "$sha"; then
-    stop "homelab pins the observer at $observer, which is not in its history"
-  fi
-
   moves=()
   if [ "$deployed" != "$sha" ]; then
     moves+=(garimpo garimpo-web)
@@ -137,11 +128,11 @@ check_homelab() {
 }
 
 deploy() {
-  local name pins=()
+  local name pins=() observer="${pinned[observer]:-}"
   for name in "${moves[@]}"; do
     pins+=(--pin "${manifests[$name]}=$registry/$name@${digests[$name]}")
     if [ "$name" = garimpo-worker ] && [ -n "$observer" ] &&
-      ! changed_since "the observer" "$observer" "$OBSERVER_INPUTS"; then
+      ! changed_since observer "$observer" "$OBSERVER_INPUTS"; then
       echo "leaving the Nix daemon's observer at $observer"
       pins+=(--keep-observer)
     fi
