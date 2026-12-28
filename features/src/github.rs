@@ -842,10 +842,14 @@ async fn release_run_for_comment(
     let Some(held) = held else {
         return Ok(ignored("the pull request has no held run"));
     };
-    if original.is_some_and(|original| held.created_at > original.at) {
+    if held.created_at > comment.created_at
+        || original.is_some_and(|original| held.created_at > original.at)
+    {
         return Ok(ignored("the held run is newer than the comment"));
     }
-    let Some(released) = crate::ci_runs::release_run_in_tx(connection, held.id).await? else {
+    let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+    let Some(released) = crate::ci_runs::release_run_in_tx(connection, held.id, start).await?
+    else {
         unreachable!("run {} was held in this serializable transaction", *held.id);
     };
     let Some(job) = released.jobs.first() else {
@@ -3570,7 +3574,13 @@ async fn evaluate_parsed_webhook_in_tx(
         );
         if !(project.hold_bot_pull_requests
             && create_input.trigger.pr_sender_is_bot() == Some(true))
-            && crate::ci_runs::release_run_in_tx(connection, existing_run_id).await?.is_some()
+            && crate::ci_runs::release_run_in_tx(
+                connection,
+                existing_run_id,
+                database::queries::ci_runs::HeldRunStart::ByWebhook,
+            )
+            .await?
+            .is_some()
         {
             tracing::info!(
                 run_id = *existing_run_id,

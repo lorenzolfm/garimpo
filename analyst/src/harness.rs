@@ -1,3 +1,39 @@
+pub const MODEL_BYTES_MAX: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelName(String);
+
+impl ModelName {
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.is_empty()
+            || raw.len() > MODEL_BYTES_MAX
+            || !raw.starts_with(|first: char| first.is_ascii_alphanumeric())
+            || !raw.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"[]._:-".contains(&byte))
+        {
+            return Err("must be a model name of 1..=64 bytes");
+        }
+        assert_ne!(raw, "");
+        assert!(raw.len() <= MODEL_BYTES_MAX);
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ModelName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 pub type Running<'a> = std::pin::Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
 
 pub trait Harness: Send + Sync {
@@ -127,5 +163,16 @@ mod tests {
             assert!(!names.iter().any(|name| name.contains(secret)), "{names:?}");
         }
         assert_eq!(crate::harness::Environment::from_lookup(|_| None), None);
+    }
+
+    #[test]
+    fn model_name_matches_database_domain_rules() {
+        for good in ["sonnet", "claude-sonnet-4-20250514", "claude-sonnet-5-5[1m]", "gpt-4.1"] {
+            let parsed = crate::harness::ModelName::parse(good).unwrap();
+            assert_eq!(parsed.as_str(), good);
+        }
+        for bad in ["", "-sonnet", "[1m]", "a b", "gpt-4\n", &"a".repeat(65)] {
+            assert!(crate::harness::ModelName::parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

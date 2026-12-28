@@ -1310,15 +1310,6 @@ export function formatDaysOfWeekSummary(days: DaysOfWeekValue): string {
   return selected.length > 0 ? selected.join(", ") : "No days";
 }
 
-export function formatTimeInZone(iso: string, timeZone: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return "—";
-  }
-  const parts = getTimeZoneDateParts(date, timeZone);
-  return formatMinuteOfDay(parts.minuteOfDay);
-}
-
 function dateKeyDayDelta(startDateKey: string, endDateKey: string): number {
   const start = parseDateKey(startDateKey);
   const end = parseDateKey(endDateKey);

@@ -3101,13 +3101,32 @@ pub async fn find_held_run(
     Ok(query.load_up_to(connection, std::num::NonZeroU16::MIN).await?.into_iter().next())
 }
 
+enum UnstartedRunChange {
+    Hold,
+    Release(HeldRunStart),
+}
+
 async fn move_unstarted_run(
     connection: &mut crate::WriteConnection<'_>,
     row: &RunRow,
-    from: crate::types::RunState,
-    to: crate::types::RunState,
+    change: UnstartedRunChange,
 ) -> Result<(), crate::Error> {
+    let (from, to, vouched_by_person) = match change {
+        UnstartedRunChange::Hold => {
+            (crate::types::RunState::Pending, crate::types::RunState::Held, None)
+        },
+        UnstartedRunChange::Release(HeldRunStart::ByPerson) => (
+            crate::types::RunState::Held,
+            crate::types::RunState::Pending,
+            Some(crate::types::Tautology),
+        ),
+        UnstartedRunChange::Release(HeldRunStart::ByWebhook) => {
+            (crate::types::RunState::Held, crate::types::RunState::Pending, None)
+        },
+    };
     assert_eq!(row.state, from);
+    assert!(row.released_at.is_none());
+    assert_eq!(row.pr_sender_is_bot, Some(true));
     let now = connection.now();
     let next_version = next_run_version(row.version)?;
     diesel::update(
@@ -3118,6 +3137,7 @@ async fn move_unstarted_run(
     )
     .set((
         crate::schema::runs::state.eq(to),
+        crate::schema::runs::vouched_by_person.eq(vouched_by_person),
         crate::schema::runs::version.eq(next_version),
         crate::schema::runs::updated_at.eq(now),
     ))
@@ -3126,9 +3146,16 @@ async fn move_unstarted_run(
     notify_run_changed(connection, row.id).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRunStart {
+    ByPerson,
+    ByWebhook,
+}
+
 pub async fn release_held_run(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
+    start: HeldRunStart,
 ) -> Result<Option<RunWithJobs>, crate::Error> {
     let row: Option<RunRow> = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
@@ -3140,13 +3167,7 @@ pub async fn release_held_run(
     let Some(row) = row else {
         return Ok(None);
     };
-    move_unstarted_run(
-        connection,
-        &row,
-        crate::types::RunState::Held,
-        crate::types::RunState::Pending,
-    )
-    .await?;
+    move_unstarted_run(connection, &row, UnstartedRunChange::Release(start)).await?;
     let released = get_run(connection, run_id)
         .await?
         .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *run_id));
@@ -3178,13 +3199,7 @@ pub async fn hold_pending_bot_runs(
             .load_up_to(connection, HOLD_RUNS_PAGE)
             .await?;
         for row in &rows {
-            move_unstarted_run(
-                connection,
-                row,
-                crate::types::RunState::Pending,
-                crate::types::RunState::Held,
-            )
-            .await?;
+            move_unstarted_run(connection, row, UnstartedRunChange::Hold).await?;
             let run = get_run(connection, row.id)
                 .await?
                 .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *row.id));
@@ -4683,6 +4698,7 @@ async fn find_eligible_jobs(
         .otherwise(crate::schema::runs::priority)
     };
     let deploys = worker.labels.reserve_for_deploys();
+    let accepts_vouched_runs = worker.code_rule == crate::types::WorkerCodeRule::PersonPushed;
     let held_for_worker = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
@@ -4703,12 +4719,17 @@ async fn find_eligible_jobs(
                 crate::schema::jobs::matrix_max_parallel,
             ))
             .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
-            .filter(database_schema::sql_functions::worker_accepts_commit(
-                worker.code_rule,
-                worker.code_projects.as_ref(),
-                crate::schema::runs::project_id,
-                crate::schema::runs::head_sha,
-            ))
+            .filter(
+                accepts_vouched_runs
+                    .into_sql::<diesel::sql_types::Bool>()
+                    .and(crate::schema::runs::vouched_by_person.is_not_null())
+                    .or(database_schema::sql_functions::worker_accepts_commit(
+                        worker.code_rule,
+                        worker.code_projects.as_ref(),
+                        crate::schema::runs::project_id,
+                        crate::schema::runs::head_sha,
+                    )),
+            )
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_worker)))
             .filter(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
@@ -4747,12 +4768,17 @@ async fn find_eligible_jobs(
                     .contains(vec![Some(crate::types::ci::DEPLOY_LABEL)])
                     .eq(deploys),
             )
-            .filter(database_schema::sql_functions::worker_accepts_commit(
-                crate::schema::workers::code_rule,
-                crate::schema::workers::code_projects,
-                crate::schema::runs::project_id,
-                crate::schema::runs::head_sha,
-            ))
+            .filter(
+                crate::schema::workers::code_rule
+                    .eq(crate::types::WorkerCodeRule::PersonPushed)
+                    .and(crate::schema::runs::vouched_by_person.is_not_null())
+                    .or(database_schema::sql_functions::worker_accepts_commit(
+                        crate::schema::workers::code_rule,
+                        crate::schema::workers::code_projects,
+                        crate::schema::runs::project_id,
+                        crate::schema::runs::head_sha,
+                    )),
+            )
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_available)))
             .filter(
                 database_schema::sql_functions::jobs_too_large_for_nix_daemon(

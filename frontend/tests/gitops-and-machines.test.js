@@ -1399,7 +1399,10 @@ describe("machines page", () => {
           },
         },
       }).body;
-    assert.match(view({ kind: "person-pushed", projects: [] }), /accepts commits a person pushed/);
+    assert.match(
+      view({ kind: "person-pushed", projects: [] }),
+      /accepts commits a person pushed and held runs a person started/,
+    );
     assert.match(view({ kind: "any-run", projects: [] }), /accepts any run/);
     assert.match(view({ kind: "named-projects", projects: ["elo"] }), /accepts only elo/);
     const strict = view({ kind: "named-projects", projects: [] });

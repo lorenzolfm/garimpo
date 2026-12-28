@@ -44,8 +44,10 @@ pub async fn trigger_run(
 pub(crate) async fn release_run_in_tx(
     connection: &mut database::WriteConnection<'_>,
     run_id: database::types::RunId,
+    start: database::queries::ci_runs::HeldRunStart,
 ) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
-    let Some(released) = database::queries::ci_runs::release_held_run(connection, run_id).await?
+    let Some(released) =
+        database::queries::ci_runs::release_held_run(connection, run_id, start).await?
     else {
         return Ok(None);
     };
@@ -54,6 +56,7 @@ pub(crate) async fn release_run_in_tx(
         run_id = *run_id,
         project_id = *released.run.project_id,
         head_sha = released.run.head_sha.as_str(),
+        ?start,
         "released a held run"
     );
     Ok(Some(released))
@@ -66,7 +69,10 @@ pub(crate) async fn release_run_for_commit_in_tx(
 ) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
     let lookup = database::queries::ci_runs::HeldRunLookup::Commit(head_sha);
     match database::queries::ci_runs::find_held_run(connection, project_id, lookup).await? {
-        Some(held) => release_run_in_tx(connection, held.id).await,
+        Some(held) => {
+            let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+            release_run_in_tx(connection, held.id, start).await
+        },
         None => Ok(None),
     }
 }

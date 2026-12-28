@@ -2,13 +2,13 @@
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
   import { resolveLoginError, resolveLoginPasskeyCard, type PendingLoginAuth } from "$lib/auth-ui";
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import {
     AlertBanner,
     Button,
     FormField,
     PageHeader,
     SectionHeading,
-    SelectInput,
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
@@ -149,34 +149,16 @@
         />
       </FormField>
 
-      <div class="space-y-2 border-t border-border-subtle pt-4">
-        <FormField for="secondFactorKind" label="Second Factor (if TOTP is enabled)">
-          <SelectInput id="secondFactorKind" name="secondFactorKind" bind:value={secondFactorKind}>
-            <option value="none">None</option>
-            <option value="totp">Authenticator code (TOTP)</option>
-            <option value="recovery">One-time recovery code</option>
-          </SelectInput>
-        </FormField>
-
-        {#if secondFactorKind !== "none"}
-          <FormField
-            for="secondFactorCode"
-            label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-            class="pt-1"
-          >
-            <TextInput
-              id="secondFactorCode"
-              name="secondFactorCode"
-              type="text"
-              required
-              mono
-              autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
-              inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
-              placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-            />
-          </FormField>
-        {/if}
-      </div>
+      <SecondFactorFields
+        kindId="secondFactorKind"
+        codeId="secondFactorCode"
+        kindName="secondFactorKind"
+        codeName="secondFactorCode"
+        allowNone
+        layout="stacked"
+        kindLabel="Second Factor (if TOTP is enabled)"
+        bind:kind={secondFactorKind}
+      />
 
       <Button type="submit" variant="primary" fullWidth disabled={pendingAuth !== "idle"}>
         {pendingAuth === "password" ? "Signing in..." : "Sign in"}

@@ -2561,6 +2561,7 @@ diesel::table! {
         ci_schedule_cron -> Nullable<NonEmptyText>,
         annotations_version -> NonNegativeBigint,
         head_tree -> Nullable<GitTree>,
+        vouched_by_person -> Nullable<Tautology>,
     }
 }
 

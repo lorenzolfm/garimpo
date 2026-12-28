@@ -15149,7 +15149,8 @@ async fn release(
     run_id: database::types::RunId,
 ) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
     pool.write(async |connection| {
-        database::queries::ci_runs::release_held_run(connection, run_id).await
+        let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+        database::queries::ci_runs::release_held_run(connection, run_id, start).await
     })
     .await
 }
