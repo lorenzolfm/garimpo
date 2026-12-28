@@ -118,6 +118,20 @@
     keepSecretButton?.focus();
   }
 
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (
+      panel.mode === "closed" ||
+      pending !== null ||
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void closeForm();
+  }
+
   const columns: DataTableColumns = [
     { label: "Name" },
     { label: "Branch pattern" },
@@ -125,6 +139,8 @@
     { label: "Actions", align: "right" },
   ];
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-6">
   <div class="flex flex-wrap items-start justify-between gap-4">
@@ -250,14 +266,25 @@
           method="POST"
           action="?/save"
           class="space-y-4"
-          use:enhance={({ formElement }) => {
+          use:enhance={({ cancel, formElement }) => {
+            if (pending !== null) {
+              cancel();
+              return;
+            }
             const source = panel.mode === "create" ? panel.source : undefined;
             pending = "save";
-            formElement.reset();
-            valueBytes = 0;
-            return async ({ update }) => {
+            return async ({ result, update }) => {
               try {
                 await update({ reset: false });
+                if (result.type === "success") {
+                  formElement.reset();
+                  valueBytes = 0;
+                } else {
+                  if (secretValueInput) {
+                    secretValueInput.value = "";
+                  }
+                  valueBytes = 0;
+                }
                 if (source && panel.mode === "create") {
                   panel = { ...panel, source };
                 }
@@ -473,14 +500,44 @@
                 method="POST"
                 action="?/delete"
                 class="flex flex-wrap items-center justify-between gap-3"
-                use:enhance={() => {
+                use:enhance={({ cancel }) => {
+                  if (pending !== null) {
+                    cancel();
+                    return;
+                  }
+                  const deletingId = secret.id;
+                  const secretIdsBefore = secrets.map((item) => item.id);
+                  const deletingIndex = secretIdsBefore.indexOf(deletingId);
+                  const nextSecretId =
+                    deletingIndex >= 0 ? (secretIdsBefore[deletingIndex + 1] ?? null) : null;
+                  const prevSecretId =
+                    deletingIndex > 0 ? (secretIdsBefore[deletingIndex - 1] ?? null) : null;
                   pending = "delete";
-                  return async ({ update }) => {
+                  return async ({ result, update }) => {
                     try {
                       await update({ reset: false });
                     } finally {
                       pending = null;
                     }
+                    await tick();
+                    if (typeof document === "undefined") {
+                      return;
+                    }
+                    const candidateIds =
+                      result.type === "success"
+                        ? [nextSecretId, prevSecretId]
+                        : [deletingId, nextSecretId, prevSecretId];
+                    for (const candidateId of candidateIds) {
+                      if (!candidateId) continue;
+                      const trigger = document.getElementById(
+                        `delete-secret-trigger-${candidateId}`,
+                      );
+                      if (trigger) {
+                        trigger.focus();
+                        return;
+                      }
+                    }
+                    (addFirstSecretButton ?? addSecretButton)?.focus();
                   };
                 }}
               >

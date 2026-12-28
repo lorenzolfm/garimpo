@@ -163,7 +163,7 @@
 
   function submitInPlace(action: InPlaceFormMutation): SubmitFunction {
     return ({ cancel }) => {
-      if (pendingMutation !== null) {
+      if (pendingMutation !== null || (action === "saveProbe" && !probeValidation.valid)) {
         cancel();
         return;
       }
@@ -465,6 +465,24 @@
     probeWindowSeconds = String(OBSERVABILITY_WINDOW_SECONDS_DEFAULT);
     probeSeverity = "warning";
     probeEnabled = true;
+  }
+
+  async function cancelEditProbe() {
+    const editedId = editingProbeId;
+    resetProbeForm();
+    if (!editedId) {
+      return;
+    }
+    await tick();
+    if (typeof document === "undefined") {
+      return;
+    }
+    const trigger = document.getElementById(`edit-probe-trigger-${editedId}`);
+    if (trigger) {
+      trigger.focus();
+      return;
+    }
+    document.getElementById("probe-name")?.focus();
   }
 </script>
 
@@ -785,6 +803,7 @@
           caption={`Configured observability probes for ${data.project.slug}`}
           columns={probeColumns}
           density="compact"
+          stickyLastColumn={canManage}
         >
           {#each probes as probe (probe.publicId)}
             {@const isConfirmingDelete = confirmDeleteProbeId === probe.publicId}
@@ -827,6 +846,7 @@
                 <td class="px-4 py-3 text-right whitespace-nowrap">
                   <div class="inline-flex items-center gap-1.5">
                     <Button
+                      id={`edit-probe-trigger-${probe.publicId}`}
                       type="button"
                       variant="secondary"
                       size="sm"
@@ -924,6 +944,12 @@
                       const submittedSlug = slug;
                       pendingMutation = "deleteProbe";
                       const deletingId = probe.publicId;
+                      const probeIdsBefore = probes.map((item) => item.publicId);
+                      const deletingIndex = probeIdsBefore.indexOf(deletingId);
+                      const nextProbeId =
+                        deletingIndex >= 0 ? (probeIdsBefore[deletingIndex + 1] ?? null) : null;
+                      const prevProbeId =
+                        deletingIndex > 0 ? (probeIdsBefore[deletingIndex - 1] ?? null) : null;
                       return async ({ result, update }) => {
                         try {
                           if (token !== activeMutationToken || slug !== submittedSlug) {
@@ -948,6 +974,32 @@
                             }
                           }
                         }
+                        if (token !== activeMutationToken || slug !== submittedSlug) {
+                          return;
+                        }
+                        await tick();
+                        if (
+                          typeof document === "undefined" ||
+                          token !== activeMutationToken ||
+                          slug !== submittedSlug
+                        ) {
+                          return;
+                        }
+                        const candidateIds =
+                          result.type === "success"
+                            ? [nextProbeId, prevProbeId]
+                            : [deletingId, nextProbeId, prevProbeId];
+                        for (const candidateId of candidateIds) {
+                          if (!candidateId) continue;
+                          const trigger = document.getElementById(
+                            `delete-probe-trigger-${candidateId}`,
+                          );
+                          if (trigger) {
+                            trigger.focus();
+                            return;
+                          }
+                        }
+                        document.getElementById("probe-name")?.focus();
                       };
                     }}
                   >
@@ -1009,7 +1061,7 @@
             variant="secondary"
             size="sm"
             disabled={pendingMutation !== null}
-            onclick={resetProbeForm}
+            onclick={() => void cancelEditProbe()}
           >
             Cancel editing
           </Button>
@@ -1039,6 +1091,7 @@
               required
               placeholder="http-5xx-rate"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeName}
             />
           </FormField>
@@ -1048,6 +1101,7 @@
               id="probe-kind"
               name="kind"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeKind}
               onchange={handleKindChange}
             >
@@ -1062,6 +1116,7 @@
               id="probe-feed"
               name="feedPublicId"
               disabled={!canManage || probeFeeds.length === 0}
+              aria-describedby="probe-validation-summary"
               bind:value={() => probeFeed?.publicId ?? "", (value) => (chosenFeedId = value)}
             >
               {#each probeFeeds as feed (feed.publicId)}
@@ -1081,6 +1136,7 @@
             mono
             required
             disabled={!canManage}
+            aria-describedby="probe-validation-summary"
             bind:value={probeQuery}
             placeholder={probeKind === "logs"
               ? scopeLokiPreview
@@ -1098,6 +1154,7 @@
               id="probe-comparator"
               name="thresholdComparator"
               disabled={!canManage || probeKind === "logs"}
+              aria-describedby="probe-validation-summary"
               bind:value={probeComparator}
             >
               <option value="">None (default)</option>
@@ -1114,6 +1171,7 @@
               mono
               placeholder={probeKind === "logs" ? "N/A for logs" : "0.05"}
               disabled={!canManage || probeKind === "logs"}
+              aria-describedby="probe-validation-summary"
               bind:value={probeThresholdValue}
             />
           </FormField>
@@ -1130,6 +1188,7 @@
               required
               placeholder="3600"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeWindowSeconds}
             />
           </FormField>
@@ -1139,6 +1198,7 @@
               id="probe-severity"
               name="severity"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeSeverity}
             >
               {#each SEVERITY_OPTIONS as sev (sev)}
@@ -1149,6 +1209,9 @@
         </div>
 
         <div
+          id="probe-validation-summary"
+          role="status"
+          aria-live="polite"
           class="space-y-2 rounded-control border border-border-default bg-canvas px-3.5 py-3
                    text-xs"
         >
@@ -1182,7 +1245,12 @@
           />
 
           {#if canManage}
-            <Button type="submit" variant="primary" size="sm" disabled={pendingMutation !== null}>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={pendingMutation !== null || !probeValidation.valid}
+            >
               {#if pendingMutation === "saveProbe"}
                 {editingProbeId ? "Updating..." : "Saving..."}
               {:else}
