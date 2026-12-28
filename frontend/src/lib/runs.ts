@@ -170,6 +170,61 @@ export function pruneUnsetDispatchInputFormData(
 }
 
 const DISPATCH_FAILURE_FALLBACK = "The run could not be started. Please try again.";
+export const DISPATCH_INPUTS_LOAD_FALLBACK = "Could not load dispatch inputs for this branch.";
+
+function nonEmptyTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function dispatchInputsLoadErrorMessage(body: unknown): string {
+  assertInvariant(
+    DISPATCH_INPUTS_LOAD_FALLBACK.trim().length > 0,
+    "dispatch inputs load fallback message must be non-empty",
+  );
+  if (typeof body === "object" && body !== null) {
+    const record = body as Record<string, unknown>;
+    const problem = nonEmptyTrimmedString(record.problem);
+    if (problem !== null) {
+      return problem;
+    }
+    const error = nonEmptyTrimmedString(record.error);
+    if (error !== null) {
+      return error;
+    }
+  }
+  return DISPATCH_INPUTS_LOAD_FALLBACK;
+}
+
+export type DispatchInputsFetchResult =
+  | { readonly ok: true; readonly inputs: DispatchInputSpecView[] }
+  | { readonly ok: false; readonly message: string };
+
+export function parseDispatchInputsResponse(ok: boolean, body: unknown): DispatchInputsFetchResult {
+  assertInvariant(typeof ok === "boolean", "dispatch inputs response ok flag must be boolean");
+  assertInvariant(
+    DISPATCH_INPUTS_LOAD_FALLBACK.trim().length > 0,
+    "dispatch inputs load fallback message must be non-empty",
+  );
+  if (!ok) {
+    return { ok: false, message: dispatchInputsLoadErrorMessage(body) };
+  }
+  if (
+    typeof body === "object" &&
+    body !== null &&
+    "inputs" in body &&
+    Array.isArray((body as { inputs?: unknown }).inputs)
+  ) {
+    return {
+      ok: true,
+      inputs: (body as { inputs: DispatchInputSpecView[] }).inputs,
+    };
+  }
+  return { ok: false, message: DISPATCH_INPUTS_LOAD_FALLBACK };
+}
 
 export function dispatchFailureMessage(
   result: Extract<ActionResult, { type: "failure" | "error" }>,
