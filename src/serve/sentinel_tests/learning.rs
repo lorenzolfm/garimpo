@@ -461,3 +461,175 @@ async fn an_accepted_test_probe_of_a_project_that_is_gone_does_not_stop_the_swee
     assert_eq!((swept.findings_observed, swept.probe_failures), (1, 0));
     harness.stop().await;
 }
+
+#[tokio::test]
+async fn flaky_observe_batches_queries_across_projects_and_filters_non_build_kinds() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("flaky-test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let test_db = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
+    let pool = database::testing::pool(test_db.url(), std::num::NonZeroU16::new(2).unwrap(), wait)
+        .unwrap();
+    let (db, conn) = tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    let db_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    db.batch_execute(
+        "INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
+             consumed_at)
+         VALUES ('any_run', decode(repeat('aa', 32), 'hex'), '{ci}', now(),
+             now() + interval '1 hour', now());
+         INSERT INTO workers (code_rule, name, paired_from_token_id, token_sha256, status, os,
+             arch, cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
+             cap_docker, labels, max_concurrency, paused, accepting_work, created_at,
+             last_heartbeat_at)
+         SELECT 'any_run', 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux',
+             'x86_64', 4, 8192, 16384, true, true, true, false, '{ci}', 1, false, true, now(),
+             now()
+           FROM pairing_tokens;",
+    )
+    .await
+    .unwrap();
+
+    let count_statements = || -> usize {
+        spans.get_finished_spans().unwrap().iter().map(|span| span.events.len()).sum()
+    };
+
+    spans.reset();
+    let empty =
+        database::within(database::Budget::of(1), features::sentinel::flaky::observe(&pool))
+            .await
+            .unwrap();
+    assert_eq!(empty.findings.len(), 0);
+    assert_eq!(count_statements(), 3, "empty project set must skip batched queries");
+
+    let add_project = async |slug: &str, repo: &str, repo_id: i64| -> i64 {
+        db.query_one(
+            "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
+                 installation_id, default_branch, visibility, trusted_authors_only,
+                 trusted_authors, allow_forks, default_labels, enabled, created_at, updated_at)
+             VALUES (uuidv7(), $1::text, 'acme', $2::text, $3::bigint, 42, 'main', 'private',
+                 false, '{}', false, '{}', true, now(), now())
+             RETURNING id",
+            &[&slug, &repo, &repo_id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    };
+
+    let add_job = async |project_id: i64,
+                         name: &str,
+                         kind: &str,
+                         state: &str,
+                         hours_ago: i32,
+                         attempt: i16|
+           -> i64 {
+        db.query_one(
+            "WITH run AS (
+                 INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, actor,
+                     state, version, created_at, started_at, finished_at, updated_at)
+                 VALUES (uuidv7(), $1::bigint, 'manual', 'refs/heads/main', repeat('a', 40),
+                     'acme', $4::text::run_state, 1, now() - $5::int * interval '1 hour',
+                     now() - $5::int * interval '1 hour',
+                     now() - $5::int * interval '1 hour' + interval '1 minute', now())
+                 RETURNING id, created_at, finished_at
+             )
+             INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch,
+                 required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
+                 summary_json, created_at, started_at, finished_at, updated_at)
+             SELECT uuidv7(), run.id, $2::text, $3::text::job_kind, '{}', 'x86_64', '{}', '{}',
+                 $4::text::job_state, $6::smallint, $6::smallint, workers.id, 1, '{}',
+                 run.created_at, run.created_at, run.finished_at, now()
+               FROM run, workers
+             RETURNING id",
+            &[&project_id, &name, &kind, &state, &hours_ago, &attempt],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    };
+
+    let record_failed = async |job_id: i64, attempt: i16, test_name: &str| {
+        let json = serde_json::json!([test_name]).to_string();
+        db.execute(
+            "INSERT INTO job_failed_tests (job_id, attempt, tests_json)
+             VALUES ($1::bigint, $2::smallint, $3::text::jsonb)",
+            &[&job_id, &attempt, &json],
+        )
+        .await
+        .unwrap();
+    };
+
+    let alpha = add_project("alpha", "alpha", 2001).await;
+    let alpha_fail = add_job(alpha, "check", "step", "failed", 4, 1).await;
+    record_failed(alpha_fail, 1, "alpha::flake").await;
+    add_job(alpha, "check", "step", "succeeded", 3, 1).await;
+
+    for (kind, name) in [("nix_eval", "eval"), ("fuzz", "fuzz"), ("mutation", "mut")] {
+        let failed = add_job(alpha, name, kind, "failed", 4, 1).await;
+        record_failed(failed, 1, &format!("ignored::{kind}")).await;
+        add_job(alpha, name, kind, "succeeded", 3, 1).await;
+    }
+
+    spans.reset();
+    let one = database::within(database::Budget::of(1), features::sentinel::flaky::observe(&pool))
+        .await
+        .unwrap();
+    assert_eq!(one.findings.len(), 1);
+    assert_eq!(one.findings[0].project_repo().unwrap().to_string(), "acme/alpha");
+    assert!(one.findings[0].title().contains("alpha::flake"), "{}", one.findings[0].title());
+    assert_eq!(count_statements(), 7, "1 project must run exactly 7 statements");
+
+    let beta = add_project("beta", "beta", 2002).await;
+    let beta_fail = add_job(beta, "build", "nix_build", "failed", 4, 1).await;
+    record_failed(beta_fail, 1, "beta::flake").await;
+    add_job(beta, "build", "nix_build", "succeeded", 3, 1).await;
+    let beta_eval = add_job(beta, "eval", "nix_eval", "failed", 4, 1).await;
+    record_failed(beta_eval, 1, "ignored::beta_eval").await;
+    add_job(beta, "eval", "nix_eval", "succeeded", 3, 1).await;
+
+    let gamma = add_project("gamma", "gamma", 2003).await;
+    let gamma_retry = add_job(gamma, "check", "step", "succeeded", 2, 2).await;
+    db.execute(
+        "INSERT INTO job_attempt_outcomes (job_id, attempt, state, finished_at)
+         VALUES ($1::bigint, 1, 'failed', now() - interval '3 hours')",
+        &[&gamma_retry],
+    )
+    .await
+    .unwrap();
+    record_failed(gamma_retry, 1, "gamma::flake").await;
+
+    spans.reset();
+    let three =
+        database::within(database::Budget::of(1), features::sentinel::flaky::observe(&pool))
+            .await
+            .unwrap();
+    let mut repos_and_titles: Vec<(String, String)> = three
+        .findings
+        .iter()
+        .map(|finding| (finding.project_repo().unwrap().to_string(), finding.title().to_owned()))
+        .collect();
+    repos_and_titles.sort();
+    assert_eq!(repos_and_titles.len(), 3, "{repos_and_titles:?}");
+    assert_eq!(repos_and_titles[0].0, "acme/alpha");
+    assert!(repos_and_titles[0].1.contains("alpha::flake"), "{:?}", repos_and_titles[0]);
+    assert_eq!(repos_and_titles[1].0, "acme/beta");
+    assert!(repos_and_titles[1].1.contains("beta::flake"), "{:?}", repos_and_titles[1]);
+    assert_eq!(repos_and_titles[2].0, "acme/gamma");
+    assert!(repos_and_titles[2].1.contains("gamma::flake"), "{:?}", repos_and_titles[2]);
+    assert_eq!(count_statements(), 7, "3 projects must still run exactly 7 statements");
+
+    drop(db);
+    db_task.abort();
+}

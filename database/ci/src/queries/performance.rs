@@ -19,6 +19,7 @@ const WINDOW_JOBS_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new
     Some(value) => value,
     None => unreachable!(),
 };
+const BATCH_WINDOW_JOBS_MAX_NZ: std::num::NonZeroU16 = std::num::NonZeroU16::MAX;
 const WINDOW_WORKERS_MAX_NZ: std::num::NonZeroU16 =
     match std::num::NonZeroU16::new(WINDOW_WORKERS_MAX) {
         Some(value) => value,
@@ -151,6 +152,9 @@ type SpecText = diesel::dsl::Nullable<
 struct PerformanceJobRow {
     id: crate::types::JobId,
     run_id: crate::types::RunId,
+    #[diesel(select_expression = crate::schema::runs::project_id)]
+    #[diesel(select_expression_type = crate::schema::runs::project_id)]
+    project_id: crate::types::ProjectId,
     #[diesel(select_expression = crate::schema::runs::head_sha)]
     #[diesel(select_expression_type = crate::schema::runs::head_sha)]
     head_sha: crate::types::Commit,
@@ -300,31 +304,96 @@ pub async fn list_project_jobs_in_window(
     for attempt in attempts.into_iter().rev() {
         earlier_attempts.entry(attempt.job_id).or_default().push(attempt.outcome);
     }
-    Ok(rows
-        .into_iter()
-        .map(|row| PerformanceJob {
-            id: row.id,
-            run_id: row.run_id,
-            head_sha: row.head_sha,
-            trigger_event: row.trigger_event,
-            base_sha: row.base_sha,
-            earlier_attempts: earlier_attempts.remove(&row.id).unwrap_or_default(),
-            run_state: row.run_state,
-            name: row.name,
-            kind: row.kind,
-            output_existed: row.rebuild.as_deref() != Some("true")
-                && matches!(row.cache_status.as_deref(), Some("local" | "cached")),
-            depends_on: row.depends_on,
-            state: row.state,
-            attempt: row.attempt,
-            worker_id: row.worker_id,
-            summary_markdown: row.summary_markdown,
-            failure_cause: row.failure_cause,
-            created_at: row.created_at,
-            started_at: row.started_at,
-            finished_at: row.finished_at,
-        })
-        .collect())
+    Ok(rows.into_iter().map(|row| into_performance_job(row, &mut earlier_attempts)).collect())
+}
+
+pub async fn list_projects_jobs_in_window(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    kinds: &[crate::types::JobKind],
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> Result<std::collections::BTreeMap<crate::types::ProjectId, Vec<PerformanceJob>>, crate::Error>
+{
+    assert!(to >= from);
+    if project_ids.is_empty() || kinds.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let rows: Vec<PerformanceJobRow> = crate::schema::jobs::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(
+            crate::schema::runs::project_id
+                .eq_any(project_ids)
+                .and(crate::schema::jobs::kind.eq_any(kinds))
+                .and(crate::schema::runs::created_at.ge(from))
+                .and(crate::schema::runs::created_at.le(to)),
+        )
+        .order((crate::schema::jobs::created_at.desc(), crate::schema::jobs::id.desc()))
+        .select(PerformanceJobRow::as_select())
+        .load_up_to(connection, BATCH_WINDOW_JOBS_MAX_NZ)
+        .await?;
+    let attempts: Vec<AttemptOutcomeRow> = crate::schema::job_attempt_outcomes::table
+        .inner_join(crate::schema::jobs::table.inner_join(crate::schema::runs::table))
+        .filter(
+            crate::schema::runs::project_id
+                .eq_any(project_ids)
+                .and(crate::schema::jobs::kind.eq_any(kinds))
+                .and(crate::schema::runs::created_at.ge(from))
+                .and(crate::schema::runs::created_at.le(to)),
+        )
+        .order((
+            crate::schema::job_attempt_outcomes::finished_at.desc(),
+            crate::schema::job_attempt_outcomes::job_id.desc(),
+            crate::schema::job_attempt_outcomes::attempt.desc(),
+        ))
+        .select(AttemptOutcomeRow::as_select())
+        .load_up_to(connection, BATCH_WINDOW_JOBS_MAX_NZ)
+        .await?;
+    let mut earlier_attempts: std::collections::BTreeMap<crate::types::JobId, Vec<AttemptOutcome>> =
+        std::collections::BTreeMap::new();
+    for attempt in attempts.into_iter().rev() {
+        earlier_attempts.entry(attempt.job_id).or_default().push(attempt.outcome);
+    }
+    let mut by_project: std::collections::BTreeMap<crate::types::ProjectId, Vec<PerformanceJob>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let project_id = row.project_id;
+        by_project
+            .entry(project_id)
+            .or_default()
+            .push(into_performance_job(row, &mut earlier_attempts));
+    }
+    Ok(by_project)
+}
+
+fn into_performance_job(
+    row: PerformanceJobRow,
+    earlier_attempts: &mut std::collections::BTreeMap<crate::types::JobId, Vec<AttemptOutcome>>,
+) -> PerformanceJob {
+    PerformanceJob {
+        id: row.id,
+        run_id: row.run_id,
+        head_sha: row.head_sha,
+        trigger_event: row.trigger_event,
+        base_sha: row.base_sha,
+        earlier_attempts: earlier_attempts.remove(&row.id).unwrap_or_default(),
+        run_state: row.run_state,
+        name: row.name,
+        kind: row.kind,
+        output_existed: row.rebuild.as_deref() != Some("true")
+            && matches!(row.cache_status.as_deref(), Some("local" | "cached")),
+        depends_on: row.depends_on,
+        state: row.state,
+        attempt: row.attempt,
+        worker_id: row.worker_id,
+        summary_markdown: row.summary_markdown,
+        failure_cause: row.failure_cause,
+        created_at: row.created_at,
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

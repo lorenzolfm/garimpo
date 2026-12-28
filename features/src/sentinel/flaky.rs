@@ -1,6 +1,8 @@
 const READ_PER_SWEEP_MAX: usize = 20;
 const LOG_BYTES_PER_SWEEP_MAX: usize = 64 * 1024 * 1024;
 const TESTS_STORED_MAX: usize = 100;
+const BUILD_JOB_KINDS: [database::types::JobKind; 2] =
+    [database::types::JobKind::NixBuild, database::types::JobKind::Step];
 
 const _: () = assert!(READ_PER_SWEEP_MAX > 0);
 const _: () = assert!(TESTS_STORED_MAX > sentinel::flaky::TESTS_PER_FAILURE_MAX);
@@ -86,17 +88,51 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
             .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
         let projects =
             database::queries::projects::list_projects(connection, false, None, limit).await?;
+        let targets: Vec<_> = projects
+            .into_rows()
+            .into_iter()
+            .filter_map(|project| {
+                let full_name = format!("{}/{}", &*project.github_owner, &*project.github_repo);
+                let repo = sentinel::config::Repo::parse(&full_name).ok()?;
+                Some((project, repo))
+            })
+            .collect();
+        let project_ids: Vec<_> = targets.iter().map(|(project, _)| project.id).collect();
+        let jobs_by_project = database::queries::performance::list_projects_jobs_in_window(
+            connection,
+            &project_ids,
+            &BUILD_JOB_KINDS,
+            since,
+            now,
+        )
+        .await?;
+        let runs: std::collections::BTreeMap<_, _> =
+            database::queries::sentinel_learning::run_branches(connection, &project_ids, since)
+                .await?
+                .into_iter()
+                .map(|run| (run.id, run))
+                .collect();
+        let read: NamesByAttempt = database::queries::sentinel_learning::failed_tests(
+            connection,
+            &project_ids,
+            &BUILD_JOB_KINDS,
+            since,
+        )
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            Some(((row.job_id, *row.attempt), serde_json::from_value(row.tests_json).ok()?))
+        })
+        .collect();
         let mut reader = Reader {
             attempts_left: READ_PER_SWEEP_MAX,
             logs: crate::nextest::Budget { bytes_left: LOG_BYTES_PER_SWEEP_MAX },
             newly_read: Vec::new(),
         };
         let mut findings = Vec::new();
-        for project in projects.into_rows() {
-            let full_name = format!("{}/{}", &*project.github_owner, &*project.github_repo);
-            let Ok(repo) = sentinel::config::Repo::parse(&full_name) else { continue };
-            let attempts =
-                project_attempts(connection, project.id, (since, now), &mut reader).await?;
+        for (project, repo) in targets {
+            let jobs = jobs_by_project.get(&project.id).map_or(&[][..], Vec::as_slice);
+            let attempts = project_attempts(connection, jobs, &runs, &read, &mut reader).await?;
             let slug = project.slug.as_str();
             let flakes = sentinel::flaky::detect(&attempts, |name| {
                 let fingerprint = crate::sentinel::db_fingerprint(
@@ -143,37 +179,24 @@ pub async fn remember(pool: &database::Pool, seen: &mut Seen) -> Result<(), data
 
 async fn project_attempts(
     connection: &mut database::ReadConnection<'_>,
-    project_id: database::types::ProjectId,
-    (since, now): (time::OffsetDateTime, time::OffsetDateTime),
+    jobs: &[database::queries::performance::PerformanceJob],
+    runs: &std::collections::BTreeMap<
+        database::types::RunId,
+        database::queries::sentinel_learning::RunBranch,
+    >,
+    read: &NamesByAttempt,
     reader: &mut Reader,
 ) -> Result<Vec<sentinel::flaky::Attempt>, database::Error> {
-    let jobs = database::queries::performance::list_project_jobs_in_window(
-        connection, project_id, since, now,
-    )
-    .await?;
-    let runs: std::collections::BTreeMap<_, _> =
-        database::queries::sentinel_learning::run_branches(connection, project_id, since)
-            .await?
-            .into_iter()
-            .map(|run| (run.id, run))
-            .collect();
-    let read: NamesByAttempt =
-        database::queries::sentinel_learning::failed_tests(connection, project_id, since)
-            .await?
-            .into_iter()
-            .filter_map(|row| {
-                Some(((row.job_id, *row.attempt), serde_json::from_value(row.tests_json).ok()?))
-            })
-            .collect();
     let mut attempts = Vec::new();
     for job in jobs {
-        if !matches!(job.kind, database::types::JobKind::NixBuild | database::types::JobKind::Step)
-        {
-            continue;
-        }
+        assert!(
+            matches!(job.kind, database::types::JobKind::NixBuild | database::types::JobKind::Step),
+            "unexpected job kind {:?}",
+            job.kind,
+        );
         let Some(run) = runs.get(&job.run_id) else { continue };
-        let cached = crate::performance::is_cached(&job);
-        for (attempt, class, at, after) in dated_attempts(&job) {
+        let cached = crate::performance::is_cached(job);
+        for (attempt, class, at, after) in dated_attempts(job) {
             let outcome = match class {
                 crate::performance::JobOutcomeClass::Succeeded if !cached => {
                     sentinel::flaky::Outcome::Passed

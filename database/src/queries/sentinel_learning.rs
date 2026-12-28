@@ -9,8 +9,8 @@ use diesel::query_dsl::QueryDsl as _;
 pub const RAISES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const OUTCOMES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const CHANGES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwrap();
-pub const RUNS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
-pub const FAILED_TESTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
+pub const RUNS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::MAX;
+pub const FAILED_TESTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::MAX;
 pub const DAILY_SIGHTINGS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20_000).unwrap();
 pub const FLAKY_REPOS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_024).unwrap();
 pub const FLAKES_LEFT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
@@ -349,11 +349,14 @@ pub struct RunBranch {
 
 pub async fn run_branches(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
+    project_ids: &[crate::types::ProjectId],
     since: time::OffsetDateTime,
 ) -> Result<Vec<RunBranch>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     crate::schema::runs::table
-        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::project_id.eq_any(project_ids))
         .filter(crate::schema::runs::created_at.ge(since))
         .order((crate::schema::runs::created_at.desc(), crate::schema::runs::id.desc()))
         .select(RunBranch::as_select())
@@ -373,9 +376,13 @@ pub struct FailedTests {
 
 pub async fn failed_tests(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
+    project_ids: &[crate::types::ProjectId],
+    kinds: &[crate::types::JobKind],
     since: time::OffsetDateTime,
 ) -> Result<Vec<FailedTests>, crate::Error> {
+    if project_ids.is_empty() || kinds.is_empty() {
+        return Ok(Vec::new());
+    }
     crate::schema::job_failed_tests::table
         .inner_join(
             crate::schema::jobs::table
@@ -384,7 +391,8 @@ pub async fn failed_tests(
         .inner_join(
             crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
-        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::project_id.eq_any(project_ids))
+        .filter(crate::schema::jobs::kind.eq_any(kinds))
         .filter(crate::schema::runs::created_at.ge(since))
         .order((
             crate::schema::job_failed_tests::job_id.desc(),
