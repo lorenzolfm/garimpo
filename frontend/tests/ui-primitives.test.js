@@ -244,7 +244,7 @@ describe("native control semantics", () => {
   });
 
   it("computes nextEnabledOptionIndex while skipping disabled options", async () => {
-    const { nextEnabledOptionIndex } =
+    const { nextEnabledOptionIndex, SEGMENTED_TOGGLE_OPTIONS_MAX } =
       /** @type {typeof import("../src/lib/components/ui/SegmentedToggle.svelte")} */ (
         await vite.ssrLoadModule("/src/lib/components/ui/SegmentedToggle.svelte")
       );
@@ -275,6 +275,15 @@ describe("native control semantics", () => {
     assert.equal(nextEnabledOptionIndex(withDisabled, 3, "Home"), 1);
     assert.equal(nextEnabledOptionIndex(withDisabled, 1, "End"), 3);
 
+    const singleEnabled = [
+      { value: "fixed", label: "Fixed slots" },
+      { value: "budget", label: "Budget leasing", disabled: true },
+    ];
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "ArrowRight"), 0);
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "ArrowLeft"), 0);
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "Home"), 0);
+    assert.equal(nextEnabledOptionIndex(singleEnabled, 0, "End"), 0);
+
     const allDisabled = [
       { value: "a", label: "A", disabled: true },
       { value: "b", label: "B", disabled: true },
@@ -288,6 +297,14 @@ describe("native control semantics", () => {
       () => nextEnabledOptionIndex([{ value: "a", label: "A" }], 0, "ArrowRight"),
       /at least two options/,
     );
+    const tooManyOptions = Array.from({ length: SEGMENTED_TOGGLE_OPTIONS_MAX + 1 }, (_, i) => ({
+      value: `opt-${i}`,
+      label: `Option ${i}`,
+    }));
+    assert.throws(
+      () => nextEnabledOptionIndex(tooManyOptions, 0, "ArrowRight"),
+      /supports at most/,
+    );
     assert.throws(
       () => nextEnabledOptionIndex(allEnabled, 3, "ArrowRight"),
       /option index out of bounds/,
@@ -296,10 +313,18 @@ describe("native control semantics", () => {
       () => nextEnabledOptionIndex(allEnabled, -1, "ArrowLeft"),
       /option index out of bounds/,
     );
+    assert.throws(
+      () => nextEnabledOptionIndex(allEnabled, 1.5, "ArrowRight"),
+      /option index out of bounds/,
+    );
+    assert.throws(
+      () => nextEnabledOptionIndex(allEnabled, Number.NaN, "ArrowRight"),
+      /option index out of bounds/,
+    );
   });
 
   it("applies roving tabindex, touch sizing, responsive grids, and disabled hints", async () => {
-    const { default: SegmentedToggle } = await vite.ssrLoadModule(
+    const { default: SegmentedToggle, SEGMENTED_TOGGLE_OPTIONS_MAX } = await vite.ssrLoadModule(
       "/src/lib/components/ui/SegmentedToggle.svelte",
     );
 
@@ -430,6 +455,24 @@ describe("native control semantics", () => {
       ),
     );
 
+    const multipleHints = render(SegmentedToggle, {
+      props: {
+        id: "multi-hints",
+        label: "Mode",
+        disabled: true,
+        value: "a",
+        options: [
+          { value: "a", label: "Alpha" },
+          { value: "b", label: " Beta ", disabled: true, title: "Requires GPU" },
+          { value: "c", label: "Gamma", disabled: true, title: "Not supported" },
+        ],
+      },
+    });
+    assert.match(
+      multipleHints.body,
+      /<p[^>]*id="multi-hints-hint"[^>]*>\s*Beta: Requires GPU · Gamma: Not supported\s*<\/p>/,
+    );
+
     const groupDisabled = render(SegmentedToggle, {
       props: {
         id: "all-group-disabled",
@@ -446,5 +489,78 @@ describe("native control semantics", () => {
     assert.equal(groupDisabled.body.match(/tabindex="-1"/g)?.length, 2);
     assert.doesNotMatch(groupDisabled.body, /aria-describedby=/);
     assert.doesNotMatch(groupDisabled.body, /id="all-group-disabled-hint"/);
+
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            id: "   ",
+            label: "Blank ID",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "B" },
+            ],
+          },
+        }).body,
+      /id must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Blank option",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "   " },
+            ],
+          },
+        }).body,
+      /option label must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Duplicate values",
+            value: "a",
+            options: [
+              { value: "a", label: "First" },
+              { value: "a", label: "Second" },
+            ],
+          },
+        }).body,
+      /option value must be unique/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Prototype tone",
+            tone: "toString",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "B" },
+            ],
+          },
+        }).body,
+      /unknown SegmentedToggleTone/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Too many",
+            value: "opt-0",
+            options: Array.from({ length: SEGMENTED_TOGGLE_OPTIONS_MAX + 1 }, (_, i) => ({
+              value: `opt-${i}`,
+              label: `Option ${i}`,
+            })),
+          },
+        }).body,
+      /supports at most/,
+    );
   });
 });
