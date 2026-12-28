@@ -305,6 +305,24 @@ describe("checks page", () => {
     assert.ok(!calls.includes("ListInbox"));
   });
 
+  it("refuses malformed source checks without breaking the rest of the page", async () => {
+    const { InboxCheckSource: Source } = loops;
+    for (const malformed of [
+      [
+        { source: Source.SENTINEL, checkedAt: at },
+        { source: Source.SENTINEL, checkedAt: at },
+      ],
+      [{ source: Source.SENTINEL }],
+      [{ source: Source.SENTINEL, failure: { error: "Prometheus is down" } }],
+      [{ source: Source.SENTINEL, failure: { since: at, error: "   " } }],
+    ]) {
+      checks = malformed;
+      const body = await read();
+      assert.match(body, /2 of 5/);
+      assert.doesNotMatch(body, /Last worked|Never worked/);
+    }
+  });
+
   it("links back to the inbox", async () => {
     assert.match(await read(), /<a href="\/inbox"[^>]*>← Inbox/);
   });

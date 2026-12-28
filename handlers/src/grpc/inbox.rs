@@ -212,6 +212,7 @@ fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
 }
 
 pub(super) fn proto_check(check: features::checks::SourceCheck) -> crate::proto::InboxCheck {
+    assert!(check.checked_at.is_some() || check.failure.is_some());
     let source = match check.source {
         database::types::inbox::CheckSource::Sentinel => crate::proto::InboxCheckSource::Sentinel,
         database::types::inbox::CheckSource::Insights => crate::proto::InboxCheckSource::Insights,

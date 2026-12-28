@@ -80,9 +80,11 @@ before(async () => {
           loop: loops[0],
           runs: loops[0].lastRun ? [loops[0].lastRun] : [],
           suggestions: detail.item?.suggestion ? [detail.item.suggestion] : [],
-          template: templates.find(
-            (candidate) => candidate.settings?.template === loops[0].settings?.template,
-          ),
+          template: loops[0].settings?.template
+            ? templates.find(
+                (candidate) => candidate.settings?.template === loops[0].settings?.template,
+              )
+            : undefined,
         };
       case "GetProjectLoops":
         return { projectPublicId: projectId, loops, templates, context: contextItems };

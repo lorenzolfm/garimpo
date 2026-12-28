@@ -1416,13 +1416,10 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         let features::loops::LoopOutcome::Found(found) = outcome else {
             return Err(loop_not_found());
         };
-        let template = found
-            .summary
-            .found
-            .template
-            .as_deref()
-            .and_then(features::loops::templates::find)
-            .map(proto_template);
+        let template = features::loops::templates::of(&found.summary.found).map(|template| {
+            assert_eq!(found.summary.found.template.as_deref(), Some(template.slug));
+            proto_template(template)
+        });
         Ok(tonic::Response::new(crate::proto::GetLoopResponse {
             project_slug: found.project.slug.as_str().to_owned(),
             r#loop: Some(proto_loop(&found.summary)),

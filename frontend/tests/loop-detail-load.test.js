@@ -144,4 +144,14 @@ describe("loop detail loader", () => {
     assert.equal(code, 404);
     assert.ok(!calls.includes("GetProjectLoops"));
   });
+
+  it("rejects a GetLoop response whose template disagrees with the loop", async () => {
+    assert.ok(loopResponse.template?.settings);
+    loopResponse.template.settings.template = "ci-speed";
+    assert.equal((await garimpo.page(path)).status, 500);
+
+    assert.ok(loopResponse.loop?.settings);
+    loopResponse.loop.settings.template = undefined;
+    assert.equal((await garimpo.page(path)).status, 500);
+  });
 });

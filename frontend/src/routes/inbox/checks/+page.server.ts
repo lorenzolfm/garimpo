@@ -26,14 +26,10 @@ async function part<T>(
   }
 }
 
-function listChecks(token: string) {
-  return listSourceChecks(token);
-}
-
 export const load: PageServerLoad = async ({ locals }) => {
   const { token } = requireAuthenticatedSession(locals);
   const [checks, status, learning] = await Promise.all([
-    part(listChecks(token), loopsProblem),
+    part(listSourceChecks(token), loopsProblem),
     part(getSentinelStatus(), sentinelProblem),
     part(getLearning(), sentinelProblem),
   ]);
