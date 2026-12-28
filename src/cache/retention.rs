@@ -1,8 +1,15 @@
+use std::os::unix::fs::MetadataExt as _;
+
 const PRUNE_BATCHES_MAX: usize = 64;
+const UNLINK_CHUNK: u16 = 64;
 const UPSTREAM_PAGES_MAX: usize = 4096;
 const RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(30);
 const MACHINE_MAX_AGE_DEFAULT: time::Duration = time::Duration::days(3);
 const INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
+
+const _: () = assert!(PRUNE_BATCHES_MAX > 0);
+const _: () = assert!(UNLINK_CHUNK > 0);
+const _: () = assert!(UNLINK_CHUNK <= database::queries::nix_cache::PRUNE_BATCH);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
@@ -71,39 +78,109 @@ fn ignore_missing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     }
 }
 
-async fn remove_locked(
+struct LockedNar {
+    hash: database::types::Sha256Digest,
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+fn lock_unlink_chunk(
     store: &crate::cache::store::LocalNarStore,
-    lock: std::fs::File,
+    hashes: &[database::types::Sha256Digest],
+) -> Result<Vec<LockedNar>, stop::Error> {
+    assert_ne!(hashes.len(), 0);
+    assert!(hashes.len() <= usize::from(UNLINK_CHUNK));
+    let mut locked = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        let path = store.nar_path(hash);
+        let Some(metadata) = ignore_missing(std::fs::symlink_metadata(&path))? else {
+            continue;
+        };
+        if !metadata.is_file() {
+            ignore_missing(std::fs::remove_file(&path))?;
+            continue;
+        }
+        let Some(file) = ignore_missing(std::fs::File::open(&path))? else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {},
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let file_meta = file.metadata()?;
+        let Some(current_meta) = ignore_missing(std::fs::symlink_metadata(&path))? else {
+            continue;
+        };
+        if !current_meta.is_file()
+            || current_meta.dev() != file_meta.dev()
+            || current_meta.ino() != file_meta.ino()
+        {
+            continue;
+        }
+        locked.push(LockedNar { hash: *hash, path, file });
+    }
+    assert!(locked.len() <= hashes.len());
+    Ok(locked)
+}
+
+fn unlink_locked_chunk(
+    locked: Vec<LockedNar>,
+    known: &std::collections::BTreeSet<database::types::Sha256Digest>,
+) -> Result<(), stop::Error> {
+    assert_ne!(locked.len(), 0);
+    assert!(locked.len() <= usize::from(UNLINK_CHUNK));
+    assert!(known.len() <= locked.len());
+    for entry in locked {
+        if !known.contains(&entry.hash) {
+            ignore_missing(std::fs::remove_file(&entry.path))?;
+        }
+        drop(entry.file);
+    }
+    Ok(())
+}
+
+async fn remove_unreferenced(
+    pool: &database::Pool,
+    store: &crate::cache::store::LocalNarStore,
     hashes: Vec<database::types::Sha256Digest>,
 ) -> Result<(), stop::Error> {
     assert!(hashes.len() <= usize::from(database::queries::nix_cache::PRUNE_BATCH));
     if hashes.is_empty() {
         return Ok(());
     }
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || {
-        for hash in hashes {
-            let path = store.nar_path(&hash);
-            let Some(metadata) = ignore_missing(std::fs::symlink_metadata(&path))? else {
-                continue;
-            };
-            if !metadata.is_file() {
-                ignore_missing(std::fs::remove_file(path))?;
-                continue;
-            }
-            let Some(file) = ignore_missing(std::fs::File::open(&path))? else { continue };
-            match file.try_lock() {
-                Ok(()) => {
-                    ignore_missing(std::fs::remove_file(path))?;
-                },
-                Err(std::fs::TryLockError::WouldBlock) => {},
-                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-            }
+    store.wait_for_readers().await?;
+    for chunk in hashes.chunks(usize::from(UNLINK_CHUNK)) {
+        let chunk = chunk.to_vec();
+        let store_clone = store.clone();
+        let locked =
+            tokio::task::spawn_blocking(move || lock_unlink_chunk(&store_clone, &chunk)).await??;
+        if locked.is_empty() {
+            continue;
         }
-        drop(lock);
-        Ok(())
-    })
-    .await?
+        let candidates: Vec<_> = locked.iter().map(|entry| entry.hash).collect();
+        let candidate_count = candidates.len();
+        let known = database::within(
+            database::Budget::of(1),
+            pool.read(async move |connection| {
+                database::queries::nix_cache::known_nars(connection, &candidates).await
+            }),
+        )
+        .await?;
+        let known: std::collections::BTreeSet<_> = known.into_iter().collect();
+        assert!(known.len() <= candidate_count);
+        tokio::task::spawn_blocking(move || unlink_locked_chunk(locked, &known)).await??;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "testing")]
+pub async fn remove_unreferenced_for_test(
+    pool: &database::Pool,
+    store: &crate::cache::store::LocalNarStore,
+    hashes: Vec<database::types::Sha256Digest>,
+) -> Result<(), stop::Error> {
+    remove_unreferenced(pool, store, hashes).await
 }
 
 async fn remove_orphans(
@@ -111,8 +188,12 @@ async fn remove_orphans(
     store: &crate::cache::store::LocalNarStore,
     mut hashes: Vec<database::types::Sha256Digest>,
 ) -> Result<(), stop::Error> {
-    let lock = store.lock(crate::cache::store::LockMode::Exclusive).await?;
+    assert!(hashes.len() <= usize::from(database::queries::nix_cache::PRUNE_BATCH));
+    if hashes.is_empty() {
+        return Ok(());
+    }
     let query = hashes.clone();
+    let candidate_count = query.len();
     let known = database::within(
         database::Budget::of(1),
         pool.read(async move |connection| {
@@ -121,8 +202,9 @@ async fn remove_orphans(
     )
     .await?;
     let known: std::collections::BTreeSet<_> = known.into_iter().collect();
+    assert!(known.len() <= candidate_count);
     hashes.retain(|hash| !known.contains(hash));
-    remove_locked(store, lock, hashes).await
+    remove_unreferenced(pool, store, hashes).await
 }
 
 async fn reconcile(
@@ -212,13 +294,16 @@ pub async fn collect(
     store: &crate::cache::store::LocalNarStore,
     policy: Policy,
 ) -> Result<usize, stop::Error> {
+    let Some(collector_lock) = store.try_lock_retention().await? else {
+        tracing::info!("skipping Nix cache cleanup because another collection is active");
+        return Ok(0);
+    };
     let Policy { max_age, max_bytes, target_bytes, machines } = policy;
     let upstream = mark_upstream(pool).await?;
     let machine_paths = prune_machine_paths(pool, machines).await?;
     let mut budget = None;
     let mut removed = 0_usize;
     for _ in 0..PRUNE_BATCHES_MAX {
-        let lock = store.lock(crate::cache::store::LockMode::Exclusive).await?;
         let (limit, victims) = database::within(
             database::Budget::of(1),
             pool.write(async move |connection| {
@@ -239,7 +324,7 @@ pub async fn collect(
         }
         budget = Some(limit);
         let count = victims.len();
-        remove_locked(store, lock, victims).await?;
+        remove_unreferenced(pool, store, victims).await?;
         removed += count;
         if count < usize::from(database::queries::nix_cache::PRUNE_BATCH) {
             break;
@@ -266,6 +351,7 @@ pub async fn collect(
         target_bytes,
         "collected Nix cache"
     );
+    drop(collector_lock);
     Ok(removed)
 }
 
