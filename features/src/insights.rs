@@ -4,11 +4,15 @@ pub(crate) mod wording;
 pub const BASELINE_DAYS_DEFAULT: u16 = 30;
 pub const BASELINE_DAYS_MAX: u16 = 365;
 pub const WEEKLY_RECHECK_DAYS: i64 = 7;
+pub const REFLECT_TRANSACTIONS_MAX: u16 = 4;
+const PENDING_EVALUATIONS_MAX: u16 = 2 * database::queries::insights::REFLECT_BATCH_MAX;
 const ISSUE_FETCH_CONCURRENCY_MAX: usize = 8;
 
 const _: () = assert!(BASELINE_DAYS_DEFAULT >= 1);
 const _: () = assert!(BASELINE_DAYS_DEFAULT <= BASELINE_DAYS_MAX);
 const _: () = assert!(WEEKLY_RECHECK_DAYS == 7);
+const _: () = assert!(REFLECT_TRANSACTIONS_MAX == 4);
+const _: () = assert!(PENDING_EVALUATIONS_MAX == 256);
 const _: () = assert!(ISSUE_FETCH_CONCURRENCY_MAX >= 1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1064,12 +1068,10 @@ pub async fn reflect_once(
         }
     }
 
-    let (evaluated, rechecked, regressed) = pool
-        .write(async move |connection| {
+    let mut pending_evaluations: Vec<PendingEvaluation> = pool
+        .read(async move |connection| {
             let now = connection.now().get();
-            let mut evaluated_count: u32 = 0;
-            let mut rechecked_count: u32 = 0;
-            let mut regressed_count: u32 = 0;
+            let mut pending = Vec::new();
 
             let tracking = database::queries::insights::list_tracking_insights(
                 connection,
@@ -1122,19 +1124,7 @@ pub async fn reflect_once(
                 .unwrap_or_else(|error| {
                     unreachable!("now >= min_end > tracking_started_at: {error}")
                 });
-                if matches!(
-                    database::queries::insights::record_evaluation(
-                        connection,
-                        insight.id,
-                        database::queries::insights::ExpectedEvaluationState::Tracking,
-                        outcome,
-                        evaluation,
-                    )
-                    .await?,
-                    database::queries::insights::RecordEvaluationOutcome::Recorded(_)
-                ) {
-                    evaluated_count = evaluated_count.saturating_add(1);
-                }
+                pending.push(PendingEvaluation::initial(insight.id, outcome, evaluation));
             }
 
             let recheck_cutoff = now - time::Duration::days(WEEKLY_RECHECK_DAYS);
@@ -1189,38 +1179,115 @@ pub async fn reflect_once(
                     now,
                 )
                 .unwrap_or_else(|error| unreachable!("now > recent_start: {error}"));
-                if matches!(
-                    database::queries::insights::record_evaluation(
-                        connection,
-                        insight.id,
-                        database::queries::insights::ExpectedEvaluationState::Evaluated {
-                            outcome: insight.outcome,
-                            previous_evaluated_at: insight.evaluation.evaluated_at(),
-                        },
-                        next_outcome,
-                        evaluation,
-                    )
-                    .await?,
-                    database::queries::insights::RecordEvaluationOutcome::Recorded(_)
-                ) {
-                    rechecked_count = rechecked_count.saturating_add(1);
-                    if insight.outcome != database::types::insights::InsightOutcomeState::Worse
-                        && next_outcome == database::types::insights::InsightOutcomeState::Worse
-                    {
-                        regressed_count = regressed_count.saturating_add(1);
-                    }
-                }
+                pending.push(PendingEvaluation::recheck(
+                    insight.id,
+                    insight.outcome,
+                    insight.evaluation.evaluated_at(),
+                    next_outcome,
+                    evaluation,
+                ));
             }
 
-            assert!(regressed_count <= rechecked_count);
-            Ok((evaluated_count, rechecked_count, regressed_count))
+            Ok(pending)
         })
         .await?;
 
-    summary.evaluated = evaluated;
-    summary.rechecked = rechecked;
-    summary.regressed = regressed;
+    assert!(pending_evaluations.len() <= usize::from(PENDING_EVALUATIONS_MAX));
+    if !pending_evaluations.is_empty() {
+        pending_evaluations.sort_unstable_by_key(|entry| *entry.insight_id);
+        assert!(
+            pending_evaluations.windows(2).all(|pair| *pair[0].insight_id < *pair[1].insight_id)
+        );
+        let (evaluated, rechecked, regressed) = pool
+            .write(async move |connection| {
+                let mut evaluated_count: u32 = 0;
+                let mut rechecked_count: u32 = 0;
+                let mut regressed_count: u32 = 0;
+                for entry in &pending_evaluations {
+                    match database::queries::insights::record_evaluation(
+                        connection,
+                        entry.insight_id,
+                        entry.expected,
+                        entry.outcome,
+                        entry.evaluation,
+                    )
+                    .await?
+                    {
+                        database::queries::insights::RecordEvaluationOutcome::Recorded(_) => {
+                            match entry.expected {
+                                database::queries::insights::ExpectedEvaluationState::Tracking => {
+                                    evaluated_count = evaluated_count.saturating_add(1);
+                                },
+                                database::queries::insights::ExpectedEvaluationState::Evaluated {
+                                    outcome: previous_outcome,
+                                    ..
+                                } => {
+                                    rechecked_count = rechecked_count.saturating_add(1);
+                                    if previous_outcome
+                                        != database::types::insights::InsightOutcomeState::Worse
+                                        && entry.outcome
+                                            == database::types::insights::InsightOutcomeState::Worse
+                                    {
+                                        regressed_count = regressed_count.saturating_add(1);
+                                    }
+                                },
+                            }
+                        },
+                        database::queries::insights::RecordEvaluationOutcome::StateChanged => {},
+                    }
+                }
+                let batch_max = u32::from(database::queries::insights::REFLECT_BATCH_MAX);
+                assert!(evaluated_count <= batch_max);
+                assert!(rechecked_count <= batch_max);
+                assert!(regressed_count <= rechecked_count);
+                let total_recorded = usize::try_from(evaluated_count + rechecked_count)
+                    .unwrap_or_else(|_| unreachable!("bounded by PENDING_EVALUATIONS_MAX"));
+                assert!(total_recorded <= pending_evaluations.len());
+                Ok((evaluated_count, rechecked_count, regressed_count))
+            })
+            .await?;
+
+        summary.evaluated = evaluated;
+        summary.rechecked = rechecked;
+        summary.regressed = regressed;
+    }
+
     Ok(summary)
+}
+
+struct PendingEvaluation {
+    insight_id: database::types::InsightId,
+    expected: database::queries::insights::ExpectedEvaluationState,
+    outcome: database::types::insights::InsightOutcomeState,
+    evaluation: database::types::insights::InsightEvaluation,
+}
+
+impl PendingEvaluation {
+    fn initial(
+        insight_id: database::types::InsightId,
+        outcome: database::types::insights::InsightOutcomeState,
+        evaluation: database::types::insights::InsightEvaluation,
+    ) -> Self {
+        let expected = database::queries::insights::ExpectedEvaluationState::Tracking;
+        assert!(expected.allows_transition(outcome));
+        Self { insight_id, expected, outcome, evaluation }
+    }
+
+    fn recheck(
+        insight_id: database::types::InsightId,
+        previous_outcome: database::types::insights::InsightOutcomeState,
+        previous_evaluated_at: time::OffsetDateTime,
+        outcome: database::types::insights::InsightOutcomeState,
+        evaluation: database::types::insights::InsightEvaluation,
+    ) -> Self {
+        let expected = database::queries::insights::ExpectedEvaluationState::Evaluated {
+            outcome: previous_outcome,
+            previous_evaluated_at,
+        };
+        assert!(expected.allows_transition(outcome));
+        assert!(evaluation.evaluated_at() > previous_evaluated_at);
+        Self { insight_id, expected, outcome, evaluation }
+    }
 }
 
 #[cfg(test)]

@@ -176,6 +176,7 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
         "create_schedule",
         "book_slot",
         "cancel_slot",
+        "set_schedule_enabled",
         "set_project_observability",
         "upsert_project_probe",
         "delete_project_probe",
@@ -200,7 +201,7 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
         .query_one("SELECT count(*) FROM admin_log_answers WHERE code = 7", &[])
         .await
         .unwrap();
-    assert_eq!(refused.get::<_, i64>(0), 11);
+    assert_eq!(refused.get::<_, i64>(0), 12);
 
     let (status, _, bytes) = post_mcp(
         &router,
@@ -1117,7 +1118,7 @@ async fn schedule_create_slot_booking_conflict_cancellation_and_audit_attributio
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let writer_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 24);
 
     let project = upsert_test_project(&pool, "garimpo", 301, true).await;
     let disabled = upsert_test_project(&pool, "archived", 302, false).await;
@@ -1387,6 +1388,296 @@ async fn schedule_create_slot_booking_conflict_cancellation_and_audit_attributio
     let recorded_schedule_actions: i64 =
         client.query_one("SELECT count(*) FROM mcp_schedule_actions", &[]).await.unwrap().get(0);
     assert_eq!(recorded_schedule_actions, 5);
+
+    closer.close();
+}
+
+#[tokio::test]
+async fn set_schedule_enabled_toggles_slots_audits_and_shares_hourly_budget() {
+    use seal::Open as _;
+
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let state = handlers::mcp::McpState::new(pool.clone(), cipher.clone()).with_writes(
+        features::mcp::WriteSettings {
+            runs_per_hour: std::num::NonZeroU16::new(3).unwrap(),
+            trigger: None,
+            commit: features::admin_logs::RunningCommit::NONE,
+        },
+    );
+    let router = handlers::mcp::router(state);
+
+    let project = upsert_test_project(&pool, "garimpo", 304, true).await;
+    let writer = mint_writer(&pool, "toggler").await;
+
+    let created = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "create_schedule",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "mutation",
+                "capacity_unit": "desktop-0",
+                "days_of_week": 127,
+                "start_minute_of_day": 120,
+                "time_zone": "UTC",
+                "duration_seconds": 3600,
+                "enabled": true,
+            }),
+        )
+        .await,
+    );
+    let schedule_id = created["schedule"]["public_id"].as_str().unwrap().to_owned();
+    let materialized = created["materialized_slots"].as_array().unwrap();
+    assert!(materialized.len() >= 2, "{created}");
+    let kept_slot_id = materialized[0]["public_id"].as_str().unwrap().to_owned();
+    let conflict_starts_at = materialized[1]["starts_at"].as_str().unwrap().to_owned();
+    let conflict_ends_at = materialized[1]["ends_at"].as_str().unwrap().to_owned();
+
+    let run_outcome = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Schedule,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "garimpo[bot]".parse().unwrap(),
+                jobs: vec![features::runs::TriggerJobSpec {
+                    name: "mutation:core".parse().unwrap(),
+                    kind: database::types::JobKind::Mutation,
+                    target_public_id: None,
+                    depends_on: Vec::new(),
+                    required_arch: database::types::WorkerArch::X86_64,
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({}),
+                    max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                }],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let features::runs::TriggerRunOutcome::Created { run: active_run, .. } = run_outcome else {
+        panic!("expected run");
+    };
+    client
+        .execute(
+            "UPDATE slots SET status = 'active', run_id = $1 WHERE public_id = $2::text::uuid",
+            &[&*active_run.id, &kept_slot_id],
+        )
+        .await
+        .unwrap();
+
+    let disabled = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "set_schedule_enabled",
+            serde_json::json!({
+                "public_id": schedule_id,
+                "enabled": false,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(disabled["schedule"]["enabled"], serde_json::json!(false));
+    assert_eq!(disabled["removed_future_slots_count"], serde_json::json!(materialized.len() - 1));
+    assert_eq!(disabled["materialized_slots_count"], serde_json::json!(0));
+    assert_eq!(disabled["actor"], serde_json::json!("mcp:toggler"));
+
+    let active_status: String = client
+        .query_one(
+            "SELECT status::text FROM slots WHERE public_id = $1::text::uuid",
+            &[&kept_slot_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(active_status, "active");
+
+    let active_only = tool_json(
+        &call_tool(&router, &writer, "list_schedules", serde_json::json!({ "project": "garimpo" }))
+            .await,
+    );
+    assert_eq!(active_only["schedules"].as_array().unwrap().len(), 0);
+
+    let with_disabled = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "list_schedules",
+            serde_json::json!({ "project": "garimpo", "include_disabled": true }),
+        )
+        .await,
+    );
+    assert_eq!(with_disabled["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(with_disabled["schedules"][0]["public_id"], serde_json::json!(schedule_id));
+    assert_eq!(with_disabled["schedules"][0]["enabled"], serde_json::json!(false));
+
+    let missing = call_tool(
+        &router,
+        &writer,
+        "set_schedule_enabled",
+        serde_json::json!({
+            "public_id": "01900000-0000-7000-8000-000000000099",
+            "enabled": true,
+        }),
+    )
+    .await;
+    assert_eq!(missing["result"]["isError"], serde_json::json!(true), "{missing}");
+
+    let blocking_slot = database::within(
+        database::Budget::of(1),
+        features::schedules::book_slot(
+            &pool,
+            features::schedules::BookSlotRequest {
+                project_public_id: project.public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "desktop-0".parse().unwrap(),
+                starts_at: time::OffsetDateTime::parse(
+                    &conflict_starts_at,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap(),
+                ends_at: time::OffsetDateTime::parse(
+                    &conflict_ends_at,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let features::schedules::BookSlotOutcome::Booked(blocking) = blocking_slot else {
+        panic!("expected blocking slot");
+    };
+
+    let conflicted = call_tool(
+        &router,
+        &writer,
+        "set_schedule_enabled",
+        serde_json::json!({
+            "public_id": schedule_id,
+            "enabled": true,
+        }),
+    )
+    .await;
+    assert_eq!(conflicted["result"]["isError"], serde_json::json!(true), "{conflicted}");
+    let conflict_payload: serde_json::Value =
+        serde_json::from_str(conflicted["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(conflict_payload["error"], serde_json::json!("slot_conflict"));
+    assert_eq!(
+        conflict_payload["conflict"]["conflicting_slot_public_id"],
+        serde_json::json!(blocking.slot.public_id.to_string())
+    );
+
+    let cancelled_blocking = database::within(
+        database::Budget::of(1),
+        features::schedules::cancel_slot(&pool, blocking.slot.public_id),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(cancelled_blocking, features::schedules::CancelSlotOutcome::Cancelled(_)));
+
+    client
+        .execute("UPDATE projects SET enabled = false WHERE id = $1", &[&*project.id])
+        .await
+        .unwrap();
+    let disabled_project = call_tool(
+        &router,
+        &writer,
+        "set_schedule_enabled",
+        serde_json::json!({
+            "public_id": schedule_id,
+            "enabled": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        disabled_project["result"]["isError"],
+        serde_json::json!(true),
+        "{disabled_project}"
+    );
+    assert!(disabled_project.to_string().contains("project disabled"), "{disabled_project}");
+
+    client
+        .execute("UPDATE projects SET enabled = true WHERE id = $1", &[&*project.id])
+        .await
+        .unwrap();
+
+    let reenabled = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "set_schedule_enabled",
+            serde_json::json!({
+                "public_id": schedule_id,
+                "enabled": true,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(reenabled["schedule"]["enabled"], serde_json::json!(true));
+    assert_eq!(reenabled["removed_future_slots_count"], serde_json::json!(0));
+    assert_eq!(reenabled["materialized_slots_count"], serde_json::json!(materialized.len() - 1));
+    assert_eq!(reenabled["actor"], serde_json::json!("mcp:toggler"));
+
+    let exhausted = call_tool(
+        &router,
+        &writer,
+        "set_schedule_enabled",
+        serde_json::json!({
+            "public_id": schedule_id,
+            "enabled": false,
+        }),
+    )
+    .await;
+    assert_eq!(exhausted["result"]["isError"], serde_json::json!(true), "{exhausted}");
+    assert!(exhausted.to_string().contains("hourly budget exhausted"), "{exhausted}");
+
+    let toggle_actions: i64 = client
+        .query_one(
+            "SELECT count(*) FROM mcp_schedule_actions WHERE tool = 'set_schedule_enabled'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(toggle_actions, 2);
+
+    let audit_rows = client
+        .query(
+            "SELECT a.code, l.body
+             FROM admin_logs l
+             JOIN admin_log_answers a ON a.admin_log_id = l.id
+             WHERE l.method = '/garimpo.admin.v1.AdminService/McpSetScheduleEnabled'
+             ORDER BY l.id ASC",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_rows.len(), 6);
+    let mut ok_count = 0usize;
+    for row in audit_rows {
+        let code: i16 = row.get(0);
+        let sealed: Vec<u8> = row.get(1);
+        let bytes = cipher.open::<seal::AdminLog, Vec<u8>, _>(sealed.as_slice()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["actor"], serde_json::json!("mcp:toggler"));
+        assert_eq!(body["token_name"], serde_json::json!("toggler"));
+        assert_eq!(body["tool"], serde_json::json!("set_schedule_enabled"));
+        if code == 0 {
+            ok_count += 1;
+        }
+    }
+    assert_eq!(ok_count, 2);
 
     closer.close();
 }

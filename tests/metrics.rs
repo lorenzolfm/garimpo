@@ -59,6 +59,7 @@ impl features::webhook_recovery::HookDeliveries for OneMissed {
     {
         assert_eq!(cursor, None);
         let missed = features::webhook_recovery::HookDelivery {
+            repository_id: None,
             id: 1,
             guid: database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
                 "delivery-metrics-missed",

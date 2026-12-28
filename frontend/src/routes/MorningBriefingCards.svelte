@@ -2,7 +2,7 @@
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import GradeLabel from "$lib/components/inbox/GradeLabel.svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
-  import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { Button, SectionHeading, Skeleton, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { kindHref } from "$lib/inbox";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
@@ -11,8 +11,10 @@
     capacityStatusBadge,
     slotStatusTone,
     type BriefingViewState,
+    type CapacityStatusBadge,
   } from "$lib/morning-briefing";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
+  import type { LifecycleState } from "$lib/visual-system";
 
   interface Props {
     state: BriefingViewState;
@@ -24,20 +26,17 @@
 
   const cardClass = $derived(
     state.kind === "disconnected"
-      ? "flex min-h-[196px] flex-col justify-between opacity-75"
-      : "flex min-h-[196px] flex-col justify-between",
-  );
-  const placeholderTone = $derived(
-    state.kind === "loading" ? "text-fg-secondary" : "text-fg-muted",
+      ? "flex h-full flex-col justify-between opacity-75"
+      : "flex h-full flex-col justify-between",
   );
   const linkClass =
     "inline-flex min-h-9 shrink-0 items-center gap-1 rounded-control px-2 -mx-2 py-1.5 text-xs " +
     "font-medium whitespace-nowrap text-fg-primary underline underline-offset-4 " +
     "transition-colors hover:bg-surface-subtle hover:decoration-2";
   const rowLinkClass =
-    "group flex items-start justify-between gap-3 rounded-control border border-border-control " +
-    "bg-surface-subtle px-3 py-2.5 transition-colors hover:border-fg-secondary " +
-    "hover:bg-surface-elevated";
+    "group flex items-center justify-between gap-2.5 rounded-control border " +
+    "border-border-control bg-surface-subtle px-3 py-2 transition-colors " +
+    "hover:border-fg-secondary hover:bg-surface-elevated";
   const rowTitleClass = "truncate text-sm font-medium text-fg-primary group-hover:underline";
 
   function failureBadgeLabel(count: number): string {
@@ -47,51 +46,64 @@
   function configSyncBadgeLabel(count: number): string {
     return `${count} config sync ${count === 1 ? "error" : "errors"}`;
   }
+
+  function capacityBadgeState(badge: CapacityStatusBadge): LifecycleState {
+    if (badge.tone === "ok") {
+      return "online";
+    }
+    return badge.label === "0 ready" ? "held" : "offline";
+  }
+
+  const loadingStatusLabel = $derived(
+    state.kind === "loading"
+      ? "Loading morning briefing…"
+      : state.kind === "checking"
+        ? "Checking control plane status…"
+        : null,
+  );
 </script>
 
 {#snippet inlineError(problem: string, retryLabel: string)}
   <div
     role="status"
-    class="mt-4 flex flex-col gap-2.5 rounded-control border border-status-error-border
+    class="mt-3.5 flex flex-col gap-2.5 rounded-control border border-status-error-border
            bg-status-error-bg px-3.5 py-3 text-xs"
   >
     <p class="leading-relaxed text-status-error-text">{problem}</p>
     {#if onRetry}
       <div>
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={onRetry}
           disabled={retrying}
           aria-label={retryLabel}
-          class="inline-flex min-h-9 items-center rounded-control border border-border-control
-                 bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg-primary
-                 transition-colors hover:border-fg-secondary hover:bg-surface
-                 disabled:cursor-wait disabled:opacity-70"
+          class="min-h-9 disabled:cursor-wait disabled:opacity-70"
         >
           {retrying ? "Retrying…" : "Retry"}
-        </button>
+        </Button>
       </div>
     {/if}
   </div>
 {/snippet}
 
 {#snippet fallbackCopy()}
-  <p class={["mt-5 text-sm leading-relaxed", placeholderTone]}>
-    {#if state.kind === "disconnected"}
-      Status unavailable while disconnected.
-    {:else if state.kind === "loading"}
-      Loading morning briefing…
-    {:else}
-      Checking control plane status…
-    {/if}
-  </p>
+  {#if state.kind === "disconnected"}
+    <p class="mt-4 text-sm leading-relaxed text-fg-muted">Status unavailable while disconnected.</p>
+  {:else}
+    <Skeleton active variant="briefing" count={2} />
+  {/if}
 {/snippet}
 
 <section
   aria-label="Morning Briefing"
-  class="mt-6 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-6"
+  class="mt-5 grid grid-cols-1 items-stretch gap-4 md:grid-cols-2 lg:grid-cols-6"
 >
-  <SurfaceCard class={[cardClass, "lg:col-span-2"].join(" ")}>
+  {#if loadingStatusLabel !== null}
+    <span role="status" class="sr-only">{loadingStatusLabel}</span>
+  {/if}
+  <SurfaceCard padding="sm" class={[cardClass, "lg:col-span-2"].join(" ")}>
     <div>
       <div class="flex items-center justify-between gap-3">
         <SectionHeading title="Machines & Capacity">
@@ -143,7 +155,13 @@
                 </p>
                 <p class="mt-0.5 text-xs text-fg-muted">Ready concurrency slots</p>
               </div>
-              <StatusBadge size="sm" live={false} tone={badge.tone} label={badge.label} />
+              <StatusBadge
+                size="sm"
+                live={false}
+                tone={badge.tone}
+                state={capacityBadgeState(badge)}
+                label={badge.label}
+              />
             </div>
 
             {#if constraint !== null}
@@ -245,7 +263,7 @@
     </div>
   </SurfaceCard>
 
-  <SurfaceCard class={[cardClass, "lg:col-span-2"].join(" ")}>
+  <SurfaceCard padding="sm" class={[cardClass, "lg:col-span-2"].join(" ")}>
     <div>
       <div class="flex items-center justify-between gap-3">
         <SectionHeading title="Active & Queued Runs">
@@ -272,23 +290,26 @@
           {@render inlineError(activeRuns.problem, "Retry loading active runs")}
         {:else}
           {@const active = activeRuns.data}
-          <div class="mt-4 flex flex-wrap items-center gap-2">
+          <div class="mt-3.5 flex flex-wrap items-center gap-1.5">
             <StatusBadge
               size="sm"
               live={false}
               tone={active.runningCount > 0 ? "info" : "neutral"}
+              state="running"
               label={`${active.runningCount} running`}
             />
             <StatusBadge
               size="sm"
               live={false}
               tone={active.waitingCount > 0 ? "warning" : "neutral"}
+              state="waiting"
               label={`${active.waitingCount} waiting`}
             />
             <StatusBadge
               size="sm"
               live={false}
               tone={active.pendingCount > 0 ? "warning" : "neutral"}
+              state="pending"
               label={`${active.pendingCount} pending`}
             />
             <a
@@ -299,25 +320,26 @@
                 size="sm"
                 live={false}
                 tone={active.held.count > 0 ? "warning" : "neutral"}
+                state="held"
                 label={`${heldRunCountLabel(active.held)} held`}
               />
             </a>
           </div>
 
           {#if active.items.length === 0}
-            <div class="mt-4 space-y-2.5">
+            <div class="mt-3.5 space-y-2">
               <p class="text-sm leading-relaxed text-fg-secondary">
                 Queue is idle. No runs are currently running or waiting for a worker.
               </p>
               <a href="/runs" class={linkClass}>Inspect recent runs</a>
             </div>
           {:else}
-            <ul class="mt-4 space-y-2">
+            <ul class="mt-3.5 space-y-2">
               {#each active.items as run (run.id)}
                 <li>
                   <a href={run.href} class={rowLinkClass}>
-                    <div class="min-w-0 space-y-0.5">
-                      <p class={rowTitleClass}>
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <p class={rowTitleClass} title={`${run.projectSlug} #${run.id}`}>
                         {run.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">#{run.id}</span>
                       </p>
@@ -325,12 +347,13 @@
                         {run.shortRef} · {shortSha(run.headSha)}
                       </p>
                     </div>
-                    <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                    <div class="flex shrink-0 items-center gap-1.5">
                       <RunPriorityBadge {run} />
                       <StatusBadge
                         size="sm"
                         live={false}
                         tone={stateTone(run.state)}
+                        state={run.state}
                         label={runStateLabel(run.state)}
                       />
                     </div>
@@ -346,7 +369,7 @@
     </div>
   </SurfaceCard>
 
-  <SurfaceCard class={[cardClass, "lg:col-span-2"].join(" ")}>
+  <SurfaceCard padding="sm" class={[cardClass, "lg:col-span-2"].join(" ")}>
     <div>
       <div class="flex items-center justify-between gap-3">
         <SectionHeading title="Default-Branch Failures">
@@ -383,20 +406,27 @@
               <a href="/projects" class={linkClass}>Register a project</a>
             </div>
           {:else if failures.failureCount === 0 && failures.configSyncErrorCount === 0}
-            <div class="mt-4 space-y-3">
-              <StatusBadge size="sm" live={false} tone="ok" label="All default branches green" />
+            <div class="mt-3.5 space-y-2.5">
+              <StatusBadge
+                size="sm"
+                live={false}
+                tone="ok"
+                state="ok"
+                label="All default branches green"
+              />
               <p class="text-sm leading-relaxed text-fg-secondary">
                 No recent failures on default branches across {failures.totalProjects}
                 {failures.totalProjects === 1 ? "project" : "projects"}.
               </p>
             </div>
           {:else}
-            <div class="mt-4 flex flex-wrap items-center gap-2">
+            <div class="mt-3.5 flex flex-wrap items-center gap-1.5">
               {#if failures.failureCount > 0}
                 <StatusBadge
                   size="sm"
                   live={false}
                   tone="error"
+                  state="failed"
                   label={failureBadgeLabel(failures.failureCount)}
                 />
               {/if}
@@ -405,16 +435,17 @@
                   size="sm"
                   live={false}
                   tone="error"
+                  state="error"
                   label={configSyncBadgeLabel(failures.configSyncErrorCount)}
                 />
               {/if}
             </div>
-            <ul class="mt-4 space-y-2">
+            <ul class="mt-3.5 space-y-2">
               {#each failures.items as item (item.id)}
                 <li>
                   <a href={item.href} class={rowLinkClass}>
-                    <div class="min-w-0 space-y-0.5">
-                      <p class={rowTitleClass}>
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <p class={rowTitleClass} title={`${item.projectSlug} #${item.id}`}>
                         {item.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">#{item.id}</span>
                       </p>
@@ -459,7 +490,7 @@
     </div>
   </SurfaceCard>
 
-  <SurfaceCard class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
+  <SurfaceCard padding="sm" class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
     <div>
       <SectionHeading title="Insights & Sentinel Alerts">
         {#snippet icon()}
@@ -498,6 +529,7 @@
                 size="sm"
                 live={false}
                 tone={insights.openCount > 0 ? "info" : "neutral"}
+                state={insights.openCount > 0 ? "suggested" : "done"}
                 label={`${insights.openCount}${insights.hasMore ? "+" : ""} open`}
               />
               {#if insights.items.length === 0}
@@ -509,8 +541,8 @@
                   {#each insights.items as insight (insight.id)}
                     <li>
                       <a href={insight.href} class={rowLinkClass}>
-                        <div class="min-w-0 space-y-0.5">
-                          <p class={rowTitleClass}>
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                          <p class={rowTitleClass} title={insight.title}>
                             {insight.title}
                           </p>
                           <p class="truncate font-mono text-xs text-fg-muted">
@@ -549,6 +581,7 @@
                 size="sm"
                 live={false}
                 tone={findings.openCount > 0 ? "warning" : "ok"}
+                state={findings.openCount > 0 ? "error" : "ok"}
                 label={`${findings.openCount}${findings.hasMore ? "+" : ""} open`}
               />
               {#if findings.items.length === 0 && findings.openCount === 0}
@@ -565,8 +598,8 @@
                   {#each findings.items as finding (finding.fingerprint)}
                     <li>
                       <a href={finding.href} class={rowLinkClass}>
-                        <div class="min-w-0 space-y-0.5">
-                          <p class={rowTitleClass}>
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                          <p class={rowTitleClass} title={finding.title}>
                             {finding.title}
                           </p>
                           <p class="truncate font-mono text-xs text-fg-muted">
@@ -590,7 +623,7 @@
     </div>
   </SurfaceCard>
 
-  <SurfaceCard class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
+  <SurfaceCard padding="sm" class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
     <div>
       <div class="flex items-center justify-between gap-3">
         <SectionHeading title="Upcoming Scheduled Windows">
@@ -620,35 +653,37 @@
           {@render inlineError(scheduleSource.problem, "Retry loading scheduled windows")}
         {:else}
           {@const schedule = scheduleSource.data}
-          <div class="mt-4 flex flex-wrap items-center gap-2">
+          <div class="mt-3.5 flex flex-wrap items-center gap-1.5">
             <StatusBadge
               size="sm"
               live={false}
               tone={schedule.activeCount > 0 ? "info" : "neutral"}
+              state="active"
               label={`${schedule.activeCount} active`}
             />
             <StatusBadge
               size="sm"
               live={false}
               tone="neutral"
+              state="scheduled"
               label={`${schedule.scheduledCount} upcoming`}
             />
           </div>
 
           {#if schedule.items.length === 0}
-            <div class="mt-4 space-y-2.5">
+            <div class="mt-3.5 space-y-2">
               <p class="text-sm leading-relaxed text-fg-secondary">
                 No active or upcoming fuzzing or mutation windows scheduled.
               </p>
               <a href="/schedule" class={linkClass}>Book a window</a>
             </div>
           {:else}
-            <ul class="mt-4 space-y-2">
+            <ul class="mt-3.5 space-y-2">
               {#each schedule.items as slot (slot.publicId)}
                 <li>
                   <a href={slot.href} class={rowLinkClass}>
-                    <div class="min-w-0 space-y-0.5">
-                      <p class={rowTitleClass}>
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <p class={rowTitleClass} title={slot.projectSlug}>
                         {slot.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">
                           · {slot.kind} · {slot.capacityUnit}
@@ -662,6 +697,7 @@
                       size="sm"
                       live={false}
                       tone={slotStatusTone(slot.status)}
+                      state={slot.status === "active" ? "active" : "scheduled"}
                       label={slot.status === "active" ? "Active" : "Scheduled"}
                     />
                   </a>

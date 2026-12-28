@@ -153,7 +153,7 @@ export interface InboxSummaryView {
 export interface SourceCheckView {
   source: CheckedSourceName;
   checkedAt: string | null;
-  failure: { since: string | null; error: string } | null;
+  failure: { since: string; error: string } | null;
 }
 
 export interface CheckResultView {

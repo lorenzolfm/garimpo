@@ -969,6 +969,7 @@ struct CreatedIssueResponse {
 
 #[derive(serde::Deserialize)]
 struct HookDeliveryResponse {
+    repository_id: Option<i64>,
     id: u64,
     guid: String,
     delivered_at: String,
@@ -3065,6 +3066,7 @@ fn parse_hook_delivery(
         guid,
         event,
         action: raw.action,
+        repository_id: raw.repository_id,
         delivered_at,
         status_code: raw.status_code.filter(|code| *code != 0),
     })

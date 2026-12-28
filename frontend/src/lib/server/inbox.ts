@@ -260,11 +260,39 @@ function rowView(row: InboxRow): InboxRowView {
 }
 
 function sourceCheckView({ source, checkedAt, failure }: InboxCheck): SourceCheckView {
+  const checked = timestampToIso(checkedAt);
+  let parsedFailure: SourceCheckView["failure"] = null;
+  if (failure) {
+    const since = timestampToIso(failure.since);
+    if (since === null) {
+      throw new InvalidResponseError("A failing source check has no time");
+    }
+    const error = failure.error.trim();
+    if (error === "") {
+      throw new InvalidResponseError("A failing source check has no error");
+    }
+    parsedFailure = { since, error };
+  }
+  if (checked === null && parsedFailure === null) {
+    throw new InvalidResponseError("A source check has neither a time nor a failure");
+  }
   return {
     source: nameOf(CHECKED, source),
-    checkedAt: timestampToIso(checkedAt),
-    failure: failure ? { since: timestampToIso(failure.since), error: failure.error } : null,
+    checkedAt: checked,
+    failure: parsedFailure,
   };
+}
+
+function sourceCheckViews(checks: readonly InboxCheck[]): SourceCheckView[] {
+  const seen = new Set<CheckedSourceName>();
+  return checks.map((check) => {
+    const view = sourceCheckView(check);
+    if (seen.has(view.source)) {
+      throw new InvalidResponseError(`Duplicate source check for ${view.source}`);
+    }
+    seen.add(view.source);
+    return view;
+  });
 }
 
 export async function listInbox(
@@ -290,7 +318,7 @@ export async function listInbox(
     { metadata: authMetadata(token) },
   );
   return {
-    checks: response.checks.map(sourceCheckView),
+    checks: sourceCheckViews(response.checks),
     counts: {
       "needs-you": response.needsYou,
       "in-flight": response.inFlight,
@@ -317,6 +345,17 @@ export async function listInbox(
     isCut: response.isCut,
     sentinelPaused: response.sentinelPaused,
   };
+}
+
+export async function listSourceChecks(token: string): Promise<SourceCheckView[]> {
+  const client = loops();
+  const response = await unary(
+    client,
+    client.listSourceChecks,
+    {},
+    { metadata: authMetadata(token) },
+  );
+  return sourceCheckViews(response.checks);
 }
 
 export async function getInboxSummary(

@@ -41,6 +41,7 @@ utils:
       - regex: ^(aes_gcm|argon2|artifacts|axum|base64|blind_index|ctutils|database|doctest_macros)$
       - regex: ^(ed25519_dalek|features|getrandom|hmac|indexmap|integrations|keytext)$
       - regex: ^(nix_cache_core|opentelemetry|p256|password|project_config|prost|prost_types)$
+      - regex: ^pulldown_cmark$
       - regex: ^(scheduler|seal|sentinel|serde|serde_json|sha1|sha2|stop|telemetry|time|tokio)$
       - regex: ^(tokio_util|toml|tonic|tonic_prost|totp|tower|tracing|uuid|webauthn|zeroize)$
   std-forbidden-module:

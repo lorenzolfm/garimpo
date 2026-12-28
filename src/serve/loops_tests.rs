@@ -742,3 +742,131 @@ async fn a_cited_signal_is_measured_again_in_the_scope_it_was_cited_from() {
     assert!(read.contains("asked unreadable"), "{read}");
     cited.bench.analyses.signals.closer.close();
 }
+
+#[tokio::test]
+async fn get_loop_returns_the_matching_template_and_omits_it_for_custom_loops() {
+    let bench = Box::pin(Bench::start()).await;
+    let custom_id = bench.create("Custom").await.unwrap();
+    let custom = bench.get(&custom_id).await;
+    assert_eq!(custom.template, None);
+
+    let mut ux_settings = settings("UX review");
+    ux_settings.template = Some("ux-review".to_owned());
+    ux_settings.reads = vec![crate::proto::LoopRead::Insights.into()];
+    ux_settings.tour = vec![crate::proto::TourPage {
+        url: "https://elo.example/".to_owned(),
+        label: "Home".to_owned(),
+        is_competitor: false,
+    }];
+    let request = crate::proto::CreateLoopRequest {
+        project_public_id: bench.analyses.project(),
+        settings: Some(ux_settings),
+    };
+    let created =
+        bench.loops.clone().create_loop(bench.analyses.with_session(request)).await.unwrap();
+    let found = bench.get(&created.into_inner().loop_public_id).await;
+    let template = found.template.expect("templated loop returns its template");
+    assert_eq!(template.area(), crate::proto::LoopTemplateArea::Product);
+    assert_eq!(template.pages(), crate::proto::LoopTemplatePages::Needed);
+    let returned = template.settings.expect("template includes settings");
+    assert_eq!(returned.template.as_deref(), Some("ux-review"));
+    assert_eq!(returned.name, "UX review");
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn of_project_and_enqueue_due_run_constant_statement_counts() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("loops-test"));
+    let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+
+    let bench = Box::pin(Bench::start()).await;
+    let project_slug: database::types::ProjectSlug = "elo".parse().unwrap();
+    let lookup = || features::observability::ProjectLookup::Slug(project_slug.clone());
+
+    let count_statements = || -> usize {
+        spans
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .filter(|span| matches!(span.name.as_ref(), "read transaction" | "write transaction"))
+            .map(|span| span.events.len())
+            .sum()
+    };
+
+    spans.reset();
+    let empty_project = database::within(
+        database::Budget::of(1),
+        features::loops::of_project(bench.pool(), lookup()),
+    )
+    .await
+    .unwrap();
+    let features::loops::ProjectLoopsOutcome::Found(found) = empty_project else {
+        panic!("expected project to be found");
+    };
+    assert_eq!(found.loops, []);
+    assert_eq!(count_statements(), 3, "empty project should run 3 statements");
+
+    spans.reset();
+    let none_due =
+        database::within(database::Budget::of(1), features::loops::enqueue_due(bench.pool()))
+            .await
+            .unwrap();
+    assert_eq!(none_due, features::loops::Enqueued::default());
+    assert_eq!(count_statements(), 1, "enqueue_due with no cadence loops should run 1 statement");
+
+    let mut loop_ids = Vec::new();
+    for index in 0..5 {
+        loop_ids.push(bench.create(&format!("Loop {index}")).await.unwrap());
+    }
+    let first_run = bench
+        .work(&loop_ids[0], serde_json::json!([suggestion("Flaky", &EMPTY, &cites(RUN))]))
+        .await;
+    assert_eq!(first_run.state(), crate::proto::AnalysisState::Completed);
+
+    spans.reset();
+    let loaded = database::within(
+        database::Budget::of(1),
+        features::loops::of_project(bench.pool(), lookup()),
+    )
+    .await
+    .unwrap();
+    let features::loops::ProjectLoopsOutcome::Found(project) = loaded else {
+        panic!("expected project to be found");
+    };
+    assert_eq!(project.loops.len(), 5);
+    assert_eq!(project.loops[0].new_suggestions, 1);
+    assert_eq!(project.loops[0].used.runs, 1);
+    assert!(project.loops[0].last_run.is_some());
+    assert_eq!(project.loops[1].new_suggestions, 0);
+    assert_eq!(project.loops[1].used, database::queries::loops::Used::default());
+    assert!(project.loops[1].last_run.is_none());
+    assert_eq!(count_statements(), 6, "of_project with 5 loops should run 6 statements");
+
+    let enqueued =
+        database::within(database::Budget::of(1), features::loops::enqueue_due(bench.pool()))
+            .await
+            .unwrap();
+    assert_eq!(enqueued, features::loops::Enqueued { runs: 4, over_budget: 0 });
+
+    spans.reset();
+    let none_due_again =
+        database::within(database::Budget::of(1), features::loops::enqueue_due(bench.pool()))
+            .await
+            .unwrap();
+    assert_eq!(none_due_again, features::loops::Enqueued::default());
+    assert_eq!(
+        count_statements(),
+        2,
+        "enqueue_due with 5 non-due cadence loops should run 2 statements"
+    );
+
+    bench.analyses.signals.closer.close();
+    drop(subscriber);
+}

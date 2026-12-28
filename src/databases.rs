@@ -1,6 +1,6 @@
 const PUBLIC: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "public",
-    std::num::NonZeroU16::new(7).unwrap(),
+    std::num::NonZeroU16::new(8).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
@@ -18,7 +18,7 @@ const ADMIN: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
 
 const OUTBOX: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "outbox",
-    std::num::NonZeroU16::new(20).unwrap(),
+    std::num::NonZeroU16::new(19).unwrap(),
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
@@ -161,7 +161,10 @@ const _: () = assert!(all_names_distinct(&ALL));
 
 const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
-const _: () = assert!(garimpo::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
+const _: () = assert!(
+    garimpo::outbox::SLOTS_MAX + garimpo::outbox::WRITE_PERMITS.get()
+        <= OUTBOX.connections_max().get()
+);
 
 const LEADER_REAPER_CONNECTIONS: usize = 1;
 

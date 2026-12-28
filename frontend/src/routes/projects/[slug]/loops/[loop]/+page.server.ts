@@ -3,7 +3,6 @@ import { isValidUuid } from "$lib/observability";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import {
   getLoop,
-  getProjectLoops,
   loopsProblem,
   readSettings,
   runLoop,
@@ -20,12 +19,8 @@ export const load: PageServerLoad = async ({ depends, locals, params }) => {
   }
   depends("garimpo:loop");
   let found: Awaited<ReturnType<typeof getLoop>>;
-  let project: Awaited<ReturnType<typeof getProjectLoops>>;
   try {
-    [found, project] = await Promise.all([
-      getLoop(token, params.loop),
-      getProjectLoops(token, params.slug),
-    ]);
+    found = await getLoop(token, params.loop);
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);
@@ -33,9 +28,7 @@ export const load: PageServerLoad = async ({ depends, locals, params }) => {
   if (found.projectSlug !== params.slug) {
     error(404, "No such loop.");
   }
-  const slug = found.loop.settings.template;
-  const template = project.templates.find((candidate) => candidate.slug === slug) ?? null;
-  return { ...found, template };
+  return found;
 };
 
 async function act(

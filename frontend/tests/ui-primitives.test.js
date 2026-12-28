@@ -143,7 +143,7 @@ describe("native control semantics", () => {
         children: createRawSnippet(() => ({ render: () => "<span>Shadow</span>" })),
       },
     });
-    assert.match(cardChoice.body, /border-status-info-border/);
+    assert.match(cardChoice.body, /border-status-info-dot/);
     assert.match(cardChoice.body, /<input\b[^>]*type="radio"[^>]*name="mode"[^>]*value="shadow"/);
   });
 

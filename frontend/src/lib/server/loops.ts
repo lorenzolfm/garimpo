@@ -325,11 +325,17 @@ export async function getLoop(token: string, loopPublicId: string) {
     { loopPublicId },
     { metadata: authMetadata(token) },
   );
+  const loop = loopView(present(response.loop, "loop"));
+  const template = response.template ? templateView(response.template) : null;
+  if (template !== null && template.slug !== loop.settings.template) {
+    throw new InvalidResponseError("The loop template doesn't match the loop");
+  }
   return {
     projectSlug: response.projectSlug,
-    loop: loopView(present(response.loop, "loop")),
+    loop,
     runs: response.runs.map(runView),
     suggestions: response.suggestions.map(suggestionView),
+    template,
   };
 }
 

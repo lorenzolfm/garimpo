@@ -16,7 +16,9 @@
     SLOT_STATE_VISUALS,
     allocateTargetSlices,
     batchKindLabel,
+    checkScheduleItemFitsBatchLane,
     enabledTargetsForKind,
+    formatCpuMemory,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
     formatShardLabel,
@@ -26,6 +28,7 @@
     isDifferentTimeZone,
     jobStateTone,
     missingTargetsNotice,
+    scheduleToggleControl,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
     slotRunProblem,
@@ -33,11 +36,13 @@
     type ScheduleView,
     type SlotDetailView,
     type SlotView,
+    type WorkerOption,
   } from "$lib/schedule";
 
   interface Props {
     detail: SlotDetailView;
     projects: readonly ProjectScheduleOption[];
+    workers: readonly WorkerOption[];
     browserTimeZone: string;
     now: Date;
     closeHref: string;
@@ -51,6 +56,7 @@
   let {
     detail,
     projects,
+    workers,
     browserTimeZone,
     now,
     closeHref,
@@ -89,6 +95,24 @@
   const plannedSlices = $derived(
     allocateTargetSlices(slotDurationSeconds, enabledTargetsForKind(projectOption, slot.kind)),
   );
+  const batchLaneCheck = $derived(
+    slot.status === "scheduled" && jobs.length === 0
+      ? checkScheduleItemFitsBatchLane(slot, workers, projects)
+      : ({ ok: true } as const),
+  );
+  const scheduleBatchLaneCheck = $derived(
+    schedule
+      ? checkScheduleItemFitsBatchLane(schedule, workers, projects)
+      : ({ ok: true } as const),
+  );
+  const scheduleToggle = $derived(
+    schedule ? scheduleToggleControl(schedule, scheduleBatchLaneCheck) : null,
+  );
+  const showScheduleBatchLaneBanner = $derived(
+    schedule !== null &&
+      !scheduleBatchLaneCheck.ok &&
+      (batchLaneCheck.ok || scheduleBatchLaneCheck.message !== batchLaneCheck.message),
+  );
   const showScheduleTz = $derived(
     isDifferentTimeZone(slot.scheduleTimeZone ?? schedule?.timeZone, browserTimeZone),
   );
@@ -106,6 +130,7 @@
     slot.kind === "mutation" ? `${projectHref}/mutants` : `${projectHref}/fuzzing`,
   );
   const kindLinkLabel = $derived(slot.kind === "mutation" ? "Mutant queue" : "Fuzzing");
+  const logLinkLabel = $derived(slot.status === "active" ? "Live log" : "View log");
 
   let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -249,6 +274,26 @@
     </AlertBanner>
   {/if}
 
+  {#if !batchLaneCheck.ok}
+    <AlertBanner tone="error">
+      {batchLaneCheck.message}
+      {schedule === null
+        ? "Edit the slot to pick a larger machine before starting it."
+        : schedule.enabled
+          ? "Edit the schedule to pick a larger machine to run this slot."
+          : "Edit the schedule to pick a larger machine before starting or resuming it."}
+    </AlertBanner>
+  {/if}
+
+  {#if showScheduleBatchLaneBanner && schedule !== null && !scheduleBatchLaneCheck.ok}
+    <AlertBanner tone={schedule.enabled ? "error" : "warning"}>
+      {scheduleBatchLaneCheck.message}
+      {schedule.enabled
+        ? "Edit the schedule to pick a larger machine for upcoming slots."
+        : "Edit the schedule to pick a larger machine before resuming it."}
+    </AlertBanner>
+  {/if}
+
   <nav aria-label="Related views" class="flex flex-wrap items-center gap-2">
     <Button href={projectHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
       Open project
@@ -295,7 +340,17 @@
           type="submit"
           variant="primary"
           size="sm"
-          disabled={pendingAction !== null}
+          disabled={pendingAction !== null || !batchLaneCheck.ok}
+          title={!batchLaneCheck.ok
+            ? `${batchLaneCheck.message} ${
+                schedule !== null
+                  ? "Edit the schedule to pick a larger machine."
+                  : "Edit the slot to pick a larger machine."
+              }`
+            : undefined}
+          aria-label={!batchLaneCheck.ok
+            ? `Start now unavailable: ${batchLaneCheck.message}`
+            : undefined}
           class="min-h-10"
         >
           {pendingAction === "start" ? "Starting…" : "Start now"}
@@ -357,7 +412,7 @@
           size="sm"
           disabled={pendingAction !== null}
           onclick={() => void openCancelConfirmation()}
-          class="min-h-10 bg-surface-elevated hover:border-status-error-border
+          class="min-h-10 bg-surface-elevated hover:border-status-error-dot
                  hover:text-status-error-text"
         >
           {cancelLabel}
@@ -365,7 +420,7 @@
       {/if}
     {/if}
 
-    {#if schedule}
+    {#if schedule && scheduleToggle}
       <Button
         variant="secondary"
         size="sm"
@@ -399,10 +454,9 @@
           type="submit"
           variant="secondary"
           size="sm"
-          disabled={pendingAction !== null}
-          aria-label={schedule.enabled
-            ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
-            : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+          disabled={pendingAction !== null || scheduleToggle.blocked}
+          title={scheduleToggle.title}
+          aria-label={scheduleToggle.ariaLabel}
           class="min-h-10 bg-surface-elevated"
         >
           {#if pendingAction === "toggle"}
@@ -467,11 +521,11 @@
               {#if runIdForLinks}
                 <a
                   href={`/runs/${runIdForLinks}#job-${job.id}`}
-                  aria-label={`Live log for ${job.targetName}`}
+                  aria-label={`${logLinkLabel} for ${job.targetName}`}
                   class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
                          hover:decoration-2"
                 >
-                  {slot.status === "active" ? "Live log" : "View log"}
+                  {logLinkLabel}
                 </a>
               {:else}
                 <span class="font-mono text-xs text-fg-muted">—</span>
@@ -491,13 +545,39 @@
           density="compact"
         >
           {#each plannedSlices as slice (slice.target.publicId)}
-            <tr>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">{slice.target.name}</td>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            {@const exceedsLane =
+              !batchLaneCheck.ok && batchLaneCheck.exceedingTargetIds.has(slice.target.publicId)}
+            <tr class={exceedsLane ? "bg-status-error-bg text-status-error-text" : undefined}>
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "font-medium text-status-error-text" : "text-fg-primary",
+                ]}
+              >
+                {slice.target.name}
+              </td>
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "text-status-error-text" : "text-fg-secondary",
+                ]}
+              >
                 {formatSliceDuration(slice.seconds)}
               </td>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-muted">
-                {(slice.target.cpuMillicores / 1000).toFixed(1)} CPU · {slice.target.memoryMib} MiB
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "text-status-error-text" : "text-fg-muted",
+                ]}
+              >
+                <span class="inline-flex flex-wrap items-center gap-2">
+                  <span>
+                    {formatCpuMemory(slice.target.cpuMillicores, slice.target.memoryMib)}
+                  </span>
+                  {#if exceedsLane}
+                    <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                  {/if}
+                </span>
               </td>
             </tr>
           {/each}

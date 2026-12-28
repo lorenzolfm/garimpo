@@ -1271,6 +1271,7 @@ mod tests {
             let context = crate::outbox::Context {
                 database: self.database.clone(),
                 github: None,
+                trusted_senders: None,
                 sentinel: None,
                 notifications: Some(crate::notifications::Delivery {
                     client: std::sync::Arc::new(crate::notifications::Client::for_tests(

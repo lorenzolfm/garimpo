@@ -36,7 +36,7 @@
           disabled ? "cursor-default" : "cursor-pointer",
           checked && !disabled
             ? tone === "info"
-              ? "border-status-info-border bg-status-info-bg"
+              ? "border-status-info-dot bg-status-info-bg"
               : "border-fg-primary bg-surface-elevated"
             : "border-border-control bg-canvas " +
               (disabled ? "" : "hover:border-fg-secondary hover:bg-surface-subtle"),

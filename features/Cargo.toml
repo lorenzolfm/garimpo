@@ -21,6 +21,7 @@ nix_cache_core = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 project_config = { workspace = true }
+pulldown-cmark = { workspace = true }
 scheduler = { workspace = true }
 seal = { workspace = true }
 sentinel = { workspace = true }

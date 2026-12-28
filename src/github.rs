@@ -1,3 +1,4 @@
+mod before_merge;
 pub mod client;
 pub mod jwt;
 mod machine_minutes;

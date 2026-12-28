@@ -93,6 +93,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
+| `[defaults]` | `before_merge_check` | No | `false` | Default for each project's checklist check. |
 | `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
 | `[defaults]` | `pull_request_priority` | No | `"normal"` | Default for `pull_request_priority` of each project. |
 | `[defaults]` | `reuse_pull_request_results` | No | `true` | Default for `reuse_pull_request_results` of each project. |
@@ -108,6 +109,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `default_branch` | No | `[defaults]` | Bare name for CI and config sync. |
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
+| `[[projects]]` | `before_merge_check` | No | `[defaults]` | Check the [before merge checklist](#before-merge-checklist). |
 | `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
 | `[[projects]]` | `pull_request_priority` | No | `[defaults]` | `"high"` or `"normal"`. Priority of the pull request runs that people start. See [below](#raise-the-priority-of-pull-requests). |
 | `[[projects]]` | `reuse_pull_request_results` | No | `[defaults]` | Let a push to the default branch reuse what its pull request passed. See [below](#reuse-pull-request-results). |
@@ -128,6 +130,18 @@ The default branch supplies the synced `garimpo.toml`. Its [push triggers](../RE
 additional branches and restrict tags. A `garimpo.toml` override replaces those triggers and
 leaves the worker's repository `ci.toml` in use. A `ci.toml` override supplies the worker's steps
 and Nix settings while the server continues to use the synced triggers.
+
+### Before Merge Checklist
+
+Upgrade the server to this version **before** adding `before_merge_check = true` to the project's
+entry in `projects.toml`. Only the server needs the upgrade. Check that `garimpo / before merge`
+appears on existing open pull requests, then make it a required check on GitHub to block merges.
+It is separate from `garimpo / all`.
+
+The check fails if any open pull request on that commit has unchecked tasks under a
+`Before merge` or `Before merging` heading. A missing section passes. Editing the description
+updates the check without a CI run. Anyone who can edit the description can tick a box, so the
+check is a reminder and provides no security guarantee.
 
 ### Hold Bot Pull Requests
 
@@ -479,10 +493,12 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 
 1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
    move, together. The worker and the analyst move only when their inputs changed since the commit
-   homelab pins for them. Homelab's `image_deploy.py` mirrors the worker pin from
-   `apps/garimpo/worker.yaml` to the observer in `apps/garimpo/nix-daemon.yaml` in the same commit
-   (`apps/github-runner/app.yaml` until lorenzolfm/homelab#2158). The observer must match the
-   worker's commit and digest whenever present.
+   homelab pins for them. The Nix daemon observer in homelab's `apps/garimpo/nix-daemon.yaml` runs
+   the worker image, but a new pin there restarts the daemon and fails every build in it. So it moves
+   with the worker only when `OBSERVER_INPUTS` (`nix/deploy.nix`) changed since the observer's own
+   pin. If not, the step passes `--keep-observer` to homelab's `image_deploy.py`. A change that
+   reaches the observer only through another file, such as `worker/src/lib.rs` or `Cargo.lock`,
+   doesn't move it: bump its pin in homelab by hand.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
@@ -672,5 +688,7 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
 3. It runs on GitHub's machines, so homelab-2 can be down. The checks take about an hour if the
    dependencies or anything in `nix/` changed since the last cached build, and less otherwise. A push
    to `main` with such a change and a job every five days keep that cache warm.
+4. If the worker moves, the Nix daemon's observer moves too, even if its code is the same. That
+   restarts the daemon and fails every build in it.
 
 This needs `HOMELAB_REPO_TOKEN` in the repository's GitHub secrets, so keep it there after the switch.

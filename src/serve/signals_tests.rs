@@ -526,6 +526,7 @@ async fn a_write_tool_is_forbidden_to_an_analyst_and_leaves_an_audit_row() {
         "create_schedule",
         "book_slot",
         "cancel_slot",
+        "set_schedule_enabled",
         "set_project_observability",
         "upsert_project_probe",
         "delete_project_probe",

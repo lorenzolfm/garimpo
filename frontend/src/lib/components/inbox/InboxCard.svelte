@@ -38,12 +38,13 @@
   class="group/card surface-card rounded-card border border-border-subtle"
 >
   <summary
-    class="flex cursor-pointer list-none flex-wrap items-center gap-x-4 gap-y-2 rounded-card px-4
-           py-3 hover:bg-surface-subtle [&::-webkit-details-marker]:hidden"
+    class="flex min-h-10 cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1.5
+           rounded-card bg-surface-subtle px-3.5 py-2 hover:bg-surface-elevated
+           group-open/card:rounded-b-none [&::-webkit-details-marker]:hidden"
   >
-    <span class="flex min-w-0 items-center gap-2.5">
-      <InboxIcon name={icon} class="h-5 w-5 text-fg-primary" />
-      <h2 class="min-w-0 truncate text-base font-semibold text-fg-primary">{group.name}</h2>
+    <span class="flex min-w-0 items-center gap-2">
+      <InboxIcon name={icon} class="h-4 w-4 text-fg-primary" />
+      <h2 class="min-w-0 truncate text-sm font-semibold text-fg-primary">{group.name}</h2>
     </span>
     <span
       title="New items on each of the last 14 days"
@@ -51,7 +52,7 @@
     >
       <svg
         viewBox={`-2 -2 ${CHART.width + 4} ${CHART.height + 4}`}
-        class="h-5 w-19 shrink-0 text-fg-primary"
+        class="h-4 w-16 shrink-0 text-fg-primary"
         aria-hidden="true"
       >
         <path d={line.path} fill="none" stroke="currentColor" stroke-width="1.5" />
@@ -62,7 +63,7 @@
         {week.change}
       </span>
     </span>
-    <span class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-secondary sm:ml-auto">
+    <span class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary sm:ml-auto">
       <span>Suggestions <b class="font-mono text-fg-primary">{group.suggested}</b></span>
       {#if group.held > 0}
         <span>Held <b class="font-mono text-fg-primary">{group.held}</b></span>

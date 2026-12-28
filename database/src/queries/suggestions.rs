@@ -335,6 +335,43 @@ pub async fn count_new(
     Ok(u32::try_from(count).unwrap_or_else(|_| unreachable!("a count of {count} suggestions")))
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::suggestions)]
+struct LoopNewSuggestionCount {
+    loop_id: crate::types::LoopId,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    count: i64,
+}
+
+pub async fn count_new_for_loops(
+    connection: &mut crate::ReadConnection<'_>,
+    loop_ids: &[crate::types::LoopId],
+) -> Result<std::collections::BTreeMap<crate::types::LoopId, u32>, crate::Error> {
+    assert!(loop_ids.len() <= usize::from(crate::queries::loops::ACTIVE_LOOPS_MAX));
+    if loop_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(loop_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by ACTIVE_LOOPS_MAX"));
+    let rows: Vec<LoopNewSuggestionCount> = crate::schema::suggestions::table
+        .filter(crate::schema::suggestions::loop_id.eq_any(loop_ids))
+        .filter(crate::schema::suggestions::state.eq(crate::types::loops::SuggestionState::New))
+        .group_by(crate::schema::suggestions::loop_id)
+        .select(LoopNewSuggestionCount::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let mut by_loop = std::collections::BTreeMap::new();
+    for row in rows {
+        assert!(row.count >= 1, "GROUP BY count(*) is positive: {}", row.count);
+        let count = u32::try_from(row.count)
+            .unwrap_or_else(|_| unreachable!("a count of {} suggestions", row.count));
+        assert!(by_loop.insert(row.loop_id, count).is_none(), "grouped by loop_id");
+    }
+    assert!(by_loop.len() <= loop_ids.len());
+    Ok(by_loop)
+}
+
 pub async fn list_of_loop(
     connection: &mut crate::ReadConnection<'_>,
     loop_id: crate::types::LoopId,
