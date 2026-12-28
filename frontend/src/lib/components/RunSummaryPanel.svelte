@@ -1,7 +1,8 @@
 <script lang="ts">
-  import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
-  import { Button, SectionHeading, SurfaceCard } from "$lib/components/ui";
+  import { untrack } from "svelte";
+  import { AlertBanner, Button, SectionHeading, SurfaceCard } from "$lib/components/ui";
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
+  import { ssrOptionalViewers } from "$lib/runs-ssr-viewers";
   import { ANNOTATION_STYLES_BY_PRIORITY, type AnnotationStyle, type JobView } from "$lib/runs";
 
   type StyleFilter = "all" | AnnotationStyle;
@@ -27,6 +28,40 @@
   let activeStyleFilter = $state<StyleFilter>("all");
   let collapsedCardIds = $state.raw<ReadonlySet<string>>(new Set());
   let bodyElement = $state<HTMLDivElement | null>(null);
+  type MarkdownSummaryComponent = typeof import("$lib/components/MarkdownSummary.svelte").default;
+  let markdownSummaryComponent = $state.raw<MarkdownSummaryComponent | null>(
+    ssrOptionalViewers.markdownSummary,
+  );
+  let markdownSummaryFailed = $state(false);
+  let markdownSummaryInFlight: Promise<void> | null = null;
+
+  function loadMarkdownSummary(): void {
+    if (markdownSummaryComponent !== null || markdownSummaryInFlight !== null) {
+      return;
+    }
+    markdownSummaryFailed = false;
+    markdownSummaryInFlight = import("$lib/components/MarkdownSummary.svelte")
+      .then((mod) => {
+        markdownSummaryComponent = mod.default;
+        markdownSummaryFailed = false;
+      })
+      .catch(() => {
+        markdownSummaryFailed = true;
+      })
+      .finally(() => {
+        markdownSummaryInFlight = null;
+      });
+  }
+
+  $effect(() => {
+    if (items.length > 0) {
+      untrack(() => {
+        if (!markdownSummaryFailed) {
+          loadMarkdownSummary();
+        }
+      });
+    }
+  });
 
   $effect(() => {
     void runId;
@@ -218,7 +253,21 @@
     </div>
     {#if !isCardCollapsed}
       <div id={cardBodyId} class="px-4 py-3.5">
-        <MarkdownSummary content={item.markdown} embedded={true} tableCaption={item.title} />
+        {#if markdownSummaryComponent}
+          {@const MarkdownSummaryView = markdownSummaryComponent}
+          <MarkdownSummaryView content={item.markdown} embedded={true} tableCaption={item.title} />
+        {:else if markdownSummaryFailed}
+          <AlertBanner tone="error" title="Could not load summary">
+            {#snippet action()}
+              <Button type="button" size="sm" variant="secondary" onclick={loadMarkdownSummary}>
+                Retry
+              </Button>
+            {/snippet}
+            <p>The markdown viewer failed to load. Check your connection and try again.</p>
+          </AlertBanner>
+        {:else}
+          <div role="status" class="text-xs text-fg-muted">Loading summary…</div>
+        {/if}
       </div>
     {/if}
   </article>
