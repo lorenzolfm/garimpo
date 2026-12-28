@@ -177,6 +177,37 @@ pub(crate) async fn waiting_for(
     Ok(waiting.pop())
 }
 
+pub(crate) async fn waiting_for_many(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprints: &[database::types::sentinel::SentinelFingerprint],
+) -> Result<
+    std::collections::BTreeMap<
+        database::types::sentinel::SentinelFingerprint,
+        database::queries::sentinel::SentinelAction,
+    >,
+    database::Error,
+> {
+    if fingerprints.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let unique: Vec<_> = fingerprints
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut by_fingerprint = std::collections::BTreeMap::new();
+    for chunk in unique.chunks(usize::from(database::queries::sentinel::LIST_LIMIT_MAX)) {
+        for action in
+            database::queries::sentinel::waiting_suggestions_for(connection, chunk).await?
+        {
+            let previous = by_fingerprint.insert(action.fingerprint.clone(), action);
+            assert!(previous.is_none(), "a finding has one waiting suggestion at most");
+        }
+    }
+    Ok(by_fingerprint)
+}
+
 pub(super) async fn withdraw(
     connection: &mut database::WriteConnection<'_>,
     id: database::types::SentinelActionId,
@@ -229,14 +260,35 @@ pub(super) async fn withdraw_misfits(
     now: time::OffsetDateTime,
     quiet_after: time::Duration,
 ) -> Result<(), database::Error> {
-    for waiting in database::queries::sentinel::list_waiting_kinds(connection).await? {
-        let finding =
-            database::queries::sentinel::get_finding_for_update(connection, &waiting.fingerprint)
-                .await?
-                .unwrap_or_else(|| unreachable!("an action references its finding"));
-        if let Some(reason) = misfit(waiting.kind, &finding, now, quiet_after) {
-            withdraw(connection, waiting.id, reason).await?;
+    let waiting = database::queries::sentinel::list_waiting_kinds(connection).await?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let fingerprints: Vec<_> = waiting.iter().map(|item| item.fingerprint.clone()).collect();
+    let findings: std::collections::BTreeMap<_, _> =
+        database::queries::sentinel::get_findings_for_update(connection, &fingerprints)
+            .await?
+            .into_iter()
+            .map(|row| (row.fingerprint.clone(), row))
+            .collect();
+    let mut by_reason: std::collections::BTreeMap<
+        &'static str,
+        Vec<database::types::SentinelActionId>,
+    > = std::collections::BTreeMap::new();
+    for item in waiting {
+        let finding = findings
+            .get(&item.fingerprint)
+            .unwrap_or_else(|| unreachable!("an action references its finding"));
+        if let Some(reason) = misfit(item.kind, finding, now, quiet_after) {
+            by_reason.entry(reason).or_default().push(item.id);
         }
+    }
+    for (reason, ids) in by_reason {
+        let reason = crate::sentinel::non_empty(reason)
+            .unwrap_or_else(|| unreachable!("each caller gives a reason"));
+        let withdrawn =
+            database::queries::sentinel::withdraw_suggestions(connection, &ids, &reason).await?;
+        assert_eq!(withdrawn.len(), ids.len(), "a waiting suggestion is withdrawn once");
     }
     Ok(())
 }
