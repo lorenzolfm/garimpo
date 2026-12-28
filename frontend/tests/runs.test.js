@@ -292,6 +292,107 @@ describe("runs helpers", () => {
       label: "Reused",
     });
   });
+
+  it("identifies and summarizes network-only failures among failing jobs", () => {
+    assert.equal(
+      runsLib.isNetworkOnlyFailure({ state: "worker_lost", networkFailure: true }),
+      true,
+    );
+    assert.equal(
+      runsLib.isNetworkOnlyFailure({ state: "worker_lost", networkFailure: false }),
+      false,
+    );
+    assert.equal(
+      runsLib.isNetworkOnlyFailure({
+        state: "worker_lost",
+        networkFailure: true,
+        lostLeaseTerminal: true,
+      }),
+      false,
+    );
+    for (const nonFailing of ["succeeded", "queued", "running", "skipped", "cancelled"]) {
+      assert.equal(
+        runsLib.isNetworkOnlyFailure({ state: nonFailing, networkFailure: true }),
+        false,
+        `${nonFailing} must not count as a network-only failure`,
+      );
+    }
+    assert.throws(
+      () => runsLib.isNetworkOnlyFailure({ state: "   ", networkFailure: true }),
+      /Invariant violation/,
+    );
+
+    assert.deepEqual(runsLib.summarizeNetworkFailures([]), { kind: "none" });
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { state: "failed", networkFailure: false },
+        { state: "worker_lost", networkFailure: undefined },
+        { state: "worker_lost", networkFailure: true, lostLeaseTerminal: true },
+        { state: "timed_out" },
+      ]),
+      { kind: "none" },
+    );
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { state: "failed", networkFailure: false },
+        { state: "worker_lost", networkFailure: true },
+        { state: "worker_lost", networkFailure: true },
+      ]),
+      {
+        kind: "partial",
+        networkOnlyCount: 2,
+        failingCount: 3,
+      },
+    );
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { state: "worker_lost", networkFailure: true },
+        { state: "worker_lost", networkFailure: true },
+      ]),
+      {
+        kind: "all",
+        networkOnlyCount: 2,
+      },
+    );
+    assert.throws(
+      () => runsLib.summarizeNetworkFailures([{ state: "succeeded", networkFailure: false }]),
+      /Invariant violation/,
+    );
+    const oversized = Array.from({ length: runsLib.RUN_JOBS_MAX + 1 }, () => ({
+      state: "worker_lost",
+      networkFailure: true,
+    }));
+    assert.throws(() => runsLib.summarizeNetworkFailures(oversized), /RUN_JOBS_MAX/);
+
+    assert.equal(runsLib.networkFailureBannerGuidance({ kind: "none" }, "failed"), null);
+    assert.equal(
+      runsLib.networkFailureBannerGuidance(
+        { kind: "partial", networkOnlyCount: 1, failingCount: 2 },
+        "failed",
+      ),
+      null,
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 1 }, "failed"),
+      "This failing job hit a transient network fetch — safe to rerun failed jobs",
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 2 }, "cancelled"),
+      "All failing jobs hit transient network fetches — safe to rerun failed jobs",
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 1 }, "running"),
+      "This failing job hit a transient network fetch",
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 2 }, "running"),
+      "All failing jobs so far hit transient network fetches",
+    );
+    assert.throws(
+      () => runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 0 }, "failed"),
+      /Invariant violation/,
+    );
+  });
 });
 
 describe("markdown parser", () => {
