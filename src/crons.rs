@@ -81,7 +81,8 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     std::time::Duration::from_mins(5),
     std::time::Duration::from_mins(4),
     database::Budget::of(
-        3 + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX
+        features::insights::REFLECT_TRANSACTIONS_MAX
+            + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX
             + features::analyses::reflect::TRANSACTIONS_MAX
             + features::failures::SWEEP_TRANSACTIONS_MAX,
     ),

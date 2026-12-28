@@ -422,7 +422,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
 
     *clock.lock().unwrap() = issue_closed_at + time::Duration::days(8);
     let first_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -466,7 +466,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
     .unwrap();
 
     let second_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -536,7 +536,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
 
     *clock.lock().unwrap() = week_later;
     let third_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -668,7 +668,7 @@ async fn reflect_does_not_mark_zero_sample_tracking_insight_as_improved() {
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(8);
     let summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -832,7 +832,8 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
         let closed = features::insights::IssueState::Closed { closed_at: day(6) };
         let fetcher = FakeIssueFetcher { states: [(201, closed)].into() };
         let reflecting = features::insights::reflect_once(&pool, Some(&fetcher));
-        let summary = database::within(database::Budget::of(3), reflecting).await.unwrap();
+        let budget = database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX);
+        let summary = database::within(budget, reflecting).await.unwrap();
         assert_eq!((summary.started_tracking, summary.evaluated), (1, 1));
         let mut judged = 0;
         for _ in 0..3 {
@@ -1188,7 +1189,7 @@ async fn reflect_once_bounds_issue_fetch_concurrency_to_eight_and_handles_errors
 
     *clock.lock().unwrap() = base_now + time::Duration::hours(2);
     let summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -1274,7 +1275,7 @@ async fn reflect_once_overlaps_issue_reads_and_reuses_one_token_across_batches()
 
     *clock.lock().unwrap() = base_now + time::Duration::hours(2);
     let summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&github_client)),
     )
     .await
@@ -1287,7 +1288,7 @@ async fn reflect_once_overlaps_issue_reads_and_reuses_one_token_across_batches()
 
     seed_open_insights(&pool, 33..=40).await;
     let second_summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&github_client)),
     )
     .await
@@ -3240,7 +3241,7 @@ async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding()
     let fetcher = FakeIssueFetcher { states };
     *clock.lock().unwrap() = closed_at + time::Duration::days(1);
     let reflect_track = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3632,7 +3633,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2);
     let before_followup = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3676,7 +3677,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2) + time::Duration::minutes(5);
     let after_followup = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3973,7 +3974,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2);
     let partial_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3999,7 +4000,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2) + time::Duration::hours(3);
     let full_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -4070,7 +4071,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
 
     *clock.lock().unwrap() = recheck_base;
     let recheck = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -4403,7 +4404,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     }
     *clock.lock().unwrap() = now + time::Duration::days(8);
     let reflected =
-        database::within(database::Budget::of(3), features::insights::reflect_once(&pool, None))
+        database::within(database::Budget::of(2), features::insights::reflect_once(&pool, None))
             .await
             .unwrap();
     assert_eq!(reflected.evaluated, 2);
@@ -4526,7 +4527,7 @@ async fn stuck_and_slower_fuzz_targets_share_a_card_until_none_is_left() {
     }
     *clock.lock().unwrap() = now + time::Duration::days(8);
     let reflected =
-        database::within(database::Budget::of(3), features::insights::reflect_once(&pool, None))
+        database::within(database::Budget::of(2), features::insights::reflect_once(&pool, None))
             .await
             .unwrap();
     assert_eq!(reflected.evaluated, 2);
@@ -4989,4 +4990,151 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
             close.close();
         });
     });
+}
+
+#[tokio::test]
+async fn reflect_once_idle_tick_completes_read_only_within_budget_of_one() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let tracked_at = unix_seconds(now - time::Duration::days(2));
+    client
+        .execute(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', 'Faster build', \
+             'Cache deps', '{}', '[]', 0.8, 10, 200, to_timestamp($2) - interval '7 days', \
+             to_timestamp($2), 20, 0.1, 7, 5, 42, 'tracking', to_timestamp($2), \
+             to_timestamp($2), to_timestamp($2))",
+            &[&*project_id, &tracked_at],
+        )
+        .await
+        .unwrap();
+
+    let summary =
+        database::within(database::Budget::of(1), features::insights::reflect_once(&pool, None))
+            .await
+            .unwrap();
+    assert_eq!(summary, features::insights::ReflectSummary::default());
+    close.close();
+}
+
+#[tokio::test]
+async fn reflect_once_skips_state_changed_insight_between_read_and_write() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
+    let (locker, locker_conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(locker_conn);
+    let (observer, observer_conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(observer_conn);
+
+    let tracked_at = unix_seconds(now - time::Duration::days(10));
+    let insight_id: i64 = locker
+        .query_one(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', 'Faster build', \
+             'Cache deps', '{}', '[]', 0.8, 10, 600, to_timestamp($2) - interval '7 days', \
+             to_timestamp($2), 20, 0.1, 7, 5, 43, 'tracking', to_timestamp($2), \
+             to_timestamp($2), to_timestamp($2)) RETURNING id",
+            &[&*project_id, &tracked_at],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let jobs = [("build", "not_built", 0, 60)];
+    for hour in 0..8 {
+        let at = now - time::Duration::days(2) + time::Duration::hours(hour);
+        seed_run_with_jobs(&locker, project_id, at, &jobs).await;
+    }
+
+    locker.batch_execute("BEGIN").await.unwrap();
+    let held_id: i64 = locker
+        .query_one("SELECT id FROM insights WHERE id = $1 FOR UPDATE", &[&insight_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(held_id, insight_id);
+
+    let reflect_pool = pool.clone();
+    let reflect_task = tokio::spawn(async move {
+        database::within(
+            database::Budget::of(2),
+            features::insights::reflect_once(&reflect_pool, None),
+        )
+        .await
+    });
+
+    let mut blocked_on_update = false;
+    for _ in 0..200 {
+        let waiting: i64 = observer
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' \
+                   AND query LIKE 'UPDATE \"insights\"%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if waiting > 0 {
+            blocked_on_update = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(blocked_on_update, "reflect_once write transaction did not wait on row lock");
+
+    let changed = locker
+        .execute(
+            "UPDATE insights \
+             SET state = 'no_change', \
+                 result_value = 999.0, \
+                 result_window_start = tracking_started_at, \
+                 result_window_end = to_timestamp($2), \
+                 result_sample_count = 1, \
+                 evaluated_at = to_timestamp($2), \
+                 updated_at = to_timestamp($2) \
+             WHERE id = $1",
+            &[&insight_id, &unix_seconds(now)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    locker.batch_execute("COMMIT").await.unwrap();
+
+    let summary = reflect_task.await.unwrap().unwrap();
+    assert_eq!(summary, features::insights::ReflectSummary::default());
+
+    let row = observer
+        .query_one(
+            "SELECT state::text, result_value, result_sample_count FROM insights WHERE id = $1",
+            &[&insight_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "no_change");
+    assert_eq!(row.get::<_, Option<f64>>(1), Some(999.0));
+    assert_eq!(row.get::<_, Option<i32>>(2), Some(1));
+    close.close();
 }
