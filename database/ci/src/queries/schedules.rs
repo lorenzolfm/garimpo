@@ -1514,7 +1514,6 @@ pub async fn request_graceful_stop_for_run(
     assert!(!grace_period.is_zero(), "grace_period must be positive");
     let grace = time::Duration::try_from(grace_period)
         .unwrap_or_else(|_| unreachable!("bounded grace_period fits in time::Duration"));
-    let now = connection.now();
     let (jobs, summaries) = load_slot_end_jobs(connection, run_id).await?;
 
     let mut cancelled = 0_usize;
@@ -1528,30 +1527,23 @@ pub async fn request_graceful_stop_for_run(
                 cancelled = cancelled.saturating_add(updated);
             },
             crate::types::JobState::Running => {
-                let min_expiry = now
-                    .get()
-                    .checked_add(grace)
-                    .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
-                let next_expiry =
-                    job.lease_expires_at.map_or(min_expiry, |existing| existing.max(min_expiry));
-                let updated = diesel::update(
-                    crate::schema::jobs::table.filter(
-                        crate::schema::jobs::id
-                            .eq(job.id)
-                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
-                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Running)),
-                    ),
+                let lease_id =
+                    crate::types::LeaseId::try_from(*job.lease_id).unwrap_or_else(|_| {
+                        unreachable!("jobs_state guarantees running jobs have lease_id > 0")
+                    });
+                let Some(current_expiry) = job.lease_expires_at else {
+                    unreachable!("jobs_state guarantees running jobs have lease_expires_at");
+                };
+                if crate::queries::runs::transition_running_job_to_stopping(
+                    connection,
+                    job.id,
+                    lease_id,
+                    current_expiry,
+                    grace,
                 )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::JobState::Stopping),
-                    crate::schema::jobs::stopping_at.eq(Some(now)),
-                    crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_at_most(connection, 1)
-                .await?;
-                moved_to_stopping = moved_to_stopping.saturating_add(updated);
-                if updated > 0 {
+                .await?
+                {
+                    moved_to_stopping = moved_to_stopping.saturating_add(1);
                     any_stopping = true;
                 }
             },

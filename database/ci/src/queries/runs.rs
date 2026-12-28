@@ -986,6 +986,40 @@ pub struct BatchTickSummary {
     pub concluded_run_ids: Vec<crate::types::RunId>,
 }
 
+pub(super) async fn transition_running_job_to_stopping(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+    current_expiry: time::OffsetDateTime,
+    grace: time::Duration,
+) -> Result<bool, crate::Error> {
+    assert!(grace.is_positive(), "grace period must be positive");
+    let now = connection.now();
+    let min_expiry = now
+        .get()
+        .checked_add(grace)
+        .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
+    let next_expiry = current_expiry.max(min_expiry);
+    assert!(next_expiry >= current_expiry);
+    assert!(next_expiry > now.get());
+    diesel::update(
+        crate::schema::jobs::table.filter(
+            crate::schema::jobs::id
+                .eq(job_id)
+                .and(crate::schema::jobs::lease_id.eq(lease_id))
+                .and(crate::schema::jobs::state.eq(crate::types::JobState::Running)),
+        ),
+    )
+    .set((
+        crate::schema::jobs::state.eq(crate::types::JobState::Stopping),
+        crate::schema::jobs::stopping_at.eq(Some(now)),
+        crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_at_most_one(connection)
+    .await
+}
+
 pub async fn tick_expired_batch_jobs(
     connection: &mut crate::WriteConnection<'_>,
     grace_period: std::time::Duration,
@@ -1017,27 +1051,25 @@ pub async fn tick_expired_batch_jobs(
     for job in expired {
         match job.state {
             crate::types::JobState::Running => {
-                let next_expiry = now
-                    .get()
-                    .checked_add(grace)
-                    .unwrap_or_else(|| unreachable!("transaction timestamp + grace fits"));
-                let updated = diesel::update(
-                    crate::schema::jobs::table.filter(
-                        crate::schema::jobs::id
-                            .eq(job.id)
-                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
-                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Running)),
-                    ),
+                let lease_id =
+                    crate::types::LeaseId::try_from(*job.lease_id).unwrap_or_else(|_| {
+                        unreachable!("jobs_state guarantees running jobs have lease_id > 0")
+                    });
+                let Some(current_expiry) = job.lease_expires_at else {
+                    unreachable!("jobs_state guarantees running jobs have lease_expires_at");
+                };
+                assert!(current_expiry <= now.get());
+                if transition_running_job_to_stopping(
+                    connection,
+                    job.id,
+                    lease_id,
+                    current_expiry,
+                    grace,
                 )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::JobState::Stopping),
-                    crate::schema::jobs::stopping_at.eq(Some(now)),
-                    crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_at_most(connection, 1)
-                .await?;
-                moved_to_stopping = moved_to_stopping.saturating_add(updated);
+                .await?
+                {
+                    moved_to_stopping = moved_to_stopping.saturating_add(1);
+                }
             },
             crate::types::JobState::Stopping => {
                 let summary =
@@ -1386,12 +1418,20 @@ pub async fn recent_target_runs(
         .await
 }
 
-pub async fn latest_mutation_jobs(
-    connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
-) -> Result<Vec<JobRow>, crate::Error> {
-    let fallback_name =
-        diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
+type MutationReportEligibleFilter = diesel::dsl::Or<
+    diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+    diesel::dsl::And<
+        diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+        diesel::dsl::IsNotNull<
+            database_schema::sql_functions::jsonb_extract_path_text<
+                crate::schema::jobs::summary_json,
+                &'static str,
+            >,
+        >,
+    >,
+>;
+
+fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
     let stopped_with_report = crate::schema::jobs::state
         .eq_any([crate::types::JobState::Preempted, crate::types::JobState::Cancelled])
         .and(
@@ -1401,15 +1441,22 @@ pub async fn latest_mutation_jobs(
             )
             .is_not_null(),
         );
+    crate::schema::jobs::state
+        .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
+        .or(stopped_with_report)
+}
+
+pub async fn latest_mutation_jobs(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<JobRow>, crate::Error> {
+    let fallback_name =
+        diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
     crate::schema::jobs::table
         .inner_join(crate::schema::runs::table)
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
-        .filter(
-            crate::schema::jobs::state
-                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
-                .or(stopped_with_report),
-        )
+        .filter(mutation_report_eligible_filter())
         .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
         .distinct_on((crate::schema::jobs::target_id, fallback_name))
         .order((
@@ -1482,25 +1529,12 @@ pub async fn previous_mutation_job(
     project_id: crate::types::ProjectId,
     job: &JobRow,
 ) -> Result<Option<JobRow>, crate::Error> {
-    let stopped_with_report = crate::schema::jobs::state
-        .eq_any([crate::types::JobState::Preempted, crate::types::JobState::Cancelled])
-        .and(
-            database_schema::sql_functions::jsonb_extract_path_text(
-                crate::schema::jobs::summary_json,
-                "report_path",
-            )
-            .is_not_null(),
-        );
     let query = crate::schema::jobs::table
         .inner_join(crate::schema::runs::table)
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::jobs::run_id.lt(job.run_id))
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
-        .filter(
-            crate::schema::jobs::state
-                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
-                .or(stopped_with_report),
-        )
+        .filter(mutation_report_eligible_filter())
         .order((crate::schema::jobs::run_id.desc(), crate::schema::jobs::id.desc()))
         .select(JobRow::as_select())
         .into_boxed();
