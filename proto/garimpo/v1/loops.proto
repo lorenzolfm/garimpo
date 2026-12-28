@@ -9,6 +9,7 @@ import "google/protobuf/timestamp.proto";
 
 service LoopsService {
   rpc ListInbox(ListInboxRequest) returns (ListInboxResponse);
+  rpc ListSourceChecks(ListSourceChecksRequest) returns (ListSourceChecksResponse);
   rpc CountActNow(CountActNowRequest) returns (CountActNowResponse);
   rpc GetInboxSummary(GetInboxSummaryRequest) returns (GetInboxSummaryResponse);
   rpc SetInboxGrade(SetInboxGradeRequest) returns (SetInboxGradeResponse);
@@ -513,6 +514,12 @@ message ListInboxResponse {
   uint32 stopped_total = 16;
 }
 
+message ListSourceChecksRequest {}
+
+message ListSourceChecksResponse {
+  repeated InboxCheck checks = 1;
+}
+
 message CountActNowRequest {}
 
 message CountActNowResponse {
@@ -904,6 +911,7 @@ message GetLoopResponse {
   Loop loop = 2;
   repeated LoopRun runs = 3;
   repeated Suggestion suggestions = 4;
+  optional LoopTemplate template = 5;
 }
 
 message GetSuggestionRequest {

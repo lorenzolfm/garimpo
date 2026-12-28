@@ -38,6 +38,7 @@ pub enum WriteTool {
     CreateSchedule,
     BookSlot,
     CancelSlot,
+    SetScheduleEnabled,
     SetProjectObservability,
     UpsertProjectProbe,
     DeleteProjectProbe,
@@ -54,6 +55,7 @@ impl WriteTool {
             Self::CreateSchedule => "create_schedule",
             Self::BookSlot => "book_slot",
             Self::CancelSlot => "cancel_slot",
+            Self::SetScheduleEnabled => "set_schedule_enabled",
             Self::SetProjectObservability => "set_project_observability",
             Self::UpsertProjectProbe => "upsert_project_probe",
             Self::DeleteProjectProbe => "delete_project_probe",
@@ -65,6 +67,9 @@ impl WriteTool {
             Self::CreateSchedule => Some(database::types::mcp::McpScheduleTool::CreateSchedule),
             Self::BookSlot => Some(database::types::mcp::McpScheduleTool::BookSlot),
             Self::CancelSlot => Some(database::types::mcp::McpScheduleTool::CancelSlot),
+            Self::SetScheduleEnabled => {
+                Some(database::types::mcp::McpScheduleTool::SetScheduleEnabled)
+            },
             Self::TriggerRun
             | Self::RerunJob
             | Self::CancelRun
@@ -92,7 +97,8 @@ impl WriteTool {
             | Self::AcknowledgeCrash
             | Self::CreateSchedule
             | Self::BookSlot
-            | Self::CancelSlot => None,
+            | Self::CancelSlot
+            | Self::SetScheduleEnabled => None,
         }
     }
 
@@ -104,6 +110,7 @@ impl WriteTool {
                 | Self::CreateSchedule
                 | Self::BookSlot
                 | Self::CancelSlot
+                | Self::SetScheduleEnabled
                 | Self::SetProjectObservability
                 | Self::UpsertProjectProbe
                 | Self::DeleteProjectProbe
@@ -119,6 +126,7 @@ impl WriteTool {
             Self::CreateSchedule => "McpCreateSchedule",
             Self::BookSlot => "McpBookSlot",
             Self::CancelSlot => "McpCancelSlot",
+            Self::SetScheduleEnabled => "McpSetScheduleEnabled",
             Self::SetProjectObservability => "McpSetProjectObservability",
             Self::UpsertProjectProbe => "McpUpsertProjectProbe",
             Self::DeleteProjectProbe => "McpDeleteProjectProbe",
@@ -153,6 +161,12 @@ pub struct CancelSlotWrite {
     pub slot_public_id: database::types::Uuidv7,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SetScheduleEnabledWrite {
+    pub public_id: database::types::Uuidv7,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SetProjectObservabilityWrite {
     pub project: crate::mcp::ProjectFilter,
@@ -179,6 +193,7 @@ pub enum WriteRequest {
     CreateSchedule(Box<CreateScheduleWrite>),
     BookSlot(Box<BookSlotWrite>),
     CancelSlot(CancelSlotWrite),
+    SetScheduleEnabled(SetScheduleEnabledWrite),
     SetProjectObservability(Box<SetProjectObservabilityWrite>),
     UpsertProjectProbe(Box<UpsertProjectProbeWrite>),
     DeleteProjectProbe(Box<DeleteProjectProbeWrite>),
@@ -195,6 +210,7 @@ impl WriteRequest {
             Self::CreateSchedule(_) => WriteTool::CreateSchedule,
             Self::BookSlot(_) => WriteTool::BookSlot,
             Self::CancelSlot(_) => WriteTool::CancelSlot,
+            Self::SetScheduleEnabled(_) => WriteTool::SetScheduleEnabled,
             Self::SetProjectObservability(_) => WriteTool::SetProjectObservability,
             Self::UpsertProjectProbe(_) => WriteTool::UpsertProjectProbe,
             Self::DeleteProjectProbe(_) => WriteTool::DeleteProjectProbe,
@@ -218,6 +234,11 @@ pub enum WriteOutcome {
     },
     SlotCancelled {
         slot: Box<crate::schedules::SlotView>,
+        actor: String,
+    },
+    ScheduleToggled {
+        schedule: Box<crate::schedules::ScheduleView>,
+        slots: crate::schedules::ScheduleToggleSlots,
         actor: String,
     },
     ObservabilitySaved {
@@ -255,6 +276,7 @@ impl WriteOutcome {
             | Self::ScheduleCreated { .. }
             | Self::SlotBooked { .. }
             | Self::SlotCancelled { .. }
+            | Self::ScheduleToggled { .. }
             | Self::ObservabilitySaved { .. }
             | Self::ProbeUpserted { .. }
             | Self::ProbeDeleted { .. } => database::queries::admin_logs::Code::Ok,
@@ -276,6 +298,7 @@ enum Prepared {
     CreateSchedule(Box<CreateScheduleWrite>),
     BookSlot(Box<BookSlotWrite>),
     CancelSlot(CancelSlotWrite),
+    SetScheduleEnabled(SetScheduleEnabledWrite),
     SetProjectObservability(Box<SetProjectObservabilityWrite>),
     UpsertProjectProbe(Box<UpsertProjectProbeWrite>),
     DeleteProjectProbe(Box<DeleteProjectProbeWrite>),
@@ -291,6 +314,7 @@ impl Prepared {
             | Self::Cancel(_)
             | Self::Acknowledge(_)
             | Self::CancelSlot(_)
+            | Self::SetScheduleEnabled(_)
             | Self::SetProjectObservability(_)
             | Self::UpsertProjectProbe(_)
             | Self::DeleteProjectProbe(_) => None,
@@ -673,6 +697,32 @@ async fn apply(
                 },
             })
         },
+        Prepared::SetScheduleEnabled(req) => {
+            let outcome = crate::schedules::set_schedule_enabled_in_tx(
+                connection,
+                req.public_id,
+                req.enabled,
+            )
+            .await?;
+            Ok(match outcome {
+                crate::schedules::SetScheduleEnabledTxOutcome::Updated { schedule, slots } => {
+                    assert_eq!(schedule.schedule.enabled, req.enabled);
+                    WriteOutcome::ScheduleToggled { schedule, slots, actor: actor.to_owned() }
+                },
+                crate::schedules::SetScheduleEnabledTxOutcome::NotFound => {
+                    WriteOutcome::NotFound("schedule not found")
+                },
+                crate::schedules::SetScheduleEnabledTxOutcome::ProjectDisabled => {
+                    WriteOutcome::Refused("project disabled".to_owned())
+                },
+                crate::schedules::SetScheduleEnabledTxOutcome::TargetExceedsBatchLane(reason) => {
+                    WriteOutcome::Refused(reason)
+                },
+                crate::schedules::SetScheduleEnabledTxOutcome::Conflict(conflict) => {
+                    WriteOutcome::Conflict(conflict)
+                },
+            })
+        },
         Prepared::SetProjectObservability(req) => {
             let Some(project) =
                 crate::mcp::resolve_project_filter(connection, &req.project).await?
@@ -818,6 +868,7 @@ pub async fn execute_write(
             WriteRequest::CreateSchedule(req) => Ok(Prepared::CreateSchedule(req)),
             WriteRequest::BookSlot(req) => Ok(Prepared::BookSlot(req)),
             WriteRequest::CancelSlot(req) => Ok(Prepared::CancelSlot(req)),
+            WriteRequest::SetScheduleEnabled(req) => Ok(Prepared::SetScheduleEnabled(req)),
             WriteRequest::SetProjectObservability(req) => {
                 Ok(Prepared::SetProjectObservability(req))
             },
@@ -875,7 +926,8 @@ pub async fn execute_write(
                 },
                 WriteOutcome::ScheduleCreated { .. }
                 | WriteOutcome::SlotBooked { .. }
-                | WriteOutcome::SlotCancelled { .. } => {
+                | WriteOutcome::SlotCancelled { .. }
+                | WriteOutcome::ScheduleToggled { .. } => {
                     let Some(schedule_tool) = tool.schedule_tool() else {
                         unreachable!("schedule write outcome always has a schedule tool");
                     };

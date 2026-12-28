@@ -150,6 +150,19 @@ fn bounded(error: &str) -> database::types::NonEmptyText {
         .unwrap_or_else(|| unreachable!("the fallback has text"))
 }
 
+pub async fn list(pool: &database::Pool) -> Result<Vec<SourceCheck>, database::Error> {
+    let checks = pool
+        .read(async |connection| database::queries::source_checks::list(connection).await)
+        .await?;
+    assert!(
+        checks.windows(2).all(|pair| matches!(pair, [left, right] if left.source != right.source))
+    );
+    for check in &checks {
+        assert!(check.checked_at.is_some() || check.failure.is_some());
+    }
+    Ok(checks)
+}
+
 pub async fn worked(pool: &database::Pool, success: Success) {
     let source = success.source();
     let recorded = pool

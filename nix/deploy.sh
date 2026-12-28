@@ -13,7 +13,7 @@ declare -A manifests=(
   [garimpo-worker]=apps/garimpo/worker.yaml
   [garimpo-analyst]=apps/garimpo/analyst.yaml
 )
-observer_manifests=(apps/garimpo/nix-daemon.yaml apps/github-runner/app.yaml)
+observer_manifest=apps/garimpo/nix-daemon.yaml
 declare -A pinned=()
 moves=()
 
@@ -45,16 +45,16 @@ read_pins() {
       stop "homelab has a pin that is not <commit>@<digest>: $line"
     fi
     name="${BASH_REMATCH[4]}"
-    if [ "${BASH_REMATCH[1]}" = "${manifests[$name]:-}" ]; then
-      pinned[$name]="${BASH_REMATCH[6]%%@*}"
-    elif [ "$name" != garimpo-worker ] ||
-      [[ " ${observer_manifests[*]} " != *" ${BASH_REMATCH[1]} "* ]]; then
+    if [ "$name" = garimpo-worker ] && [ "${BASH_REMATCH[1]}" = "$observer_manifest" ]; then
+      name=observer
+    elif [ "${BASH_REMATCH[1]}" != "${manifests[$name]:-}" ]; then
       stop "homelab pins $name outside ${manifests[$name]:-its manifests}: $line"
     fi
     if [ "${found[$name]:-${BASH_REMATCH[6]}}" != "${BASH_REMATCH[6]}" ]; then
       stop "homelab's pins of $name disagree: ${found[$name]} and ${BASH_REMATCH[6]}"
     fi
     found[$name]="${BASH_REMATCH[6]}"
+    pinned[$name]="${BASH_REMATCH[6]%%@*}"
   done <<<"$lines"
 
   for name in "${!manifests[@]}"; do
@@ -71,18 +71,22 @@ read_pins() {
   fi
 }
 
-move_if_changed() {
-  local name="$1" inputs="$2" paths status=0
-  if [ -z "${pinned[$name]:-}" ]; then
-    return
-  fi
+changed_since() {
+  local name="$1" commit="$2" inputs="$3" paths status=0
   read -ra paths <<<"$inputs"
-  git diff --quiet --no-renames "${pinned[$name]}" "$sha" -- "${paths[@]}" || status=$?
+  git diff --quiet --no-renames "$commit" "$sha" -- "${paths[@]}" || status=$?
   case "$status" in
-    0) ;;
-    1) moves+=("$name") ;;
-    *) stop "can't compare $name with ${pinned[$name]}" ;;
+    0) return 1 ;;
+    1) return 0 ;;
+    *) stop "can't compare $name with $commit" ;;
   esac
+}
+
+move_if_changed() {
+  local name="$1" inputs="$2"
+  if [ -n "${pinned[$name]:-}" ] && changed_since "$name" "${pinned[$name]}" "$inputs"; then
+    moves+=("$name")
+  fi
 }
 
 check_homelab() {
@@ -124,9 +128,14 @@ check_homelab() {
 }
 
 deploy() {
-  local name pins=()
+  local name pins=() observer="${pinned[observer]:-}"
   for name in "${moves[@]}"; do
     pins+=(--pin "${manifests[$name]}=$registry/$name@${digests[$name]}")
+    if [ "$name" = garimpo-worker ] && [ -n "$observer" ] &&
+      ! changed_since observer "$observer" "$OBSERVER_INPUTS"; then
+      echo "leaving the Nix daemon's observer at $observer"
+      pins+=(--keep-observer)
+    fi
   done
   if [[ " ${moves[*]} " == *" garimpo-worker "* ]] && [ -n "${GARIMPO_REPLACES_WORKER:-}" ]; then
     touch "$GARIMPO_REPLACES_WORKER"

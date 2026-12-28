@@ -758,6 +758,7 @@ mod tests {
                 "create_schedule",
                 "book_slot",
                 "cancel_slot",
+                "set_schedule_enabled",
                 "set_project_observability",
                 "upsert_project_probe",
                 "delete_project_probe"
@@ -1286,7 +1287,7 @@ mod tests {
             created_at: "2026-12-13T00:00:00Z".to_owned(),
             updated_at: "2026-12-13T00:00:00Z".to_owned(),
         };
-        let samples: [ToolSample; 33] = [
+        let samples: [ToolSample; 34] = [
             write_sample("trigger_run"),
             write_sample("rerun_job"),
             write_sample("cancel_run"),
@@ -2401,6 +2402,46 @@ mod tests {
                     ("slot.starts_at", "String"),
                     ("slot.status", "String"),
                     ("slot.updated_at", "String"),
+                ],
+            ),
+            (
+                "set_schedule_enabled",
+                serde_json::to_value(crate::mcp::tools::SetScheduleEnabledOutput {
+                    schedule: crate::mcp::tools::McpScheduleOutput {
+                        enabled: false,
+                        ..sample_schedule()
+                    },
+                    removed_future_slots_count: 2,
+                    materialized_slots_count: 0,
+                    actor: "mcp:planner".to_owned(),
+                })
+                .unwrap(),
+                &[
+                    ("actor", "String"),
+                    ("materialized_slots_count", "u16"),
+                    ("removed_future_slots_count", "u16"),
+                    ("schedule", "McpScheduleOutput"),
+                    ("schedule.capacity_unit", "String"),
+                    ("schedule.created_at", "String"),
+                    ("schedule.days", "Vec<String>"),
+                    ("schedule.days_of_week", "i16"),
+                    ("schedule.duration_seconds", "i32"),
+                    ("schedule.enabled", "bool"),
+                    ("schedule.kind", "String"),
+                    ("schedule.last_run", "Option<McpScheduleLastRunOutput>"),
+                    ("schedule.last_run.failure_reason", "Option<String>"),
+                    ("schedule.last_run.finished_at", "Option<String>"),
+                    ("schedule.last_run.run_id", "i64"),
+                    ("schedule.last_run.run_public_id", "String"),
+                    ("schedule.last_run.started_at", "Option<String>"),
+                    ("schedule.last_run.state", "String"),
+                    ("schedule.project_public_id", "String"),
+                    ("schedule.project_slug", "String"),
+                    ("schedule.public_id", "String"),
+                    ("schedule.start_minute_of_day", "i16"),
+                    ("schedule.start_time", "String"),
+                    ("schedule.time_zone", "String"),
+                    ("schedule.updated_at", "String"),
                 ],
             ),
             (

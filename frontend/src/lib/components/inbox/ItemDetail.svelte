@@ -30,6 +30,7 @@
   import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
   import { readFilingOutcome } from "$lib/sentinel";
   import type { PasskeyEnrollment } from "$lib/step-up";
+  import { startVisibilityPoll } from "$lib/visibility-poll";
   import { tick, untrack } from "svelte";
   import FixPlan from "./FixPlan.svelte";
   import FixResult from "./FixResult.svelte";
@@ -240,30 +241,17 @@
     if (!isQueued) {
       return;
     }
-    let remaining = STARTED_POLLS_MAX;
-    let isActive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      remaining -= 1;
-      try {
-        await invalidate("garimpo:inbox-item");
-      } catch {
-        remaining = 0;
-      }
-      if (!isActive) {
-        return;
-      }
-      if (remaining > 0) {
-        timer = setTimeout(refresh, STARTED_POLL_MS);
-      } else {
+    return startVisibilityPoll({
+      intervalMs: STARTED_POLL_MS,
+      maxTicks: STARTED_POLLS_MAX,
+      tick: () => invalidate("garimpo:inbox-item"),
+      onError: (caught) => {
+        console.error("Refreshing inbox item failed:", caught);
+      },
+      onExhausted: () => {
         isPollingPaused = true;
-      }
-    }
-    timer = setTimeout(refresh, STARTED_POLL_MS);
-    return () => {
-      isActive = false;
-      clearTimeout(timer);
-    };
+      },
+    });
   });
 </script>
 

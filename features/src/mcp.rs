@@ -27,6 +27,7 @@ pub use self::write::RUNS_PER_HOUR_DEFAULT;
 pub use self::write::RefResolver;
 pub use self::write::RequestedRef;
 pub use self::write::SetProjectObservabilityWrite;
+pub use self::write::SetScheduleEnabledWrite;
 pub use self::write::TriggerSettings;
 pub use self::write::UpsertProjectProbeWrite;
 pub use self::write::WriteOutcome;

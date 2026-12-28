@@ -34,6 +34,7 @@
     buildGridBookingPrefill,
     buildMachineChoices,
     buildProjectChoices,
+    checkScheduleItemFitsBatchLane,
     ciScheduleReadinessLabel,
     ciScheduleReadinessTone,
     filterCiSchedulesByProject,
@@ -56,6 +57,7 @@
     localDateKey,
     localDateTimeToUtcMs,
     resolveNextUp,
+    scheduleToggleControl,
     shouldShowEmptySlotsBanner,
     startOfWeekDateKey,
     workerMetadataBadges,
@@ -812,8 +814,8 @@
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-status-info-border bg-status-info-bg p-3.5 transition-colors
-                   hover:border-status-info-dot/70"
+                   border-status-info-dot bg-status-info-bg p-3.5 transition-colors
+                   hover:border-status-info-text"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span
@@ -866,8 +868,8 @@
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-status-warning-border bg-status-warning-bg p-3.5 transition-colors
-                   hover:border-status-warning-dot/70"
+                   border-status-warning-dot bg-status-warning-bg p-3.5 transition-colors
+                   hover:border-status-warning-text"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono text-xs font-semibold text-status-warning-text">
@@ -972,6 +974,7 @@
           bind:confirmingCancel={detailConfirmingCancel}
           detail={selectedSlotDetail}
           projects={data.projects}
+          workers={data.workers}
           {browserTimeZone}
           {now}
           closeHref={buildScheduleUrl({ slot: null })}
@@ -1182,6 +1185,12 @@
           {@const browserWindow = formatScheduleStartInBrowser(schedule)}
           {@const busy = togglingScheduleId === schedule.publicId}
           {@const isFailureExpanded = Boolean(expandedFailures[schedule.publicId])}
+          {@const batchLaneCheck = checkScheduleItemFitsBatchLane(
+            schedule,
+            data.workers,
+            data.projects,
+          )}
+          {@const scheduleToggle = scheduleToggleControl(schedule, batchLaneCheck)}
           <tr>
             <td class="px-4 py-3 align-top font-medium text-fg-primary">
               <div>
@@ -1280,12 +1289,34 @@
               {/if}
             </td>
             <td class="px-4 py-3 align-top">
-              <StatusBadge
-                tone={schedule.enabled ? "ok" : "neutral"}
-                label={schedule.enabled ? "Active" : "Paused"}
-                live={false}
-                size="sm"
-              />
+              <div class="space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <StatusBadge
+                    tone={schedule.enabled ? "ok" : "neutral"}
+                    label={schedule.enabled ? "Active" : "Paused"}
+                    live={false}
+                    size="sm"
+                  />
+                  {#if !batchLaneCheck.ok}
+                    <StatusBadge
+                      tone={schedule.enabled ? "error" : "warning"}
+                      label="Exceeds lane"
+                      live={false}
+                      size="sm"
+                    />
+                  {/if}
+                </div>
+                {#if !batchLaneCheck.ok}
+                  <p
+                    class={[
+                      "max-w-xs text-xs leading-snug wrap-anywhere",
+                      schedule.enabled ? "text-status-error-text" : "text-status-warning-text",
+                    ]}
+                  >
+                    {batchLaneCheck.message}
+                  </p>
+                {/if}
+              </div>
             </td>
             <td class="px-4 py-3 align-top text-right">
               <div class="inline-flex flex-wrap items-center justify-end gap-2">
@@ -1319,10 +1350,9 @@
                     type="submit"
                     variant="secondary"
                     size="sm"
-                    disabled={busy}
-                    aria-label={schedule.enabled
-                      ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
-                      : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+                    disabled={busy || scheduleToggle.blocked}
+                    title={scheduleToggle.title}
+                    aria-label={scheduleToggle.ariaLabel}
                     class="min-h-9 bg-surface-elevated px-2.5"
                   >
                     {#if busy}

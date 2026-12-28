@@ -143,19 +143,7 @@ fn is_public_key_text(text: &str) -> bool {
         && b"AEIMQUYcgkosw048".contains(last)
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::NixCacheName)]
-pub struct NixCacheName(String);
+crate::types::diesel_macros::text_newtype!(NixCacheName as crate::schema::sql_types::NixCacheName);
 
 impl NixCacheName {
     pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
@@ -168,20 +156,9 @@ impl NixCacheName {
         }
         Ok(Self(text))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl std::ops::Deref for NixCacheName {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+crate::types::diesel_macros::impl_text_deref!(NixCacheName);
 
 impl std::fmt::Display for NixCacheName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -197,45 +174,13 @@ impl std::str::FromStr for NixCacheName {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::NixCacheName, diesel::pg::Pg>
-    for NixCacheName
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    NixCacheName as crate::schema::sql_types::NixCacheName,
+    parse: parse,
+    domain: "nix_cache_name"
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NixCacheName, diesel::pg::Pg>
-    for NixCacheName
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(|error| format!("a nix_cache_name that {error}").into())
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::NixStoreHash)]
-pub struct NixStoreHash(String);
+crate::types::diesel_macros::text_newtype!(NixStoreHash as crate::schema::sql_types::NixStoreHash);
 
 impl NixStoreHash {
     pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
@@ -247,20 +192,9 @@ impl NixStoreHash {
         }
         Ok(Self(text))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl std::ops::Deref for NixStoreHash {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+crate::types::diesel_macros::impl_text_deref!(NixStoreHash);
 
 impl std::fmt::Display for NixStoreHash {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -276,45 +210,13 @@ impl std::str::FromStr for NixStoreHash {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::NixStoreHash, diesel::pg::Pg>
-    for NixStoreHash
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    NixStoreHash as crate::schema::sql_types::NixStoreHash,
+    parse: parse,
+    domain: "nix_store_hash"
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NixStoreHash, diesel::pg::Pg>
-    for NixStoreHash
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(|error| format!("a nix_store_hash that {error}").into())
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::NixStorePath)]
-pub struct NixStorePath(String);
+crate::types::diesel_macros::text_newtype!(NixStorePath as crate::schema::sql_types::NixStorePath);
 
 impl NixStorePath {
     pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
@@ -325,16 +227,6 @@ impl NixStorePath {
             ));
         }
         Ok(Self(text))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
     }
 
     #[must_use]
@@ -352,13 +244,7 @@ impl NixStorePath {
     }
 }
 
-impl std::ops::Deref for NixStorePath {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+crate::types::diesel_macros::impl_text_deref!(NixStorePath);
 
 impl std::fmt::Display for NixStorePath {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -374,31 +260,11 @@ impl std::str::FromStr for NixStorePath {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::NixStorePath, diesel::pg::Pg>
-    for NixStorePath
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NixStorePath, diesel::pg::Pg>
-    for NixStorePath
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(|error| format!("a nix_store_path that {error}").into())
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    NixStorePath as crate::schema::sql_types::NixStorePath,
+    parse: parse,
+    domain: "nix_store_path"
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NixStoreBasename(String);
@@ -441,19 +307,9 @@ impl std::fmt::Display for NixStoreBasename {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::NixDeriverName)]
-pub struct NixDeriverName(String);
+crate::types::diesel_macros::text_newtype!(
+    NixDeriverName as crate::schema::sql_types::NixDeriverName
+);
 
 impl NixDeriverName {
     pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
@@ -472,20 +328,9 @@ impl NixDeriverName {
         let stripped = text.strip_prefix(nix_cache_core::NIX_STORE_PREFIX).unwrap_or(text);
         Self::parse(stripped)
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl std::ops::Deref for NixDeriverName {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+crate::types::diesel_macros::impl_text_deref!(NixDeriverName);
 
 impl std::fmt::Display for NixDeriverName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -493,31 +338,11 @@ impl std::fmt::Display for NixDeriverName {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::NixDeriverName, diesel::pg::Pg>
-    for NixDeriverName
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NixDeriverName, diesel::pg::Pg>
-    for NixDeriverName
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(|error| format!("a nix_deriver_name that {error}").into())
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    NixDeriverName as crate::schema::sql_types::NixDeriverName,
+    parse: parse,
+    domain: "nix_deriver_name"
+);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -888,19 +713,7 @@ impl
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::NixCa)]
-pub struct NixCa(String);
+crate::types::diesel_macros::text_newtype!(NixCa as crate::schema::sql_types::NixCa);
 
 impl NixCa {
     pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
@@ -912,11 +725,6 @@ impl NixCa {
         }
         Ok(Self(text))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl std::fmt::Display for NixCa {
@@ -925,27 +733,11 @@ impl std::fmt::Display for NixCa {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::NixCa, diesel::pg::Pg> for NixCa {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::NixCa, diesel::pg::Pg> for NixCa {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(|error| format!("a nix_ca field that {error}").into())
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    NixCa as crate::schema::sql_types::NixCa,
+    parse: parse,
+    domain: "nix_ca field"
+);
 
 #[derive(
     Debug,
