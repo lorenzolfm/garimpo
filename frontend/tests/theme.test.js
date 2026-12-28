@@ -270,23 +270,44 @@ describe("theme", () => {
   }
 
   it("gives every control a border that shows", async () => {
+    const AST_NODES_MAX = 200_000;
     const controls = /^(?:a|button|input|select|textarea|Button|\w+Input)$/;
-    const stateVariant = "(?:(?:hover|focus|focus-visible|focus-within):)*";
-    const isFaint = new RegExp(
-      `(?<![\\w-])${stateVariant}border-border-(?:subtle|default|strong)(?![\\w-])`,
-    );
-    const isStatusBorder = new RegExp(
-      `(?<![\\w-])${stateVariant}border-status-[a-z-]+-border(?:/\\d+)?(?![\\w-])`,
-    );
+    const faintBorder = /(?<![\w-])border-border-(?:subtle|default|strong)(?![\w-])/;
+    const statusBorder = /(?<![\w-])border-(?:status-[a-z-]+|category)-border(?![\w-])/;
+    const translucentControlBorder =
+      /(?<![\w-])border-(?:border-control|(?:status-[a-z-]+|category)-(?:dot|text))\/\d+(?![\w-])/;
+    const fullBorder = /(?<![\w:-])border(?:-[1-9]\d*)?(?![\w-])/;
+    const directionalBorder = /(?<![\w-])border-[trblxy](?![\w-])/;
+    const screenReaderOnly = /(?<![\w-])sr-only(?![\w-])/;
 
     /**
-     * @param {any} node
-     * @param {string} attrName
+     * @typedef {{
+     *   type: string;
+     *   name: string;
+     *   start: number;
+     *   end: number;
+     *   value?: unknown;
+     * }} AstAttribute
+     * @typedef {{
+     *   type?: string;
+     *   name?: string;
+     *   attributes?: AstAttribute[];
+     *   fragment?: unknown;
+     *   [key: string]: unknown;
+     * }} AstNode
      */
-    const getAttr = (node, attrName) =>
-      node.attributes?.find(
-        (/** @type {any} */ attr) => attr.type === "Attribute" && attr.name === attrName,
+
+    /**
+     * @param {AstNode} node
+     * @param {string} attributeName
+     * @returns {AstAttribute | undefined}
+     */
+    const getAttribute = (node, attributeName) => {
+      assert.ok(attributeName.length > 0, "attributeName must be non-empty");
+      return node.attributes?.find(
+        (attribute) => attribute.type === "Attribute" && attribute.name === attributeName,
       );
+    };
 
     /**
      * @param {string} name
@@ -294,113 +315,210 @@ describe("theme", () => {
      * @returns {{ checked: number; problems: string[] }}
      */
     const inspectControlBorders = (name, content) => {
+      assert.ok(name.length > 0, "source name must be non-empty");
+      assert.ok(content.length > 0, `${name}: source content must be non-empty`);
       const { fragment, instance } = parse(content, { modern: true });
       /** @type {Map<string, string>} */
       const constants = new Map();
-      for (const { type, declarations } of /** @type {any[]} */ (instance?.content.body ?? [])) {
-        if (type !== "VariableDeclaration") continue;
-        for (const { id, start, end } of declarations) {
-          if (id.type === "Identifier") constants.set(id.name, content.slice(start, end));
+      for (const statement of instance?.content.body ?? []) {
+        if (statement.type !== "VariableDeclaration") continue;
+        for (const declaration of statement.declarations) {
+          if (
+            declaration.id.type === "Identifier" &&
+            "start" in declaration &&
+            "end" in declaration &&
+            typeof declaration.start === "number" &&
+            typeof declaration.end === "number"
+          ) {
+            constants.set(declaration.id.name, content.slice(declaration.start, declaration.end));
+          }
         }
       }
 
-      /** @param {any} node */
+      /**
+       * @param {AstNode} node
+       * @returns {{ attribute: AstAttribute; classes: string } | null}
+       */
       const resolveClasses = (node) => {
-        const attribute = getAttr(node, "class");
+        const attribute = getAttribute(node, "class");
         if (!attribute) return null;
         const written = content.slice(attribute.start, attribute.end);
-        const named = written.match(/\w+/g)?.map((word) => constants.get(word) ?? "") ?? [];
-        return { attribute, classes: [written, ...named].join(" ") };
-      };
-
-      /** @param {any} node */
-      const isHiddenInput = (node) => {
-        if (node.name !== "input") return false;
-        const typeAttr = getAttr(node, "type");
-        if (!typeAttr) return false;
-        return /["']hidden["']/.test(content.slice(typeAttr.start, typeAttr.end));
-      };
-
-      /** @param {any} wrapper */
-      const wrapsBorderlessControl = (wrapper) => {
-        let found = false;
-        /** @param {any} node */
-        const walk = (node) => {
-          if (found || node === null || typeof node !== "object") return;
-          if (Array.isArray(node)) return node.forEach(walk);
-          if (node.type === "RegularElement") {
-            const isChildControl =
-              node.name === "button" ||
-              (node.name === "input" && !isHiddenInput(node)) ||
-              Boolean(getAttr(node, "aria-pressed"));
-            if (isChildControl) {
-              const classes = resolveClasses(node)?.classes ?? "";
-              const isSrOnly = /(?<![\w-])sr-only(?![\w-])/.test(classes);
-              const hasOwnBorder = /(?<![\w-])border(?![\w-])/.test(classes);
-              if (isSrOnly || !hasOwnBorder) found = true;
+        const parts = [written];
+        /** @type {Set<string>} */
+        const seen = new Set();
+        const pending = [written];
+        const stepsMax = 1 + constants.size;
+        let steps = 0;
+        while (pending.length > 0) {
+          assert.ok(steps < stepsMax, `${name}: class constant expansion exceeded`);
+          steps += 1;
+          const chunk = pending.pop();
+          assert.ok(chunk !== undefined);
+          for (const word of chunk.match(/(?<![\w-])\w+(?![\w-])/g) ?? []) {
+            if (seen.has(word)) continue;
+            seen.add(word);
+            const value = constants.get(word);
+            if (value !== undefined) {
+              parts.push(value);
+              pending.push(value);
             }
-            return;
           }
-          if (node.type === "Component") return;
-          for (const [key, child] of Object.entries(node)) {
-            if (key !== "loc" && key !== "attributes") walk(child);
+        }
+        return { attribute, classes: parts.join(" ") };
+      };
+
+      /**
+       * @param {AstNode} node
+       * @returns {boolean}
+       */
+      const isHiddenInput = (node) => {
+        assert.equal(node.type, "RegularElement");
+        if (node.name !== "input") return false;
+        const typeAttribute = getAttribute(node, "type");
+        if (!typeAttribute || !Array.isArray(typeAttribute.value)) return false;
+        if (typeAttribute.value.length !== 1) return false;
+        const part = /** @type {{ type?: unknown; data?: unknown }} */ (typeAttribute.value[0]);
+        return (
+          part.type === "Text" &&
+          typeof part.data === "string" &&
+          part.data.toLowerCase() === "hidden"
+        );
+      };
+
+      /**
+       * @param {AstNode} wrapper
+       * @returns {boolean}
+       */
+      const wrapsBorderlessControl = (wrapper) => {
+        assert.equal(wrapper.type, "RegularElement");
+        /** @type {unknown[]} */
+        const stack = [wrapper.fragment];
+        let visited = 0;
+        while (stack.length > 0) {
+          assert.ok(visited < AST_NODES_MAX, `${name}: AST node limit exceeded`);
+          visited += 1;
+          const node = stack.pop();
+          if (node === null || typeof node !== "object") continue;
+          if (Array.isArray(node)) {
+            for (let index = node.length - 1; index >= 0; index -= 1) stack.push(node[index]);
+            continue;
           }
-        };
-        walk(wrapper.fragment);
-        return found;
+          const element = /** @type {AstNode} */ (node);
+          if (element.type === "RegularElement") {
+            const isChildControl =
+              element.name === "button" ||
+              (element.name === "input" && !isHiddenInput(element)) ||
+              getAttribute(element, "aria-pressed") !== undefined;
+            if (isChildControl) {
+              const classes = resolveClasses(element)?.classes ?? "";
+              const isScreenReaderOnly = screenReaderOnly.test(classes);
+              const hasOwnBorder = fullBorder.test(classes);
+              if (isScreenReaderOnly || !hasOwnBorder) return true;
+            }
+            continue;
+          }
+          if (element.type === "Component") continue;
+          const entries = Object.entries(element);
+          for (let index = entries.length - 1; index >= 0; index -= 1) {
+            const [key, child] = entries[index];
+            if (key !== "loc" && key !== "attributes") stack.push(child);
+          }
+        }
+        return false;
       };
 
       /** @type {string[]} */
       const problems = [];
       let checked = 0;
 
-      /** @param {any} node */
-      const visit = (node) => {
-        if (node === null || typeof node !== "object") return;
-        if (Array.isArray(node)) return node.forEach(visit);
+      /** @type {unknown[]} */
+      const stack = [fragment];
+      let visited = 0;
+      while (stack.length > 0) {
+        assert.ok(visited < AST_NODES_MAX, `${name}: AST node limit exceeded`);
+        visited += 1;
+        const node = stack.pop();
+        if (node === null || typeof node !== "object") continue;
+        if (Array.isArray(node)) {
+          for (let index = node.length - 1; index >= 0; index -= 1) stack.push(node[index]);
+          continue;
+        }
+        const element = /** @type {AstNode} */ (node);
+        const elementName = typeof element.name === "string" ? element.name : "";
         const isDirect =
-          ["RegularElement", "Component"].includes(node.type) && controls.test(node.name);
+          (element.type === "RegularElement" || element.type === "Component") &&
+          controls.test(elementName);
         const isWrapper =
-          node.type === "RegularElement" && !isDirect && wrapsBorderlessControl(node);
+          element.type === "RegularElement" && !isDirect && wrapsBorderlessControl(element);
         if (isDirect || isWrapper) {
-          const resolved = resolveClasses(node);
+          const resolved = resolveClasses(element);
           if (resolved) {
             checked += 1;
             const { attribute, classes } = resolved;
-            const dividesOnly = /(?<![\w-])border-[trblxy](?![\w-])/.test(classes);
-            if (!dividesOnly) {
+            const checksFullBorder = fullBorder.test(classes) || !directionalBorder.test(classes);
+            if (checksFullBorder) {
               const line = content.slice(0, attribute.start).split("\n").length;
-              if (isFaint.test(classes)) {
-                problems.push(`${name}:${line}: <${node.name}> needs border-border-control`);
+              if (faintBorder.test(classes)) {
+                problems.push(`${name}:${line}: <${elementName}> needs border-border-control`);
               }
-              if (isStatusBorder.test(classes)) {
-                problems.push(`${name}:${line}: <${node.name}> needs border-status-*-dot`);
+              if (statusBorder.test(classes)) {
+                problems.push(`${name}:${line}: <${elementName}> needs border-*-dot`);
+              }
+              if (translucentControlBorder.test(classes)) {
+                problems.push(`${name}:${line}: <${elementName}> needs an opaque control border`);
               }
             }
           }
         }
-        for (const [key, child] of Object.entries(node)) if (key !== "loc") visit(child);
-      };
-      visit(fragment);
+        const entries = Object.entries(element);
+        for (let index = entries.length - 1; index >= 0; index -= 1) {
+          const [key, child] = entries[index];
+          if (key !== "loc") stack.push(child);
+        }
+      }
+      if (problems.length > 0) assert.ok(checked > 0);
       return { checked, problems };
     };
 
     const fixture = [
+      "<script>",
+      '  const nestedTone = "border-status-error-border";',
+      "  const nestedButton = nestedTone;",
+      "  let dynamic = false;",
+      "</script>",
       '<button type="button" class="border border-status-error-border">Job</button>',
       '<Button variant="secondary" class="hover:border-status-error-border">Cancel</Button>',
       '<label class="border border-status-info-border">' +
         '<input type="radio" class="sr-only" /></label>',
       '<div class="inline-flex border border-border-default">' +
         '<button type="button" aria-pressed="false">Pause</button></div>',
+      '<a href="/x" class="border border-category-border">Tag</a>',
+      '<a href="/y" class="border border-status-info-dot hover:border-status-info-dot/70">Run</a>',
+      '<button type="button" class="border border-border-control/50">Fade</button>',
+      '<button type="button" class={nestedButton}>Nested</button>',
+      '<div class="border border-border-default">' +
+        '<input type={dynamic ? "hidden" : "text"} /></div>',
+      '<button type="button" class="border border-t border-border-default">Mixed</button>',
       '<div role="status" class="border border-status-error-border">Static alert</div>',
       '<label class="border border-border-subtle">' +
         '<input type="checkbox" class="border border-border-control" /></label>',
+      '<label class="border border-border-subtle">' +
+        '<input type="checkbox" class="border-2 border-border-control" /></label>',
+      '<div class="border border-border-default"><input type="hidden" /></div>',
+      '<div class="border border-border-default"><input type=hidden /></div>',
+      '<button type="button" class="border-t border-border-subtle">Divider</button>',
     ].join("\n");
     assert.deepEqual(inspectControlBorders("fixture.svelte", fixture).problems, [
-      "fixture.svelte:1: <button> needs border-status-*-dot",
-      "fixture.svelte:2: <Button> needs border-status-*-dot",
-      "fixture.svelte:3: <label> needs border-status-*-dot",
-      "fixture.svelte:4: <div> needs border-border-control",
+      "fixture.svelte:6: <button> needs border-*-dot",
+      "fixture.svelte:7: <Button> needs border-*-dot",
+      "fixture.svelte:8: <label> needs border-*-dot",
+      "fixture.svelte:9: <div> needs border-border-control",
+      "fixture.svelte:10: <a> needs border-*-dot",
+      "fixture.svelte:11: <a> needs an opaque control border",
+      "fixture.svelte:12: <button> needs an opaque control border",
+      "fixture.svelte:13: <button> needs border-*-dot",
+      "fixture.svelte:14: <div> needs border-border-control",
+      "fixture.svelte:15: <button> needs border-border-control",
     ]);
 
     /** @type {string[]} */
