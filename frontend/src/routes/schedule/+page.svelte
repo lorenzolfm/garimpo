@@ -57,6 +57,7 @@
     localDateKey,
     localDateTimeToUtcMs,
     resolveNextUp,
+    scheduleToggleControl,
     shouldShowEmptySlotsBanner,
     startOfWeekDateKey,
     workerMetadataBadges,
@@ -1189,6 +1190,7 @@
             data.workers,
             data.projects,
           )}
+          {@const scheduleToggle = scheduleToggleControl(schedule, batchLaneCheck)}
           <tr>
             <td class="px-4 py-3 align-top font-medium text-fg-primary">
               <div>
@@ -1348,17 +1350,9 @@
                     type="submit"
                     variant="secondary"
                     size="sm"
-                    disabled={busy || (!schedule.enabled && !batchLaneCheck.ok)}
-                    title={!schedule.enabled && !batchLaneCheck.ok
-                      ? `${batchLaneCheck.message} Edit the schedule to pick a larger machine.`
-                      : undefined}
-                    aria-label={schedule.enabled
-                      ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
-                      : !batchLaneCheck.ok
-                        ? `Resume schedule for ${schedule.projectSlug} ${schedule.kind} ` +
-                          `unavailable: ${batchLaneCheck.message} ` +
-                          "Edit the schedule to pick a larger machine."
-                        : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+                    disabled={busy || scheduleToggle.blocked}
+                    title={scheduleToggle.title}
+                    aria-label={scheduleToggle.ariaLabel}
                     class="min-h-9 bg-surface-elevated px-2.5"
                   >
                     {#if busy}

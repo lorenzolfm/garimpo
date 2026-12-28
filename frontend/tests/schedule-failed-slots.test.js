@@ -333,6 +333,7 @@ describe("SlotDetailPanel failure reason banner", () => {
       props: {
         detail,
         projects: [],
+        workers: [],
         browserTimeZone: "UTC",
         now: new Date("2026-12-24T12:00:00.000Z"),
         closeHref: "/schedule",
