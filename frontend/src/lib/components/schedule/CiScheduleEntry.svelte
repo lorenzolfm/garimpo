@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { assertNever } from "$lib/invariant";
   import {
     ciCalendarFrequentStatus,
     ciCalendarRunStatus,
     formatDateTimeInZone,
     formatMinuteOfDay,
+    isDifferentTimeZone,
     isValidIanaTimeZone,
     type CiCalendarEntry,
     type CiCalendarStatus,
@@ -42,18 +44,26 @@
   const cron = $derived(entry.label === entry.cronExpression ? null : entry.cronExpression);
   const scheduleTime = $derived(
     entry.kind === "run" &&
-      entry.timeZone !== browserTimeZone &&
+      isDifferentTimeZone(entry.timeZone, browserTimeZone) &&
       isValidIanaTimeZone(entry.timeZone)
       ? `${formatDateTimeInZone(entry.scheduledAt, entry.timeZone)} ${entry.timeZone}`
       : null,
   );
-  const accessibleDetails = $derived(
-    [time !== null ? cron : null, scheduleTime].filter((part): part is string => part !== null),
-  );
-  const accessibleLabel = $derived(
-    `CI schedule ${[entry.label, entry.projectSlug, time ?? cron].filter(Boolean).join(", ")} ` +
-      `on ${dayLabel}: ${[status.label, ...accessibleDetails].join(", ")}`,
-  );
+  const accessibleLabel = $derived.by(() => {
+    switch (entry.kind) {
+      case "run": {
+        const heading = [entry.label, entry.projectSlug, time].filter(Boolean).join(", ");
+        const details = [status.label, cron, scheduleTime].filter(Boolean).join(", ");
+        return `CI schedule ${heading} on ${dayLabel}: ${details}`;
+      }
+      case "frequent": {
+        const heading = [entry.label, entry.projectSlug, cron].filter(Boolean).join(", ");
+        return `CI schedule ${heading} on ${dayLabel}: ${status.label}`;
+      }
+      default:
+        return assertNever(entry);
+    }
+  });
   const hoverText = $derived(
     [entry.label, entry.projectSlug, cron, scheduleTime, status.label]
       .filter((part) => part !== null)
@@ -99,7 +109,7 @@
   </span>
   {#if !compact && (cron !== null || scheduleTime !== null)}
     <span
-      class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 font-mono text-[11px]
+      class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]
              text-fg-secondary"
     >
       {#if cron !== null}

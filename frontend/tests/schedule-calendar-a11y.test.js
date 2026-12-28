@@ -109,6 +109,7 @@ function makeSlot(overrides = {}) {
 /**
  * @param {Partial<import("../src/lib/schedule").SlotView>} slotOverrides
  * @param {Partial<import("../src/lib/schedule").SlotRunView>} [runOverrides]
+ * @returns {import("../src/lib/schedule").SlotDetailView}
  */
 function makeDetail(slotOverrides = {}, runOverrides = {}) {
   const slot = makeSlot(slotOverrides);
@@ -132,9 +133,14 @@ function makeDetail(slotOverrides = {}, runOverrides = {}) {
       {
         id: "9001",
         publicId: JOB_PUBLIC_ID,
+        name: `${slot.kind}:parser-mutants`,
         targetName: "parser-mutants",
+        kind: slot.kind,
         state: slot.status === "active" ? "running" : "succeeded",
+        attempt: 1,
+        maxAttempts: 1,
         startedAt: "2026-12-22T01:00:05.000Z",
+        stoppingAt: null,
         finishedAt: slot.status === "active" ? null : "2026-12-22T02:00:05.000Z",
         budgetSeconds: 7200,
         exitCode: slot.status === "active" ? null : 0,
@@ -203,6 +209,7 @@ describe("SlotOverflow dialog focus management", () => {
   it("renders trigger dialog semantics in closed SSR state", () => {
     const slotA = makeSlot({ publicId: SLOT_ACTIVE_ID });
     const slotB = makeSlot({ publicId: SLOT_COMPLETED_ID });
+    /** @type {import("../src/lib/week-calendar").OverflowGroup} */
     const group = {
       id: "2026-12-22-overflow-0",
       startMinute: 60,
@@ -214,20 +221,22 @@ describe("SlotOverflow dialog focus management", () => {
           dateKey: "2026-12-22",
           startMinute: 60,
           endMinute: 300,
+          continuesFromPreviousDay: false,
+          continuesToNextDay: false,
           lane: 0,
           laneCount: 2,
-          hidden: true,
-          displayState: "completed",
+          displayState: "done",
         },
         {
           slot: slotB,
           dateKey: "2026-12-22",
           startMinute: 60,
           endMinute: 300,
+          continuesFromPreviousDay: false,
+          continuesToNextDay: false,
           lane: 1,
           laneCount: 2,
-          hidden: true,
-          displayState: "completed",
+          displayState: "done",
         },
       ],
     };
@@ -252,18 +261,24 @@ describe("SlotOverflow dialog focus management", () => {
   });
 
   it("dismisses on focusout only when focus moves to a node outside root", () => {
-    const insideClose = /** @type {any} */ ({ id: "close" });
-    const insideLink = /** @type {any} */ ({ id: "slot-link" });
-    const outsideControl = /** @type {any} */ ({ id: "next-day-slot" });
+    const insideClose = { id: "close" };
+    const insideLink = { id: "slot-link" };
+    const outsideControl = { id: "next-day-slot" };
     const insideNodes = new Set([insideClose, insideLink]);
-    const root = /** @type {any} */ ({
-      contains: (/** @type {any} */ node) => insideNodes.has(node),
-    });
+    const root = {
+      /** @param {{ id: string }} node */
+      contains: (node) => insideNodes.has(node),
+    };
 
     assert.equal(
       shouldCloseOverflowOnFocusOut(false, root, outsideControl),
       false,
       "closed popover should not react to focusout",
+    );
+    assert.equal(
+      shouldCloseOverflowOnFocusOut(true, undefined, outsideControl),
+      false,
+      "unmounted root must not close popover",
     );
     assert.equal(
       shouldCloseOverflowOnFocusOut(true, root, null),
@@ -311,24 +326,21 @@ describe("SlotOverflow dialog focus management", () => {
 
 describe("CiScheduleEntry metadata and non-link accessibility", () => {
   it("exposes cron and cross-timezone scheduleTime in aria-label and non-compact content", () => {
+    /** @type {import("../src/lib/schedule").CiCalendarRun} */
     const entry = {
-      kind: /** @type {const} */ ("run"),
+      kind: "run",
       key: "ci-run-1",
-      schedulePublicId: SCHEDULE_ID,
-      projectPublicId: PROJECT_ID,
       projectSlug: "elo",
       label: "batch-images",
       cronExpression: "0 1 * * *",
-      branch: "main",
       timeZone: "America/New_York",
-      readiness: /** @type {const} */ ("ready"),
+      readiness: "ready",
       scheduledAt: "2026-12-15T06:00:00.000Z",
       minuteOfDay: 360,
       outcome: {
-        kind: /** @type {const} */ ("started"),
+        kind: "started",
         runId: "4711",
-        runPublicId: RUN_PUBLIC_ID,
-        state: /** @type {const} */ ("succeeded"),
+        state: "succeeded",
       },
     };
     const formattedTz = scheduleLib.formatDateTimeInZone(entry.scheduledAt, "America/New_York");
@@ -375,20 +387,18 @@ describe("CiScheduleEntry metadata and non-link accessibility", () => {
   });
 
   it("gives non-link CI entries role='group' and aria-label with cron and timezone", () => {
+    /** @type {import("../src/lib/schedule").CiCalendarRun} */
     const entry = {
-      kind: /** @type {const} */ ("run"),
+      kind: "run",
       key: "ci-run-upcoming",
-      schedulePublicId: SCHEDULE_ID,
-      projectPublicId: PROJECT_ID,
       projectSlug: "garimpo",
       label: "nightly-audit",
       cronExpression: "30 2 * * *",
-      branch: "main",
       timeZone: "Europe/Berlin",
-      readiness: /** @type {const} */ ("ready"),
+      readiness: "ready",
       scheduledAt: "2026-12-16T01:30:00.000Z",
       minuteOfDay: 90,
-      outcome: { kind: /** @type {const} */ ("upcoming") },
+      outcome: { kind: "upcoming" },
     };
     const formattedTz = scheduleLib.formatDateTimeInZone(entry.scheduledAt, "Europe/Berlin");
     const expectedTzText = `${formattedTz} Europe/Berlin`;
@@ -416,18 +426,71 @@ describe("CiScheduleEntry metadata and non-link accessibility", () => {
     assert.ok(visibleText.includes(expectedTzText));
   });
 
+  it("omits duplicate cron for unnamed runs and canonicalizes equivalent IANA aliases", () => {
+    /** @type {import("../src/lib/schedule").CiCalendarRun} */
+    const unnamedCrossTz = {
+      kind: "run",
+      key: "ci-run-unnamed",
+      projectSlug: "garimpo",
+      label: "30 2 * * *",
+      cronExpression: "30 2 * * *",
+      timeZone: "Europe/Berlin",
+      readiness: "ready",
+      scheduledAt: "2026-12-16T01:30:00.000Z",
+      minuteOfDay: 90,
+      outcome: { kind: "upcoming" },
+    };
+    const formattedTz = scheduleLib.formatDateTimeInZone(
+      unnamedCrossTz.scheduledAt,
+      "Europe/Berlin",
+    );
+    const expectedTzText = `${formattedTz} Europe/Berlin`;
+    const expectedAriaLabel =
+      "CI schedule 30 2 * * *, garimpo, 01:30 on Wed, Dec 16: " + `Upcoming, ${expectedTzText}`;
+
+    const unnamed = render(CiScheduleEntry, {
+      props: {
+        entry: unnamedCrossTz,
+        dayLabel: "Wed, Dec 16",
+        browserTimeZone: "UTC",
+        compact: false,
+      },
+    }).body;
+    assert.match(unnamed, new RegExp(`aria-label="${escapeRegExp(expectedAriaLabel)}"`));
+    assert.equal(stripHtml(unnamed).split("30 2 * * *").length - 1, 1);
+    assert.ok(stripHtml(unnamed).includes(expectedTzText));
+
+    /** @type {import("../src/lib/schedule").CiCalendarRun} */
+    const aliasSameTz = {
+      ...unnamedCrossTz,
+      key: "ci-run-utc-alias",
+      timeZone: "Etc/UTC",
+    };
+    const aliasBody = render(CiScheduleEntry, {
+      props: {
+        entry: aliasSameTz,
+        dayLabel: "Wed, Dec 16",
+        browserTimeZone: "UTC",
+        compact: false,
+      },
+    }).body;
+    assert.match(
+      aliasBody,
+      /aria-label="CI schedule 30 2 \* \* \*, garimpo, 01:30 on Wed, Dec 16: Upcoming"/,
+    );
+    assert.ok(!stripHtml(aliasBody).includes("Etc/UTC"));
+  });
+
   it("avoids duplicating cron in accessibleLabel for frequent schedules", () => {
+    /** @type {import("../src/lib/schedule").CiCalendarFrequentRuns} */
     const namedFrequent = {
-      kind: /** @type {const} */ ("frequent"),
+      kind: "frequent",
       key: "ci-freq-named",
-      schedulePublicId: SCHEDULE_ID,
-      projectPublicId: PROJECT_ID,
       projectSlug: "elo",
       label: "heartbeat",
       cronExpression: "*/5 * * * *",
-      branch: "main",
       timeZone: "UTC",
-      readiness: /** @type {const} */ ("ready"),
+      readiness: "ready",
       counts: { upcoming: 288, started: 0, skipped: 0, missed: 0 },
     };
 

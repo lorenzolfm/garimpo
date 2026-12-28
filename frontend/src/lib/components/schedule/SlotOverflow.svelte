@@ -1,16 +1,20 @@
 <script module lang="ts">
-  export function shouldCloseOverflowOnFocusOut(
+  export interface FocusContainmentTarget<TNode> {
+    contains(node: TNode): boolean;
+  }
+
+  export function shouldCloseOverflowOnFocusOut<TNode>(
     isOpen: boolean,
-    rootElement: Pick<Node, "contains"> | undefined,
-    relatedTarget: EventTarget | null,
+    rootElement: FocusContainmentTarget<TNode> | undefined,
+    relatedTarget: TNode | null,
   ): boolean {
-    if (!isOpen || !rootElement || relatedTarget === null) {
+    if (!isOpen) {
       return false;
     }
-    if (typeof Node !== "undefined" && !(relatedTarget instanceof Node)) {
+    if (rootElement === undefined || relatedTarget === null) {
       return false;
     }
-    return !rootElement.contains(relatedTarget as Node);
+    return !rootElement.contains(relatedTarget);
   }
 </script>
 
@@ -60,12 +64,14 @@
   const slotNoun = $derived(group.hiddenCount === 1 ? "slot" : "slots");
 
   async function toggleOpen() {
-    open = !open;
     if (open) {
-      await tick();
-      if (open) {
-        closeButton?.focus();
-      }
+      closeAndRestoreFocus();
+      return;
+    }
+    open = true;
+    await tick();
+    if (open) {
+      closeButton?.focus();
     }
   }
 
@@ -75,7 +81,8 @@
   }
 
   function handleFocusOut(event: FocusEvent) {
-    if (shouldCloseOverflowOnFocusOut(open, root, event.relatedTarget)) {
+    const nextTarget = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (shouldCloseOverflowOnFocusOut(open, root, nextTarget)) {
       open = false;
     }
   }
