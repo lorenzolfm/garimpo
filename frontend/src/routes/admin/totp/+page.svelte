@@ -1,12 +1,12 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import {
     AlertBanner,
     Button,
     CopyButton,
     FormField,
     SectionHeading,
-    SelectInput,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -305,33 +305,15 @@
           />
         </FormField>
 
-        <div class="grid gap-4 sm:grid-cols-2">
-          <FormField for="removeSecondFactorKind" label="Verification Method">
-            <SelectInput
-              id="removeSecondFactorKind"
-              name="secondFactorKind"
-              bind:value={removeSecondFactorKind}
-            >
-              <option value="totp">Authenticator code (TOTP)</option>
-              <option value="recovery">One-time recovery code</option>
-            </SelectInput>
-          </FormField>
-
-          <FormField
-            for="removeSecondFactorCode"
-            label={removeSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-          >
-            <TextInput
-              id="removeSecondFactorCode"
-              name="secondFactorCode"
-              type="text"
-              required
-              mono
-              autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
-              placeholder={removeSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-            />
-          </FormField>
-        </div>
+        <SecondFactorFields
+          kindId="removeSecondFactorKind"
+          codeId="removeSecondFactorCode"
+          kindName="secondFactorKind"
+          codeName="secondFactorCode"
+          layout="grid"
+          kindLabel="Verification Method"
+          bind:kind={removeSecondFactorKind}
+        />
 
         <Button type="submit" variant="danger" disabled={removing}>
           {removing ? "Removing TOTP..." : "Remove TOTP"}

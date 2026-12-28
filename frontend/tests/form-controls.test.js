@@ -19,6 +19,8 @@ let TextareaInput;
 /** @type {import("svelte").Component<any>} */
 let SelectInput;
 /** @type {import("svelte").Component<any>} */
+let SecondFactorFields;
+/** @type {import("svelte").Component<any>} */
 let loginPage;
 /** @type {import("svelte").Component<any>} */
 let passwordPage;
@@ -43,6 +45,8 @@ before(async () => {
   TextInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextInput.svelte")).default;
   TextareaInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextareaInput.svelte")).default;
   SelectInput = (await vite.ssrLoadModule("/src/lib/components/ui/SelectInput.svelte")).default;
+  SecondFactorFields = (await vite.ssrLoadModule("/src/lib/components/SecondFactorFields.svelte"))
+    .default;
   loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
@@ -162,6 +166,8 @@ describe("accessible form controls", () => {
     const removeCode = findControl(remove.body, "input", "removeSecondFactorCode");
     assert.match(removeCode, /name="secondFactorCode"/);
     assert.match(removeCode, /font-mono/);
+    assert.match(removeCode, /inputmode="numeric"/);
+    assert.match(removeCode, /autocomplete="one-time-code"/);
   });
 
   it("renders accessible native controls on /admin/passkeys without outline-none", () => {
@@ -421,6 +427,119 @@ describe("accessible form controls", () => {
           props: { id: "wrapped", wrapperClass: null, children: controlChild() },
         }).body,
       /FormControlWrapper wrapperClass must be a string/,
+    );
+  });
+
+  it("renders SecondFactorFields allowNone, hiddenFallback, size, disabled, and hints", () => {
+    const allowNoneIdle = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+        allowNone: true,
+        kind: "none",
+      },
+    });
+    const idleSelect = findControl(allowNoneIdle.body, "select", "sf-kind");
+    assert.match(idleSelect, /name="secondFactorKind"/);
+    assert.match(allowNoneIdle.body, /<option value="none"[^>]*>None<\/option>/);
+    assert.doesNotMatch(allowNoneIdle.body, /id="sf-code"/);
+
+    const totp = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+        allowNone: true,
+        kind: "totp",
+      },
+    });
+    const totpInput = findControl(totp.body, "input", "sf-code");
+    assert.match(totpInput, /name="secondFactorCode"/);
+    assert.match(totpInput, /font-mono/);
+    assert.match(totpInput, /inputmode="numeric"/);
+    assert.match(totpInput, /autocomplete="one-time-code"/);
+    assert.match(totpInput, /placeholder="123456"/);
+
+    const recovery = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+        kind: "recovery",
+      },
+    });
+    const recoveryInput = findControl(recovery.body, "input", "sf-code");
+    assert.match(recoveryInput, /font-mono/);
+    assert.match(recoveryInput, /inputmode="text"/);
+    assert.match(recoveryInput, /autocomplete="off"/);
+    assert.match(recoveryInput, /placeholder="XXXX-XXXX-XXXX-XXXX"/);
+    assert.doesNotMatch(recovery.body, /<option value="none"/);
+
+    const hiddenFallback = render(SecondFactorFields, {
+      props: {
+        enabled: false,
+        hiddenFallback: true,
+        kindId: "sf-kind",
+        codeId: "sf-code",
+        kindName: "secondFactorKind",
+        codeName: "secondFactorCode",
+      },
+    });
+    assert.match(
+      hiddenFallback.body,
+      /<input[^>]*type="hidden"[^>]*name="secondFactorKind"[^>]*value="none"/,
+    );
+    assert.doesNotMatch(hiddenFallback.body, /<select\b/);
+
+    const disabledWithoutFallback = render(SecondFactorFields, {
+      props: {
+        enabled: false,
+        kindId: "sf-kind",
+        codeId: "sf-code",
+      },
+    });
+    assert.doesNotMatch(disabledWithoutFallback.body, /<(input|select)\b/);
+
+    const compactDisabled = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-sm-kind",
+        codeId: "sf-sm-code",
+        layout: "grid",
+        size: "sm",
+        disabled: true,
+        kind: "totp",
+      },
+    });
+    assert.match(compactDisabled.body, /grid gap-3 sm:grid-cols-2/);
+    const smSelect = findControl(compactDisabled.body, "select", "sf-sm-kind");
+    assert.match(smSelect, /select-chevron-2\.5 py-1\.5 text-xs/);
+    assert.match(smSelect, /\bdisabled\b/);
+    const smInput = findControl(compactDisabled.body, "input", "sf-sm-code");
+    assert.match(smInput, /px-2\.5 py-1\.5 text-xs/);
+    assert.match(smInput, /\bdisabled\b/);
+
+    const inlineLayout = render(SecondFactorFields, {
+      props: {
+        kindId: "sf-inline-kind",
+        codeId: "sf-inline-code",
+        layout: "inline",
+        totpLabel: "6-Digit TOTP Code",
+        kind: "totp",
+      },
+    });
+    assert.doesNotMatch(inlineLayout.body, /border-t border-border-subtle/);
+    assert.doesNotMatch(inlineLayout.body, /sm:grid-cols-2/);
+    assert.match(inlineLayout.body, /<label for="sf-inline-kind"/);
+    assert.match(
+      inlineLayout.body,
+      new RegExp(
+        '<label for="sf-inline-code"[^>]*>(?:<!--[^>]*-->)*' +
+          "6-Digit TOTP Code(?:<!--[^>]*-->)*</label>",
+      ),
     );
   });
 });
