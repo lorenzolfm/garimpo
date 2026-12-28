@@ -24,6 +24,8 @@ let AdminLayout;
 let AdminWebhooksPage;
 /** @type {import("svelte").Component<any>} */
 let WebhookDeliveryTable;
+/** @type {typeof import("../src/lib/components/WebhookDeliveryTable.svelte")} */
+let webhookDeliveryTableModule;
 
 before(async () => {
   vite = await createServer({
@@ -46,9 +48,10 @@ before(async () => {
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   AdminLayout = (await vite.ssrLoadModule("/src/routes/admin/+layout.svelte")).default;
   AdminWebhooksPage = (await vite.ssrLoadModule("/src/routes/admin/webhooks/+page.svelte")).default;
-  WebhookDeliveryTable = (
+  webhookDeliveryTableModule = /** @type {typeof webhookDeliveryTableModule} */ (
     await vite.ssrLoadModule("/src/lib/components/WebhookDeliveryTable.svelte")
-  ).default;
+  );
+  WebhookDeliveryTable = webhookDeliveryTableModule.default;
 });
 
 after(async () => {
@@ -277,6 +280,240 @@ describe("webhook admin shell and delivery table", () => {
         `[^>]*bg-surface-subtle[^>]*>(?:<!---->|\\s)*Replay(?:<!---->|\\s)*</button>`,
     );
     assert.match(inspectedHtml, replayButtonPattern);
+  });
+
+  it("renders focusable payload region, disclosure attributes, and per-row aria-labels", () => {
+    const secondDelivery = {
+      ...sampleDelivery,
+      deliveryId: "del_7b3e1a09",
+      eventName: "pull_request",
+      runId: null,
+    };
+
+    const html = render(WebhookDeliveryTable, {
+      props: {
+        mode: "project",
+        basePath: "/projects/demo/webhooks",
+        deliveriesState: {
+          kind: "loaded",
+          deliveries: [sampleDelivery, secondDelivery],
+          nextBeforeDeliveryId: null,
+        },
+        selectedStatus: null,
+        selectedEvent: null,
+        beforeDeliveryId: null,
+        form: {
+          intent: "inspect",
+          inspected: {
+            delivery: sampleDelivery,
+            payloadJson: '{"ref":"refs/heads/main"}',
+          },
+        },
+      },
+    }).body;
+
+    const panelId = webhookDeliveryTableModule.payloadPanelId(sampleDelivery.deliveryId);
+    const viewerId = webhookDeliveryTableModule.payloadViewerId(sampleDelivery.deliveryId);
+    const hideId = webhookDeliveryTableModule.hidePayloadId(sampleDelivery.deliveryId);
+
+    assert.match(html, new RegExp(`<div[^>]*id="${panelId}"`));
+    assert.match(
+      html,
+      new RegExp(
+        `<pre[^>]*id="${viewerId}"[^>]*tabindex="0"[^>]*role="region"` +
+          `[^>]*aria-label="Raw webhook payload for delivery ${sampleDelivery.deliveryId}"`,
+      ),
+    );
+
+    const inspectedInspectTag = html.match(
+      new RegExp(`<button[^>]*id="inspect-webhook-${sampleDelivery.deliveryId}"[^>]*>`),
+    )?.[0];
+    assert.ok(inspectedInspectTag, "expected inspect button for inspected delivery");
+    assert.match(inspectedInspectTag, /aria-expanded="true"/);
+    assert.match(inspectedInspectTag, new RegExp(`aria-controls="${panelId}"`));
+    assert.match(
+      inspectedInspectTag,
+      new RegExp(`aria-label="Refresh payload for delivery ${sampleDelivery.deliveryId}"`),
+    );
+
+    const uninspectedInspectTag = html.match(
+      new RegExp(`<button[^>]*id="inspect-webhook-${secondDelivery.deliveryId}"[^>]*>`),
+    )?.[0];
+    assert.ok(uninspectedInspectTag, "expected inspect button for uninspected delivery");
+    assert.match(uninspectedInspectTag, /aria-expanded="false"/);
+    assert.doesNotMatch(uninspectedInspectTag, /\baria-controls=/);
+    assert.match(
+      uninspectedInspectTag,
+      new RegExp(`aria-label="Inspect payload for delivery ${secondDelivery.deliveryId}"`),
+    );
+
+    const inspectedReplayTag = html.match(
+      new RegExp(`<button[^>]*id="replay-webhook-${sampleDelivery.deliveryId}"[^>]*>`),
+    )?.[0];
+    assert.ok(inspectedReplayTag, "expected replay button for first delivery");
+    assert.match(
+      inspectedReplayTag,
+      new RegExp(`aria-label="Replay delivery ${sampleDelivery.deliveryId}"`),
+    );
+
+    const secondReplayTag = html.match(
+      new RegExp(`<button[^>]*id="replay-webhook-${secondDelivery.deliveryId}"[^>]*>`),
+    )?.[0];
+    assert.ok(secondReplayTag, "expected replay button for second delivery");
+    assert.match(
+      secondReplayTag,
+      new RegExp(`aria-label="Replay delivery ${secondDelivery.deliveryId}"`),
+    );
+
+    const hideTag = html.match(new RegExp(`<button[^>]*id="${hideId}"[^>]*>`))?.[0];
+    assert.ok(hideTag, "expected hide payload button for inspected delivery");
+    assert.match(
+      hideTag,
+      new RegExp(`aria-label="Hide payload for delivery ${sampleDelivery.deliveryId}"`),
+    );
+
+    assert.match(
+      html,
+      new RegExp(`aria-label="Copy JSON payload for delivery ${sampleDelivery.deliveryId}"`),
+    );
+
+    const expiredDelivery = {
+      ...sampleDelivery,
+      deliveryId: "del_expired_1",
+      payloadAvailable: false,
+      payloadExpired: true,
+    };
+    const expiredHtml = render(WebhookDeliveryTable, {
+      props: {
+        mode: "project",
+        basePath: "/projects/demo/webhooks",
+        deliveriesState: {
+          kind: "loaded",
+          deliveries: [expiredDelivery],
+          nextBeforeDeliveryId: null,
+        },
+        selectedStatus: null,
+        selectedEvent: null,
+        beforeDeliveryId: null,
+        form: {
+          intent: "inspect",
+          inspected: {
+            delivery: expiredDelivery,
+            payloadJson: null,
+          },
+        },
+      },
+    }).body;
+
+    assert.doesNotMatch(expiredHtml, /<pre\b/);
+    assert.match(
+      expiredHtml,
+      new RegExp(
+        `<button[^>]*id="${webhookDeliveryTableModule.hidePayloadId(expiredDelivery.deliveryId)}"` +
+          `[^>]*aria-label="Hide payload for delivery ${expiredDelivery.deliveryId}"`,
+      ),
+    );
+  });
+
+  it("prioritizes replay confirmation over payload panel on Escape and manages focus", () => {
+    const {
+      resolveEscapeAction,
+      focusPayloadPanel,
+      focusInspectTrigger,
+      payloadViewerId,
+      hidePayloadId,
+      inspectTriggerId,
+    } = webhookDeliveryTableModule;
+
+    assert.deepEqual(resolveEscapeAction({ phase: "confirming", deliveryId: "del_2" }, "del_1"), {
+      kind: "cancel-replay",
+      deliveryId: "del_2",
+    });
+    assert.deepEqual(resolveEscapeAction({ phase: "idle" }, "del_1"), {
+      kind: "hide-payload",
+      deliveryId: "del_1",
+    });
+    assert.deepEqual(resolveEscapeAction({ phase: "submitting", deliveryId: "del_2" }, "del_1"), {
+      kind: "hide-payload",
+      deliveryId: "del_1",
+    });
+    assert.equal(resolveEscapeAction({ phase: "idle" }, null), null);
+
+    /** @type {string[]} */
+    const focused = [];
+    /** @param {string[]} ids */
+    function fakeRoot(ids) {
+      const available = new Set(ids);
+      return {
+        /** @param {string} id */
+        getElementById(id) {
+          if (!available.has(id)) {
+            return null;
+          }
+          return {
+            focus() {
+              focused.push(id);
+            },
+          };
+        },
+      };
+    }
+
+    const withPreTarget = focusPayloadPanel(
+      "del_1",
+      fakeRoot([payloadViewerId("del_1"), hidePayloadId("del_1")]),
+    );
+    assert.equal(withPreTarget, payloadViewerId("del_1"));
+
+    const withoutPreTarget = focusPayloadPanel("del_1", fakeRoot([hidePayloadId("del_1")]));
+    assert.equal(withoutPreTarget, hidePayloadId("del_1"));
+
+    const restoredTarget = focusInspectTrigger("del_1", fakeRoot([inspectTriggerId("del_1")]));
+    assert.equal(restoredTarget, inspectTriggerId("del_1"));
+
+    assert.deepEqual(focused, [
+      payloadViewerId("del_1"),
+      hidePayloadId("del_1"),
+      inspectTriggerId("del_1"),
+    ]);
+  });
+
+  it("tracks concurrent inspect submissions independently per delivery", () => {
+    const {
+      createInspectSubmissionState,
+      beginInspectSubmission,
+      finishInspectSubmission,
+      isDeliveryInspecting,
+      isLatestInspectSubmission,
+    } = webhookDeliveryTableModule;
+
+    let state = createInspectSubmissionState();
+    assert.equal(isDeliveryInspecting(state, "del_1"), false);
+    assert.equal(isDeliveryInspecting(state, "del_2"), false);
+
+    const first = beginInspectSubmission(state, "del_1");
+    state = first.state;
+    assert.equal(isDeliveryInspecting(state, "del_1"), true);
+    assert.equal(isDeliveryInspecting(state, "del_2"), false);
+    assert.equal(isLatestInspectSubmission(state, first.token), true);
+
+    const second = beginInspectSubmission(state, "del_2");
+    state = second.state;
+    assert.equal(isDeliveryInspecting(state, "del_1"), true);
+    assert.equal(isDeliveryInspecting(state, "del_2"), true);
+    assert.equal(isLatestInspectSubmission(state, first.token), false);
+    assert.equal(isLatestInspectSubmission(state, second.token), true);
+
+    state = finishInspectSubmission(state, "del_1");
+    assert.equal(isDeliveryInspecting(state, "del_1"), false);
+    assert.equal(isDeliveryInspecting(state, "del_2"), true);
+    assert.equal(isLatestInspectSubmission(state, first.token), false);
+    assert.equal(isLatestInspectSubmission(state, second.token), true);
+
+    state = finishInspectSubmission(state, "del_2");
+    assert.equal(isDeliveryInspecting(state, "del_1"), false);
+    assert.equal(isDeliveryInspecting(state, "del_2"), false);
+    assert.equal(isLatestInspectSubmission(state, second.token), true);
   });
 });
 

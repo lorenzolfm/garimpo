@@ -1,3 +1,139 @@
+<script module lang="ts">
+  export type ReplayState =
+    | { phase: "idle" }
+    | { phase: "confirming"; deliveryId: string }
+    | { phase: "submitting"; deliveryId: string };
+
+  export type EscapeAction =
+    | { kind: "cancel-replay"; deliveryId: string }
+    | { kind: "hide-payload"; deliveryId: string }
+    | null;
+
+  export interface InspectSubmissionState {
+    readonly pendingCounts: ReadonlyMap<string, number>;
+    readonly latestToken: number;
+  }
+
+  export interface FocusableElementLike {
+    focus(): void;
+  }
+
+  export interface ElementLookupLike {
+    getElementById(id: string): FocusableElementLike | null;
+  }
+
+  export function inspectTriggerId(deliveryId: string): string {
+    return `inspect-webhook-${deliveryId}`;
+  }
+
+  export function payloadPanelId(deliveryId: string): string {
+    return `payload-webhook-${deliveryId}`;
+  }
+
+  export function payloadViewerId(deliveryId: string): string {
+    return `payload-viewer-webhook-${deliveryId}`;
+  }
+
+  export function hidePayloadId(deliveryId: string): string {
+    return `hide-payload-webhook-${deliveryId}`;
+  }
+
+  export function replayTriggerId(deliveryId: string): string {
+    return `replay-webhook-${deliveryId}`;
+  }
+
+  export function replayCancelId(deliveryId: string): string {
+    return `cancel-replay-webhook-${deliveryId}`;
+  }
+
+  export function createInspectSubmissionState(): InspectSubmissionState {
+    return { pendingCounts: new Map(), latestToken: 0 };
+  }
+
+  export function beginInspectSubmission(
+    state: InspectSubmissionState,
+    deliveryId: string,
+  ): { state: InspectSubmissionState; token: number } {
+    const nextPending = new Map(state.pendingCounts);
+    nextPending.set(deliveryId, (nextPending.get(deliveryId) ?? 0) + 1);
+    const token = state.latestToken + 1;
+    return {
+      state: { pendingCounts: nextPending, latestToken: token },
+      token,
+    };
+  }
+
+  export function finishInspectSubmission(
+    state: InspectSubmissionState,
+    deliveryId: string,
+  ): InspectSubmissionState {
+    const count = state.pendingCounts.get(deliveryId) ?? 0;
+    if (count === 0) {
+      return state;
+    }
+    const nextPending = new Map(state.pendingCounts);
+    if (count <= 1) {
+      nextPending.delete(deliveryId);
+    } else {
+      nextPending.set(deliveryId, count - 1);
+    }
+    return { pendingCounts: nextPending, latestToken: state.latestToken };
+  }
+
+  export function isDeliveryInspecting(state: InspectSubmissionState, deliveryId: string): boolean {
+    return (state.pendingCounts.get(deliveryId) ?? 0) > 0;
+  }
+
+  export function isLatestInspectSubmission(state: InspectSubmissionState, token: number): boolean {
+    return token > 0 && state.latestToken === token;
+  }
+
+  export function resolveEscapeAction(
+    replayState: ReplayState,
+    visibleInspectedDeliveryId: string | null,
+  ): EscapeAction {
+    if (replayState.phase === "confirming") {
+      return { kind: "cancel-replay", deliveryId: replayState.deliveryId };
+    }
+    if (visibleInspectedDeliveryId !== null) {
+      return { kind: "hide-payload", deliveryId: visibleInspectedDeliveryId };
+    }
+    return null;
+  }
+
+  export function focusPayloadPanel(
+    deliveryId: string,
+    root: ElementLookupLike = document,
+  ): string | null {
+    const viewerId = payloadViewerId(deliveryId);
+    const viewer = root.getElementById(viewerId);
+    if (viewer) {
+      viewer.focus();
+      return viewerId;
+    }
+    const hideId = hidePayloadId(deliveryId);
+    const hideButton = root.getElementById(hideId);
+    if (hideButton) {
+      hideButton.focus();
+      return hideId;
+    }
+    return null;
+  }
+
+  export function focusInspectTrigger(
+    deliveryId: string,
+    root: ElementLookupLike = document,
+  ): string | null {
+    const triggerId = inspectTriggerId(deliveryId);
+    const trigger = root.getElementById(triggerId);
+    if (trigger) {
+      trigger.focus();
+      return triggerId;
+    }
+    return null;
+  }
+</script>
+
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
@@ -44,11 +180,6 @@
     form: WebhookActionForm | null;
   }
 
-  type ReplayState =
-    | { phase: "idle" }
-    | { phase: "confirming"; deliveryId: string }
-    | { phase: "submitting"; deliveryId: string };
-
   let {
     mode,
     basePath,
@@ -73,7 +204,7 @@
     deliveriesState.kind === "loaded" ? deliveriesState.nextBeforeDeliveryId : null,
   );
   let listHref = $derived(pageHref(beforeDeliveryId));
-  let inspectingDeliveryId = $state<string | null>(null);
+  let inspectSubmissions = $state.raw<InspectSubmissionState>(createInspectSubmissionState());
   let replayState = $state.raw<ReplayState>({ phase: "idle" });
 
   $effect(() => {
@@ -85,22 +216,10 @@
     });
   });
 
-  function inspectTriggerId(deliveryId: string): string {
-    return `inspect-webhook-${deliveryId}`;
-  }
-
-  function replayTriggerId(deliveryId: string): string {
-    return `replay-webhook-${deliveryId}`;
-  }
-
-  function replayCancelId(deliveryId: string): string {
-    return `cancel-replay-webhook-${deliveryId}`;
-  }
-
   async function hidePayload(deliveryId: string) {
     dismissedInspection = inspectedDelivery;
     await tick();
-    document.getElementById(inspectTriggerId(deliveryId))?.focus();
+    focusInspectTrigger(deliveryId);
   }
 
   async function openReplayConfirm(deliveryId: string) {
@@ -119,9 +238,18 @@
     if (event.defaultPrevented || event.key !== "Escape") {
       return;
     }
-    if (replayState.phase === "confirming") {
-      event.preventDefault();
-      void cancelReplayConfirm(replayState.deliveryId);
+    const action = resolveEscapeAction(
+      replayState,
+      visibleInspectedDelivery?.delivery.deliveryId ?? null,
+    );
+    if (action === null) {
+      return;
+    }
+    event.preventDefault();
+    if (action.kind === "cancel-replay") {
+      void cancelReplayConfirm(action.deliveryId);
+    } else {
+      void hidePayload(action.deliveryId);
     }
   }
 
@@ -233,7 +361,7 @@
         {@const disabledReason = replayDisabledReason(delivery)}
         {@const sha = shortSha(delivery.headSha)}
         {@const isInspected = visibleInspectedDelivery?.delivery.deliveryId === delivery.deliveryId}
-        {@const isInspecting = inspectingDeliveryId === delivery.deliveryId}
+        {@const isInspecting = isDeliveryInspecting(inspectSubmissions, delivery.deliveryId)}
         {@const rowReplayPhase =
           replayState.phase !== "idle" && replayState.deliveryId === delivery.deliveryId
             ? replayState.phase
@@ -311,14 +439,24 @@
                   method="POST"
                   action="?/inspect"
                   use:enhance={() => {
-                    inspectingDeliveryId = delivery.deliveryId;
+                    const deliveryId = delivery.deliveryId;
+                    const started = beginInspectSubmission(inspectSubmissions, deliveryId);
+                    inspectSubmissions = started.state;
                     return async ({ update }) => {
                       try {
                         await update({ reset: false });
-                      } finally {
-                        if (inspectingDeliveryId === delivery.deliveryId) {
-                          inspectingDeliveryId = null;
+                        await tick();
+                        if (
+                          isLatestInspectSubmission(inspectSubmissions, started.token) &&
+                          visibleInspectedDelivery?.delivery.deliveryId === deliveryId
+                        ) {
+                          focusPayloadPanel(deliveryId);
                         }
+                      } finally {
+                        inspectSubmissions = finishInspectSubmission(
+                          inspectSubmissions,
+                          deliveryId,
+                        );
                       }
                     };
                   }}
@@ -330,6 +468,13 @@
                     variant="secondary"
                     size="sm"
                     disabled={isInspecting}
+                    aria-expanded={isInspected}
+                    aria-controls={isInspected ? payloadPanelId(delivery.deliveryId) : undefined}
+                    aria-label={isInspecting
+                      ? `Loading payload for delivery ${delivery.deliveryId}`
+                      : isInspected
+                        ? `Refresh payload for delivery ${delivery.deliveryId}`
+                        : `Inspect payload for delivery ${delivery.deliveryId}`}
                   >
                     {isInspecting
                       ? "Loading…"
@@ -360,6 +505,9 @@
                       variant="primary"
                       size="sm"
                       disabled={disabledReason !== null || replayState.phase === "submitting"}
+                      aria-label={rowReplayPhase === "submitting"
+                        ? `Replaying delivery ${delivery.deliveryId}`
+                        : `Confirm replay for delivery ${delivery.deliveryId}`}
                     >
                       {rowReplayPhase === "submitting" ? "Replaying…" : "Confirm replay"}
                     </Button>
@@ -370,6 +518,7 @@
                     variant="secondary"
                     size="sm"
                     disabled={replayState.phase === "submitting"}
+                    aria-label={`Cancel replay for delivery ${delivery.deliveryId}`}
                     onclick={() => cancelReplayConfirm(delivery.deliveryId)}
                   >
                     Cancel
@@ -382,6 +531,7 @@
                     size="sm"
                     disabled={disabledReason !== null || replayState.phase === "submitting"}
                     title={disabledReason ?? "Replay this webhook delivery"}
+                    aria-label={`Replay delivery ${delivery.deliveryId}`}
                     onclick={() => openReplayConfirm(delivery.deliveryId)}
                   >
                     Replay
@@ -408,19 +558,32 @@
             </div>
 
             {#if isInspected}
-              <div class="space-y-2 rounded-control border border-border-default bg-canvas p-3">
+              <div
+                id={payloadPanelId(delivery.deliveryId)}
+                class="space-y-2 rounded-control border border-border-default bg-canvas p-3"
+              >
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="font-mono text-xs font-medium text-fg-primary">
                     Raw webhook payload
                   </span>
                   <div class="flex flex-wrap items-center gap-2">
                     {#if inspectedPrettyJson}
-                      <CopyButton value={inspectedPrettyJson} label="Copy JSON" />
+                      <CopyButton
+                        value={inspectedPrettyJson}
+                        label="Copy JSON"
+                        ariaLabels={{
+                          idle: `Copy JSON payload for delivery ${delivery.deliveryId}`,
+                          copied: `Copied JSON payload for delivery ${delivery.deliveryId}`,
+                          failed: `Copy failed for JSON payload of delivery ${delivery.deliveryId}`,
+                        }}
+                      />
                     {/if}
                     <Button
+                      id={hidePayloadId(delivery.deliveryId)}
                       type="button"
                       variant="secondary"
                       size="sm"
+                      aria-label={`Hide payload for delivery ${delivery.deliveryId}`}
                       onclick={() => hidePayload(delivery.deliveryId)}
                     >
                       Hide payload
@@ -428,7 +591,12 @@
                   </div>
                 </div>
                 {#if inspectedPrettyJson}
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                   <pre
+                    id={payloadViewerId(delivery.deliveryId)}
+                    tabindex="0"
+                    role="region"
+                    aria-label={`Raw webhook payload for delivery ${delivery.deliveryId}`}
                     class="max-h-96 overflow-auto rounded border border-border-subtle
                            bg-surface-elevated p-3 font-mono text-xs leading-relaxed
                            text-fg-primary">{inspectedPrettyJson}</pre>
