@@ -123,6 +123,16 @@ pub fn run(data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    const REPEATED_RUNS: usize = 4;
+
+    struct Case<'bytes> {
+        grpc: bool,
+        method: &'bytes [u8],
+        uri: &'bytes [u8],
+        status: u16,
+        grpc_status: Option<&'bytes [u8]>,
+    }
+
     fn parse(data: &[u8]) -> super::Input<'_> {
         <super::Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
             arbitrary::Unstructured::new(data),
@@ -130,22 +140,16 @@ mod tests {
         .unwrap()
     }
 
-    fn encode_input(
-        grpc: bool,
-        method: &[u8],
-        uri: &[u8],
-        status: u16,
-        grpc_status: Option<&[u8]>,
-    ) -> Vec<u8> {
+    fn encode_input(case: &Case<'_>) -> Vec<u8> {
         let mut front = Vec::new();
-        front.push(u8::from(grpc));
-        front.extend_from_slice(method);
-        front.extend_from_slice(uri);
+        front.push(u8::from(case.grpc));
+        front.extend_from_slice(case.method);
+        front.extend_from_slice(case.uri);
         front.push(0);
-        front.extend_from_slice(&status.to_le_bytes());
+        front.extend_from_slice(&case.status.to_le_bytes());
 
         let mut back = Vec::new();
-        match grpc_status {
+        match case.grpc_status {
             Some(value) => {
                 front.push(1);
                 front.extend_from_slice(value);
@@ -153,82 +157,66 @@ mod tests {
             },
             None => front.push(0),
         }
-        back.push(u8::try_from(uri.len()).unwrap());
-        back.push(u8::try_from(method.len()).unwrap());
+        back.push(u8::try_from(case.uri.len()).unwrap());
+        back.push(u8::try_from(case.method.len()).unwrap());
 
+        assert!(
+            u8::try_from(front.len() + back.len()).is_ok(),
+            "1-byte arbitrary length suffixes require at most {} encoded bytes",
+            u8::MAX,
+        );
         front.extend_from_slice(&back);
+
+        let super::Input { grpc, method, uri, headers, status, grpc_status } = parse(&front);
+        assert_eq!(grpc, case.grpc);
+        assert_eq!(method, case.method);
+        assert_eq!(uri, case.uri);
+        assert!(headers.is_empty());
+        assert_eq!(status, case.status);
+        assert_eq!(grpc_status, case.grpc_status);
+
         front
     }
 
     #[test]
     fn repeated_runs_cover_grpc_and_http_paths() {
-        let grpc_known =
-            encode_input(true, b"POST", b"/garimpo.v1.GarimpoService/Ping", 200, Some(b"0"));
-        assert!(matches!(
-            parse(&grpc_known),
-            super::Input {
-                grpc: true,
-                method: b"POST",
-                uri: b"/garimpo.v1.GarimpoService/Ping",
-                headers,
-                status: 200,
-                grpc_status: Some(b"0"),
-            } if headers.is_empty()
-        ));
+        let grpc_known = encode_input(&Case {
+            grpc: true,
+            method: b"POST",
+            uri: b"/garimpo.v1.GarimpoService/Ping",
+            status: 200,
+            grpc_status: Some(b"0"),
+        });
+        let grpc_unknown = encode_input(&Case {
+            grpc: true,
+            method: b"POST",
+            uri: b"/other/Method",
+            status: 200,
+            grpc_status: Some(b"14"),
+        });
+        let http_known = encode_input(&Case {
+            grpc: false,
+            method: b"GET",
+            uri: b"/health",
+            status: 200,
+            grpc_status: None,
+        });
+        let http_error = encode_input(&Case {
+            grpc: false,
+            method: b"BREW",
+            uri: b"/probe",
+            status: 500,
+            grpc_status: None,
+        });
+        let invalid_status = encode_input(&Case {
+            grpc: false,
+            method: b"GET",
+            uri: b"/",
+            status: 0,
+            grpc_status: None,
+        });
 
-        let grpc_unknown = encode_input(true, b"POST", b"/other/Method", 200, Some(b"14"));
-        assert!(matches!(
-            parse(&grpc_unknown),
-            super::Input {
-                grpc: true,
-                method: b"POST",
-                uri: b"/other/Method",
-                headers,
-                status: 200,
-                grpc_status: Some(b"14"),
-            } if headers.is_empty()
-        ));
-
-        let http_known = encode_input(false, b"GET", b"/health", 200, None);
-        assert!(matches!(
-            parse(&http_known),
-            super::Input {
-                grpc: false,
-                method: b"GET",
-                uri: b"/health",
-                headers,
-                status: 200,
-                grpc_status: None,
-            } if headers.is_empty()
-        ));
-
-        let http_error = encode_input(false, b"BREW", b"/probe", 500, None);
-        assert!(matches!(
-            parse(&http_error),
-            super::Input {
-                grpc: false,
-                method: b"BREW",
-                uri: b"/probe",
-                headers,
-                status: 500,
-                grpc_status: None,
-            } if headers.is_empty()
-        ));
-
-        let invalid_status = encode_input(false, b"GET", b"/", 0, None);
-        assert!(matches!(
-            parse(&invalid_status),
-            super::Input {
-                grpc: false,
-                method: b"GET",
-                uri: b"/",
-                headers,
-                status: 0,
-                grpc_status: None,
-            } if headers.is_empty()
-        ));
-
-        for _ in 0..4 {
+        for _ in 0..REPEATED_RUNS {
             super::run(&grpc_known);
             super::run(&grpc_unknown);
             super::run(&http_known);
