@@ -435,3 +435,35 @@ export function runbookOpening(item: ItemView): string | null {
 export function isInternal(url: string): boolean {
   return url.startsWith("/") && !url.startsWith("//");
 }
+
+export interface ArchiveDraft {
+  isOpen: boolean;
+  reason: ArchiveReasonName | null;
+  note: string;
+}
+
+export type ArchiveSubmitResult = "success" | "redirect" | "failure" | "error";
+
+export function archiveAfterSubmit(
+  draft: ArchiveDraft,
+  resultType: ArchiveSubmitResult,
+): ArchiveDraft {
+  if (resultType === "success" || resultType === "redirect") {
+    return { isOpen: false, reason: null, note: "" };
+  }
+  return draft;
+}
+
+export function shouldDismissArchiveOnKey(key: string, isPending: boolean): boolean {
+  return key === "Escape" && !isPending;
+}
+
+export function restoreArchiveTriggerFocus(
+  button: { isConnected: boolean; focus: () => void } | null | undefined,
+): boolean {
+  if (!button?.isConnected) {
+    return false;
+  }
+  button.focus();
+  return true;
+}

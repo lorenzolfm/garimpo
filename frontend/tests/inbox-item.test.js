@@ -1173,4 +1173,61 @@ describe("item helpers", () => {
       location,
     });
   });
+
+  it("keeps archive draft on failure/error and resets on success/redirect", () => {
+    const draft = {
+      isOpen: true,
+      reason: /** @type {const} */ ("expected"),
+      note: "Planned maintenance window.",
+    };
+    assert.deepEqual(lib.archiveAfterSubmit(draft, "failure"), draft);
+    assert.deepEqual(lib.archiveAfterSubmit(draft, "error"), draft);
+    assert.deepEqual(lib.archiveAfterSubmit(draft, "success"), {
+      isOpen: false,
+      reason: null,
+      note: "",
+    });
+    assert.deepEqual(lib.archiveAfterSubmit(draft, "redirect"), {
+      isOpen: false,
+      reason: null,
+      note: "",
+    });
+  });
+
+  it("dismisses archive on Escape when idle and focuses a connected trigger", () => {
+    assert.equal(lib.shouldDismissArchiveOnKey("Escape", false), true);
+    assert.equal(lib.shouldDismissArchiveOnKey("Escape", true), false);
+    assert.equal(lib.shouldDismissArchiveOnKey("Enter", false), false);
+
+    let focused = 0;
+    const connected = { isConnected: true, focus: () => (focused += 1) };
+    const disconnected = { isConnected: false, focus: () => (focused += 1) };
+    assert.equal(lib.restoreArchiveTriggerFocus(undefined), false);
+    assert.equal(lib.restoreArchiveTriggerFocus(null), false);
+    assert.equal(lib.restoreArchiveTriggerFocus(disconnected), false);
+    assert.equal(focused, 0);
+    assert.equal(lib.restoreArchiveTriggerFocus(connected), true);
+    assert.equal(focused, 1);
+  });
+
+  it("isolates sibling actions from archive draft and wires note/focus", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const source = await readFile(
+      new URL("../src/lib/components/inbox/ItemHeader.svelte", import.meta.url),
+      "utf8",
+    );
+    assert.match(source, /action="\?\/heart"[^>]*use:enhance=\{submittingAction\}/);
+    assert.match(source, /action="\?\/unmute"[^>]*use:enhance=\{submittingAction\}/);
+    assert.match(source, /action="\?\/snooze"[\s\S]*?use:enhance=\{submittingAction\}/);
+    assert.match(
+      source,
+      new RegExp(
+        'action="\\?/archive"[\\s\\S]*?use:enhance=\\{submittingArchive\\}' +
+          "[\\s\\S]*?onkeydown=\\{handleArchiveKeydown\\}",
+      ),
+    );
+    assert.match(source, /<Button[\s\S]*?bind:element=\{archiveButton\}[\s\S]*?>\s*Archive/);
+    assert.match(source, /<TextInput[\s\S]*?name="note"[\s\S]*?bind:value=\{note\}/);
+    assert.match(source, /onclick=\{\(\) => void closeArchive\(true\)\}/);
+  });
 });

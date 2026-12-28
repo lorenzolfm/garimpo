@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { tick } from "svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import {
     Button,
@@ -23,8 +24,11 @@
   import {
     ARCHIVE_NOTE_MAX_LENGTH,
     ARCHIVE_REASONS,
+    archiveAfterSubmit,
     canArchive,
     canSnooze,
+    restoreArchiveTriggerFocus,
+    shouldDismissArchiveOnKey,
     type ArchiveReasonName,
     type ItemView,
     type NeighbourView,
@@ -46,6 +50,8 @@
   let isArchiving = $state(false);
   let isPending = $state(false);
   let reason = $state<ArchiveReasonName | null>(null);
+  let note = $state("");
+  let archiveButton = $state<HTMLButtonElement>();
 
   const member = $derived(item.member);
   const place = $derived(placeText({ members: [member] }));
@@ -54,16 +60,48 @@
     "inline-flex min-h-11 min-w-11 items-center justify-center rounded-control border " +
     "border-border-control text-fg-secondary sm:min-h-9 sm:min-w-9";
 
-  function submitting() {
+  const submittingAction: SubmitFunction = () => {
     isPending = true;
-    return async ({ update }: { update: (options: { reset: boolean }) => Promise<void> }) => {
+    return async ({ update }) => {
       try {
         await update({ reset: false });
-        isArchiving = false;
       } finally {
         isPending = false;
       }
     };
+  };
+
+  const submittingArchive: SubmitFunction = () => {
+    isPending = true;
+    return async ({ result, update }) => {
+      try {
+        await update({ reset: false });
+        const next = archiveAfterSubmit({ isOpen: isArchiving, reason, note }, result.type);
+        isArchiving = next.isOpen;
+        reason = next.reason;
+        note = next.note;
+      } finally {
+        isPending = false;
+      }
+    };
+  };
+
+  async function closeArchive(restoreFocus = false) {
+    isArchiving = false;
+    if (!restoreFocus) {
+      return;
+    }
+    await tick();
+    restoreArchiveTriggerFocus(archiveButton);
+  }
+
+  function handleArchiveKeydown(event: KeyboardEvent) {
+    if (!shouldDismissArchiveOnKey(event.key, isPending)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void closeArchive(true);
   }
 </script>
 
@@ -136,6 +174,7 @@
   <div class="flex flex-wrap items-center gap-2 sm:justify-end">
     {#if canArchive(member)}
       <Button
+        bind:element={archiveButton}
         variant="secondary"
         size="sm"
         class="min-h-11 sm:min-h-9"
@@ -146,7 +185,7 @@
         Archive
       </Button>
     {/if}
-    <form method="POST" action="?/heart" use:enhance={submitting}>
+    <form method="POST" action="?/heart" use:enhance={submittingAction}>
       <HiddenInput name="hearted" value={item.isHearted ? "0" : "1"} />
       <Button
         type="submit"
@@ -161,7 +200,7 @@
       </Button>
     </form>
     {#if item.canUnmute}
-      <form method="POST" action="?/unmute" use:enhance={submitting}>
+      <form method="POST" action="?/unmute" use:enhance={submittingAction}>
         <Button
           type="submit"
           variant="secondary"
@@ -177,7 +216,7 @@
       <form
         method="POST"
         action="?/snooze"
-        use:enhance={submitting}
+        use:enhance={submittingAction}
         class="flex items-center gap-2"
       >
         <label for={`${uid}-hours`} class="sr-only">Snooze for</label>
@@ -200,11 +239,13 @@
   </div>
 
   {#if isArchiving}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       id={`${uid}-archive`}
       method="POST"
       action="?/archive"
-      use:enhance={submitting}
+      use:enhance={submittingArchive}
+      onkeydown={handleArchiveKeydown}
       class="space-y-4 rounded-control border border-border-subtle bg-surface-subtle p-4"
     >
       <fieldset class="space-y-2">
@@ -228,6 +269,7 @@
       <TextInput
         name="note"
         label="More (optional)"
+        bind:value={note}
         maxlength={ARCHIVE_NOTE_MAX_LENGTH}
         autocomplete="off"
       />
@@ -239,7 +281,7 @@
           variant="secondary"
           size="sm"
           class="min-h-11 sm:min-h-9"
-          onclick={() => (isArchiving = false)}
+          onclick={() => void closeArchive(true)}
         >
           Cancel
         </Button>
