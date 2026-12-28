@@ -742,3 +742,34 @@ async fn a_cited_signal_is_measured_again_in_the_scope_it_was_cited_from() {
     assert!(read.contains("asked unreadable"), "{read}");
     cited.bench.analyses.signals.closer.close();
 }
+
+#[tokio::test]
+async fn get_loop_returns_the_matching_template_and_omits_it_for_custom_loops() {
+    let bench = Box::pin(Bench::start()).await;
+    let custom_id = bench.create("Custom").await.unwrap();
+    let custom = bench.get(&custom_id).await;
+    assert_eq!(custom.template, None);
+
+    let mut ux_settings = settings("UX review");
+    ux_settings.template = Some("ux-review".to_owned());
+    ux_settings.reads = vec![crate::proto::LoopRead::Insights.into()];
+    ux_settings.tour = vec![crate::proto::TourPage {
+        url: "https://elo.example/".to_owned(),
+        label: "Home".to_owned(),
+        is_competitor: false,
+    }];
+    let request = crate::proto::CreateLoopRequest {
+        project_public_id: bench.analyses.project(),
+        settings: Some(ux_settings),
+    };
+    let created =
+        bench.loops.clone().create_loop(bench.analyses.with_session(request)).await.unwrap();
+    let found = bench.get(&created.into_inner().loop_public_id).await;
+    let template = found.template.expect("templated loop returns its template");
+    assert_eq!(template.area(), crate::proto::LoopTemplateArea::Product);
+    assert_eq!(template.pages(), crate::proto::LoopTemplatePages::Needed);
+    let returned = template.settings.expect("template includes settings");
+    assert_eq!(returned.template.as_deref(), Some("ux-review"));
+    assert_eq!(returned.name, "UX review");
+    bench.analyses.signals.closer.close();
+}
