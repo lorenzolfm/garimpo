@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import { Button, HiddenInput, SelectInput } from "$lib/components/ui";
+  import { Button, HiddenInput, SelectInput, StateIcon } from "$lib/components/ui";
   import {
     COMEBACKS_WINDOW,
     INBOX_GRADES,
@@ -28,12 +28,12 @@
     now: number;
     gradeAction: string;
     isPinned?: boolean;
+    open?: boolean;
   }
 
-  let { row, now, gradeAction, isPinned = false }: Props = $props();
+  let { row, now, gradeAction, isPinned = false, open = $bindable(false) }: Props = $props();
 
   const uid = $props.id();
-  let isOpen = $state(false);
 
   const head = $derived(row.members[0]);
   const start = $derived(row.sharesCause ? null : startHref(head));
@@ -42,18 +42,19 @@
     row.startedAt && !row.isEvent ? ` ${sinceText(row.startedAt, now, EXACT_ZONE)}` : "",
   );
   const place = $derived(row.sharesCause ? "" : placeText(row));
-  const title =
-    "block w-full py-3 text-left text-sm font-medium text-fg-primary " +
-    "underline-offset-2 hover:underline sm:py-2";
+  const kindLabel = $derived(
+    row.problems > 1 ? `${row.problems} together` : labelIn(INBOX_KINDS, head.kind),
+  );
+  const primaryChip = $derived(place || kindLabel);
+  const titleClass =
+    "block w-full py-2.5 text-left text-sm font-medium text-fg-primary " +
+    "underline-offset-2 hover:underline sm:py-0 sm:leading-5";
   const clamp = "line-clamp-2 sm:block sm:truncate";
-  const startLink =
-    "inline-flex min-h-11 items-center rounded-control border border-border-control px-3 " +
-    "text-xs font-semibold text-fg-primary transition-opacity hover:border-fg-primary sm:min-h-8";
 </script>
 
 {#snippet stateIcon(item: InboxMemberView)}
-  <span title={stateText(item)} class="shrink-0 text-fg-secondary">
-    <InboxIcon name={item.state} />
+  <span title={stateText(item)} class="inline-flex shrink-0 items-center">
+    <StateIcon state={item.state} class="h-4 w-4" />
     <span class="sr-only">{stateText(item)}.</span>
   </span>
 {/snippet}
@@ -98,7 +99,10 @@
         on <span class="font-mono text-xs">{item.projectSlug ?? item.subject}</span>
       {/if}
     </dd>
-    {#if row.members.length > 1 && item.recommendedFix}
+    {#if row.members.length === 1 && fix}
+      <dt class="text-fg-muted">Fix</dt>
+      <dd class="wrap-anywhere">{fix}</dd>
+    {:else if row.members.length > 1 && item.recommendedFix}
       <dt class="text-fg-muted">Fix</dt>
       <dd class="wrap-anywhere">{item.recommendedFix}</dd>
     {/if}
@@ -132,67 +136,61 @@
   </form>
 {/snippet}
 
-<li class="group/row border-t border-border-subtle first:border-t-0">
-  <div class="flex flex-wrap items-center gap-x-3 px-4 py-1 hover:bg-surface-subtle sm:flex-nowrap">
+<li data-inbox-row class="group/row border-t border-border-subtle first:border-t-0">
+  <div
+    class="flex flex-wrap items-center gap-x-2.5 px-3.5 py-0.5 hover:bg-surface-subtle
+           sm:h-10 sm:flex-nowrap sm:py-0"
+  >
     {@render stateIcon(head)}
     <div class="min-w-0 flex-1">
       {#if row.sharesCause}
         <Button
           variant="plain"
           data-row
-          aria-expanded={isOpen}
-          aria-controls={isOpen ? uid : undefined}
-          onclick={() => (isOpen = !isOpen)}
-          class={title}
+          aria-expanded={open}
+          aria-controls={open ? uid : undefined}
+          onclick={() => (open = !open)}
+          class={titleClass}
         >
           <span class={clamp}>
             {row.title}{since}
           </span>
         </Button>
       {:else}
-        <a data-row href={itemHref(head)} title={row.title} class={title}>
+        <a data-row href={itemHref(head)} title={row.title} class={titleClass}>
           <span class={clamp}>{row.title}</span>
         </a>
       {/if}
-      {#if fix}
-        <p
-          title={fix}
-          class="-mt-2 line-clamp-2 pb-3 text-xs text-fg-secondary sm:-mt-1.5 sm:block sm:truncate
-               sm:pb-2"
-        >
-          <span class="font-medium">Fix:</span>
-          {fix}
-        </p>
-      {/if}
-      {#if row.note}
-        <p
-          title={row.note}
-          class={[
-            "-mt-2 max-w-3xl pb-3 text-xs wrap-anywhere text-fg-secondary sm:-mt-1.5 sm:pb-2",
-            !isOpen && "line-clamp-3",
-          ]}
-        >
-          {row.note}
-        </p>
-      {/if}
     </div>
     <span
-      class="order-last flex basis-full items-center gap-3 pb-2 pl-7 text-xs text-fg-secondary
+      class="order-last flex basis-full items-center gap-2 pb-2 pl-6 text-xs text-fg-secondary
              sm:order-none sm:basis-auto sm:pb-0 sm:pl-0"
     >
       {#if !row.sharesCause && head.comebacks > 0}
-        <span class="whitespace-nowrap" title={COMEBACKS_WINDOW}>
+        <span class="whitespace-nowrap text-fg-muted" title={COMEBACKS_WINDOW}>
           {comebacksText(head.comebacks)}
         </span>
       {/if}
-      <span class="whitespace-nowrap sm:w-18">
-        {row.problems > 1 ? `${row.problems} together` : labelIn(INBOX_KINDS, head.kind)}
-      </span>
-      <span class="max-w-32 truncate font-mono empty:hidden sm:w-28 sm:empty:block" title={place}
-        >{place}</span
+      {#if place && row.problems === 1}
+        <span class="sr-only">{kindLabel}</span>
+      {/if}
+      <span
+        class="max-w-32 truncate rounded-control border border-border-subtle bg-surface-subtle
+               px-1.5 py-0.5 font-mono text-[11px] text-fg-secondary"
+        title={primaryChip}
       >
+        {primaryChip}
+      </span>
+      <span class="inline-flex shrink-0 sm:w-18">
+        <GradeLabel grade={row.grade} reason={row.reason} />
+      </span>
       {#if row.startedAt}
-        <span class={["whitespace-nowrap", isPinned ? "sm:w-34" : "sm:w-12"]}>
+        <span
+          class={[
+            "font-mono text-xs whitespace-nowrap text-fg-muted",
+            isPinned ? "sm:w-32" : "sm:w-12 sm:text-right",
+          ]}
+        >
           {#if isPinned}
             open for <RelativeTime iso={row.startedAt} {now} text={openForText} />
           {:else}
@@ -201,38 +199,51 @@
           {/if}
         </span>
       {/if}
-      <span class="flex sm:w-18"><GradeLabel grade={row.grade} reason={row.reason} /></span>
     </span>
-    <span class="flex empty:hidden sm:w-15 sm:justify-end sm:empty:block">
+    <span class="flex shrink-0 items-center empty:hidden sm:w-14 sm:justify-end sm:empty:block">
       {#if start}
-        <a
+        <Button
           href={start}
+          variant="primary"
+          size="sm"
           aria-label={`Start: ${row.title}`}
           class={[
-            startLink,
+            "min-h-11 px-3 py-0 text-xs transition-opacity sm:min-h-6 sm:px-2.5",
             "opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100",
             "[@media(hover:none)]:opacity-100",
           ]}
         >
           Start
-        </a>
+        </Button>
       {/if}
     </span>
     <Button
       variant="plain"
       aria-label={`Details: ${row.title}`}
-      aria-expanded={isOpen}
-      aria-controls={isOpen ? uid : undefined}
-      onclick={() => (isOpen = !isOpen)}
-      class="-mr-2 inline-flex min-h-11 min-w-11 items-center justify-center rounded-control
-             text-fg-secondary hover:text-fg-primary sm:min-h-8 sm:min-w-8"
+      aria-expanded={open}
+      aria-controls={open ? uid : undefined}
+      onclick={() => (open = !open)}
+      class="-mr-1.5 inline-flex min-h-11 min-w-11 items-center justify-center rounded-control
+             text-fg-secondary hover:text-fg-primary sm:min-h-7 sm:min-w-7"
     >
-      <InboxIcon name="expand" class={isOpen ? "h-4 w-4 rotate-180" : "h-4 w-4"} />
+      <InboxIcon name="expand" class={open ? "h-4 w-4 rotate-180" : "h-4 w-4"} />
     </Button>
   </div>
 
-  {#if isOpen}
-    <div id={uid} class="space-y-3 bg-surface-subtle px-4 py-3 sm:pl-11">
+  {#if open}
+    <div
+      id={uid}
+      class="space-y-3 border-t border-border-subtle bg-surface-subtle px-4 py-3 sm:pl-10"
+    >
+      {#if row.note}
+        <p class="max-w-3xl text-xs wrap-anywhere text-fg-secondary">{row.note}</p>
+      {/if}
+      {#if row.members.length > 1 && fix}
+        <p class="text-xs wrap-anywhere text-fg-secondary">
+          <span class="font-medium text-fg-primary">Fix:</span>
+          {fix}
+        </p>
+      {/if}
       {#if row.members.length === 1}
         {@render details(head, 0)}
       {:else}
@@ -251,9 +262,15 @@
                   {item.title}
                 </a>
                 {#if memberStart}
-                  <a href={memberStart} aria-label={`Start: ${item.title}`} class={startLink}>
+                  <Button
+                    href={memberStart}
+                    variant="primary"
+                    size="sm"
+                    aria-label={`Start: ${item.title}`}
+                    class="min-h-11 sm:min-h-7"
+                  >
                     Start
-                  </a>
+                  </Button>
                 {/if}
               </div>
               {@render details(item, index)}

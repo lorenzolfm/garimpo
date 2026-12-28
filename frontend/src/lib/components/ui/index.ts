@@ -12,6 +12,8 @@ export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SectionHeading } from "./SectionHeading.svelte";
 export { default as SegmentedToggle } from "./SegmentedToggle.svelte";
 export { default as SelectInput } from "./SelectInput.svelte";
+export { default as Skeleton } from "./Skeleton.svelte";
+export { default as StateIcon } from "./StateIcon.svelte";
 export { default as StatusBadge } from "./StatusBadge.svelte";
 export { default as SurfaceCard } from "./SurfaceCard.svelte";
 export { default as TabList } from "./TabList.svelte";
@@ -34,5 +36,7 @@ export type {
   SegmentedToggleOption,
   SegmentedToggleTone,
 } from "./SegmentedToggle.svelte";
+export type { SkeletonVariant } from "./Skeleton.svelte";
+export type { StateIconName } from "./StateIcon.svelte";
 export type { StatusSize, StatusTone } from "./StatusBadge.svelte";
 export type { TabListItem } from "./TabList.svelte";
