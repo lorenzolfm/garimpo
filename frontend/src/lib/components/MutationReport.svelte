@@ -20,7 +20,7 @@
     type MutantClusterView,
     type PriorityTierFilter,
   } from "$lib/mutants";
-  import { formatShardLabel } from "$lib/schedule";
+  import { formatShardLabel } from "$lib/shard-label";
   import type { MutationReportView } from "$lib/server/mutants";
   import { untrack } from "svelte";
 

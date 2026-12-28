@@ -9,9 +9,21 @@ import {
   type WorkerStatusName,
 } from "$lib/machines";
 import { stateTone } from "$lib/runs";
+import {
+  MUTATION_SHARD_COUNT_MAX,
+  MUTATION_SHARD_COUNT_MIN,
+  formatShardLabel,
+  isValidMutationShardCount,
+} from "$lib/shard-label";
 import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
 
-export { isValidUuid };
+export {
+  MUTATION_SHARD_COUNT_MAX,
+  MUTATION_SHARD_COUNT_MIN,
+  formatShardLabel,
+  isValidMutationShardCount,
+  isValidUuid,
+};
 
 export type BatchKindName = "fuzz" | "mutation";
 export type CiScheduleReadiness =
@@ -47,8 +59,6 @@ export const WEEKDAY_LABELS: Record<WeekdayKey, { short: string; full: string }>
 export const MATERIALIZE_HORIZON_DAYS = 35;
 export const SCHEDULE_DURATION_SECONDS_MIN = 60;
 export const SCHEDULE_DURATION_SECONDS_MAX = 86_400;
-export const MUTATION_SHARD_COUNT_MIN = 1;
-export const MUTATION_SHARD_COUNT_MAX = 31;
 export const MUTATION_SHARD_COUNT_DEFAULT = 7;
 export const MUTATION_SHARD_PRESETS = [1, 4, 7, 14] as const;
 export const DURATION_PRESETS_MINUTES = [60, 120, 240, 480] as const;
@@ -660,35 +670,6 @@ export function buildProjectChoices(
     }
   }
   return [...seen.values()].sort((a, b) => a.localeCompare(b));
-}
-
-export function isValidMutationShardCount(value: number): boolean {
-  return (
-    Number.isInteger(value) &&
-    value >= MUTATION_SHARD_COUNT_MIN &&
-    value <= MUTATION_SHARD_COUNT_MAX
-  );
-}
-
-export function formatShardLabel(
-  shardIndex: number | null | undefined,
-  shardCount: number | null | undefined,
-): string | null {
-  if (
-    shardIndex === null ||
-    shardIndex === undefined ||
-    shardCount === null ||
-    shardCount === undefined
-  ) {
-    return null;
-  }
-  if (!isValidMutationShardCount(shardCount)) {
-    return null;
-  }
-  if (!Number.isInteger(shardIndex) || shardIndex < 0 || shardIndex >= shardCount) {
-    return null;
-  }
-  return `shard ${shardIndex}/${shardCount}`;
 }
 
 export function formatShardCoverageSummary(coverage: ShardCycleCoverageView): string {
