@@ -153,6 +153,8 @@ For the comment, the GitHub App must subscribe to the **Issue comment** event an
 to issues or pull requests. garimpo checks the webhook's signature, then that:
 
 - The sender is a GitHub user and not a bot, and wrote the comment.
+- The comment's creation time is at least the held run's creation time. GitHub reports whole
+  seconds, so if a comment arrives too early, post it again after the held check appears.
 - GitHub reports them as `OWNER`, `MEMBER` or `COLLABORATOR` of the repository.
 - They are in both `GITHUB_TRUSTED_SENDERS` and the project's `trusted_authors`.
 

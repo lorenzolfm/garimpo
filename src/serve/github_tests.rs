@@ -9266,12 +9266,23 @@ default_labels = ["homelab-2"]
     }
 }
 
-fn run_comment(number: u64, sender: &str, kind: &str, body: &str) -> serde_json::Value {
+fn run_comment(
+    number: u64,
+    sender: &str,
+    kind: &str,
+    body: &str,
+    seconds: i64,
+) -> serde_json::Value {
+    let created_at = time::OffsetDateTime::from_unix_timestamp(seconds)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
     serde_json::json!({
         "action": "created",
         "issue": { "number": number, "state": "open", "pull_request": {} },
         "comment": {
             "body": body,
+            "created_at": created_at,
             "author_association": "OWNER",
             "user": { "login": sender, "type": kind }
         },
@@ -9365,16 +9376,19 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
     assert_run_held(&mut control, second).await;
     wait_for_held_check(&harness, second).await;
 
+    let created = read_run(&mut control, second).await.created_at.unwrap().seconds;
+    let after = created + 1;
     let command = "/garimpo run";
-    let mut reader = run_comment(10, HELD_PERSON, "User", command);
+    let mut reader = run_comment(10, HELD_PERSON, "User", command, after);
     reader["comment"]["author_association"] = serde_json::json!("CONTRIBUTOR");
-    let mut edited = run_comment(10, HELD_PERSON, "User", command);
+    let mut edited = run_comment(10, HELD_PERSON, "User", command, after);
     edited["action"] = serde_json::json!("edited");
     for refused in [
-        run_comment(10, HELD_BOT, "Bot", command),
-        run_comment(10, "outsider", "User", command),
-        run_comment(10, HELD_PERSON, "User", "please /garimpo run"),
-        run_comment(11, HELD_PERSON, "User", command),
+        run_comment(10, HELD_PERSON, "User", command, created - 1),
+        run_comment(10, HELD_BOT, "Bot", command, after),
+        run_comment(10, "outsider", "User", command, after),
+        run_comment(10, HELD_PERSON, "User", "please /garimpo run", after),
+        run_comment(11, HELD_PERSON, "User", command, after),
         reader,
         edited,
     ] {
@@ -9382,7 +9396,7 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
         assert_run_held(&mut control, second).await;
     }
 
-    let comment = run_comment(10, HELD_PERSON, "User", command);
+    let comment = run_comment(10, HELD_PERSON, "User", command, after);
     assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), second);
     let released = assert_run_queued(&mut control, second).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
@@ -9438,7 +9452,8 @@ async fn a_run_comment_whose_transaction_conflicts_then_deadlocks_still_starts_t
         .await
         .unwrap();
 
-    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run");
+    let created = read_run(&mut control, run_id).await.created_at.unwrap().seconds;
+    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run", created + 1);
     assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), run_id);
 
     let tried = client.query_one("SELECT last_value FROM deliveries_tried", &[]).await.unwrap();

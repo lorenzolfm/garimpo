@@ -842,7 +842,9 @@ async fn release_run_for_comment(
     let Some(held) = held else {
         return Ok(ignored("the pull request has no held run"));
     };
-    if original.is_some_and(|original| held.created_at > original.at) {
+    if held.created_at > comment.created_at
+        || original.is_some_and(|original| held.created_at > original.at)
+    {
         return Ok(ignored("the held run is newer than the comment"));
     }
     let start = database::queries::ci_runs::HeldRunStart::ByPerson;

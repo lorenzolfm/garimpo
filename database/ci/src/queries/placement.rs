@@ -92,6 +92,7 @@ impl PlacementJob {
 struct CommitOrigin {
     project: crate::types::ProjectSlug,
     pusher: crate::types::CommitPusher,
+    vouched_by_person: Option<crate::types::Tautology>,
 }
 
 #[derive(Default)]
@@ -722,12 +723,12 @@ impl JobFacts {
                 .load_at_most(connection, runs_max)
                 .await?;
             facts.origins.extend(origins.into_iter().map(|row| {
-                let pusher = if row.vouched_by_person.is_some() {
-                    crate::types::CommitPusher::Person
-                } else {
-                    row.pusher.unwrap_or(crate::types::CommitPusher::Unknown)
+                let origin = CommitOrigin {
+                    project: row.project,
+                    pusher: row.pusher.unwrap_or(crate::types::CommitPusher::Unknown),
+                    vouched_by_person: row.vouched_by_person,
                 };
-                (row.id, CommitOrigin { project: row.project, pusher })
+                (row.id, origin)
             }));
             let job_ids: Vec<crate::types::JobId> = chunk.iter().map(|job| job.id).collect();
             let held: Vec<HeldRow> = crate::schema::job_worker_gate_releases::table
@@ -803,7 +804,7 @@ impl JobFacts {
 
     fn accepts(&self, worker: &crate::queries::ci_workers::Worker, job: &PlacementJob) -> bool {
         let origin = self.origin(job);
-        worker.code_rule.accepts(&origin.project, origin.pusher)
+        worker.code_rule.accepts(&origin.project, origin.pusher, origin.vouched_by_person)
     }
 
     fn is_held(&self, worker: &crate::queries::ci_workers::Worker, job: &PlacementJob) -> bool {
@@ -1229,7 +1230,7 @@ fn refusal(worker: &crate::queries::ci_workers::Worker, origin: &CommitOrigin) -
             crate::types::CommitPusher::Bot => "a bot pushed it".to_owned(),
             crate::types::CommitPusher::Unknown => "garimpo did not see who pushed it".to_owned(),
             crate::types::CommitPusher::Person => {
-                unreachable!("a commit that a person pushed or vouched for is accepted")
+                unreachable!("a commit that a person pushed is accepted")
             },
         },
         crate::types::ci::CodeRule::NamedProjects(projects) if projects.as_slice().is_empty() => {
