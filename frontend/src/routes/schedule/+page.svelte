@@ -50,11 +50,13 @@
     formatWeekRangeLabel,
     formatWorkerOptionLabel,
     hasActiveScheduleFilters,
+    hasCiScheduleRunsInWeek,
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
     localDateTimeToUtcMs,
     resolveNextUp,
+    shouldShowEmptySlotsBanner,
     startOfWeekDateKey,
     workerMetadataBadges,
     type BatchKindName,
@@ -434,6 +436,12 @@
 
   const filteredCiScheduleRuns = $derived(
     filterCiSchedulesByProject(data.ciScheduleRuns, activeFilters.project),
+  );
+  const hasVisibleCiScheduleRuns = $derived(
+    hasCiScheduleRunsInWeek(filteredCiScheduleRuns, data.weekStart, browserTimeZone),
+  );
+  const showEmptySlotsBanner = $derived(
+    shouldShowEmptySlotsBanner(activeFilters, filteredSlots.length, hasVisibleCiScheduleRuns),
   );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
@@ -1101,7 +1109,7 @@
       </div>
     </div>
 
-    {#if hasActiveFilters && filteredSlots.length === 0}
+    {#if showEmptySlotsBanner}
       <AlertBanner tone="status">
         No slots match the current filters ({activeFilterSummary}).
         {#snippet action()}
@@ -1165,7 +1173,11 @@
         <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
       </SurfaceCard>
     {:else}
-      <DataTable caption="Recurring fuzzing and mutation schedules" columns={scheduleColumns}>
+      <DataTable
+        caption="Recurring fuzzing and mutation schedules"
+        columns={scheduleColumns}
+        stickyLastColumn
+      >
         {#each filteredSchedules as schedule (schedule.publicId)}
           {@const browserWindow = formatScheduleStartInBrowser(schedule)}
           {@const busy = togglingScheduleId === schedule.publicId}
@@ -1370,7 +1382,11 @@
         <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
       </SurfaceCard>
     {:else}
-      <DataTable caption="Declarative CI schedules from garimpo.toml" columns={ciScheduleColumns}>
+      <DataTable
+        caption="Declarative CI schedules from garimpo.toml"
+        columns={ciScheduleColumns}
+        stickyLastColumn
+      >
         {#each filteredCiSchedules as schedule (schedule.publicId)}
           <tr class="hover:bg-surface-subtle">
             <td class="whitespace-nowrap px-3 py-3 font-medium text-fg-primary">

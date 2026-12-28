@@ -55,7 +55,7 @@
     const nuggets = [...document.querySelectorAll(".nugget")];
     const grip = $(".grip");
     const heroWords = $(".hero .words");
-    const heroHead = $(".hero header");
+    const heroHead = $("body > header");
     const layers = [[".land .hills", 0.18], [".sun", -0.12], [".birds", -0.3], [".land .bank", 0.62],
       [".land .cactus", 0.66], [".land .cactus.far", 0.5], [".land .person", 0.95]]
       .map(([selector, depth]) => [$(selector), depth]);
@@ -89,6 +89,8 @@
     });
     stones.sort((a, b) => a.size - b.size);
     const golds = [{ angle: 3.9, radius: 0.5, size: 0.2 }, { angle: 0.7, radius: 0.46, size: 0.2 }];
+    assert(heroHead, "Expected a top-level header");
+    assert(heroWords, "Expected hero words");
     assert(beats.length === 8, "The keyframes expect eight sections");
     assert(nuggets.length === golds.length, "Each gold needs a nugget to land on");
     root.classList.add("live");
@@ -231,16 +233,18 @@
       if (!night && t === before) return;
       before = t;
 
+      const gone = span(t, 0.1, 0.42);
+      const hidden = gone > 0.5;
+      move(heroHead, 0, -gone * H * 0.12);
+      heroHead.style.opacity = (1 - gone).toFixed(3);
+      heroHead.style.pointerEvents = hidden ? "none" : "";
+
       if (t < 1.05) {
         const k = ease(span(t, 0.02, 0.7));
         for (const [element, depth] of layers) move(element, 0, k * depth * H);
         rays.style.transform = `rotate(${(t * 50).toFixed(2)}deg)`;
-        const gone = span(t, 0.1, 0.42);
         heroWords.style.opacity = (1 - gone).toFixed(3);
-        move(heroHead, 0, -gone * H * 0.12);
-        heroHead.style.opacity = (1 - gone).toFixed(3);
-        heroWords.style.pointerEvents = gone > 0.5 ? "none" : "";
-        heroHead.style.pointerEvents = gone > 0.5 ? "none" : "";
+        heroWords.style.pointerEvents = hidden ? "none" : "";
         move(heroWords, 0, -gone * H * 0.12);
       }
 
@@ -336,14 +340,20 @@
       before = -1;
       ask();
     };
-    $(".hero").addEventListener("focusin", (event) => {
-      if (event.target.matches(":focus-visible") && time() > 0.1) scrollTo({ top: 0, behavior: "instant" });
-    });
+    const showHero = (event) => {
+      const t = time();
+      if (t > 0.1 && (event.target.matches(":focus-visible") || span(t, 0.1, 0.42) > 0.5)) {
+        scrollTo({ top: 0, behavior: "instant" });
+      }
+    };
+    heroHead.addEventListener("focusin", showHero);
+    $(".hero").addEventListener("focusin", showHero);
     addEventListener("scroll", ask, { passive: true });
     addEventListener("resize", settle);
     addEventListener("load", settle);
     document.fonts?.ready.then(settle);
     new ResizeObserver(settle).observe($("#main"));
-    settle();
+    measure();
+    draw(performance.now());
   }
 }

@@ -11,6 +11,25 @@ impl Pasts {
         connection: &mut database::ReadConnection<'_>,
         fingerprints: &[Fingerprint],
     ) -> Result<Self, database::Error> {
+        let checked =
+            crate::fixes::view::Checked::load(connection, database::queries::inbox::Kind::Finding)
+                .await?;
+        Self::load_with_checked(connection, fingerprints, checked).await
+    }
+
+    pub(crate) async fn load_with_checked(
+        connection: &mut database::ReadConnection<'_>,
+        fingerprints: &[Fingerprint],
+        checked: crate::fixes::view::Checked,
+    ) -> Result<Self, database::Error> {
+        assert_eq!(checked.kind(), database::queries::inbox::Kind::Finding);
+        if fingerprints.is_empty() {
+            return Ok(Self {
+                completed: std::collections::BTreeMap::new(),
+                choices: std::collections::BTreeMap::new(),
+                checked,
+            });
+        }
         let kind = database::queries::inbox::Kind::Finding;
         let completed = database::queries::inbox::last_completed(connection, fingerprints)
             .await?
@@ -31,7 +50,6 @@ impl Pasts {
                 }
             })
             .collect();
-        let checked = crate::fixes::view::Checked::load(connection, kind).await?;
         Ok(Self { completed, choices, checked })
     }
 

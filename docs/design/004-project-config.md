@@ -14,11 +14,11 @@ issue #3, implemented in issue #10).
   same pull requests that add or modify fuzz and mutation targets.
 - **Automatic and explicit sync into Postgres:** `garimpo` automatically fetches and syncs
   `garimpo.toml` from each project's `default_branch` through the GitHub App (`contents: read`,
-  repo-scoped) whenever a trusted push lands on `default_branch` via `/webhooks/github`, on initial
-  startup for existing unsynced projects, or when a new unsynced project is added. Syncs run through
-  a serial `Prepared` outbox handler that fetches the live `default_branch` tip and checks its
-  outbox lease atomically before writing, so out-of-order webhook deliveries cannot store an older
-  file. Operators (or a repository's CI workflow) can also sync `garimpo.toml` explicitly via
+  repo-scoped) whenever a trusted push lands on `default_branch` via `/webhooks/github`, at startup
+  for projects that never synced or whose last sync failed, or when a new unsynced project is added.
+  Syncs run through a serial `Prepared` outbox handler that fetches the live `default_branch` tip and
+  checks its outbox lease atomically before writing, so out-of-order webhook deliveries cannot store
+  an older file. Operators (or a repository's CI workflow) can also sync `garimpo.toml` explicitly via
   `garimpo.v1.ProjectsService.SyncProjectConfig`. In both paths, the backend parses and strictly
   validates the manifest using the `project_config` crate and atomically upserts the project's
   `synced_config_toml` and target rows inside one `SERIALIZABLE` Postgres transaction. Invalid or
@@ -128,7 +128,7 @@ No two entries may share the same `cron`, resolved `branch` and `time_zone`.
 A step in `ci.toml` can list names in `when.schedule` to run only on those schedules. The worker
 checks them against the `garimpo.toml` of the commit that it runs.
 
-### `[[fuzz_targets]]` (zero or more; total targets across fuzz + mutation must be `1..=128`)
+### `[[fuzz_targets]]` (zero or more; at most 128 targets across fuzz + mutation)
 
 | Field | Type | Constraints |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ checks them against the `garimpo.toml` of the commit that it runs.
 | `idle_eligible` | `bool` | Optional, defaults to `false`. |
 | `stop_on_crash` | `bool` | Optional, defaults to `true`. |
 
-### `[[mutation_targets]]` (zero or more; total targets across fuzz + mutation must be `1..=128`)
+### `[[mutation_targets]]` (zero or more; at most 128 targets across fuzz + mutation)
 
 | Field | Type | Constraints |
 | --- | --- | --- |
@@ -184,7 +184,8 @@ above the 1024 MiB batch slot baseline, divided by the worker's `--ci-slot-memor
 ### Cross-Field Invariants
 
 - Target names must be unique across the combined set of `fuzz_targets` and `mutation_targets`.
-- A manifest must declare between `1` and `128` total targets across fuzz and mutation entries.
+- A manifest must declare at least one target or one `[[triggers.schedules]]` entry, and at most
+  `128` total targets across fuzz and mutation entries.
 - Semantic validation collects and returns every `ValidationError` found in a single pass inside a
   non-empty `ParseError` so operators can fix all schema issues at once.
 

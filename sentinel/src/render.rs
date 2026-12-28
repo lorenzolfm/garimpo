@@ -25,7 +25,7 @@ pub struct Link {
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'c> {
     pub grafana_url: Option<&'c crate::config::GrafanaUrl>,
-    pub garimpo_url: Option<&'c crate::config::GarimpoUrl>,
+    pub console_url: Option<&'c crate::config::ConsoleUrl>,
     pub evidence: crate::config::EvidencePolicy,
     pub audience: Audience,
     pub now: time::OffsetDateTime,
@@ -464,10 +464,10 @@ fn table_code(text: &str) -> String {
 #[must_use]
 pub fn ending(
     finding: &crate::finding::Finding,
-    garimpo_url: Option<&crate::config::GarimpoUrl>,
+    console_url: Option<&crate::config::ConsoleUrl>,
     has_marker: bool,
 ) -> String {
-    let link = link_to(finding, garimpo_url)
+    let link = link_to(finding, console_url)
         .map_or_else(String::new, |link| format!("[{}]({}).", link.label, link.url));
     let marker = if has_marker {
         format!("\n{}\n", crate::ledger::marker(finding.fingerprint, &finding.probe))
@@ -676,7 +676,7 @@ fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
         },
         Audience::PublicUnclaimed => Vec::new(),
     };
-    items.extend(link_to(finding, context.garimpo_url));
+    items.extend(link_to(finding, context.console_url));
     if items.is_empty() {
         return String::new();
     }
@@ -687,12 +687,12 @@ fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
 
 pub(crate) fn link_to(
     finding: &crate::finding::Finding,
-    garimpo_url: Option<&crate::config::GarimpoUrl>,
+    console_url: Option<&crate::config::ConsoleUrl>,
 ) -> Option<Link> {
-    let garimpo = garimpo_url?;
+    let console = console_url?;
     Some(Link {
         label: "Open the finding in garimpo".to_owned(),
-        url: format!("{}/inbox/finding/{}", garimpo.as_str(), finding.fingerprint),
+        url: console.finding(finding.fingerprint),
     })
 }
 
@@ -1000,10 +1000,10 @@ pub(crate) fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -
             out.push_str(&row);
         }
     }
-    if let Some(garimpo) = context.garimpo_url {
+    if let Some(console) = context.console_url {
         out.push_str("\nAccept or reject the changes in [garimpo](");
-        out.push_str(garimpo.as_str());
-        out.push_str("/inbox/checks#learning).\n");
+        out.push_str(&console.learning());
+        out.push_str(").\n");
     }
     out
 }

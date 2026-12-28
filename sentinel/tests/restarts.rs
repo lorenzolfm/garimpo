@@ -382,7 +382,7 @@ fn many_machines_are_one_line_of_the_evidence() {
     let config = sentinel::config::parse(CONFIG).unwrap();
     let context = sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
-        garimpo_url: config.policy().garimpo_url(),
+        console_url: config.policy().console_url(),
         evidence: sentinel::config::EvidencePolicy::Templates,
         audience: sentinel::render::Audience::Private,
         now: at(20),

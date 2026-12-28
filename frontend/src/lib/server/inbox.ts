@@ -13,7 +13,6 @@ import type {
   VerdictName,
 } from "$lib/fix-check";
 import type {
-  ActNowView,
   CheckedSourceName,
   InboxGradeName,
   InboxGroupingName,
@@ -22,6 +21,7 @@ import type {
   InboxQuery,
   InboxRowView,
   InboxStateName,
+  InboxSummaryView,
   InboxTrayName,
   InboxView,
   SourceCheckView,
@@ -305,6 +305,7 @@ export async function listInbox(
       key: group.key,
       name: group.name,
       suggested: group.suggested,
+      held: group.held,
       inProgress: group.inProgress,
       readyForReview: group.readyForReview,
       newByDay: group.newByDay,
@@ -318,18 +319,45 @@ export async function listInbox(
   };
 }
 
-export async function countActNow(token: string): Promise<ActNowView | null> {
+export async function getInboxSummary(
+  token: string,
+  options?: { timeoutMs?: number },
+): Promise<InboxSummaryView> {
+  const client = loops();
+  const response = await unary(
+    client,
+    client.getInboxSummary,
+    {},
+    { metadata: authMetadata(token), timeoutMs: options?.timeoutMs },
+  );
+  if (!response.pendingByKind) {
+    throw new InvalidResponseError("The inbox summary has no kind counts");
+  }
+  return {
+    actNow: response.actNow,
+    counts: {
+      "needs-you": response.needsYou,
+      "in-flight": response.inFlight,
+      snoozed: response.snoozed,
+      done: response.done,
+    },
+    pendingByKind: {
+      findings: response.pendingByKind.findings,
+      insights: response.pendingByKind.insights,
+      suggestions: response.pendingByKind.suggestions,
+    },
+    isPartial: response.isPartial,
+    missing: response.missing.map((kind) => nameOf(KINDS, kind)),
+    isCut: response.isCut,
+    sentinelPaused: response.sentinelPaused,
+  };
+}
+
+export async function tryGetInboxSummary(token: string): Promise<InboxSummaryView | null> {
   try {
-    const client = loops();
-    const { problems, isPartial } = await unary(
-      client,
-      client.countActNow,
-      {},
-      { metadata: authMetadata(token), timeoutMs: ACT_NOW_TIMEOUT_MS },
-    );
-    return { problems, isPartial };
+    return await getInboxSummary(token, { timeoutMs: ACT_NOW_TIMEOUT_MS });
   } catch (caught) {
-    console.error("Counting the Act now problems failed:", caught);
+    console.error("Loading the inbox summary failed:", caught);
     return null;
   }
 }

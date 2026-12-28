@@ -167,16 +167,10 @@ impl HeadroomSampler {
             self.nix_daemon_cgroup.as_deref(),
         );
         if let Some(percent) = owner_cpu_stall {
-            readings.insert(crate::pressure::Signal::CpuStall, percent);
+            readings.insert(crate::pressure::Signal::CpuStall, percent.into());
         }
-        let disk_used = [std::path::Path::new("/nix/store"), state_dir]
-            .into_iter()
-            .filter_map(|path| crate::nix_gc::DiskUsage::for_path(path).ok())
-            .map(|usage| u32::from(usage.used_percent))
-            .max();
-        if let Some(percent) = disk_used {
-            readings.insert(crate::pressure::Signal::DiskUsed, percent);
-        }
+        let disk_used = fuller_disk(state_dir, crate::nix_gc::DiskUsage::for_path);
+        readings.extend(disk_used.map(|disk| (crate::pressure::Signal::DiskUsed, disk)));
         readings
     }
 
@@ -302,9 +296,18 @@ async fn run_owner_active_cmd(command: &std::path::Path) -> Option<bool> {
     }
 }
 
-fn statvfs_free_mib(path: &std::path::Path) -> Option<u64> {
-    let stat = rustix::fs::statvfs(path).ok()?;
-    Some(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)
+pub(crate) fn fuller_disk(
+    state_dir: &std::path::Path,
+    measure: impl Fn(&std::path::Path) -> Result<crate::nix_gc::DiskUsage, std::io::Error>,
+) -> Option<crate::pressure::Reading> {
+    [state_dir, std::path::Path::new(crate::nix_gc::NIX_STORE)]
+        .into_iter()
+        .filter_map(|path| Some((path, measure(path).ok()?.used_percent)))
+        .max_by_key(|&(_, used_percent)| used_percent)
+        .map(|(path, used_percent)| crate::pressure::Reading {
+            value: u32::from(used_percent),
+            path: Some(path.to_path_buf()),
+        })
 }
 
 #[expect(
@@ -344,10 +347,9 @@ fn sample_linux_with_roots(
     let cores_free_millicores = min_option_u32([host_cores_free, self_cores_free, nix_cores_free])
         .map(|mc| mc.min(CORES_MILLICORES_MAX));
 
-    let root_disk_free_mib = statvfs_free_mib(std::path::Path::new("/"));
-    let nix_store_path = std::path::Path::new("/nix/store");
+    let root_disk_free_mib = crate::agent::disk_free_mib(std::path::Path::new("/")).ok();
     let nix_store_disk_free_mib =
-        nix_store_path.exists().then(|| statvfs_free_mib(nix_store_path)).flatten();
+        crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok();
 
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
@@ -511,6 +513,7 @@ pub(crate) fn linux_pressure(proc_root: &std::path::Path) -> crate::pressure::Re
         .into_iter()
         .filter_map(|(signal, value)| Some((signal, whole_percent(value?, 100))))
         .chain(memory_available_mib.map(|mib| (crate::pressure::Signal::MemoryAvailable, mib)))
+        .map(|(signal, value)| (signal, value.into()))
         .collect()
 }
 
@@ -819,7 +822,7 @@ async fn macos_pressure(host_cores: u32) -> crate::pressure::Readings {
         (crate::pressure::Signal::Load, load),
     ]
     .into_iter()
-    .filter_map(|(signal, value)| Some((signal, value?)))
+    .filter_map(|(signal, value)| Some((signal, value?.into())))
     .collect()
 }
 
@@ -830,10 +833,9 @@ async fn sample_macos(
 ) -> crate::proto::WorkerHeadroomReport {
     let memory_available_mib = macos_memory_available_mib().await;
     let cores_free_millicores = macos_cores_free_millicores(host_cores).await;
-    let root_disk_free_mib = statvfs_free_mib(std::path::Path::new("/"));
-    let nix_store_path = std::path::Path::new("/nix/store");
+    let root_disk_free_mib = crate::agent::disk_free_mib(std::path::Path::new("/")).ok();
     let nix_store_disk_free_mib =
-        nix_store_path.exists().then(|| statvfs_free_mib(nix_store_path)).flatten();
+        crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok();
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
         OwnerPresenceOverride::Auto if gate_idle => Some(true),
@@ -1399,10 +1401,10 @@ Pages speculative:                         2768.
             std::fs::write(cgroup_root.join(slice).join("cpu.pressure"), stall(some, 0)).unwrap();
         }
         let node = crate::headroom::linux_pressure(&proc_root);
-        assert_eq!(node[&crate::pressure::Signal::CpuStall], 95, "a node counts CI too");
-        assert_eq!(node[&crate::pressure::Signal::MemoryStall], 7);
-        assert_eq!(node[&crate::pressure::Signal::IoStall], 25);
-        assert_eq!(node[&crate::pressure::Signal::MemoryAvailable], 4_096);
+        assert_eq!(node[&crate::pressure::Signal::CpuStall].value, 95, "a node counts CI too");
+        assert_eq!(node[&crate::pressure::Signal::MemoryStall].value, 7);
+        assert_eq!(node[&crate::pressure::Signal::IoStall].value, 25);
+        assert_eq!(node[&crate::pressure::Signal::MemoryAvailable].value, 4_096);
         let owner = |cgroup_root: &std::path::Path, daemon: Option<&std::path::Path>| {
             crate::headroom::linux_owner_cpu_stall(&proc_root, cgroup_root, daemon)
         };
@@ -1411,6 +1413,25 @@ Pages speculative:                         2768.
         assert_eq!(owner(&cgroup_root, Some(&host_daemon)), Some(12));
         assert_eq!(owner(&dir.join("a-pod-has-no-slices"), None), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fuller_disk_of_the_store_and_the_state_directory_counts() {
+        let state_dir = std::path::Path::new("/var/lib/garimpo-worker");
+        let fuller = |store: Option<u64>, state: Option<u64>| {
+            let disk = crate::headroom::fuller_disk(state_dir, |path| {
+                let used = if path == state_dir { state } else { store };
+                let used = used.ok_or(std::io::ErrorKind::NotFound)?;
+                Ok(crate::nix_gc::DiskUsage::from_counts(used, 100 - used))
+            })?;
+            Some((disk.value, disk.path?.to_str()?.to_owned()))
+        };
+        let disk = |used, path: &str| Some((used, path.to_owned()));
+        assert_eq!(fuller(Some(83), Some(40)), disk(83, "/nix/store"));
+        assert_eq!(fuller(Some(40), Some(83)), disk(83, "/var/lib/garimpo-worker"));
+        assert_eq!(fuller(Some(65), Some(65)), disk(65, "/nix/store"));
+        assert_eq!(fuller(None, Some(65)), disk(65, "/var/lib/garimpo-worker"));
+        assert_eq!(fuller(None, None), None);
     }
 
     #[test]

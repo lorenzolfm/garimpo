@@ -777,7 +777,8 @@ garimpo admin worker update --machine desktop --accept-project elo --accept-proj
 
 - `--accept any-run`: every run that garimpo runs.
 - `--accept person-pushed`: only commits that a person pushed, never one that a bot pushed or
-  whose pusher garimpo did not see.
+  whose pusher garimpo did not see. The exception is a
+  [held run](gitops-runbook.md#hold-bot-pull-requests) that a person started: they vouch for it.
 - `--accept-project <slug>`: every run of the named projects, whoever pushed it.
 - `--accept nothing`: no job at all.
 
@@ -941,7 +942,8 @@ The CPU signal counts the builds too; on a workstation it leaves them out.
 
 - For memory, the larger value counts, so new jobs always stop before the budget's memory floor.
 - The hold covers every lane, not only builds. `/machines` shows it as the worker's gate, with its
-  reason. Jobs start again after 1 minute in which every signal is clear.
+  reason and its current value. Each signal has a hold of its own, which ends after the signal was
+  clear for 1 minute. Jobs start again when no hold is left.
 - After two checks in a row at the second limit, the worker gives one job back, the cheapest to redo.
   It looks again after 20 seconds
   ([order and retries](design/008-placement.md#2-steps-under-pressure)).
@@ -959,8 +961,9 @@ edit them. More flags:
 
 - `--present-budget-max-jobs <n>`: defaults to `--budget-max-jobs`.
 - `--pressure <signal>=<hold>:<shed>`: as [above](#the-nodes-memory-and-pressure), plus
-  `disk-used-percent`. A workstation's limits always apply, also with fixed slots, and its memory
-  limits don't follow the floor.
+  `disk-used-percent`, for the fuller disk of `/nix/store` and the state directory. That hold ends at
+  the first check below its limit minus 2. A workstation's limits always apply, also with fixed slots,
+  and its memory limits don't follow the floor.
 - `--owner-active-cmd <path>`: exit `0` when the owner is there, `1` when away.
 - `--pause-file <path>`: while it exists, the worker stops every job and takes none. A Unix time in
   it ends the pause.

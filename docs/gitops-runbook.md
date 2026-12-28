@@ -145,10 +145,16 @@ A held run starts when a person does one of these:
 
 The started run is the same run, at the priority of a person's run. Its wait counts from that moment.
 
+Whoever starts it with **Run now**, `trigger_run` or the comment also
+[vouches for its commit](design/008-placement.md#2-whose-code-a-worker-accepts): workers that accept
+only commits that a person pushed, such as a workstation, build that run too. Read the change first.
+
 For the comment, the GitHub App must subscribe to the **Issue comment** event and have read access
 to issues or pull requests. garimpo checks the webhook's signature, then that:
 
 - The sender is a GitHub user and not a bot, and wrote the comment.
+- The comment's creation time is at least the held run's creation time. GitHub reports whole
+  seconds, so if a comment arrives too early, post it again after the held check appears.
 - GitHub reports them as `OWNER`, `MEMBER` or `COLLABORATOR` of the repository.
 - They are in both `GITHUB_TRUSTED_SENDERS` and the project's `trusted_authors`.
 

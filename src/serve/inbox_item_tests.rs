@@ -4,7 +4,7 @@ type Shown = crate::proto::get_inbox_item_response::Start;
 pub(super) const PRIVATE: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
-garimpo_url = "https://garimpo.test"
+console_url = "https://garimpo.test"
 default_visibility = "private"
 
 [[alert_probe]]
@@ -15,7 +15,7 @@ min_active_minutes = 0
 const PUBLIC: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
-garimpo_url = "https://garimpo.test"
+console_url = "https://garimpo.test"
 
 [[alert_probe]]
 name = "alerts"

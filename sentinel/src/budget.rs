@@ -133,23 +133,8 @@ impl Budget {
     }
 
     #[must_use]
-    pub const fn hour_used(&self) -> u32 {
-        self.all.total.hour
-    }
-
-    #[must_use]
     pub const fn day_used(&self) -> u32 {
         self.all.total.day
-    }
-
-    #[must_use]
-    pub const fn critical_hour_used(&self) -> u32 {
-        self.critical.total.hour
-    }
-
-    #[must_use]
-    pub const fn critical_day_used(&self) -> u32 {
-        self.critical.total.day
     }
 
     pub fn try_spend(
@@ -167,5 +152,81 @@ impl Budget {
         assert!(self.critical.total.day <= self.limits.per_day);
         assert!(self.critical.total.hour <= self.limits.per_hour);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400)
+    }
+
+    fn suggested(repo: &str, at: time::OffsetDateTime) -> super::Suggested {
+        let repo = crate::config::Repo::parse(repo).unwrap();
+        super::Suggested { repo, at, urgency: super::Urgency::Normal, withdrawn: false }
+    }
+
+    fn withdrawn(repo: &str, at: time::OffsetDateTime) -> super::Suggested {
+        super::Suggested { withdrawn: true, ..suggested(repo, at) }
+    }
+
+    fn critical(repo: &str, at: time::OffsetDateTime) -> super::Suggested {
+        super::Suggested { urgency: super::Urgency::Critical, ..suggested(repo, at) }
+    }
+
+    #[test]
+    fn counters_track_hour_day_and_critical_usage() {
+        let second = time::Duration::SECOND;
+        let limits =
+            super::Limits { per_hour: 3, per_day: 5, per_repo_per_hour: 2, per_repo_per_day: 3 };
+        let made = [
+            suggested("acme/ops", now() - time::Duration::DAY),
+            suggested("Acme/Ops", now() - time::Duration::DAY + second),
+            suggested("acme/ops", now() - time::Duration::HOUR),
+            suggested("acme/web", now() - time::Duration::HOUR + second),
+        ];
+        let budget = super::Budget::new(limits, &made, now());
+        assert_eq!(budget.all.total.hour, 1);
+        assert_eq!(budget.all.total.day, 3);
+
+        let critical_limits =
+            super::Limits { per_hour: 2, per_day: 3, per_repo_per_hour: 2, per_repo_per_day: 3 };
+        let ops = crate::config::Repo::parse("acme/ops").unwrap();
+        let spent = [suggested("acme/ops", now()), suggested("acme/ops", now())];
+        let mut budget = super::Budget::new(critical_limits, &spent, now());
+        let hour_full = Err(crate::triage::Hold::HourBudget);
+        assert_eq!(budget.try_spend(&ops, super::Urgency::Normal), hour_full);
+        assert_eq!(budget.try_spend(&ops, super::Urgency::Critical), Ok(()));
+        assert_eq!(budget.try_spend(&ops, super::Urgency::Critical), Ok(()));
+        assert_eq!(budget.try_spend(&ops, super::Urgency::Critical), hour_full);
+        assert_eq!(budget.all.total.hour, 4);
+        assert_eq!(budget.critical.total.hour, 2);
+
+        let hour_ago = now() - time::Duration::HOUR;
+        let spent = [
+            critical("acme/ops", hour_ago),
+            critical("acme/ops", hour_ago),
+            critical("acme/ops", now() - time::Duration::DAY),
+        ];
+        let budget = super::Budget::new(critical_limits, &spent, now());
+        assert_eq!(budget.all.total.day, 2);
+        assert_eq!(budget.critical.total.day, 2);
+    }
+
+    #[test]
+    fn withdrawn_suggestions_count_toward_hour_but_not_day() {
+        let limits =
+            super::Limits { per_hour: 2, per_day: 2, per_repo_per_hour: 1, per_repo_per_day: 1 };
+        let earlier = now() - time::Duration::hours(2);
+
+        let spent = [withdrawn("acme/ops", earlier), suggested("acme/web", earlier)];
+        let budget = super::Budget::new(limits, &spent, now());
+        assert_eq!(budget.all.total.hour, 0);
+        assert_eq!(budget.all.total.day, 1);
+
+        let comes_and_goes = [withdrawn("acme/ops", now())];
+        let budget = super::Budget::new(limits, &comes_and_goes, now());
+        assert_eq!(budget.all.total.hour, 1);
+        assert_eq!(budget.all.total.day, 0);
     }
 }

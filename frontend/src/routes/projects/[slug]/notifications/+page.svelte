@@ -16,11 +16,15 @@
     TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
     CHANNEL_NAME_MAX_LENGTH,
     TRIGGER_EVENT_OPTIONS,
+    editorSubmitLabel,
     formatSubscribedEvents,
+    shouldDismissNotificationPanelOnKeydown,
     type NotificationChannelKindView,
+    type NotificationPendingAction,
     type ProjectNotificationChannelView,
     type TriggerEventFilterView,
   } from "$lib/notifications";
@@ -112,7 +116,7 @@
   }
 
   let panel = $derived(panelFor(form, data.project.id));
-  let pending = $state<string | null>(null);
+  let pending = $state<NotificationPendingAction | null>(null);
   let addChannelButton = $state<HTMLButtonElement | undefined>(undefined);
   let addFirstChannelButton = $state<HTMLButtonElement | undefined>(undefined);
   let channelNameInput = $state<HTMLInputElement | undefined>(undefined);
@@ -184,6 +188,9 @@
   }
 
   async function closeForm() {
+    if (panel.mode === "closed") {
+      return;
+    }
     const previous = panel;
     panel = { mode: "closed" };
     await tick();
@@ -212,6 +219,21 @@
     keepChannelButton?.focus();
   }
 
+  function handleWindowKeydown(event: KeyboardEvent) {
+    const hasModalOpen = typeof document !== "undefined" && hasExternalOpenDialog(document, null);
+    if (
+      !shouldDismissNotificationPanelOnKeydown(event, {
+        panelOpen: panel.mode !== "closed",
+        hasPendingAction: pending !== null,
+        hasExternalOpenDialog: hasModalOpen,
+      })
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void closeForm();
+  }
+
   const columns: DataTableColumns = [
     { label: "Channel" },
     { label: "Subscriptions & filters" },
@@ -219,6 +241,8 @@
     { label: "Actions", align: "right" },
   ];
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-6">
   <div class="flex flex-wrap items-start justify-between gap-4">
@@ -230,6 +254,7 @@
             tone={atLimit ? "warning" : "neutral"}
             label={`${channelCount} / ${data.channelLimit} channels`}
             size="sm"
+            live={false}
           />
         {/if}
       </div>
@@ -363,9 +388,13 @@
           method="POST"
           action={panel.mode === "edit" ? "?/update" : "?/create"}
           class="space-y-5"
-          use:enhance={() => {
+          use:enhance={({ cancel }) => {
+            if (pending !== null || (panel.mode !== "create" && panel.mode !== "edit")) {
+              cancel();
+              return;
+            }
             const source = panel.mode === "create" ? panel.source : undefined;
-            pending = panel.mode;
+            pending = { kind: panel.mode };
             return async ({ update }) => {
               try {
                 await update({ reset: false });
@@ -438,11 +467,14 @@
                   autocomplete="off"
                   mono
                   required={panel.mode === "create"}
+                  aria-describedby="notify-telegram-token-hint"
                   placeholder={panel.mode === "edit"
                     ? "Leave blank to keep existing bot token"
                     : "123456789:AAH..."}
                 />
-                <p class="text-xs text-fg-muted">From @BotFather, formatted as 123456:ABC-DEF...</p>
+                <p id="notify-telegram-token-hint" class="text-xs text-fg-muted">
+                  From @BotFather, formatted as 123456:ABC-DEF...
+                </p>
               </FormField>
 
               <FormField for="notify-telegram-chat-id" label="Telegram chat ID">
@@ -452,9 +484,10 @@
                   value={panel.telegramChatId}
                   mono
                   required={panel.mode === "create"}
+                  aria-describedby="notify-telegram-chat-id-hint"
                   placeholder="-1001234567890"
                 />
-                <p class="text-xs text-fg-muted">
+                <p id="notify-telegram-chat-id-hint" class="text-xs text-fg-muted">
                   Numeric group/chat ID (e.g. -1001234567890) or @channel
                 </p>
               </FormField>
@@ -472,11 +505,14 @@
                   autocomplete="off"
                   mono
                   required={panel.mode === "create"}
+                  aria-describedby="notify-webhook-url-hint"
                   placeholder={panel.mode === "edit"
                     ? "Leave blank to keep existing URL"
                     : "https://hooks.example.com/garimpo"}
                 />
-                <p class="text-xs text-fg-muted">Must be HTTPS and resolve to a public IP</p>
+                <p id="notify-webhook-url-hint" class="text-xs text-fg-muted">
+                  Must be HTTPS and resolve to a public IP
+                </p>
               </FormField>
 
               <FormField
@@ -491,11 +527,12 @@
                   type="password"
                   autocomplete="off"
                   mono
+                  aria-describedby="notify-signing-secret-hint"
                   placeholder={panel.mode === "edit" && panel.hasSigningSecret
                     ? "Secret configured — enter new value to rotate"
                     : "Optional shared secret"}
                 />
-                <p class="text-xs text-fg-muted">
+                <p id="notify-signing-secret-hint" class="text-xs text-fg-muted">
                   Sent as X-Garimpo-Signature-256: sha256=&lt;hex&gt;
                 </p>
               </FormField>
@@ -510,10 +547,10 @@
             {/if}
           {/if}
 
-          <div class="space-y-2">
-            <p class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+          <fieldset class="space-y-2">
+            <legend class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
               Event subscriptions
-            </p>
+            </legend>
             <div class="grid gap-2.5 sm:grid-cols-3">
               <CheckboxInput
                 name="notifyOnFailure"
@@ -534,7 +571,7 @@
                 description="A fuzzing job records a crash."
               />
             </div>
-          </div>
+          </fieldset>
 
           <div class="grid gap-4 sm:grid-cols-2">
             <FormField for="notify-branch-pattern" label="Branch / tag filter (optional)">
@@ -543,17 +580,18 @@
                 name="branchPattern"
                 value={panel.branchPattern}
                 mono
+                aria-describedby="notify-branch-pattern-hint"
                 placeholder="refs/heads/main"
               />
-              <p class="text-xs text-fg-muted">
+              <p id="notify-branch-pattern-hint" class="text-xs text-fg-muted">
                 Leave blank for all refs, or use refs/heads/main or refs/heads/release/*
               </p>
             </FormField>
 
-            <div class="space-y-1.5">
-              <p class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+            <fieldset class="space-y-1.5" aria-describedby="notify-trigger-events-hint">
+              <legend class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
                 Trigger filter (optional)
-              </p>
+              </legend>
               <div class="grid grid-cols-2 gap-2">
                 {#each TRIGGER_EVENT_OPTIONS as option (option.value)}
                   <CheckboxInput
@@ -564,8 +602,10 @@
                   />
                 {/each}
               </div>
-              <p class="text-xs text-fg-muted">Leave all unchecked to match every trigger.</p>
-            </div>
+              <p id="notify-trigger-events-hint" class="text-xs text-fg-muted">
+                Leave all unchecked to match every trigger.
+              </p>
+            </fieldset>
           </div>
 
           <CheckboxInput
@@ -586,7 +626,7 @@
               Cancel
             </Button>
             <Button type="submit" variant="primary" size="sm" disabled={pending !== null}>
-              {panel.mode === "edit" ? "Save changes" : "Create channel"}
+              {editorSubmitLabel(panel.mode, pending)}
             </Button>
           </div>
         </form>
@@ -617,10 +657,12 @@
       {/if}
     </SurfaceCard>
   {:else if channels.length > 0}
-    <DataTable caption="Project notification channels" {columns}>
+    <DataTable caption="Project notification channels" {columns} stickyLastColumn>
       {#each channels as channel (channel.id)}
         {@const events = formatSubscribedEvents(channel)}
         {@const isConfirmingDelete = panel.mode === "delete" && panel.channelId === channel.id}
+        {@const isTestingChannel = pending?.kind === "test" && pending.channelId === channel.id}
+        {@const isDeletingChannel = pending?.kind === "delete" && pending.channelId === channel.id}
         {@const deletePanelId = `delete-channel-${channel.id}`}
         <tr class="border-t border-border-subtle align-top hover:bg-surface-subtle/40">
           <td class="px-4 py-3">
@@ -631,11 +673,13 @@
                   tone={channel.kind === "telegram" ? "info" : "neutral"}
                   label={channel.kind === "telegram" ? "Telegram" : "Webhook"}
                   size="sm"
+                  live={false}
                 />
                 <StatusBadge
                   tone={channel.enabled ? "ok" : "neutral"}
                   label={channel.enabled ? "enabled" : "disabled"}
                   size="sm"
+                  live={false}
                 />
               </div>
               <p class="font-mono text-xs text-fg-secondary">
@@ -651,7 +695,7 @@
             <div class="space-y-1 text-xs">
               <div class="flex flex-wrap gap-1">
                 {#each events as label (label)}
-                  <StatusBadge tone="neutral" {label} size="sm" />
+                  <StatusBadge tone="neutral" {label} size="sm" live={false} />
                 {/each}
               </div>
               <p class="font-mono text-fg-secondary">
@@ -672,6 +716,7 @@
                     ? `HTTP ${channel.lastDeliveryHttpStatus}`
                     : "Delivered"}
                   size="sm"
+                  live={false}
                 />
                 {#if channel.lastDeliveryAt}
                   <p class="font-mono text-xs text-fg-muted">
@@ -687,12 +732,10 @@
                     ? `Failed (${channel.lastDeliveryHttpStatus})`
                     : "Failed"}
                   size="sm"
+                  live={false}
                 />
                 {#if channel.lastDeliveryError}
-                  <p
-                    class="max-w-xs truncate text-xs text-fg-secondary"
-                    title={channel.lastDeliveryError}
-                  >
+                  <p class="max-w-xs whitespace-normal break-words text-xs text-fg-secondary">
                     {channel.lastDeliveryError}
                   </p>
                 {/if}
@@ -712,8 +755,12 @@
               <form
                 method="POST"
                 action="?/test"
-                use:enhance={() => {
-                  pending = `test:${channel.id}`;
+                use:enhance={({ cancel }) => {
+                  if (pending !== null) {
+                    cancel();
+                    return;
+                  }
+                  pending = { kind: "test", channelId: channel.id };
                   return async ({ update }) => {
                     try {
                       await update({ reset: false });
@@ -730,12 +777,12 @@
                   type="submit"
                   variant="secondary"
                   size="sm"
-                  aria-label={pending === `test:${channel.id}`
+                  aria-label={isTestingChannel
                     ? `Testing notification to ${channel.name}`
                     : `Send test notification to ${channel.name}`}
                   disabled={pending !== null}
                 >
-                  {pending === `test:${channel.id}` ? "Testing…" : "Send test"}
+                  {isTestingChannel ? "Testing…" : "Send test"}
                 </Button>
               </form>
 
@@ -779,8 +826,12 @@
                 method="POST"
                 action="?/delete"
                 class="flex flex-wrap items-center justify-between gap-3"
-                use:enhance={() => {
-                  pending = `delete:${channel.id}`;
+                use:enhance={({ cancel }) => {
+                  if (pending !== null) {
+                    cancel();
+                    return;
+                  }
+                  pending = { kind: "delete", channelId: channel.id };
                   return async ({ update }) => {
                     try {
                       await update({ reset: false });
@@ -808,7 +859,7 @@
                     Keep channel
                   </Button>
                   <Button type="submit" variant="danger" size="sm" disabled={pending !== null}>
-                    {pending === `delete:${channel.id}` ? "Deleting..." : "Confirm delete"}
+                    {isDeletingChannel ? "Deleting..." : "Confirm delete"}
                   </Button>
                 </div>
               </form>

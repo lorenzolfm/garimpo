@@ -55,27 +55,55 @@ export function formatTimeZoneSuffix(iso: string, zone: string): string {
   return parts.find(({ type }) => type === "timeZoneName")?.value ?? zone;
 }
 
+export interface TimestampParts {
+  readonly year: string;
+  readonly month: string;
+  readonly day: string;
+  readonly hour: string;
+  readonly minute: string;
+  readonly second: string;
+  readonly millisecond: string;
+  readonly suffix: string;
+}
+
+export function formatTimestampParts(iso: string, zone: string): TimestampParts | null {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) {
+    return null;
+  }
+  const formatter = getTimestampFormatter(zone);
+  const { year, month, day, hour, minute, second, timeZoneName } = Object.fromEntries(
+    formatter.formatToParts(date).map(({ type, value }) => [type, value]),
+  );
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    millisecond: date.getMilliseconds().toString().padStart(3, "0"),
+    suffix: zone === "UTC" ? "UTC" : timeZoneName,
+  };
+}
+
 export function formatTimestamp(
   iso: string,
   zone: string,
   style: "full" | "log" | "clock" = "full",
 ): string {
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return "—";
-
-  const formatter = getTimestampFormatter(zone);
-  const { year, month, day, hour, minute, second, timeZoneName } = Object.fromEntries(
-    formatter.formatToParts(date).map(({ type, value }) => [type, value]),
-  );
-  const suffix = zone === "UTC" ? "UTC" : timeZoneName;
-  const clock = `${hour}:${minute}:${second}`;
+  const parts = formatTimestampParts(iso, zone);
+  if (parts === null) {
+    return "—";
+  }
+  const clock = `${parts.hour}:${parts.minute}:${parts.second}`;
   if (style === "clock") {
     return clock;
   }
   if (style === "log") {
-    return `${clock}.${date.getMilliseconds().toString().padStart(3, "0")} ${suffix}`;
+    return `${clock}.${parts.millisecond} ${parts.suffix}`;
   }
-  return `${year}-${month}-${day} ${clock} ${suffix}`;
+  return `${parts.year}-${parts.month}-${parts.day} ${clock} ${parts.suffix}`;
 }
 
 export const EXACT_ZONE = "America/Sao_Paulo";

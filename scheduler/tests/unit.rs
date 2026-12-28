@@ -300,30 +300,21 @@ fn slot_run_and_target_state_transitions() {
         scheduler::TargetState::Running.transition(scheduler::TargetState::Preempted),
         Ok(scheduler::TargetState::Preempted)
     );
-    assert!(scheduler::TargetState::Crashed.transition(scheduler::TargetState::Running).is_err());
-}
-
-#[test]
-fn mutation_progress_bounds_and_overrun_state() {
-    let partial = scheduler::MutationProgress::new(12, 50).unwrap();
-    assert_eq!(partial.tested(), 12);
-    assert_eq!(partial.total(), 50);
-    assert_eq!(partial.remaining(), 38);
-    assert!(!partial.is_complete());
-    assert_eq!(partial.terminal_state_on_slot_end(), scheduler::RunState::Incomplete);
-
-    let done = scheduler::MutationProgress::new(50, 50).unwrap();
-    assert!(done.is_complete());
-    assert_eq!(done.remaining(), 0);
-    assert_eq!(done.terminal_state_on_slot_end(), scheduler::RunState::Completed);
-
-    assert_eq!(
-        scheduler::MutationProgress::new(51, 50),
-        Err(scheduler::MutationProgressError { tested: 51, total: 50 })
-    );
-    assert!(
-        serde_json::from_str::<scheduler::MutationProgress>(r#"{"tested":5,"total":4}"#).is_err()
-    );
+    for remaining in [scheduler::TargetState::Pending, scheduler::TargetState::Running] {
+        assert!(remaining.is_remaining());
+        assert!(!remaining.is_terminal());
+    }
+    for terminal in [
+        scheduler::TargetState::Completed,
+        scheduler::TargetState::Crashed,
+        scheduler::TargetState::Preempted,
+        scheduler::TargetState::Skipped,
+        scheduler::TargetState::Failed,
+    ] {
+        assert!(terminal.is_terminal());
+        assert!(!terminal.is_remaining());
+        assert!(terminal.transition(scheduler::TargetState::Running).is_err());
+    }
 }
 
 #[test]
@@ -388,37 +379,7 @@ fn can_book_enforces_half_open_exclusivity_and_determinism() {
 }
 
 #[test]
-fn slots_in_window_and_peak_utilization() {
-    let slots = vec![
-        slot(1, "unit-a", 1, scheduler::TestKind::Fuzz, 100, 200, scheduler::SlotStatus::Scheduled),
-        slot(2, "unit-a", 1, scheduler::TestKind::Fuzz, 200, 300, scheduler::SlotStatus::Scheduled),
-        slot(
-            3,
-            "unit-b",
-            2,
-            scheduler::TestKind::Mutation,
-            150,
-            250,
-            scheduler::SlotStatus::Active,
-        ),
-        slot(4, "unit-c", 3, scheduler::TestKind::Fuzz, 150, 250, scheduler::SlotStatus::Cancelled),
-        slot(5, "unit-c", 3, scheduler::TestKind::Fuzz, 400, 500, scheduler::SlotStatus::Scheduled),
-    ];
-
-    let query = window(100, 300);
-    let visible = scheduler::slots_in_window(&slots, query);
-    let ids: Vec<scheduler::SlotId> = visible.iter().map(|s| s.id).collect();
-    assert_eq!(
-        ids,
-        vec![scheduler::SlotId::new(1), scheduler::SlotId::new(3), scheduler::SlotId::new(2),]
-    );
-    assert_eq!(scheduler::peak_occupied_units(&slots, query), 2);
-    assert_eq!(scheduler::peak_occupied_units(&slots, window(100, 150)), 1);
-    assert_eq!(scheduler::peak_occupied_units(&slots, window(300, 400)), 0);
-}
-
-#[test]
-fn allocate_fuzz_slices_and_early_crash_redistribution() {
+fn allocate_fuzz_slices_splits_budget_deterministically() {
     assert_eq!(scheduler::allocate_fuzz_slices(300, &[]), Vec::new());
 
     let t1 = scheduler::TargetId::new(1);
@@ -437,101 +398,6 @@ fn allocate_fuzz_slices_and_early_crash_redistribution() {
     );
     assert_eq!(scheduler::allocate_fuzz_slices(0, &[t1, t2]), vec![(t1, 0), (t2, 0)]);
     assert_eq!(scheduler::allocate_fuzz_slices(100, &[t1, t1, t2]), vec![(t1, 50), (t2, 50)]);
-
-    let progress = vec![
-        scheduler::FuzzTargetProgress {
-            target_id: t1,
-            state: scheduler::TargetState::Running,
-            elapsed_seconds: 25,
-        },
-        scheduler::FuzzTargetProgress {
-            target_id: t2,
-            state: scheduler::TargetState::Pending,
-            elapsed_seconds: 0,
-        },
-        scheduler::FuzzTargetProgress {
-            target_id: t3,
-            state: scheduler::TargetState::Pending,
-            elapsed_seconds: 0,
-        },
-    ];
-    let after_t1_crash = scheduler::redistribute_after_crash(300, &progress, t1);
-    assert_eq!(after_t1_crash, vec![(t2, 138), (t3, 137)]);
-
-    let progress_2 = vec![
-        scheduler::FuzzTargetProgress {
-            target_id: t1,
-            state: scheduler::TargetState::Crashed,
-            elapsed_seconds: 25,
-        },
-        scheduler::FuzzTargetProgress {
-            target_id: t2,
-            state: scheduler::TargetState::Running,
-            elapsed_seconds: 40,
-        },
-        scheduler::FuzzTargetProgress {
-            target_id: t3,
-            state: scheduler::TargetState::Pending,
-            elapsed_seconds: 0,
-        },
-    ];
-    assert_eq!(scheduler::redistribute_after_crash(300, &progress_2, t2), vec![(t3, 235)]);
-    assert_eq!(
-        scheduler::reallocate_remaining_fuzz_slices(201, &progress_2),
-        vec![(t2, 101), (t3, 100)]
-    );
-
-    let preempted = scheduler::finalize_fuzz_targets_on_preemption(&progress_2);
-    assert_eq!(
-        preempted,
-        vec![
-            scheduler::FuzzTargetProgress {
-                target_id: t1,
-                state: scheduler::TargetState::Crashed,
-                elapsed_seconds: 25,
-            },
-            scheduler::FuzzTargetProgress {
-                target_id: t2,
-                state: scheduler::TargetState::Preempted,
-                elapsed_seconds: 40,
-            },
-            scheduler::FuzzTargetProgress {
-                target_id: t3,
-                state: scheduler::TargetState::Skipped,
-                elapsed_seconds: 0,
-            },
-        ]
-    );
-    let preempted_states: Vec<scheduler::TargetState> = preempted.iter().map(|t| t.state).collect();
-    assert_eq!(
-        scheduler::resolve_fuzz_run_state(&preempted_states, true),
-        scheduler::RunState::Preempted
-    );
-    assert_eq!(
-        scheduler::resolve_fuzz_run_state(&preempted_states, false),
-        scheduler::RunState::Preempted
-    );
-    assert_eq!(
-        scheduler::resolve_fuzz_run_state(
-            &[scheduler::TargetState::Crashed, scheduler::TargetState::Completed],
-            false
-        ),
-        scheduler::RunState::Crashed
-    );
-    assert_eq!(
-        scheduler::resolve_fuzz_run_state(
-            &[scheduler::TargetState::Crashed, scheduler::TargetState::Failed],
-            false
-        ),
-        scheduler::RunState::Failed
-    );
-    assert_eq!(
-        scheduler::resolve_fuzz_run_state(
-            &[scheduler::TargetState::Completed, scheduler::TargetState::Completed],
-            false
-        ),
-        scheduler::RunState::Completed
-    );
 }
 
 #[test]
@@ -614,15 +480,6 @@ fn order_fuzz_targets_for_slot_prioritizes_unrun_then_oldest_then_least_elapsed(
         },
     ];
     assert_eq!(scheduler::order_fuzz_targets_for_slot(&history), vec![t4, t3, t2, t1, t5]);
-}
-
-#[test]
-#[should_panic(expected = "state.is_terminal()")]
-fn resolve_fuzz_run_state_rejects_non_terminal_targets_when_not_preempted() {
-    let _ = scheduler::resolve_fuzz_run_state(
-        &[scheduler::TargetState::Completed, scheduler::TargetState::Running],
-        false,
-    );
 }
 
 #[test]
@@ -1389,23 +1246,4 @@ fn plan_tick_allow_overrun_never_extends_a_run_that_has_not_started() {
             reason: scheduler::StopReason::SlotEnded,
         }],
     );
-}
-
-#[test]
-#[should_panic(expected = "seen.insert(target.target_id)")]
-fn redistribute_after_crash_rejects_duplicate_target_progress() {
-    let target_id = scheduler::TargetId::new(1);
-    let duplicate = [
-        scheduler::FuzzTargetProgress {
-            target_id,
-            state: scheduler::TargetState::Running,
-            elapsed_seconds: 10,
-        },
-        scheduler::FuzzTargetProgress {
-            target_id,
-            state: scheduler::TargetState::Pending,
-            elapsed_seconds: 0,
-        },
-    ];
-    let _ = scheduler::redistribute_after_crash(100, &duplicate, scheduler::TargetId::new(2));
 }

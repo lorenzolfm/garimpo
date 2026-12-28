@@ -209,8 +209,8 @@ A check that costs minutes and that a pull request rarely breaks has a list of `
 `[nix.when]` in `ci.toml`. A pull request skips it, unless it changes one of the paths. A push to
 `main`, a nightly run and a manual run never skip it, so the deploy still waits for it.
 
-- `clippyIsolated`: the manifests, `clippy.toml`, the toolchain, the flake, and the lists of files
-  in `nix/files.nix` and `nix/crate-dirs.nix`
+- `clippyIsolated`: the manifests, `clippy.toml`, the toolchain, the flake, `nix/side-by-side.nix`,
+  and the lists of files in `nix/files.nix` and `nix/crate-dirs.nix`
 - `clippyFuzz`: the same, and the code in `fuzz/`
 - `nixosWorkstation*`: the whole worker crate, because most of it takes part in how the worker
   starts, stops or shares the machine, and the worker's Nix modules, protocol and dependencies

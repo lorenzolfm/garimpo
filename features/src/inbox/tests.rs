@@ -715,6 +715,7 @@ fn a_listing_has_the_rows_the_order_the_groups_and_the_counts_of_the_page() {
                     suggested: card.suggested,
                     in_progress: card.in_progress,
                     ready_for_review: card.ready_for_review,
+                    held: card.held,
                     rows_total: card.rows_total,
                 })
                 .collect();
@@ -759,5 +760,568 @@ fn an_id_is_read_from_its_own_text_and_only_as_its_own_kind() {
         (crate::inbox::item::Kind::Suggestion, ""),
     ] {
         assert_eq!(crate::inbox::item::ItemId::parse(kind, raw), None, "{raw}");
+    }
+}
+
+#[test]
+fn summary_counts_trays_act_now_and_pending_by_kind_including_held() {
+    let items = vec![
+        finding(1, sentinel::grade::Grade::Critical, crate::inbox::item::State::Suggested),
+        finding(2, sentinel::grade::Grade::Medium, crate::inbox::item::State::Held),
+        finding(3, sentinel::grade::Grade::Low, crate::inbox::item::State::Filed),
+        insight(4, sentinel::grade::Grade::High, crate::inbox::item::State::Suggested),
+        suggestion(5, sentinel::grade::Grade::Medium, crate::inbox::item::State::ReadyForReview),
+        finding(6, sentinel::grade::Grade::Low, crate::inbox::item::State::Snoozed),
+        finding(7, sentinel::grade::Grade::Low, crate::inbox::item::State::Resolved),
+    ];
+    let rows = crate::inbox::view::rows(items);
+    let summary = crate::inbox::view::summary(&rows);
+    assert_eq!(summary.act_now, 1);
+    assert_eq!(summary.needs_you, 4);
+    assert_eq!(summary.in_flight, 1);
+    assert_eq!(summary.snoozed, 1);
+    assert_eq!(summary.done, 1);
+    assert_eq!(summary.findings, 2);
+    assert_eq!(summary.insights, 1);
+    assert_eq!(summary.suggestions, 1);
+
+    let view = crate::inbox::view::view(
+        &rows,
+        &crate::inbox::view::Query {
+            tray: crate::inbox::item::Tray::NeedsYou,
+            filter: crate::inbox::view::Filter::default(),
+            grouping: crate::inbox::view::Grouping::Goal,
+            group: None,
+            skip: 0,
+        },
+        NOW,
+    );
+    let reliability = view
+        .cards
+        .iter()
+        .find(|card| {
+            card.group == crate::inbox::view::Group::Goal(crate::inbox::item::Goal::Reliability)
+        })
+        .unwrap();
+    assert_eq!(reliability.suggested, 1);
+    assert_eq!(reliability.held, 1);
+}
+
+#[test]
+fn count_act_now_matches_full_view_across_trays_and_clusters() {
+    let critical = sentinel::grade::Grade::Critical;
+    let high = sentinel::grade::Grade::High;
+
+    let mut cluster_needs_you =
+        vec![restarting(1, "api", 20), restarting(2, "web", 15), restarting(3, "db", 10)];
+    cluster_needs_you[1].grade = critical;
+    cluster_needs_you[1].ruled = sentinel::grade::Graded::new(critical, "why.");
+
+    let mut cluster_in_flight = vec![
+        crate::inbox::item::Item {
+            state: crate::inbox::item::State::Filed,
+            ..restarting(4, "auth", 25)
+        },
+        crate::inbox::item::Item {
+            state: crate::inbox::item::State::Verifying,
+            ..restarting(5, "jobs", 20)
+        },
+        crate::inbox::item::Item {
+            state: crate::inbox::item::State::Filing,
+            ..restarting(6, "mail", 15)
+        },
+    ];
+    cluster_in_flight[0].grade = critical;
+    cluster_in_flight[0].ruled = sentinel::grade::Graded::new(critical, "why.");
+
+    let mut cluster_done = vec![
+        runner_job(7, crate::inbox::item::State::Stopped, 100),
+        runner_job(8, crate::inbox::item::State::Stopped, 200),
+        runner_job(9, crate::inbox::item::State::Stopped, 300),
+    ];
+    cluster_done[0].grade = critical;
+    cluster_done[0].ruled = sentinel::grade::Graded::new(critical, "why.");
+
+    let mut items = Vec::new();
+    items.extend(cluster_needs_you);
+    items.extend(cluster_in_flight);
+    items.extend(cluster_done);
+    items.extend([
+        finding(20, critical, crate::inbox::item::State::Snoozed),
+        finding(21, critical, crate::inbox::item::State::Closed),
+        finding(22, high, crate::inbox::item::State::Suggested),
+        copy(22, 22, crate::inbox::item::State::NotFixed),
+        finding(23, critical, crate::inbox::item::State::Muted),
+        copy(23, 23, crate::inbox::item::State::Filed),
+        insight(24, critical, crate::inbox::item::State::Suggested),
+        insight(25, critical, crate::inbox::item::State::Dismissed),
+        suggestion(26, critical, crate::inbox::item::State::InProgress),
+        suggestion(27, critical, crate::inbox::item::State::Resolved),
+    ]);
+
+    let full_rows = crate::inbox::view::rows(items.clone());
+    let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(&full_rows));
+    let actual = crate::inbox::view::count_act_now(items);
+    assert_eq!(actual, expected);
+    assert_eq!(actual, 10);
+
+    let mut mixed_items = Vec::new();
+    for (number, state) in crate::inbox::item::State::ALL.into_iter().enumerate() {
+        let grade = sentinel::grade::Grade::ALL[number % 4];
+        let number = u8::try_from(number).unwrap();
+        mixed_items.push(finding(100 + number, grade, state));
+        mixed_items.push(insight(i64::from(100 + number), grade, state));
+        mixed_items.push(suggestion(100 + number, grade, state));
+    }
+    let mixed_rows = crate::inbox::view::rows(mixed_items.clone());
+    assert_eq!(
+        crate::inbox::view::count_act_now(mixed_items),
+        crate::inbox::view::count_problems(crate::inbox::view::act_now(&mixed_rows)),
+    );
+}
+
+#[cfg(test)]
+mod database_tests {
+    async fn seed_shop_and_loop(pool: &database::Pool, client: &tokio_postgres::Client) {
+        let project = database::queries::ci_projects::UpsertProjectInput {
+            slug: "shop".try_into().unwrap(),
+            github_owner: "acme".try_into().unwrap(),
+            github_repo: "shop".try_into().unwrap(),
+            github_repo_id: 42.try_into().unwrap(),
+            installation_id: 7.try_into().unwrap(),
+            create_only: false,
+            default_branch: None,
+            visibility: database::types::ProjectVisibility::Private,
+            mode: None,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            cache_name: None,
+            enabled: true,
+        };
+        let outcome = crate::ci_projects::upsert_project(pool, &project).await.unwrap();
+        assert!(matches!(
+            outcome,
+            database::queries::ci_projects::UpsertProjectOutcome::Upserted(_)
+        ));
+        client
+            .batch_execute(
+                "INSERT INTO loops (public_id, project_id, name, objective, cadence, reads_runs,
+                 reads_job_logs, reads_tests, reads_signals, reads_insights, runs_per_week_max,
+                 tokens_per_week_max, tour_json, created_at, updated_at)
+             SELECT '0198b2f0-0000-7000-8000-000000000001'::uuid, id, 'Reliability',
+                 'Keep it green.', 'weekly', true, true, false, false, true, 5, 1000000, '[]',
+                 now(), now()
+               FROM projects WHERE slug = 'shop';
+             INSERT INTO analyses (public_id, project_id, kind, trigger, loop_id, state, attempts,
+                 input_tokens, output_tokens, requested_at, tour_json)
+             SELECT '0198b2f0-0000-7000-8000-000000000002'::uuid, project_id, 'suggest', 'cadence',
+                 id, 'queued', 0, 0, 0, now(), '[]'
+               FROM loops WHERE name = 'Reliability';",
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_act_now_matches_full_inbox_load_on_database() {
+        let test_database = database::testing::test_database().await;
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        seed_shop_and_loop(&pool, &client).await;
+
+        let restarts_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"restarts","#,
+            r#""value":3.0,"comparison":">","threshold":1.0,"labels":[]}"#,
+        );
+        let critical_restarts_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"restarts","#,
+            r#""value":6.0,"comparison":">","threshold":1.0,"labels":[]}"#,
+        );
+        let err_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
+            r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
+        );
+        let watch_plan = r#"{"checks":[]}"#;
+
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+                 state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at,
+                 mute_reason, evidence_json, first_seen, last_seen, absent_sweeps, updated_at,
+                 snoozed_until, active_since, stopped, came_back_at)
+             VALUES
+             ('0000000000000001', 'container-restarts', 'metric', 'api', 'critical',
+              'api restarted', 'held', NULL, NULL, NULL, NULL, NULL, NULL,
+              '{critical_restarts_json}'::jsonb, now() - interval '2 hours',
+              now() - interval '5 minutes', 0, now(), NULL, now() - interval '20 minutes',
+              false, ARRAY[]::timestamptz[]),
+             ('0000000000000002', 'container-restarts', 'metric', 'web', 'warning',
+              'web restarted', 'held', NULL, NULL, NULL, NULL, NULL, NULL,
+              '{restarts_json}'::jsonb, now() - interval '2 hours',
+              now() - interval '5 minutes', 0, now(), NULL, now() - interval '15 minutes',
+              false, ARRAY[]::timestamptz[]),
+             ('0000000000000003', 'container-restarts', 'metric', 'db', 'warning',
+              'db restarted', 'held', NULL, NULL, NULL, NULL, NULL, NULL,
+              '{restarts_json}'::jsonb, now() - interval '2 hours',
+              now() - interval '5 minutes', 0, now(), NULL, now() - interval '10 minutes',
+              false, ARRAY[]::timestamptz[]),
+             ('0000000000000004', 'errors', 'metric', 'snoozed-svc', 'critical',
+              'snoozed errors', 'held', NULL, NULL, NULL, NULL, NULL, NULL,
+              '{err_json}'::jsonb, now() - interval '2 hours', now() - interval '5 minutes', 0,
+              now(), now() + interval '2 hours', now() - interval '1 hour', false,
+              ARRAY[]::timestamptz[]),
+             ('0000000000000005', 'errors', 'metric', 'comeback-svc', 'critical',
+              'comeback errors', 'closed_completed', 'acme/shop', 105,
+              'https://github.com/acme/shop/issues/105', now() - interval '5 days',
+              now() - interval '4 days', NULL, '{err_json}'::jsonb, now() - interval '5 days',
+              now() - interval '5 minutes', 0, now(), NULL, now() - interval '2 hours', true,
+              ARRAY[now() - interval '2 days', now() - interval '1 day']),
+             ('0000000000000006', 'errors', 'metric', 'done-svc', 'critical',
+              'done errors', 'closed_completed', 'acme/shop', 106,
+              'https://github.com/acme/shop/issues/106', now() - interval '5 days',
+              now() - interval '4 days', NULL, '{err_json}'::jsonb, now() - interval '5 days',
+              now() - interval '1 day', 0, now(), NULL, now() - interval '2 days', false,
+              ARRAY[]::timestamptz[]),
+             ('0000000000000007', 'errors', 'metric', 'watched-svc', 'warning',
+              'watched errors', 'closed_completed', 'acme/shop', 107,
+              'https://github.com/acme/shop/issues/107', now() - interval '3 days',
+              now() - interval '2 days', NULL, '{err_json}'::jsonb, now() - interval '3 days',
+              now() - interval '1 hour', 0, now(), NULL, now() - interval '2 days', false,
+              ARRAY[]::timestamptz[]),
+             ('0000000000000008', 'container-restarts', 'metric', 'muted-svc', 'critical',
+              'muted restarts', 'muted', NULL, NULL, NULL, NULL, NULL, 'known noise',
+              '{critical_restarts_json}'::jsonb, now() - interval '3 days',
+              now() - interval '5 minutes', 0, now(), NULL, now() - interval '2 days', false,
+              ARRAY[]::timestamptz[]);
+
+             UPDATE sentinel_findings
+                SET stopped = true, absent_sweeps = 3,
+                    came_back_at = ARRAY[now() - interval '2 days', now() - interval '1 day']
+              WHERE fingerprint = '0000000000000005';
+
+             INSERT INTO sentinel_outcomes (fingerprint, outcome, happened_at)
+             VALUES ('0000000000000005', 'completed', now() - interval '3 days');
+             INSERT INTO inbox_regrades (finding_fingerprint, ruled, chosen, chosen_at)
+             VALUES ('0000000000000005', 'high', 'critical', now());
+
+             INSERT INTO fix_watches (public_id, finding_fingerprint, plan_json, started_at,
+                 state, next_look_at, round, verdict, verdict_reason, judged_at)
+             VALUES ('0198b2f0-0010-7000-8000-000000000001'::uuid, '0000000000000007',
+                 '{watch_plan}'::jsonb, now() - interval '2 hours', 'judged', now(), 1, 'worse',
+                 'Errors doubled.', now() - interval '10 minutes');
+
+             INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric,
+                 scope_kind, scope_value, title, action, evidence_json, options_json, confidence,
+                 rank_score, baseline_value, baseline_window_start, baseline_window_end,
+                 baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs,
+                 github_issue_number, state, expiry_reason, created_at, updated_at)
+             SELECT '0198b2f0-0020-7000-8000-000000000001'::uuid, id, 'ci', NULL,
+                 'job_duration_p95', 'check', 'clippy', 'Slow clippy', 'Speed up',
+                 '{{}}'::jsonb, '[]'::jsonb, 0.9, 1.0, 10.0, now() - interval '10 days',
+                 now() - interval '1 day', 10, 0.1, 7, 50, NULL, 'open', NULL,
+                 now() - interval '2 hours', now() - interval '1 minute'
+               FROM projects WHERE slug = 'shop';
+             INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric,
+                 scope_kind, scope_value, title, action, evidence_json, options_json, confidence,
+                 rank_score, baseline_value, baseline_window_start, baseline_window_end,
+                 baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs,
+                 github_issue_number, state, expiry_reason, created_at, updated_at)
+             SELECT '0198b2f0-0020-7000-8000-000000000002'::uuid, id, 'ci',
+                 'metrics:slowest-check:test', 'job_duration_p95', 'check', 'test', 'Slow test',
+                 'Speed up', '{{}}'::jsonb, '[]'::jsonb, 0.9, 1.0, 10.0,
+                 now() - interval '10 days', now() - interval '3 days', 10, 0.1, 7, 50, NULL,
+                 'dismissed', 'expired', now() - interval '2 days', now() - interval '1 hour'
+               FROM projects WHERE slug = 'shop';
+             INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric,
+                 scope_kind, scope_value, title, action, evidence_json, options_json, confidence,
+                 rank_score, baseline_value, baseline_window_start, baseline_window_end,
+                 baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs,
+                 github_issue_number, state, expiry_reason, created_at, updated_at)
+             SELECT '0198b2f0-0020-7000-8000-000000000003'::uuid, id, 'metrics',
+                 'metrics:sentinel:0000000000000008', 'job_duration_p95', 'check', 'muted-svc',
+                 'Copied muted finding', 'Fix it', '{{}}'::jsonb, '[]'::jsonb, 0.9, 1.0, 10.0,
+                 now() - interval '10 days', now() - interval '1 day', 10, 0.1, 7, 50, 208,
+                 'open', NULL, now() - interval '2 hours', now() - interval '1 minute'
+               FROM projects WHERE slug = 'shop';
+
+             INSERT INTO inbox_regrades (insight_id, ruled, chosen, chosen_at)
+             SELECT id, 'medium', 'critical', now()
+               FROM insights WHERE public_id = '0198b2f0-0020-7000-8000-000000000001'::uuid;
+             INSERT INTO fix_watches (public_id, insight_id, plan_json, started_at, state,
+                 next_look_at, round, verdict, verdict_reason, judged_at)
+             SELECT '0198b2f0-0010-7000-8000-000000000002'::uuid, id, '{watch_plan}'::jsonb,
+                 now() - interval '2 hours', 'judged', now(), 1, 'worse', 'Regressed.',
+                 now() - interval '10 minutes'
+               FROM insights WHERE public_id = '0198b2f0-0020-7000-8000-000000000002'::uuid;
+
+             BEGIN;
+             INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title, problem,
+                 impact, recommended_position, state, created_at, state_changed_at,
+                 comparison_json)
+             SELECT '0198b2f0-0030-7000-8000-000000000001'::uuid, a.loop_id, a.project_id, a.id,
+                 'Regraded suggestion', 'Slow.', 'low', 0, 'new', now() - interval '2 hours',
+                 now() - interval '1 minute', '[]'::jsonb
+               FROM analyses AS a;
+             INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title, problem,
+                 impact, recommended_position, state, created_at, state_changed_at,
+                 comparison_json)
+             SELECT '0198b2f0-0030-7000-8000-000000000002'::uuid, a.loop_id, a.project_id, a.id,
+                 'Watched finished suggestion', 'Flaky.', 'low', 0, 'new',
+                 now() - interval '3 days', now() - interval '2 days', '[]'::jsonb
+               FROM analyses AS a;
+             INSERT INTO suggestion_options (suggestion_id, position, title, summary, impact,
+                 scope, risk, risk_level, brief)
+             SELECT id, 0, 'Do it', 'So.', 'Much.', 'Small.', 'None.', 'low', 'Do it.'
+               FROM suggestions;
+             COMMIT;
+
+             UPDATE suggestions
+                SET state = 'started', chosen_position = 0, issue_number = 302,
+                    issue_url = 'https://github.com/acme/shop/issues/302',
+                    state_changed_at = now() - interval '2 days'
+              WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;
+             UPDATE suggestions
+                SET state = 'closed', state_changed_at = now() - interval '1 day'
+              WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;
+             UPDATE suggestions
+                SET state = 'reflected', outcome = 'worked',
+                    state_changed_at = now() - interval '1 day'
+              WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;
+
+             INSERT INTO inbox_regrades (suggestion_id, ruled, chosen, chosen_at)
+             SELECT id, 'low', 'critical', now()
+               FROM suggestions WHERE public_id = '0198b2f0-0030-7000-8000-000000000001'::uuid;
+             INSERT INTO fix_watches (public_id, suggestion_id, plan_json, started_at, state,
+                 next_look_at, round, verdict, verdict_reason, judged_at)
+             SELECT '0198b2f0-0010-7000-8000-000000000003'::uuid, id, '{watch_plan}'::jsonb,
+                 now() - interval '2 hours', 'judged', now(), 1, 'worse', 'Worse.',
+                 now() - interval '10 minutes'
+               FROM suggestions WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;"
+            ))
+            .await
+            .unwrap();
+
+        let full = crate::inbox::load(&pool).await.unwrap();
+        let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
+            &crate::inbox::view::rows(full.items),
+        ));
+        let actual = crate::inbox::count_act_now(&pool).await.unwrap();
+        assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
+        assert_eq!(actual.problems, 10);
+    }
+
+    #[tokio::test]
+    async fn count_act_now_skips_finished_scans_projects_and_closing_prs() {
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
+        let test_database = database::testing::test_database().await;
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        seed_shop_and_loop(&pool, &client).await;
+
+        let err_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
+            r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
+        );
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+                 state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at,
+                 evidence_json, first_seen, last_seen, absent_sweeps, updated_at, active_since,
+                 stopped, came_back_at)
+             SELECT lpad(to_hex(n), 16, '0'), 'errors', 'metric', 'svc-' || n,
+                 CASE WHEN n = 1 THEN 'critical'::sentinel_severity
+                      ELSE 'warning'::sentinel_severity END,
+                 'svc-' || n || ' errors',
+                 CASE WHEN n <= 2 THEN 'open'::sentinel_finding_state
+                      ELSE 'closed_completed'::sentinel_finding_state END,
+                 'acme/shop', n, 'https://github.com/acme/shop/issues/' || n,
+                 now() - interval '2 hours', now() - interval '1 hour', '{err_json}'::jsonb,
+                 now() - interval '2 hours', now() - interval '5 minutes', 0, now(),
+                 now() - interval '1 hour', false, ARRAY[]::timestamptz[]
+               FROM generate_series(1, 1052) AS n;
+
+             INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind,
+                 scope_value, title, action, evidence_json, options_json, confidence, rank_score,
+                 baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count,
+                 threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number,
+                 state, created_at, updated_at)
+             SELECT ('0198b2f0-0040-7000-8000-' || lpad(to_hex(n), 12, '0'))::uuid, p.id, 'ci',
+                 'job_duration_p95', 'check', 'clippy-' || n, 'Slow clippy ' || n, 'Speed up',
+                 '{{}}'::jsonb, '[]'::jsonb, 0.8, 1.0, 10.0, now() - interval '10 days',
+                 now() - interval '1 day', 10, 0.1, 7, 50, CASE WHEN n <= 2 THEN n ELSE NULL END,
+                 CASE WHEN n <= 2 THEN 'open'::insight_state ELSE 'dismissed'::insight_state END,
+                 now() - interval '2 hours', now() - interval '1 minute'
+               FROM projects AS p, generate_series(1, 1052) AS n WHERE p.slug = 'shop';
+
+             BEGIN;
+             INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title, problem,
+                 impact, recommended_position, state, dismiss_reason, created_at, state_changed_at,
+                 comparison_json)
+             SELECT ('0198b2f0-0050-7000-8000-' || lpad(to_hex(n), 12, '0'))::uuid, a.loop_id,
+                 a.project_id, a.id, 'Suggestion ' || n, 'Problem ' || n, 'low', 0,
+                 CASE WHEN n <= 2 THEN 'new'::suggestion_state
+                      ELSE 'dismissed'::suggestion_state END,
+                 CASE WHEN n <= 2 THEN NULL ELSE 'Not needed.' END, now() - interval '2 hours',
+                 now() - interval '1 minute', '[]'::jsonb
+               FROM analyses AS a, generate_series(1, 1052) AS n;
+             INSERT INTO suggestion_options (suggestion_id, position, title, summary, impact,
+                 scope, risk, risk_level, brief)
+             SELECT id, 0, 'Do it', 'So.', 'Much.', 'Small.', 'None.', 'low', 'Do it.'
+               FROM suggestions;
+             COMMIT;
+
+             INSERT INTO issue_pull_requests (project_id, issue_number, number, state,
+                 first_seen_at, changed_at)
+             SELECT id, 1, 9001, 'open', now(), now() FROM projects WHERE slug = 'shop';"
+            ))
+            .await
+            .unwrap();
+
+        let count_selects = || -> u64 {
+            meters.force_flush().unwrap();
+            let exported = metrics.get_finished_metrics().unwrap();
+            let last = exported.last().unwrap();
+            last.scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == "db.client.operation.duration")
+                .flat_map(|metric| {
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                        opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                    ) = metric.data()
+                    else {
+                        panic!("db.client.operation.duration is a histogram");
+                    };
+                    histogram.data_points().cloned().collect::<Vec<_>>()
+                })
+                .filter(|point| {
+                    point.attributes().any(|kv| {
+                        kv.key.as_str() == "db.operation.name" && kv.value.as_str() == "SELECT"
+                    })
+                })
+                .map(|point| point.count())
+                .sum()
+        };
+
+        let full_before = count_selects();
+        let full = crate::inbox::load(&pool).await.unwrap();
+        let full_queries = count_selects() - full_before;
+        let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
+            &crate::inbox::view::rows(full.items.clone()),
+        ));
+        assert!(full.items.len() > 3_000, "full load reads finished bulk pages");
+
+        let candidates = crate::inbox::load_act_now(&pool).await.unwrap();
+        assert_eq!(candidates.items.len(), 6, "active-candidate load skips finished bulk pages");
+
+        for skipped_table in ["projects", "issue_pull_requests", "loops"] {
+            let sql = format!("ALTER TABLE {skipped_table} RENAME TO {skipped_table}_gone");
+            client.batch_execute(&sql).await.unwrap();
+        }
+        let act_now_before = count_selects();
+        let actual = crate::inbox::count_act_now(&pool).await.unwrap();
+        let act_now_queries = count_selects() - act_now_before;
+        assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
+        assert_eq!(actual.problems, 1);
+        assert!(
+            act_now_queries < full_queries,
+            "expected fewer SQL queries ({act_now_queries} < {full_queries})",
+        );
+    }
+
+    #[tokio::test]
+    async fn load_act_now_skips_stale_comebacks_and_done_copy_targets() {
+        let test_database = database::testing::test_database().await;
+        let connections = std::num::NonZeroU16::new(4).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        seed_shop_and_loop(&pool, &client).await;
+
+        let err_json = concat!(
+            r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
+            r#""value":9.0,"comparison":">","threshold":5.0,"labels":[]}"#,
+        );
+        let watch_plan = r#"{"checks":[]}"#;
+
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+                 state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at,
+                 mute_reason, evidence_json, first_seen, last_seen, absent_sweeps, updated_at,
+                 snoozed_until, active_since, stopped, came_back_at)
+             VALUES
+             ('0000000000000091', 'errors', 'metric', 'stale-comeback-svc', 'critical',
+              'stale comeback errors', 'closed_completed', 'acme/shop', 191,
+              'https://github.com/acme/shop/issues/191', now() - interval '30 days',
+              now() - interval '25 days', NULL, '{err_json}'::jsonb, now() - interval '30 days',
+              now() - interval '20 days', 0, now(), NULL, now() - interval '20 days', false,
+              ARRAY[]::timestamptz[]),
+             ('0000000000000092', 'errors', 'metric', 'done-copy-muted-svc', 'critical',
+              'muted errors', 'muted', NULL, NULL, NULL, NULL, NULL, 'known noise',
+              '{err_json}'::jsonb, now() - interval '3 days', now() - interval '5 minutes', 0,
+              now(), NULL, now() - interval '2 days', false, ARRAY[]::timestamptz[]);
+
+             UPDATE sentinel_findings
+                SET stopped = true, absent_sweeps = 3,
+                    came_back_at = ARRAY[now() - interval '22 days', now() - interval '20 days']
+              WHERE fingerprint = '0000000000000091';
+
+             INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric,
+                 scope_kind, scope_value, title, action, evidence_json, options_json, confidence,
+                 rank_score, baseline_value, baseline_window_start, baseline_window_end,
+                 baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs,
+                 github_issue_number, state, expiry_reason, created_at, updated_at)
+             SELECT '0198b2f0-0060-7000-8000-000000000001'::uuid, id, 'metrics',
+                 'metrics:sentinel:0000000000000092', 'job_duration_p95', 'check',
+                 'done-copy-muted-svc', 'Fixed copied muted finding', 'Fix it', '{{}}'::jsonb,
+                 '[]'::jsonb, 0.9, 1.0, 10.0, now() - interval '10 days',
+                 now() - interval '1 day', 10, 0.1, 7, 50, 292, 'open', NULL,
+                 now() - interval '2 hours', now() - interval '1 minute'
+               FROM projects WHERE slug = 'shop';
+
+             INSERT INTO fix_watches (public_id, insight_id, plan_json, started_at, state,
+                 next_look_at, round, verdict, verdict_reason, judged_at)
+             SELECT '0198b2f0-0061-7000-8000-000000000001'::uuid, id, '{watch_plan}'::jsonb,
+                 now() - interval '2 hours', 'judged', now(), 1, 'fixed', 'Fixed.',
+                 now() - interval '10 minutes'
+               FROM insights WHERE public_id = '0198b2f0-0060-7000-8000-000000000001'::uuid;"
+            ))
+            .await
+            .unwrap();
+
+        let candidates = crate::inbox::load_act_now(&pool).await.unwrap();
+        let loaded_findings: Vec<_> = candidates
+            .items
+            .iter()
+            .filter(|item| item.id.kind() == crate::inbox::item::Kind::Finding)
+            .collect();
+        assert!(
+            loaded_findings.is_empty(),
+            "stale comeback and Done-copy target findings must not be loaded: {loaded_findings:?}",
+        );
+
+        let full = crate::inbox::load(&pool).await.unwrap();
+        let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
+            &crate::inbox::view::rows(full.items),
+        ));
+        let actual = crate::inbox::count_act_now(&pool).await.unwrap();
+        assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
+        assert_eq!(actual.problems, 0);
     }
 }

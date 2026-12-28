@@ -318,6 +318,10 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, body: &str)
     stream.shutdown().await.unwrap();
 }
 
+pub(super) fn mid_week() -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp(1_797_422_400).unwrap()
+}
+
 pub(super) struct SentinelHarness {
     router: axum::Router,
     pub(super) client:
@@ -334,6 +338,7 @@ pub(super) struct SentinelHarness {
     runtime: std::sync::Arc<garimpo::sentinel::service::SentinelRuntime>,
     test_db: database::testing::TestDatabase,
     pub(super) pool: database::Pool,
+    clock: Option<std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>>,
     tasks: stop::Tasks,
     drain: Option<stop::Drain>,
     closers: Vec<database_runtime::Closer>,
@@ -341,25 +346,52 @@ pub(super) struct SentinelHarness {
 
 impl SentinelHarness {
     pub(super) async fn start(config_toml: &str, initial_alerts: String) -> Self {
+        Self::start_with_clock(config_toml, initial_alerts, None).await
+    }
+
+    pub(super) async fn start_at(
+        config_toml: &str,
+        initial_alerts: String,
+        now: time::OffsetDateTime,
+    ) -> Self {
+        Self::start_with_clock(config_toml, initial_alerts, Some(now)).await
+    }
+
+    async fn start_with_clock(
+        config_toml: &str,
+        initial_alerts: String,
+        start_at: Option<time::OffsetDateTime>,
+    ) -> Self {
         let mocks = MockServers::start(initial_alerts).await;
         let test_db = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
-        let (public_db, close_public) = database_runtime::Database::build(
-            test_db.database_url(),
-            database_runtime::PoolOptions::new(
-                "public",
+        let began = std::time::Instant::now();
+        let clock = start_at.map(|at| std::sync::Arc::new(std::sync::Mutex::new(at)));
+        let build_db = |name: &'static str| {
+            let options = database_runtime::PoolOptions::new(
+                name,
                 std::num::NonZeroU16::new(4).unwrap(),
                 wait,
-            ),
-        );
-        let (outbox_db, close_outbox) = database_runtime::Database::build(
-            test_db.database_url(),
-            database_runtime::PoolOptions::new(
-                "outbox",
-                std::num::NonZeroU16::new(4).unwrap(),
-                wait,
-            ),
-        );
+            );
+            match &clock {
+                Some(clock) => {
+                    let shared = std::sync::Arc::clone(clock);
+                    database_runtime::Database::build_with_clock(
+                        test_db.database_url(),
+                        options,
+                        std::sync::Arc::new(move || {
+                            let base =
+                                *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            base + time::Duration::try_from(began.elapsed()).unwrap()
+                        }),
+                        database::Budgeting::Required,
+                    )
+                },
+                None => database_runtime::Database::build(test_db.database_url(), options),
+            }
+        };
+        let (public_db, close_public) = build_db("public");
+        let (outbox_db, close_outbox) = build_db("outbox");
         let (sessions, close_sessions) = database_runtime::Sessions::new(test_db.database_url());
 
         let config = std::sync::Arc::new(sentinel::config::parse(config_toml).unwrap());
@@ -474,10 +506,21 @@ impl SentinelHarness {
             runtime,
             test_db,
             pool,
+            clock,
             tasks,
             drain: Some(drain),
             closers: vec![close_public, close_outbox, close_sessions],
         }
+    }
+
+    pub(super) fn advance(&self, by: time::Duration) {
+        let clock = self.clock.as_ref().expect("SentinelHarness started without a test clock");
+        let mut guard = clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard += by;
+    }
+
+    pub(super) fn now(&self) -> time::OffsetDateTime {
+        self.pool.now().get()
     }
 
     async fn connect_grafana(
@@ -1654,32 +1697,34 @@ consecutive_failures = 2
 name = "alerts"
 min_active_minutes = 0
 "#;
-    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let mut harness = SentinelHarness::start_at(config, "[]".to_owned(), mid_week()).await;
     let (db, connection) =
         tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
-    db.batch_execute(
+    let now = harness.now().unix_timestamp();
+    let at = format!("to_timestamp({now})");
+    db.batch_execute(&format!(
         "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
             installation_id, default_branch, visibility, trusted_authors_only, trusted_authors,
             allow_forks, default_labels, enabled, created_at, updated_at)
          VALUES (uuidv7(), 'sample', 'acme', 'ops', 1001, 42, 'main', 'private', false,
-            '{}', false, '{}', true, now(), now());
+            '{{}}', false, '{{}}', true, {at}, {at});
          INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, memory_mib,
             default_duration_seconds, enabled, created_at, updated_at)
-         SELECT uuidv7(), id, 'reader', 'fuzz', 1000, 512, 300, true, now(), now() FROM projects;
+         SELECT uuidv7(), id, 'reader', 'fuzz', 1000, 512, 300, true, {at}, {at} FROM projects;
          INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
          consumed_at)
-         VALUES ('any_run', decode(repeat('aa', 32), 'hex'), '{ci}', now(),
-         now() + interval '1 hour', now());
+         VALUES ('any_run', decode(repeat('aa', 32), 'hex'), '{{ci}}', {at},
+         {at} + interval '1 hour', {at});
          INSERT INTO workers (code_rule, name, paired_from_token_id, token_sha256, status, os, arch,
             cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
             cap_docker, labels, max_concurrency, paused, accepting_work,
             created_at, last_heartbeat_at)
          SELECT 'any_run', 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux',
          'x86_64',
-            4, 8192, 16384, true, true, true, false, '{ci}', 1, false, true,
-            now(), now() FROM pairing_tokens;",
-    )
+            4, 8192, 16384, true, true, true, false, '{{ci}}', 1, false, true,
+            {at}, {at} FROM pairing_tokens;"
+    ))
     .await
     .unwrap();
     for (index, state) in ["failed", "crashed", "failed", "failed", "failed"].iter().enumerate() {
@@ -1688,38 +1733,44 @@ min_active_minutes = 0
                 INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha,
                     actor, state, version, created_at, started_at, finished_at, updated_at)
                 SELECT uuidv7(), id, 'schedule', 'refs/heads/main', repeat('a', 40), 'acme',
-                    'failed', 1, now(), now(), now(), now() FROM projects RETURNING id
+                    'failed', 1, to_timestamp($2::bigint), to_timestamp($2::bigint),
+                    to_timestamp($2::bigint), to_timestamp($2::bigint) FROM projects RETURNING id
              )
              INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on,
                 required_arch, required_labels, spec_json, state, attempt, max_attempts,
                 worker_id, lease_id, summary_json, created_at, started_at, finished_at, updated_at)
              SELECT uuidv7(), run.id, targets.id, 'fuzz:reader', 'fuzz', '{}', 'x86_64',
-                '{}', '{}', $1::text::job_state, 1, 1, workers.id, 1, '{}', now(), now(), now(),
-                now() FROM run, targets, workers",
-            &[state],
+                '{}', '{}', $1::text::job_state, 1, 1, workers.id, 1, '{}',
+                to_timestamp($2::bigint), to_timestamp($2::bigint), to_timestamp($2::bigint),
+                to_timestamp($2::bigint) FROM run, targets, workers",
+            &[state, &now],
         )
         .await
         .unwrap();
         if index == 1 || index == 2 {
-            db.batch_execute(
+            db.execute(
                 "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on,
                     required_arch, required_labels, spec_json, state, attempt, max_attempts,
                     worker_id, lease_id, summary_json, created_at, started_at, finished_at,
                     updated_at)
                  SELECT uuidv7(), run_id, target_id, 'retry', kind, depends_on, required_arch,
                     required_labels, spec_json, 'failed', 1, 1, worker_id, 1, '{}',
-                    now(), now(), now(), now() FROM jobs ORDER BY id DESC LIMIT 1",
+                    to_timestamp($1::bigint), to_timestamp($1::bigint), to_timestamp($1::bigint),
+                    to_timestamp($1::bigint) FROM jobs ORDER BY id DESC LIMIT 1",
+                &[&now],
             )
             .await
             .unwrap();
         }
         if index == 2 {
-            db.batch_execute(
+            db.execute(
                 "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, size_bytes,
                     sha256, metadata_json, created_at, acknowledged_at)
                  SELECT uuidv7(), id, 'crash', 'crash-input', 1, decode(repeat('aa', 32), 'hex'),
-                    '{}', now(), now() FROM jobs WHERE name = 'fuzz:reader'
+                    '{}', to_timestamp($1::bigint), to_timestamp($1::bigint)
+                 FROM jobs WHERE name = 'fuzz:reader'
                  ORDER BY id DESC LIMIT 1",
+                &[&now],
             )
             .await
             .unwrap();
@@ -1749,11 +1800,7 @@ min_active_minutes = 0
         assert_eq!(finding.kind, i32::from(crate::proto::SentinelProbeKind::Failures));
         assert!(finding.title.contains("fuzz:reader"));
         harness.mocks.set_alerts("[]".to_owned());
-        db.batch_execute(
-            "UPDATE sentinel_actions SET created_at = created_at - INTERVAL '2 hours'",
-        )
-        .await
-        .unwrap();
+        harness.advance(time::Duration::hours(2));
         let next =
             harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
         assert_eq!(next.findings_observed, 1);
@@ -1778,13 +1825,16 @@ min_active_minutes = 0
         let error = db.execute(update, &[]).await.unwrap_err();
         assert_eq!(error.as_db_error().unwrap().constraint(), Some("sentinel_test_evidence"));
     }
-    db.batch_execute(
+    let later = harness.now().unix_timestamp();
+    db.execute(
         "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch,
             required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
             summary_json, created_at, started_at, finished_at, updated_at)
          SELECT uuidv7(), run_id, 'mutation:lost', 'mutation', '{}', required_arch, '{}', '{}',
-            'succeeded', 1, 1, worker_id, 1, '{}', now(), now(), now(), now()
+            'succeeded', 1, 1, worker_id, 1, '{}', to_timestamp($1::bigint),
+            to_timestamp($1::bigint), to_timestamp($1::bigint), to_timestamp($1::bigint)
          FROM jobs ORDER BY id DESC LIMIT 1",
+        &[&later],
     )
     .await
     .unwrap();

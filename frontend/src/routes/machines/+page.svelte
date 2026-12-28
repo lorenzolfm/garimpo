@@ -540,7 +540,7 @@
 
 {#snippet codeRuleOptions()}
   <option value="named-projects">only projects</option>
-  <option value="person-pushed">person-pushed commits</option>
+  <option value="person-pushed">{formatCodeRule({ kind: "person-pushed", projects: [] })}</option>
   <option value="any-run">any run</option>
 {/snippet}
 
@@ -1288,7 +1288,7 @@
       </SurfaceCard>
     </section>
 
-    <DataTable caption="Machines" columns={machineColumns} density="compact">
+    <DataTable caption="Machines" columns={machineColumns} density="compact" stickyLastColumn>
       {#each data.workers as worker (worker.id)}
         {@const isEditing = activeRow?.kind === "edit" && activeRow.id === worker.id}
         {@const isConfirmingDrain = activeRow?.kind === "drain" && activeRow.id === worker.id}
@@ -2144,6 +2144,7 @@
           caption="Trusted Nix build publishers"
           columns={publisherColumns}
           density="compact"
+          stickyLastColumn
         >
           {#each inventory.machines as machine (machine.id)}
             {@const active = machine.revokedAt === null}

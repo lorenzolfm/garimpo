@@ -239,6 +239,12 @@ impl TestProbe {
 
 impl Config {
     #[must_use]
+    pub fn with_console_url(mut self, url: ConsoleUrl) -> Self {
+        self.policy.console_url = Some(url);
+        self
+    }
+
+    #[must_use]
     pub fn with_changes(&self, changes: &[crate::learn::Change]) -> Self {
         let mut tuned = self.clone();
         for change in changes {
@@ -541,7 +547,7 @@ pub struct Policy {
     pub(crate) default_evidence: EvidencePolicy,
     pub(crate) default_visibility: RepoVisibility,
     pub(crate) grafana_url: Option<GrafanaUrl>,
-    pub(crate) garimpo_url: Option<GarimpoUrl>,
+    pub(crate) console_url: Option<ConsoleUrl>,
     pub(crate) min_severity: crate::finding::Severity,
     pub(crate) limits: crate::budget::Limits,
     pub(crate) max_model_calls_per_day: u32,
@@ -569,8 +575,8 @@ impl Policy {
     }
 
     #[must_use]
-    pub const fn garimpo_url(&self) -> Option<&GarimpoUrl> {
-        self.garimpo_url.as_ref()
+    pub const fn console_url(&self) -> Option<&ConsoleUrl> {
+        self.console_url.as_ref()
     }
 
     #[must_use]
@@ -1495,16 +1501,16 @@ impl GrafanaUrl {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(transparent)]
-pub struct GarimpoUrl(String);
+pub struct ConsoleUrl(String);
 
-impl GarimpoUrl {
+impl ConsoleUrl {
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         parse_service_url(
             value,
-            "a garimpo URL is at most 512 bytes",
-            "a garimpo URL starts with https:// or http://",
-            "a garimpo URL names a host",
-            "a garimpo URL holds no query, fragment, credentials or spaces",
+            "a console URL is at most 512 bytes",
+            "a console URL starts with https:// or http://",
+            "a console URL names a host",
+            "a console URL holds no query, fragment, credentials or spaces",
         )
         .map(Self)
     }
@@ -1517,6 +1523,73 @@ impl GarimpoUrl {
     #[must_use]
     pub fn authority(&self) -> &str {
         url_authority(&self.0)
+    }
+
+    #[must_use]
+    pub fn join(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            format!("{}{path}", self.0)
+        } else {
+            format!("{}/{path}", self.0)
+        }
+    }
+
+    #[must_use]
+    pub fn finding(&self, fingerprint: impl std::fmt::Display) -> String {
+        format!("{}/inbox/finding/{fingerprint}", self.0)
+    }
+
+    #[must_use]
+    pub fn suggestion(&self, id: impl std::fmt::Display) -> String {
+        format!("{}/inbox/suggestion/{id}", self.0)
+    }
+
+    #[must_use]
+    pub fn suggestion_screen(
+        &self,
+        suggestion_id: impl std::fmt::Display,
+        screen_id: impl std::fmt::Display,
+    ) -> String {
+        format!("{}/suggestions/{suggestion_id}/screens/{screen_id}", self.0)
+    }
+
+    #[must_use]
+    pub fn run(&self, run_id: impl std::fmt::Display) -> String {
+        format!("{}/runs/{run_id}", self.0)
+    }
+
+    #[must_use]
+    pub fn insight(&self, project: impl std::fmt::Display, id: impl std::fmt::Display) -> String {
+        format!("{}/projects/{project}/observability/insights/{id}", self.0)
+    }
+
+    #[must_use]
+    pub fn machines(&self) -> String {
+        format!("{}/machines", self.0)
+    }
+
+    #[must_use]
+    pub fn learning(&self) -> String {
+        format!("{}/inbox/checks#learning", self.0)
+    }
+
+    #[must_use]
+    pub fn inbox_probe(&self) -> String {
+        format!("{}/inbox", self.0)
+    }
+}
+
+impl std::fmt::Display for ConsoleUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for ConsoleUrl {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
     }
 }
 
@@ -1692,7 +1765,8 @@ struct RawPolicy {
     default_evidence: Option<EvidencePolicy>,
     default_visibility: Option<RepoVisibility>,
     grafana_url: Option<String>,
-    garimpo_url: Option<String>,
+    #[serde(alias = "garimpo_url")]
+    console_url: Option<String>,
     min_severity: Option<String>,
     max_suggestions_per_hour: Option<u32>,
     max_suggestions_per_day: Option<u32>,
@@ -2032,8 +2106,8 @@ impl Errors {
             Some(url) => self.check(|| "sentinel.grafana_url".to_owned(), GrafanaUrl::parse(url)),
             None => None,
         };
-        let garimpo_url = match raw.garimpo_url.as_deref() {
-            Some(url) => self.check(|| "sentinel.garimpo_url".to_owned(), GarimpoUrl::parse(url)),
+        let console_url = match raw.console_url.as_deref() {
+            Some(url) => self.check(|| "sentinel.console_url".to_owned(), ConsoleUrl::parse(url)),
             None => None,
         };
         let min_severity = self.severity("sentinel.min_severity", raw.min_severity.as_deref());
@@ -2104,7 +2178,7 @@ impl Errors {
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
             default_visibility: raw.default_visibility.unwrap_or(RepoVisibility::Public),
             grafana_url,
-            garimpo_url,
+            console_url,
             min_severity,
             limits,
             max_model_calls_per_day,

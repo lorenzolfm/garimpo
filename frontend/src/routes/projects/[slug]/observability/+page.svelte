@@ -28,6 +28,7 @@
     PROJECT_PROBES_MAX,
     SEVERITY_OPTIONS,
     buildEffectiveLokiSelector,
+    canSubmitObservabilityMutation,
     feedLabel,
     feedsForKind,
     formatProbeThreshold,
@@ -35,14 +36,23 @@
     missingSetupStep,
     parseServiceNamesInput,
     validateProbeDraft,
+    type ObservabilityInPlaceMutation,
     type ProbeFeedView,
     type ProjectProbeKindName,
     type ProjectProbeSeverityName,
     type ProjectProbeView,
   } from "$lib/observability";
+  import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { itemHref, severityLabel } from "$lib/inbox";
-  import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
+  import {
+    PROJECT_OBSERVABILITY_DEPENDENCY,
+    resolveActiveCheck,
+    runRetryInvalidation,
+    syncSelectedCheckQuery,
+    windowOptions,
+    type WindowDays,
+  } from "$lib/performance";
   import { tick, untrack } from "svelte";
   import type { PageData, PageProps } from "./$types";
 
@@ -119,41 +129,42 @@
 
   function selectCheck(checkName: string): void {
     if (readyPerformance === null) return;
-    if (!readyPerformance.checkDurationSeries.some((item) => item.checkName === checkName)) return;
-    if (selectedCheckName === checkName) return;
-    localCheckSelection = checkName;
-    const nextUrl = new URL(page.url.href);
-    nextUrl.searchParams.set("check", checkName);
-    try {
-      replaceState(nextUrl, page.state);
-    } catch (caught) {
-      console.error("Failed to sync selected check to URL:", caught);
-    }
+    syncSelectedCheckQuery({
+      checkName,
+      checkDurationSeries: readyPerformance.checkDurationSeries,
+      selectedCheckName,
+      currentUrl: page.url,
+      pageState: page.state,
+      onSelect: (nextCheck) => {
+        localCheckSelection = nextCheck;
+      },
+      replaceState,
+    });
   }
 
   async function retry(): Promise<void> {
-    if (isPending) return;
-    retrying = true;
-    retryFailure = null;
-    try {
-      await invalidate("garimpo:project-observability");
-    } catch (caught) {
-      console.error("Retry observability load failed:", caught);
-      const message =
-        caught instanceof Error && caught.message.trim().length > 0
-          ? caught.message.trim()
-          : "Retry request failed.";
-      retryFailure = { data, message };
-    } finally {
-      retrying = false;
-    }
+    const attemptData = data;
+    await runRetryInvalidation({
+      isPending,
+      dependency: PROJECT_OBSERVABILITY_DEPENDENCY,
+      invalidate,
+      setRetrying: (value) => {
+        retrying = value;
+      },
+      clearFailure: () => {
+        retryFailure = null;
+      },
+      onFailure: (message) => {
+        if (data === attemptData) {
+          retryFailure = { data: attemptData, message };
+        }
+      },
+    });
   }
 
-  type InPlaceFormMutation = "suggestScope" | "saveScope" | "saveProbe";
-
-  function submitInPlace(action: InPlaceFormMutation): SubmitFunction {
+  function submitInPlace(action: ObservabilityInPlaceMutation): SubmitFunction {
     return ({ cancel }) => {
-      if (pendingMutation !== null) {
+      if (!canSubmitObservabilityMutation(action, pendingMutation, probeValidation.valid)) {
         cancel();
         return;
       }
@@ -455,6 +466,35 @@
     probeWindowSeconds = String(OBSERVABILITY_WINDOW_SECONDS_DEFAULT);
     probeSeverity = "warning";
     probeEnabled = true;
+  }
+
+  async function cancelEditProbe() {
+    if (pendingMutation !== null) {
+      return;
+    }
+    const editedId = editingProbeId;
+    const token = activeMutationToken;
+    const currentSlug = slug;
+    resetProbeForm();
+    if (!editedId) {
+      return;
+    }
+    await tick();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      slug !== currentSlug ||
+      editingProbeId !== "" ||
+      !canManage
+    ) {
+      return;
+    }
+    const trigger = document.getElementById(`edit-probe-trigger-${editedId}`);
+    if (trigger) {
+      trigger.focus();
+      return;
+    }
+    document.getElementById("probe-name")?.focus();
   }
 </script>
 
@@ -775,6 +815,7 @@
           caption={`Configured observability probes for ${data.project.slug}`}
           columns={probeColumns}
           density="compact"
+          stickyLastColumn={canManage}
         >
           {#each probes as probe (probe.publicId)}
             {@const isConfirmingDelete = confirmDeleteProbeId === probe.publicId}
@@ -817,6 +858,7 @@
                 <td class="px-4 py-3 text-right whitespace-nowrap">
                   <div class="inline-flex items-center gap-1.5">
                     <Button
+                      id={`edit-probe-trigger-${probe.publicId}`}
                       type="button"
                       variant="secondary"
                       size="sm"
@@ -914,6 +956,10 @@
                       const submittedSlug = slug;
                       pendingMutation = "deleteProbe";
                       const deletingId = probe.publicId;
+                      const neighbors = captureDeleteFocusNeighbors(
+                        probes.map((item) => item.publicId),
+                        deletingId,
+                      );
                       return async ({ result, update }) => {
                         try {
                           if (token !== activeMutationToken || slug !== submittedSlug) {
@@ -938,6 +984,39 @@
                             }
                           }
                         }
+                        if (
+                          result.type === "redirect" ||
+                          token !== activeMutationToken ||
+                          slug !== submittedSlug
+                        ) {
+                          return;
+                        }
+                        await tick();
+                        if (
+                          typeof document === "undefined" ||
+                          token !== activeMutationToken ||
+                          slug !== submittedSlug ||
+                          pendingMutation !== null ||
+                          confirmDeleteProbeId !== null ||
+                          !canManage
+                        ) {
+                          return;
+                        }
+                        const candidateIds = deleteFocusCandidateIds(
+                          neighbors,
+                          result.type === "success" ? "deleted" : "retained",
+                          probes[0]?.publicId ?? null,
+                        );
+                        for (const candidateId of candidateIds) {
+                          const trigger = document.getElementById(
+                            `delete-probe-trigger-${candidateId}`,
+                          );
+                          if (trigger) {
+                            trigger.focus();
+                            return;
+                          }
+                        }
+                        document.getElementById("probe-name")?.focus();
                       };
                     }}
                   >
@@ -999,7 +1078,7 @@
             variant="secondary"
             size="sm"
             disabled={pendingMutation !== null}
-            onclick={resetProbeForm}
+            onclick={() => void cancelEditProbe()}
           >
             Cancel editing
           </Button>
@@ -1029,6 +1108,7 @@
               required
               placeholder="http-5xx-rate"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeName}
             />
           </FormField>
@@ -1038,6 +1118,7 @@
               id="probe-kind"
               name="kind"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeKind}
               onchange={handleKindChange}
             >
@@ -1052,6 +1133,7 @@
               id="probe-feed"
               name="feedPublicId"
               disabled={!canManage || probeFeeds.length === 0}
+              aria-describedby="probe-validation-summary"
               bind:value={() => probeFeed?.publicId ?? "", (value) => (chosenFeedId = value)}
             >
               {#each probeFeeds as feed (feed.publicId)}
@@ -1071,6 +1153,7 @@
             mono
             required
             disabled={!canManage}
+            aria-describedby="probe-validation-summary"
             bind:value={probeQuery}
             placeholder={probeKind === "logs"
               ? scopeLokiPreview
@@ -1088,6 +1171,7 @@
               id="probe-comparator"
               name="thresholdComparator"
               disabled={!canManage || probeKind === "logs"}
+              aria-describedby="probe-validation-summary"
               bind:value={probeComparator}
             >
               <option value="">None (default)</option>
@@ -1104,6 +1188,7 @@
               mono
               placeholder={probeKind === "logs" ? "N/A for logs" : "0.05"}
               disabled={!canManage || probeKind === "logs"}
+              aria-describedby="probe-validation-summary"
               bind:value={probeThresholdValue}
             />
           </FormField>
@@ -1120,6 +1205,7 @@
               required
               placeholder="3600"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeWindowSeconds}
             />
           </FormField>
@@ -1129,6 +1215,7 @@
               id="probe-severity"
               name="severity"
               disabled={!canManage}
+              aria-describedby="probe-validation-summary"
               bind:value={probeSeverity}
             >
               {#each SEVERITY_OPTIONS as sev (sev)}
@@ -1139,6 +1226,9 @@
         </div>
 
         <div
+          id="probe-validation-summary"
+          role="status"
+          aria-live="polite"
           class="space-y-2 rounded-control border border-border-default bg-canvas px-3.5 py-3
                    text-xs"
         >
@@ -1172,7 +1262,16 @@
           />
 
           {#if canManage}
-            <Button type="submit" variant="primary" size="sm" disabled={pendingMutation !== null}>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!canSubmitObservabilityMutation(
+                "saveProbe",
+                pendingMutation,
+                probeValidation.valid,
+              )}
+            >
               {#if pendingMutation === "saveProbe"}
                 {editingProbeId ? "Updating..." : "Saving..."}
               {:else}

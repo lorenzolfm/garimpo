@@ -1,6 +1,7 @@
 import type { StatusTone } from "$lib/components/ui";
 import type { FixView, PlanView, ProposalView } from "$lib/fix-check";
 import type { InboxKindName, InboxMemberView, InboxStateName } from "$lib/inbox";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import type { ChartPointView } from "$lib/loops";
 
 export const ARCHIVE_REASONS = [
@@ -15,7 +16,6 @@ export const ARCHIVE_REASONS = [
 export type ArchiveReasonName = (typeof ARCHIVE_REASONS)[number]["id"];
 
 export const ARCHIVE_NOTE_MAX_LENGTH = 1_000;
-export const SOLUTIONS_MAX = 3;
 export const STARTED_POLL_MS = 3_000;
 export const STARTED_POLLS_MAX = 40;
 
@@ -435,4 +435,88 @@ export function runbookOpening(item: ItemView): string | null {
 
 export function isInternal(url: string): boolean {
   return url.startsWith("/") && !url.startsWith("//");
+}
+
+const ARCHIVE_REASON_IDS: ReadonlySet<string> = new Set(ARCHIVE_REASONS.map((choice) => choice.id));
+const HEADER_PENDING_ACTIONS: ReadonlySet<string> = new Set(["none", "action", "archive"]);
+
+export interface ArchiveDraft {
+  readonly isOpen: boolean;
+  readonly reason: ArchiveReasonName | null;
+  readonly note: string;
+}
+
+export type ArchiveSubmitResult = "success" | "redirect" | "failure" | "error";
+
+export type HeaderPendingAction = "none" | "action" | "archive";
+
+export interface ArchiveKeydownEvent {
+  readonly key: string;
+  readonly isComposing?: boolean;
+  readonly defaultPrevented?: boolean;
+  readonly altKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+}
+
+export function archiveAfterSubmit(
+  draft: ArchiveDraft,
+  resultType: ArchiveSubmitResult,
+): ArchiveDraft {
+  assertInvariant(draft.isOpen, "archive submission must settle from an open disclosure");
+  assertInvariant(
+    draft.reason === null || ARCHIVE_REASON_IDS.has(draft.reason),
+    `unknown archive reason: ${String(draft.reason)}`,
+  );
+  switch (resultType) {
+    case "success":
+    case "redirect":
+      return { isOpen: false, reason: null, note: "" };
+    case "failure":
+    case "error":
+      return { isOpen: true, reason: draft.reason, note: draft.note };
+    default:
+      return assertNever(resultType, "ArchiveSubmitResult");
+  }
+}
+
+export function shouldDismissArchiveOnKey(
+  event: ArchiveKeydownEvent,
+  isOpen: boolean,
+  pending: HeaderPendingAction,
+): boolean {
+  assertInvariant(typeof event.key === "string", "keydown event key must be a string");
+  assertInvariant(
+    HEADER_PENDING_ACTIONS.has(pending),
+    `unknown header pending action: ${String(pending)}`,
+  );
+  if (!isOpen || pending !== "none") {
+    return false;
+  }
+  if (event.defaultPrevented || event.isComposing) {
+    return false;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return false;
+  }
+  return event.key === "Escape";
+}
+
+export function restoreArchiveTriggerFocus(
+  button: { isConnected: boolean; focus: () => void } | null | undefined,
+): boolean {
+  if (button === null || button === undefined) {
+    return false;
+  }
+  assertInvariant(
+    typeof button.isConnected === "boolean",
+    "archive trigger must expose boolean isConnected",
+  );
+  assertInvariant(typeof button.focus === "function", "archive trigger must expose a focus method");
+  if (!button.isConnected) {
+    return false;
+  }
+  button.focus();
+  return true;
 }

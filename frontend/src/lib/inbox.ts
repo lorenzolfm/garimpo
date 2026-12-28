@@ -126,11 +126,28 @@ export interface InboxGroupView {
   key: string;
   name: string;
   suggested: number;
+  held: number;
   inProgress: number;
   readyForReview: number;
   newByDay: number[];
   rowsTotal: number;
   rows: InboxRowView[];
+}
+
+export interface InboxKindCountsView {
+  findings: number;
+  insights: number;
+  suggestions: number;
+}
+
+export interface InboxSummaryView {
+  actNow: number;
+  counts: Record<InboxTrayName, number>;
+  pendingByKind: InboxKindCountsView;
+  isPartial: boolean;
+  missing: InboxKindName[];
+  isCut: boolean;
+  sentinelPaused: boolean;
 }
 
 export interface SourceCheckView {

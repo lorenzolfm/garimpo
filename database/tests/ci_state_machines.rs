@@ -7454,7 +7454,240 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
         })
         .await
         .unwrap();
-    assert_eq!(conflict, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag);
+    let database::queries::ci_runs::ReportEvalJobsOutcome::DifferentJobs(difference) = conflict
+    else {
+        panic!("expected DifferentJobs, got {conflict:?}");
+    };
+    assert_eq!(difference.to_string(), "`fmtRust` is a step and was a nix_build");
+}
+
+async fn start_evaluation(
+    pool: &database::Pool,
+    worker: database::types::WorkerId,
+) -> Result<Box<database::queries::ci_runs::LeasedJob>, Box<dyn std::error::Error>> {
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let lane = database::queries::ci_runs::LeaseRequestLane::NixEval;
+    let outcome = lease_in_lane(pool, worker, ttl, lane).await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(eval) = outcome else {
+        return Err(format!("expected a lease, got {outcome:?}").into());
+    };
+    start_leased_job(pool, worker, &eval, ttl).await?;
+    Ok(eval)
+}
+
+async fn report_evaluation(
+    pool: &database::Pool,
+    worker: database::types::WorkerId,
+    eval: &database::queries::ci_runs::LeasedJob,
+    jobs: &[database::queries::ci_runs::NewJobSpec],
+) -> Result<database::queries::ci_runs::ReportEvalJobsOutcome, database::Error> {
+    pool.write(async |connection| {
+        database::queries::ci_runs::report_eval_jobs(
+            connection,
+            worker,
+            eval.job.id,
+            eval.lease_id,
+            None,
+            jobs,
+        )
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_evaluation_repeated_on_another_worker_keeps_the_first_jobs_and_their_cache_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (first, _) = pair_named_worker(pool, "first", vec!["nix".to_owned()], 2).await?;
+    let (second, _) = pair_named_worker(pool, "second", vec!["nix".to_owned()], 2).await?;
+    let eval = job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 3)?;
+    let run = create_run_with_jobs(pool, project.id, 1, vec![eval]).await?;
+    setup.advance(std::time::Duration::from_secs(1));
+
+    let jobs = |statuses: [&str; 2], needs| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        Ok(vec![
+            nix_build_spec("lint", Some(statuses[0]), Some(false))?,
+            nix_build_spec("release-eval", Some(statuses[1]), Some(false))?,
+            ci_step("release", needs, 1, serde_json::json!({}))?,
+        ])
+    };
+    let eval = start_evaluation(pool, first.id).await?;
+    let before = jobs(["not_built", "cached"], vec!["lint", "release-eval"])?;
+    let reported = report_evaluation(pool, first.id, &eval, &before).await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs: stored, .. } = reported
+    else {
+        return Err(format!("expected Inserted, got {reported:?}").into());
+    };
+    let lost = database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None };
+    let requeued = finish_step(pool, first.id, &eval, lost).await?;
+    assert!(matches!(requeued, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
+    setup.advance(std::time::Duration::from_secs(1));
+
+    let eval = start_evaluation(pool, second.id).await?;
+    let mut now = jobs(["cached", "local"], vec!["release-eval", "lint"])?;
+    now[0].reuse_key = Some(database::types::Sha256Digest::try_from(vec![7; 32])?);
+    let reported = report_evaluation(pool, second.id, &eval, &now).await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { jobs: kept, .. } =
+        reported
+    else {
+        return Err(format!("expected AlreadyReported, got {reported:?}").into());
+    };
+    assert_eq!(kept, stored);
+    for (job, spec) in kept.iter().zip(&before) {
+        assert_eq!(job.spec_json, spec.spec_json);
+    }
+
+    let succeeded = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    drop(finish_step(pool, second.id, &eval, succeeded.clone()).await?);
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    for _ in &kept {
+        let leased = lease_and_start_job(pool, second.id, ttl).await?;
+        drop(finish_step(pool, second.id, &leased, succeeded.clone()).await?);
+    }
+    let finished = read_run(pool, run.run.id).await?;
+    assert_eq!(finished.jobs.len(), 4);
+    assert_eq!(finished.run.lifecycle.state(), database::types::RunState::Succeeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_evaluation_with_other_jobs_is_refused_with_the_first_difference()
+-> Result<(), Box<dyn std::error::Error>> {
+    type Change = fn(
+        &mut Vec<database::queries::ci_runs::NewJobSpec>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".to_owned()], 2).await?;
+    let eval = job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?;
+    let run = create_run_with_jobs(pool, project.id, 1, vec![eval]).await?;
+    setup.advance(std::time::Duration::from_secs(1));
+
+    let mut deploy = ci_step("deploy", vec!["test"], 1, serde_json::json!({}))?;
+    deploy.required_labels =
+        database::types::ci::Labels::parse(vec!["nix".to_owned(), "big".to_owned()])?;
+    let jobs = vec![
+        nix_build_spec("lint", Some("local"), Some(false))?,
+        nix_build_spec("test", Some("local"), Some(false))?,
+        deploy,
+    ];
+    let eval = start_evaluation(pool, worker.id).await?;
+    let reported = report_evaluation(pool, worker.id, &eval, &jobs).await?;
+    assert!(matches!(reported, database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { .. }));
+    let stored = read_run(pool, run.run.id).await?;
+
+    let cases: [(&str, Change); 11] = [
+        ("`deploy` no longer depends on `test`", |jobs| {
+            jobs[2].depends_on = database::types::ci::JobDependencies::empty();
+            Ok(())
+        }),
+        ("`deploy` now depends on `lint`", |jobs| {
+            let needs = vec!["lint".to_owned(), "test".to_owned()];
+            jobs[2].depends_on = database::types::ci::JobDependencies::parse(needs, &jobs[2].name)?;
+            Ok(())
+        }),
+        ("`lint` needs aarch64 and needed x86_64", |jobs| {
+            jobs[0].required_arch = database::types::WorkerArch::Aarch64;
+            Ok(())
+        }),
+        ("`lint` now requires the label `big`", |jobs| {
+            jobs[0].required_labels = database::types::ci::Labels::parse(vec!["big".to_owned()])?;
+            Ok(())
+        }),
+        ("`deploy` no longer requires the label `big`", |jobs| {
+            jobs[2].required_labels = database::types::ci::Labels::empty();
+            Ok(())
+        }),
+        ("`test` has another `rebuild`", |jobs| {
+            jobs[1] = nix_build_spec("test", Some("cached"), Some(true))?;
+            Ok(())
+        }),
+        ("`deploy` has another `allow_failure`", |jobs| {
+            let spec = serde_json::json!({ "ci_toml_step": "deploy", "allow_failure": true });
+            jobs[2].spec_json = database::types::ci::JobSpecJson::try_new(spec)?;
+            Ok(())
+        }),
+        ("`deploy` has another `max_attempts`", |jobs| {
+            jobs[2].max_attempts = database::types::ci::MaxAttempts::try_new(2)?;
+            Ok(())
+        }),
+        ("`lint` is missing", |jobs| {
+            jobs.remove(0);
+            Ok(())
+        }),
+        ("`docs` is new", |jobs| {
+            jobs.push(nix_build_spec("docs", None, None)?);
+            Ok(())
+        }),
+        ("`docs` is new", |jobs| {
+            *jobs = vec![nix_build_spec("docs", None, None)?];
+            Ok(())
+        }),
+    ];
+    for (expected, change) in cases {
+        let mut changed = jobs.clone();
+        change(&mut changed)?;
+        let reported = report_evaluation(pool, worker.id, &eval, &changed).await?;
+        let database::queries::ci_runs::ReportEvalJobsOutcome::DifferentJobs(difference) = reported
+        else {
+            return Err(format!("{expected}: expected DifferentJobs, got {reported:?}").into());
+        };
+        assert_eq!(difference.to_string(), expected);
+    }
+    assert_eq!(read_run(pool, run.run.id).await?, stored);
+
+    let twice = [jobs[0].clone(), jobs[0].clone()];
+    let reported = report_evaluation(pool, worker.id, &eval, &twice).await?;
+    assert_eq!(reported, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag);
+    let reported = report_evaluation(pool, worker.id, &eval, &jobs).await?;
+    assert!(matches!(
+        reported,
+        database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_evaluation_does_not_miss_jobs_that_it_never_reported()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".to_owned()], 2).await?;
+    let eval = |name| job_spec(name, database::types::JobKind::NixEval, vec![], 1);
+    let smoke = job_spec("smoke", database::types::JobKind::Step, vec!["right"], 1)?;
+
+    for (seed, evaluations) in [(1, vec!["right"]), (2, vec!["left", "right"])] {
+        let mut jobs = evaluations.iter().map(|name| eval(name)).collect::<Result<Vec<_>, _>>()?;
+        jobs.push(smoke.clone());
+        create_run_with_jobs(pool, project.id, seed, jobs).await?;
+        for name in evaluations {
+            setup.advance(std::time::Duration::from_secs(1));
+            let leased = start_evaluation(pool, worker.id).await?;
+            assert_eq!(leased.job.name.as_str(), name);
+            let jobs = [nix_build_spec(&format!("{name}-test"), Some("local"), Some(false))?];
+            let reported = report_evaluation(pool, worker.id, &leased, &jobs).await?;
+            assert!(matches!(
+                reported,
+                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { .. }
+            ));
+            let reported = report_evaluation(pool, worker.id, &leased, &jobs).await?;
+            assert!(matches!(
+                reported,
+                database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { ref jobs, .. }
+                    if jobs.len() == 1
+            ));
+            let succeeded =
+                database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+            drop(finish_step(pool, worker.id, &leased, succeeded).await?);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -14904,7 +15137,8 @@ async fn release(
     run_id: database::types::RunId,
 ) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
     pool.write(async |connection| {
-        database::queries::ci_runs::release_held_run(connection, run_id).await
+        let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+        database::queries::ci_runs::release_held_run(connection, run_id, start).await
     })
     .await
 }

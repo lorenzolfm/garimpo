@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLInputAttributes } from "svelte/elements";
+  import FormControlWrapper from "./FormControlWrapper.svelte";
+  import {
+    resolveTextControlSizeClass,
+    TEXT_CONTROL_BASE_CLASSES,
+    type FormControlSize,
+  } from "./form-control";
 
   type InputValue =
     | { type: "number"; value?: number; defaultValue?: number }
@@ -19,11 +25,12 @@
         defaultValue?: string;
       };
 
-  type Props = Omit<HTMLInputAttributes, "size" | "class" | keyof InputValue> &
+  type Props = Omit<HTMLInputAttributes, "id" | "size" | "class" | keyof InputValue> &
     InputValue & {
+      id?: string;
       label?: string | Snippet;
       element?: HTMLInputElement;
-      size?: "sm" | "md";
+      size?: FormControlSize;
       mono?: boolean;
       class?: string;
       wrapperClass?: string;
@@ -44,18 +51,10 @@
     ...rest
   }: Props = $props();
 
-  const sizeClasses = {
-    sm: "px-2.5 py-1.5 text-xs",
-    md: "px-3.5 py-2.5 text-sm",
-  } as const;
-
-  const labelClasses = {
-    sm: "block text-[11px] font-medium text-fg-secondary",
-    md: "block text-[11px] font-semibold uppercase tracking-wider text-fg-secondary",
-  } as const;
+  const sizeClass = $derived(resolveTextControlSizeClass(size));
 </script>
 
-{#snippet inputControl()}
+<FormControlWrapper {id} {label} {size} {wrapperClass}>
   <input
     bind:this={element}
     {id}
@@ -63,30 +62,6 @@
     {type}
     {defaultValue}
     bind:value
-    class={[
-      "w-full rounded-control border border-border-control bg-canvas text-fg-primary",
-      "placeholder:text-fg-muted transition-colors focus:border-fg-primary",
-      "disabled:cursor-not-allowed disabled:opacity-60",
-      sizeClasses[size],
-      mono && "font-mono",
-      className,
-    ]}
+    class={[TEXT_CONTROL_BASE_CLASSES, sizeClass, mono && "font-mono", className]}
   />
-{/snippet}
-
-{#if label || wrapperClass}
-  <div class={["space-y-1.5", wrapperClass]}>
-    {#if label}
-      <label for={id} class={labelClasses[size]}>
-        {#if typeof label === "string"}
-          {label}
-        {:else}
-          {@render label()}
-        {/if}
-      </label>
-    {/if}
-    {@render inputControl()}
-  </div>
-{:else}
-  {@render inputControl()}
-{/if}
+</FormControlWrapper>
