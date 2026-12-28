@@ -28,6 +28,7 @@
     isDifferentTimeZone,
     jobStateTone,
     missingTargetsNotice,
+    scheduleToggleControl,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
     slotRunProblem,
@@ -41,7 +42,7 @@
   interface Props {
     detail: SlotDetailView;
     projects: readonly ProjectScheduleOption[];
-    workers?: readonly WorkerOption[];
+    workers: readonly WorkerOption[];
     browserTimeZone: string;
     now: Date;
     closeHref: string;
@@ -55,7 +56,7 @@
   let {
     detail,
     projects,
-    workers = [],
+    workers,
     browserTimeZone,
     now,
     closeHref,
@@ -103,6 +104,14 @@
     schedule
       ? checkScheduleItemFitsBatchLane(schedule, workers, projects)
       : ({ ok: true } as const),
+  );
+  const scheduleToggle = $derived(
+    schedule ? scheduleToggleControl(schedule, scheduleBatchLaneCheck) : null,
+  );
+  const showScheduleBatchLaneBanner = $derived(
+    schedule !== null &&
+      !scheduleBatchLaneCheck.ok &&
+      (batchLaneCheck.ok || scheduleBatchLaneCheck.message !== batchLaneCheck.message),
   );
   const showScheduleTz = $derived(
     isDifferentTimeZone(slot.scheduleTimeZone ?? schedule?.timeZone, browserTimeZone),
@@ -267,9 +276,20 @@
   {#if !batchLaneCheck.ok}
     <AlertBanner tone="error">
       {batchLaneCheck.message}
-      {schedule !== null
-        ? "Edit the schedule or pick a larger machine to run this slot."
-        : "Edit the slot to pick a larger machine before starting it."}
+      {schedule === null
+        ? "Edit the slot to pick a larger machine before starting it."
+        : schedule.enabled
+          ? "Edit the schedule to pick a larger machine to run this slot."
+          : "Edit the schedule to pick a larger machine before starting or resuming it."}
+    </AlertBanner>
+  {/if}
+
+  {#if showScheduleBatchLaneBanner && schedule !== null && !scheduleBatchLaneCheck.ok}
+    <AlertBanner tone={schedule.enabled ? "error" : "warning"}>
+      {scheduleBatchLaneCheck.message}
+      {schedule.enabled
+        ? "Edit the schedule to pick a larger machine for upcoming slots."
+        : "Edit the schedule to pick a larger machine before resuming it."}
     </AlertBanner>
   {/if}
 
@@ -399,7 +419,7 @@
       {/if}
     {/if}
 
-    {#if schedule}
+    {#if schedule && scheduleToggle}
       <Button
         variant="secondary"
         size="sm"
@@ -433,16 +453,9 @@
           type="submit"
           variant="secondary"
           size="sm"
-          disabled={pendingAction !== null || (!schedule.enabled && !scheduleBatchLaneCheck.ok)}
-          title={!schedule.enabled && !scheduleBatchLaneCheck.ok
-            ? `${scheduleBatchLaneCheck.message} Edit the schedule to pick a larger machine.`
-            : undefined}
-          aria-label={schedule.enabled
-            ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
-            : !scheduleBatchLaneCheck.ok
-              ? `Resume schedule for ${schedule.projectSlug} ${schedule.kind} unavailable: ` +
-                `${scheduleBatchLaneCheck.message} Edit the schedule to pick a larger machine.`
-              : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+          disabled={pendingAction !== null || scheduleToggle.blocked}
+          title={scheduleToggle.title}
+          aria-label={scheduleToggle.ariaLabel}
           class="min-h-10 bg-surface-elevated"
         >
           {#if pendingAction === "toggle"}
