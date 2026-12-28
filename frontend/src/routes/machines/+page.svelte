@@ -81,6 +81,7 @@
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
+  import { startVisibilityPoll } from "$lib/visibility-poll";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -519,10 +520,10 @@
     if (paused || controlsActive) {
       return;
     }
-    const timer = setInterval(() => {
-      void refresh();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    return startVisibilityPoll({
+      intervalMs: REFRESH_MS,
+      tick: refresh,
+    });
   });
 
   $effect(() => {
