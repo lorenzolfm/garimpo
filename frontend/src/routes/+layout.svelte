@@ -76,6 +76,7 @@
   let moreMenuElement = $state<HTMLDivElement | undefined>(undefined);
   let dialogElement = $state<HTMLDivElement | undefined>(undefined);
   let overlay = $state<ShellOverlay>({ kind: "closed" });
+  let overlayEpoch = 0;
   let destroyed = false;
 
   const isMobileMenuOpen = $derived(isAuthenticated && overlay.kind === "mobile-menu");
@@ -92,16 +93,38 @@
   const quickJumpResultCount = $derived(
     formatQuickJumpResultCount(filteredSections.length, quickJumpQuery),
   );
-  const clampedQuickJumpIndex = $derived(
+  const clampedQuickJumpIndex = $derived<number | null>(
     overlay.kind !== "quick-jump" || filteredSections.length === 0
-      ? -1
+      ? null
       : Math.max(0, Math.min(overlay.selectedIndex, filteredSections.length - 1)),
   );
   const activeQuickJumpOptionId = $derived(
-    clampedQuickJumpIndex >= 0
+    clampedQuickJumpIndex !== null
       ? `quick-jump-option-${filteredSections[clampedQuickJumpIndex].chordKey}`
       : undefined,
   );
+
+  function setOverlay(next: ShellOverlay): number {
+    overlay = next;
+    overlayEpoch += 1;
+    return overlayEpoch;
+  }
+
+  function restoreFocusAfterTick(target: HTMLElement | null | undefined, expectedEpoch: number) {
+    if (!target) {
+      return;
+    }
+    void tick().then(() => {
+      if (
+        !destroyed &&
+        overlayEpoch === expectedEpoch &&
+        overlay.kind === "closed" &&
+        target.isConnected
+      ) {
+        target.focus();
+      }
+    });
+  }
 
   function isSectionActive(section: NavSection): boolean {
     return routeId !== null && section.owns(routeId);
@@ -111,9 +134,9 @@
     if (!isAuthenticated) {
       return;
     }
-    overlay = { kind: "mobile-menu" };
+    const epoch = setOverlay({ kind: "mobile-menu" });
     await tick();
-    if (destroyed || !isMobileMenuOpen) {
+    if (destroyed || overlayEpoch !== epoch || !isMobileMenuOpen) {
       return;
     }
     const firstFocusable = getFocusableElements<HTMLElement>(mobileNavElement)[0];
@@ -124,14 +147,9 @@
     if (overlay.kind !== "mobile-menu") {
       return;
     }
-    overlay = { kind: "closed" };
+    const epoch = setOverlay({ kind: "closed" });
     if (restoreFocus) {
-      const target = menuButton;
-      void tick().then(() => {
-        if (!destroyed && overlay.kind === "closed" && target?.isConnected) {
-          target.focus();
-        }
-      });
+      restoreFocusAfterTick(menuButton, epoch);
     }
   }
 
@@ -154,9 +172,9 @@
     if (!isAuthenticated) {
       return;
     }
-    overlay = { kind: "more-menu" };
+    const epoch = setOverlay({ kind: "more-menu" });
     await tick();
-    if (destroyed || !isMoreMenuOpen) {
+    if (destroyed || overlayEpoch !== epoch || !isMoreMenuOpen) {
       return;
     }
     const items = getMoreMenuItems();
@@ -168,7 +186,7 @@
     if (overlay.kind !== "more-menu") {
       return;
     }
-    overlay = { kind: "closed" };
+    setOverlay({ kind: "closed" });
     if (restoreFocus && moreMenuButton?.isConnected) {
       moreMenuButton.focus();
     }
@@ -258,13 +276,14 @@
       previousFocus = document.activeElement;
     }
 
-    overlay =
+    const epoch = setOverlay(
       kind === "quick-jump"
         ? { kind: "quick-jump", query: "", selectedIndex: 0, previousFocus }
-        : { kind: "shortcut-help", previousFocus };
+        : { kind: "shortcut-help", previousFocus },
+    );
 
     await tick();
-    if (destroyed || !isAuthenticated || overlay.kind !== kind) {
+    if (destroyed || overlayEpoch !== epoch || !isAuthenticated || overlay.kind !== kind) {
       return;
     }
     if (kind === "quick-jump") {
@@ -281,13 +300,9 @@
       return;
     }
     const target = overlay.previousFocus;
-    overlay = { kind: "closed" };
-    if (restoreFocus && target) {
-      void tick().then(() => {
-        if (!destroyed && overlay.kind === "closed" && target.isConnected) {
-          target.focus();
-        }
-      });
+    const epoch = setOverlay({ kind: "closed" });
+    if (restoreFocus) {
+      restoreFocusAfterTick(target, epoch);
     }
   }
 
@@ -300,7 +315,7 @@
   }
 
   function navigateToSection(href: NavSectionHref) {
-    overlay = { kind: "closed" };
+    setOverlay({ kind: "closed" });
     void goto(href).catch((caught) => {
       console.error("Section navigation failed:", caught);
     });
@@ -365,7 +380,7 @@
   });
 
   afterNavigate(() => {
-    overlay = { kind: "closed" };
+    setOverlay({ kind: "closed" });
     shortcutRouter.reset();
   });
 
@@ -378,21 +393,21 @@
 
   $effect(() => {
     if (!isAuthenticated) {
-      overlay = { kind: "closed" };
+      setOverlay({ kind: "closed" });
       shortcutRouter.reset();
       return;
     }
     const mediaQuery = window.matchMedia(DESKTOP_MEDIA_QUERY);
     if (mediaQuery.matches && overlay.kind === "mobile-menu") {
-      overlay = { kind: "closed" };
+      setOverlay({ kind: "closed" });
     } else if (!mediaQuery.matches && overlay.kind === "more-menu") {
-      overlay = { kind: "closed" };
+      setOverlay({ kind: "closed" });
     }
     const handleViewportChange = (event: MediaQueryListEvent) => {
       if (event.matches && overlay.kind === "mobile-menu") {
-        overlay = { kind: "closed" };
+        setOverlay({ kind: "closed" });
       } else if (!event.matches && overlay.kind === "more-menu") {
-        overlay = { kind: "closed" };
+        setOverlay({ kind: "closed" });
       }
     };
     mediaQuery.addEventListener("change", handleViewportChange);
@@ -435,17 +450,13 @@
   });
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (isDialogOpen) {
+    if (isModalOverlayOpen) {
       if (event.key === "Tab") {
-        trapFocusInContainer(event, dialogElement, document.activeElement);
+        const activeContainer = isDialogOpen ? dialogElement : mobileNavElement;
+        trapFocusInContainer(event, activeContainer, document.activeElement);
       } else {
         shortcutRouter.handleKeydown(event);
       }
-      event.stopImmediatePropagation();
-      return;
-    }
-    if (isMobileMenuOpen && event.key === "Tab") {
-      trapFocusInContainer(event, mobileNavElement, document.activeElement);
       event.stopImmediatePropagation();
       return;
     }
@@ -471,7 +482,15 @@
   }
 
   function handleQuickJumpInputKeydown(event: KeyboardEvent) {
-    if (event.isComposing || overlay.kind !== "quick-jump") {
+    if (
+      event.isComposing ||
+      event.defaultPrevented ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.shiftKey ||
+      overlay.kind !== "quick-jump"
+    ) {
       return;
     }
     const nextIndex = resolveQuickJumpOptionIndex(
@@ -485,7 +504,7 @@
       void tick().then(scrollSelectedQuickJumpIntoView);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-    } else if (event.key === "Enter") {
+    } else if (event.key === "Enter" && clampedQuickJumpIndex !== null) {
       const selected = filteredSections[clampedQuickJumpIndex];
       if (selected) {
         event.preventDefault();
@@ -1125,7 +1144,7 @@
           <span>↑↓ Move</span>
           <span>Home/End Jump</span>
           <span>Enter Open</span>
-          <span>Tab Close</span>
+          <span>Esc Close</span>
         </div>
       </div>
     </div>

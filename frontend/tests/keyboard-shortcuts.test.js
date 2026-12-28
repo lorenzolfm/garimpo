@@ -598,13 +598,28 @@ describe("keyboard shortcut router", () => {
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(8, 9, "ArrowDown"), 0);
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 9, "ArrowUp"), 8);
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(4, 9, "ArrowUp"), 3);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(null, 9, "ArrowDown"), 0);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(null, 9, "ArrowUp"), 8);
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(5, 9, "Home"), 0);
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 9, "End"), 8);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(null, 0, "Home"), null);
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 0, "Home"), null);
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 0, "End"), null);
     assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 9, "Enter"), null);
     assert.throws(
       () => shortcuts.resolveQuickJumpOptionIndex(0, -1, "Home"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => shortcuts.resolveQuickJumpOptionIndex(-1, 9, "ArrowDown"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => shortcuts.resolveQuickJumpOptionIndex(Number.NaN, 9, "ArrowDown"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => shortcuts.resolveQuickJumpOptionIndex(1.5, 9, "ArrowDown"),
       /Invariant violation/,
     );
   });
@@ -615,9 +630,10 @@ describe("keyboard shortcut router", () => {
     assert.equal(shortcuts.formatQuickJumpResultCount(3, "run"), "3 matching");
     assert.equal(shortcuts.formatQuickJumpResultCount(0, "zzz"), "0 matching");
     assert.throws(() => shortcuts.formatQuickJumpResultCount(-1, ""), /Invariant violation/);
+    assert.throws(() => shortcuts.formatQuickJumpResultCount(1.5, ""), /Invariant violation/);
   });
 
-  it("locks and restores document scrolling idempotently", () => {
+  it("locks and restores document scrolling idempotently and across nested locks", () => {
     const doc = {
       documentElement: { style: { overflow: "auto" } },
       body: { style: { overflow: "" } },
@@ -634,6 +650,35 @@ describe("keyboard shortcut router", () => {
     // Second release does not clobber subsequent styles.
     doc.documentElement.style.overflow = "clip";
     release();
+    assert.equal(doc.documentElement.style.overflow, "clip");
+
+    // Overlapping locks preserve the original overflow until the final release.
+    const releaseOuter = shortcuts.lockDocumentScroll(doc);
+    const releaseInner = shortcuts.lockDocumentScroll(doc);
+    assert.equal(doc.documentElement.style.overflow, "hidden");
+    assert.equal(doc.body.style.overflow, "hidden");
+
+    releaseOuter();
+    assert.equal(doc.documentElement.style.overflow, "hidden");
+    assert.equal(doc.body.style.overflow, "hidden");
+
+    releaseOuter();
+    assert.equal(doc.documentElement.style.overflow, "hidden");
+
+    releaseInner();
+    assert.equal(doc.documentElement.style.overflow, "clip");
+    assert.equal(doc.body.style.overflow, "");
+
+    // Bounded lock depth rejects runaway nested locks.
+    /** @type {Array<() => void>} */
+    const releases = [];
+    for (let i = 0; i < shortcuts.SCROLL_LOCK_DEPTH_MAX; i += 1) {
+      releases.push(shortcuts.lockDocumentScroll(doc));
+    }
+    assert.throws(() => shortcuts.lockDocumentScroll(doc), /Invariant violation/);
+    for (const unlock of releases) {
+      unlock();
+    }
     assert.equal(doc.documentElement.style.overflow, "clip");
 
     // Handles null/partial documents safely.
