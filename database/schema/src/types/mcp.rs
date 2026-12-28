@@ -1,5 +1,4 @@
 use sha2::Digest as _;
-use std::io::Write as _;
 
 pub const MCP_TOKEN_NAME_SIZE_MAX: usize = 64;
 pub const MCP_TOKEN_TEXT_BYTES_MAX: usize = 256;
@@ -32,37 +31,17 @@ impl std::fmt::Display for McpTokenValueError {
 
 impl std::error::Error for McpTokenValueError {}
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::McpTokenScope)]
-pub enum McpTokenScope {
-    Read,
-    Write,
-    Analyst,
+crate::types::diesel_macros::sql_enum! {
+    pub McpTokenScope as crate::schema::sql_types::McpTokenScope,
+    error: McpTokenValueError,
+    message: "scope must be 'read', 'write' or 'analyst'" {
+        Read => "read",
+        Write => "write",
+        Analyst => "analyst",
+    }
 }
 
 impl McpTokenScope {
-    pub const ALL: &[Self] = &[Self::Read, Self::Write, Self::Analyst];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Analyst => "analyst",
-        }
-    }
-
     #[must_use]
     pub const fn writes(self) -> bool {
         match self {
@@ -72,193 +51,24 @@ impl McpTokenScope {
     }
 }
 
-impl std::fmt::Display for McpTokenScope {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
+crate::types::diesel_macros::sql_enum! {
+    pub McpScheduleTool as crate::schema::sql_types::McpScheduleTool,
+    error: McpTokenValueError,
+    message: "schedule tool must be 'create_schedule', 'book_slot', or 'cancel_slot'" {
+        CreateSchedule => "create_schedule",
+        BookSlot => "book_slot",
+        CancelSlot => "cancel_slot",
     }
 }
 
-impl std::str::FromStr for McpTokenScope {
-    type Err = McpTokenValueError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "read" => Ok(Self::Read),
-            "write" => Ok(Self::Write),
-            "analyst" => Ok(Self::Analyst),
-            _ => Err(McpTokenValueError("scope must be 'read', 'write' or 'analyst'")),
-        }
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::McpTokenScope, diesel::pg::Pg>
-    for McpTokenScope
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.as_str().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::McpTokenScope, diesel::pg::Pg>
-    for McpTokenScope
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text = std::str::from_utf8(bytes.as_bytes())?;
-        text.parse::<Self>().map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::McpScheduleTool)]
-pub enum McpScheduleTool {
-    CreateSchedule,
-    BookSlot,
-    CancelSlot,
-}
-
-impl McpScheduleTool {
-    pub const ALL: &[Self] = &[Self::CreateSchedule, Self::BookSlot, Self::CancelSlot];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CreateSchedule => "create_schedule",
-            Self::BookSlot => "book_slot",
-            Self::CancelSlot => "cancel_slot",
-        }
-    }
-}
-
-impl std::fmt::Display for McpScheduleTool {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for McpScheduleTool {
-    type Err = McpTokenValueError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "create_schedule" => Ok(Self::CreateSchedule),
-            "book_slot" => Ok(Self::BookSlot),
-            "cancel_slot" => Ok(Self::CancelSlot),
-            _ => Err(McpTokenValueError(
-                "schedule tool must be 'create_schedule', 'book_slot', or 'cancel_slot'",
-            )),
-        }
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::McpScheduleTool, diesel::pg::Pg>
-    for McpScheduleTool
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.as_str().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::McpScheduleTool, diesel::pg::Pg>
-    for McpScheduleTool
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text = std::str::from_utf8(bytes.as_bytes())?;
-        text.parse::<Self>().map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::McpObservabilityTool)]
-pub enum McpObservabilityTool {
-    SetProjectObservability,
-    UpsertProjectProbe,
-    DeleteProjectProbe,
-}
-
-impl McpObservabilityTool {
-    pub const ALL: &[Self] =
-        &[Self::SetProjectObservability, Self::UpsertProjectProbe, Self::DeleteProjectProbe];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SetProjectObservability => "set_project_observability",
-            Self::UpsertProjectProbe => "upsert_project_probe",
-            Self::DeleteProjectProbe => "delete_project_probe",
-        }
-    }
-}
-
-impl std::fmt::Display for McpObservabilityTool {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for McpObservabilityTool {
-    type Err = McpTokenValueError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "set_project_observability" => Ok(Self::SetProjectObservability),
-            "upsert_project_probe" => Ok(Self::UpsertProjectProbe),
-            "delete_project_probe" => Ok(Self::DeleteProjectProbe),
-            _ => Err(McpTokenValueError(
-                "observability tool must be 'set_project_observability', \
-                 'upsert_project_probe', or 'delete_project_probe'",
-            )),
-        }
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::McpObservabilityTool, diesel::pg::Pg>
-    for McpObservabilityTool
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(self.as_str().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::McpObservabilityTool, diesel::pg::Pg>
-    for McpObservabilityTool
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text = std::str::from_utf8(bytes.as_bytes())?;
-        text.parse::<Self>().map_err(Into::into)
+crate::types::diesel_macros::sql_enum! {
+    pub McpObservabilityTool as crate::schema::sql_types::McpObservabilityTool,
+    error: McpTokenValueError,
+    message: "observability tool must be 'set_project_observability', \
+              'upsert_project_probe', or 'delete_project_probe'" {
+        SetProjectObservability => "set_project_observability",
+        UpsertProjectProbe => "upsert_project_probe",
+        DeleteProjectProbe => "delete_project_probe",
     }
 }
 
@@ -280,19 +90,7 @@ const fn is_mcp_token_name(text: &str) -> bool {
     !word_starts
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::McpTokenName)]
-pub struct McpTokenName(String);
+crate::types::diesel_macros::text_newtype!(McpTokenName as crate::schema::sql_types::McpTokenName);
 
 const INVALID_MCP_TOKEN_NAME: McpTokenValueError = McpTokenValueError(
     "name must be lowercase alphanumeric words joined by '.', '_' or '-', at most 64 bytes",
@@ -308,25 +106,9 @@ impl McpTokenName {
         }
         Ok(Self(text.into_owned()))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
 }
 
-impl std::ops::Deref for McpTokenName {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+crate::types::diesel_macros::impl_text_deref!(McpTokenName);
 
 impl std::fmt::Display for McpTokenName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -350,31 +132,12 @@ impl TryFrom<String> for McpTokenName {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::McpTokenName, diesel::pg::Pg>
-    for McpTokenName
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::McpTokenName, diesel::pg::Pg>
-    for McpTokenName
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::parse(text).map_err(|error| format!("an mcp_token_name that {error}").into())
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    McpTokenName as crate::schema::sql_types::McpTokenName,
+    parse: parse,
+    article: "an",
+    domain: "mcp_token_name"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpTokenTtl(std::time::Duration);
@@ -565,6 +328,13 @@ mod tests {
         }
         for bad in ["", "trigger_run", "BookSlot"] {
             assert!(bad.parse::<crate::types::mcp::McpScheduleTool>().is_err(), "{bad:?}");
+        }
+
+        for tool in crate::types::mcp::McpObservabilityTool::ALL {
+            assert_eq!(tool.as_str().parse::<crate::types::mcp::McpObservabilityTool>(), Ok(*tool));
+        }
+        for bad in ["", "book_slot", "UpsertProjectProbe"] {
+            assert!(bad.parse::<crate::types::mcp::McpObservabilityTool>().is_err(), "{bad:?}");
         }
 
         assert_eq!(

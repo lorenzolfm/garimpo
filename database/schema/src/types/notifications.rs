@@ -95,28 +95,7 @@ impl std::fmt::Display for DeliveryHttpStatus {
     }
 }
 
-impl diesel::serialize::ToSql<diesel::sql_types::SmallInt, diesel::pg::Pg> for DeliveryHttpStatus {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        <i16 as diesel::serialize::ToSql<diesel::sql_types::SmallInt, diesel::pg::Pg>>::to_sql(
-            &self.0, out,
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<diesel::sql_types::SmallInt, diesel::pg::Pg>
-    for DeliveryHttpStatus
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw = <i16 as diesel::deserialize::FromSql<
-            diesel::sql_types::SmallInt,
-            diesel::pg::Pg,
-        >>::from_sql(bytes)?;
-        Self::try_from(raw).map_err(Into::into)
-    }
-}
+crate::types::diesel_macros::impl_int_sql!(DeliveryHttpStatus as diesel::sql_types::SmallInt, i16);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationTextError {
@@ -158,54 +137,19 @@ fn validate_trimmed_line(raw: &str, max_chars: usize) -> Result<String, Notifica
     Ok(trimmed.to_owned())
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = diesel::sql_types::Text)]
-pub struct NotificationChannelName(String);
+crate::types::diesel_macros::text_newtype!(NotificationChannelName as diesel::sql_types::Text);
 
 impl NotificationChannelName {
     pub fn parse(raw: &str) -> Result<Self, NotificationTextError> {
         Ok(Self(validate_trimmed_line(raw, CHANNEL_NAME_LEN_MAX)?))
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
-impl diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg> for NotificationChannelName {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        <str as diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg>>::to_sql(
-            self.as_str(),
-            out,
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg>
-    for NotificationChannelName
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw = <String as diesel::deserialize::FromSql<
-            diesel::sql_types::Text,
-            diesel::pg::Pg,
-        >>::from_sql(bytes)?;
-        Self::parse(&raw).map_err(|error| format!("notification channel name: {error}").into())
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    NotificationChannelName as diesel::sql_types::Text,
+    parse: parse_str,
+    prefix: "notification channel name"
+);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -224,27 +168,11 @@ impl TargetPreview {
     }
 }
 
-impl diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg> for TargetPreview {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        <str as diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg>>::to_sql(
-            self.as_str(),
-            out,
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg> for TargetPreview {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw = <String as diesel::deserialize::FromSql<
-            diesel::sql_types::Text,
-            diesel::pg::Pg,
-        >>::from_sql(bytes)?;
-        Self::parse(&raw).map_err(|error| format!("notification target preview: {error}").into())
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    TargetPreview as diesel::sql_types::Text,
+    parse: parse_str,
+    prefix: "notification target preview"
+);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
@@ -279,24 +207,8 @@ impl TelegramChatId {
     }
 }
 
-impl diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg> for TelegramChatId {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        <str as diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg>>::to_sql(
-            self.as_str(),
-            out,
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg> for TelegramChatId {
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw = <String as diesel::deserialize::FromSql<
-            diesel::sql_types::Text,
-            diesel::pg::Pg,
-        >>::from_sql(bytes)?;
-        Self::parse(&raw).map_err(|error| format!("telegram chat id: {error}").into())
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    TelegramChatId as diesel::sql_types::Text,
+    parse: parse_str,
+    prefix: "telegram chat id"
+);

@@ -27,35 +27,14 @@ const _: () = assert!(MUTATION_SHARD_COUNT_DEFAULT <= MUTATION_SHARD_COUNT_MAX);
 const _: () = assert!(MUTATION_SHARD_INDEX_MIN == 0);
 const _: () = assert!(MUTATION_SHARD_INDEX_MAX == 30);
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::BatchKind)]
-pub enum BatchKind {
-    Fuzz,
-    Mutation,
+crate::types::diesel_macros::sql_enum! {
+    pub BatchKind as "batch_kind" over BatchKind {
+        Fuzz => "fuzz",
+        Mutation => "mutation",
+    }
 }
 
 impl BatchKind {
-    pub const ALL: &[Self] = &[Self::Fuzz, Self::Mutation];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Fuzz => "fuzz",
-            Self::Mutation => "mutation",
-        }
-    }
-
     #[must_use]
     pub const fn into_job_kind(self) -> crate::types::JobKind {
         match self {
@@ -65,79 +44,17 @@ impl BatchKind {
     }
 }
 
-impl std::fmt::Display for BatchKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
+crate::types::diesel_macros::sql_enum! {
+    pub SlotStatus as "slot_status" over SlotStatus {
+        Scheduled => "scheduled",
+        Active => "active",
+        Completed => "completed",
+        Cancelled => "cancelled",
+        Missed => "missed",
     }
-}
-
-impl std::str::FromStr for BatchKind {
-    type Err = crate::types::UnknownEnumValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "fuzz" => Ok(Self::Fuzz),
-            "mutation" => Ok(Self::Mutation),
-            _ => Err(crate::types::enums::unknown_enum_value("batch_kind", text)),
-        }
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::BatchKind, diesel::pg::Pg> for BatchKind {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        std::io::Write::write_all(out, self.as_str().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::BatchKind, diesel::pg::Pg>
-    for BatchKind
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text = std::str::from_utf8(bytes.as_bytes())?;
-        text.parse::<Self>().map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::SlotStatus)]
-pub enum SlotStatus {
-    Scheduled,
-    Active,
-    Completed,
-    Cancelled,
-    Missed,
 }
 
 impl SlotStatus {
-    pub const ALL: &[Self] =
-        &[Self::Scheduled, Self::Active, Self::Completed, Self::Cancelled, Self::Missed];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Scheduled => "scheduled",
-            Self::Active => "active",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::Missed => "missed",
-        }
-    }
-
     #[must_use]
     pub const fn holds_reservation(self) -> bool {
         matches!(self, Self::Scheduled | Self::Active | Self::Completed)
@@ -146,46 +63,6 @@ impl SlotStatus {
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Cancelled | Self::Missed)
-    }
-}
-
-impl std::fmt::Display for SlotStatus {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for SlotStatus {
-    type Err = crate::types::UnknownEnumValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "scheduled" => Ok(Self::Scheduled),
-            "active" => Ok(Self::Active),
-            "completed" => Ok(Self::Completed),
-            "cancelled" => Ok(Self::Cancelled),
-            "missed" => Ok(Self::Missed),
-            _ => Err(crate::types::enums::unknown_enum_value("slot_status", text)),
-        }
-    }
-}
-
-impl diesel::serialize::ToSql<crate::schema::sql_types::SlotStatus, diesel::pg::Pg> for SlotStatus {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        std::io::Write::write_all(out, self.as_str().as_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::SlotStatus, diesel::pg::Pg>
-    for SlotStatus
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text = std::str::from_utf8(bytes.as_bytes())?;
-        text.parse::<Self>().map_err(Into::into)
     }
 }
 
@@ -200,39 +77,10 @@ impl std::fmt::Display for ScheduleValueError {
 
 impl std::error::Error for ScheduleValueError {}
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::CapacityUnitId)]
-pub struct CapacityUnitId(String);
-
-impl CapacityUnitId {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl std::ops::Deref for CapacityUnitId {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+crate::types::diesel_macros::text_newtype!(
+    CapacityUnitId as crate::schema::sql_types::CapacityUnitId
+);
+crate::types::diesel_macros::impl_text_deref!(CapacityUnitId);
 
 impl TryFrom<String> for CapacityUnitId {
     type Error = ScheduleValueError;
@@ -271,65 +119,13 @@ impl std::fmt::Display for CapacityUnitId {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CapacityUnitId, diesel::pg::Pg>
-    for CapacityUnitId
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    CapacityUnitId as crate::schema::sql_types::CapacityUnitId,
+    parse: try_from
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::CapacityUnitId, diesel::pg::Pg>
-    for CapacityUnitId
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(text).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::IanaTimeZone)]
-pub struct IanaTimeZone(String);
-
-impl IanaTimeZone {
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl std::ops::Deref for IanaTimeZone {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+crate::types::diesel_macros::text_newtype!(IanaTimeZone as crate::schema::sql_types::IanaTimeZone);
+crate::types::diesel_macros::impl_text_deref!(IanaTimeZone);
 
 impl TryFrom<String> for IanaTimeZone {
     type Error = ScheduleValueError;
@@ -366,46 +162,14 @@ impl std::fmt::Display for IanaTimeZone {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::IanaTimeZone, diesel::pg::Pg>
-    for IanaTimeZone
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-            self.0.as_str(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_text_sql!(
+    IanaTimeZone as crate::schema::sql_types::IanaTimeZone,
+    parse: try_from
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::IanaTimeZone, diesel::pg::Pg>
-    for IanaTimeZone
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let text: String =
-            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(text).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::DaysOfWeekMask)]
-pub struct DaysOfWeekMask(i16);
+crate::types::diesel_macros::int_newtype!(
+    DaysOfWeekMask(i16) as crate::schema::sql_types::DaysOfWeekMask
+);
 
 impl DaysOfWeekMask {
     pub const MONDAY: i16 = 1 << 0;
@@ -422,11 +186,6 @@ impl DaysOfWeekMask {
             return Err(ScheduleValueError("days_of_week must select at least one day"));
         }
         Ok(Self(mask))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i16 {
-        self.0
     }
 
     #[must_use]
@@ -452,46 +211,14 @@ impl TryFrom<i16> for DaysOfWeekMask {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::DaysOfWeekMask, diesel::pg::Pg>
-    for DaysOfWeekMask
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_int_sql!(
+    DaysOfWeekMask as crate::schema::sql_types::DaysOfWeekMask,
+    i16
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::DaysOfWeekMask, diesel::pg::Pg>
-    for DaysOfWeekMask
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: i16 =
-            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(raw).map_err(Into::into)
-    }
+crate::types::diesel_macros::int_newtype! {
+    MinuteOfDay(i16) as crate::schema::sql_types::MinuteOfDay
 }
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::MinuteOfDay)]
-pub struct MinuteOfDay(i16);
 
 impl MinuteOfDay {
     pub const fn new(minutes: i16) -> Result<Self, ScheduleValueError> {
@@ -514,11 +241,6 @@ impl MinuteOfDay {
     }
 
     #[must_use]
-    pub const fn get(self) -> i16 {
-        self.0
-    }
-
-    #[must_use]
     pub fn hour(self) -> u32 {
         u32::try_from(self.0 / 60).unwrap_or_else(|_| unreachable!("0..=23 fits in u32"))
     }
@@ -537,46 +259,14 @@ impl TryFrom<i16> for MinuteOfDay {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::MinuteOfDay, diesel::pg::Pg>
-    for MinuteOfDay
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_int_sql!(
+    MinuteOfDay as crate::schema::sql_types::MinuteOfDay,
+    i16
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::MinuteOfDay, diesel::pg::Pg>
-    for MinuteOfDay
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: i16 =
-            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(raw).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::ScheduleDurationSeconds)]
-pub struct ScheduleDurationSeconds(i32);
+crate::types::diesel_macros::int_newtype!(
+    ScheduleDurationSeconds(i32) as crate::schema::sql_types::ScheduleDurationSeconds
+);
 
 impl ScheduleDurationSeconds {
     pub const fn new(seconds: i32) -> Result<Self, ScheduleValueError> {
@@ -587,11 +277,6 @@ impl ScheduleDurationSeconds {
             return Err(ScheduleValueError("duration_seconds exceeds 24 hours maximum"));
         }
         Ok(Self(seconds))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i32 {
-        self.0
     }
 
     #[must_use]
@@ -608,46 +293,14 @@ impl TryFrom<i32> for ScheduleDurationSeconds {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::ScheduleDurationSeconds, diesel::pg::Pg>
-    for ScheduleDurationSeconds
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Integer, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_int_sql!(
+    ScheduleDurationSeconds as crate::schema::sql_types::ScheduleDurationSeconds,
+    i32
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::ScheduleDurationSeconds, diesel::pg::Pg>
-    for ScheduleDurationSeconds
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: i32 =
-            diesel::deserialize::FromSql::<diesel::sql_types::Integer, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(raw).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::MutationShardCount)]
-pub struct MutationShardCount(i16);
+crate::types::diesel_macros::int_newtype!(
+    MutationShardCount(i16) as crate::schema::sql_types::MutationShardCount
+);
 
 impl MutationShardCount {
     pub const DEFAULT: Self = Self(MUTATION_SHARD_COUNT_DEFAULT);
@@ -657,11 +310,6 @@ impl MutationShardCount {
             return Err(ScheduleValueError("shard_count must be within 1..=31"));
         }
         Ok(Self(count))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i16 {
-        self.0
     }
 }
 
@@ -673,46 +321,14 @@ impl TryFrom<i16> for MutationShardCount {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::MutationShardCount, diesel::pg::Pg>
-    for MutationShardCount
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::impl_int_sql!(
+    MutationShardCount as crate::schema::sql_types::MutationShardCount,
+    i16
+);
 
-impl diesel::deserialize::FromSql<crate::schema::sql_types::MutationShardCount, diesel::pg::Pg>
-    for MutationShardCount
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: i16 =
-            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(raw).map_err(Into::into)
-    }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::MutationShardIndex)]
-pub struct MutationShardIndex(i16);
+crate::types::diesel_macros::int_newtype!(
+    MutationShardIndex(i16) as crate::schema::sql_types::MutationShardIndex
+);
 
 impl MutationShardIndex {
     pub const ZERO: Self = Self(0);
@@ -722,11 +338,6 @@ impl MutationShardIndex {
             return Err(ScheduleValueError("shard_index must be within 0..=30"));
         }
         Ok(Self(index))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i16 {
-        self.0
     }
 
     #[must_use]
@@ -751,31 +362,10 @@ impl TryFrom<i16> for MutationShardIndex {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::MutationShardIndex, diesel::pg::Pg>
-    for MutationShardIndex
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
-            &self.0,
-            &mut out.reborrow(),
-        )
-    }
-}
-
-impl diesel::deserialize::FromSql<crate::schema::sql_types::MutationShardIndex, diesel::pg::Pg>
-    for MutationShardIndex
-{
-    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let raw: i16 =
-            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
-        Self::try_from(raw).map_err(Into::into)
-    }
-}
+crate::types::diesel_macros::impl_int_sql!(
+    MutationShardIndex as crate::schema::sql_types::MutationShardIndex,
+    i16
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MutationShard {
