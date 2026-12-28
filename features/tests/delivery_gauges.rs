@@ -108,6 +108,7 @@ async fn insert_samples(
     worker: i64,
     name: &str,
     count: i32,
+    step_ms: i64,
 ) -> Result<(), tokio_postgres::Error> {
     if count == 0 {
         return Ok(());
@@ -119,16 +120,16 @@ async fn insert_samples(
                is_default_branch, from_cache, wall_time_ms, recorded_at
              ) SELECT
                $1, n::smallint, $2, $4::text::job_name, 'x86_64', 'step', $3,
-               'succeeded'::job_state, FALSE, FALSE, (n * 10000)::bigint,
+               'succeeded'::job_state, FALSE, FALSE, n::bigint * $6,
                now() - make_interval(mins => 60 - n)
              FROM generate_series(1, $5) AS n",
-            &[&job, &project, &worker, &name, &count],
+            &[&job, &project, &worker, &name, &count, &step_ms],
         )
         .await?;
     Ok(())
 }
 
-fn check_names(readings: &[features::delivery::Reading], metric: &str) -> Vec<String> {
+fn check_readings(readings: &[features::delivery::Reading], metric: &str) -> Vec<(String, f64)> {
     readings
         .iter()
         .filter(|reading| reading.metric == metric)
@@ -137,9 +138,13 @@ fn check_names(readings: &[features::delivery::Reading], metric: &str) -> Vec<St
                 .labels
                 .iter()
                 .find(|(key, _)| *key == features::metrics::ATTR_CHECK_NAME)
-                .map(|(_, value)| value.clone())
+                .map(|(_, value)| (value.clone(), reading.value))
         })
         .collect()
+}
+
+fn check_names(readings: &[features::delivery::Reading], metric: &str) -> Vec<String> {
+    check_readings(readings, metric).into_iter().map(|(name, _)| name).collect()
 }
 
 #[tokio::test]
@@ -205,22 +210,31 @@ async fn long_running_job_durations_use_constant_select_queries() -> TestResult 
 
     insert_job(&client, running, worker, "check-0", "running", 50).await?;
     let done_0 = insert_job(&client, earlier, worker, "check-0", "succeeded", 600).await?;
-    insert_samples(&client, done_0, project, worker, "check-0", 5).await?;
+    insert_samples(&client, done_0, project, worker, "check-0", 5, 10_000).await?;
 
     let before_one = count_selects();
     let one_readings = pool.read(async |conn| features::delivery::read(conn).await).await?;
     let selects_with_one = count_selects() - before_one;
     assert_eq!(selects_with_one, selects_with_zero + 1);
     assert_eq!(check_names(&one_readings, features::delivery::JOB_RUNNING_DURATION), ["check-0"]);
-    assert_eq!(check_names(&one_readings, features::delivery::JOB_RUNNING_P95), ["check-0"]);
+    assert_eq!(
+        check_readings(&one_readings, features::delivery::JOB_RUNNING_P95),
+        [("check-0".to_owned(), 48.0)]
+    );
 
-    for (index, (name, samples)) in
-        [("check-1", 5), ("check-2", 5), ("check-3", 4), ("check-4", 0)].into_iter().enumerate()
+    for (index, (name, samples, step_ms)) in [
+        ("check-1", 5, 20_000_i64),
+        ("check-2", 5, 30_000_i64),
+        ("check-3", 4, 40_000_i64),
+        ("check-4", 0, 50_000_i64),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let ago = 45 - i32::try_from(index)?;
         insert_job(&client, running, worker, name, "running", ago).await?;
         let done = insert_job(&client, earlier, worker, name, "succeeded", 600).await?;
-        insert_samples(&client, done, project, worker, name, samples).await?;
+        insert_samples(&client, done, project, worker, name, samples, step_ms).await?;
     }
 
     let before_five = count_selects();
@@ -232,8 +246,8 @@ async fn long_running_job_durations_use_constant_select_queries() -> TestResult 
         ["check-0", "check-1", "check-2", "check-3", "check-4"]
     );
     assert_eq!(
-        check_names(&five_readings, features::delivery::JOB_RUNNING_P95),
-        ["check-0", "check-1", "check-2"]
+        check_readings(&five_readings, features::delivery::JOB_RUNNING_P95),
+        [("check-0".to_owned(), 48.0), ("check-1".to_owned(), 96.0), ("check-2".to_owned(), 144.0),]
     );
     Ok(())
 }

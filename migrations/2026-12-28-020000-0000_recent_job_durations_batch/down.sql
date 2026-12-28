@@ -3,5 +3,7 @@ DROP FUNCTION recent_job_durations_batch(
   job_name[],
   worker_arch[],
   TIMESTAMPTZ,
-  INTEGER
+  positive_integer
 );
+
+DROP TYPE recent_job_duration;

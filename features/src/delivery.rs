@@ -189,21 +189,29 @@ async fn read_long_running_jobs(
     let started_before = now - LONG_RUNNING_AFTER;
     let jobs =
         database::queries::delivery::list_long_running_jobs(connection, started_before).await?;
+    assert!(
+        jobs.len() <= usize::from(database::queries::delivery::LONG_RUNNING_JOBS_MAX.get()),
+        "list_long_running_jobs exceeded LONG_RUNNING_JOBS_MAX: {}",
+        jobs.len()
+    );
     let mut seen = std::collections::BTreeSet::new();
     let unique_jobs: Vec<database::queries::delivery::LongRunningJob> =
         jobs.into_iter().filter(|job| seen.insert((job.project_id, job.name.clone()))).collect();
+    assert_eq!(unique_jobs.len(), seen.len());
     let durations_by_key =
         database::queries::delivery::list_recent_durations(connection, &unique_jobs).await?;
-    let mut readings = Vec::new();
+    assert_eq!(durations_by_key.len(), unique_jobs.len());
+    let mut readings = Vec::with_capacity(unique_jobs.len() * 2);
     for job in unique_jobs {
         let labels = vec![
             (crate::metrics::ATTR_PROJECT_SLUG, (*job.project_slug).to_owned()),
             (crate::metrics::ATTR_CHECK_NAME, (*job.name).to_owned()),
         ];
         let key = job.duration_key();
-        let durations: Vec<f64> = durations_by_key.get(&key).map_or_default(|samples| {
-            samples.iter().map(std::time::Duration::as_secs_f64).collect()
+        let samples = durations_by_key.get(&key).unwrap_or_else(|| {
+            unreachable!("list_recent_durations must return every requested key")
         });
+        let durations: Vec<f64> = samples.iter().map(std::time::Duration::as_secs_f64).collect();
         if durations.len() >= P95_SAMPLES_MIN
             && let Some(p95) = crate::performance::percentile(&durations, P95)
         {
@@ -215,6 +223,7 @@ async fn read_long_running_jobs(
             value: seconds_between(job.started_at, now),
         });
     }
+    assert!(readings.len() <= seen.len() * 2);
     Ok(readings)
 }
 

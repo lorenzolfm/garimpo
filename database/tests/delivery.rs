@@ -170,34 +170,52 @@ async fn worker(client: &tokio_postgres::Client, name: &str) -> Result<i64, toki
 async fn a_long_job_comes_with_the_durations_of_its_own_uncached_successes() -> TestResult {
     let ci = Ci::new().await?;
     let garimpo = ci.project("garimpo").await?;
+    let elo = ci.project("elo").await?;
     let running = ci.run(garimpo, ("push", "main", "running"), 130).await?;
+    let elo_running = ci.run(elo, ("push", "main", "running"), 100).await?;
     let step = |state| ("step", "{}", state);
     ci.job(running, "runnerEntrypoint", step("running"), (130, 0)).await?;
     ci.job(running, "busyCheck", step("running"), (120, 0)).await?;
     ci.job(running, "noHistory", step("running"), (110, 0)).await?;
+    ci.job(elo_running, "runnerEntrypoint", step("running"), (100, 0)).await?;
     ci.job(running, "clippy", step("running"), (3, 0)).await?;
     ci.job(running, "fuzz", ("fuzz", "{}", "running"), (120, 0)).await?;
     let earlier = ci.run(garimpo, ("push", "main", "succeeded"), 600).await?;
+    let elo_earlier = ci.run(elo, ("push", "main", "succeeded"), 600).await?;
     let done = ci.job(earlier, "runnerEntrypoint", step("succeeded"), (600, 2)).await?;
     let busy_done = ci.job(earlier, "busyCheck", step("succeeded"), (600, 2)).await?;
+    let elo_done = ci.job(elo_earlier, "runnerEntrypoint", step("succeeded"), (600, 2)).await?;
     ci.client
         .execute(
             "INSERT INTO job_attempt_resources (
                job_id, attempt, project_id, job_name, required_arch, job_kind, worker_id, outcome,
                is_default_branch, from_cache, wall_time_ms, recorded_at
              ) SELECT
-               $1, listed.attempt, $2, listed.name, 'x86_64', 'step', $3, listed.outcome::job_state,
-               FALSE, listed.cached, listed.millis, now() - make_interval(days => listed.days_ago)
-                 - INTERVAL '1 hour'
+               $1, listed.attempt, $2, listed.name, listed.arch::worker_arch, 'step', $3,
+               listed.outcome::job_state, FALSE, listed.cached, listed.millis,
+               now() - make_interval(days => listed.days_ago) - INTERVAL '1 hour'
              FROM (VALUES
-               (1, 'runnerEntrypoint', 'succeeded', FALSE, 120000::bigint, 0),
-               (2, 'runnerEntrypoint', 'succeeded', TRUE, 1000::bigint, 0),
-               (3, 'runnerEntrypoint', 'failed', FALSE, 9000::bigint, 0),
-               (4, 'clippy', 'succeeded', FALSE, 7000::bigint, 0),
-               (5, 'runnerEntrypoint', 'succeeded', FALSE, NULL::bigint, 0),
-               (6, 'runnerEntrypoint', 'succeeded', FALSE, 50000::bigint, 31)
-             ) AS listed (attempt, name, outcome, cached, millis, days_ago)",
+               (1, 'runnerEntrypoint', 'x86_64', 'succeeded', FALSE, 120000::bigint, 0),
+               (2, 'runnerEntrypoint', 'x86_64', 'succeeded', TRUE, 1000::bigint, 0),
+               (3, 'runnerEntrypoint', 'x86_64', 'failed', FALSE, 9000::bigint, 0),
+               (4, 'clippy', 'x86_64', 'succeeded', FALSE, 7000::bigint, 0),
+               (5, 'runnerEntrypoint', 'x86_64', 'succeeded', FALSE, NULL::bigint, 0),
+               (6, 'runnerEntrypoint', 'x86_64', 'succeeded', FALSE, 50000::bigint, 31),
+               (7, 'runnerEntrypoint', 'aarch64', 'succeeded', FALSE, 444000::bigint, 0)
+             ) AS listed (attempt, name, arch, outcome, cached, millis, days_ago)",
             &[&done, &garimpo, &ci.worker],
+        )
+        .await?;
+    ci.client
+        .execute(
+            "INSERT INTO job_attempt_resources (
+               job_id, attempt, project_id, job_name, required_arch, job_kind, worker_id, outcome,
+               is_default_branch, from_cache, wall_time_ms, recorded_at
+             ) VALUES (
+               $1, 1, $2, 'runnerEntrypoint', 'x86_64', 'step', $3, 'succeeded'::job_state,
+               FALSE, FALSE, 333000::bigint, now() - INTERVAL '1 hour'
+             )",
+            &[&elo_done, &elo, &ci.worker],
         )
         .await?;
     ci.client
@@ -213,7 +231,7 @@ async fn a_long_job_comes_with_the_durations_of_its_own_uncached_successes() -> 
         )
         .await?;
 
-    let (empty, jobs, durations) = ci
+    let (empty, jobs, durations, deduplicated) = ci
         .read(async |connection| {
             let empty = database::queries::delivery::list_recent_durations(connection, &[]).await?;
             let before = connection.now().get() - time::Duration::minutes(10);
@@ -221,12 +239,25 @@ async fn a_long_job_comes_with_the_durations_of_its_own_uncached_successes() -> 
                 database::queries::delivery::list_long_running_jobs(connection, before).await?;
             let durations =
                 database::queries::delivery::list_recent_durations(connection, &jobs).await?;
-            Ok((empty, jobs, durations))
+            let duplicate_input = [jobs[0].clone(), jobs[0].clone()];
+            let deduplicated =
+                database::queries::delivery::list_recent_durations(connection, &duplicate_input)
+                    .await?;
+            Ok((empty, jobs, durations, deduplicated))
         })
         .await?;
     assert!(empty.is_empty());
-    let names: Vec<&str> = jobs.iter().map(|job| job.name.as_str()).collect();
-    assert_eq!(names, ["runnerEntrypoint", "busyCheck", "noHistory"]);
+    let names: Vec<(&str, &str)> =
+        jobs.iter().map(|job| (job.project_slug.as_str(), job.name.as_str())).collect();
+    assert_eq!(
+        names,
+        [
+            ("garimpo", "runnerEntrypoint"),
+            ("garimpo", "busyCheck"),
+            ("garimpo", "noHistory"),
+            ("elo", "runnerEntrypoint"),
+        ]
+    );
     assert_eq!(
         durations.get(&jobs[0].duration_key()),
         Some(&vec![std::time::Duration::from_mins(2)])
@@ -236,6 +267,102 @@ async fn a_long_job_comes_with_the_durations_of_its_own_uncached_successes() -> 
     assert_eq!(busy.first(), Some(&std::time::Duration::from_secs(105)));
     assert_eq!(busy.last(), Some(&std::time::Duration::from_secs(6)));
     assert_eq!(durations.get(&jobs[2].duration_key()), Some(&Vec::new()));
+    assert_eq!(
+        durations.get(&jobs[3].duration_key()),
+        Some(&vec![std::time::Duration::from_secs(333)])
+    );
+    assert_eq!(deduplicated.len(), 1);
+    assert_eq!(
+        deduplicated.get(&jobs[0].duration_key()),
+        Some(&vec![std::time::Duration::from_mins(2)])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn recent_job_durations_batch_rejects_invalid_sql_arguments() -> TestResult {
+    let ci = Ci::new().await?;
+    let empty_rows = ci
+        .client
+        .query(
+            "SELECT * FROM recent_job_durations_batch(
+               ARRAY[]::bigint[], ARRAY[]::job_name[], ARRAY[]::worker_arch[], now(), 10
+             )",
+            &[],
+        )
+        .await?;
+    assert!(empty_rows.is_empty());
+
+    let cases = [
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               NULL, ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[], now(), 10)",
+            tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[1]::bigint[], ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[],\
+               NULL, 10)",
+            tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[1]::bigint[], ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[],\
+               now(), NULL)",
+            tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[1]::bigint[], ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[],\
+               now(), 0)",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[1]::bigint[], ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[],\
+               '-infinity'::timestamptz, 10)",
+            tokio_postgres::error::SqlState::INVALID_PARAMETER_VALUE,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[1, 2]::bigint[], ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[],\
+               now(), 10)",
+            tokio_postgres::error::SqlState::ARRAY_SUBSCRIPT_ERROR,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[[1]]::bigint[], ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[],\
+               now(), 10)",
+            tokio_postgres::error::SqlState::ARRAY_SUBSCRIPT_ERROR,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[NULL::bigint], ARRAY['a']::job_name[], ARRAY['x86_64']::worker_arch[],\
+               now(), 10)",
+            tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[1]::bigint[], ARRAY[NULL::job_name], ARRAY['x86_64']::worker_arch[],\
+               now(), 10)",
+            tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED,
+        ),
+        (
+            "SELECT * FROM recent_job_durations_batch(\
+               ARRAY[1]::bigint[], ARRAY['a']::job_name[], ARRAY[NULL::worker_arch],\
+               now(), 10)",
+            tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED,
+        ),
+    ];
+
+    for (sql, expected) in cases {
+        let error = ci
+            .client
+            .query(sql, &[])
+            .await
+            .expect_err("recent_job_durations_batch must reject invalid arguments");
+        assert_eq!(error.code(), Some(&expected), "unexpected SQLSTATE for: {sql}");
+    }
     Ok(())
 }
 

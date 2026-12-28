@@ -16,6 +16,11 @@ pub const SCHEDULED_SLOTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(
 pub const SCHEDULED_SLOT_DAYS: i64 = 28;
 
 const SLOT_JOB_ENDS_MAX: u16 = 49_152;
+const RECENT_DURATION_ROWS_MAX: u16 =
+    match LONG_RUNNING_JOBS_MAX.get().checked_mul(DURATION_SAMPLES_MAX.get()) {
+        Some(rows_max) => rows_max,
+        None => panic!("RECENT_DURATION_ROWS_MAX overflows u16"),
+    };
 
 const BRANCH_REF_PREFIX: &str = "refs/heads/";
 
@@ -23,6 +28,7 @@ const _: () = assert!(DURATION_SAMPLE_DAYS > 0);
 const _: () = assert!(DEPLOY_DAYS > 0);
 const _: () = assert!(NETWORK_FAILURE_HOURS > 0);
 const _: () = assert!(SCHEDULED_SLOT_DAYS > 0);
+const _: () = assert!(RECENT_DURATION_ROWS_MAX > 0);
 #[expect(
     clippy::as_conversions,
     reason = "widening u16 in const assert against slice len where From is not const"
@@ -30,6 +36,11 @@ const _: () = assert!(SCHEDULED_SLOT_DAYS > 0);
 const _: () = assert!(
     SLOT_JOB_ENDS_MAX as usize
         == SCHEDULED_SLOTS_MAX.get() as usize * crate::types::JobState::ALL.len()
+);
+#[expect(clippy::as_conversions, reason = "widening u16 in const assert where From is not const")]
+const _: () = assert!(
+    RECENT_DURATION_ROWS_MAX as usize
+        == LONG_RUNNING_JOBS_MAX.get() as usize * DURATION_SAMPLES_MAX.get() as usize
 );
 
 #[derive(
@@ -86,6 +97,11 @@ pub async fn list_recent_durations(
     connection: &mut crate::ReadConnection<'_>,
     jobs: &[LongRunningJob],
 ) -> Result<RecentDurations, crate::Error> {
+    assert!(
+        jobs.len() <= usize::from(LONG_RUNNING_JOBS_MAX.get()),
+        "list_recent_durations exceeded LONG_RUNNING_JOBS_MAX: {}",
+        jobs.len()
+    );
     if jobs.is_empty() {
         return Ok(RecentDurations::new());
     }
@@ -95,48 +111,55 @@ pub async fn list_recent_durations(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    assert!(
-        unique.len() <= usize::from(LONG_RUNNING_JOBS_MAX.get()),
-        "list_recent_durations exceeded LONG_RUNNING_JOBS_MAX: {}",
-        unique.len()
-    );
-    let project_ids: Vec<crate::types::ProjectId> = unique.iter().map(|(id, _, _)| *id).collect();
-    let job_names: Vec<&crate::types::JobName> = unique.iter().map(|(_, name, _)| name).collect();
-    let required_arches: Vec<crate::types::WorkerArch> =
-        unique.iter().map(|(_, _, arch)| *arch).collect();
+    assert_ne!(unique.len(), 0);
+    assert!(unique.len() <= jobs.len());
+    let mut project_ids = Vec::with_capacity(unique.len());
+    let mut job_names = Vec::with_capacity(unique.len());
+    let mut required_arches = Vec::with_capacity(unique.len());
+    for (project_id, job_name, required_arch) in &unique {
+        project_ids.push(*project_id);
+        job_names.push(job_name);
+        required_arches.push(*required_arch);
+    }
+    assert_eq!(project_ids.len(), unique.len());
+    assert_eq!(job_names.len(), unique.len());
+    assert_eq!(required_arches.len(), unique.len());
     let since = connection.now().get() - time::Duration::days(DURATION_SAMPLE_DAYS);
-    let raw: Vec<i64> = diesel::select(database_schema::sql_functions::recent_job_durations_batch(
-        &project_ids,
-        &job_names,
-        &required_arches,
-        since,
-        i32::from(DURATION_SAMPLES_MAX.get()),
-    ))
-    .load_one(connection)
-    .await?;
-    let (pairs, remainder) = raw.as_chunks::<2>();
-    assert!(
-        remainder.is_empty(),
-        "recent_job_durations_batch must return (ord, wall_time_ms) pairs"
-    );
+    let sample_limit =
+        crate::types::PositiveInteger::try_from(i32::from(DURATION_SAMPLES_MAX.get()))
+            .unwrap_or_else(|_| unreachable!("DURATION_SAMPLES_MAX is positive"));
+    let rows: Vec<database_schema::sql_functions::RecentJobDurationRow> =
+        diesel::select(database_schema::sql_functions::recent_job_durations_batch(
+            &project_ids,
+            &job_names,
+            &required_arches,
+            since,
+            sample_limit,
+        ))
+        .load_at_most(connection, RECENT_DURATION_ROWS_MAX)
+        .await?;
+    let samples_max_per_key = usize::from(DURATION_SAMPLES_MAX.get());
+    assert!(rows.len() <= unique.len() * samples_max_per_key);
     let mut by_index: Vec<Vec<std::time::Duration>> = vec![Vec::new(); unique.len()];
-    for &[ord, millis] in pairs {
-        let index = ord
+    for row in rows {
+        let key_ordinal = *row.key_ordinal;
+        let key_index = key_ordinal
             .checked_sub(1)
             .and_then(|value| usize::try_from(value).ok())
-            .filter(|&i| i < unique.len())
-            .unwrap_or_else(|| unreachable!("ord out of bounds: {ord}"));
-        let millis = u64::try_from(millis)
-            .ok()
-            .filter(|&ms| ms > 0)
-            .unwrap_or_else(|| unreachable!("PositiveBigint > 0: {millis}"));
-        by_index[index].push(std::time::Duration::from_millis(millis));
+            .filter(|&index| index < unique.len())
+            .unwrap_or_else(|| unreachable!("key_ordinal out of bounds: {key_ordinal}"));
+        let wall_time_ms = u64::try_from(*row.wall_time_ms)
+            .unwrap_or_else(|_| unreachable!("PositiveBigint > 0: {}", *row.wall_time_ms));
+        assert!(wall_time_ms > 0);
+        by_index[key_index].push(std::time::Duration::from_millis(wall_time_ms));
         assert!(
-            by_index[index].len() <= usize::from(DURATION_SAMPLES_MAX.get()),
+            by_index[key_index].len() <= samples_max_per_key,
             "recent_job_durations_batch exceeded DURATION_SAMPLES_MAX"
         );
     }
-    Ok(unique.into_iter().zip(by_index).collect())
+    let durations: RecentDurations = unique.into_iter().zip(by_index).collect();
+    assert_eq!(durations.len(), project_ids.len());
+    Ok(durations)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

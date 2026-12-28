@@ -36,4 +36,5 @@ shapes_of_one_value!(
     crate::schema::sql_types::WorkerArch,
     crate::schema::sql_types::WorkerStatus,
     crate::sql_functions::PullRequestAuthorCountSql,
+    crate::sql_functions::RecentJobDurationSql,
 );
