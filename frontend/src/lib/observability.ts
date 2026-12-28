@@ -1,5 +1,6 @@
 import { FEED_TYPE_LABELS, type DataSourceView, type FeedTypeName } from "$lib/data-sources";
 import { severityLabel } from "$lib/inbox";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { isTrimmedUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
@@ -320,6 +321,29 @@ export function formatWindowSeconds(seconds: number): string {
   return `${seconds}s`;
 }
 
+export type ObservabilityInPlaceMutation = "suggestScope" | "saveScope" | "saveProbe";
+
+export function canSubmitObservabilityMutation(
+  action: ObservabilityInPlaceMutation,
+  pendingMutation: string | null,
+  probeValid: boolean,
+): boolean {
+  assertInvariant(typeof probeValid === "boolean", "probeValid must be a boolean");
+  if (pendingMutation !== null) {
+    assertInvariant(pendingMutation.trim().length > 0, "pendingMutation must be non-empty");
+    return false;
+  }
+  switch (action) {
+    case "suggestScope":
+    case "saveScope":
+      return true;
+    case "saveProbe":
+      return probeValid;
+    default:
+      return assertNever(action, "ObservabilityInPlaceMutation");
+  }
+}
+
 export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResult {
   const errors: string[] = [];
   const name = draft.name.trim();
@@ -343,7 +367,7 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
       .join(" or ");
     errors.push(`${kind} probes require a ${allowed} feed.`);
   }
-  const query = draft.query.trim();
+  const query = normalizeProbeQueryInput(draft.query);
   if (!isValidProbeQuery(query)) {
     errors.push("Query must be 1..=4096 bytes with no invalid control characters.");
   }

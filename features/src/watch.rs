@@ -705,6 +705,50 @@ mod tests {
         assert_eq!(value, -1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
+        let idle = std::time::Duration::from_secs(10);
+        let before_idle = idle.checked_sub(std::time::Duration::from_millis(1)).unwrap();
+        let mut builder = crate::watch::Builder::bounded(STREAMS, idle);
+        let hub = builder.hub::<Counted>();
+        let _watches = builder.build();
+        let open_in_memory = |key| {
+            let permit = std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+            let subscription = hub.subscribe(key, permit);
+            let first =
+                crate::watch::Versioned { version: crate::watch::Version::new(1), value: 0 };
+            let crate::watch::Opened::Watching { first, watcher } =
+                hub.open_subscription(subscription, first)
+            else {
+                panic!("first value starts a watch")
+            };
+            assert_eq!(first, 0);
+            watcher
+        };
+
+        let mut watcher = open_in_memory(1);
+        for value in 1..=3 {
+            let mut waiting = std::pin::pin!(watcher.next());
+            tokio::select! {
+                biased;
+                ended = &mut waiting => panic!("ended before idle limit: {ended:?}"),
+                () = tokio::time::sleep(before_idle) => {},
+            }
+            let version = crate::watch::Version::new(u64::try_from(value + 1).unwrap());
+            let offered = crate::watch::Versioned { version, value };
+            crate::watch::offer(hub.0.lock().sender(&1).unwrap(), Some(offered));
+            assert_eq!(waiting.await, Ok(value));
+        }
+        let last = tokio::time::Instant::now();
+        assert_eq!(watcher.next().await, Err(crate::watch::End::Idle));
+        assert_eq!(last.elapsed(), idle);
+
+        let opened = tokio::time::Instant::now();
+        let mut silent = open_in_memory(2);
+        assert_eq!(silent.next().await, Err(crate::watch::End::Idle));
+        assert_eq!(opened.elapsed(), idle);
+    }
+
     #[tokio::test]
     async fn a_key_is_marked_once_in_order_and_its_mark_goes_with_it() {
         let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);

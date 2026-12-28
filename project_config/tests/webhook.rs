@@ -1955,6 +1955,7 @@ fn run_comment_json() -> serde_json::Value {
         "issue": { "number": 37, "state": "open", "pull_request": { "url": "x" } },
         "comment": {
             "body": " /garimpo run\r\n",
+            "created_at": "1970-01-01T00:00:00Z",
             "author_association": "COLLABORATOR",
             "user": { "login": "lorenzolfm", "type": "User" },
         },
@@ -1970,6 +1971,7 @@ fn parse_comment(payload: &serde_json::Value) -> Option<project_config::RunComme
 #[test]
 fn parses_a_run_comment_only_from_a_person_with_write_access_on_an_open_pull_request() {
     let expected = project_config::RunComment {
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
         repository_id: std::num::NonZeroU64::new(77).unwrap(),
         repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
         number: std::num::NonZeroU64::new(37).unwrap(),
@@ -1985,6 +1987,8 @@ fn parses_a_run_comment_only_from_a_person_with_write_access_on_an_open_pull_req
         ("/issue/state", serde_json::json!("closed")),
         ("/issue/pull_request", serde_json::Value::Null),
         ("/issue/number", serde_json::json!(0)),
+        ("/comment/created_at", serde_json::Value::Null),
+        ("/comment/created_at", serde_json::json!("invalid")),
         ("/comment/body", serde_json::json!("/garimpo run now")),
         ("/comment/body", serde_json::json!("> /garimpo run")),
         ("/comment/author_association", serde_json::json!("CONTRIBUTOR")),

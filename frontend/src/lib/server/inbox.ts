@@ -13,7 +13,6 @@ import type {
   VerdictName,
 } from "$lib/fix-check";
 import type {
-  ActNowView,
   CheckedSourceName,
   InboxGradeName,
   InboxGroupingName,
@@ -361,11 +360,6 @@ export async function tryGetInboxSummary(token: string): Promise<InboxSummaryVie
     console.error("Loading the inbox summary failed:", caught);
     return null;
   }
-}
-
-export async function countActNow(token: string): Promise<ActNowView | null> {
-  const summary = await tryGetInboxSummary(token);
-  return summary === null ? null : { problems: summary.actNow, isPartial: summary.isPartial };
 }
 
 export async function setInboxGrade(

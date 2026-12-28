@@ -51,12 +51,14 @@
     formatWeekRangeLabel,
     formatWorkerOptionLabel,
     hasActiveScheduleFilters,
+    hasCiScheduleRunsInWeek,
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
     localDateTimeToUtcMs,
     resolveNextUp,
     scheduleToggleControl,
+    shouldShowEmptySlotsBanner,
     startOfWeekDateKey,
     workerMetadataBadges,
     type BatchKindName,
@@ -436,6 +438,12 @@
 
   const filteredCiScheduleRuns = $derived(
     filterCiSchedulesByProject(data.ciScheduleRuns, activeFilters.project),
+  );
+  const hasVisibleCiScheduleRuns = $derived(
+    hasCiScheduleRunsInWeek(filteredCiScheduleRuns, data.weekStart, browserTimeZone),
+  );
+  const showEmptySlotsBanner = $derived(
+    shouldShowEmptySlotsBanner(activeFilters, filteredSlots.length, hasVisibleCiScheduleRuns),
   );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
@@ -1104,7 +1112,7 @@
       </div>
     </div>
 
-    {#if hasActiveFilters && filteredSlots.length === 0}
+    {#if showEmptySlotsBanner}
       <AlertBanner tone="status">
         No slots match the current filters ({activeFilterSummary}).
         {#snippet action()}

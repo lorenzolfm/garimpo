@@ -40,6 +40,7 @@
     type RunsFilters,
   } from "$lib/runs";
   import { SvelteSet } from "svelte/reactivity";
+  import { startVisibilityPoll } from "$lib/visibility-poll";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -255,16 +256,18 @@
     if (paused) {
       return;
     }
-    const timer = setInterval(() => {
-      now = new Date();
-      if (
-        (hasMetadataFilters && data.problem === null && !data.unknownProjectSlug) ||
-        data.runs.some((run) => !isTerminalRun(run.state))
-      ) {
-        void refresh();
-      }
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    return startVisibilityPoll({
+      intervalMs: REFRESH_MS,
+      tick: async () => {
+        now = new Date();
+        if (
+          (hasMetadataFilters && data.problem === null && !data.unknownProjectSlug) ||
+          data.runs.some((run) => !isTerminalRun(run.state))
+        ) {
+          await refresh();
+        }
+      },
+    });
   });
 </script>
 

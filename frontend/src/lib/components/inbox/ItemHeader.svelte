@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { tick } from "svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import {
     Button,
@@ -23,12 +24,17 @@
   import {
     ARCHIVE_NOTE_MAX_LENGTH,
     ARCHIVE_REASONS,
+    archiveAfterSubmit,
     canArchive,
     canSnooze,
+    restoreArchiveTriggerFocus,
+    shouldDismissArchiveOnKey,
     type ArchiveReasonName,
+    type HeaderPendingAction,
     type ItemView,
     type NeighbourView,
   } from "$lib/inbox-item";
+  import { assertInvariant } from "$lib/invariant";
   import { SNOOZE_LENGTHS } from "$lib/sentinel";
   import GradeLabel from "./GradeLabel.svelte";
   import ItemAnswers from "./ItemAnswers.svelte";
@@ -44,26 +50,103 @@
 
   const uid = $props.id();
   let isArchiving = $state(false);
-  let isPending = $state(false);
+  let pending = $state<HeaderPendingAction>("none");
   let reason = $state<ArchiveReasonName | null>(null);
+  let note = $state("");
+  let archiveButton = $state<HTMLButtonElement>();
 
   const member = $derived(item.member);
+  const isArchiveAvailable = $derived(canArchive(member));
+  const isArchiveOpen = $derived(isArchiveAvailable && isArchiving);
+  const isPending = $derived(pending !== "none");
+  const isArchivingPending = $derived(pending === "archive");
   const place = $derived(placeText({ members: [member] }));
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const arrow =
     "inline-flex min-h-11 min-w-11 items-center justify-center rounded-control border " +
     "border-border-control text-fg-secondary sm:min-h-9 sm:min-w-9";
 
-  function submitting() {
-    isPending = true;
-    return async ({ update }: { update: (options: { reset: boolean }) => Promise<void> }) => {
+  $effect(() => {
+    if (!isArchiveAvailable && pending !== "archive" && isArchiving) {
+      isArchiving = false;
+    }
+  });
+
+  const submittingAction: SubmitFunction = ({ cancel }) => {
+    if (isPending) {
+      cancel();
+      return;
+    }
+    pending = "action";
+    return async ({ update }) => {
       try {
         await update({ reset: false });
-        isArchiving = false;
       } finally {
-        isPending = false;
+        assertInvariant(pending === "action", "submittingAction must own pending state");
+        pending = "none";
       }
     };
+  };
+
+  const submittingArchive: SubmitFunction = ({ cancel }) => {
+    if (isPending || !isArchiveOpen) {
+      cancel();
+      return;
+    }
+    pending = "archive";
+    return async ({ result, update }) => {
+      let shouldRestoreFocus = false;
+      try {
+        await update({ reset: false });
+        assertInvariant(isArchiving, "archive disclosure must stay open during submission");
+        const next = archiveAfterSubmit({ isOpen: isArchiving, reason, note }, result.type);
+        isArchiving = next.isOpen;
+        reason = next.reason;
+        note = next.note;
+        shouldRestoreFocus = result.type === "success";
+      } finally {
+        assertInvariant(pending === "archive", "submittingArchive must own pending state");
+        pending = "none";
+      }
+      if (shouldRestoreFocus) {
+        await tick();
+        if (
+          !isArchiveOpen &&
+          (typeof document === "undefined" ||
+            document.activeElement === null ||
+            document.activeElement === document.body)
+        ) {
+          restoreArchiveTriggerFocus(archiveButton);
+        }
+      }
+    };
+  };
+
+  function toggleArchive() {
+    if (isPending || !isArchiveAvailable) {
+      return;
+    }
+    isArchiving = !isArchiving;
+  }
+
+  async function closeArchiveAndRestoreFocus() {
+    if (isPending || !isArchiveOpen) {
+      return;
+    }
+    isArchiving = false;
+    await tick();
+    if (!isArchiveOpen) {
+      restoreArchiveTriggerFocus(archiveButton);
+    }
+  }
+
+  function handleArchiveKeydown(event: KeyboardEvent) {
+    if (!shouldDismissArchiveOnKey(event, isArchiveOpen, pending)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void closeArchiveAndRestoreFocus();
   }
 </script>
 
@@ -134,19 +217,22 @@
   </div>
 
   <div class="flex flex-wrap items-center gap-2 sm:justify-end">
-    {#if canArchive(member)}
+    {#if isArchiveAvailable}
       <Button
+        bind:element={archiveButton}
         variant="secondary"
         size="sm"
         class="min-h-11 sm:min-h-9"
-        aria-expanded={isArchiving}
-        aria-controls={isArchiving ? `${uid}-archive` : undefined}
-        onclick={() => (isArchiving = !isArchiving)}
+        disabled={isPending}
+        aria-expanded={isArchiveOpen}
+        aria-controls={isArchiveOpen ? `${uid}-archive` : undefined}
+        onclick={toggleArchive}
+        onkeydown={handleArchiveKeydown}
       >
         Archive
       </Button>
     {/if}
-    <form method="POST" action="?/heart" use:enhance={submitting}>
+    <form method="POST" action="?/heart" use:enhance={submittingAction}>
       <HiddenInput name="hearted" value={item.isHearted ? "0" : "1"} />
       <Button
         type="submit"
@@ -161,7 +247,7 @@
       </Button>
     </form>
     {#if item.canUnmute}
-      <form method="POST" action="?/unmute" use:enhance={submitting}>
+      <form method="POST" action="?/unmute" use:enhance={submittingAction}>
         <Button
           type="submit"
           variant="secondary"
@@ -177,7 +263,7 @@
       <form
         method="POST"
         action="?/snooze"
-        use:enhance={submitting}
+        use:enhance={submittingAction}
         class="flex items-center gap-2"
       >
         <label for={`${uid}-hours`} class="sr-only">Snooze for</label>
@@ -199,12 +285,14 @@
     {/if}
   </div>
 
-  {#if isArchiving}
+  {#if isArchiveOpen}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       id={`${uid}-archive`}
       method="POST"
       action="?/archive"
-      use:enhance={submitting}
+      use:enhance={submittingArchive}
+      onkeydown={handleArchiveKeydown}
       class="space-y-4 rounded-control border border-border-subtle bg-surface-subtle p-4"
     >
       <fieldset class="space-y-2">
@@ -228,18 +316,20 @@
       <TextInput
         name="note"
         label="More (optional)"
+        bind:value={note}
         maxlength={ARCHIVE_NOTE_MAX_LENGTH}
         autocomplete="off"
       />
       <div class="flex flex-wrap gap-2">
         <Button type="submit" size="sm" class="min-h-11 sm:min-h-9" disabled={isPending}>
-          {isPending ? "Archiving…" : "Archive it"}
+          {isArchivingPending ? "Archiving…" : "Archive it"}
         </Button>
         <Button
           variant="secondary"
           size="sm"
           class="min-h-11 sm:min-h-9"
-          onclick={() => (isArchiving = false)}
+          disabled={isPending}
+          onclick={() => void closeArchiveAndRestoreFocus()}
         >
           Cancel
         </Button>

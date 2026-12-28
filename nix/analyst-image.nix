@@ -3,15 +3,28 @@
   checkImage,
   analyst,
   revision,
+  harness ? "claude",
 }:
 let
   inherit (pkgs) lib;
+
+  includeClaude =
+    assert lib.assertOneOf "harness" harness [
+      "claude"
+      "api"
+    ];
+    harness == "claude";
 
   claude = pkgs.claude-code.overrideAttrs {
     postInstall = ''
       mv --force "$out/bin/.claude-wrapped" "$out/bin/claude"
     '';
   };
+
+  pathPrograms = [ analyst ] ++ lib.optionals includeClaude [ claude ];
+  imageTarball =
+    if includeClaude then "garimpo-analyst-image.tar.gz" else "garimpo-analyst-api-image.tar.gz";
+  checkName = if includeClaude then "garimpo-analyst-image-check" else "garimpo-analyst-api-check";
 
   user = "65532:65532";
   home = "/var/lib/garimpo-analyst";
@@ -38,15 +51,10 @@ let
         "SERVICE_VERSION=${revision}"
         "RUST_LOG=info"
         "HOME=${home}"
-        "PATH=${
-          lib.makeBinPath [
-            analyst
-            claude
-          ]
-        }"
-        "DISABLE_AUTOUPDATER=1"
+        "PATH=${lib.makeBinPath pathPrograms}"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-      ];
+      ]
+      ++ lib.optionals includeClaude [ "DISABLE_AUTOUPDATER=1" ];
       User = user;
       Labels = {
         "org.opencontainers.image.revision" = revision;
@@ -55,13 +63,34 @@ let
     };
   };
 
-  image = checkImage "garimpo-analyst-image.tar.gz" uncheckedImage [
-    (lib.getExe analyst)
-    (lib.getExe claude)
-  ];
+  image = checkImage imageTarball uncheckedImage (map lib.getExe pathPrograms);
+
+  harnessCheck =
+    if includeClaude then
+      ''
+        in_image claude --version > claude-version
+        grep --quiet --fixed-strings '${claude.version} ' claude-version
+
+        login_status=0
+        in_image claude auth status --json > login || login_status=$?
+        if [ "$login_status" -ne 1 ] || ! jq -e '.loggedIn == false' login > /dev/null; then
+          cat login >&2
+          echo "claude auth status exited $login_status in the analyst image" >&2
+          exit 1
+        fi
+      ''
+    else
+      ''
+        in_image "$entrypoint" --help > analyst-help
+        grep --quiet -- '--model-provider' analyst-help
+        if in_image claude --version > /dev/null 2>&1; then
+          echo "the API-only analyst image must not include claude" >&2
+          exit 1
+        fi
+      '';
 
   check =
-    pkgs.runCommand "garimpo-analyst-image-check"
+    pkgs.runCommand checkName
       {
         nativeBuildInputs = [
           pkgs.coreutils
@@ -108,16 +137,7 @@ let
 
         in_image "$entrypoint" --version > analyst-version
         grep --quiet '^garimpo-analyst ' analyst-version
-        in_image claude --version > claude-version
-        grep --quiet --fixed-strings '${claude.version} ' claude-version
-
-        login_status=0
-        in_image claude auth status --json > login || login_status=$?
-        if [ "$login_status" -ne 1 ] || ! jq -e '.loggedIn == false' login > /dev/null; then
-          cat login >&2
-          echo "claude auth status exited $login_status in the analyst image" >&2
-          exit 1
-        fi
+        ${harnessCheck}
 
         printf 'ganp_token\n' \
           | in_image "$entrypoint" save-token --token-file ${home}/pairing-token
@@ -130,5 +150,8 @@ let
       '';
 in
 {
-  inherit image check claude;
+  inherit image check;
+}
+// lib.optionalAttrs includeClaude {
+  inherit claude;
 }

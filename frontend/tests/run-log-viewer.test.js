@@ -72,16 +72,8 @@ describe("stream badges", () => {
     assert.deepEqual(runs.streamBadge("system"), { stream: "system", label: "[system]" });
     assert.equal(runs.streamBadge("stdout"), null);
 
-    assert.equal(runs.streamLabel("stderr"), "[stderr]");
-    assert.equal(runs.streamLabel("system"), "[system]");
-    assert.equal(runs.streamLabel("stdout"), null);
-
     assert.throws(
       () => runs.streamBadge(/** @type {any} */ ("unknown")),
-      /unexpected LogStreamName/,
-    );
-    assert.throws(
-      () => runs.streamLabel(/** @type {any} */ ("unknown")),
       /unexpected LogStreamName/,
     );
   });

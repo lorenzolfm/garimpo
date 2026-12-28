@@ -148,8 +148,13 @@ The `reflect-insights` cron does this every 5 minutes, together with the [CI ins
 
 ## Run It
 
-Build it with `nix build .#garimpo-analyst`. The machine needs `claude`, logged in to a subscription
-as the user that runs the analyst.
+Build it with `nix build .#garimpo-analyst`. Choose a harness:
+
+- `claude` (default when no API provider is configured): uses a local `claude` CLI logged in to an
+  Anthropic subscription.
+- `anthropic`: calls the Anthropic Messages API (`/v1/messages`) in-process using an API key file.
+- `openai`: calls the OpenAI Chat Completions API (`/v1/chat/completions`) in-process using an API
+  key file (also works with OpenAI-compatible endpoints via `MODEL_API_URL`).
 
 1. Make a pairing token on the server. It works once, for 15 minutes.
 
@@ -176,8 +181,48 @@ seconds, and logs what it waits for: the file, a token in it, a new token after 
 or garimpo itself. `garimpo-analyst save-token --token-file <file>` writes the token on its stdin to
 that file, with mode 0600.
 
-`--server` is plain `http://`, so reach it inside the cluster or over the tailnet. Choose the model with
-`--claude-model`, and the binary with `--claude-binary`.
+`--server` is plain `http://`, so reach it inside the cluster or over the tailnet. For the `claude`
+harness, choose the model with `--claude-model`, and the binary with `--claude-binary`.
+
+### Shared Provider Configuration (Sentinel and Analyst)
+
+`garimpo-analyst` reads the same environment variables as Sentinel so one deployment configuration
+can drive both services. Switching between `anthropic`, `openai`, and `claude` requires only a
+configuration change and a restart.
+
+| Environment variable | CLI flag | Description |
+| --- | --- | --- |
+| `MODEL_PROVIDER` | `--model-provider` | `claude`, `anthropic`, or `openai`. Defaults to `anthropic` when `MODEL_API_KEY_FILE` is set, or `claude` otherwise. |
+| `MODEL_NAME` | `--model-name` | Model name for `anthropic` or `openai` (for example `claude-sonnet-4-20250514` or `gpt-4.1`). Required for API providers. |
+| `MODEL_API_URL` | `--model-api-url` | Optional base URL (defaults to `https://api.anthropic.com` or `https://api.openai.com`). |
+| `MODEL_API_KEY_FILE` | `--model-api-key-file` | Absolute path to a file holding the provider API key. Required for API providers. |
+
+CLI flags override environment variables.
+
+Example with OpenAI:
+
+```sh
+MODEL_PROVIDER=openai \
+MODEL_NAME=gpt-4.1 \
+MODEL_API_KEY_FILE=/run/secrets/openai-api-key \
+garimpo-analyst run \
+  --server http://garimpo:50051 \
+  --mcp-url https://garimpo.example/mcp \
+  --state-dir "$HOME/.local/state/garimpo-analyst"
+```
+
+Example with Anthropic or a custom endpoint:
+
+```sh
+MODEL_PROVIDER=anthropic \
+MODEL_NAME=claude-sonnet-4-20250514 \
+MODEL_API_URL=https://api.anthropic.com \
+MODEL_API_KEY_FILE=/run/secrets/anthropic-api-key \
+garimpo-analyst run \
+  --server http://garimpo:50051 \
+  --mcp-url https://garimpo.example/mcp \
+  --state-dir "$HOME/.local/state/garimpo-analyst"
+```
 
 ### Pages Need a Browser
 
@@ -222,6 +267,11 @@ off.
 CI publishes the private image `ghcr.io/lorenzolfm/garimpo-analyst` from `main`. It holds
 `garimpo-analyst`, a `claude` pinned by `flake.lock`, and CA certificates. It has no shell and no
 login. Build it with `nix build .#analystImage`.
+
+For API providers (`anthropic` or `openai`), build the API-only image with
+`nix build .#analystApiImage`. It bundles only `garimpo-analyst` and CA certificates, omitting the
+unfree `claude-code` package. Pass `MODEL_PROVIDER`, `MODEL_NAME`, optional `MODEL_API_URL`, and a
+mounted `MODEL_API_KEY_FILE` secret to the container.
 
 The image has no browser, so it takes no designs and no loops with pages. A browser that opens web pages doesn't belong
 in the pod that holds the Claude login, where its own sandbox can't start either. Run a second
@@ -336,6 +386,26 @@ The harness pauses, and the analysis returns to the queue without using up an at
 - a run was billed as extra usage: until the reset time, after that run
 - `claude` is missing, logged out, or logged in with an API key: for 15 minutes, then it looks again
 - the provider doesn't answer: for 5 minutes
+
+### `anthropic` and `openai`
+
+The direct HTTP API harness runs in-process inside `garimpo-analyst` with no shell, file, or web
+tools and no child processes. It reads the API key once at startup from `MODEL_API_KEY_FILE` into a
+zeroizing buffer and never logs it or passes it to subprocesses.
+
+- `anthropic` calls `/v1/messages` with `x-api-key` and `anthropic-version: 2023-06-01`.
+- `openai` calls `/v1/chat/completions` with `Authorization: Bearer` and `response_format: { "type": "json_object" }`.
+- Both query `tools/list` on garimpo's MCP endpoint and advertise only garimpo's 20 read-only tools.
+  Disallowed tool calls are refused without contacting MCP.
+- WebP screenshots for design and page loops are forwarded inline as base64 image blocks.
+- Each run is bounded by `turns_max`, and the final response must be a valid JSON object matching
+  the analysis schema's required fields.
+
+The API harness pauses, and returns the analysis to the queue without using up an attempt, when:
+
+- the provider returns HTTP `429`: for `Retry-After` seconds if given, otherwise 15 minutes
+- the provider returns HTTP `401` or `403`: for 15 minutes
+- the provider returns HTTP `5xx`: for 5 minutes
 
 ### `codex`
 

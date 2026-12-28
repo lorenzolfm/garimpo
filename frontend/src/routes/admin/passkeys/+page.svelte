@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
@@ -6,7 +7,6 @@
     AlertBanner,
     Button,
     FormField,
-    HiddenInput,
     SectionHeading,
     SelectInput,
     SurfaceCard,
@@ -267,47 +267,18 @@
                     />
                   </FormField>
 
-                  {#if totpEnabled}
-                    <div class="grid gap-3 sm:grid-cols-2">
-                      <FormField
-                        for={`rm-sf-kind-${passkey.credentialId}`}
-                        label="Second Factor"
-                        density="sm"
-                      >
-                        <SelectInput
-                          id={`rm-sf-kind-${passkey.credentialId}`}
-                          name="secondFactorKind"
-                          size="sm"
-                          bind:value={removeSecondFactorKind}
-                        >
-                          <option value="totp">Authenticator code (TOTP)</option>
-                          <option value="recovery">One-time recovery code</option>
-                        </SelectInput>
-                      </FormField>
-
-                      <FormField
-                        for={`rm-sf-code-${passkey.credentialId}`}
-                        label={removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
-                        density="sm"
-                      >
-                        <TextInput
-                          id={`rm-sf-code-${passkey.credentialId}`}
-                          name="secondFactorCode"
-                          type="text"
-                          required
-                          size="sm"
-                          mono
-                          autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
-                          inputmode={removeSecondFactorKind === "totp" ? "numeric" : "text"}
-                          placeholder={removeSecondFactorKind === "totp"
-                            ? "123456"
-                            : "XXXX-XXXX-XXXX-XXXX"}
-                        />
-                      </FormField>
-                    </div>
-                  {:else}
-                    <HiddenInput name="secondFactorKind" value="none" />
-                  {/if}
+                  <SecondFactorFields
+                    enabled={totpEnabled}
+                    hiddenFallback
+                    kindId={`rm-sf-kind-${passkey.credentialId}`}
+                    codeId={`rm-sf-code-${passkey.credentialId}`}
+                    kindName="secondFactorKind"
+                    codeName="secondFactorCode"
+                    layout="grid"
+                    size="sm"
+                    totpLabel="TOTP code"
+                    bind:kind={removeSecondFactorKind}
+                  />
 
                   <Button type="submit" variant="danger" size="sm" disabled={removing}>
                     {removing ? "Removing..." : "Confirm removal"}
@@ -382,32 +353,14 @@
             />
           </FormField>
 
-          {#if totpEnabled}
-            <div class="grid gap-4 sm:grid-cols-2">
-              <FormField for="addSecondFactorKind" label="Second Factor">
-                <SelectInput id="addSecondFactorKind" bind:value={addSecondFactorKind}>
-                  <option value="totp">Authenticator code (TOTP)</option>
-                  <option value="recovery">One-time recovery code</option>
-                </SelectInput>
-              </FormField>
-
-              <FormField
-                for="addSecondFactorCode"
-                label={addSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-              >
-                <TextInput
-                  id="addSecondFactorCode"
-                  type="text"
-                  required
-                  mono
-                  autocomplete={addSecondFactorKind === "totp" ? "one-time-code" : "off"}
-                  inputmode={addSecondFactorKind === "totp" ? "numeric" : "text"}
-                  bind:value={addSecondFactorCode}
-                  placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-                />
-              </FormField>
-            </div>
-          {/if}
+          <SecondFactorFields
+            enabled={totpEnabled}
+            kindId="addSecondFactorKind"
+            codeId="addSecondFactorCode"
+            layout="grid"
+            bind:kind={addSecondFactorKind}
+            bind:code={addSecondFactorCode}
+          />
         {/if}
 
         <Button type="submit" variant="primary" disabled={adding}>
