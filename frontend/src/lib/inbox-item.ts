@@ -15,7 +15,6 @@ export const ARCHIVE_REASONS = [
 export type ArchiveReasonName = (typeof ARCHIVE_REASONS)[number]["id"];
 
 export const ARCHIVE_NOTE_MAX_LENGTH = 1_000;
-export const SOLUTIONS_MAX = 3;
 export const STARTED_POLL_MS = 3_000;
 export const STARTED_POLLS_MAX = 40;
 

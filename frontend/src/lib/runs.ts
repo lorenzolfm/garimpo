@@ -774,10 +774,6 @@ export function streamBadge(stream: LogStreamName): LogStreamBadge | null {
   }
 }
 
-export function streamLabel(stream: LogStreamName): LogStreamBadge["label"] | null {
-  return streamBadge(stream)?.label ?? null;
-}
-
 export function streamBadgeClass(stream: BadgedLogStreamName): string {
   switch (stream) {
     case "stderr":
