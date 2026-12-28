@@ -1,6 +1,7 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
+  import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import {
@@ -49,7 +50,7 @@
   const hasActiveFilters = $derived(selectedTarget !== "" || selectedKind !== "");
   const visibleCrashes = $derived(filterCrashGroups(tabCrashes, selectedTarget, selectedKind));
   const bookFuzzSlotHref = $derived(`/schedule?project=${encodeURIComponent(slug)}&kind=fuzz`);
-  const manageFuzzScheduleHref = $derived(
+  const manageFuzzScheduleHref = $derived<InternalPath>(
     `/schedule?project=${encodeURIComponent(slug)}&kind=fuzz&book=0`,
   );
 

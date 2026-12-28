@@ -3,6 +3,7 @@
   import MutationReport from "$lib/components/MutationReport.svelte";
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
+  import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import { AlertBanner, Button } from "$lib/components/ui";
   import { itemHref, kindHref } from "$lib/inbox";
@@ -17,7 +18,7 @@
 
   let insightDraft = $state<MutationClusterInsightDraft | null>(null);
 
-  const manageMutationScheduleHref = $derived(
+  const manageMutationScheduleHref = $derived<InternalPath>(
     `/schedule?project=${encodeURIComponent(data.project.slug)}&kind=mutation&book=0`,
   );
   const bookMutationSlotHref = $derived(
@@ -40,7 +41,6 @@
     schedules={data.schedules}
     heading="Mutation shard rotation & cycle coverage"
     headingId="shard-coverage-heading"
-    headingClass="text-lg font-semibold"
     manageHref={manageMutationScheduleHref}
   >
     {#snippet cardBody(schedule)}
