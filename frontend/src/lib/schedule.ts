@@ -2133,6 +2133,72 @@ export function checkTargetsFitBatchLane(
   };
 }
 
+export function checkScheduleItemFitsBatchLane(
+  item: Pick<ScheduleView | SlotView, "capacityUnit" | "projectPublicId" | "kind">,
+  workers: readonly WorkerOption[],
+  projects: readonly ProjectScheduleOption[],
+): BatchLaneCheckResult {
+  assertInvariant(
+    item.kind === "fuzz" || item.kind === "mutation",
+    "checkScheduleItemFitsBatchLane requires a valid batch kind",
+  );
+  const worker = findWorkerByName(workers, item.capacityUnit);
+  const project = projects.find((candidate) => candidate.publicId === item.projectPublicId);
+  const result = checkTargetsFitBatchLane(worker, enabledTargetsForKind(project, item.kind));
+  if (!result.ok) {
+    assertInvariant(
+      result.exceedingTargetIds.size > 0,
+      "failed batch-lane check must name at least one exceeding target",
+    );
+    assertInvariant(
+      result.message.trim().length > 0,
+      "failed batch-lane check must include a non-empty message",
+    );
+  }
+  return result;
+}
+
+export interface ScheduleToggleControl {
+  readonly blocked: boolean;
+  readonly title: string | undefined;
+  readonly ariaLabel: string;
+}
+
+export function scheduleToggleControl(
+  schedule: Pick<ScheduleView, "enabled" | "projectSlug" | "kind">,
+  batchLaneCheck: BatchLaneCheckResult,
+): ScheduleToggleControl {
+  assertInvariant(
+    schedule.kind === "fuzz" || schedule.kind === "mutation",
+    "scheduleToggleControl requires a valid batch kind",
+  );
+  assertInvariant(
+    schedule.projectSlug.trim().length > 0,
+    "scheduleToggleControl requires a non-empty projectSlug",
+  );
+  const target = `${schedule.projectSlug} ${schedule.kind}`;
+  if (schedule.enabled) {
+    return {
+      blocked: false,
+      title: undefined,
+      ariaLabel: `Pause schedule for ${target}`,
+    };
+  }
+  if (batchLaneCheck.ok) {
+    return {
+      blocked: false,
+      title: undefined,
+      ariaLabel: `Resume schedule for ${target}`,
+    };
+  }
+  const reason = `${batchLaneCheck.message} Edit the schedule to pick a larger machine.`;
+  return {
+    blocked: true,
+    title: reason,
+    ariaLabel: `Resume schedule for ${target} unavailable: ${reason}`,
+  };
+}
+
 export function workerBookingWarning(
   worker: WorkerOption | null,
   kind: BatchKindName,
