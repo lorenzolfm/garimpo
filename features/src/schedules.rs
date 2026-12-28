@@ -193,6 +193,20 @@ pub enum SetScheduleEnabledOutcome {
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetScheduleEnabledTxOutcome {
+    Updated {
+        schedule: Box<ScheduleView>,
+        removed_future_slots_count: usize,
+        materialized_slots_count: usize,
+    },
+    NotFound,
+    ProjectDisabled,
+    TargetExceedsBatchLane(String),
+    Conflict(SlotConflict),
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListSchedulesOutcome {
     Listed(Vec<ScheduleView>),
     ProjectNotFound,
@@ -987,6 +1001,122 @@ pub async fn update_schedule(
     }
 }
 
+pub(crate) async fn set_schedule_enabled_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    public_id: database::types::Uuidv7,
+    enabled: bool,
+) -> Result<SetScheduleEnabledTxOutcome, database::Error> {
+    let now = connection.now().get();
+    let Some(existing) =
+        database::queries::schedules::get_schedule_by_public_id(connection, public_id).await?
+    else {
+        return Ok(SetScheduleEnabledTxOutcome::NotFound);
+    };
+    let Some(project) =
+        database::queries::projects::get_by_id(connection, existing.project_id).await?
+    else {
+        unreachable!("schedules.project_id references an existing project");
+    };
+    if enabled && !project.enabled {
+        return Ok(SetScheduleEnabledTxOutcome::ProjectDisabled);
+    }
+    if enabled
+        && let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
+            connection,
+            project.id,
+            existing.kind,
+            &existing.capacity_unit,
+        )
+        .await?
+    {
+        return Ok(SetScheduleEnabledTxOutcome::TargetExceedsBatchLane(reason));
+    }
+
+    let planned = if enabled {
+        let today = database::queries::schedules::local_date_in_time_zone(
+            connection,
+            now,
+            &existing.time_zone,
+        )
+        .await?;
+        let candidate_dates =
+            build_candidate_dates(today, existing.days_of_week, MATERIALIZE_HORIZON_DAYS);
+        let existing_dates = database::queries::schedules::list_existing_schedule_dates(
+            connection,
+            existing.id,
+            &candidate_dates,
+        )
+        .await?;
+        let planned = plan_schedule_occurrences_for_dates(
+            connection,
+            now,
+            &candidate_dates,
+            existing.start_minute_of_day,
+            &existing.time_zone,
+            existing.duration_seconds,
+            &existing_dates,
+        )
+        .await?;
+        if let Err(conflict) =
+            check_planned_occurrences_conflicts(connection, &existing.capacity_unit, &planned, None)
+                .await?
+        {
+            return Ok(SetScheduleEnabledTxOutcome::Conflict(conflict));
+        }
+        planned
+    } else {
+        Vec::new()
+    };
+
+    let removed_future_slots_count = if enabled {
+        0
+    } else {
+        let deleted = database::queries::schedules::delete_untouched_future_schedule_slots(
+            connection,
+            existing.id,
+            now,
+        )
+        .await?;
+        tracing::debug!(
+            schedule_id = *existing.id,
+            deleted,
+            "removed untouched future schedule slots while disabling schedule",
+        );
+        deleted
+    };
+    let updated =
+        database::queries::schedules::set_schedule_enabled(connection, existing.id, enabled)
+            .await?;
+    let materialized_slots_count = planned.len();
+    for occurrence in planned {
+        drop(
+            database::queries::schedules::insert_slot(
+                connection,
+                &database::queries::schedules::NewSlot {
+                    origin: database::queries::schedules::SlotOrigin::Schedule {
+                        schedule_id: updated.id,
+                        schedule_date: occurrence.schedule_date,
+                    },
+                    project_id: project.id,
+                    kind: updated.kind,
+                    capacity_unit: updated.capacity_unit.clone(),
+                    starts_at: occurrence.starts_at,
+                    ends_at: occurrence.ends_at,
+                },
+            )
+            .await?,
+        );
+    }
+    let mut schedule_views = enrich_schedule_views(connection, vec![updated]).await?;
+    let view =
+        schedule_views.pop().unwrap_or_else(|| unreachable!("one schedule row produces one view"));
+    Ok(SetScheduleEnabledTxOutcome::Updated {
+        schedule: Box::new(view),
+        removed_future_slots_count,
+        materialized_slots_count,
+    })
+}
+
 pub async fn set_schedule_enabled(
     pool: &database::Pool,
     public_id: database::types::Uuidv7,
@@ -994,120 +1124,23 @@ pub async fn set_schedule_enabled(
 ) -> Result<SetScheduleEnabledOutcome, database::Error> {
     let result = pool
         .write(async move |connection| {
-            let now = connection.now().get();
-            let Some(existing) =
-                database::queries::schedules::get_schedule_by_public_id(connection, public_id)
-                    .await?
-            else {
-                return Ok(SetScheduleEnabledOutcome::NotFound);
-            };
-            let Some(project) =
-                database::queries::projects::get_by_id(connection, existing.project_id).await?
-            else {
-                unreachable!("schedules.project_id references an existing project");
-            };
-            if enabled && !project.enabled {
-                return Ok(SetScheduleEnabledOutcome::ProjectDisabled);
-            }
-            if enabled
-                && let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
-                    connection,
-                    project.id,
-                    existing.kind,
-                    &existing.capacity_unit,
-                )
-                .await?
-            {
-                return Ok(SetScheduleEnabledOutcome::TargetExceedsBatchLane(reason));
-            }
-
-            let planned = if enabled {
-                let today = database::queries::schedules::local_date_in_time_zone(
-                    connection,
-                    now,
-                    &existing.time_zone,
-                )
-                .await?;
-                let candidate_dates =
-                    build_candidate_dates(today, existing.days_of_week, MATERIALIZE_HORIZON_DAYS);
-                let existing_dates = database::queries::schedules::list_existing_schedule_dates(
-                    connection,
-                    existing.id,
-                    &candidate_dates,
-                )
-                .await?;
-                let planned = plan_schedule_occurrences_for_dates(
-                    connection,
-                    now,
-                    &candidate_dates,
-                    existing.start_minute_of_day,
-                    &existing.time_zone,
-                    existing.duration_seconds,
-                    &existing_dates,
-                )
-                .await?;
-                if let Err(conflict) = check_planned_occurrences_conflicts(
-                    connection,
-                    &existing.capacity_unit,
-                    &planned,
-                    None,
-                )
-                .await?
-                {
-                    return Ok(SetScheduleEnabledOutcome::Conflict(conflict));
-                }
-                planned
-            } else {
-                Vec::new()
-            };
-
-            if !enabled {
-                let deleted = database::queries::schedules::delete_untouched_future_schedule_slots(
-                    connection,
-                    existing.id,
-                    now,
-                )
-                .await?;
-                tracing::debug!(
-                    schedule_id = *existing.id,
-                    deleted,
-                    "removed untouched future schedule slots while disabling schedule",
-                );
-            }
-            let updated = database::queries::schedules::set_schedule_enabled(
-                connection,
-                existing.id,
-                enabled,
-            )
-            .await?;
-            for occurrence in planned {
-                drop(
-                    database::queries::schedules::insert_slot(
-                        connection,
-                        &database::queries::schedules::NewSlot {
-                            origin: database::queries::schedules::SlotOrigin::Schedule {
-                                schedule_id: updated.id,
-                                schedule_date: occurrence.schedule_date,
-                            },
-                            project_id: project.id,
-                            kind: updated.kind,
-                            capacity_unit: updated.capacity_unit.clone(),
-                            starts_at: occurrence.starts_at,
-                            ends_at: occurrence.ends_at,
-                        },
-                    )
-                    .await?,
-                );
-            }
-            let mut schedule_views = enrich_schedule_views(connection, vec![updated]).await?;
-            let view = schedule_views
-                .pop()
-                .unwrap_or_else(|| unreachable!("one schedule row produces one view"));
-            Ok(SetScheduleEnabledOutcome::Updated(view))
+            set_schedule_enabled_in_tx(connection, public_id, enabled).await
         })
         .await;
     match result {
-        Ok(outcome) => Ok(outcome),
+        Ok(SetScheduleEnabledTxOutcome::Updated { schedule, .. }) => {
+            Ok(SetScheduleEnabledOutcome::Updated(*schedule))
+        },
+        Ok(SetScheduleEnabledTxOutcome::NotFound) => Ok(SetScheduleEnabledOutcome::NotFound),
+        Ok(SetScheduleEnabledTxOutcome::ProjectDisabled) => {
+            Ok(SetScheduleEnabledOutcome::ProjectDisabled)
+        },
+        Ok(SetScheduleEnabledTxOutcome::TargetExceedsBatchLane(reason)) => {
+            Ok(SetScheduleEnabledOutcome::TargetExceedsBatchLane(reason))
+        },
+        Ok(SetScheduleEnabledTxOutcome::Conflict(conflict)) => {
+            Ok(SetScheduleEnabledOutcome::Conflict(conflict))
+        },
         Err(error) if database::queries::schedules::is_slots_conflict(&error) => {
             Ok(SetScheduleEnabledOutcome::Conflict(conflict_without_details(None)))
         },

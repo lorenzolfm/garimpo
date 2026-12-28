@@ -54,10 +54,12 @@ impl McpTokenScope {
 crate::types::diesel_macros::sql_enum! {
     pub McpScheduleTool as crate::schema::sql_types::McpScheduleTool,
     error: McpTokenValueError,
-    message: "schedule tool must be 'create_schedule', 'book_slot', or 'cancel_slot'" {
+    message: "schedule tool must be 'create_schedule', 'book_slot', 'cancel_slot', or \
+              'set_schedule_enabled'" {
         CreateSchedule => "create_schedule",
         BookSlot => "book_slot",
         CancelSlot => "cancel_slot",
+        SetScheduleEnabled => "set_schedule_enabled",
     }
 }
 

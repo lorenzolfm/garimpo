@@ -226,6 +226,12 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         "Cancel a scheduled or active agenda slot by slot_id (UUIDv7) with audit attribution.",
     ),
     write_tool(
+        features::mcp::WriteTool::SetScheduleEnabled,
+        "Enable or disable a recurring fuzz or mutation schedule by public_id (UUIDv7); disabling \
+         removes untouched future scheduled slots while keeping active and past slots, and \
+         enabling materializes upcoming slots.",
+    ),
+    write_tool(
         features::mcp::WriteTool::SetProjectObservability,
         "Configure a project's runtime LGTM observability scope (namespace, service_names, \
          optional loki_selector override, optional tempo_service, enabled flag) in Postgres.",
@@ -414,6 +420,23 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "slot_id": {
                         "type": "string",
                         "description": "Slot public_id (UUIDv7)."
+                    }
+                }
+            }),
+            features::mcp::WriteTool::SetScheduleEnabled => serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["public_id", "enabled"],
+                "properties": {
+                    "public_id": {
+                        "type": "string",
+                        "description": "Schedule public_id (UUIDv7)."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "True to enable the schedule and materialize upcoming \
+                                        slots, or false to disable it and remove untouched future \
+                                        scheduled slots while keeping active and past slots."
                     }
                 }
             }),
@@ -914,6 +937,13 @@ struct BookSlotArgs {
 #[serde(deny_unknown_fields)]
 struct CancelSlotArgs {
     slot_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetScheduleEnabledArgs {
+    public_id: String,
+    enabled: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1446,6 +1476,14 @@ pub(crate) struct BookSlotOutput {
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct CancelSlotOutput {
     pub(crate) slot: McpSlotOutput,
+    pub(crate) actor: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SetScheduleEnabledOutput {
+    pub(crate) schedule: McpScheduleOutput,
+    pub(crate) removed_future_slots_count: usize,
+    pub(crate) materialized_slots_count: usize,
     pub(crate) actor: String,
 }
 
@@ -2976,6 +3014,16 @@ fn parse_write(
                 slot_public_id,
             }))
         },
+        features::mcp::WriteTool::SetScheduleEnabled => {
+            let args: SetScheduleEnabledArgs = parse_write_args(arguments)?;
+            let public_id = args
+                .public_id
+                .parse::<database::types::Uuidv7>()
+                .map_err(|error| Some(format!("public_id must be a UUIDv7: {error}")))?;
+            Ok(features::mcp::WriteRequest::SetScheduleEnabled(
+                features::mcp::SetScheduleEnabledWrite { public_id, enabled: args.enabled },
+            ))
+        },
         features::mcp::WriteTool::SetProjectObservability => {
             let args: SetProjectObservabilityArgs = parse_write_args(arguments)?;
             let project = parse_write_project(&args.project)?;
@@ -3256,6 +3304,25 @@ async fn execute_write(
         },
         Ok(features::mcp::WriteOutcome::SlotCancelled { slot, actor }) => {
             let output = CancelSlotOutput { slot: map_slot_view(&slot), actor };
+            Ok(encode_output(output))
+        },
+        Ok(features::mcp::WriteOutcome::ScheduleToggled {
+            schedule,
+            removed_future_slots_count,
+            materialized_slots_count,
+            actor,
+        }) => {
+            let output = SetScheduleEnabledOutput {
+                schedule: map_schedule_row(
+                    &schedule.schedule,
+                    schedule.project_public_id,
+                    &schedule.project_slug,
+                    schedule.last_run.as_deref(),
+                ),
+                removed_future_slots_count,
+                materialized_slots_count,
+                actor,
+            };
             Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::ObservabilitySaved {
@@ -3617,5 +3684,41 @@ mod tests {
             .expect_err("invalid project should fail")
             .expect("invalid project should include detail");
         assert!(project_err.starts_with("project must be a slug or UUIDv7: "), "got {project_err}");
+    }
+
+    #[test]
+    fn set_schedule_enabled_parses_strict_uuidv7_and_boolean() {
+        let valid = serde_json::json!({
+            "public_id": "01900000-0000-7000-8000-000000000030",
+            "enabled": false
+        });
+        let parsed = super::parse_write(features::mcp::WriteTool::SetScheduleEnabled, &valid)
+            .expect("valid arguments should parse");
+        match parsed {
+            features::mcp::WriteRequest::SetScheduleEnabled(req) => {
+                assert_eq!(req.public_id.to_string(), "01900000-0000-7000-8000-000000000030");
+                assert!(!req.enabled);
+            },
+            _ => panic!("expected SetScheduleEnabled"),
+        }
+
+        for invalid in [
+            serde_json::json!({ "public_id": "not-a-uuid", "enabled": true }),
+            serde_json::json!({ "public_id": "01900000-0000-7000-8000-000000000030" }),
+            serde_json::json!({
+                "public_id": "01900000-0000-7000-8000-000000000030",
+                "enabled": "false"
+            }),
+            serde_json::json!({
+                "public_id": "01900000-0000-7000-8000-000000000030",
+                "enabled": true,
+                "extra": 1
+            }),
+        ] {
+            assert!(
+                super::parse_write(features::mcp::WriteTool::SetScheduleEnabled, &invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 }
