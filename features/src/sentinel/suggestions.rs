@@ -187,6 +187,12 @@ pub(crate) async fn waiting_for_many(
     >,
     database::Error,
 > {
+    assert!(
+        fingerprints.len() <= database::queries::sentinel::BATCH_ITEMS_MAX,
+        "waiting_for_many batch size {} exceeds {}",
+        fingerprints.len(),
+        database::queries::sentinel::BATCH_ITEMS_MAX
+    );
     if fingerprints.is_empty() {
         return Ok(std::collections::BTreeMap::new());
     }
@@ -198,6 +204,8 @@ pub(crate) async fn waiting_for_many(
         .collect();
     let mut by_fingerprint = std::collections::BTreeMap::new();
     for chunk in unique.chunks(usize::from(database::queries::sentinel::LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(database::queries::sentinel::LIST_LIMIT_MAX));
         for action in
             database::queries::sentinel::waiting_suggestions_for(connection, chunk).await?
         {
@@ -205,6 +213,7 @@ pub(crate) async fn waiting_for_many(
             assert!(previous.is_none(), "a finding has one waiting suggestion at most");
         }
     }
+    assert!(by_fingerprint.len() <= unique.len());
     Ok(by_fingerprint)
 }
 
@@ -265,12 +274,11 @@ pub(super) async fn withdraw_misfits(
         return Ok(());
     }
     let fingerprints: Vec<_> = waiting.iter().map(|item| item.fingerprint.clone()).collect();
-    let findings: std::collections::BTreeMap<_, _> =
-        database::queries::sentinel::get_findings_for_update(connection, &fingerprints)
-            .await?
-            .into_iter()
-            .map(|row| (row.fingerprint.clone(), row))
-            .collect();
+    let findings = crate::sentinel::index_by_fingerprint(
+        database::queries::sentinel::get_findings_for_update(connection, &fingerprints).await?,
+        |row| row.fingerprint.clone(),
+    );
+    assert!(findings.len() <= waiting.len());
     let mut by_reason: std::collections::BTreeMap<
         &'static str,
         Vec<database::types::SentinelActionId>,

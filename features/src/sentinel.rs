@@ -1033,7 +1033,22 @@ async fn insert_sighting(
         std::slice::from_ref(&sighting),
     )
     .await?;
+    assert_eq!(ids.len(), 1);
     Ok(ids.pop().unwrap_or_else(|| unreachable!("one sighting inserted returns one id")))
+}
+
+fn index_by_fingerprint<T>(
+    rows: Vec<T>,
+    key: impl Fn(&T) -> database::types::sentinel::SentinelFingerprint,
+) -> std::collections::BTreeMap<database::types::sentinel::SentinelFingerprint, T> {
+    let count = rows.len();
+    let mut indexed = std::collections::BTreeMap::new();
+    for row in rows {
+        let previous = indexed.insert(key(&row), row);
+        assert!(previous.is_none(), "each finding fingerprint appears at most once");
+    }
+    assert_eq!(indexed.len(), count);
+    indexed
 }
 
 pub struct CommittedPlan {
@@ -1050,16 +1065,7 @@ pub enum CommitPlanOutcome {
 
 enum ActionSlot {
     Ready(Box<database::queries::sentinel::SentinelAction>),
-    PendingInsert(usize),
-}
-
-enum LatestAction {
-    Stored(database::queries::sentinel::SentinelAction),
-    PendingRecorded {
-        pending_index: usize,
-        kind: database::types::sentinel::SentinelActionKind,
-        reason: Option<database::types::NonEmptyText>,
-    },
+    PendingInsert,
 }
 
 struct CommitState {
@@ -1071,8 +1077,10 @@ struct CommitState {
         database::types::sentinel::SentinelFingerprint,
         database::queries::sentinel::SentinelAction,
     >,
-    latest:
-        std::collections::BTreeMap<database::types::sentinel::SentinelFingerprint, LatestAction>,
+    latest: std::collections::BTreeMap<
+        database::types::sentinel::SentinelFingerprint,
+        database::queries::sentinel::SentinelAction,
+    >,
     action_slots: Vec<ActionSlot>,
     pending_recorded: Vec<database::queries::sentinel::NewSentinelAction>,
 }
@@ -1105,22 +1113,27 @@ pub async fn commit_plan(
     let mut item_fingerprints = std::collections::BTreeSet::new();
     for item in &input.active_items {
         let fp = db_fingerprint(item.finding.fingerprint());
-        item_fingerprints.insert(fp.clone());
+        assert!(
+            item_fingerprints.insert(fp.clone()),
+            "commit_plan received duplicate active finding fingerprint"
+        );
         all_fingerprints.insert(fp);
     }
     for quiet in &input.quiet_items {
         let fp = db_fingerprint(quiet.fingerprint);
-        item_fingerprints.insert(fp.clone());
+        assert!(
+            item_fingerprints.insert(fp.clone()),
+            "commit_plan received duplicate or overlapping quiet finding fingerprint"
+        );
         all_fingerprints.insert(fp);
     }
+    assert_eq!(item_fingerprints.len(), input.active_items.len() + input.quiet_items.len());
     let all_fingerprints: Vec<_> = all_fingerprints.into_iter().collect();
     let item_fingerprints: Vec<_> = item_fingerprints.into_iter().collect();
-    let mut findings: std::collections::BTreeMap<_, _> =
-        database::queries::sentinel::get_findings_for_update(connection, &all_fingerprints)
-            .await?
-            .into_iter()
-            .map(|row| (row.fingerprint.clone(), row))
-            .collect();
+    let mut findings = index_by_fingerprint(
+        database::queries::sentinel::get_findings_for_update(connection, &all_fingerprints).await?,
+        |row| row.fingerprint.clone(),
+    );
 
     let mut superseded_ledger = std::collections::BTreeSet::new();
     for entry in sorted_ledger {
@@ -1180,16 +1193,14 @@ pub async fn commit_plan(
         Vec::new()
     };
     let waiting = suggestions::waiting_for_many(connection, &item_fingerprints).await?;
-    let pending = database::queries::sentinel::find_pending_actions(connection, &item_fingerprints)
-        .await?
-        .into_iter()
-        .map(|row| (row.fingerprint.clone(), row))
-        .collect();
-    let latest = database::queries::sentinel::latest_actions_for(connection, &item_fingerprints)
-        .await?
-        .into_iter()
-        .map(|row| (row.fingerprint.clone(), LatestAction::Stored(row)))
-        .collect();
+    let pending = index_by_fingerprint(
+        database::queries::sentinel::find_pending_actions(connection, &item_fingerprints).await?,
+        |row| row.fingerprint.clone(),
+    );
+    let latest = index_by_fingerprint(
+        database::queries::sentinel::latest_actions_for(connection, &item_fingerprints).await?,
+        |row| row.fingerprint.clone(),
+    );
     let mut state = CommitState {
         waiting,
         pending,
@@ -1441,14 +1452,20 @@ pub async fn commit_plan(
     } else {
         database::queries::sentinel::insert_actions(connection, &state.pending_recorded).await?
     };
+    assert_eq!(inserted_actions.len(), state.pending_recorded.len());
+    let mut inserted_actions = inserted_actions.into_iter();
     let actions: Vec<_> = state
         .action_slots
         .into_iter()
         .map(|slot| match slot {
             ActionSlot::Ready(action) => *action,
-            ActionSlot::PendingInsert(index) => inserted_actions[index].clone(),
+            ActionSlot::PendingInsert => inserted_actions
+                .next()
+                .unwrap_or_else(|| unreachable!("one inserted action per pending slot")),
         })
         .collect();
+    assert!(inserted_actions.next().is_none());
+    assert!(actions.len() <= input.active_items.len() + input.quiet_items.len());
 
     if let Coverage::Sweep { started_at, slow, .. } = &input.coverage {
         suggestions::withdraw_misfits(connection, now, input.quiet_after).await?;
@@ -1501,11 +1518,10 @@ async fn resolve<'p>(
     budget: &mut sentinel::budget::Budget,
     now: time::OffsetDateTime,
 ) -> Result<Step<'p>, database::Error> {
-    let pending = state.pending.get(fingerprint).cloned();
+    let pending = state.pending.remove(fingerprint);
     if let Some(started) = reconcile_pending(connection, fingerprint, pending, now).await? {
         return Ok(Step::Started(Box::new(started)));
     }
-    state.pending.remove(fingerprint);
     if let Some(until) = snoozed_until {
         return Ok(Step::Hold(sentinel::triage::Hold::Snoozed { until }));
     }
@@ -1553,31 +1569,27 @@ fn queue_recorded_if_changed(
     state: &mut CommitState,
     now: time::OffsetDateTime,
 ) {
-    match state.latest.get(fingerprint) {
-        Some(LatestAction::Stored(latest))
-            if latest.status == database::types::sentinel::SentinelActionStatus::Recorded
-                && latest.kind == kind
-                && latest.reason == reason =>
-        {
-            state.action_slots.push(ActionSlot::Ready(Box::new(latest.clone())));
-            return;
-        },
-        Some(LatestAction::PendingRecorded {
-            pending_index,
-            kind: prev_kind,
-            reason: prev_reason,
-        }) if *prev_kind == kind && *prev_reason == reason => {
-            state.action_slots.push(ActionSlot::PendingInsert(*pending_index));
-            return;
-        },
-        _ => {},
+    assert!(matches!(
+        kind,
+        database::types::sentinel::SentinelActionKind::Keep
+            | database::types::sentinel::SentinelActionKind::Hold
+    ));
+    if kind == database::types::sentinel::SentinelActionKind::Hold {
+        assert!(reason.is_some());
     }
-    let pending_index = state.pending_recorded.len();
+    if let Some(latest) = state.latest.remove(fingerprint)
+        && latest.status == database::types::sentinel::SentinelActionStatus::Recorded
+        && latest.kind == kind
+        && latest.reason == reason
+    {
+        state.action_slots.push(ActionSlot::Ready(Box::new(latest)));
+        return;
+    }
     state.pending_recorded.push(database::queries::sentinel::NewSentinelAction {
         fingerprint: fingerprint.clone(),
         kind,
         status: database::types::sentinel::SentinelActionStatus::Recorded,
-        reason: reason.clone(),
+        reason,
         issue,
         payload_json: None,
         grade: None,
@@ -1585,10 +1597,7 @@ fn queue_recorded_if_changed(
         created_at: now,
         completed_at: Some(now),
     });
-    state
-        .latest
-        .insert(fingerprint.clone(), LatestAction::PendingRecorded { pending_index, kind, reason });
-    state.action_slots.push(ActionSlot::PendingInsert(pending_index));
+    state.action_slots.push(ActionSlot::PendingInsert);
 }
 
 async fn carry_out(
@@ -1599,15 +1608,13 @@ async fn carry_out(
     issue: Option<database::queries::sentinel::IssueRef>,
     now: time::OffsetDateTime,
 ) -> Result<(), database::Error> {
-    if let Some(waiting) = state.waiting.get(fingerprint).cloned() {
+    if let Some(waiting) = state.waiting.remove(fingerprint) {
         if let Step::Waits(planned) = step {
             let refreshed = refresh(connection, &waiting, planned).await?;
-            state.waiting.insert(fingerprint.clone(), refreshed.clone());
             state.action_slots.push(ActionSlot::Ready(Box::new(refreshed)));
             return Ok(());
         }
         suggestions::withdraw(connection, waiting.id, "Sentinel no longer suggests it").await?;
-        state.waiting.remove(fingerprint);
     }
     let hold = database::types::sentinel::SentinelActionKind::Hold;
     match step {
@@ -1640,8 +1647,6 @@ async fn carry_out(
                 },
             )
             .await?;
-            state.waiting.insert(fingerprint.clone(), action.clone());
-            state.latest.insert(fingerprint.clone(), LatestAction::Stored(action.clone()));
             state.action_slots.push(ActionSlot::Ready(Box::new(action)));
             Ok(())
         },

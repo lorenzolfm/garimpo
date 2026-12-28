@@ -140,22 +140,25 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
     let test_database = database::testing::test_database().await;
     let connections = std::num::NonZeroU16::new(2).unwrap();
     let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-    let setup_pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
 
     let base_time = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
     let old_time = base_time - time::Duration::hours(3);
+    let clock: std::sync::Arc<database::Clock> = std::sync::Arc::new(move || base_time);
+    let setup_pool =
+        database::testing::pool_with_clock(test_database.url(), connections, wait, clock.clone())
+            .unwrap();
 
     Box::pin(database::within(
         database::Budget::of(1),
         setup_pool.write(async move |connection| {
             let now = connection.now().get();
-            let old = now - time::Duration::hours(3);
+            assert_eq!(now, base_time);
             for index in 40..70_u32 {
                 let row = observed_row(
                     index,
                     database::types::sentinel::SentinelFindingState::Open,
-                    Some(make_issue_link(i64::from(index), old)),
-                    old,
+                    Some(make_issue_link(i64::from(index), old_time)),
+                    old_time,
                 );
                 drop(database::queries::sentinel::upsert_observed_finding(connection, &row).await?);
             }
@@ -169,8 +172,8 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
                     payload_json: None,
                     grade: None,
                     explained: false,
-                    created_at: old,
-                    completed_at: Some(old),
+                    created_at: old_time,
+                    completed_at: Some(old_time),
                 })
                 .collect();
             drop(database::queries::sentinel::insert_actions(connection, &existing_keeps).await?);
@@ -180,7 +183,7 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
                     index,
                     database::types::sentinel::SentinelFindingState::Held,
                     None,
-                    old,
+                    old_time,
                 );
                 drop(database::queries::sentinel::upsert_observed_finding(connection, &row).await?);
             }
@@ -194,11 +197,38 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
                     payload_json: Some(serde_json::to_value(make_open_write(index)).unwrap()),
                     grade: None,
                     explained: false,
-                    created_at: old,
+                    created_at: old_time,
                     completed_at: None,
                 })
                 .collect();
             drop(database::queries::sentinel::insert_actions(connection, &existing_waiting).await?);
+
+            let stale_pending_finding = observed_row(
+                90,
+                database::types::sentinel::SentinelFindingState::Held,
+                None,
+                old_time,
+            );
+            drop(
+                database::queries::sentinel::upsert_observed_finding(
+                    connection,
+                    &stale_pending_finding,
+                )
+                .await?,
+            );
+            let stale_pending = database::queries::sentinel::NewSentinelAction {
+                fingerprint: db_fingerprint(make_fingerprint(90)),
+                kind: database::types::sentinel::SentinelActionKind::FileIssue,
+                status: database::types::sentinel::SentinelActionStatus::Enqueued,
+                reason: None,
+                issue: None,
+                payload_json: Some(serde_json::to_value(make_open_write(90)).unwrap()),
+                grade: None,
+                explained: false,
+                created_at: old_time,
+                completed_at: None,
+            };
+            drop(database::queries::sentinel::insert_action(connection, &stale_pending).await?);
 
             for index in 200..210_u32 {
                 let row = observed_row(
@@ -215,7 +245,7 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
                     index,
                     database::types::sentinel::SentinelFindingState::Held,
                     None,
-                    old,
+                    old_time,
                 );
                 drop(database::queries::sentinel::upsert_observed_finding(connection, &row).await?);
                 if index < 308 {
@@ -239,7 +269,7 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
                     payload_json: Some(serde_json::to_value(make_open_write(index)).unwrap()),
                     grade: None,
                     explained: false,
-                    created_at: old,
+                    created_at: old_time,
                     completed_at: None,
                 })
                 .collect();
@@ -272,7 +302,8 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
             .sum()
     };
 
-    let observed_pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+    let observed_pool =
+        database::testing::pool_with_clock(test_database.url(), connections, wait, clock).unwrap();
     let expected_order: Vec<_> = (0..100_u32)
         .chain(200..210_u32)
         .map(|index| db_fingerprint(make_fingerprint(index)))
@@ -396,35 +427,80 @@ async fn commit_plan_batches_queries_and_preserves_outcomes_for_large_sweep() {
     assert_eq!(actual_order, expected_order);
 
     assert!(
-        statement_count <= 180,
+        statement_count <= 150,
         "commit_plan ran {statement_count} SQL statements for 100 active + 10 quiet + 15 misfits"
     );
 
-    let (waiting_after, snoozed_actions, sightings_first) = Box::pin(database::within(
+    let (
+        waiting_after,
+        snoozed_actions,
+        sightings_first,
+        deduped_keep,
+        new_keep,
+        reconciled_actions,
+        quiet_finding,
+    ) = Box::pin(database::within(
         database::Budget::of(1),
         observed_pool.read(async move |connection| {
             let waiting = database::queries::sentinel::list_waiting_kinds(connection).await?;
-            let snoozed = database::queries::sentinel::list_actions_for_finding(
-                connection,
-                &db_fingerprint(make_fingerprint(300)),
-            )
-            .await?;
+            let mut snoozed = Vec::new();
+            for index in 300..308_u32 {
+                snoozed.push(
+                    database::queries::sentinel::list_actions_for_finding(
+                        connection,
+                        &db_fingerprint(make_fingerprint(index)),
+                    )
+                    .await?,
+                );
+            }
             let sightings = database::queries::sentinel::list_sightings_for_finding(
                 connection,
                 &db_fingerprint(make_fingerprint(0)),
             )
             .await?;
-            Ok((waiting, snoozed, sightings))
+            let deduped_keep = database::queries::sentinel::list_actions_for_finding(
+                connection,
+                &db_fingerprint(make_fingerprint(40)),
+            )
+            .await?;
+            let new_keep = database::queries::sentinel::list_actions_for_finding(
+                connection,
+                &db_fingerprint(make_fingerprint(60)),
+            )
+            .await?;
+            let reconciled = database::queries::sentinel::list_actions_for_finding(
+                connection,
+                &db_fingerprint(make_fingerprint(90)),
+            )
+            .await?;
+            let quiet_finding = database::queries::sentinel::get_finding(
+                connection,
+                &db_fingerprint(make_fingerprint(200)),
+            )
+            .await?
+            .unwrap();
+            Ok((waiting, snoozed, sightings, deduped_keep, new_keep, reconciled, quiet_finding))
         }),
     ))
     .await
     .unwrap();
 
     assert_eq!(waiting_after.len(), 20);
-    assert_eq!(
-        snoozed_actions[0].status,
-        database::types::sentinel::SentinelActionStatus::Withdrawn
-    );
-    assert_eq!(snoozed_actions[0].reason.as_deref(), Some("the finding was snoozed"));
+    for actions in snoozed_actions {
+        assert_eq!(actions[0].status, database::types::sentinel::SentinelActionStatus::Withdrawn);
+        assert_eq!(actions[0].reason.as_deref(), Some("the finding was snoozed"));
+    }
     assert_eq!(sightings_first.len(), 1);
+    assert_eq!(deduped_keep.len(), 1);
+    assert_eq!(new_keep.len(), 1);
+    assert_eq!(reconciled_actions.len(), 2);
+    assert_eq!(
+        reconciled_actions[0].status,
+        database::types::sentinel::SentinelActionStatus::Suggested
+    );
+    assert_eq!(
+        reconciled_actions[1].status,
+        database::types::sentinel::SentinelActionStatus::Failed
+    );
+    assert_eq!(*quiet_finding.absent_sweeps, 1);
 }

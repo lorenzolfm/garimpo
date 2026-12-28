@@ -14,6 +14,7 @@ pub const ACTIONS_PER_FINDING_MAX: u16 = 100;
 pub const SUGGESTIONS_COUNTED_MAX: u16 = 3_600;
 pub const FINDING_STATES: u16 = 6;
 pub const PROJECTS_MAX: u16 = 1_024;
+pub const BATCH_ITEMS_MAX: usize = 65_536;
 
 const SIGHTINGS_PRUNE_BATCH_MAX: u16 = 256;
 
@@ -24,6 +25,15 @@ const _: () = assert!(LIST_LIMIT_MAX < u16::MAX);
 const _: () = assert!(SIGHTINGS_PER_FINDING_MAX > 0);
 const _: () = assert!(ACTIONS_PER_FINDING_MAX > 0);
 const _: () = assert!(SIGHTINGS_PRUNE_BATCH_MAX > 0);
+#[expect(clippy::as_conversions, reason = "u16 widens to usize and u64, as `From` isn't const")]
+const _: () = {
+    assert!(BATCH_ITEMS_MAX >= TRACKED_FINDINGS_MAX as usize);
+    assert!(BATCH_ITEMS_MAX.is_multiple_of(LIST_LIMIT_MAX as usize));
+    assert!((SIGHTINGS_PRUNE_BATCH_MAX as u64) * (LIST_LIMIT_MAX as u64) <= i64::MAX as u64);
+    assert!(
+        (SIGHTINGS_PER_FINDING_MAX as u64) + (SIGHTINGS_PRUNE_BATCH_MAX as u64) <= i64::MAX as u64
+    );
+};
 
 diesel::infix_operator!(
     PlusNonNegativeInteger,
@@ -330,11 +340,14 @@ pub async fn get_finding(
         .await
 }
 
-fn unique_sorted_fingerprints(
-    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
-) -> Vec<crate::types::sentinel::SentinelFingerprint> {
-    let unique: std::collections::BTreeSet<_> = fingerprints.iter().cloned().collect();
-    unique.into_iter().collect()
+fn unique_sorted<T: Ord + Clone>(items: &[T]) -> Vec<T> {
+    let unique: Vec<T> =
+        items.iter().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    assert!(unique.len() <= items.len());
+    if !items.is_empty() {
+        assert_ne!(unique.len(), 0);
+    }
+    unique
 }
 
 pub async fn get_finding_for_update(
@@ -353,23 +366,31 @@ pub async fn get_findings_for_update(
     connection: &mut crate::WriteConnection<'_>,
     fingerprints: &[crate::types::sentinel::SentinelFingerprint],
 ) -> Result<Vec<SentinelFinding>, crate::Error> {
+    assert!(
+        fingerprints.len() <= BATCH_ITEMS_MAX,
+        "get_findings_for_update batch size {} exceeds {BATCH_ITEMS_MAX}",
+        fingerprints.len()
+    );
     if fingerprints.is_empty() {
         return Ok(Vec::new());
     }
-    let unique = unique_sorted_fingerprints(fingerprints);
-    let limit = std::num::NonZeroU16::new(LIST_LIMIT_MAX)
-        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+    let unique = unique_sorted(fingerprints);
     let mut rows = Vec::with_capacity(unique.len());
     for chunk in unique.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+        let rows_max = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
         let locked = crate::schema::sentinel_findings::table
             .filter(crate::schema::sentinel_findings::fingerprint.eq_any(chunk))
             .order(crate::schema::sentinel_findings::fingerprint.asc())
             .for_update()
             .select(SentinelFinding::as_select())
-            .load_up_to(connection, limit)
+            .load_at_most(connection, rows_max)
             .await?;
         rows.extend(locked);
     }
+    assert!(rows.len() <= unique.len());
     Ok(rows)
 }
 
@@ -624,14 +645,21 @@ pub async fn latest_actions_for(
     connection: &mut crate::ReadConnection<'_>,
     fingerprints: &[crate::types::sentinel::SentinelFingerprint],
 ) -> Result<Vec<SentinelAction>, crate::Error> {
+    assert!(
+        fingerprints.len() <= BATCH_ITEMS_MAX,
+        "latest_actions_for batch size {} exceeds {BATCH_ITEMS_MAX}",
+        fingerprints.len()
+    );
     if fingerprints.is_empty() {
         return Ok(Vec::new());
     }
-    let unique = unique_sorted_fingerprints(fingerprints);
-    let limit = std::num::NonZeroU16::new(LIST_LIMIT_MAX)
-        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+    let unique = unique_sorted(fingerprints);
     let mut rows = Vec::with_capacity(unique.len());
     for chunk in unique.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+        let rows_max = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
         let latest = crate::schema::sentinel_actions::table
             .filter(crate::schema::sentinel_actions::fingerprint.eq_any(chunk))
             .distinct_on(crate::schema::sentinel_actions::fingerprint)
@@ -641,10 +669,11 @@ pub async fn latest_actions_for(
                 crate::schema::sentinel_actions::id.desc(),
             ))
             .select(SentinelAction::as_select())
-            .load_up_to(connection, limit)
+            .load_at_most(connection, rows_max)
             .await?;
         rows.extend(latest);
     }
+    assert!(rows.len() <= unique.len());
     Ok(rows)
 }
 
@@ -728,19 +757,25 @@ pub async fn withdraw_suggestions(
     ids: &[crate::types::SentinelActionId],
     reason: &crate::types::NonEmptyText,
 ) -> Result<Vec<SentinelAction>, crate::Error> {
+    assert!(
+        ids.len() <= BATCH_ITEMS_MAX,
+        "withdraw_suggestions batch size {} exceeds {BATCH_ITEMS_MAX}",
+        ids.len()
+    );
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let unique: Vec<_> =
-        ids.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let unique = unique_sorted(ids);
     let mut withdrawn = Vec::with_capacity(unique.len());
     for chunk in unique.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
         let completed_at = database_schema::sql_functions::greatest_timestamptz(
             crate::schema::sentinel_actions::created_at,
             connection.now().get(),
         )
         .nullable();
-        let max_rows = u16::try_from(chunk.len())
+        let rows_max = u16::try_from(chunk.len())
             .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
         let rows = diesel::update(
             crate::schema::sentinel_actions::table.filter(
@@ -757,10 +792,11 @@ pub async fn withdraw_suggestions(
             crate::schema::sentinel_actions::completed_at.eq(completed_at),
         ))
         .returning(SentinelAction::as_returning())
-        .get_at_most(connection, max_rows)
+        .get_at_most(connection, rows_max)
         .await?;
         withdrawn.extend(rows);
     }
+    assert!(withdrawn.len() <= unique.len());
     Ok(withdrawn)
 }
 
@@ -1230,7 +1266,7 @@ pub async fn stop_finding(
 struct PruneSightings<'a> {
     fingerprints: &'a [crate::types::sentinel::SentinelFingerprint],
     keep: i64,
-    limit: i64,
+    keep_max: i64,
 }
 
 impl database_runtime::WritableCte for PruneSightings<'_> {
@@ -1248,6 +1284,9 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for PruneSightings<'_>
         &'b self,
         mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
     ) -> diesel::QueryResult<()> {
+        assert_ne!(self.fingerprints.len(), 0);
+        assert!(self.keep > 0);
+        assert!(self.keep_max > self.keep);
         out.push_sql(
             "WITH excess AS (\
              SELECT id FROM (\
@@ -1263,8 +1302,8 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for PruneSightings<'_>
         >(self.fingerprints)?;
         out.push_sql(")) AS ranked WHERE rn > ");
         out.push_bind_param::<diesel::sql_types::BigInt, i64>(&self.keep)?;
-        out.push_sql(" LIMIT ");
-        out.push_bind_param::<diesel::sql_types::BigInt, i64>(&self.limit)?;
+        out.push_sql(" AND rn <= ");
+        out.push_bind_param::<diesel::sql_types::BigInt, i64>(&self.keep_max)?;
         out.push_sql(
             ") DELETE FROM sentinel_sightings \
              WHERE id = ANY(ARRAY(SELECT id FROM excess))",
@@ -1277,12 +1316,20 @@ pub async fn insert_sightings_bounded(
     connection: &mut crate::WriteConnection<'_>,
     sightings: &[NewSentinelSighting],
 ) -> Result<Vec<crate::types::SentinelSightingId>, crate::Error> {
+    assert!(
+        sightings.len() <= BATCH_ITEMS_MAX,
+        "insert_sightings_bounded batch size {} exceeds {BATCH_ITEMS_MAX}",
+        sightings.len()
+    );
     if sightings.is_empty() {
         return Ok(Vec::new());
     }
     let keep = i64::from(SIGHTINGS_PER_FINDING_MAX);
+    let keep_max = keep + i64::from(SIGHTINGS_PRUNE_BATCH_MAX);
     let mut inserted_ids = Vec::with_capacity(sightings.len());
     for chunk in sightings.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
         let values: Vec<_> = chunk
             .iter()
             .map(|row| {
@@ -1304,20 +1351,15 @@ pub async fn insert_sightings_bounded(
                 .get_exact(connection, expected)
                 .await?;
         inserted_ids.extend(ids);
-        let fingerprints: Vec<_> = chunk
-            .iter()
-            .map(|row| row.fingerprint.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let max_prune = usize::from(SIGHTINGS_PRUNE_BATCH_MAX) * fingerprints.len();
-        let limit =
-            i64::try_from(max_prune).unwrap_or_else(|_| unreachable!("max_prune fits in i64"));
-        let deleted = PruneSightings { fingerprints: &fingerprints, keep, limit }
-            .execute_at_most(connection, max_prune)
+        let chunk_fingerprints: Vec<_> = chunk.iter().map(|row| row.fingerprint.clone()).collect();
+        let fingerprints = unique_sorted(&chunk_fingerprints);
+        let prune_max = usize::from(SIGHTINGS_PRUNE_BATCH_MAX) * fingerprints.len();
+        let deleted = PruneSightings { fingerprints: &fingerprints, keep, keep_max }
+            .execute_at_most(connection, prune_max)
             .await?;
-        assert!(deleted <= max_prune);
+        assert!(deleted <= prune_max);
     }
+    assert_eq!(inserted_ids.len(), sightings.len());
     Ok(inserted_ids)
 }
 
@@ -1325,42 +1367,28 @@ pub async fn insert_action(
     connection: &mut crate::WriteConnection<'_>,
     action: &NewSentinelAction,
 ) -> Result<SentinelAction, crate::Error> {
-    let no_error: Option<&crate::types::NonEmptyText> = None;
-    let issue_repo = action.issue.as_ref().map(|issue| &issue.repo);
-    let issue_number = action.issue.as_ref().map(|issue| issue.number);
-    let issue_url = action.issue.as_ref().map(|issue| &issue.url);
-    diesel::insert_into(crate::schema::sentinel_actions::table)
-        .values((
-            crate::schema::sentinel_actions::fingerprint.eq(&action.fingerprint),
-            crate::schema::sentinel_actions::kind.eq(action.kind),
-            crate::schema::sentinel_actions::status.eq(action.status),
-            crate::schema::sentinel_actions::reason.eq(action.reason.as_ref()),
-            crate::schema::sentinel_actions::issue_repo.eq(issue_repo),
-            crate::schema::sentinel_actions::issue_number.eq(issue_number),
-            crate::schema::sentinel_actions::issue_url.eq(issue_url),
-            crate::schema::sentinel_actions::payload_json.eq(action.payload_json.as_ref()),
-            crate::schema::sentinel_actions::grade.eq(action.grade),
-            crate::schema::sentinel_actions::explained_at
-                .eq(action.explained.then_some(action.created_at)),
-            crate::schema::sentinel_actions::error_message.eq(no_error),
-            crate::schema::sentinel_actions::created_at.eq(action.created_at),
-            crate::schema::sentinel_actions::completed_at.eq(action.completed_at),
-        ))
-        .returning(SentinelAction::as_returning())
-        .get_one(connection)
-        .await
+    let mut rows = insert_actions(connection, std::slice::from_ref(action)).await?;
+    assert_eq!(rows.len(), 1);
+    Ok(rows.pop().unwrap_or_else(|| unreachable!("inserting one action returns one row")))
 }
 
 pub async fn insert_actions(
     connection: &mut crate::WriteConnection<'_>,
     actions: &[NewSentinelAction],
 ) -> Result<Vec<SentinelAction>, crate::Error> {
+    assert!(
+        actions.len() <= BATCH_ITEMS_MAX,
+        "insert_actions batch size {} exceeds {BATCH_ITEMS_MAX}",
+        actions.len()
+    );
     if actions.is_empty() {
         return Ok(Vec::new());
     }
     let no_error: Option<&crate::types::NonEmptyText> = None;
     let mut inserted = Vec::with_capacity(actions.len());
     for chunk in actions.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
         let values: Vec<_> = chunk
             .iter()
             .map(|action| {
@@ -1394,6 +1422,7 @@ pub async fn insert_actions(
             .await?;
         inserted.extend(rows);
     }
+    assert_eq!(inserted.len(), actions.len());
     Ok(inserted)
 }
 
@@ -1428,14 +1457,21 @@ pub async fn find_pending_actions(
     connection: &mut crate::ReadConnection<'_>,
     fingerprints: &[crate::types::sentinel::SentinelFingerprint],
 ) -> Result<Vec<SentinelAction>, crate::Error> {
+    assert!(
+        fingerprints.len() <= BATCH_ITEMS_MAX,
+        "find_pending_actions batch size {} exceeds {BATCH_ITEMS_MAX}",
+        fingerprints.len()
+    );
     if fingerprints.is_empty() {
         return Ok(Vec::new());
     }
-    let unique = unique_sorted_fingerprints(fingerprints);
-    let limit = std::num::NonZeroU16::new(LIST_LIMIT_MAX)
-        .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
+    let unique = unique_sorted(fingerprints);
     let mut rows = Vec::with_capacity(unique.len());
     for chunk in unique.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+        let rows_max = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
         let pending = crate::schema::sentinel_actions::table
             .filter(
                 crate::schema::sentinel_actions::fingerprint.eq_any(chunk).and(
@@ -1445,10 +1481,11 @@ pub async fn find_pending_actions(
             )
             .order(crate::schema::sentinel_actions::id.asc())
             .select(SentinelAction::as_select())
-            .load_up_to(connection, limit)
+            .load_at_most(connection, rows_max)
             .await?;
         rows.extend(pending);
     }
+    assert!(rows.len() <= unique.len());
     Ok(rows)
 }
 
@@ -2882,6 +2919,190 @@ mod tests {
                     row.status == crate::types::sentinel::SentinelActionStatus::Withdrawn
                         && row.reason.as_ref() == Some(&reason)
                 }));
+                Ok(())
+            }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn batched_sentinel_queries_handle_multiple_chunks_and_fair_pruning() {
+        use crate::Run as _;
+        use diesel::expression_methods::ExpressionMethods as _;
+        use diesel::query_dsl::QueryDsl as _;
+
+        let test_db = crate::testing::test_database().await;
+        let pool = crate::testing::pool(
+            test_db.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            crate::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+        )
+        .unwrap();
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let count = usize::from(crate::queries::sentinel::LIST_LIMIT_MAX) + 5;
+        let fingerprints: Vec<_> =
+            (0..count).map(|index| fingerprint(&format!("500000000000{index:04x}"))).collect();
+
+        Box::pin(crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| {
+                for fp in &fingerprints {
+                    let row = observed_finding(
+                        fp.clone(),
+                        crate::types::sentinel::SentinelFindingState::Held,
+                        now,
+                    );
+                    drop(
+                        crate::queries::sentinel::upsert_observed_finding(connection, &row).await?,
+                    );
+                }
+
+                let mut reversed = fingerprints.clone();
+                reversed.reverse();
+                let locked =
+                    crate::queries::sentinel::get_findings_for_update(connection, &reversed)
+                        .await?;
+                let locked_fps: Vec<_> = locked.into_iter().map(|row| row.fingerprint).collect();
+                assert_eq!(locked_fps, fingerprints);
+
+                let actions: Vec<_> = fingerprints
+                    .iter()
+                    .enumerate()
+                    .map(|(index, fp)| crate::queries::sentinel::NewSentinelAction {
+                        fingerprint: fp.clone(),
+                        kind: crate::types::sentinel::SentinelActionKind::Open,
+                        status: crate::types::sentinel::SentinelActionStatus::Suggested,
+                        reason: None,
+                        issue: None,
+                        payload_json: Some(serde_json::json!({ "index": index })),
+                        grade: None,
+                        explained: false,
+                        created_at: now,
+                        completed_at: None,
+                    })
+                    .collect();
+                let inserted_actions =
+                    crate::queries::sentinel::insert_actions(connection, &actions).await?;
+                assert_eq!(inserted_actions.len(), count);
+
+                let latest =
+                    crate::queries::sentinel::latest_actions_for(connection, &reversed).await?;
+                assert_eq!(latest.len(), count);
+
+                let action_ids: Vec<_> = inserted_actions.iter().map(|row| row.id).collect();
+                let reason =
+                    crate::types::NonEmptyText::try_from("chunk withdraw".to_owned()).unwrap();
+                let withdrawn = crate::queries::sentinel::withdraw_suggestions(
+                    connection,
+                    &action_ids,
+                    &reason,
+                )
+                .await?;
+                assert_eq!(withdrawn.len(), count);
+
+                let pending_actions: Vec<_> = fingerprints
+                    .iter()
+                    .enumerate()
+                    .map(|(index, fp)| crate::queries::sentinel::NewSentinelAction {
+                        fingerprint: fp.clone(),
+                        kind: crate::types::sentinel::SentinelActionKind::FileIssue,
+                        status: crate::types::sentinel::SentinelActionStatus::Enqueued,
+                        reason: None,
+                        issue: None,
+                        payload_json: Some(serde_json::json!({ "pending": index })),
+                        grade: None,
+                        explained: false,
+                        created_at: now + time::Duration::seconds(1),
+                        completed_at: None,
+                    })
+                    .collect();
+                drop(crate::queries::sentinel::insert_actions(connection, &pending_actions).await?);
+                let pending =
+                    crate::queries::sentinel::find_pending_actions(connection, &reversed).await?;
+                assert_eq!(pending.len(), count);
+
+                let bloated = &fingerprints[0];
+                let neighbor = &fingerprints[1];
+                let keep = usize::from(crate::queries::sentinel::SIGHTINGS_PER_FINDING_MAX);
+                let bloat_total =
+                    keep + usize::from(crate::queries::sentinel::SIGHTINGS_PRUNE_BATCH_MAX) + 20;
+                let bloat_values: Vec<_> = (0..bloat_total)
+                    .map(|step| {
+                        let at = now + time::Duration::seconds(i64::try_from(step).unwrap());
+                        (
+                            crate::schema::sentinel_sightings::fingerprint.eq(bloated),
+                            crate::schema::sentinel_sightings::seen_at.eq(at),
+                            crate::schema::sentinel_sightings::severity
+                                .eq(crate::types::sentinel::SentinelSeverity::Warning),
+                            crate::schema::sentinel_sightings::title.eq(title("bloated")),
+                            crate::schema::sentinel_sightings::evidence_json
+                                .eq(serde_json::json!({ "step": step })),
+                        )
+                    })
+                    .collect();
+                for chunk in
+                    bloat_values.chunks(usize::from(crate::queries::sentinel::LIST_LIMIT_MAX))
+                {
+                    diesel::insert_into(crate::schema::sentinel_sightings::table)
+                        .values(chunk)
+                        .execute_exact(connection, chunk.len())
+                        .await?;
+                }
+                let neighbor_seed: Vec<_> = (0..keep)
+                    .map(|step| crate::queries::sentinel::NewSentinelSighting {
+                        fingerprint: neighbor.clone(),
+                        seen_at: now + time::Duration::seconds(i64::try_from(step).unwrap()),
+                        severity: crate::types::sentinel::SentinelSeverity::Warning,
+                        title: title("neighbor"),
+                        evidence_json: serde_json::json!({ "step": step }),
+                    })
+                    .collect();
+                drop(
+                    crate::queries::sentinel::insert_sightings_bounded(connection, &neighbor_seed)
+                        .await?,
+                );
+                let pair_sightings = vec![
+                    crate::queries::sentinel::NewSentinelSighting {
+                        fingerprint: bloated.clone(),
+                        seen_at: now + time::Duration::hours(1),
+                        severity: crate::types::sentinel::SentinelSeverity::Warning,
+                        title: title("bloated latest"),
+                        evidence_json: serde_json::json!({ "latest": true }),
+                    },
+                    crate::queries::sentinel::NewSentinelSighting {
+                        fingerprint: neighbor.clone(),
+                        seen_at: now + time::Duration::hours(1),
+                        severity: crate::types::sentinel::SentinelSeverity::Warning,
+                        title: title("neighbor latest"),
+                        evidence_json: serde_json::json!({ "latest": true }),
+                    },
+                ];
+                let inserted_pair =
+                    crate::queries::sentinel::insert_sightings_bounded(connection, &pair_sightings)
+                        .await?;
+                assert_eq!(inserted_pair.len(), 2);
+
+                let neighbor_count: i64 = crate::schema::sentinel_sightings::table
+                    .filter(crate::schema::sentinel_sightings::fingerprint.eq(neighbor))
+                    .count()
+                    .load_one(connection)
+                    .await?;
+                assert_eq!(neighbor_count, i64::try_from(keep).unwrap());
+
+                let bloated_count: i64 = crate::schema::sentinel_sightings::table
+                    .filter(crate::schema::sentinel_sightings::fingerprint.eq(bloated))
+                    .count()
+                    .load_one(connection)
+                    .await?;
+                let expected_bloated = bloat_total + 1
+                    - usize::from(crate::queries::sentinel::SIGHTINGS_PRUNE_BATCH_MAX);
+                assert_eq!(bloated_count, i64::try_from(expected_bloated).unwrap());
+
+                let bloated_top =
+                    crate::queries::sentinel::list_sightings_for_finding(connection, bloated)
+                        .await?;
+                assert_eq!(bloated_top[0].evidence_json, serde_json::json!({ "latest": true }));
                 Ok(())
             }),
         ))
