@@ -375,4 +375,198 @@ mod tests {
         let kept: String = client.query_one(kept, &[]).await.unwrap().get(0);
         assert_eq!(kept, "[] [] []");
     }
+
+    #[tokio::test]
+    async fn batched_loop_queries_aggregate_usage_latest_runs_and_new_suggestions() {
+        let (test_database, client) = setup().await;
+        let connections = std::num::NonZeroU16::new(2).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+
+        client
+            .batch_execute(
+                "INSERT INTO analysts (name, pairing_sha256, pairing_expires_at, created_at)
+                 VALUES ('analyst-1', decode(repeat('aa', 32), 'hex'),
+                     now() + INTERVAL '1 hour', now())",
+            )
+            .await
+            .unwrap();
+        let analyst_id: i64 =
+            client.query_one("SELECT id FROM analysts", &[]).await.unwrap().get(0);
+
+        for name in ["Mixed", "NullCost", "ZeroCost", "Empty"] {
+            client.batch_execute(&new_loop(name, true, 5, 100_000)).await.unwrap();
+        }
+        let rows = client.query("SELECT id FROM loops ORDER BY id ASC", &[]).await.unwrap();
+        let ids: Vec<database::types::LoopId> = rows
+            .iter()
+            .map(|row| database::types::LoopId::try_from(row.get::<_, i64>(0)).unwrap())
+            .collect();
+        let [mixed, null_cost, zero_cost, empty] = [ids[0], ids[1], ids[2], ids[3]];
+
+        let insert_analysis = async |loop_id: database::types::LoopId,
+                                     state: &str,
+                                     analyst: Option<i64>,
+                                     input: i64,
+                                     output: i64,
+                                     cost: Option<i64>,
+                                     age_hours: i32|
+               -> i64 {
+            let (harness, summary) =
+                if state == "completed" { (Some("claude"), Some("Done.")) } else { (None, None) };
+            let sql = "
+                INSERT INTO analyses (public_id, project_id, kind, trigger, loop_id, state,
+                    attempts, analyst_id, harness, summary, input_tokens, output_tokens,
+                    cost_microusd, requested_at, finished_at, tour_json)
+                SELECT uuidv7(), id, 'suggest', 'manual', $1, $2::text::analysis_state, 1, $3,
+                    $4::text::analysis_harness, $5::text, $6::bigint, $7::bigint, $8::bigint,
+                    now() - make_interval(hours => $9), now(), '[]'
+                  FROM projects WHERE slug = 'elo'
+                RETURNING id";
+            client
+                .query_one(
+                    sql,
+                    &[
+                        &*loop_id, &state, &analyst, &harness, &summary, &input, &output, &cost,
+                        &age_hours,
+                    ],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        };
+
+        let _old_mixed =
+            insert_analysis(mixed, "completed", Some(analyst_id), 9_000, 1_000, Some(9_999), 200)
+                .await;
+        let _unstarted_cancelled =
+            insert_analysis(mixed, "cancelled", None, 777, 888, Some(5_000), 20).await;
+        let _started_cancelled =
+            insert_analysis(mixed, "cancelled", Some(analyst_id), 100, 50, Some(200), 10).await;
+        let latest_mixed =
+            insert_analysis(mixed, "completed", Some(analyst_id), 300, 40, None, 2).await;
+
+        let latest_null_cost =
+            insert_analysis(null_cost, "completed", Some(analyst_id), 10, 5, None, 3).await;
+        let latest_zero_cost =
+            insert_analysis(zero_cost, "completed", Some(analyst_id), 20, 0, Some(0), 1).await;
+
+        let add_suggestion = async |loop_id: database::types::LoopId,
+                                    analysis_id: i64,
+                                    title: &str,
+                                    dismissed: bool| {
+            let dismiss_sql = if dismissed {
+                format!(
+                    "UPDATE suggestions SET state = 'dismissed', dismiss_reason = 'No.'
+                      WHERE loop_id = {} AND title = '{title}';",
+                    *loop_id
+                )
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "BEGIN;
+                 INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title,
+                     problem, impact, recommended_position, state, created_at, state_changed_at,
+                     comparison_json)
+                 SELECT uuidv7(), {}, id, {analysis_id}, '{title}', 'Problem.', 'high', 0, 'new',
+                     now(), now(), '[]'
+                   FROM projects WHERE slug = 'elo';
+                 INSERT INTO suggestion_options (suggestion_id, position, title, summary, impact,
+                     scope, risk, risk_level, brief)
+                 SELECT id, position, 'Opt', 'So.', 'Much.', 'Small.', 'None.', 'low', 'Do it.'
+                   FROM suggestions, generate_series(0, 1) AS position
+                  WHERE loop_id = {} AND title = '{title}';
+                 {dismiss_sql}
+                 COMMIT",
+                *loop_id, *loop_id
+            );
+            client.batch_execute(&sql).await.unwrap();
+        };
+
+        add_suggestion(mixed, latest_mixed, "One", false).await;
+        add_suggestion(mixed, latest_mixed, "Two", false).await;
+        add_suggestion(mixed, latest_mixed, "Three", true).await;
+        add_suggestion(null_cost, latest_null_cost, "Gone", true).await;
+        add_suggestion(zero_cost, latest_zero_cost, "Fresh", false).await;
+
+        pool.read(async move |connection| {
+            let since = connection.now().get() - time::Duration::days(7);
+
+            assert!(
+                database::queries::loops::used_since_for_loops(connection, &[], since)
+                    .await?
+                    .is_empty()
+            );
+            assert!(
+                database::queries::loops::last_runs_for_loops(connection, &[]).await?.is_empty()
+            );
+            assert!(
+                database::queries::loops::last_run_requested_at_for_loops(connection, &[])
+                    .await?
+                    .is_empty()
+            );
+            assert!(
+                database::queries::suggestions::count_new_for_loops(connection, &[])
+                    .await?
+                    .is_empty()
+            );
+
+            let used =
+                database::queries::loops::used_since_for_loops(connection, &ids, since).await?;
+            assert_eq!(
+                used.get(&mixed).copied(),
+                Some(database::queries::loops::Used {
+                    runs: 2,
+                    tokens: 490,
+                    cost_microusd: Some(200),
+                })
+            );
+            assert_eq!(
+                used.get(&null_cost).copied(),
+                Some(database::queries::loops::Used { runs: 1, tokens: 15, cost_microusd: None })
+            );
+            assert_eq!(
+                used.get(&zero_cost).copied(),
+                Some(database::queries::loops::Used {
+                    runs: 1,
+                    tokens: 20,
+                    cost_microusd: Some(0),
+                })
+            );
+            assert!(!used.contains_key(&empty));
+
+            for &loop_id in &ids {
+                let single =
+                    database::queries::loops::used_since(connection, loop_id, since).await?;
+                assert_eq!(single, used.get(&loop_id).copied().unwrap_or_default());
+            }
+
+            let last_runs = database::queries::loops::last_runs_for_loops(connection, &ids).await?;
+            assert_eq!(last_runs.len(), 3);
+            assert_eq!(*last_runs[&mixed].id, latest_mixed);
+            assert_eq!(*last_runs[&null_cost].id, latest_null_cost);
+            assert_eq!(*last_runs[&zero_cost].id, latest_zero_cost);
+            assert!(!last_runs.contains_key(&empty));
+
+            let last_requested =
+                database::queries::loops::last_run_requested_at_for_loops(connection, &ids).await?;
+            assert_eq!(last_requested.len(), 3);
+            for (&loop_id, run) in &last_runs {
+                assert_eq!(last_requested.get(&loop_id), Some(&run.requested_at));
+            }
+
+            let counts =
+                database::queries::suggestions::count_new_for_loops(connection, &ids).await?;
+            assert_eq!(counts.len(), 2);
+            assert_eq!(counts.get(&mixed), Some(&2));
+            assert_eq!(counts.get(&zero_cost), Some(&1));
+            assert!(!counts.contains_key(&null_cost));
+            assert!(!counts.contains_key(&empty));
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }

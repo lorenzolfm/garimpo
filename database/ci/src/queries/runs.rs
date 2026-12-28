@@ -1233,41 +1233,7 @@ struct ProtectedArtifactBytesRow {
 }
 
 fn pg_numeric_to_u64_saturating(value: diesel::pg::data_types::PgNumeric) -> u64 {
-    const BASE: u64 = 10_000;
-    match value {
-        diesel::pg::data_types::PgNumeric::Positive { weight, scale, digits } => {
-            assert_eq!(scale, 0, "SUM(non_negative_bigint) has zero fractional scale");
-            if digits.is_empty() {
-                return 0;
-            }
-            let Ok(weight_usize) = usize::try_from(weight) else {
-                unreachable!("integer SUM(non_negative_bigint) has non-negative weight: {weight}");
-            };
-            let group_count = weight_usize.checked_add(1).unwrap_or_else(|| unreachable!());
-            assert!(
-                digits.len() <= group_count,
-                "integer SUM(non_negative_bigint) has no fractional groups"
-            );
-            let mut total = 0_u64;
-            for digit in &digits {
-                let group = u64::try_from(*digit)
-                    .unwrap_or_else(|_| unreachable!("PgNumeric digit is non-negative: {digit}"));
-                assert!(group < BASE, "PgNumeric digit is base 10000: {group}");
-                total = total.saturating_mul(BASE).saturating_add(group);
-            }
-            for _ in 0..(group_count - digits.len()) {
-                if total == 0 || total == u64::MAX {
-                    break;
-                }
-                total = total.saturating_mul(BASE);
-            }
-            total
-        },
-        diesel::pg::data_types::PgNumeric::Negative { .. }
-        | diesel::pg::data_types::PgNumeric::NaN => {
-            unreachable!("SUM(non_negative_bigint) is never negative or NaN")
-        },
-    }
+    database_schema::sql_functions::pg_numeric_to_u64_saturating(value)
 }
 
 pub async fn sum_protected_artifact_bytes(

@@ -8,7 +8,6 @@ pub const LOOPS_PER_PROJECT_MAX: u16 = 20;
 pub const CONTEXT_ITEMS_PER_PROJECT_MAX: u16 = 20;
 pub const ACTIVE_LOOPS_MAX: u16 = 1_000;
 pub const RUNS_LISTED_MAX: u16 = 20;
-const RUNS_COUNTED_MAX: u16 = 1_000;
 
 const fn nonzero(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -295,6 +294,68 @@ pub async fn list_runs(
         .await
 }
 
+pub async fn last_runs_for_loops(
+    connection: &mut crate::ReadConnection<'_>,
+    loop_ids: &[crate::types::LoopId],
+) -> Result<
+    std::collections::BTreeMap<crate::types::LoopId, crate::queries::analyses::Analysis>,
+    crate::Error,
+> {
+    assert!(loop_ids.len() <= usize::from(ACTIVE_LOOPS_MAX));
+    if loop_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let rows = crate::schema::analyses::table
+        .filter(crate::schema::analyses::loop_id.eq_any(loop_ids))
+        .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Suggest))
+        .distinct_on(crate::schema::analyses::loop_id)
+        .order((crate::schema::analyses::loop_id.asc(), crate::schema::analyses::id.desc()))
+        .select(crate::queries::analyses::Analysis::as_select())
+        .load_up_to(connection, const { nonzero(ACTIVE_LOOPS_MAX) })
+        .await?;
+    let mut by_loop = std::collections::BTreeMap::new();
+    for row in rows {
+        let Some(loop_id) = row.loop_id else {
+            unreachable!("filtered by loop_id = ANY($1)");
+        };
+        by_loop.insert(loop_id, row);
+    }
+    Ok(by_loop)
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::analyses)]
+struct LoopLastRunRequestedAt {
+    loop_id: Option<crate::types::LoopId>,
+    requested_at: time::OffsetDateTime,
+}
+
+pub async fn last_run_requested_at_for_loops(
+    connection: &mut crate::ReadConnection<'_>,
+    loop_ids: &[crate::types::LoopId],
+) -> Result<std::collections::BTreeMap<crate::types::LoopId, time::OffsetDateTime>, crate::Error> {
+    assert!(loop_ids.len() <= usize::from(ACTIVE_LOOPS_MAX));
+    if loop_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let rows: Vec<LoopLastRunRequestedAt> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::loop_id.eq_any(loop_ids))
+        .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Suggest))
+        .distinct_on(crate::schema::analyses::loop_id)
+        .order((crate::schema::analyses::loop_id.asc(), crate::schema::analyses::id.desc()))
+        .select(LoopLastRunRequestedAt::as_select())
+        .load_up_to(connection, const { nonzero(ACTIVE_LOOPS_MAX) })
+        .await?;
+    let mut by_loop = std::collections::BTreeMap::new();
+    for row in rows {
+        let Some(loop_id) = row.loop_id else {
+            unreachable!("filtered by loop_id = ANY($1)");
+        };
+        by_loop.insert(loop_id, row.requested_at);
+    }
+    Ok(by_loop)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Used {
     pub runs: u32,
@@ -302,16 +363,85 @@ pub struct Used {
     pub cost_microusd: Option<u64>,
 }
 
+type InputTokensSum =
+    database_schema::sql_functions::sum_non_negative_bigint<crate::schema::analyses::input_tokens>;
+type OutputTokensSum =
+    database_schema::sql_functions::sum_non_negative_bigint<crate::schema::analyses::output_tokens>;
+type CostMicrousdSum = database_schema::sql_functions::sum_nullable_non_negative_bigint<
+    crate::schema::analyses::cost_microusd,
+>;
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::analyses)]
-struct RunUse {
-    input_tokens: crate::types::NonNegativeBigint,
-    output_tokens: crate::types::NonNegativeBigint,
-    cost_microusd: Option<crate::types::NonNegativeBigint>,
+struct LoopUseRow {
+    loop_id: Option<crate::types::LoopId>,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    runs: i64,
+    #[diesel(
+        select_expression = database_schema::sql_functions::sum_non_negative_bigint(
+            crate::schema::analyses::input_tokens
+        )
+    )]
+    #[diesel(select_expression_type = InputTokensSum)]
+    input_tokens: Option<diesel::pg::data_types::PgNumeric>,
+    #[diesel(
+        select_expression = database_schema::sql_functions::sum_non_negative_bigint(
+            crate::schema::analyses::output_tokens
+        )
+    )]
+    #[diesel(select_expression_type = OutputTokensSum)]
+    output_tokens: Option<diesel::pg::data_types::PgNumeric>,
+    #[diesel(
+        select_expression = database_schema::sql_functions::sum_nullable_non_negative_bigint(
+            crate::schema::analyses::cost_microusd
+        )
+    )]
+    #[diesel(select_expression_type = CostMicrousdSum)]
+    cost_microusd: Option<diesel::pg::data_types::PgNumeric>,
 }
 
-fn unsigned(value: crate::types::NonNegativeBigint) -> u64 {
-    u64::try_from(*value).unwrap_or_else(|_| unreachable!("{} isn't negative", *value))
+pub async fn used_since_for_loops(
+    connection: &mut crate::ReadConnection<'_>,
+    loop_ids: &[crate::types::LoopId],
+    since: time::OffsetDateTime,
+) -> Result<std::collections::BTreeMap<crate::types::LoopId, Used>, crate::Error> {
+    assert!(loop_ids.len() <= usize::from(ACTIVE_LOOPS_MAX));
+    if loop_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let never_ran = crate::schema::analyses::state
+        .eq(crate::types::analyses::AnalysisState::Cancelled)
+        .and(crate::schema::analyses::analyst_id.is_null());
+    let rows: Vec<LoopUseRow> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::loop_id.eq_any(loop_ids))
+        .filter(crate::schema::analyses::requested_at.gt(since))
+        .filter(diesel::dsl::not(never_ran))
+        .group_by(crate::schema::analyses::loop_id)
+        .select(LoopUseRow::as_select())
+        .load_up_to(connection, const { nonzero(ACTIVE_LOOPS_MAX) })
+        .await?;
+    let mut by_loop = std::collections::BTreeMap::new();
+    for row in rows {
+        let Some(loop_id) = row.loop_id else {
+            unreachable!("filtered by loop_id = ANY($1)");
+        };
+        assert!(row.runs >= 0, "count(*) is non-negative: {}", row.runs);
+        let runs = u32::try_from(row.runs).unwrap_or(u32::MAX);
+        let input_tokens = row
+            .input_tokens
+            .map_or(0, database_schema::sql_functions::pg_numeric_to_u64_saturating);
+        let output_tokens = row
+            .output_tokens
+            .map_or(0, database_schema::sql_functions::pg_numeric_to_u64_saturating);
+        let cost_microusd =
+            row.cost_microusd.map(database_schema::sql_functions::pg_numeric_to_u64_saturating);
+        by_loop.insert(
+            loop_id,
+            Used { runs, tokens: input_tokens.saturating_add(output_tokens), cost_microusd },
+        );
+    }
+    Ok(by_loop)
 }
 
 pub async fn used_since(
@@ -319,29 +449,8 @@ pub async fn used_since(
     loop_id: crate::types::LoopId,
     since: time::OffsetDateTime,
 ) -> Result<Used, crate::Error> {
-    let never_ran = crate::schema::analyses::state
-        .eq(crate::types::analyses::AnalysisState::Cancelled)
-        .and(crate::schema::analyses::analyst_id.is_null());
-    let rows: Vec<RunUse> = crate::schema::analyses::table
-        .filter(crate::schema::analyses::loop_id.eq(Some(loop_id)))
-        .filter(crate::schema::analyses::requested_at.gt(since))
-        .filter(diesel::dsl::not(never_ran))
-        .select(RunUse::as_select())
-        .load_up_to(connection, const { nonzero(RUNS_COUNTED_MAX) })
-        .await?;
-    let mut used = Used::default();
-    for run in rows {
-        used.runs += 1;
-        used.tokens = used
-            .tokens
-            .saturating_add(unsigned(run.input_tokens))
-            .saturating_add(unsigned(run.output_tokens));
-        if let Some(cost) = run.cost_microusd {
-            used.cost_microusd =
-                Some(used.cost_microusd.unwrap_or(0).saturating_add(unsigned(cost)));
-        }
-    }
-    Ok(used)
+    let used = used_since_for_loops(connection, &[loop_id], since).await?;
+    Ok(used.get(&loop_id).copied().unwrap_or_default())
 }
 
 #[derive(
