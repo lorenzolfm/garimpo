@@ -124,6 +124,12 @@ fn build_config(
 }
 
 pub fn run(data: &[u8]) {
+    if let Ok(body) = std::str::from_utf8(data)
+        && let Some(items) = features::before_merge::unchecked(body)
+    {
+        assert!(items.len() <= 16384);
+        assert!(!items.contains('\0'));
+    }
     for event_name in ["push", "pull_request", "check_run", "check_suite"] {
         if let Ok(project_config::ParsedWebhookEvent::Event(event)) =
             project_config::parse_github_webhook(event_name, data)

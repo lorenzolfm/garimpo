@@ -2449,7 +2449,14 @@ where
 }
 
 #[derive(serde::Deserialize)]
+struct WebhookPullRequestHead {
+    sha: String,
+}
+
+#[derive(serde::Deserialize)]
 struct WebhookPullRequestBody {
+    body: Option<String>,
+    head: Option<WebhookPullRequestHead>,
     number: Option<i64>,
     state: Option<String>,
     merged: Option<bool>,
@@ -2467,7 +2474,7 @@ struct WebhookPullRequestPayload {
 
 fn extract_pull_request_webhook_record(
     payload: &[u8],
-) -> Result<database::queries::pull_requests::PullRequestRecord, String> {
+) -> Result<(database::queries::pull_requests::PullRequestRecord, WebhookPullRequestBody), String> {
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: WebhookPullRequestPayload =
         serde_json::from_slice(payload).map_err(|error| format!("invalid JSON: {error}"))?;
@@ -2525,12 +2532,15 @@ fn extract_pull_request_webhook_record(
             .map_err(|error| {
                 format!("invalid pull_request.updated_at '{raw_updated_at}': {error}")
             })?;
-    Ok(database::queries::pull_requests::PullRequestRecord {
-        number,
-        author,
-        state,
-        github_updated_at,
-    })
+    Ok((
+        database::queries::pull_requests::PullRequestRecord {
+            number,
+            author,
+            state,
+            github_updated_at,
+        },
+        pr,
+    ))
 }
 
 async fn observe_pull_request_webhook_in_tx(
@@ -2546,7 +2556,7 @@ async fn observe_pull_request_webhook_in_tx(
     let Some(project_id) = project_id else {
         return Ok(());
     };
-    let record = match extract_pull_request_webhook_record(payload) {
+    let (record, pr) = match extract_pull_request_webhook_record(payload) {
         Ok(record) => record,
         Err(reason) => {
             tracing::warn!(
@@ -2558,6 +2568,30 @@ async fn observe_pull_request_webhook_in_tx(
         },
     };
     database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await?;
+    if matches!(action, Some("opened" | "reopened" | "synchronize" | "edited" | "closed"))
+        && database::queries::before_merge::lock_enabled(connection, project_id).await?
+    {
+        let snapshot = if record.state == database::types::PullRequestState::Open {
+            let Some(head) =
+                pr.head.and_then(|head| database::types::Commit::try_from(head.sha.as_str()).ok())
+            else {
+                tracing::warn!(project_id = *project_id, "missing or invalid checklist head");
+                return Ok(());
+            };
+            database::queries::before_merge::Snapshot::open(
+                record.number,
+                record.github_updated_at,
+                head,
+                pr.body.as_deref().and_then(crate::before_merge::unchecked),
+            )
+        } else {
+            database::queries::before_merge::Snapshot::closed(
+                record.number,
+                record.github_updated_at,
+            )
+        };
+        crate::before_merge::observe_locked(connection, project_id, &snapshot).await?;
+    }
     if crate::machine_minutes::is_label_change(event_name.as_str(), action) {
         crate::machine_minutes::enqueue_for_label_change(connection, project_id, record.number)
             .await?;
@@ -4268,6 +4302,7 @@ mod tests {
                     enabled: true,
                     managed_in_git: true,
                     hold_bot_pull_requests: false,
+                    before_merge_check: false,
                     created_at: now,
                     updated_at: now,
                 };
@@ -4675,6 +4710,7 @@ mod tests {
             enabled: true,
             managed_in_git: false,
             hold_bot_pull_requests: false,
+            before_merge_check: false,
             created_at: now,
             updated_at: now,
         };

@@ -6931,6 +6931,7 @@ mod tests {
             enabled: true,
             managed_in_git: true,
             hold_bot_pull_requests: false,
+            before_merge_check: false,
             created_at: now,
             updated_at: now,
         };

@@ -665,6 +665,63 @@ impl JobKind {
     pub const fn is_batch(self) -> bool {
         matches!(self, Self::Fuzz | Self::Mutation)
     }
+
+    #[must_use]
+    const fn same(left: Self, right: Self) -> bool {
+        match (left, right) {
+            (Self::NixEval, Self::NixEval)
+            | (Self::NixBuild, Self::NixBuild)
+            | (Self::Step, Self::Step)
+            | (Self::Fuzz, Self::Fuzz)
+            | (Self::Mutation, Self::Mutation) => true,
+            (Self::NixEval | Self::NixBuild | Self::Step | Self::Fuzz | Self::Mutation, _) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobKinds {
+    kinds: [JobKind; JobKind::ALL.len()],
+    len: u8,
+}
+
+impl JobKinds {
+    pub const BUILD: Self = Self::from_const(&[JobKind::NixBuild, JobKind::Step]);
+
+    #[must_use]
+    pub const fn from_const(kinds: &[JobKind]) -> Self {
+        assert!(!kinds.is_empty(), "job kinds must not be empty");
+        assert!(kinds.len() <= JobKind::ALL.len(), "too many job kinds");
+        let mut stored = [JobKind::NixEval; JobKind::ALL.len()];
+        let mut index = 0;
+        let mut len: u8 = 0;
+        while index < kinds.len() {
+            let candidate = kinds[index];
+            let mut prior = 0;
+            while prior < index {
+                assert!(!JobKind::same(stored[prior], candidate), "duplicate job kind");
+                prior += 1;
+            }
+            stored[index] = candidate;
+            index += 1;
+            len += 1;
+        }
+        assert!(len > 0);
+        Self { kinds: stored, len }
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[JobKind] {
+        let len = usize::from(self.len);
+        assert!(len > 0);
+        assert!(len <= self.kinds.len());
+        &self.kinds[..len]
+    }
+
+    #[must_use]
+    pub fn contains(&self, kind: JobKind) -> bool {
+        self.as_slice().contains(&kind)
+    }
 }
 
 crate::types::diesel_macros::impl_sql_enum!(JobKind as "job_kind" over JobKind);
@@ -1250,5 +1307,36 @@ mod tests {
         assert!(!crate::types::JobState::Succeeded.ended_without_success());
         assert!(crate::types::JobState::Cancelled.ended_without_success());
         assert!(crate::types::JobState::Preempted.ended_without_success());
+    }
+
+    #[test]
+    fn job_kinds_preserves_unique_non_empty_set() {
+        assert_eq!(
+            crate::types::JobKinds::BUILD.as_slice(),
+            &[crate::types::JobKind::NixBuild, crate::types::JobKind::Step],
+        );
+        assert!(crate::types::JobKinds::BUILD.contains(crate::types::JobKind::NixBuild));
+        assert!(crate::types::JobKinds::BUILD.contains(crate::types::JobKind::Step));
+        assert!(!crate::types::JobKinds::BUILD.contains(crate::types::JobKind::NixEval));
+        assert!(!crate::types::JobKinds::BUILD.contains(crate::types::JobKind::Fuzz));
+        assert!(!crate::types::JobKinds::BUILD.contains(crate::types::JobKind::Mutation));
+        let all = crate::types::JobKinds::from_const(crate::types::JobKind::ALL);
+        assert_eq!(all.as_slice(), crate::types::JobKind::ALL);
+    }
+
+    #[test]
+    #[should_panic(expected = "job kinds must not be empty")]
+    fn job_kinds_rejects_empty() {
+        assert_eq!(crate::types::JobKinds::from_const(&[]).as_slice(), []);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate job kind")]
+    fn job_kinds_rejects_duplicate() {
+        let kinds = crate::types::JobKinds::from_const(&[
+            crate::types::JobKind::Step,
+            crate::types::JobKind::Step,
+        ]);
+        assert_eq!(kinds.as_slice(), []);
     }
 }

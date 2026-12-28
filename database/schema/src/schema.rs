@@ -1179,6 +1179,32 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::GitCommit;
+    use super::sql_types::PositiveBigint;
+
+    before_merge_checks (project_id, head_sha) {
+        project_id -> Int8,
+        head_sha -> GitCommit,
+        github_check_run_id -> PositiveBigint,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::GitCommit;
+
+    before_merge_pull_requests (project_id, number) {
+        project_id -> Int8,
+        number -> PositiveBigint,
+        github_updated_at -> Timestamptz,
+        head_sha -> Nullable<GitCommit>,
+        unchecked -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonEmptyText;
     use super::sql_types::GitRefName;
     use super::sql_types::IanaTimeZone;
@@ -2479,6 +2505,7 @@ diesel::table! {
         hold_bot_pull_requests -> Nullable<Tautology>,
         raise_pull_requests -> Nullable<Tautology>,
         ignore_pull_request_results -> Nullable<Tautology>,
+        before_merge_check -> Nullable<Tautology>,
     }
 }
 
@@ -3097,6 +3124,8 @@ diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_database_evidence -> analyst_insights (insight_id));
 diesel::joinable!(analyst_insight_evidence -> data_source_feeds (feed_id));
+diesel::joinable!(before_merge_checks -> projects (project_id));
+diesel::joinable!(before_merge_pull_requests -> projects (project_id));
 diesel::joinable!(ci_schedule_firings -> projects (project_id));
 diesel::joinable!(ci_schedule_firings -> runs (run_id));
 diesel::joinable!(ci_schedules -> projects (project_id));

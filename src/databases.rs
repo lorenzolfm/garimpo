@@ -161,7 +161,10 @@ const _: () = assert!(all_names_distinct(&ALL));
 
 const _: () = assert!(all_checkouts_under(&ALL, crate::shutdown::WAIT_MIN));
 
-const _: () = assert!(garimpo::outbox::SLOTS_MAX * 2 <= OUTBOX.connections_max().get());
+const _: () = assert!(
+    garimpo::outbox::SLOTS_MAX + garimpo::outbox::WRITE_PERMITS.get()
+        <= OUTBOX.connections_max().get()
+);
 
 const LEADER_REAPER_CONNECTIONS: usize = 1;
 

@@ -345,7 +345,7 @@ describe("inbox page", () => {
     assert.doesNotMatch(body, /aria-label="Start: 2 services/);
   });
 
-  it("names the recommended fix under the title, and leaves the line out without one", async () => {
+  it("keeps the recommended fix out of collapsed rows so rows stay single-line", async () => {
     const fixed = member({ recommendedFix: "Delete <old> images" });
     const shared = ["bazarr", "sonarr"].map((subject, index) =>
       member({ item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) }, subject }),
@@ -358,15 +358,14 @@ describe("inbox page", () => {
       ]),
     ];
     const { body } = await visit("/inbox");
-    const fixes = [...body.matchAll(/<span[^>]*>Fix:<\/span>\s*([^<]*?(?:&lt;[^<]*)?)\s*<\/p>/g)];
-    assert.deepEqual(
-      fixes.map(([, fix]) => fix),
-      ["Delete &lt;old> images", "Add a second disk"],
-    );
-    assert.match(body, /2 together[^]*?Add a second disk|Add a second disk[^]*?2 together/);
+    const [mainHtml = ""] = body.match(/<main[\s\S]*?<\/main>/) ?? [];
+    assert.doesNotMatch(mainHtml, /<span[^>]*>Fix:<\/span>/);
+    assert.doesNotMatch(mainHtml, /Delete &lt;old> images/);
+    assert.doesNotMatch(mainHtml, /Add a second disk/);
+    assert.match(mainHtml, /2 together/);
   });
 
-  it("says why programs restarted together under the title of their row", async () => {
+  it("keeps correlation notes out of collapsed rows and omits since on events", async () => {
     const members = ["api", "blog", "cart"].map((subject, index) =>
       member({
         item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) },
@@ -384,7 +383,7 @@ describe("inbox page", () => {
     const { body } = await visit("/inbox");
     assert.match(body, /restarted at the same time\s*<\/span>/, "an event has no since");
     const [found = ""] = body.match(/restarted at the same time\s*<\/span>[^]*?<\/li>/) ?? [];
-    assert.match(found, /<p title="node-1 restarted[^>]*>\s*node-1 restarted at 09:12 UTC, just/);
+    assert.doesNotMatch(found, /node-1 restarted at 09:12 UTC/);
     assert.doesNotMatch(found, /Fix:/);
   });
 

@@ -1689,6 +1689,7 @@ fn declared_project(
         cache_name: None,
         cache_push_branches: database::types::ci::CachePushBranches::default(),
         hold_bot_pull_requests: false,
+        before_merge_check: false,
         raise_pull_requests: false,
         enabled: true,
         reuse_pull_request_results: true,

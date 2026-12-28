@@ -67,6 +67,7 @@ pub use self::enums::CiScheduleSkipReason;
 pub use self::enums::CommitPusher;
 pub use self::enums::FailureCause;
 pub use self::enums::JobKind;
+pub use self::enums::JobKinds;
 pub use self::enums::JobLeaseLane;
 pub use self::enums::JobLogStream;
 pub use self::enums::JobState;

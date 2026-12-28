@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { isLifecycleState, type LifecycleState } from "$lib/visual-system";
+  import StateIcon from "./StateIcon.svelte";
+
   export type StatusTone = "ok" | "error" | "warning" | "info" | "neutral";
   export type StatusSize = "sm" | "md";
 
@@ -10,19 +13,21 @@
   interface StatusSizeStyle {
     readonly container: string;
     readonly dot: string;
+    readonly icon: string;
     readonly label: string;
   }
 
   interface Props {
     tone: StatusTone;
     label: string;
+    state?: LifecycleState;
     pulse?: boolean;
     live?: boolean;
     size?: StatusSize;
     title?: string;
   }
 
-  let { tone, label, pulse = false, live = true, size = "md", title }: Props = $props();
+  let { tone, label, state, pulse = false, live = true, size = "md", title }: Props = $props();
 
   const toneStyles: Record<StatusTone, StatusToneStyle> = {
     ok: {
@@ -51,11 +56,13 @@
     sm: {
       container: "gap-1.5 px-2.5 py-0.5",
       dot: "h-1.5 w-1.5",
+      icon: "h-3.5 w-3.5",
       label: "font-mono text-xs font-medium tracking-tight",
     },
     md: {
-      container: "gap-2.5 px-3.5 py-1.5",
+      container: "gap-2 px-3 py-1",
       dot: "h-2 w-2",
+      icon: "h-3.5 w-3.5",
       label: "font-mono text-xs font-medium tracking-tight",
     },
   };
@@ -72,6 +79,9 @@
     if (sizeStyle === undefined) {
       throw new Error(`Invariant violation: unknown StatusSize ${String(size)}`);
     }
+    if (state !== undefined && !isLifecycleState(state)) {
+      throw new Error(`Invariant violation: unknown LifecycleState ${String(state)}`);
+    }
     return { toneStyle, sizeStyle };
   });
 </script>
@@ -85,14 +95,22 @@
     resolved.toneStyle.container,
   ]}
 >
-  <span
-    aria-hidden="true"
-    class={[
-      "shrink-0 rounded-full",
-      resolved.sizeStyle.dot,
-      resolved.toneStyle.dot,
-      pulse && "animate-pulse",
-    ]}
-  ></span>
+  {#if state !== undefined}
+    <StateIcon
+      {state}
+      colored={false}
+      class={[resolved.sizeStyle.icon, pulse && "motion-safe:animate-pulse"]}
+    />
+  {:else}
+    <span
+      aria-hidden="true"
+      class={[
+        "shrink-0 rounded-full",
+        resolved.sizeStyle.dot,
+        resolved.toneStyle.dot,
+        pulse && "motion-safe:animate-pulse",
+      ]}
+    ></span>
+  {/if}
   <span class={resolved.sizeStyle.label}>{label}</span>
 </span>
