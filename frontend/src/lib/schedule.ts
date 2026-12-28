@@ -363,6 +363,76 @@ export function groupCiScheduleRunsByDay(
   return byDay;
 }
 
+export function hasCiScheduleRunsInWeek(
+  schedules: readonly CiScheduleRunsView[],
+  weekStartDateKey: string,
+  timeZone: string,
+): boolean {
+  assertInvariant(
+    parseDateKey(weekStartDateKey) !== null,
+    "hasCiScheduleRunsInWeek requires a valid weekStartDateKey",
+  );
+  assertInvariant(
+    isValidIanaTimeZone(timeZone),
+    "hasCiScheduleRunsInWeek requires a valid IANA time zone",
+  );
+  const days = new Set(weekDateKeys(weekStartDateKey));
+  for (const schedule of schedules) {
+    switch (schedule.runs.kind) {
+      case "each":
+        for (const occurrence of schedule.runs.occurrences) {
+          const at = new Date(occurrence.scheduledAt);
+          assertInvariant(
+            !Number.isNaN(at.getTime()),
+            "CI schedule occurrence scheduledAt must be a valid date",
+          );
+          if (days.has(localDateKey(at, timeZone))) {
+            return true;
+          }
+        }
+        break;
+      case "hourly":
+        for (const hour of schedule.runs.hours) {
+          const at = new Date(hour.startsAt);
+          assertInvariant(
+            !Number.isNaN(at.getTime()),
+            "CI schedule hour startsAt must be a valid date",
+          );
+          if (days.has(localDateKey(at, timeZone))) {
+            return true;
+          }
+        }
+        break;
+      default:
+        return assertNever(schedule.runs);
+    }
+  }
+  return false;
+}
+
+export function shouldShowEmptySlotsBanner(
+  filters: ScheduleFilters,
+  filteredSlotsCount: number,
+  hasVisibleCiRuns: boolean,
+): boolean {
+  assertInvariant(Number.isInteger(filteredSlotsCount), "filteredSlotsCount must be an integer");
+  assertInvariant(filteredSlotsCount >= 0, "filteredSlotsCount must be non-negative");
+  if (!hasActiveScheduleFilters(filters)) {
+    return false;
+  }
+  if (filteredSlotsCount > 0) {
+    return false;
+  }
+  if (filters.machine || filters.kind) {
+    return true;
+  }
+  assertInvariant(
+    Boolean(filters.project),
+    "active filter without machine or kind must have a project",
+  );
+  return !hasVisibleCiRuns;
+}
+
 export interface CiCalendarStatus {
   label: string;
   tone: StatusTone | "missed";

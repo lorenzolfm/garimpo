@@ -2385,6 +2385,54 @@ describe("schedule SSR and accessibility", () => {
     });
     assert.match(projectOnlyEmptyOccurrences.body, /No slots match the current filters/);
 
+    const projectOnlyOutOfWeekEach = renderWith({
+      ciScheduleRuns: [
+        {
+          ...eachCiRun,
+          runs: {
+            kind: "each",
+            occurrences: [
+              { scheduledAt: "2026-12-13T23:00:00.000Z", outcome: { kind: "missed" } },
+              { scheduledAt: "2026-12-21T03:00:00.000Z", outcome: { kind: "upcoming" } },
+            ],
+          },
+        },
+      ],
+    });
+    assert.match(projectOnlyOutOfWeekEach.body, /No slots match the current filters/);
+
+    const projectOnlyOutOfWeekHourly = renderWith({
+      ciScheduleRuns: [
+        {
+          ...hourlyCiRun,
+          runs: {
+            kind: "hourly",
+            hours: [
+              {
+                startsAt: "2026-12-21T03:00:00.000Z",
+                upcoming: 4,
+                started: 0,
+                skipped: 0,
+                missed: 0,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    assert.match(projectOnlyOutOfWeekHourly.body, /No slots match the current filters/);
+
+    const projectOnlyOtherProjectRuns = renderWith({
+      ciScheduleRuns: [
+        {
+          ...eachCiRun,
+          projectPublicId: OTHER_PROJECT_ID,
+          projectSlug: "garimpo",
+        },
+      ],
+    });
+    assert.match(projectOnlyOtherProjectRuns.body, /No slots match the current filters/);
+
     const withMachineFilter = renderWith({
       machineFilter: "m1",
       ciScheduleRuns: [eachCiRun],
@@ -2396,6 +2444,86 @@ describe("schedule SSR and accessibility", () => {
       ciScheduleRuns: [eachCiRun],
     });
     assert.match(withKindFilter.body, /No slots match the current filters/);
+
+    assert.equal(
+      scheduleLib.hasCiScheduleRunsInWeek(
+        [
+          {
+            ...eachCiRun,
+            runs: {
+              kind: "each",
+              occurrences: [
+                { scheduledAt: "2026-12-14T01:00:00.000Z", outcome: { kind: "missed" } },
+              ],
+            },
+          },
+        ],
+        "2026-12-14",
+        "UTC",
+      ),
+      true,
+    );
+    assert.equal(
+      scheduleLib.hasCiScheduleRunsInWeek(
+        [
+          {
+            ...eachCiRun,
+            runs: {
+              kind: "each",
+              occurrences: [
+                { scheduledAt: "2026-12-14T01:00:00.000Z", outcome: { kind: "missed" } },
+              ],
+            },
+          },
+        ],
+        "2026-12-14",
+        "America/Sao_Paulo",
+      ),
+      false,
+    );
+    assert.equal(
+      scheduleLib.hasCiScheduleRunsInWeek(
+        [
+          {
+            ...eachCiRun,
+            runs: {
+              kind: "each",
+              occurrences: [
+                { scheduledAt: "2026-12-21T01:00:00.000Z", outcome: { kind: "upcoming" } },
+              ],
+            },
+          },
+        ],
+        "2026-12-14",
+        "America/Sao_Paulo",
+      ),
+      true,
+    );
+
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({}, 0, false), false);
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, 1, false), false);
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, 0, true), false);
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, 0, false), true);
+    assert.equal(
+      scheduleLib.shouldShowEmptySlotsBanner({ project: "elo", machine: "m1" }, 0, true),
+      true,
+    );
+    assert.equal(
+      scheduleLib.shouldShowEmptySlotsBanner({ project: "elo", kind: "fuzz" }, 0, true),
+      true,
+    );
+    assert.throws(
+      () => scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, -1, false),
+      /non-negative/,
+    );
+    assert.throws(
+      () => scheduleLib.hasCiScheduleRunsInWeek([], "not-a-date", "UTC"),
+      /valid weekStartDateKey/,
+    );
+    assert.throws(
+      () => scheduleLib.hasCiScheduleRunsInWeek([], "2026-12-14", "Not/A_Zone"),
+      /valid IANA time zone/,
+    );
   });
 
   describe("week calendar", () => {

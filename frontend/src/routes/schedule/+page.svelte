@@ -50,11 +50,13 @@
     formatWeekRangeLabel,
     formatWorkerOptionLabel,
     hasActiveScheduleFilters,
+    hasCiScheduleRunsInWeek,
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
     localDateTimeToUtcMs,
     resolveNextUp,
+    shouldShowEmptySlotsBanner,
     startOfWeekDateKey,
     workerMetadataBadges,
     type BatchKindName,
@@ -436,19 +438,10 @@
     filterCiSchedulesByProject(data.ciScheduleRuns, activeFilters.project),
   );
   const hasVisibleCiScheduleRuns = $derived(
-    filteredCiScheduleRuns.some((schedule) =>
-      schedule.runs.kind === "each"
-        ? schedule.runs.occurrences.length > 0
-        : schedule.runs.hours.length > 0,
-    ),
-  );
-  const isProjectOnlyFilter = $derived(
-    Boolean(activeFilters.project) && !activeFilters.machine && !activeFilters.kind,
+    hasCiScheduleRunsInWeek(filteredCiScheduleRuns, data.weekStart, browserTimeZone),
   );
   const showEmptySlotsBanner = $derived(
-    hasActiveFilters &&
-      filteredSlots.length === 0 &&
-      !(isProjectOnlyFilter && hasVisibleCiScheduleRuns),
+    shouldShowEmptySlotsBanner(activeFilters, filteredSlots.length, hasVisibleCiScheduleRuns),
   );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
