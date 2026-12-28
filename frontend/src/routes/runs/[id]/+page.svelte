@@ -82,6 +82,7 @@
     runTimes,
     shortSha,
     stateTone,
+    summarizeNetworkFailures,
     deployWaitText,
     waitBannerTitle,
     type JobView,
@@ -243,6 +244,7 @@
   const hasRecoveryWaiting = $derived(waitingJobs.some((job) => isRecovering(job, now)));
   const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
+  const failingNetworkSummary = $derived(summarizeNetworkFailures(failingJobs));
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
   );
@@ -1451,11 +1453,22 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <span aria-hidden="true" class="h-2 w-2 shrink-0 rounded-full bg-status-error-dot"></span>
-          <p class="font-mono text-xs font-semibold text-status-error-text">
-            {failingJobs.length} failing {failingJobs.length === 1 ? "job" : "jobs"}
+          <p class="font-mono text-xs font-semibold text-status-error-text tabular-nums">
+            <span>{failingJobs.length} failing {failingJobs.length === 1 ? "job" : "jobs"}</span>
+            {#if failingNetworkSummary.networkOnly > 0}
+              <span>· {failingNetworkSummary.networkOnly} network only</span>
+            {/if}
           </p>
         </div>
-        <span class="font-mono text-xs text-fg-secondary">Select a job to inspect its logs</span>
+        {#if failingNetworkSummary.allNetworkOnly}
+          <span class="font-mono text-xs font-medium text-status-warning-text">
+            {failingJobs.length === 1
+              ? "This failing job hit a transient network fetch — safe to rerun failed jobs"
+              : "All failing jobs hit transient network fetches — safe to rerun failed jobs"}
+          </span>
+        {:else}
+          <span class="font-mono text-xs text-fg-secondary">Select a job to inspect its logs</span>
+        {/if}
       </div>
       {#if hasGroupedFailingBanner}
         <div class="mt-2.5 space-y-2.5" data-failing-groups>
@@ -1503,6 +1516,15 @@
                           exit {item.job.exitCode}
                         </span>
                       {/if}
+                      {#if item.job.networkFailure}
+                        <span
+                          class="shrink-0 rounded border border-status-warning-border
+                                 bg-status-warning-bg px-1.5 py-0.5 font-mono text-[11px]
+                                 leading-none font-medium text-status-warning-text"
+                        >
+                          network
+                        </span>
+                      {/if}
                     </Button>
                   {/each}
                 </div>
@@ -1530,6 +1552,15 @@
                 {#if entry.job.exitCode !== null}
                   <span class="shrink-0 text-[11px] text-fg-muted">exit {entry.job.exitCode}</span>
                 {/if}
+                {#if entry.job.networkFailure}
+                  <span
+                    class="shrink-0 rounded border border-status-warning-border
+                           bg-status-warning-bg px-1.5 py-0.5 font-mono text-[11px] leading-none
+                           font-medium text-status-warning-text"
+                  >
+                    network
+                  </span>
+                {/if}
               </Button>
             {/if}
           {/each}
@@ -1556,6 +1587,15 @@
               <span class="shrink-0 text-[11px] text-fg-secondary">{jobStateLabel(job.state)}</span>
               {#if job.exitCode !== null}
                 <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
+              {/if}
+              {#if job.networkFailure}
+                <span
+                  class="shrink-0 rounded border border-status-warning-border
+                         bg-status-warning-bg px-1.5 py-0.5 font-mono text-[11px] leading-none
+                         font-medium text-status-warning-text"
+                >
+                  network
+                </span>
               {/if}
             </Button>
           {/each}
@@ -1699,6 +1739,15 @@
             />
           {:else}
             <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
+          {/if}
+          {#if job.networkFailure}
+            <span
+              class="shrink-0 rounded border border-status-warning-border bg-status-warning-bg
+                     px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium
+                     text-status-warning-text"
+            >
+              network
+            </span>
           {/if}
         </div>
       </div>
@@ -1952,6 +2001,9 @@
                 size="sm"
                 live={false}
               />
+              {#if selectedJob.networkFailure}
+                <StatusBadge tone="warning" label="network fetch" size="sm" live={false} />
+              {/if}
               {#if selectedRetryCountdown !== null}
                 <StatusBadge tone="warning" label="retry backoff" size="sm" live={false} />
               {:else if selectedJob.lostLeaseTerminal}
@@ -2023,6 +2075,20 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.networkFailure}
+            <div
+              data-network-failure-callout
+              class="flex items-center gap-2.5 border-b border-status-warning-border
+                     bg-status-warning-bg px-5 py-2.5 text-xs text-status-warning-text"
+            >
+              <span aria-hidden="true" class="h-2 w-2 shrink-0 rounded-full bg-status-warning-dot"
+              ></span>
+              <p>
+                <span class="font-semibold">Network-only failure:</span>
+                This job failed only on a network fetch. Safe to retry without code changes.
+              </p>
+            </div>
+          {/if}
           {#if selectedJob.failureCause}
             <div
               class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
@@ -2033,9 +2099,7 @@
                 <span class="font-medium text-fg-primary">
                   Cause: {failureCauseLabel(selectedJob.failureCause)}.
                 </span>
-                {selectedJob.networkFailure
-                  ? "This job failed only on a network fetch."
-                  : failureCauseDescription(selectedJob.failureCause)}
+                {failureCauseDescription(selectedJob.failureCause)}
               </p>
               {#if selectedJob.failureLine}
                 <p class="mt-1 font-mono wrap-anywhere">{selectedJob.failureLine}</p>

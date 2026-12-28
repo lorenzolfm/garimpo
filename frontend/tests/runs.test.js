@@ -292,6 +292,46 @@ describe("runs helpers", () => {
       label: "Reused",
     });
   });
+
+  it("summarizes network-only failures among failing jobs", () => {
+    assert.deepEqual(runsLib.summarizeNetworkFailures([]), {
+      total: 0,
+      networkOnly: 0,
+      allNetworkOnly: false,
+    });
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { networkFailure: false },
+        { networkFailure: undefined },
+        {},
+      ]),
+      {
+        total: 3,
+        networkOnly: 0,
+        allNetworkOnly: false,
+      },
+    );
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { networkFailure: false },
+        { networkFailure: true },
+        { networkFailure: true },
+      ]),
+      {
+        total: 3,
+        networkOnly: 2,
+        allNetworkOnly: false,
+      },
+    );
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([{ networkFailure: true }, { networkFailure: true }]),
+      {
+        total: 2,
+        networkOnly: 2,
+        allNetworkOnly: true,
+      },
+    );
+  });
 });
 
 describe("markdown parser", () => {

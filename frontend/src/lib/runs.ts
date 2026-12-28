@@ -326,6 +326,29 @@ export function jobStatusBadge(
   return { tone: stateTone(job.state), label: jobStateLabel(job.state) };
 }
 
+export type NetworkFailureSummary = {
+  readonly total: number;
+  readonly networkOnly: number;
+  readonly allNetworkOnly: boolean;
+};
+
+export function summarizeNetworkFailures(
+  failingJobs: readonly Pick<JobView, "networkFailure">[],
+): NetworkFailureSummary {
+  const total = failingJobs.length;
+  let networkOnly = 0;
+  for (const job of failingJobs) {
+    if (job.networkFailure === true) {
+      networkOnly += 1;
+    }
+  }
+  return {
+    total,
+    networkOnly,
+    allNetworkOnly: total > 0 && networkOnly === total,
+  };
+}
+
 export type JobResourceUsageView = {
   peakMemoryMib: number | null;
   cpuTimeMs: string | null;
