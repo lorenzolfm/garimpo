@@ -7,6 +7,21 @@ enum Signature<'bytes> {
     Raw(&'bytes [u8]),
 }
 
+enum PreparedSignature<'bytes> {
+    Signed(Vec<u8>),
+    Flipped(Vec<u8>),
+    Raw(&'bytes [u8]),
+}
+
+impl PreparedSignature<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Signed(bytes) | Self::Flipped(bytes) => bytes,
+            Self::Raw(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Debug, arbitrary::Arbitrary)]
 enum AuthenticatorData<'bytes> {
     Built(crate::webauthn_response::AuthenticatorData<'bytes>),
@@ -78,22 +93,24 @@ fn run_with_signer(
     };
     let signature = match input.signature {
         Signature::Signed => {
-            std::borrow::Cow::Owned(sign(input.algorithm, &authenticator.bytes, &client_data.bytes))
+            let signed = sign(input.algorithm, &authenticator.bytes, &client_data.bytes);
+            assert_ne!(signed, [0_u8; 0]);
+            PreparedSignature::Signed(signed)
         },
         Signature::Flipped { index, mask } => {
             let mut flipped = sign(input.algorithm, &authenticator.bytes, &client_data.bytes);
             assert_ne!(flipped, [0_u8; 0]);
             let length = flipped.len();
             flipped[index % length] ^= mask.get();
-            std::borrow::Cow::Owned(flipped)
+            PreparedSignature::Flipped(flipped)
         },
-        Signature::Raw(bytes) => std::borrow::Cow::Borrowed(bytes),
+        Signature::Raw(bytes) => PreparedSignature::Raw(bytes),
     };
     let stored_counter = webauthn::Counter::from(input.stored_counter);
     let assertion = webauthn::Assertion {
         client_data_json: &client_data.bytes,
         authenticator_data: &authenticator.bytes,
-        signature: &signature,
+        signature: signature.bytes(),
         user_handle: input.user_handle,
     };
     let signed_in = crate::webauthn_response::relying_party().verify_assertion(
@@ -121,7 +138,7 @@ fn run_with_signer(
         },
         (webauthn::Counter::At(_), _) => None,
     });
-    let valid = matches!(input.signature, Signature::Signed)
+    let valid = matches!(signature, PreparedSignature::Signed(_))
         && client_data.valid
         && input.user_handle.is_none_or(|given| given == stored_user_handle)
         && authenticator.valid
@@ -134,9 +151,23 @@ fn run_with_signer(
         },
     };
     assert_eq!(Some(signed_in), expected);
-    if !matches!(input.signature, Signature::Signed) {
-        let signed = sign(input.algorithm, &authenticator.bytes, &client_data.bytes);
-        assert_eq!(signature.as_ref(), signed.as_slice(), "only the key's own signature signs in");
+    match signature {
+        PreparedSignature::Signed(_) => {},
+        PreparedSignature::Flipped(flipped) => {
+            let signed = sign(input.algorithm, &authenticator.bytes, &client_data.bytes);
+            assert_ne!(signed, [0_u8; 0]);
+            assert_eq!(
+                flipped.as_slice(),
+                signed.as_slice(),
+                "only the key's own signature signs in",
+            );
+            unreachable!("a flipped signature cannot equal the key's own signature");
+        },
+        PreparedSignature::Raw(raw) => {
+            let signed = sign(input.algorithm, &authenticator.bytes, &client_data.bytes);
+            assert_ne!(signed, [0_u8; 0]);
+            assert_eq!(raw, signed.as_slice(), "only the key's own signature signs in");
+        },
     }
     assert!(crate::webauthn_response::signs_client_data(
         &client_data.bytes,
@@ -154,9 +185,13 @@ fn run_with_signer(
 
 #[cfg(test)]
 mod tests {
+    const ALGORITHMS: [(u8, webauthn::Algorithm); 2] =
+        [(0, webauthn::Algorithm::Es256), (1, webauthn::Algorithm::Ed25519)];
     const CHALLENGE: [u8; webauthn::CHALLENGE_BYTES] = [0x11; webauthn::CHALLENGE_BYTES];
     const STORED_COUNTER: u32 = 7;
     const STORED_USER_HANDLE: [u8; super::USER_HANDLE_BYTES] = [0x22; super::USER_HANDLE_BYTES];
+
+    const _: () = assert!(ALGORITHMS.len() == webauthn::ALGORITHMS.len());
 
     fn parse(data: &[u8]) -> super::Input<'_> {
         <super::Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
@@ -166,7 +201,7 @@ mod tests {
     }
 
     fn valid_prefix(algorithm_byte: u8) -> Vec<u8> {
-        let mut data = Vec::with_capacity(64);
+        let mut data = Vec::new();
         data.extend_from_slice(&CHALLENGE);
         data.push(algorithm_byte);
         data.extend_from_slice(&STORED_COUNTER.to_le_bytes());
@@ -216,54 +251,82 @@ mod tests {
 
     #[test]
     fn signed_flipped_and_raw_variants_pass_assertions() {
-        for algorithm_byte in [0_u8, 1_u8] {
+        for (algorithm_byte, expected_algorithm) in ALGORITHMS {
             let signed = signed_input(algorithm_byte);
             let parsed_signed = parse(&signed);
+            assert_eq!(parsed_signed.algorithm.public_key().algorithm(), expected_algorithm);
             assert!(matches!(parsed_signed.signature, super::Signature::Signed));
             assert!(parsed_signed.user_handle.is_none());
             assert!(parsed_signed.client_data.is_none());
             assert!(parsed_signed.authenticator_data.is_none());
             let mut sign_calls = 0_usize;
-            super::run_with_signer(&signed, |algorithm, auth, client| {
+            super::run_with_signer(&signed, |algorithm, authenticator_data, client_data| {
                 sign_calls += 1;
-                algorithm.sign(auth, client)
+                algorithm.sign(authenticator_data, client_data)
             });
             assert_eq!(sign_calls, 1);
             super::run(&signed);
 
             let flipped = flipped_input(algorithm_byte);
-            assert!(matches!(parse(&flipped).signature, super::Signature::Flipped { .. }));
+            let parsed_flipped = parse(&flipped);
+            assert_eq!(parsed_flipped.algorithm.public_key().algorithm(), expected_algorithm);
+            assert!(matches!(parsed_flipped.signature, super::Signature::Flipped { .. }));
             let mut flipped_sign_calls = 0_usize;
-            super::run_with_signer(&flipped, |algorithm, auth, client| {
+            super::run_with_signer(&flipped, |algorithm, authenticator_data, client_data| {
                 flipped_sign_calls += 1;
-                algorithm.sign(auth, client)
+                algorithm.sign(authenticator_data, client_data)
             });
             assert_eq!(flipped_sign_calls, 1);
             super::run(&flipped);
 
             let expected_signature = valid_signature_for(parsed_signed.algorithm);
             let raw_valid = raw_input(algorithm_byte, &expected_signature);
+            let parsed_raw = parse(&raw_valid);
+            assert_eq!(parsed_raw.algorithm.public_key().algorithm(), expected_algorithm);
             assert!(matches!(
-                parse(&raw_valid).signature,
+                parsed_raw.signature,
                 super::Signature::Raw(bytes) if bytes == expected_signature.as_slice()
             ));
             let mut raw_valid_sign_calls = 0_usize;
-            super::run_with_signer(&raw_valid, |algorithm, auth, client| {
+            super::run_with_signer(&raw_valid, |algorithm, authenticator_data, client_data| {
                 raw_valid_sign_calls += 1;
-                algorithm.sign(auth, client)
+                algorithm.sign(authenticator_data, client_data)
             });
             assert_eq!(raw_valid_sign_calls, 1);
             super::run(&raw_valid);
+
+            let mismatched = std::panic::catch_unwind(|| {
+                super::run_with_signer(&raw_valid, |algorithm, authenticator_data, client_data| {
+                    let mut wrong = algorithm.sign(authenticator_data, client_data);
+                    wrong[0] ^= 0x01;
+                    wrong
+                });
+            });
+            assert!(mismatched.is_err());
         }
     }
 
     #[test]
     fn raw_rejected_inputs_bypass_signing() {
-        for algorithm_byte in [0_u8, 1_u8] {
-            for raw_bytes in [b"".as_slice(), b"not a valid signature".as_slice()] {
+        for (algorithm_byte, expected_algorithm) in ALGORITHMS {
+            let signed_bytes = signed_input(algorithm_byte);
+            let signed = parse(&signed_bytes);
+            assert_eq!(signed.algorithm.public_key().algorithm(), expected_algorithm);
+            let mut flipped_signature = valid_signature_for(signed.algorithm);
+            let last = flipped_signature.len() - 1;
+            flipped_signature[last] ^= 0x01;
+
+            for raw_bytes in
+                [b"".as_slice(), b"not a valid signature".as_slice(), flipped_signature.as_slice()]
+            {
                 let raw_invalid = raw_input(algorithm_byte, raw_bytes);
+                let parsed = parse(&raw_invalid);
+                assert_eq!(parsed.algorithm.public_key().algorithm(), expected_algorithm);
+                assert!(parsed.user_handle.is_none());
+                assert!(parsed.client_data.is_none());
+                assert!(parsed.authenticator_data.is_none());
                 assert!(matches!(
-                    parse(&raw_invalid).signature,
+                    parsed.signature,
                     super::Signature::Raw(bytes) if bytes == raw_bytes
                 ));
                 super::run_with_signer(&raw_invalid, |_, _, _| {
