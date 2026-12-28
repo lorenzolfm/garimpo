@@ -150,6 +150,25 @@ many minutes the PR adds, and lists them per job:
 **Upgrade the server and every worker, including the MacBook, before adding `[machine_minutes]`.**
 Older ones reject unknown keys in `garimpo.toml`.
 
+For manual steps, put a checklist in the pull request description:
+
+```markdown
+## Before merge
+
+- [ ] Create the directory on the host
+- [x] Add the deploy secret
+```
+
+**Upgrade the server to this version first**, then set `before_merge_check = true` in the project's
+`[[projects]]` entry in `projects.toml`. It defaults to off. Workers need no upgrade.
+The server posts `garimpo / before merge` on open PRs, including drafts and held bot PRs.
+It lists unchecked tasks under `Before merge` or `Before merging` and passes when there are none,
+even without a section. Editing the description updates the check without starting a run.
+If PRs share a head commit, all of their checklists must pass.
+
+The check is separate from `garimpo / all`. Make it a required check on GitHub to block merges.
+Anyone who can edit the description can tick a box. Use it as a reminder, never as a security control.
+
 Each step runs once by default. Set `retries` from 0 to 3 for extra attempts after a failure or
 timeout. With `retries = 2`, garimpo waits one minute before the second attempt and five minutes
 before the third. A fourth attempt also waits five minutes. The worker slot is free during each

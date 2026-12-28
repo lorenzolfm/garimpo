@@ -9,6 +9,7 @@ pub mod admin_user_totps;
 pub mod admin_users;
 pub mod analyses;
 pub mod analysts;
+pub mod before_merge;
 pub mod cron_runs;
 pub mod crons;
 pub mod data_sources;

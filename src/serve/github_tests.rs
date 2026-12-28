@@ -151,6 +151,7 @@ struct MockGithubState {
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    open_pulls: tokio::sync::Mutex<Vec<serde_json::Value>>,
     pull_request_labels: tokio::sync::Mutex<std::collections::BTreeMap<u64, Vec<String>>>,
     hook: webhook_recovery::MockHook,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
@@ -181,6 +182,7 @@ impl MockGithubState {
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            open_pulls: tokio::sync::Mutex::new(Vec::new()),
             pull_request_labels: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             hook: webhook_recovery::MockHook::default(),
             verifier,
@@ -258,6 +260,38 @@ async fn mock_github_handler(
             )
                 .into_response(),
         };
+    }
+
+    if method == axum::http::Method::POST
+        && path == "/graphql"
+        && parsed["query"].as_str().is_some_and(|query| query.contains("pullRequests("))
+    {
+        assert_eq!(auth, "Bearer ghs_short_lived_clone_token_ci_read_only");
+        let variables = &parsed["variables"];
+        assert_eq!(variables["owner"], "lorenzolfm");
+        assert_eq!(variables["repo"], "garimpo");
+        let size = usize::try_from(variables["size"].as_u64().unwrap()).unwrap();
+        let after = variables["after"].as_str().map_or(0, |v| v.parse::<u64>().unwrap());
+        let pulls = state.open_pulls.lock().await;
+        let mut remaining = pulls.iter().filter(|pull| pull["number"].as_u64().unwrap() > after);
+        let nodes: Vec<_> = remaining
+            .by_ref()
+            .take(size)
+            .map(|pull| {
+                serde_json::json!({
+                    "number": pull["number"],
+                    "headRefOid": pull["head"]["sha"],
+                    "updatedAt": pull["updated_at"],
+                    "body": pull["body"],
+                })
+            })
+            .collect();
+        let end = nodes.last().map(|node| node["number"].to_string());
+        return axum::Json(serde_json::json!({"data":{"repository":{"pullRequests":{
+            "nodes": nodes,
+            "pageInfo":{"hasNextPage":remaining.next().is_some(), "endCursor":end}
+        }}}}))
+        .into_response();
     }
 
     if method == axum::http::Method::GET
