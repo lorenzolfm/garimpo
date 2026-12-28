@@ -186,16 +186,21 @@ mod tests {
             suggested("acme/web", now() - time::Duration::HOUR + second),
         ];
         let budget = super::Budget::new(limits, &made, now());
-        assert_eq!((budget.all.total.hour, budget.all.total.day), (1, 3));
+        assert_eq!(budget.all.total.hour, 1);
+        assert_eq!(budget.all.total.day, 3);
 
         let critical_limits =
             super::Limits { per_hour: 2, per_day: 3, per_repo_per_hour: 2, per_repo_per_day: 3 };
         let ops = crate::config::Repo::parse("acme/ops").unwrap();
         let spent = [suggested("acme/ops", now()), suggested("acme/ops", now())];
         let mut budget = super::Budget::new(critical_limits, &spent, now());
+        let hour_full = Err(crate::triage::Hold::HourBudget);
+        assert_eq!(budget.try_spend(&ops, super::Urgency::Normal), hour_full);
         assert_eq!(budget.try_spend(&ops, super::Urgency::Critical), Ok(()));
         assert_eq!(budget.try_spend(&ops, super::Urgency::Critical), Ok(()));
-        assert_eq!((budget.all.total.hour, budget.critical.total.hour), (4, 2));
+        assert_eq!(budget.try_spend(&ops, super::Urgency::Critical), hour_full);
+        assert_eq!(budget.all.total.hour, 4);
+        assert_eq!(budget.critical.total.hour, 2);
 
         let hour_ago = now() - time::Duration::HOUR;
         let spent = [
@@ -204,7 +209,8 @@ mod tests {
             critical("acme/ops", now() - time::Duration::DAY),
         ];
         let budget = super::Budget::new(critical_limits, &spent, now());
-        assert_eq!((budget.all.total.day, budget.critical.total.day), (2, 2));
+        assert_eq!(budget.all.total.day, 2);
+        assert_eq!(budget.critical.total.day, 2);
     }
 
     #[test]
@@ -215,10 +221,12 @@ mod tests {
 
         let spent = [withdrawn("acme/ops", earlier), suggested("acme/web", earlier)];
         let budget = super::Budget::new(limits, &spent, now());
-        assert_eq!((budget.all.total.hour, budget.all.total.day), (0, 1));
+        assert_eq!(budget.all.total.hour, 0);
+        assert_eq!(budget.all.total.day, 1);
 
         let comes_and_goes = [withdrawn("acme/ops", now())];
         let budget = super::Budget::new(limits, &comes_and_goes, now());
-        assert_eq!((budget.all.total.hour, budget.all.total.day), (1, 0));
+        assert_eq!(budget.all.total.hour, 1);
+        assert_eq!(budget.all.total.day, 0);
     }
 }
