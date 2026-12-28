@@ -467,23 +467,19 @@ async fn flaky_observe_batches_queries_across_projects_and_filters_non_build_kin
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
     let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(spans.clone())
         .build();
     let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("flaky-test"));
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
 
     let test_db = database::testing::test_database().await;
     let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
     let pool = database::testing::pool(test_db.url(), std::num::NonZeroU16::new(2).unwrap(), wait)
         .unwrap();
     let (db, conn) = tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
-    let db_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let db_task = tokio::spawn(conn);
     db.batch_execute(
         "INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
              consumed_at)
@@ -572,15 +568,28 @@ async fn flaky_observe_batches_queries_across_projects_and_filters_non_build_kin
     };
 
     let alpha = add_project("alpha", "alpha", 2001).await;
-    let alpha_fail = add_job(alpha, "check", "step", "failed", 4, 1).await;
-    record_failed(alpha_fail, 1, "alpha::flake").await;
-    add_job(alpha, "check", "step", "succeeded", 3, 1).await;
 
     for (kind, name) in [("nix_eval", "eval"), ("fuzz", "fuzz"), ("mutation", "mut")] {
         let failed = add_job(alpha, name, kind, "failed", 4, 1).await;
         record_failed(failed, 1, &format!("ignored::{kind}")).await;
         add_job(alpha, name, kind, "succeeded", 3, 1).await;
     }
+
+    spans.reset();
+    let non_build_only =
+        database::within(database::Budget::of(1), features::sentinel::flaky::observe(&pool))
+            .await
+            .unwrap();
+    assert_eq!(non_build_only.findings.len(), 0);
+    assert_eq!(
+        count_statements(),
+        4,
+        "no build jobs must skip attempts, branches, and failed tests"
+    );
+
+    let alpha_fail = add_job(alpha, "check", "step", "failed", 4, 1).await;
+    record_failed(alpha_fail, 1, "alpha::flake").await;
+    add_job(alpha, "check", "step", "succeeded", 3, 1).await;
 
     spans.reset();
     let one = database::within(database::Budget::of(1), features::sentinel::flaky::observe(&pool))
@@ -632,4 +641,5 @@ async fn flaky_observe_batches_queries_across_projects_and_filters_non_build_kin
 
     drop(db);
     db_task.abort();
+    drop(subscriber);
 }

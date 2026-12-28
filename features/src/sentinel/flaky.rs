@@ -1,11 +1,14 @@
 const READ_PER_SWEEP_MAX: usize = 20;
 const LOG_BYTES_PER_SWEEP_MAX: usize = 64 * 1024 * 1024;
 const TESTS_STORED_MAX: usize = 100;
-const BUILD_JOB_KINDS: [database::types::JobKind; 2] =
-    [database::types::JobKind::NixBuild, database::types::JobKind::Step];
+const BUILD_JOB_KINDS: database::types::JobKinds = database::types::JobKinds::BUILD;
 
 const _: () = assert!(READ_PER_SWEEP_MAX > 0);
 const _: () = assert!(TESTS_STORED_MAX > sentinel::flaky::TESTS_PER_FAILURE_MAX);
+const _: () = assert!(
+    database::queries::projects::LIST_LIMIT_MAX
+        <= database::queries::performance::BATCH_WINDOW_PROJECTS_MAX
+);
 
 #[derive(Debug, Default)]
 pub struct Seen {
@@ -67,6 +70,7 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
     pool.read(async move |connection| {
         let now = connection.now().get();
         let since = now - sentinel::flaky::WINDOW;
+        assert!(since < now);
         let mut fixed_at = std::collections::BTreeMap::new();
         let outcomes = database::queries::sentinel_learning::outcomes_since(
             connection,
@@ -98,14 +102,24 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
             })
             .collect();
         let project_ids: Vec<_> = targets.iter().map(|(project, _)| project.id).collect();
-        let jobs_by_project = database::queries::performance::list_projects_jobs_in_window(
+        assert_eq!(project_ids.len(), targets.len());
+        assert!(project_ids.len() <= usize::from(database::queries::projects::LIST_LIMIT_MAX));
+        assert!(project_ids.windows(2).all(|pair| pair[0] < pair[1]));
+        if project_ids.is_empty() {
+            return Ok(Seen::default());
+        }
+        let mut jobs_by_project = database::queries::performance::list_projects_jobs_in_window(
             connection,
             &project_ids,
-            &BUILD_JOB_KINDS,
+            BUILD_JOB_KINDS,
             since,
             now,
         )
         .await?;
+        assert!(jobs_by_project.len() <= project_ids.len());
+        if jobs_by_project.is_empty() {
+            return Ok(Seen::default());
+        }
         let runs: std::collections::BTreeMap<_, _> =
             database::queries::sentinel_learning::run_branches(connection, &project_ids, since)
                 .await?
@@ -115,7 +129,7 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
         let read: NamesByAttempt = database::queries::sentinel_learning::failed_tests(
             connection,
             &project_ids,
-            &BUILD_JOB_KINDS,
+            BUILD_JOB_KINDS,
             since,
         )
         .await?
@@ -131,8 +145,8 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
         };
         let mut findings = Vec::new();
         for (project, repo) in targets {
-            let jobs = jobs_by_project.get(&project.id).map_or(&[][..], Vec::as_slice);
-            let attempts = project_attempts(connection, jobs, &runs, &read, &mut reader).await?;
+            let jobs = jobs_by_project.remove(&project.id).unwrap_or_default();
+            let attempts = project_attempts(connection, &jobs, &runs, &read, &mut reader).await?;
             let slug = project.slug.as_str();
             let flakes = sentinel::flaky::detect(&attempts, |name| {
                 let fingerprint = crate::sentinel::db_fingerprint(
@@ -147,6 +161,8 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
                 flakes.into_iter().map(|flake| sentinel::detect::flaky(slug, &repo, flake)),
             );
         }
+        assert!(jobs_by_project.is_empty());
+        assert!(reader.newly_read.len() <= READ_PER_SWEEP_MAX);
         Ok(Seen { findings, newly_read: reader.newly_read })
     })
     .await
@@ -189,11 +205,7 @@ async fn project_attempts(
 ) -> Result<Vec<sentinel::flaky::Attempt>, database::Error> {
     let mut attempts = Vec::new();
     for job in jobs {
-        assert!(
-            matches!(job.kind, database::types::JobKind::NixBuild | database::types::JobKind::Step),
-            "unexpected job kind {:?}",
-            job.kind,
-        );
+        assert!(BUILD_JOB_KINDS.contains(job.kind), "unexpected job kind {:?}", job.kind);
         let Some(run) = runs.get(&job.run_id) else { continue };
         let cached = crate::performance::is_cached(job);
         for (attempt, class, at, after) in dated_attempts(job) {

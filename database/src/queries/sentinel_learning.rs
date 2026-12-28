@@ -16,6 +16,11 @@ pub const FLAKY_REPOS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_02
 pub const FLAKES_LEFT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const PRUNED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwrap();
 
+const _: () = assert!(
+    crate::queries::projects::LIST_LIMIT_MAX
+        <= crate::queries::performance::BATCH_WINDOW_PROJECTS_MAX
+);
+
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
@@ -352,6 +357,9 @@ pub async fn run_branches(
     project_ids: &[crate::types::ProjectId],
     since: time::OffsetDateTime,
 ) -> Result<Vec<RunBranch>, crate::Error> {
+    assert!(
+        project_ids.len() <= usize::from(crate::queries::performance::BATCH_WINDOW_PROJECTS_MAX)
+    );
     if project_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -377,10 +385,13 @@ pub struct FailedTests {
 pub async fn failed_tests(
     connection: &mut crate::ReadConnection<'_>,
     project_ids: &[crate::types::ProjectId],
-    kinds: &[crate::types::JobKind],
+    kinds: crate::types::JobKinds,
     since: time::OffsetDateTime,
 ) -> Result<Vec<FailedTests>, crate::Error> {
-    if project_ids.is_empty() || kinds.is_empty() {
+    assert!(
+        project_ids.len() <= usize::from(crate::queries::performance::BATCH_WINDOW_PROJECTS_MAX)
+    );
+    if project_ids.is_empty() {
         return Ok(Vec::new());
     }
     crate::schema::job_failed_tests::table
@@ -392,7 +403,7 @@ pub async fn failed_tests(
             crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
         .filter(crate::schema::runs::project_id.eq_any(project_ids))
-        .filter(crate::schema::jobs::kind.eq_any(kinds))
+        .filter(crate::schema::jobs::kind.eq_any(kinds.as_slice()))
         .filter(crate::schema::runs::created_at.ge(since))
         .order((
             crate::schema::job_failed_tests::job_id.desc(),
