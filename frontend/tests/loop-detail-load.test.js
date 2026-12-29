@@ -176,6 +176,11 @@ describe("loop detail loader", () => {
             filePath: "docs/missing.md",
             status: loops.ContextFileStatus.MISSING,
           },
+          {
+            title: "Missing doc",
+            filePath: "docs/missing.md",
+            status: loops.ContextFileStatus.MISSING,
+          },
         ],
       }),
     ];

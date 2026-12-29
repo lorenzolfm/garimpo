@@ -494,14 +494,56 @@ pub async fn project_repo(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
 #[diesel(table_name = crate::schema::project_context_items)]
+struct ContextRow {
+    public_id: crate::types::Uuidv7,
+    kind: crate::types::loops::ContextKind,
+    title: crate::types::loops::LoopName,
+    url: Option<crate::types::loops::ContextUrl>,
+    body: Option<crate::types::loops::LoopText>,
+    file_path: Option<crate::types::loops::ContextFilePath>,
+    as_instruction: Option<crate::types::Tautology>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextItem {
     pub public_id: crate::types::Uuidv7,
-    pub kind: crate::types::loops::ContextKind,
     pub title: crate::types::loops::LoopName,
-    pub url: Option<crate::types::loops::ContextUrl>,
-    pub body: Option<crate::types::loops::LoopText>,
-    pub file_path: Option<crate::types::loops::ContextFilePath>,
-    pub as_instruction: bool,
+    pub content: NewContext,
+}
+
+impl TryFrom<ContextRow> for ContextItem {
+    type Error = crate::Error;
+
+    fn try_from(row: ContextRow) -> Result<Self, Self::Error> {
+        let content = match (row.kind, row.url, row.body, row.file_path, row.as_instruction) {
+            (crate::types::loops::ContextKind::Link, Some(url), body, None, None) => {
+                NewContext::Link { url, body }
+            },
+            (crate::types::loops::ContextKind::Note, None, Some(body), None, None) => {
+                NewContext::Note(body)
+            },
+            (crate::types::loops::ContextKind::Instruction, None, Some(body), None, None) => {
+                NewContext::Instruction(body)
+            },
+            (crate::types::loops::ContextKind::DesignSystem, Some(url), Some(body), None, None) => {
+                NewContext::DesignSystem { url, body }
+            },
+            (
+                crate::types::loops::ContextKind::RepoFile,
+                None,
+                body,
+                Some(file_path),
+                as_instruction,
+            ) => NewContext::RepoFile { file_path, as_instruction: as_instruction.is_some(), body },
+            _ => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!("project_context_items row {} violates fields_by_kind", *row.public_id)
+                        .into(),
+                )));
+            },
+        };
+        Ok(Self { public_id: row.public_id, title: row.title, content })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,7 +566,8 @@ pub enum NewContext {
 }
 
 impl NewContext {
-    const fn kind(&self) -> crate::types::loops::ContextKind {
+    #[must_use]
+    pub const fn kind(&self) -> crate::types::loops::ContextKind {
         match self {
             Self::Link { .. } => crate::types::loops::ContextKind::Link,
             Self::Note(_) => crate::types::loops::ContextKind::Note,
@@ -534,14 +577,16 @@ impl NewContext {
         }
     }
 
-    const fn url(&self) -> Option<&crate::types::loops::ContextUrl> {
+    #[must_use]
+    pub const fn url(&self) -> Option<&crate::types::loops::ContextUrl> {
         match self {
             Self::Link { url, .. } | Self::DesignSystem { url, .. } => Some(url),
             Self::Note(_) | Self::Instruction(_) | Self::RepoFile { .. } => None,
         }
     }
 
-    const fn body(&self) -> Option<&crate::types::loops::LoopText> {
+    #[must_use]
+    pub const fn body(&self) -> Option<&crate::types::loops::LoopText> {
         match self {
             Self::Link { body, .. } | Self::RepoFile { body, .. } => body.as_ref(),
             Self::Note(body) | Self::Instruction(body) | Self::DesignSystem { body, .. } => {
@@ -550,7 +595,8 @@ impl NewContext {
         }
     }
 
-    const fn file_path(&self) -> Option<&crate::types::loops::ContextFilePath> {
+    #[must_use]
+    pub const fn file_path(&self) -> Option<&crate::types::loops::ContextFilePath> {
         match self {
             Self::RepoFile { file_path, .. } => Some(file_path),
             Self::Link { .. }
@@ -560,7 +606,8 @@ impl NewContext {
         }
     }
 
-    const fn as_instruction(&self) -> bool {
+    #[must_use]
+    pub const fn as_instruction(&self) -> bool {
         match self {
             Self::RepoFile { as_instruction, .. } => *as_instruction,
             Self::Link { .. }
@@ -568,6 +615,10 @@ impl NewContext {
             | Self::Instruction(_)
             | Self::DesignSystem { .. } => false,
         }
+    }
+
+    const fn as_instruction_tautology(&self) -> Option<crate::types::Tautology> {
+        if self.as_instruction() { Some(crate::types::Tautology) } else { None }
     }
 }
 
@@ -602,13 +653,13 @@ pub async fn add_context(
             crate::schema::project_context_items::url.eq(new.url()),
             crate::schema::project_context_items::body.eq(new.body()),
             crate::schema::project_context_items::file_path.eq(new.file_path()),
-            crate::schema::project_context_items::as_instruction.eq(new.as_instruction()),
+            crate::schema::project_context_items::as_instruction.eq(new.as_instruction_tautology()),
             crate::schema::project_context_items::created_at.eq(now),
         ))
-        .returning(ContextItem::as_returning())
+        .returning(ContextRow::as_returning())
         .get_one(connection)
         .await?;
-    Ok(AddContextOutcome::Added(row))
+    Ok(AddContextOutcome::Added(ContextItem::try_from(row)?))
 }
 
 #[must_use]
@@ -625,22 +676,16 @@ pub async fn update_context(
     title: &crate::types::loops::LoopName,
     new: &NewContext,
 ) -> Result<UpdateContextOutcome, crate::Error> {
-    let existing: Option<ContextItem> = crate::schema::project_context_items::table
-        .filter(crate::schema::project_context_items::public_id.eq(public_id))
-        .select(ContextItem::as_select())
-        .load_at_most_one(connection)
-        .await?;
-    let Some(existing) = existing else {
-        return Ok(UpdateContextOutcome::NotFound);
-    };
-    if existing.kind == crate::types::loops::ContextKind::DesignSystem
-        || new.kind() == crate::types::loops::ContextKind::DesignSystem
-    {
+    if new.kind() == crate::types::loops::ContextKind::DesignSystem {
         return Ok(UpdateContextOutcome::ReadOnly);
     }
-    let row = diesel::update(
+    let updated: Option<ContextRow> = diesel::update(
         crate::schema::project_context_items::table
-            .filter(crate::schema::project_context_items::public_id.eq(public_id)),
+            .filter(crate::schema::project_context_items::public_id.eq(public_id))
+            .filter(
+                crate::schema::project_context_items::kind
+                    .ne(crate::types::loops::ContextKind::DesignSystem),
+            ),
     )
     .set((
         crate::schema::project_context_items::kind.eq(new.kind()),
@@ -648,12 +693,25 @@ pub async fn update_context(
         crate::schema::project_context_items::url.eq(new.url()),
         crate::schema::project_context_items::body.eq(new.body()),
         crate::schema::project_context_items::file_path.eq(new.file_path()),
-        crate::schema::project_context_items::as_instruction.eq(new.as_instruction()),
+        crate::schema::project_context_items::as_instruction.eq(new.as_instruction_tautology()),
     ))
-    .returning(ContextItem::as_returning())
-    .get_one(connection)
+    .returning(ContextRow::as_returning())
+    .get_at_most_one(connection)
     .await?;
-    Ok(UpdateContextOutcome::Updated(row))
+    if let Some(row) = updated {
+        return Ok(UpdateContextOutcome::Updated(ContextItem::try_from(row)?));
+    }
+    let existing_kind: Option<crate::types::loops::ContextKind> =
+        crate::schema::project_context_items::table
+            .filter(crate::schema::project_context_items::public_id.eq(public_id))
+            .select(crate::schema::project_context_items::kind)
+            .load_at_most_one(connection)
+            .await?;
+    match existing_kind {
+        None => Ok(UpdateContextOutcome::NotFound),
+        Some(crate::types::loops::ContextKind::DesignSystem) => Ok(UpdateContextOutcome::ReadOnly),
+        Some(_) => unreachable!("non-design_system context row was matched by update"),
+    }
 }
 
 pub async fn refresh_design_system(
@@ -665,8 +723,10 @@ pub async fn refresh_design_system(
 ) -> Result<(), crate::Error> {
     let kept = list_context(connection, project_id).await?;
     let same = |item: &&ContextItem| {
-        item.kind == crate::types::loops::ContextKind::DesignSystem
-            && item.url.as_ref() == Some(url)
+        matches!(
+            &item.content,
+            NewContext::DesignSystem { url: existing_url, .. } if existing_url == url
+        )
     };
     if let Some(item) = kept.iter().find(same) {
         return diesel::update(
@@ -700,10 +760,11 @@ pub async fn list_context(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<Vec<ContextItem>, crate::Error> {
-    crate::schema::project_context_items::table
+    let rows = crate::schema::project_context_items::table
         .filter(crate::schema::project_context_items::project_id.eq(project_id))
         .order(crate::schema::project_context_items::id.asc())
-        .select(ContextItem::as_select())
+        .select(ContextRow::as_select())
         .load_up_to(connection, const { nonzero(CONTEXT_ITEMS_PER_PROJECT_MAX) })
-        .await
+        .await?;
+    rows.into_iter().map(ContextItem::try_from).collect()
 }

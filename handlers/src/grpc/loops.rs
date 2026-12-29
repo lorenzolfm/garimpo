@@ -111,14 +111,33 @@ fn index(position: database::types::NonNegativeSmallint) -> u32 {
 }
 
 fn proto_context(item: database::queries::loops::ContextItem) -> crate::proto::ContextItem {
+    let kind = proto_context_kind(item.content.kind()).into();
+    let as_instruction = item.content.as_instruction();
+    let (url, body, file_path) = match item.content {
+        database::queries::loops::NewContext::Link { url, body } => {
+            (Some(url.into_string()), body.map(database::types::loops::LoopText::into_string), None)
+        },
+        database::queries::loops::NewContext::Note(body)
+        | database::queries::loops::NewContext::Instruction(body) => {
+            (None, Some(body.into_string()), None)
+        },
+        database::queries::loops::NewContext::DesignSystem { url, body } => {
+            (Some(url.into_string()), Some(body.into_string()), None)
+        },
+        database::queries::loops::NewContext::RepoFile { file_path, body, .. } => (
+            None,
+            body.map(database::types::loops::LoopText::into_string),
+            Some(file_path.into_string()),
+        ),
+    };
     crate::proto::ContextItem {
         public_id: item.public_id.to_string(),
-        kind: proto_context_kind(item.kind).into(),
+        kind,
         title: item.title.into_string(),
-        url: item.url.map(database::types::loops::ContextUrl::into_string),
-        body: item.body.map(database::types::loops::LoopText::into_string),
-        file_path: item.file_path.map(database::types::loops::ContextFilePath::into_string),
-        as_instruction: item.as_instruction,
+        url,
+        body,
+        file_path,
+        as_instruction,
     }
 }
 
@@ -128,9 +147,9 @@ fn proto_context_file(
     crate::proto::AnalysisContextFile {
         title: file.title.as_str().to_owned(),
         file_path: file.file_path.as_str().to_owned(),
-        commit_sha: file.commit_sha.map(|sha| sha.as_str().to_owned()),
-        byte_len: file.byte_len.map(|len| crate::grpc::analyses::unsigned(*len)),
-        status: proto_context_file_status(file.status).into(),
+        commit_sha: file.outcome.commit_sha().map(|sha| sha.as_str().to_owned()),
+        byte_len: file.outcome.byte_len().map(|len| crate::grpc::analyses::unsigned(*len)),
+        status: proto_context_file_status(file.outcome.status()).into(),
     }
 }
 

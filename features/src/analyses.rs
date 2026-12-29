@@ -598,6 +598,10 @@ pub async fn lease(
                 now + RUN_MAX,
             )
             .await?;
+            if *analysis.attempts > 1 {
+                database::queries::analyses::replace_context_files(connection, analysis.id, &[])
+                    .await?;
+            }
             let ttl = token_ttl();
             database::queries::mcp_tokens::create_for_analysis(connection, &analysis, ttl, &digest)
                 .await?;

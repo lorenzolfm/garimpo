@@ -1004,7 +1004,7 @@ describe("loops of a project", () => {
     }
   });
 
-  it("renders repository file context, latest-run warnings, and edits context items in place", async () => {
+  it("renders repo file context, warnings, and inline edits", async () => {
     const repoContextId = "01900000-0000-7000-8000-000000000081";
     const oversizedContextId = "01900000-0000-7000-8000-000000000082";
     const designSystemId = "01900000-0000-7000-8000-000000000083";
@@ -1111,6 +1111,26 @@ describe("loops of a project", () => {
     assert.equal(editReq.filePath, ".claude/skills/perf-v2.md");
     assert.equal(editReq.asInstruction, false);
     assert.equal(editReq.body, "Refreshed notes");
+
+    const picked = lib.latestRunContextFiles([
+      {
+        lastRun: {
+          requestedAt: "not-a-date",
+          contextFiles: [
+            { title: "Bad", filePath: "bad.md", commitSha: null, byteLen: null, status: "missing" },
+          ],
+        },
+      },
+      {
+        lastRun: {
+          requestedAt: "2026-12-29T12:00:00Z",
+          contextFiles: [
+            { title: "Good", filePath: "ok.md", commitSha: null, byteLen: null, status: "loaded" },
+          ],
+        },
+      },
+    ]);
+    assert.equal(picked[0]?.filePath, "ok.md");
   });
 });
 

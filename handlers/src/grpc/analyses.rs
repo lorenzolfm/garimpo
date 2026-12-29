@@ -407,7 +407,7 @@ impl Analyst {
 #[tonic::async_trait]
 impl crate::grpc::whole::public::AnalystService for Analyst {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const RENEW_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_TRANSACTIONS: database::Budget =
         database::Budget::of(4 + QUOTES_READS_MAX + VERIFY_READS_MAX);

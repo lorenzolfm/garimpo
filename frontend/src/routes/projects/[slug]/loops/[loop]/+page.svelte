@@ -269,7 +269,7 @@
               <div class="space-y-1.5 pt-1">
                 <p class="text-xs font-medium text-fg-secondary">Context files</p>
                 <ul class="space-y-1 text-xs">
-                  {#each run.contextFiles as file (`${file.filePath}-${file.title}`)}
+                  {#each run.contextFiles as file, index (`${index}-${file.filePath}`)}
                     {@const fileBadge = contextFileStatusBadge(file.status)}
                     <li class="flex flex-wrap items-center gap-2">
                       <StatusBadge

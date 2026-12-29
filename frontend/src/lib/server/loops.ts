@@ -35,7 +35,6 @@ import {
   type SuggestionOutcomeName,
   type SuggestionStateName,
   type SuggestionView,
-  type WritableContextKindName,
 } from "$lib/loops";
 import { AnalysisFailure, DesignViewport } from "$lib/proto/garimpo/v1/analyses";
 import {
@@ -548,13 +547,48 @@ export async function runLoop(token: string, loopPublicId: string) {
   await unary(client, client.runLoop, { loopPublicId }, { metadata: authMetadata(token) });
 }
 
-export interface ContextDraft {
-  kind: WritableContextKindName;
-  title: string;
-  url: string;
-  body: string;
-  filePath: string;
-  asInstruction: boolean;
+export type ContextDraft =
+  | { kind: "link"; title: string; url: string; body: string | null }
+  | { kind: "note" | "instruction"; title: string; body: string }
+  | {
+      kind: "repo_file";
+      title: string;
+      filePath: string;
+      asInstruction: boolean;
+      body: string | null;
+    };
+
+function contextDraftFields(item: ContextDraft) {
+  switch (item.kind) {
+    case "link":
+      return {
+        kind: valueOf(KINDS, item.kind),
+        title: item.title,
+        url: item.url,
+        body: item.body ?? undefined,
+        filePath: undefined,
+        asInstruction: false,
+      };
+    case "note":
+    case "instruction":
+      return {
+        kind: valueOf(KINDS, item.kind),
+        title: item.title,
+        url: undefined,
+        body: item.body,
+        filePath: undefined,
+        asInstruction: false,
+      };
+    case "repo_file":
+      return {
+        kind: valueOf(KINDS, item.kind),
+        title: item.title,
+        url: undefined,
+        body: item.body ?? undefined,
+        filePath: item.filePath,
+        asInstruction: item.asInstruction,
+      };
+  }
 }
 
 export async function addContextItem(token: string, projectPublicId: string, item: ContextDraft) {
@@ -562,15 +596,7 @@ export async function addContextItem(token: string, projectPublicId: string, ite
   await unary(
     client,
     client.addContextItem,
-    {
-      projectPublicId,
-      kind: valueOf(KINDS, item.kind),
-      title: item.title,
-      url: item.kind === "link" ? item.url : undefined,
-      body: item.body.trim() === "" ? undefined : item.body,
-      filePath: item.kind === "repo_file" ? item.filePath : undefined,
-      asInstruction: item.kind === "repo_file" ? item.asInstruction : false,
-    },
+    { projectPublicId, ...contextDraftFields(item) },
     { metadata: authMetadata(token) },
   );
 }
@@ -580,15 +606,7 @@ export async function updateContextItem(token: string, itemPublicId: string, ite
   await unary(
     client,
     client.updateContextItem,
-    {
-      itemPublicId,
-      kind: valueOf(KINDS, item.kind),
-      title: item.title,
-      url: item.kind === "link" ? item.url : undefined,
-      body: item.body.trim() === "" ? undefined : item.body,
-      filePath: item.kind === "repo_file" ? item.filePath : undefined,
-      asInstruction: item.kind === "repo_file" ? item.asInstruction : false,
-    },
+    { itemPublicId, ...contextDraftFields(item) },
     { metadata: authMetadata(token) },
   );
 }
@@ -771,14 +789,25 @@ export function readContext(form: FormData): ContextDraft | string {
   if (kind === undefined || title === "") {
     return "Give the context a kind and a title.";
   }
-  if (kind.id === "link" && !url.startsWith("https://")) {
-    return "A link needs an https:// address.";
+  const optionalBody = body === "" ? null : body;
+  switch (kind.id) {
+    case "link":
+      if (!url.startsWith("https://")) {
+        return "A link needs an https:// address.";
+      }
+      return { kind: "link", title, url, body: optionalBody };
+    case "repo_file":
+      if (!isSafeRepoFilePath(filePath)) {
+        return (
+          "Give a relative repository path like docs/architecture.md " + "(no leading slash or ..)."
+        );
+      }
+      return { kind: "repo_file", title, filePath, asInstruction, body: optionalBody };
+    case "note":
+    case "instruction":
+      if (body === "") {
+        return `Write the text of the ${kind.label.toLowerCase()}.`;
+      }
+      return { kind: kind.id, title, body };
   }
-  if (kind.id === "repo_file" && !isSafeRepoFilePath(filePath)) {
-    return "Give a relative repository path like docs/architecture.md (no leading slash or ..).";
-  }
-  if (kind.id !== "link" && kind.id !== "repo_file" && body === "") {
-    return `Write the text of the ${kind.label.toLowerCase()}.`;
-  }
-  return { kind: kind.id, title, url, body, filePath, asInstruction };
 }

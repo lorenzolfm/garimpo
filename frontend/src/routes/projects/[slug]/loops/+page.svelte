@@ -355,15 +355,20 @@
                   action="?/edit"
                   class="space-y-4"
                   use:enhance={() => {
-                    if (editing) {
+                    if (editing?.id === item.publicId) {
                       editing = { ...editing, isSending: true };
                     }
                     return async ({ result, update }) => {
-                      await update();
-                      if (result.type === "success") {
-                        await closeEdit(item.publicId);
-                      } else if (editing) {
-                        editing = { ...editing, isSending: false };
+                      let succeeded = false;
+                      try {
+                        await update();
+                        succeeded = result.type === "success";
+                      } finally {
+                        if (succeeded) {
+                          await closeEdit(item.publicId);
+                        } else if (editing?.id === item.publicId) {
+                          editing = { ...editing, isSending: false };
+                        }
                       }
                     };
                   }}
@@ -495,9 +500,12 @@
         class="mt-5 space-y-4"
         use:enhance={() => {
           adding = true;
-          return async ({ update }) => {
+          return async ({ result, update }) => {
             try {
               await update();
+              if (result.type === "success") {
+                addAsInstruction = false;
+              }
             } finally {
               adding = false;
             }

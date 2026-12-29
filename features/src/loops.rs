@@ -30,6 +30,11 @@ pub struct ProjectLoops {
     pub context_files: Vec<database::queries::analyses::ContextFile>,
 }
 
+const _: () = assert!(
+    database::queries::loops::LOOPS_PER_PROJECT_MAX <= database::queries::analyses::LISTED_MAX
+);
+const _: () = assert!(RUNS_LISTED.get() <= database::queries::analyses::LISTED_MAX);
+
 const ONE: std::num::NonZeroU16 = std::num::NonZeroU16::new(1).unwrap();
 const RUNS_LISTED: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(database::queries::loops::RUNS_LISTED_MAX).unwrap();
@@ -102,8 +107,9 @@ pub async fn of_project(
             loops
         };
         let context = database::queries::loops::list_context(connection, project.id).await?;
-        let has_repo_files =
-            context.iter().any(|item| item.kind == database::types::loops::ContextKind::RepoFile);
+        let has_repo_files = context
+            .iter()
+            .any(|item| item.content.kind() == database::types::loops::ContextKind::RepoFile);
         let context_files = if has_repo_files {
             let last_run_ids: Vec<database::types::AnalysisId> = loops
                 .iter()

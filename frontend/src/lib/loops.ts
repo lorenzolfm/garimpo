@@ -718,13 +718,14 @@ export function contextFileStatusBadge(status: ContextFileStatusName): {
 }
 
 export function contextFileWarning(file: ContextFileView): string {
+  const limitKiB = CONTEXT_FILE_BYTES_MAX / 1024;
   switch (file.status) {
     case "missing":
       return `${file.filePath} was not found on the default branch`;
     case "oversized":
       return file.byteLen !== null
-        ? `${file.filePath} exceeded 32 KiB (${formatBytesKiB(file.byteLen)})`
-        : `${file.filePath} exceeded 32 KiB`;
+        ? `${file.filePath} exceeded ${limitKiB} KiB (${formatBytesKiB(file.byteLen)})`
+        : `${file.filePath} exceeded ${limitKiB} KiB`;
     case "unreadable":
       return `${file.filePath} could not be read`;
     case "loaded":
@@ -732,15 +733,18 @@ export function contextFileWarning(file: ContextFileView): string {
   }
 }
 
-export function latestRunContextFiles(loops: readonly LoopView[]): ContextFileView[] {
-  let latest: LoopRunView | null = null;
+export function latestRunContextFiles(
+  loops: readonly { lastRun: Pick<LoopRunView, "requestedAt" | "contextFiles"> | null }[],
+): ContextFileView[] {
+  let latest: Pick<LoopRunView, "requestedAt" | "contextFiles"> | null = null;
   let latestTime = Number.NEGATIVE_INFINITY;
   for (const loop of loops) {
     const run = loop.lastRun;
     if (!run || run.contextFiles.length === 0) {
       continue;
     }
-    const at = run.requestedAt ? Date.parse(run.requestedAt) : 0;
+    const parsed = run.requestedAt ? Date.parse(run.requestedAt) : 0;
+    const at = Number.isFinite(parsed) ? parsed : 0;
     if (latest === null || at > latestTime) {
       latest = run;
       latestTime = at;

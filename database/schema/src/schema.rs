@@ -2353,6 +2353,7 @@ diesel::table! {
     use super::sql_types::ContextUrl;
     use super::sql_types::LoopText;
     use super::sql_types::ContextFilePath;
+    use super::sql_types::Tautology;
 
     project_context_items (id) {
         id -> Int8,
@@ -2364,7 +2365,7 @@ diesel::table! {
         body -> Nullable<LoopText>,
         created_at -> Timestamptz,
         file_path -> Nullable<ContextFilePath>,
-        as_instruction -> Bool,
+        as_instruction -> Nullable<Tautology>,
     }
 }
 

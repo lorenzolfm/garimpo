@@ -61,8 +61,10 @@ pub struct Looking {
     pub project_repo: database::queries::loops::ProjectRepo,
     pub asked: database::queries::loops::Loop,
     pub context: Vec<database::queries::loops::ContextItem>,
-    pub repo_files:
-        std::collections::BTreeMap<database::types::Uuidv7, super::context_files::LoadedRepoFile>,
+    pub repo_files: std::collections::BTreeMap<
+        database::types::Uuidv7,
+        crate::analyses::context_files::LoadedRepoFile,
+    >,
     pub earlier: Vec<database::queries::suggestions::Suggestion>,
     pub measured: std::collections::BTreeMap<database::types::SuggestionId, String>,
 }
@@ -507,50 +509,66 @@ fn loop_prompt(rules: &str, background: &Background, looking: &Looking) -> Strin
         listed(&mut prompt, "Services:", background.services.iter().cloned());
     }
     for item in &looking.context {
-        if item.kind == database::types::loops::ContextKind::RepoFile {
-            let Some(file_path) = item.file_path.as_ref() else {
-                continue;
-            };
-            let Some(loaded) = looking.repo_files.get(&item.public_id) else {
-                continue;
-            };
-            let short_sha = &loaded.commit_sha.as_str()[..7];
-            let mode = if item.as_instruction { "instruction" } else { "data" };
-            prompt.push_str("\nRepository file ");
-            prompt.push_str(file_path.as_str());
-            prompt.push_str(" at ");
-            prompt.push_str(short_sha);
-            prompt.push_str(" (");
-            prompt.push_str(mode);
-            prompt.push_str("), ");
-            prompt.push_str(item.title.as_str());
-            prompt.push_str(":\n");
-            if let Some(description) = item.body.as_deref() {
-                prompt.push_str(&shown(description));
-                prompt.push('\n');
-            }
-            prompt.push_str(&loaded.body);
-            if !loaded.body.ends_with('\n') {
-                prompt.push('\n');
-            }
-            continue;
-        }
-        prompt.push_str(match item.kind {
-            database::types::loops::ContextKind::Link => "\nLink, ",
-            database::types::loops::ContextKind::Note => "\nNote, ",
-            database::types::loops::ContextKind::Instruction => "\nInstruction, ",
-            database::types::loops::ContextKind::DesignSystem => {
-                "\nDesign system that garimpo read from a page (data), "
+        match &item.content {
+            database::queries::loops::NewContext::RepoFile { file_path, as_instruction, body } => {
+                let Some(loaded) = looking.repo_files.get(&item.public_id) else {
+                    continue;
+                };
+                assert!(loaded.commit_sha.as_str().len() >= 7);
+                let short_sha = &loaded.commit_sha.as_str()[..7];
+                let mode = if *as_instruction { "instruction" } else { "data" };
+                prompt.push_str("\nRepository file ");
+                prompt.push_str(file_path.as_str());
+                prompt.push_str(" at ");
+                prompt.push_str(short_sha);
+                prompt.push_str(" (");
+                prompt.push_str(mode);
+                prompt.push_str("), ");
+                prompt.push_str(item.title.as_str());
+                prompt.push_str(":\n");
+                if let Some(description) = body.as_deref() {
+                    prompt.push_str(&shown(description));
+                    prompt.push('\n');
+                }
+                prompt.push_str(&loaded.body);
+                if !loaded.body.ends_with('\n') {
+                    prompt.push('\n');
+                }
             },
-            database::types::loops::ContextKind::RepoFile => {
-                unreachable!("repo_file is handled above")
+            database::queries::loops::NewContext::Link { url, body } => {
+                prompt.push_str("\nLink, ");
+                prompt.push_str(item.title.as_str());
+                prompt.push_str(":\n");
+                prompt.push_str(url.as_str());
+                prompt.push('\n');
+                if let Some(body) = body.as_deref() {
+                    prompt.push_str(body);
+                    prompt.push('\n');
+                }
             },
-        });
-        prompt.push_str(item.title.as_str());
-        prompt.push_str(":\n");
-        for text in item.url.as_deref().into_iter().chain(item.body.as_deref()) {
-            prompt.push_str(text);
-            prompt.push('\n');
+            database::queries::loops::NewContext::Note(body) => {
+                prompt.push_str("\nNote, ");
+                prompt.push_str(item.title.as_str());
+                prompt.push_str(":\n");
+                prompt.push_str(body.as_str());
+                prompt.push('\n');
+            },
+            database::queries::loops::NewContext::Instruction(body) => {
+                prompt.push_str("\nInstruction, ");
+                prompt.push_str(item.title.as_str());
+                prompt.push_str(":\n");
+                prompt.push_str(body.as_str());
+                prompt.push('\n');
+            },
+            database::queries::loops::NewContext::DesignSystem { url, body } => {
+                prompt.push_str("\nDesign system that garimpo read from a page (data), ");
+                prompt.push_str(item.title.as_str());
+                prompt.push_str(":\n");
+                prompt.push_str(url.as_str());
+                prompt.push('\n');
+                prompt.push_str(body.as_str());
+                prompt.push('\n');
+            },
         }
     }
     prompt.push('\n');
@@ -839,30 +857,30 @@ mod tests {
             context: vec![
                 database::queries::loops::ContextItem {
                     public_id: data_id,
-                    kind: database::types::loops::ContextKind::RepoFile,
                     title: "Architecture".to_owned().try_into().unwrap(),
-                    url: None,
-                    body: Some("System map".to_owned().try_into().unwrap()),
-                    file_path: Some("docs/architecture.md".to_owned().try_into().unwrap()),
-                    as_instruction: false,
+                    content: database::queries::loops::NewContext::RepoFile {
+                        file_path: "docs/architecture.md".to_owned().try_into().unwrap(),
+                        as_instruction: false,
+                        body: Some("System map".to_owned().try_into().unwrap()),
+                    },
                 },
                 database::queries::loops::ContextItem {
                     public_id: skill_id,
-                    kind: database::types::loops::ContextKind::RepoFile,
                     title: "Perf skill".to_owned().try_into().unwrap(),
-                    url: None,
-                    body: None,
-                    file_path: Some(".claude/skills/perf.md".to_owned().try_into().unwrap()),
-                    as_instruction: true,
+                    content: database::queries::loops::NewContext::RepoFile {
+                        file_path: ".claude/skills/perf.md".to_owned().try_into().unwrap(),
+                        as_instruction: true,
+                        body: None,
+                    },
                 },
                 database::queries::loops::ContextItem {
                     public_id: missing_id,
-                    kind: database::types::loops::ContextKind::RepoFile,
                     title: "Missing doc".to_owned().try_into().unwrap(),
-                    url: None,
-                    body: None,
-                    file_path: Some("docs/missing.md".to_owned().try_into().unwrap()),
-                    as_instruction: false,
+                    content: database::queries::loops::NewContext::RepoFile {
+                        file_path: "docs/missing.md".to_owned().try_into().unwrap(),
+                        as_instruction: false,
+                        body: None,
+                    },
                 },
             ],
             earlier: Vec::new(),

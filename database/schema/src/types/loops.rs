@@ -2,11 +2,14 @@ pub const LOOP_NAME_BYTES_MAX: usize = 80;
 pub const LOOP_TEXT_BYTES_MAX: usize = 8_192;
 pub const LOOP_TEMPLATE_BYTES_MAX: usize = 40;
 pub const CONTEXT_FILE_PATH_BYTES_MAX: usize = 256;
+pub const CONTEXT_FILE_BYTES_MAX: usize = 32 * 1024;
 pub const TOUR_PAGES_MAX: usize = 8;
 pub const URL_BYTES_MAX: usize = 2_048;
 pub const RUNS_PER_WEEK_MAX: i16 = 35;
 pub const TOKENS_PER_WEEK_MIN: i64 = 100_000;
 pub const TOKENS_PER_WEEK_MAX: i64 = 100_000_000;
+
+const _: () = assert!(CONTEXT_FILE_BYTES_MAX <= 0x7fff_ffff);
 
 crate::types::diesel_macros::sql_enum! {
     pub LoopCadence as crate::schema::sql_types::LoopCadence, "loop_cadence" {
