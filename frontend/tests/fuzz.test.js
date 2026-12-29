@@ -790,13 +790,18 @@ describe("fuzzing pure helpers", () => {
     assert.equal(fuzzLib.formatTargetCpu(1500), "1.5 CPU");
     assert.equal(fuzzLib.formatTargetCpu(1000), "1 CPU");
     assert.equal(fuzzLib.formatTargetCpu(250), "0.25 CPU");
+    assert.equal(fuzzLib.formatTargetCpu(-0), "0 CPU");
     assert.equal(fuzzLib.formatTargetCpu(null), "—");
     assert.equal(fuzzLib.formatTargetCpu(-1), "—");
 
     assert.equal(fuzzLib.formatTargetMemory(2048), "2 GiB");
     assert.equal(fuzzLib.formatTargetMemory(1536), "1.5 GiB");
+    assert.equal(fuzzLib.formatTargetMemory(1025), "1 GiB");
+    assert.equal(fuzzLib.formatTargetMemory(1023.6), "1 GiB");
     assert.equal(fuzzLib.formatTargetMemory(512), "512 MiB");
+    assert.equal(fuzzLib.formatTargetMemory(-0), "0 MiB");
     assert.equal(fuzzLib.formatTargetMemory(null), "—");
+    assert.equal(fuzzLib.formatTargetMemory(-1), "—");
 
     assert.equal(
       fuzzLib.formatTargetResources({
@@ -808,7 +813,7 @@ describe("fuzzing pure helpers", () => {
     );
 
     assert.deepEqual(
-      fuzzLib.parseCrashListFilters(new URLSearchParams("target=%20cbor_reader%20&kind=panic")),
+      fuzzLib.parseCrashListFilters(new URLSearchParams("target=%20cbor_reader%20&kind=PANIC")),
       { target: "cbor_reader", kind: "panic" },
     );
     assert.deepEqual(fuzzLib.parseCrashListFilters(new URLSearchParams("")), {
@@ -820,7 +825,7 @@ describe("fuzzing pure helpers", () => {
       fuzzLib.buildFuzzingHref("fuzzdemo", {
         crashes: "acknowledged",
         target: "cbor_reader",
-        kind: "panic",
+        kind: "PANIC",
       }),
       "/projects/fuzzdemo/fuzzing?crashes=acknowledged&target=cbor_reader&kind=panic",
     );
@@ -828,6 +833,9 @@ describe("fuzzing pure helpers", () => {
       fuzzLib.buildFuzzingHref("fuzzdemo", { crashes: "unacknowledged", target: " ", kind: "" }),
       "/projects/fuzzdemo/fuzzing?crashes=unacknowledged",
     );
+    assert.throws(() => fuzzLib.buildFuzzingHref("../admin"), /invalid project slug/);
+    assert.throws(() => fuzzLib.buildFuzzingHref("bad/slug"), /invalid project slug/);
+    assert.throws(() => fuzzLib.buildFuzzingHref(""), /invalid project slug/);
 
     const updatedUrl = fuzzLib.buildFuzzingFilterUrl(
       new URL("https://ci.example/projects/fuzzdemo/fuzzing?crashes=acknowledged&kind=oom"),
@@ -836,6 +844,77 @@ describe("fuzzing pure helpers", () => {
     assert.equal(
       updatedUrl.href,
       "https://ci.example/projects/fuzzdemo/fuzzing?crashes=acknowledged&target=cbor_reader",
+    );
+
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      true,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "submitting",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "idle",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: true,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: true,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: true,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Enter",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
     );
   });
 });
@@ -1013,9 +1092,17 @@ describe("fuzzing results UI", () => {
       new RegExp(`href="/projects/${slug}/fuzzing\\?crashes=unacknowledged${filterSuffix}"`),
     );
 
-    const stale = await visit(`/projects/${slug}/fuzzing?target=missing_target`);
+    const stale = await visit(`/projects/${slug}/fuzzing?target=missing_target&kind=missing_kind`);
     const staleHtml = await stale.text();
     assert.equal(stale.status, 200);
+    assert.match(
+      staleHtml,
+      /<option[^>]*value="missing_target"[^>]*>Target: missing_target \(no matches\)<\/option>/,
+    );
+    assert.match(
+      staleHtml,
+      /<option[^>]*value="missing_kind"[^>]*>Kind: missing_kind \(no matches\)<\/option>/,
+    );
     assert.match(staleHtml, /No crashes match the active filters\./);
     assert.match(staleHtml, /Reset filters/);
   });

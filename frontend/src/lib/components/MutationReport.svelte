@@ -43,6 +43,11 @@
   const details = $derived(report.details);
   const shardLabel = $derived(formatShardLabel(report.shardIndex, report.shardCount));
   const clustered = $derived(details ? resolveMutationClusters(details) : null);
+  const headingLevels = $derived(
+    projectPage
+      ? ({ report: "h3", clusters: "h4", cosmetic: "h5" } as const)
+      : ({ report: "h2", clusters: "h3", cosmetic: "h4" } as const),
+  );
 
   let priorityTierFilter = $state<PriorityTierFilter>(DEFAULT_MUTANT_CLUSTER_FILTER.priorityTier);
   let newlyMissedOnly = $state(DEFAULT_MUTANT_CLUSTER_FILTER.newlyMissedOnly);
@@ -292,10 +297,7 @@
   class="min-w-0 space-y-4 rounded-lg border border-border-default bg-canvas p-4 text-sm"
 >
   <header class="flex flex-wrap items-center gap-3">
-    <svelte:element
-      this={projectPage ? "h3" : "h2"}
-      class="font-mono font-semibold text-fg-primary"
-    >
+    <svelte:element this={headingLevels.report} class="font-mono font-semibold text-fg-primary">
       {report.target}
     </svelte:element>
     {#if shardLabel}
@@ -333,7 +335,7 @@
     </dl>
     <div class="flex flex-wrap items-baseline justify-between gap-2">
       <div class="flex flex-wrap items-baseline gap-2">
-        <svelte:element this={projectPage ? "h4" : "h3"} class="font-semibold text-fg-primary">
+        <svelte:element this={headingLevels.clusters} class="font-semibold text-fg-primary">
           Surviving mutant clusters
         </svelte:element>
         {#if details.missed > 0n}
@@ -427,7 +429,7 @@
           >
             <div class="space-y-1">
               <svelte:element
-                this={projectPage ? "h5" : "h4"}
+                this={headingLevels.cosmetic}
                 class="font-semibold text-status-warning-text"
               >
                 Likely cosmetic / review for exclusion ({filtered.hasActiveFilter

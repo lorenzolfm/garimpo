@@ -3,7 +3,7 @@
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
   import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import { enhance } from "$app/forms";
-  import { replaceState } from "$app/navigation";
+  import { afterNavigate, replaceState } from "$app/navigation";
   import { page } from "$app/state";
   import { tick, untrack } from "svelte";
   import {
@@ -33,17 +33,24 @@
     parseCrashListFilters,
     shortCommit,
     shortSignature,
+    shouldDismissAcknowledgeConfirmOnEscape,
   } from "$lib/fuzz";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import { stateTone } from "$lib/runs";
   import type { ActionData, PageData } from "./$types";
+
+  type AcknowledgeListState =
+    | { readonly kind: "idle" }
+    | { readonly kind: "confirming"; readonly artifactPublicId: string }
+    | { readonly kind: "submitting"; readonly artifactPublicId: string };
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   const urlFilters = $derived(parseCrashListFilters(page.url.searchParams));
 
-  let acknowledgingId = $state<string | null>(null);
-  let confirmingArtifactId = $state<string | null>(null);
+  let ackState = $state<AcknowledgeListState>({ kind: "idle" });
+  let activeMutationToken = 0;
   let selectedTarget = $state(untrack(() => urlFilters.target));
   let selectedKind = $state(untrack(() => urlFilters.kind));
 
@@ -56,6 +63,10 @@
   const allCrashes = $derived([...unacked, ...acked]);
   const targetOptions = $derived(collectCrashTargets(allCrashes, targets));
   const kindOptions = $derived(collectCrashKinds(allCrashes));
+  const hasStaleTarget = $derived(selectedTarget !== "" && !targetOptions.includes(selectedTarget));
+  const hasStaleKind = $derived(
+    selectedKind !== "" && !kindOptions.some((kind) => kind === selectedKind),
+  );
   const hasActiveFilters = $derived(selectedTarget !== "" || selectedKind !== "");
   const visibleCrashes = $derived(filterCrashGroups(tabCrashes, selectedTarget, selectedKind));
   const unackedTabHref = $derived(
@@ -87,6 +98,11 @@
     { label: "Finished", align: "right" },
   ];
 
+  afterNavigate(() => {
+    activeMutationToken += 1;
+    ackState = { kind: "idle" };
+  });
+
   $effect(() => {
     selectedTarget = urlFilters.target;
     selectedKind = urlFilters.kind;
@@ -96,7 +112,9 @@
     void showingAcked;
     void selectedTarget;
     void selectedKind;
-    confirmingArtifactId = null;
+    if (ackState.kind === "confirming") {
+      ackState = { kind: "idle" };
+    }
   });
 
   function ackTriggerId(artifactPublicId: string): string {
@@ -108,11 +126,13 @@
   }
 
   function syncFilterUrl(nextTarget: string, nextKind: string): void {
-    selectedTarget = nextTarget;
-    selectedKind = nextKind;
+    const normalizedTarget = nextTarget.trim();
+    const normalizedKind = nextKind.trim().toLowerCase();
+    selectedTarget = normalizedTarget;
+    selectedKind = normalizedKind;
     const nextUrl = buildFuzzingFilterUrl(page.url, {
-      target: nextTarget,
-      kind: nextKind,
+      target: normalizedTarget,
+      kind: normalizedKind,
     });
     if (nextUrl.href === page.url.href) {
       return;
@@ -125,19 +145,42 @@
   }
 
   async function openConfirm(artifactPublicId: string) {
-    confirmingArtifactId = artifactPublicId;
-    await tick();
-    if (typeof document !== "undefined") {
-      document.getElementById(ackCancelId(artifactPublicId))?.focus();
+    if (ackState.kind === "submitting") {
+      return;
     }
+    const token = activeMutationToken;
+    const currentSlug = slug;
+    ackState = { kind: "confirming", artifactPublicId };
+    await tick();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      slug !== currentSlug ||
+      ackState.kind !== "confirming" ||
+      ackState.artifactPublicId !== artifactPublicId
+    ) {
+      return;
+    }
+    document.getElementById(ackCancelId(artifactPublicId))?.focus();
   }
 
   async function cancelConfirm(artifactPublicId: string) {
-    confirmingArtifactId = null;
-    await tick();
-    if (typeof document !== "undefined") {
-      document.getElementById(ackTriggerId(artifactPublicId))?.focus();
+    if (ackState.kind !== "confirming" || ackState.artifactPublicId !== artifactPublicId) {
+      return;
     }
+    const token = activeMutationToken;
+    const currentSlug = slug;
+    ackState = { kind: "idle" };
+    await tick();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      slug !== currentSlug ||
+      ackState.kind !== "idle"
+    ) {
+      return;
+    }
+    document.getElementById(ackTriggerId(artifactPublicId))?.focus();
   }
 
   function resetFilters() {
@@ -145,13 +188,22 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.key !== "Escape") {
+    if (typeof document === "undefined" || ackState.kind !== "confirming") {
       return;
     }
-    if (confirmingArtifactId !== null && acknowledgingId === null) {
-      event.preventDefault();
-      void cancelConfirm(confirmingArtifactId);
+    if (
+      !shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: ackState.kind,
+        key: event.key,
+        isComposing: event.isComposing,
+        defaultPrevented: event.defaultPrevented,
+        externalDialogOpen: hasExternalOpenDialog(document, null),
+      })
+    ) {
+      return;
     }
+    event.preventDefault();
+    void cancelConfirm(ackState.artifactPublicId);
   }
 </script>
 
@@ -359,10 +411,13 @@
           aria-label="Filter by target"
           size="sm"
           class="min-h-9"
-          bind:value={selectedTarget}
+          value={selectedTarget}
           onchange={(event) => syncFilterUrl(event.currentTarget.value, selectedKind)}
         >
           <option value="">Target: All targets</option>
+          {#if hasStaleTarget}
+            <option value={selectedTarget}>Target: {selectedTarget} (no matches)</option>
+          {/if}
           {#each targetOptions as targetName (targetName)}
             <option value={targetName}>Target: {targetName}</option>
           {/each}
@@ -373,10 +428,13 @@
           aria-label="Filter by kind"
           size="sm"
           class="min-h-9"
-          bind:value={selectedKind}
+          value={selectedKind}
           onchange={(event) => syncFilterUrl(selectedTarget, event.currentTarget.value)}
         >
           <option value="">Kind: All kinds</option>
+          {#if hasStaleKind}
+            <option value={selectedKind}>Kind: {selectedKind} (no matches)</option>
+          {/if}
           {#each kindOptions as kind (kind)}
             <option value={kind}>Kind: {kind}</option>
           {/each}
@@ -470,7 +528,13 @@
       <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle bg-surface">
         {#each visibleCrashes as crash (crash.signature)}
           {@const isConfirming =
-            !showingAcked && confirmingArtifactId === crash.latestArtifactPublicId}
+            !showingAcked &&
+            ackState.kind !== "idle" &&
+            ackState.artifactPublicId === crash.latestArtifactPublicId}
+          {@const isSubmittingAny = ackState.kind === "submitting"}
+          {@const isSubmittingRow =
+            ackState.kind === "submitting" &&
+            ackState.artifactPublicId === crash.latestArtifactPublicId}
           <li class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
             <div class="min-w-0 flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
@@ -563,25 +627,43 @@
                 <form
                   method="POST"
                   action="?/acknowledge"
-                  use:enhance={() => {
+                  use:enhance={({ cancel }) => {
+                    if (ackState.kind === "submitting") {
+                      cancel();
+                      return;
+                    }
                     const deletingId = crash.latestArtifactPublicId;
+                    const token = ++activeMutationToken;
+                    const submittedSlug = slug;
                     const neighbors = captureDeleteFocusNeighbors(
                       visibleCrashes.map((item) => item.latestArtifactPublicId),
                       deletingId,
                     );
-                    acknowledgingId = deletingId;
+                    ackState = { kind: "submitting", artifactPublicId: deletingId };
                     return async ({ result, update }) => {
                       try {
+                        if (token !== activeMutationToken || slug !== submittedSlug) {
+                          return;
+                        }
                         await update();
                       } finally {
-                        acknowledgingId = null;
-                        confirmingArtifactId = null;
+                        if (token === activeMutationToken && slug === submittedSlug) {
+                          ackState = { kind: "idle" };
+                        }
                       }
-                      if (result.type === "redirect") {
+                      if (
+                        result.type === "redirect" ||
+                        token !== activeMutationToken ||
+                        slug !== submittedSlug
+                      ) {
                         return;
                       }
                       await tick();
-                      if (typeof document === "undefined") {
+                      if (
+                        typeof document === "undefined" ||
+                        token !== activeMutationToken ||
+                        slug !== submittedSlug
+                      ) {
                         return;
                       }
                       const candidateIds = deleteFocusCandidateIds(
@@ -611,12 +693,10 @@
                     variant="primary"
                     size="sm"
                     class="min-h-9"
-                    disabled={acknowledgingId !== null}
+                    disabled={isSubmittingAny}
                     aria-label={`Confirm acknowledge ${crash.targetName} ${crash.kind} crash`}
                   >
-                    {acknowledgingId === crash.latestArtifactPublicId
-                      ? "Acknowledging…"
-                      : "Confirm acknowledge"}
+                    {isSubmittingRow ? "Acknowledging…" : "Confirm acknowledge"}
                   </Button>
                 </form>
                 <Button
@@ -625,7 +705,7 @@
                   variant="secondary"
                   size="sm"
                   class="min-h-9"
-                  disabled={acknowledgingId !== null}
+                  disabled={isSubmittingAny}
                   onclick={() => cancelConfirm(crash.latestArtifactPublicId)}
                 >
                   Cancel
@@ -637,7 +717,7 @@
                   variant="secondary"
                   size="sm"
                   class="min-h-9"
-                  disabled={acknowledgingId !== null}
+                  disabled={isSubmittingAny}
                   aria-label={`Acknowledge ${crash.targetName} ${crash.kind} crash`}
                   onclick={() => openConfirm(crash.latestArtifactPublicId)}
                 >

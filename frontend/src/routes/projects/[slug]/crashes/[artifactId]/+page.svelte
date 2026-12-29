@@ -1,6 +1,7 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
+  import { afterNavigate } from "$app/navigation";
   import { tick } from "svelte";
   import {
     AlertBanner,
@@ -18,13 +19,16 @@
     formatCount,
     sanitizeDownloadFilename,
     shortCommit,
+    shouldDismissAcknowledgeConfirmOnEscape,
+    type AcknowledgeStateKind,
   } from "$lib/fuzz";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  let acknowledging = $state(false);
-  let confirmingAck = $state(false);
+  let ackState = $state<AcknowledgeStateKind>("idle");
+  let activeMutationToken = 0;
 
   const ackTriggerId = "acknowledge-crash";
   const ackCancelId = "cancel-acknowledge-crash";
@@ -48,36 +52,74 @@
     { label: "Found", align: "right" },
   ];
 
+  afterNavigate(() => {
+    activeMutationToken += 1;
+    ackState = "idle";
+  });
+
   $effect(() => {
     void artifactPublicId;
     void groupAcknowledged;
-    confirmingAck = false;
+    if (ackState === "confirming") {
+      ackState = "idle";
+    }
   });
 
   async function openConfirm() {
-    confirmingAck = true;
-    await tick();
-    if (typeof document !== "undefined") {
-      document.getElementById(ackCancelId)?.focus();
+    if (ackState === "submitting") {
+      return;
     }
+    const token = activeMutationToken;
+    const currentArtifactId = artifactPublicId;
+    ackState = "confirming";
+    await tick();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      artifactPublicId !== currentArtifactId ||
+      ackState !== "confirming"
+    ) {
+      return;
+    }
+    document.getElementById(ackCancelId)?.focus();
   }
 
   async function cancelConfirm() {
-    confirmingAck = false;
-    await tick();
-    if (typeof document !== "undefined") {
-      document.getElementById(ackTriggerId)?.focus();
+    if (ackState !== "confirming") {
+      return;
     }
+    const token = activeMutationToken;
+    const currentArtifactId = artifactPublicId;
+    ackState = "idle";
+    await tick();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      artifactPublicId !== currentArtifactId ||
+      ackState !== "idle"
+    ) {
+      return;
+    }
+    document.getElementById(ackTriggerId)?.focus();
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.key !== "Escape") {
+    if (typeof document === "undefined") {
       return;
     }
-    if (confirmingAck && !acknowledging) {
-      event.preventDefault();
-      void cancelConfirm();
+    if (
+      !shouldDismissAcknowledgeConfirmOnEscape({
+        ackState,
+        key: event.key,
+        isComposing: event.isComposing,
+        defaultPrevented: event.defaultPrevented,
+        externalDialogOpen: hasExternalOpenDialog(document, null),
+      })
+    ) {
+      return;
     }
+    event.preventDefault();
+    void cancelConfirm();
   }
 </script>
 
@@ -153,27 +195,45 @@
         {/if}
 
         {#if !groupAcknowledged}
-          {#if confirmingAck}
+          {#if ackState !== "idle"}
             <span class="text-xs text-fg-secondary">
               {acknowledgeConfirmPrompt(occurrenceCount)}
             </span>
             <form
               method="POST"
               action="?/acknowledge"
-              use:enhance={() => {
-                acknowledging = true;
+              use:enhance={({ cancel }) => {
+                if (ackState === "submitting") {
+                  cancel();
+                  return;
+                }
+                const token = ++activeMutationToken;
+                const submittedArtifactId = artifactPublicId;
+                ackState = "submitting";
                 return async ({ result, update }) => {
                   try {
+                    if (token !== activeMutationToken || artifactPublicId !== submittedArtifactId) {
+                      return;
+                    }
                     await update();
                   } finally {
-                    acknowledging = false;
-                    confirmingAck = false;
+                    if (token === activeMutationToken && artifactPublicId === submittedArtifactId) {
+                      ackState = "idle";
+                    }
                   }
-                  if (result.type === "redirect") {
+                  if (
+                    result.type === "redirect" ||
+                    token !== activeMutationToken ||
+                    artifactPublicId !== submittedArtifactId
+                  ) {
                     return;
                   }
                   await tick();
-                  if (typeof document === "undefined") {
+                  if (
+                    typeof document === "undefined" ||
+                    token !== activeMutationToken ||
+                    artifactPublicId !== submittedArtifactId
+                  ) {
                     return;
                   }
                   if (result.type === "success") {
@@ -200,9 +260,9 @@
                 variant="primary"
                 size="sm"
                 class="min-h-9"
-                disabled={acknowledging}
+                disabled={ackState === "submitting"}
               >
-                {acknowledging ? "Acknowledging…" : "Confirm acknowledge"}
+                {ackState === "submitting" ? "Acknowledging…" : "Confirm acknowledge"}
               </Button>
             </form>
             <Button
@@ -211,7 +271,7 @@
               variant="secondary"
               size="sm"
               class="min-h-9"
-              disabled={acknowledging}
+              disabled={ackState === "submitting"}
               onclick={cancelConfirm}
             >
               Cancel
