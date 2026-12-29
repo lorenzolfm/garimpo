@@ -241,7 +241,7 @@ function memberView(member: InboxMember): InboxMemberView {
   };
 }
 
-function rowView(row: InboxRow): InboxRowView {
+export function rowView(row: InboxRow): InboxRowView {
   if (row.members.length === 0) {
     throw new InvalidResponseError("An inbox row has no items");
   }

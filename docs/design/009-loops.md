@@ -33,13 +33,15 @@ The shape comes from Stitch Loop. What garimpo keeps, changes and leaves out:
 
 | Part | What it does | What happens to it |
 | --- | --- | --- |
-| Sentinel ([007](007-sentinel.md)) | Fixed rules over telemetry, with its own ledger and policy for GitHub issues | Its rules stay. The inbox is the only page that lists its findings |
-| CI insights ([#156](https://github.com/lorenzolfm/garimpo/issues/156)) | Fixed rules over CI timings, measured again after the issue closes | Its rules stay. The inbox is the only page that lists them, and a loop may read them |
+| Sentinel ([007](007-sentinel.md)) | Fixed rules over telemetry, with its own ledger and policy for GitHub issues | Its rules and tables stay. It appears on `/loops` as the virtual built-in **Reliability** loop for every enabled project, and its findings also appear in `/inbox` |
+| CI insights ([#156](https://github.com/lorenzolfm/garimpo/issues/156)) | Fixed rules over CI timings, measured again after the issue closes | Its rules and tables stay. It appears on `/loops` as the virtual built-in **CI speed and tests** loop for every enabled project, and its insights also appear in `/inbox` |
 | Analyst ([#250](https://github.com/lorenzolfm/garimpo/issues/250)) | An agent under a lease, with a read-only token, whose answers are verified | Reused. A loop run is a third kind of analysis |
 
-Sentinel and CI insights keep their own tables. They come from rules, repeat, and are deduplicated by
-fingerprint. A suggestion comes from an agent, is made once, and has options. Only [the
-inbox](#the-inbox) puts the three in one list.
+Sentinel and CI insights keep their own tables with zero schema migration. They come from rules,
+repeat, and are deduplicated by fingerprint, whereas a suggestion comes from an agent, is made once,
+and has options. Projecting Sentinel and CI insights as virtual built-in loops on `/loops` gives
+every enabled project a single home for standing checks and custom loops, while [the inbox](#the-inbox)
+keeps the three in one cross-project queue.
 
 ## Model
 
@@ -516,7 +518,10 @@ What garimpo can't see:
 
 | Route | Shows |
 | --- | --- |
-| `/inbox` | [The inbox](#the-inbox): the Act now lane, then a card for each group |
+| `/loops` | Home screen: one card per virtual built-in loop (**Reliability**, **CI speed and tests**) and custom loop across enabled projects, with health status, 14-day sparkline, state counts, top 3 items with **Start**, and URL-backed filters and sorts |
+| `/loops/reliability` | Built-in **Reliability** loop detail (per project or cross-project): findings by tray, Sentinel sweeps and suggestion budgets, and the **Learning** tab |
+| `/loops/ci-speed` | Built-in **CI speed and tests** loop detail (per project or cross-project): CI insights by tray and check status |
+| `/inbox` | [The inbox](#the-inbox): the unified cross-project queue with its four trays, Act now lane, and group cards |
 | `/inbox?group=<key>` | One group with all its rows |
 | `/inbox/checks` | [The last sweeps, Sentinel's budgets and plan, and Learning](#check-now) |
 | `/projects/<slug>/loops` | The project's context, its loops with their last run, and the templates for a new one |
@@ -528,9 +533,13 @@ What garimpo can't see:
   grade, its state in words, its members and the control to change the grade.
 - One search box covers titles, subjects, projects, loops and probes. The filters are tray, project,
   kind (the source), grade and state. They are in the address, so a filtered inbox can be linked.
-- The inbox works from the keyboard: `j` and `k` move, `Enter` opens, `/` searches, `?` lists the
-  shortcuts. Each row is also a plain link. On an item's page, `j` and `k` open the next and the
-  previous item, and `1` to `3` go to a solution.
+- Quick Jump (`Cmd/Ctrl+K`) searches sections, loops, suggestions, findings, insights, runs, and
+  projects by title and numeric ID from any page.
+- Each page defines its keyboard shortcuts in one place read by both the handler and the `?` dialog.
+  On `/loops`, `j` and `k` move across loop cards, `s` stars or unstars the focused loop, and `Enter`
+  opens it. The inbox works from the keyboard: `j` and `k` move, `Enter` opens, `/` searches, `?`
+  lists the shortcuts. Each row is also a plain link. On an item's page, `j` and `k` open the next
+  and the previous item, and `1` to `3` go to a solution.
 - Times are relative on every page, with the exact time in São Paulo on hover. Numbers in titles are rounded for people.
 - A grade has an icon and a word, and never only a color. Text meets WCAG AA in the light and the dark
   theme, which follow the system setting.
@@ -540,15 +549,15 @@ What garimpo can't see:
 ### Old Addresses
 
 The Insights and Sentinel pages are gone. Issues, alerts and bookmarks still link to them, so their
-addresses redirect, with the filters that the inbox has too:
+addresses redirect to the virtual built-in loops (while preserving deep item links):
 
 | Old address | Opens | Filters that stay |
 | --- | --- | --- |
-| `/insights` | The inbox, with CI insights only | `project`, and `stage` as the tray and state. `dismissed=1` opens **Done** |
+| `/insights` | `/loops/ci-speed` | `project`, and `stage` as the tray and state. `dismissed=1` opens **Done** |
 | `/insights?focus=<id>` | The insight's page | |
-| `/sentinel` | The inbox, with findings only | `state`, as the tray and state |
+| `/sentinel` | `/loops/reliability` | `project`, and `state` as the tray and state |
 | `/sentinel/<fingerprint>` | The finding's page | |
-| `/sentinel/learning` | Learning on `/inbox/checks` | |
+| `/sentinel/learning` | Learning on `/loops/reliability?tab=learning` | |
 | `/suggestions/<id>` | The suggestion's page | |
 
 The inbox has no filter for the kind of signal, the severity or the page of the old lists, so those are

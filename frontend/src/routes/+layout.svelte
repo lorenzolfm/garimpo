@@ -8,7 +8,6 @@
   import {
     createKeyboardShortcutRouter,
     filterQuickJumpSections,
-    formatQuickJumpResultCount,
     getFocusableElements,
     hasExternalOpenDialog,
     lockDocumentScroll,
@@ -23,7 +22,15 @@
     type NavSectionIcon,
   } from "$lib/keyboard-shortcuts";
   import { INBOX_SHORTCUTS } from "$lib/loops";
+  import { LOOPS_SHORTCUTS } from "$lib/loops-home";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
+  import {
+    QUICK_JUMP_DEBOUNCE_MS,
+    formatUnifiedQuickJumpCount,
+    quickJumpCategoryLabel,
+    type QuickJumpItem,
+    type QuickJumpResponse,
+  } from "$lib/quick-jump";
   import { onDestroy, tick } from "svelte";
   import "../app.css";
   import type { LayoutProps } from "./$types";
@@ -90,18 +97,78 @@
   );
   const quickJumpQuery = $derived(overlay.kind === "quick-jump" ? overlay.query : "");
   const filteredSections = $derived(filterQuickJumpSections(sections, quickJumpQuery));
+  let remoteQuickJumpItems = $state<QuickJumpItem[]>([]);
+  let remoteQuickJumpLoading = $state(false);
+
+  $effect(() => {
+    if (!isQuickJumpOpen) {
+      remoteQuickJumpItems = [];
+      remoteQuickJumpLoading = false;
+      return;
+    }
+    const trimmed = quickJumpQuery.trim();
+    if (!trimmed) {
+      remoteQuickJumpItems = [];
+      remoteQuickJumpLoading = false;
+      return;
+    }
+    remoteQuickJumpLoading = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(`/api/quick-jump?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          remoteQuickJumpItems = [];
+          return;
+        }
+        const payload = (await response.json()) as QuickJumpResponse;
+        if (!controller.signal.aborted) {
+          remoteQuickJumpItems = Array.isArray(payload.items) ? payload.items : [];
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          remoteQuickJumpItems = [];
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          remoteQuickJumpLoading = false;
+        }
+      }
+    }, QUICK_JUMP_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  });
+
+  const unifiedQuickJumpItems = $derived<QuickJumpItem[]>([
+    ...filteredSections.map((section): QuickJumpItem => ({
+      id: `section-${section.chordKey}`,
+      category: "section",
+      label: section.label,
+      subtitle: section.href,
+      href: section.href,
+      badge: quickJumpCategoryLabel("section"),
+      shortcut: `g ${section.chordKey}`,
+    })),
+    ...remoteQuickJumpItems,
+  ]);
   const quickJumpResultCount = $derived(
-    formatQuickJumpResultCount(filteredSections.length, quickJumpQuery),
+    formatUnifiedQuickJumpCount(
+      unifiedQuickJumpItems.length,
+      quickJumpQuery,
+      remoteQuickJumpLoading,
+    ),
   );
   const clampedQuickJumpIndex = $derived<number | null>(
-    overlay.kind !== "quick-jump" || filteredSections.length === 0
+    overlay.kind !== "quick-jump" || unifiedQuickJumpItems.length === 0
       ? null
-      : Math.max(0, Math.min(overlay.selectedIndex, filteredSections.length - 1)),
+      : Math.max(0, Math.min(overlay.selectedIndex, unifiedQuickJumpItems.length - 1)),
   );
   const activeQuickJumpOptionId = $derived(
-    clampedQuickJumpIndex !== null
-      ? `quick-jump-option-${filteredSections[clampedQuickJumpIndex].chordKey}`
-      : undefined,
+    clampedQuickJumpIndex !== null ? `quick-jump-option-${clampedQuickJumpIndex}` : undefined,
   );
 
   function setOverlay(next: ShellOverlay): number {
@@ -314,14 +381,18 @@
     }
   }
 
-  function navigateToSection(href: NavSectionHref) {
+  function navigateToHref(href: string) {
     setOverlay({ kind: "closed" });
     void goto(href).catch((caught) => {
-      console.error("Section navigation failed:", caught);
+      console.error("Navigation failed:", caught);
     });
   }
 
-  function handleQuickJumpLinkClick(event: MouseEvent, href: NavSectionHref) {
+  function navigateToSection(href: NavSectionHref) {
+    navigateToHref(href);
+  }
+
+  function handleQuickJumpLinkClick(event: MouseEvent, href: string) {
     if (
       event.defaultPrevented ||
       event.button !== 0 ||
@@ -334,7 +405,7 @@
       return;
     }
     event.preventDefault();
-    navigateToSection(href);
+    navigateToHref(href);
   }
 
   function scrollSelectedQuickJumpIntoView() {
@@ -495,7 +566,7 @@
     }
     const nextIndex = resolveQuickJumpOptionIndex(
       clampedQuickJumpIndex,
-      filteredSections.length,
+      unifiedQuickJumpItems.length,
       event.key,
     );
     if (nextIndex !== null) {
@@ -505,10 +576,10 @@
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
     } else if (event.key === "Enter" && clampedQuickJumpIndex !== null) {
-      const selected = filteredSections[clampedQuickJumpIndex];
+      const selected = unifiedQuickJumpItems[clampedQuickJumpIndex];
       if (selected) {
         event.preventDefault();
-        navigateToSection(selected.href);
+        navigateToHref(selected.href);
       }
     }
   }
@@ -560,11 +631,11 @@
     stroke-linejoin="round"
     aria-hidden="true"
   >
-    {#if icon === "overview"}
-      <rect width="7" height="9" x="3" y="3" rx="1" />
-      <rect width="7" height="5" x="14" y="3" rx="1" />
-      <rect width="7" height="9" x="14" y="12" rx="1" />
-      <rect width="7" height="5" x="3" y="16" rx="1" />
+    {#if icon === "loops"}
+      <path d="M17 2l4 4-4 4" />
+      <path d="M3 11V9a3 3 0 0 1 3-3h15" />
+      <path d="M7 22l-4-4 4-4" />
+      <path d="M21 13v2a3 3 0 0 1-3 3H3" />
     {:else if icon === "inbox"}
       <path d="M22 12h-6l-2 3h-4l-2-3H2" />
       <path d="M2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6" />
@@ -621,7 +692,7 @@
     >
       <div class="flex min-w-0 items-center gap-3">
         <a
-          href="/"
+          href="/loops"
           onclick={() => closeMobileMenu(false)}
           class="inline-flex min-h-11 items-center gap-2 rounded-sm font-mono text-lg font-semibold
                  tracking-tight text-fg-primary"
@@ -669,8 +740,8 @@
                 id="desktop-more-menu-button"
                 variant="plain"
                 aria-label={activeSecondarySection
-                  ? `${activeSecondarySection.label}, more sections`
-                  : undefined}
+                  ? `More sections (${activeSecondarySection.label} active)`
+                  : "More sections"}
                 aria-haspopup="menu"
                 aria-expanded={isMoreMenuOpen}
                 aria-controls={isMoreMenuOpen ? "desktop-more-menu" : undefined}
@@ -685,7 +756,7 @@
                        data-[active=true]:after:rounded-full data-[active=true]:after:bg-fg-primary
                        xl:-mx-2.5 xl:px-2.5"
               >
-                <span>{activeSecondarySection?.label ?? "More"}</span>
+                <span>More</span>
                 <svg
                   class={[
                     "h-3.5 w-3.5 shrink-0 transition-transform",
@@ -1076,34 +1147,35 @@
               }
             }}
             onkeydown={handleQuickJumpInputKeydown}
-            placeholder="Filter sections by name, route, or shortcut…"
-            aria-label="Filter console sections"
+            placeholder="Jump to sections, loops, items, runs, or projects…"
+            aria-label="Search sections, loops, items, runs, and projects"
             role="combobox"
-            aria-expanded={filteredSections.length > 0}
-            aria-controls={filteredSections.length > 0 ? "quick-jump-listbox" : undefined}
+            aria-expanded={unifiedQuickJumpItems.length > 0}
+            aria-controls={unifiedQuickJumpItems.length > 0 ? "quick-jump-listbox" : undefined}
             aria-autocomplete="list"
             aria-activedescendant={activeQuickJumpOptionId}
             autocomplete="off"
           />
         </div>
 
-        <div class="mt-3 max-h-72 min-h-12 overflow-y-auto">
-          {#if filteredSections.length === 0}
-            <p class="px-3 py-6 text-center text-sm text-fg-muted">No matching sections.</p>
+        <div class="mt-3 max-h-80 min-h-12 overflow-y-auto">
+          {#if unifiedQuickJumpItems.length === 0}
+            <p class="px-3 py-6 text-center text-sm text-fg-muted">
+              {remoteQuickJumpLoading ? "Searching…" : "No matching results."}
+            </p>
           {:else}
-            <ul id="quick-jump-listbox" role="listbox" aria-label="Matching sections">
-              {#each filteredSections as section, index (section.href)}
-                {@const active = isSectionActive(section)}
+            <ul id="quick-jump-listbox" role="listbox" aria-label="Quick jump results">
+              {#each unifiedQuickJumpItems as item, index (item.id)}
                 {@const selected = index === clampedQuickJumpIndex}
                 <li role="none">
                   <a
-                    id={`quick-jump-option-${section.chordKey}`}
+                    id={`quick-jump-option-${index}`}
                     role="option"
                     tabindex="-1"
                     aria-selected={selected}
-                    href={section.href}
+                    href={item.href}
                     data-selected={selected ? "true" : undefined}
-                    onclick={(event) => handleQuickJumpLinkClick(event, section.href)}
+                    onclick={(event) => handleQuickJumpLinkClick(event, item.href)}
                     onmouseenter={() => {
                       if (overlay.kind === "quick-jump") {
                         overlay.selectedIndex = index;
@@ -1117,17 +1189,29 @@
                         : "text-fg-secondary hover:bg-surface-subtle hover:text-fg-primary",
                     ]}
                   >
-                    <span class="flex items-center gap-2.5 font-medium">
-                      {@render sectionIcon(section.icon, active || selected)}
-                      <span>{section.label}</span>
-                      <span class="font-mono text-xs text-fg-muted">{section.href}</span>
+                    <span class="flex min-w-0 items-center gap-2.5 font-medium">
+                      <span
+                        class="shrink-0 rounded-control border border-border-default
+                               bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px]
+                               text-fg-secondary"
+                      >
+                        {item.badge}
+                      </span>
+                      <span class="truncate">{item.label}</span>
+                      {#if item.subtitle}
+                        <span class="truncate font-mono text-xs text-fg-muted">
+                          {item.subtitle}
+                        </span>
+                      {/if}
                     </span>
-                    <kbd
-                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5
-                             font-mono text-[11px] text-fg-muted"
-                    >
-                      g {section.chordKey}
-                    </kbd>
+                    {#if item.shortcut}
+                      <kbd
+                        class="shrink-0 rounded-control border border-border-default bg-canvas
+                               px-1.5 py-0.5 font-mono text-[11px] text-fg-muted"
+                      >
+                        {item.shortcut}
+                      </kbd>
+                    {/if}
                   </a>
                 </li>
               {/each}
@@ -1213,6 +1297,26 @@
                   </kbd>
                 </dd>
               </div>
+            </dl>
+          </div>
+
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Loops
+            </h3>
+            <dl class="space-y-1.5 text-sm">
+              {#each LOOPS_SHORTCUTS as shortcut (shortcut.keys)}
+                <div class="flex items-center justify-between gap-4">
+                  <dt class="text-fg-secondary">{shortcut.label}</dt>
+                  <dd class="font-mono text-xs text-fg-primary">
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5"
+                    >
+                      {shortcut.keys}
+                    </kbd>
+                  </dd>
+                </div>
+              {/each}
             </dl>
           </div>
 

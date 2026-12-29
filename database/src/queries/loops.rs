@@ -267,6 +267,18 @@ pub async fn list_for_project(
         .await
 }
 
+pub async fn list_for_enabled_projects(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<Loop>, crate::Error> {
+    crate::schema::loops::table
+        .inner_join(crate::schema::projects::table)
+        .filter(crate::schema::projects::enabled.eq(true))
+        .order(crate::schema::loops::id.asc())
+        .select(Loop::as_select())
+        .load_up_to(connection, const { nonzero(ACTIVE_LOOPS_MAX) })
+        .await
+}
+
 pub async fn list_on_a_cadence(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<Loop>, crate::Error> {

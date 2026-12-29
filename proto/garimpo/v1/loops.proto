@@ -23,6 +23,7 @@ service LoopsService {
   rpc OverruleFix(OverruleFixRequest) returns (OverruleFixResponse);
   rpc AnswerFixIssue(AnswerFixIssueRequest) returns (AnswerFixIssueResponse);
   rpc GetProjectLoops(GetProjectLoopsRequest) returns (GetProjectLoopsResponse);
+  rpc ListLoops(ListLoopsRequest) returns (ListLoopsResponse);
   rpc GetLoop(GetLoopRequest) returns (GetLoopResponse);
   rpc GetSuggestion(GetSuggestionRequest) returns (GetSuggestionResponse);
   rpc AddContextItem(AddContextItemRequest) returns (AddContextItemResponse);
@@ -900,6 +901,54 @@ message GetProjectLoopsResponse {
   repeated Loop loops = 2;
   string project_public_id = 3;
   repeated LoopTemplate templates = 4;
+}
+
+enum LoopKind {
+  LOOP_KIND_UNSPECIFIED = 0;
+  LOOP_KIND_CUSTOM = 1;
+  LOOP_KIND_RELIABILITY = 2;
+  LOOP_KIND_CI_SPEED = 3;
+}
+
+enum LoopHealth {
+  LOOP_HEALTH_UNSPECIFIED = 0;
+  LOOP_HEALTH_HEALTHY = 1;
+  LOOP_HEALTH_ATTENTION = 2;
+  LOOP_HEALTH_CRITICAL = 3;
+}
+
+message LoopCounts {
+  uint32 needs_you = 1;
+  uint32 in_flight = 2;
+  uint32 snoozed = 3;
+  uint32 done = 4;
+}
+
+message LoopCard {
+  string id = 1;
+  string project_slug = 2;
+  string name = 3;
+  LoopKind kind = 4;
+  LoopHealth health = 5;
+  repeated uint32 new_by_day = 6;
+  LoopCounts counts = 7;
+  repeated InboxRow top_items = 8;
+  bool paused = 9;
+  optional google.protobuf.Timestamp last_activity_at = 10;
+  optional google.protobuf.Timestamp created_at = 11;
+  optional string loop_public_id = 12;
+}
+
+message ListLoopsRequest {
+  optional string project_slug = 1;
+}
+
+message ListLoopsResponse {
+  repeated LoopCard loops = 1;
+  repeated string project_slugs = 2;
+  repeated InboxKind missing = 3;
+  bool is_cut = 4;
+  bool sentinel_paused = 5;
 }
 
 message GetLoopRequest {

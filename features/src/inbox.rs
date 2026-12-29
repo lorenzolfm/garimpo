@@ -178,6 +178,25 @@ async fn load_with_checks(
     Ok((everything?, around?))
 }
 
+pub(crate) struct LoadedRows {
+    pub(crate) rows: Vec<view::Row>,
+    pub(crate) missing: Vec<item::Kind>,
+    pub(crate) is_cut: bool,
+    pub(crate) paused: bool,
+    pub(crate) read_at: time::OffsetDateTime,
+}
+
+pub(crate) async fn load_for_loops(pool: &database::Pool) -> Result<LoadedRows, database::Error> {
+    let (everything, Around { paused, .. }) = load_with_checks(pool, None).await?;
+    Ok(LoadedRows {
+        rows: view::rows(everything.items),
+        missing: everything.missing,
+        is_cut: everything.is_cut,
+        paused,
+        read_at: everything.read_at,
+    })
+}
+
 pub async fn inbox(
     pool: &database::Pool,
     config: Option<&std::sync::Arc<sentinel::config::Config>>,

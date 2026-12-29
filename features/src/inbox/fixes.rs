@@ -87,7 +87,7 @@ fn stored_fix(
     }
 }
 
-pub(super) async fn recommend(
+pub(crate) async fn recommend(
     pool: &database::Pool,
     config: Option<&std::sync::Arc<sentinel::config::Config>>,
     rows: Vec<&mut crate::inbox::view::Row>,

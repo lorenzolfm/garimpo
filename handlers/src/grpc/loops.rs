@@ -206,6 +206,44 @@ fn proto_loop(summary: &features::loops::LoopSummary) -> crate::proto::Loop {
     }
 }
 
+const fn proto_loop_kind(kind: features::loops::home::LoopKind) -> crate::proto::LoopKind {
+    match kind {
+        features::loops::home::LoopKind::Custom => crate::proto::LoopKind::Custom,
+        features::loops::home::LoopKind::Reliability => crate::proto::LoopKind::Reliability,
+        features::loops::home::LoopKind::CiSpeed => crate::proto::LoopKind::CiSpeed,
+    }
+}
+
+const fn proto_loop_health(health: features::loops::home::LoopHealth) -> crate::proto::LoopHealth {
+    match health {
+        features::loops::home::LoopHealth::Healthy => crate::proto::LoopHealth::Healthy,
+        features::loops::home::LoopHealth::Attention => crate::proto::LoopHealth::Attention,
+        features::loops::home::LoopHealth::Critical => crate::proto::LoopHealth::Critical,
+    }
+}
+
+fn proto_loop_card(card: features::loops::home::LoopCard) -> crate::proto::LoopCard {
+    crate::proto::LoopCard {
+        id: card.id,
+        project_slug: card.project_slug,
+        name: card.name,
+        kind: proto_loop_kind(card.kind).into(),
+        health: proto_loop_health(card.health).into(),
+        new_by_day: card.new_by_day.to_vec(),
+        counts: Some(crate::proto::LoopCounts {
+            needs_you: card.counts.needs_you,
+            in_flight: card.counts.in_flight,
+            snoozed: card.counts.snoozed,
+            done: card.counts.done,
+        }),
+        top_items: card.top_items.into_iter().map(crate::grpc::inbox::proto_row).collect(),
+        paused: card.paused,
+        last_activity_at: card.last_activity_at.map(crate::grpc::timestamp),
+        created_at: card.created_at.map(crate::grpc::timestamp),
+        loop_public_id: card.loop_public_id.map(|id| id.to_string()),
+    }
+}
+
 fn pull_request_url(suggestion: &database::queries::suggestions::Suggestion) -> Option<String> {
     let number = suggestion.pull_request_number?;
     let issue = suggestion.issue_url.as_ref()?.as_str();
@@ -1001,6 +1039,7 @@ fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_jso
 #[tonic::async_trait]
 impl crate::grpc::whole::public::LoopsService for Loops {
     const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(6);
+    const LIST_LOOPS_TRANSACTIONS: database::Budget = database::Budget::of(7);
     const LIST_SOURCE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const COUNT_ACT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const GET_INBOX_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(6);
@@ -1400,6 +1439,33 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             context: found.context.into_iter().map(proto_context).collect(),
             project_public_id: found.project.public_id.to_string(),
             templates: features::loops::templates::ALL.iter().map(proto_template).collect(),
+        }))
+    }
+
+    async fn list_loops(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListLoopsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListLoopsResponse>, tonic::Status> {
+        crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
+        let project_slug = request
+            .into_inner()
+            .project_slug
+            .map(|slug| slug.trim().to_owned())
+            .filter(|slug| !slug.is_empty());
+        let config = self.state.sentinel_config.as_ref();
+        let home = features::loops::home::list_all(&self.state.database, config, project_slug)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListLoopsResponse {
+            loops: home.loops.into_iter().map(proto_loop_card).collect(),
+            project_slugs: home.project_slugs,
+            missing: home
+                .missing
+                .into_iter()
+                .map(|kind| crate::grpc::inbox::proto_kind(kind).into())
+                .collect(),
+            is_cut: home.is_cut,
+            sentinel_paused: home.sentinel_paused,
         }))
     }
 

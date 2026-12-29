@@ -1,12 +1,5 @@
-import {
-  CHECKS_HREF,
-  inboxHref,
-  itemHref,
-  parseInboxQuery,
-  type InboxQuery,
-  type InboxStateName,
-  type InboxTrayName,
-} from "$lib/inbox";
+import { itemHref, type InboxStateName, type InboxTrayName } from "$lib/inbox";
+import { builtinLoopHref } from "$lib/loops-home";
 
 type Place = { tray: InboxTrayName; state: InboxStateName | null };
 
@@ -33,10 +26,6 @@ function placeIn(places: Readonly<Record<string, Place>>, asked: string | null):
   return asked !== null && Object.hasOwn(places, asked) ? places[asked] : null;
 }
 
-function inboxWith(change: Partial<InboxQuery>): string {
-  return inboxHref(parseInboxQuery(new URLSearchParams()), change);
-}
-
 export function insightsAddress(params: URLSearchParams): string {
   const focus = params.get("focus") ?? "";
   if (/^[1-9]\d{0,18}$/.test(focus)) {
@@ -44,15 +33,21 @@ export function insightsAddress(params: URLSearchParams): string {
   }
   const stage = params.get("stage")?.trim().toLowerCase() ?? null;
   const past: Place | null = params.get("dismissed") === "1" ? { tray: "done", state: null } : null;
-  return inboxWith({
-    kind: "insight",
+  const place = placeIn(INSIGHT_STAGES, stage) ?? past;
+  return builtinLoopHref("ci-speed", {
     project: params.get("project")?.trim() || null,
-    ...(placeIn(INSIGHT_STAGES, stage) ?? past),
+    tray: place?.tray ?? null,
+    state: place?.state ?? null,
   });
 }
 
 export function sentinelAddress(params: URLSearchParams): string {
-  return inboxWith({ kind: "finding", ...placeIn(FINDING_STATES, params.get("state")) });
+  const place = placeIn(FINDING_STATES, params.get("state"));
+  return builtinLoopHref("reliability", {
+    project: params.get("project")?.trim() || null,
+    tray: place?.tray ?? null,
+    state: place?.state ?? null,
+  });
 }
 
-export const LEARNING_ADDRESS = `${CHECKS_HREF}#learning`;
+export const LEARNING_ADDRESS = builtinLoopHref("reliability", { tab: "learning" });

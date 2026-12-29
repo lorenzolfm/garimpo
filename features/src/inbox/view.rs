@@ -123,7 +123,7 @@ impl Row {
         }
     }
 
-    pub(super) fn has(&self, wanted: impl Fn(&crate::inbox::item::Item) -> bool) -> bool {
+    pub(crate) fn has(&self, wanted: impl Fn(&crate::inbox::item::Item) -> bool) -> bool {
         self.members.iter().any(wanted)
     }
 }
@@ -546,7 +546,7 @@ pub fn count_problems<'r>(rows: impl IntoIterator<Item = &'r Row>) -> u32 {
     rows.into_iter().map(|row| row.problems).fold(0, u32::saturating_add)
 }
 
-fn new_by_day(rows: &[&Row], now: time::OffsetDateTime) -> [u32; DAYS] {
+pub(crate) fn new_by_day(rows: &[&Row], now: time::OffsetDateTime) -> [u32; DAYS] {
     let mut raised_at = std::collections::BTreeMap::new();
     for item in rows.iter().flat_map(|row| &row.members) {
         let first = raised_at.entry(item.problem()).or_insert(item.raised_at);

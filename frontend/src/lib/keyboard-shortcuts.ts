@@ -1,28 +1,28 @@
 import { assertInvariant } from "$lib/invariant";
 
 export type NavSectionIcon =
-  | "overview"
+  | "loops"
   | "inbox"
+  | "runs"
   | "projects"
   | "machines"
-  | "runs"
   | "schedule"
   | "performance"
   | "data-sources"
   | "admin";
 
 export type NavSectionHref =
-  | "/"
+  | "/loops"
   | "/inbox"
+  | "/runs"
   | "/projects"
   | "/machines"
-  | "/runs"
   | "/schedule"
   | "/performance"
   | "/data-sources"
   | "/admin";
 
-export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "d" | "a";
+export type NavChordKey = "l" | "b" | "r" | "p" | "m" | "s" | "f" | "d" | "a";
 
 export type NavSectionTier = "primary" | "secondary";
 
@@ -46,13 +46,13 @@ const LOWERCASE_CHORD_KEY_PATTERN = /^[a-z]$/;
 
 export const NAV_SECTIONS: readonly NavSection[] = [
   {
-    href: "/",
-    label: "Overview",
-    icon: "overview",
+    href: "/loops",
+    label: "Loops",
+    icon: "loops",
     tier: "primary",
-    chordKey: "o",
-    keywords: ["home", "dashboard", "summary"],
-    owns: (id: string) => id === "/",
+    chordKey: "l",
+    keywords: ["home", "dashboard", "reliability", "sentinel", "ci speed", "standing checks"],
+    owns: (id: string) => id === "/" || id === "/loops" || id.startsWith("/loops/"),
   },
   {
     href: "/inbox",
@@ -61,7 +61,6 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     tier: "primary",
     chordKey: "b",
     keywords: [
-      "loops",
       "suggestions",
       "review",
       "sentinel",
@@ -69,8 +68,18 @@ export const NAV_SECTIONS: readonly NavSection[] = [
       "insights",
       "alerts",
       "act now",
+      "queue",
     ],
     owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
+  },
+  {
+    href: "/runs",
+    label: "Runs",
+    icon: "runs",
+    tier: "primary",
+    chordKey: "r",
+    keywords: ["builds", "jobs", "logs"],
+    owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
   },
   {
     href: "/projects",
@@ -91,19 +100,10 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     owns: (id: string) => id === "/machines",
   },
   {
-    href: "/runs",
-    label: "Runs",
-    icon: "runs",
-    tier: "primary",
-    chordKey: "r",
-    keywords: ["builds", "jobs", "logs"],
-    owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
-  },
-  {
     href: "/schedule",
     label: "Schedule",
     icon: "schedule",
-    tier: "primary",
+    tier: "secondary",
     chordKey: "s",
     keywords: ["cron", "calendar", "slots"],
     owns: (id: string) => id === "/schedule" || id.startsWith("/schedule/"),

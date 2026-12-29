@@ -4,7 +4,7 @@ pub(super) mod fix;
 const SEARCH_CHARS_MAX: usize = 200;
 const GROUP_CHARS_MAX: usize = 200;
 
-const fn proto_kind(kind: features::inbox::item::Kind) -> crate::proto::InboxKind {
+pub(super) const fn proto_kind(kind: features::inbox::item::Kind) -> crate::proto::InboxKind {
     match kind {
         features::inbox::item::Kind::Finding => crate::proto::InboxKind::Finding,
         features::inbox::item::Kind::Insight => crate::proto::InboxKind::Insight,
@@ -196,7 +196,7 @@ fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember 
     }
 }
 
-fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
+pub(super) fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
     crate::proto::InboxRow {
         title: row.title,
         shares_cause: row.shares_cause,

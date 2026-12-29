@@ -1,4 +1,5 @@
 pub mod brief;
+pub mod home;
 pub mod setup;
 pub mod templates;
 
