@@ -988,12 +988,16 @@ pub struct BatchTickSummary {
 
 pub(super) async fn transition_running_job_to_stopping(
     connection: &mut crate::WriteConnection<'_>,
-    job_id: crate::types::JobId,
-    lease_id: crate::types::LeaseId,
-    current_expiry: time::OffsetDateTime,
+    job: &JobRow,
     grace: time::Duration,
 ) -> Result<bool, crate::Error> {
     assert!(grace.is_positive(), "grace period must be positive");
+    assert_eq!(job.state, crate::types::JobState::Running);
+    let lease_id = crate::types::LeaseId::try_from(*job.lease_id)
+        .unwrap_or_else(|_| unreachable!("jobs_state guarantees running jobs have lease_id > 0"));
+    let Some(current_expiry) = job.lease_expires_at else {
+        unreachable!("jobs_state guarantees running jobs have lease_expires_at");
+    };
     let now = connection.now();
     let min_expiry = now
         .get()
@@ -1005,7 +1009,7 @@ pub(super) async fn transition_running_job_to_stopping(
     diesel::update(
         crate::schema::jobs::table.filter(
             crate::schema::jobs::id
-                .eq(job_id)
+                .eq(job.id)
                 .and(crate::schema::jobs::lease_id.eq(lease_id))
                 .and(crate::schema::jobs::state.eq(crate::types::JobState::Running)),
         ),
@@ -1015,6 +1019,73 @@ pub(super) async fn transition_running_job_to_stopping(
         crate::schema::jobs::stopping_at.eq(Some(now)),
         crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
         crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_at_most_one(connection)
+    .await
+}
+
+pub(super) async fn preempt_batch_job(
+    connection: &mut crate::WriteConnection<'_>,
+    job: &JobRow,
+) -> Result<bool, crate::Error> {
+    assert!(
+        matches!(
+            job.state,
+            crate::types::JobState::Leased
+                | crate::types::JobState::Running
+                | crate::types::JobState::Stopping
+        ),
+        "only leased, running, or stopping jobs can be preempted",
+    );
+    let now = connection.now();
+    let summary = crate::queries::ci_runs::lost_batch_summary(connection, job.worker_id).await?;
+    diesel::update(
+        crate::schema::jobs::table.filter(
+            crate::schema::jobs::id
+                .eq(job.id)
+                .and(crate::schema::jobs::lease_id.eq(job.lease_id))
+                .and(crate::schema::jobs::state.eq(job.state)),
+        ),
+    )
+    .set((
+        crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+        crate::schema::jobs::failure_cause.eq(Some(crate::types::FailureCause::Infrastructure)),
+        crate::schema::jobs::summary_markdown.eq(Some(summary)),
+        crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+        crate::schema::jobs::finished_at.eq(Some(now)),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_at_most_one(connection)
+    .await
+}
+
+pub(super) async fn conclude_run_versioned(
+    connection: &mut crate::WriteConnection<'_>,
+    run: &RunRow,
+    final_state: crate::types::RunState,
+    cancel_reason: Option<crate::types::RunCancelReason>,
+) -> Result<bool, crate::Error> {
+    assert!(final_state.is_terminal(), "a run finishes in a terminal state");
+    let now = connection.now();
+    let next_raw = (*run.version)
+        .checked_add(1)
+        .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
+    let next_version = crate::types::PositiveBigint::try_from(next_raw)
+        .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
+    diesel::update(
+        crate::schema::runs::table.filter(
+            crate::schema::runs::id
+                .eq(run.id)
+                .and(crate::schema::runs::state.eq(run.state))
+                .and(crate::schema::runs::version.eq(run.version)),
+        ),
+    )
+    .set((
+        crate::schema::runs::state.eq(final_state),
+        crate::schema::runs::cancel_reason.eq(cancel_reason),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::finished_at.eq(Some(now)),
+        crate::schema::runs::updated_at.eq(now),
     ))
     .execute_at_most_one(connection)
     .await
@@ -1051,49 +1122,13 @@ pub async fn tick_expired_batch_jobs(
     for job in expired {
         match job.state {
             crate::types::JobState::Running => {
-                let lease_id =
-                    crate::types::LeaseId::try_from(*job.lease_id).unwrap_or_else(|_| {
-                        unreachable!("jobs_state guarantees running jobs have lease_id > 0")
-                    });
-                let Some(current_expiry) = job.lease_expires_at else {
-                    unreachable!("jobs_state guarantees running jobs have lease_expires_at");
-                };
-                assert!(current_expiry <= now.get());
-                if transition_running_job_to_stopping(
-                    connection,
-                    job.id,
-                    lease_id,
-                    current_expiry,
-                    grace,
-                )
-                .await?
-                {
+                assert!(job.lease_expires_at.is_some_and(|expiry| expiry <= now.get()));
+                if transition_running_job_to_stopping(connection, &job, grace).await? {
                     moved_to_stopping = moved_to_stopping.saturating_add(1);
                 }
             },
             crate::types::JobState::Stopping => {
-                let summary =
-                    crate::queries::ci_runs::lost_batch_summary(connection, job.worker_id).await?;
-                let updated = diesel::update(
-                    crate::schema::jobs::table.filter(
-                        crate::schema::jobs::id
-                            .eq(job.id)
-                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
-                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Stopping)),
-                    ),
-                )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
-                    crate::schema::jobs::failure_cause
-                        .eq(Some(crate::types::FailureCause::Infrastructure)),
-                    crate::schema::jobs::summary_markdown.eq(Some(summary)),
-                    crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
-                    crate::schema::jobs::finished_at.eq(Some(now)),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_at_most(connection, 1)
-                .await?;
-                if updated > 0 {
+                if preempt_batch_job(connection, &job).await? {
                     let Some(worker_id) = job.worker_id else {
                         return Err(crate::Error::Query(
                             diesel::result::Error::DeserializationError(
@@ -1116,8 +1151,8 @@ pub async fn tick_expired_batch_jobs(
                         started_at,
                         finished_at: now.get(),
                     });
+                    preempted = preempted.saturating_add(1);
                 }
-                preempted = preempted.saturating_add(updated);
             },
             crate::types::JobState::Queued
             | crate::types::JobState::Leased
@@ -1162,31 +1197,11 @@ pub async fn tick_expired_batch_jobs(
         else {
             continue;
         };
-        if run.state.is_started() {
-            let next_raw = (*run.version)
-                .checked_add(1)
-                .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
-            let next_version = crate::types::PositiveBigint::try_from(next_raw)
-                .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
-            let updated = diesel::update(
-                crate::schema::runs::table.filter(
-                    crate::schema::runs::id
-                        .eq(run.id)
-                        .and(crate::schema::runs::state.eq(run.state))
-                        .and(crate::schema::runs::version.eq(run.version)),
-                ),
-            )
-            .set((
-                crate::schema::runs::state.eq(crate::types::RunState::Failed),
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::finished_at.eq(Some(now)),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .execute_at_most(connection, 1)
-            .await?;
-            if updated > 0 {
-                concluded_run_ids.push(run.id);
-            }
+        if run.state.is_started()
+            && conclude_run_versioned(connection, &run, crate::types::RunState::Failed, None)
+                .await?
+        {
+            concluded_run_ids.push(run.id);
         }
     }
 
