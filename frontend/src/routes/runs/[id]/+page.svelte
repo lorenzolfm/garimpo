@@ -167,6 +167,8 @@
     focusSearch(): void;
     nextMatch(): void;
     prevMatch(): void;
+    nextError(): void;
+    prevError(): void;
     jumpToFirstError(): void;
   };
   type ArtifactsSectionHandle = {
@@ -1187,8 +1189,12 @@
       logViewer?.focusSearch();
     } else if (shortcut === "next_match") {
       logViewer?.nextMatch();
-    } else {
+    } else if (shortcut === "prev_match") {
       logViewer?.prevMatch();
+    } else if (shortcut === "next_error") {
+      logViewer?.nextError();
+    } else {
+      logViewer?.prevError();
     }
   }
 </script>
@@ -1259,7 +1265,7 @@
         {/each}
       </span>
     {/if}
-    <span class="mt-1 block font-mono text-xs text-fg-muted">
+    <span class="mt-1 block font-mono text-xs text-fg-muted tabular-nums">
       created <Timestamp iso={run.createdAt} />
       {#if times !== null && times.held > 0}
         · held {formatRunSeconds(times.held)}
@@ -2214,7 +2220,7 @@
               {/if}
             </div>
             <div class="flex flex-wrap items-center gap-3">
-              <div class="font-mono text-xs text-fg-muted">
+              <div class="font-mono text-xs text-fg-muted tabular-nums">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
                 · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
@@ -2562,6 +2568,9 @@
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
               onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
+              onAnnounce={(message) => {
+                statusAnnouncement = message;
+              }}
             />
           {/key}
         </SurfaceCard>

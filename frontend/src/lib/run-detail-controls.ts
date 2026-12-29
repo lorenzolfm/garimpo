@@ -48,7 +48,25 @@ export function buildRunEventsUrl(runId: string, lastSeq: ReadonlyMap<string, bi
 }
 
 export type RunDetailShortcut =
-  "focus_search" | "next_match" | "prev_match" | "next_job" | "prev_job" | "first_failure";
+  | "focus_search"
+  | "next_match"
+  | "prev_match"
+  | "next_error"
+  | "prev_error"
+  | "next_job"
+  | "prev_job"
+  | "first_failure";
+
+export const RUN_DETAIL_SHORTCUTS = [
+  { keys: "f", label: "Jump to first failed job" },
+  { keys: "j", label: "Next job" },
+  { keys: "k", label: "Previous job" },
+  { keys: "/", label: "Search selected job logs" },
+  { keys: "n", label: "Next search match" },
+  { keys: "N", label: "Previous search match" },
+  { keys: "e", label: "Next error line in logs" },
+  { keys: "E", label: "Previous error line in logs" },
+] as const;
 
 export interface ShortcutKeyEventLike {
   readonly key: string;
@@ -75,6 +93,10 @@ export function matchRunDetailShortcut(event: ShortcutKeyEventLike): RunDetailSh
       return "next_match";
     case "N":
       return "prev_match";
+    case "e":
+      return "next_error";
+    case "E":
+      return "prev_error";
     case "j":
       return "next_job";
     case "k":

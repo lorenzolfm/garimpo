@@ -394,7 +394,13 @@ describe("paged live logs", () => {
     /** @type {import("../src/lib/run-log").LogSegment[]} */
     const segments = [];
     const pages = new LogPages(segments);
-    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: 0, firstError: null });
+    assert.deepEqual(pages.update(), {
+      lastPage: 0,
+      lineCount: 0,
+      firstError: null,
+      errorLines: [],
+      errorCount: 0,
+    });
     assert.deepEqual(pages.read(0), []);
     assert.equal(pageForLine(size), 0);
     assert.equal(pageForLine(size + 1), 1);
@@ -402,15 +408,39 @@ describe("paged live logs", () => {
     assert.throws(() => pages.read(1), /missing log page/);
 
     runLog.appendSegment(segments, "stdout", "\n".repeat(size - 1) + "err");
-    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: size, firstError: null });
+    assert.deepEqual(pages.update(), {
+      lastPage: 0,
+      lineCount: size,
+      firstError: null,
+      errorLines: [],
+      errorCount: 0,
+    });
     assert.equal(pages.search("error").totalMatches, 0);
     runLog.appendSegment(segments, "stdout", "or: one\r", 1);
-    assert.equal(pages.update().firstError, size);
+    assert.deepEqual(pages.update(), {
+      lastPage: 0,
+      lineCount: size,
+      firstError: size,
+      errorLines: [size],
+      errorCount: 1,
+    });
     assert.equal(pages.search("error").totalMatches, 1);
     runLog.appendSegment(segments, "stdout", "\n" + "tail\n".repeat(size - 1) + "partial");
-    assert.equal(pages.update().lastPage, 1);
+    assert.deepEqual(pages.update(), {
+      lastPage: 1,
+      lineCount: size * 2,
+      firstError: size,
+      errorLines: [size],
+      errorCount: 1,
+    });
     runLog.appendSegment(segments, "stderr", "error: two\n");
-    const expected = { lastPage: 2, lineCount: size * 2 + 1, firstError: size };
+    const expected = {
+      lastPage: 2,
+      lineCount: size * 2 + 1,
+      firstError: size,
+      errorLines: [size, size * 2 + 1],
+      errorCount: 2,
+    };
     assert.deepEqual(pages.update(), expected);
     assert.deepEqual(pages.update(), expected);
     assert.equal(pages.read(0).at(-1)?.text, "error: one");
@@ -426,6 +456,15 @@ describe("paged live logs", () => {
     });
     assert.equal(pages.search("tail").totalMatches, size - 1);
     assert.equal(pages.search("error").totalMatches, 2);
+
+    runLog.appendSegment(segments, "stderr", "error: three\n");
+    assert.deepEqual(pages.update(), {
+      lastPage: 2,
+      lineCount: size * 2 + 2,
+      firstError: size,
+      errorLines: [size, size * 2 + 1, size * 2 + 2],
+      errorCount: 3,
+    });
   });
 
   it("counts all matches while bounding highlighted results across pages", () => {

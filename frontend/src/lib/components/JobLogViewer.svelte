@@ -53,6 +53,7 @@
     onPinnedPageChange: (page: number | null) => void;
     onSelectLines?: (selection: JobLineSelection) => void;
     onLineRevealed?: (line: number) => void;
+    onAnnounce?: (message: string) => void;
   }
 
   let {
@@ -68,6 +69,7 @@
     onPinnedPageChange,
     onSelectLines,
     onLineRevealed,
+    onAnnounce,
   }: Props = $props();
 
   const SEARCH_DEBOUNCE_MS = 120;
@@ -106,6 +108,7 @@
   let overrideJobId = $state<string | null>(null);
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
   let focusedNav = $state<{ jobId: string; key: string } | null>(null);
+  let activeErrorState = $state<{ jobId: string; index: number } | null>(null);
 
   const firstTimedAt = $derived(
     log?.segments.find((segment) => segment.receivedAt)?.receivedAt ?? null,
@@ -203,7 +206,30 @@
       preferredKeys,
     });
   });
+  const errorLines = $derived(summary.errorLines);
+  const errorCount = $derived(summary.errorCount);
   const firstErrorLine = $derived(summary.firstError);
+  const activeErrorIndex = $derived.by<number | null>(() => {
+    if (errorCount === 0) {
+      return null;
+    }
+    if (selectedLines !== null && selectedLines.jobId === job.id) {
+      const selectedIndex = errorLines.indexOf(selectedLines.startLine);
+      if (selectedIndex !== -1) {
+        return selectedIndex;
+      }
+    }
+    if (activeErrorState !== null && activeErrorState.jobId === job.id) {
+      return Math.min(activeErrorState.index, errorCount - 1);
+    }
+    return null;
+  });
+  const errorStepperLabel = $derived.by(() => {
+    const noun = errorCount === 1 ? "error" : "errors";
+    return activeErrorIndex === null
+      ? `${errorCount} ${noun}`
+      : `${activeErrorIndex + 1} of ${errorCount} ${noun}`;
+  });
   const search = $derived.by(() => {
     void summary;
     return query === "" ? null : pages.search(query);
@@ -227,6 +253,9 @@
     }
     if (focusedNav?.jobId !== currentJobId) {
       focusedNav = null;
+    }
+    if (activeErrorState?.jobId !== currentJobId) {
+      activeErrorState = null;
     }
   });
 
@@ -369,15 +398,41 @@
     stepMatch(-1);
   }
 
+  function jumpToErrorIndex(index: number) {
+    const target = errorLines[index];
+    if (target === undefined) {
+      return;
+    }
+    activeErrorState = { jobId: job.id, index };
+    expandGroupsForLine(target);
+    onSelectLines?.({ jobId: job.id, startLine: target, endLine: target });
+    onPinnedPageChange(pageForLine(target));
+    onAnnounce?.(`Error ${index + 1} of ${errorCount}, line ${target} in ${job.name}.`);
+    void tick().then(() => revealLine(target, true));
+  }
+
+  export function nextError() {
+    if (errorCount === 0) {
+      return;
+    }
+    const next = activeErrorIndex === null ? 0 : (activeErrorIndex + 1) % errorCount;
+    jumpToErrorIndex(next);
+  }
+
+  export function prevError() {
+    if (errorCount === 0) {
+      return;
+    }
+    const prev =
+      activeErrorIndex === null ? errorCount - 1 : (activeErrorIndex - 1 + errorCount) % errorCount;
+    jumpToErrorIndex(prev);
+  }
+
   export function jumpToFirstError() {
     if (firstErrorLine === null) {
       return;
     }
-    const target = firstErrorLine;
-    expandGroupsForLine(target);
-    onSelectLines?.({ jobId: job.id, startLine: target, endLine: target });
-    onPinnedPageChange(pageForLine(target));
-    void tick().then(() => revealLine(target, true));
+    jumpToErrorIndex(0);
   }
 
   function scrollToActiveMatch() {
@@ -724,46 +779,129 @@
          py-2"
 >
   <div class="flex flex-wrap items-center gap-2">
-    <TextInput
-      bind:element={searchElement}
-      type="search"
-      size="sm"
-      mono
-      bind:value={searchInput}
-      onkeydown={onSearchKeydown}
-      placeholder="Search logs…"
-      aria-label={`Search logs of ${job.name}`}
-      wrapperClass="w-56 sm:w-64"
-      class="min-h-9"
-    />
+    <div class="relative">
+      <TextInput
+        bind:element={searchElement}
+        type="search"
+        size="sm"
+        mono
+        bind:value={searchInput}
+        onkeydown={onSearchKeydown}
+        placeholder="Search logs…"
+        aria-label={`Search logs of ${job.name}`}
+        aria-keyshortcuts="/"
+        wrapperClass="w-56 sm:w-64"
+        class="min-h-9 pr-8"
+      />
+      {#if searchInput === ""}
+        <kbd
+          aria-hidden="true"
+          class="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded-xs border
+                 border-border-default bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px]
+                 leading-none text-fg-muted"
+        >
+          /
+        </kbd>
+      {/if}
+    </div>
     <Button
       type="button"
       variant="secondary"
       size="sm"
-      class="min-h-9"
+      class="min-h-9 gap-1.5"
       onclick={() => stepMatch(-1)}
       disabled={navigableCount === 0}
+      aria-keyshortcuts="N"
       aria-label={`Previous match in ${job.name}`}
+      title="Previous match (N)"
     >
-      ↑
+      <span aria-hidden="true">↑</span>
+      <kbd
+        aria-hidden="true"
+        class="rounded-xs border border-border-default bg-canvas px-1 py-px font-mono text-[10px]
+               leading-none text-fg-muted"
+      >
+        N
+      </kbd>
     </Button>
     <Button
       type="button"
       variant="secondary"
       size="sm"
-      class="min-h-9"
+      class="min-h-9 gap-1.5"
       onclick={() => stepMatch(1)}
       disabled={navigableCount === 0}
+      aria-keyshortcuts="n"
       aria-label={`Next match in ${job.name}`}
+      title="Next match (n)"
     >
-      ↓
+      <span aria-hidden="true">↓</span>
+      <kbd
+        aria-hidden="true"
+        class="rounded-xs border border-border-default bg-canvas px-1 py-px font-mono text-[10px]
+               leading-none text-fg-muted"
+      >
+        n
+      </kbd>
     </Button>
-    <span class="font-mono text-xs text-fg-muted" role="status">
+    <span class="font-mono text-xs text-fg-muted tabular-nums" role="status">
       {#if search !== null}
         {activeMatch === null ? "No matches" : `${activeMatch + 1} of ${search.totalMatches}`}
         {#if search.capped}(first {navigableCount} highlighted){/if}
       {/if}
     </span>
+    {#if errorCount > 0}
+      <div
+        data-error-stepper
+        class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
+               border-status-error-border bg-status-error-bg px-2 font-mono text-xs
+               text-status-error-text tabular-nums"
+      >
+        <span role="status" data-error-stepper-status>{errorStepperLabel}</span>
+        <div class="flex items-center gap-0.5">
+          <Button
+            type="button"
+            variant="plain"
+            class="inline-flex min-h-7 items-center gap-1 rounded-xs px-1.5 py-0.5
+                   text-status-error-text hover:bg-surface/40"
+            onclick={prevError}
+            aria-keyshortcuts="E"
+            aria-label={`Previous error in ${job.name} (${errorCount} total, ` +
+              `first at line ${firstErrorLine})`}
+            title="Previous error (E)"
+          >
+            <span aria-hidden="true">↑</span>
+            <kbd
+              aria-hidden="true"
+              class="rounded-xs border border-status-error-border bg-canvas/60 px-1 py-px font-mono
+                     text-[10px] leading-none"
+            >
+              E
+            </kbd>
+          </Button>
+          <Button
+            type="button"
+            variant="plain"
+            class="inline-flex min-h-7 items-center gap-1 rounded-xs px-1.5 py-0.5
+                   text-status-error-text hover:bg-surface/40"
+            onclick={nextError}
+            aria-keyshortcuts="e"
+            aria-label={`Next error in ${job.name} (${errorCount} total, ` +
+              `first at line ${firstErrorLine})`}
+            title="Next error (e)"
+          >
+            <span aria-hidden="true">↓</span>
+            <kbd
+              aria-hidden="true"
+              class="rounded-xs border border-status-error-border bg-canvas/60 px-1 py-px font-mono
+                     text-[10px] leading-none"
+            >
+              e
+            </kbd>
+          </Button>
+        </div>
+      </div>
+    {/if}
   </div>
   <div class="flex flex-wrap items-center gap-2">
     {#if firstTimedAt !== null}
@@ -803,18 +941,6 @@
         aria-label={`Collapse all log groups in ${job.name}`}
       >
         Collapse all
-      </Button>
-    {/if}
-    {#if firstErrorLine !== null}
-      <Button
-        type="button"
-        variant="danger"
-        size="sm"
-        class="min-h-9"
-        onclick={jumpToFirstError}
-        aria-label={`Jump to first error in ${job.name} (line ${firstErrorLine})`}
-      >
-        Jump to first error
       </Button>
     {/if}
     <Button

@@ -509,8 +509,8 @@ describe("run detail live log and cancel controls state machine", () => {
     assert.equal(buildRunEventsUrl("42", cursors), "/runs/42/events?lastEventId=3%3A10%2C12%3A5");
   });
 
-  it("matches /, n, N, j, k shortcuts only outside editable targets and modifier chords", () => {
-    const { matchRunDetailShortcut } = runDetailControls;
+  it("matches run detail shortcuts only outside editable targets and modifier chords", () => {
+    const { matchRunDetailShortcut, RUN_DETAIL_SHORTCUTS } = runDetailControls;
     const divTarget = { tagName: "DIV", isContentEditable: false };
     for (const target of [
       { tagName: "textarea" },
@@ -521,6 +521,8 @@ describe("run detail live log and cancel controls state machine", () => {
     ]) {
       assert.equal(matchRunDetailShortcut({ key: "j", target }), null);
       assert.equal(matchRunDetailShortcut({ key: "f", target }), null);
+      assert.equal(matchRunDetailShortcut({ key: "e", target }), null);
+      assert.equal(matchRunDetailShortcut({ key: "E", target }), null);
     }
     assert.equal(matchRunDetailShortcut({ key: "n", target: divTarget, isComposing: true }), null);
 
@@ -529,11 +531,19 @@ describe("run detail live log and cancel controls state machine", () => {
     assert.equal(matchRunDetailShortcut({ key: "/", target: divTarget }), "focus_search");
     assert.equal(matchRunDetailShortcut({ key: "n", target: divTarget }), "next_match");
     assert.equal(matchRunDetailShortcut({ key: "N", target: divTarget }), "prev_match");
+    assert.equal(matchRunDetailShortcut({ key: "e", target: divTarget }), "next_error");
+    assert.equal(matchRunDetailShortcut({ key: "E", target: divTarget }), "prev_error");
+    assert.equal(matchRunDetailShortcut({ key: "e", ctrlKey: true, target: divTarget }), null);
+    assert.equal(matchRunDetailShortcut({ key: "E", metaKey: true, target: divTarget }), null);
     assert.equal(matchRunDetailShortcut({ key: "j", target: divTarget }), "next_job");
     assert.equal(matchRunDetailShortcut({ key: "k", target: divTarget }), "prev_job");
     assert.equal(matchRunDetailShortcut({ key: "Escape", target: divTarget }), null);
     assert.equal(matchRunDetailShortcut({ key: "j", ctrlKey: true, target: divTarget }), null);
     assert.equal(matchRunDetailShortcut({ key: "n", metaKey: true, target: divTarget }), null);
     assert.equal(matchRunDetailShortcut({ key: "/", target: { tagName: "INPUT" } }), null);
+    assert.deepEqual(
+      RUN_DETAIL_SHORTCUTS.map((entry) => entry.keys),
+      ["f", "j", "k", "/", "n", "N", "e", "E"],
+    );
   });
 });

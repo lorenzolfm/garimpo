@@ -2,7 +2,6 @@ import { stripAnsi } from "$lib/ansi";
 import { MAX_HIGHLIGHT_MATCHES, searchLogLines } from "$lib/log-search";
 import {
   appendSegment,
-  findFirstErrorLine,
   indexLogLines,
   parsePageAnsiRuns,
   scanLogGroups,
@@ -33,13 +32,13 @@ export class LogPages {
   readonly #committedGroups = new Map<string, MutableLogGroup>();
   readonly #committedStack: LogGroupStack = { open: [], overflow: 0 };
   readonly #committedEnds = new Set<number>();
+  readonly #committedErrors: number[] = [];
   readonly #tailEnds = new Set<number>();
   #tailGroups = new Map<string, MutableLogGroup>();
 
   #cursor: Position = { segment: 0, offset: 0 };
   #lineCount = 0;
   #partial: LogSegment["stream"] | null = null;
-  #firstError: number | null = null;
   #tail: LogLine[] = [];
   #query = "";
   #counts: number[] = [];
@@ -63,7 +62,11 @@ export class LogPages {
             );
             scanLogGroups(lines, this.#committedGroups, this.#committedStack, this.#committedEnds);
             this.#startGroupIds.push(this.#committedStack.open.map((group) => group.id));
-            this.#firstError ??= findFirstErrorLine(lines)?.number ?? null;
+            for (const line of lines) {
+              if (line.isError) {
+                this.#committedErrors.push(line.number);
+              }
+            }
           }
           this.#lineCount++;
         }
@@ -83,10 +86,18 @@ export class LogPages {
     }
     const tailStack = { open, overflow: this.#committedStack.overflow };
     scanLogGroups(this.#tail, this.#tailGroups, tailStack, this.#tailEnds);
+    const errorLines = [...this.#committedErrors];
+    for (const line of this.#tail) {
+      if (line.isError) {
+        errorLines.push(line.number);
+      }
+    }
     return {
       lastPage,
       lineCount: this.#lineCount,
-      firstError: this.#firstError ?? findFirstErrorLine(this.#tail)?.number ?? null,
+      firstError: errorLines[0] ?? null,
+      errorLines,
+      errorCount: errorLines.length,
     };
   }
 

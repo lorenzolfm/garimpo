@@ -386,7 +386,8 @@ describe("JobLogViewer SSR rendering", () => {
     assert.match(body, /href="#job-101-L2"/);
     assert.match(body, /aria-current="location"/);
     assert.match(body, /data-error-line="true"/);
-    assert.match(body, /Jump to first error/);
+    assert.match(body, /data-error-stepper/);
+    assert.match(body, /1 error/);
     assert.match(body, /style="color:#f87171"/);
     assert.match(body, /font-bold/);
     assert.match(body, /\[stderr\]/);

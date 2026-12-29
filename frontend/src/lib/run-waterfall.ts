@@ -211,6 +211,25 @@ function unionSpan(a: TimeSpan | null, b: TimeSpan | null): TimeSpan | null {
   return { startMs: Math.min(a.startMs, b.startMs), endMs: Math.max(a.endMs, b.endMs) };
 }
 
+export function formatEmbeddedWaterfallDuration(
+  wait: WaterfallSegment | null | undefined,
+  exec: WaterfallSegment | null | undefined,
+  isSkipped: boolean,
+  stateLabel: string,
+): string {
+  if (isSkipped) {
+    return stateLabel;
+  }
+  if (wait != null) {
+    return `wait ${wait.label} · exec ${exec?.label ?? "—"}`;
+  }
+  return exec?.label ?? "—";
+}
+
+export function waterfallParentGroupKey(family: string): string {
+  return `group:${family}`;
+}
+
 export function nextWaterfallIndex(
   currentIndex: number,
   key: string,
