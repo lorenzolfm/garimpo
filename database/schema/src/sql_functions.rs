@@ -421,6 +421,48 @@ diesel::define_sql_function! {
     ) -> PullRequestAuthorCountSql;
 }
 
+#[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
+#[diesel(postgres_type(name = "due_project_finding"))]
+pub struct DueProjectFindingSql;
+
+#[derive(Debug, Clone, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+pub struct DueProjectFindingRow {
+    pub project_id: crate::types::ProjectId,
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub first_seen: time::OffsetDateTime,
+    pub severity: crate::types::sentinel::SentinelSeverity,
+}
+
+impl diesel::deserialize::FromSql<DueProjectFindingSql, diesel::pg::Pg> for DueProjectFindingRow {
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let (project_id, fingerprint, first_seen, severity): (
+            crate::types::ProjectId,
+            crate::types::sentinel::SentinelFingerprint,
+            time::OffsetDateTime,
+            crate::types::sentinel::SentinelSeverity,
+        ) = diesel::deserialize::FromSql::<
+            diesel::sql_types::Record<(
+                diesel::sql_types::BigInt,
+                crate::schema::sql_types::SentinelFingerprint,
+                diesel::sql_types::Timestamptz,
+                crate::schema::sql_types::SentinelSeverity,
+            )>,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
+        Ok(Self { project_id, fingerprint, first_seen, severity })
+    }
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "list_findings_never_analyzed_for_projects"]
+    fn list_findings_never_analyzed_for_projects(
+        target_project_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+        target_project_slugs: diesel::sql_types::Array<crate::schema::sql_types::CiSlug>,
+        target_cutoffs: diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
+        per_project_limit: crate::schema::sql_types::PositiveInteger,
+    ) -> DueProjectFindingSql;
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
