@@ -13,6 +13,7 @@
     now={data.now}
     passkeyEnrollment={data.passkeyEnrollment}
     totpEnabled={data.totpEnabled}
+    preloadedDesignPanels={data.preloadedDesignPanels}
     problem={form && "problem" in form ? form.problem : undefined}
     message={form && "message" in form ? form.message : undefined}
   />

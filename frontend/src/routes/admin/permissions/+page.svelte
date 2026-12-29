@@ -2,11 +2,8 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { invalidateAll } from "$app/navigation";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
-  import StepUpModal, {
-    StepUpActionError,
-    type StepUpPayload,
-    type StepUpSummaryItem,
-  } from "$lib/components/StepUpModal.svelte";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
+  import type { StepUpModalComponent } from "$lib/inbox-ssr-panels";
   import {
     AlertBanner,
     Button,
@@ -32,14 +29,17 @@
     type PermissionedAdminMethod,
   } from "$lib/permissions";
   import {
+    StepUpActionError,
     isMethodEnabled,
     resolveStepUp,
     stepUpMethodLabel,
     type StepUpMethod,
+    type StepUpPayload,
+    type StepUpSummaryItem,
     type WebAuthnSupport,
   } from "$lib/step-up";
   import { isWebAuthnSupported } from "$lib/webauthn";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import type { PageData } from "./$types";
 
   type ExpiryPreset = "never" | "24h" | "7d" | "30d" | "custom";
@@ -96,6 +96,58 @@
   let nowTick = $state(Date.now());
   let pendingAction = $state<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
+  let stepUpTriggerEl: HTMLElement | null = null;
+  let stepUpModalState = $state.raw<LazyComponentState<StepUpModalComponent>>({ kind: "idle" });
+  const stepUpModalLoader = createLazyComponentController<StepUpModalComponent>({
+    label: "verification dialog",
+    load: () => import("$lib/components/StepUpModal.svelte"),
+    onStateChange: (next) => {
+      stepUpModalState = next;
+    },
+  });
+
+  onDestroy(() => {
+    stepUpModalLoader.dispose();
+  });
+
+  $effect(() => {
+    if (pendingAction !== null) {
+      stepUpModalLoader.ensure();
+    }
+  });
+
+  function focusDialogOnMount(node: HTMLElement) {
+    node.focus();
+  }
+
+  function captureStepUpTrigger() {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      stepUpTriggerEl = document.activeElement;
+    } else {
+      stepUpTriggerEl = null;
+    }
+  }
+
+  function closePendingAction() {
+    const trigger = stepUpTriggerEl;
+    stepUpTriggerEl = null;
+    pendingAction = null;
+    stepUpModalLoader.resetFailed();
+    if (trigger !== null) {
+      void tick().then(() => {
+        if (trigger.isConnected && document.activeElement !== trigger) {
+          trigger.focus();
+        }
+      });
+    }
+  }
+
+  function handleLazyStepUpKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePendingAction();
+    }
+  }
 
   const totpEnabled = $derived(data.totpEnabled);
   const stepUpResolution = $derived(
@@ -189,6 +241,7 @@
     nowTick = Date.now();
     if (expiryPreview.kind === "invalid") return;
     statusMessage = null;
+    captureStepUpTrigger();
     pendingAction = {
       kind: "grant",
       publicId: data.targetPublicId,
@@ -202,6 +255,7 @@
       return;
     }
     statusMessage = null;
+    captureStepUpTrigger();
     pendingAction = {
       kind: "revoke",
       publicId: data.targetPublicId,
@@ -594,22 +648,77 @@
   </div>
 </section>
 
-<StepUpModal
-  open={pendingAction !== null}
-  title={pendingAction?.kind === "revoke"
-    ? "Confirm Permission Revocation"
-    : "Confirm Permission Grant"}
-  description={pendingAction?.kind === "revoke"
-    ? "Verify your identity to revoke this active permission immediately."
-    : "Verify your identity to grant this permission."}
-  summaryItems={modalSummary}
-  confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
-  confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
-  passkeyEnrollment={data.passkeyEnrollment}
-  {totpEnabled}
-  initialMethod={preferredStepUp}
-  onConfirm={handleConfirmStepUp}
-  onClose={() => {
-    pendingAction = null;
-  }}
-/>
+{#if stepUpModalState.kind === "loaded"}
+  {@const StepUpModalView = stepUpModalState.component}
+  <StepUpModalView
+    open={pendingAction !== null}
+    title={pendingAction?.kind === "revoke"
+      ? "Confirm Permission Revocation"
+      : "Confirm Permission Grant"}
+    description={pendingAction?.kind === "revoke"
+      ? "Verify your identity to revoke this active permission immediately."
+      : "Verify your identity to grant this permission."}
+    summaryItems={modalSummary}
+    confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
+    confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
+    passkeyEnrollment={data.passkeyEnrollment}
+    {totpEnabled}
+    initialMethod={preferredStepUp}
+    onConfirm={handleConfirmStepUp}
+    onClose={closePendingAction}
+  />
+{:else if pendingAction !== null}
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-canvas/75 p-4 backdrop-blur-xs"
+    role="presentation"
+    onkeydown={handleLazyStepUpKeydown}
+    onclick={(event) => {
+      if (event.target === event.currentTarget) {
+        closePendingAction();
+      }
+    }}
+  >
+    <div
+      use:focusDialogOnMount
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="lazy-step-up-modal-title"
+      tabindex="-1"
+      class="surface-card w-full max-w-md rounded-card border border-border-default p-5 shadow-2xl"
+    >
+      <div class="flex items-start justify-between gap-3">
+        <h2 id="lazy-step-up-modal-title" class="text-base font-semibold text-fg-primary">
+          {stepUpModalState.kind === "failed"
+            ? "Could not load verification dialog"
+            : "Loading verification dialog…"}
+        </h2>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          aria-label="Close verification dialog"
+          onclick={closePendingAction}
+        >
+          <span aria-hidden="true" class="text-base leading-none">×</span>
+        </Button>
+      </div>
+      {#if stepUpModalState.kind === "failed"}
+        <div class="mt-3">
+          <AlertBanner tone="error">
+            <p>The verification dialog failed to load. Check your connection and try again.</p>
+          </AlertBanner>
+        </div>
+        <div class="mt-4 flex items-center justify-end gap-2">
+          <Button type="button" size="sm" variant="secondary" onclick={closePendingAction}>
+            Close
+          </Button>
+          <Button type="button" size="sm" variant="primary" onclick={stepUpModalLoader.retry}>
+            Retry
+          </Button>
+        </div>
+      {:else}
+        <p role="status" class="mt-3 text-xs text-fg-secondary">Loading verification dialog…</p>
+      {/if}
+    </div>
+  </div>
+{/if}

@@ -1,36 +1,5 @@
 <script module lang="ts">
-  import type { PasskeyAssertionPayload } from "$lib/webauthn";
-
-  export type StepUpPayload =
-    | {
-        kind: "password";
-        password: string;
-        secondFactorKind: "none";
-      }
-    | {
-        kind: "password";
-        password: string;
-        secondFactorKind: "totp" | "recovery";
-        secondFactorCode: string;
-      }
-    | {
-        kind: "passkey";
-        assertion: PasskeyAssertionPayload;
-      };
-
-  export type StepUpSummaryItem = { label: string; mono?: boolean } & (
-    { value: string; timestamp?: never } | { value?: string; timestamp: string }
-  );
-
-  export class StepUpActionError extends Error {
-    requiredPermission?: string;
-
-    constructor(message: string, requiredPermission?: string) {
-      super(message);
-      this.name = "StepUpActionError";
-      this.requiredPermission = requiredPermission;
-    }
-  }
+  export { StepUpActionError, type StepUpPayload, type StepUpSummaryItem } from "$lib/step-up";
 </script>
 
 <script lang="ts">
@@ -43,10 +12,13 @@
   import { permissionLabel } from "$lib/labels";
   import { shortRpcName } from "$lib/permissions";
   import {
+    StepUpActionError,
     isMethodEnabled,
     resolveStepUp,
     type PasskeyEnrollment,
     type StepUpMethod,
+    type StepUpPayload,
+    type StepUpSummaryItem,
     type WebAuthnSupport,
   } from "$lib/step-up";
   import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";
