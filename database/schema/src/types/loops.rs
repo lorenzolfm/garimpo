@@ -1,11 +1,15 @@
 pub const LOOP_NAME_BYTES_MAX: usize = 80;
 pub const LOOP_TEXT_BYTES_MAX: usize = 8_192;
 pub const LOOP_TEMPLATE_BYTES_MAX: usize = 40;
+pub const CONTEXT_FILE_PATH_BYTES_MAX: usize = 256;
+pub const CONTEXT_FILE_BYTES_MAX: usize = 32 * 1024;
 pub const TOUR_PAGES_MAX: usize = 8;
 pub const URL_BYTES_MAX: usize = 2_048;
 pub const RUNS_PER_WEEK_MAX: i16 = 35;
 pub const TOKENS_PER_WEEK_MIN: i64 = 100_000;
 pub const TOKENS_PER_WEEK_MAX: i64 = 100_000_000;
+
+const _: () = assert!(CONTEXT_FILE_BYTES_MAX <= 0x7fff_ffff);
 
 crate::types::diesel_macros::sql_enum! {
     pub LoopCadence as crate::schema::sql_types::LoopCadence, "loop_cadence" {
@@ -21,6 +25,16 @@ crate::types::diesel_macros::sql_enum! {
         Note => "note",
         Instruction => "instruction",
         DesignSystem => "design_system",
+        RepoFile => "repo_file",
+    }
+}
+
+crate::types::diesel_macros::sql_enum! {
+    pub ContextFileStatus as crate::schema::sql_types::ContextFileStatus, "context_file_status" {
+        Loaded => "loaded",
+        Missing => "missing",
+        Oversized => "oversized",
+        Unreadable => "unreadable",
     }
 }
 
@@ -137,6 +151,25 @@ fn check_issue_url(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_context_file_path(value: &str) -> Result<(), &'static str> {
+    if value.is_empty() || value.len() > CONTEXT_FILE_PATH_BYTES_MAX {
+        return Err("must be 1..=256 bytes");
+    }
+    if value.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Err("must not contain '.' or '..' segments");
+    }
+    if value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains("//")
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
+    {
+        return Err("must be a path inside the repository");
+    }
+    Ok(())
+}
+
 crate::types::diesel_macros::validated_text_domain!(
     LoopName as "loop_name" over LoopName,
     check: check_loop_name
@@ -148,6 +181,10 @@ crate::types::diesel_macros::validated_text_domain!(
 crate::types::diesel_macros::validated_text_domain!(
     ContextUrl as "context_url" over ContextUrl,
     check: check_context_url
+);
+crate::types::diesel_macros::validated_text_domain!(
+    ContextFilePath as "context_file_path" over ContextFilePath,
+    check: check_context_file_path
 );
 crate::types::diesel_macros::validated_text_domain!(
     GithubIssueUrl as "github_issue_url" over GithubIssueUrl,
@@ -341,5 +378,29 @@ mod tests {
             assert!(super::LoopName::try_from(bad).is_err(), "{bad:?}");
         }
         assert!(super::LoopName::try_from("a".repeat(81)).is_err());
+    }
+
+    #[test]
+    fn a_context_file_path_is_a_safe_relative_path() {
+        for good in ["AGENTS.md", "docs/skills/security.md", ".github/instructions_1.md", "a/b-c"] {
+            assert!(super::ContextFilePath::try_from(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "/AGENTS.md",
+            "docs/",
+            "docs//skills.md",
+            ".",
+            "..",
+            "./AGENTS.md",
+            "docs/../AGENTS.md",
+            "docs/./AGENTS.md",
+            "docs/skills/securit\u{00e9}.md",
+            "docs/my file.md",
+            "docs\\skills.md",
+            &"a".repeat(257),
+        ] {
+            assert!(super::ContextFilePath::try_from(bad).is_err(), "{bad}");
+        }
     }
 }

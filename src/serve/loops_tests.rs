@@ -563,6 +563,8 @@ async fn the_next_run_learns_why_a_suggestion_was_dismissed() {
         title: "House rules".to_owned(),
         url: None,
         body: Some("Never raise a timeout.".to_owned()),
+        file_path: None,
+        as_instruction: false,
     };
     let request = bench.analyses.with_session(request);
     let added = bench.loops.clone().add_context_item(request).await.unwrap().into_inner();
@@ -869,4 +871,139 @@ async fn of_project_and_enqueue_due_run_constant_statement_counts() {
 
     bench.analyses.signals.closer.close();
     drop(subscriber);
+}
+
+#[tokio::test]
+async fn repo_file_context_edits_and_leases_within_budget_and_clears_on_retry() {
+    let bench = Box::pin(Bench::start()).await;
+    let loop_id = bench.create("Repo context").await.unwrap();
+
+    let add_req = crate::proto::AddContextItemRequest {
+        project_public_id: bench.analyses.project(),
+        kind: crate::proto::ContextKind::RepoFile.into(),
+        title: "Architecture".to_owned(),
+        url: None,
+        body: Some("System map".to_owned()),
+        file_path: Some("docs/architecture.md".to_owned()),
+        as_instruction: false,
+    };
+    let added = bench
+        .loops
+        .clone()
+        .add_context_item(bench.analyses.with_session(add_req))
+        .await
+        .unwrap()
+        .into_inner()
+        .item
+        .unwrap();
+    assert_eq!(added.file_path.as_deref(), Some("docs/architecture.md"));
+    assert!(!added.as_instruction);
+
+    let edit_req = crate::proto::UpdateContextItemRequest {
+        item_public_id: added.public_id.clone(),
+        kind: crate::proto::ContextKind::RepoFile.into(),
+        title: "Agent rules".to_owned(),
+        url: None,
+        body: None,
+        file_path: Some("AGENTS.md".to_owned()),
+        as_instruction: true,
+    };
+    let updated = bench
+        .loops
+        .clone()
+        .update_context_item(bench.analyses.with_session(edit_req))
+        .await
+        .unwrap()
+        .into_inner()
+        .item
+        .unwrap();
+    assert_eq!(updated.public_id, added.public_id);
+    assert_eq!(updated.title, "Agent rules");
+    assert_eq!(updated.file_path.as_deref(), Some("AGENTS.md"));
+    assert!(updated.as_instruction);
+
+    let design_system_id: String = bench
+        .analyses
+        .signals
+        .client
+        .query_one(
+            "INSERT INTO project_context_items (public_id, project_id, kind, title, url, body,
+                 created_at)
+             SELECT uuidv7(), id, 'design_system', 'Tokens', 'https://elo.example', 'Palette', now()
+               FROM projects WHERE slug = 'elo'
+             RETURNING public_id::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let edit_readonly = crate::proto::UpdateContextItemRequest {
+        item_public_id: design_system_id,
+        kind: crate::proto::ContextKind::Note.into(),
+        title: "Overwrite".to_owned(),
+        url: None,
+        body: Some("Nope".to_owned()),
+        file_path: None,
+        as_instruction: false,
+    };
+    assert_eq!(
+        bench
+            .loops
+            .clone()
+            .update_context_item(bench.analyses.with_session(edit_readonly))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    let edit_missing = crate::proto::UpdateContextItemRequest {
+        item_public_id: "0198b2f0-0000-7000-8000-000000000099".to_owned(),
+        kind: crate::proto::ContextKind::Note.into(),
+        title: "Missing".to_owned(),
+        url: None,
+        body: Some("Nope".to_owned()),
+        file_path: None,
+        as_instruction: false,
+    };
+    assert_eq!(
+        bench
+            .loops
+            .clone()
+            .update_context_item(bench.analyses.with_session(edit_missing))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+
+    bench.run(&loop_id).await.unwrap();
+    let first = bench.analyses.lease().await;
+    assert_eq!(first.claim.as_ref().unwrap().attempt, 1);
+
+    let project_view =
+        bench
+            .loops
+            .clone()
+            .get_project_loops(bench.analyses.with_session(crate::proto::GetProjectLoopsRequest {
+                project_slug: "elo".to_owned(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+    let recorded = &project_view.loops[0].last_run.as_ref().unwrap().context_files;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].file_path, "AGENTS.md");
+    assert_eq!(recorded[0].status(), crate::proto::ContextFileStatus::Unreadable);
+
+    let remove_req =
+        crate::proto::RemoveContextItemRequest { item_public_id: added.public_id.clone() };
+    bench.loops.clone().remove_context_item(bench.analyses.with_session(remove_req)).await.unwrap();
+
+    let second = bench.analyses.lease().await;
+    assert_eq!(second.claim.as_ref().unwrap().attempt, 2);
+
+    let detail = bench.get(&loop_id).await;
+    assert_eq!(detail.runs[0].context_files, []);
+    bench.analyses.signals.closer.close();
 }

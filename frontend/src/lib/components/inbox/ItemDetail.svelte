@@ -27,6 +27,7 @@
     type SolutionView,
   } from "$lib/inbox-item";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
+  import { assertInvariant } from "$lib/invariant";
   import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
   import { readFilingOutcome } from "$lib/sentinel";
   import type { PasskeyEnrollment } from "$lib/step-up";
@@ -82,6 +83,7 @@
   let tab = $state<ItemTabName>("solutions");
   let edits = $state<Record<string, Partial<PromptDraft>>>({});
   let startingOption = $state<number | null>(null);
+  let isCheckingNow = $state(false);
   let planEdits = $state<PlanEdit | null>(null);
   let toConfirm = $state<{ action: "start" | "answerFix"; form: FormData; title: string } | null>(
     null,
@@ -144,6 +146,22 @@
       };
     };
   }
+
+  const checkingNow: SubmitFunction = ({ cancel }) => {
+    if (isCheckingNow) {
+      cancel();
+      return;
+    }
+    isCheckingNow = true;
+    return async ({ update }) => {
+      try {
+        await update({ reset: false });
+      } finally {
+        assertInvariant(isCheckingNow, "checkingNow must own pending state");
+        isCheckingNow = false;
+      }
+    };
+  };
 
   const answering: SubmitFunction = ({ formData, cancel }) => {
     if (needsStepUp(item.member.kind)) {
@@ -307,11 +325,17 @@
   {#if item.fix}
     <FixResult fix={item.fix} canCheck={canCheckNow(item.fix, hasIssue)} onanswer={answering} />
   {:else if canCheckNow(null, hasIssue)}
-    <form method="POST" action="?/checkNow" use:enhance class="space-y-2">
+    <form method="POST" action="?/checkNow" use:enhance={checkingNow} class="space-y-2">
       <p class="max-w-3xl text-sm text-fg-secondary">
         Is its fix deployed already? garimpo can check it, but it didn't read the values before.
       </p>
-      <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-9">
+      <Button
+        type="submit"
+        variant="secondary"
+        size="sm"
+        class="min-h-11 sm:min-h-9"
+        disabled={isCheckingNow}
+      >
         Check now
       </Button>
     </form>

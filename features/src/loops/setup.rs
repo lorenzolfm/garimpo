@@ -44,6 +44,7 @@ enum RawContextKind {
     Link,
     Note,
     Instruction,
+    RepoFile,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -53,6 +54,9 @@ struct RawContext {
     title: String,
     url: Option<String>,
     body: Option<String>,
+    file_path: Option<String>,
+    #[serde(default)]
+    as_instruction: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -105,19 +109,33 @@ fn context(place: &str, raw: RawContext) -> Result<Context, Invalid> {
         .map(|body| body.trim().to_owned().try_into())
         .transpose()
         .map_err(|error| invalid(&place, error))?;
-    let new = match (raw.kind, url, body) {
-        (RawContextKind::Link, Some(url), body) => {
+    let file_path: Option<database::types::loops::ContextFilePath> =
+        raw.file_path.map(TryInto::try_into).transpose().map_err(|error| invalid(&place, error))?;
+    let new = match (raw.kind, url, body, file_path, raw.as_instruction) {
+        (RawContextKind::Link, Some(url), body, None, false) => {
             database::queries::loops::NewContext::Link { url, body }
         },
-        (RawContextKind::Note, None, Some(body)) => {
+        (RawContextKind::Note, None, Some(body), None, false) => {
             database::queries::loops::NewContext::Note(body)
         },
-        (RawContextKind::Instruction, None, Some(body)) => {
+        (RawContextKind::Instruction, None, Some(body), None, false) => {
             database::queries::loops::NewContext::Instruction(body)
         },
-        (RawContextKind::Link, None, _) => return Err(invalid(place, "a link needs its url")),
-        (_, Some(_), _) => return Err(invalid(place, "only a link has a url")),
-        (_, None, None) => return Err(invalid(place, "it needs a body")),
+        (RawContextKind::RepoFile, None, body, Some(file_path), as_instruction) => {
+            database::queries::loops::NewContext::RepoFile { file_path, as_instruction, body }
+        },
+        (RawContextKind::Link, None, _, _, _) => {
+            return Err(invalid(place, "a link needs its url"));
+        },
+        (RawContextKind::RepoFile, None, _, None, _) => {
+            return Err(invalid(place, "a repo_file needs its file_path"));
+        },
+        (_, Some(_), _, _, _) => return Err(invalid(place, "only a link has a url")),
+        (_, _, _, Some(_), _) => return Err(invalid(place, "only a repo_file has a file_path")),
+        (_, _, _, _, true) => {
+            return Err(invalid(place, "only a repo_file can set as_instruction"));
+        },
+        (_, None, None, None, false) => return Err(invalid(place, "it needs a body")),
     };
     let title = raw.title.try_into().map_err(|error| invalid(place, error))?;
     Ok(Context { title, new })
@@ -383,11 +401,56 @@ mod tests {
             ("[[projects.loops]]\ntemplate = 'ux-review'\npages = ['Cart']", "'Cart'"),
             ("[[projects.context]]\nkind = 'link'\ntitle = 'Docs'", "context 'Docs'"),
             ("[[projects.context]]\nkind = 'note'\ntitle = 'Tone'", "needs a body"),
+            ("[[projects.context]]\nkind = 'repo_file'\ntitle = 'Arch'", "file_path"),
+            (
+                "[[projects.context]]\nkind = 'repo_file'\ntitle = 'Bad'\nfile_path = '../a.md'",
+                "context 'Bad'",
+            ),
             ("[[projects]]\nslug = 'shop'", "twice"),
             ("[[projects.pages]]\nurl = 'https://a.example'\nlabel = 'Home'", "same name"),
         ] {
             let error = super::parse(&format!("{PAGES}\n{wrong}")).unwrap_err().to_string();
             assert!(error.contains(place), "{wrong}: {error}");
         }
+    }
+
+    #[test]
+    fn parses_repo_file_context_items() {
+        let file = format!(
+            "{PAGES}
+            [[projects.context]]
+            kind = 'repo_file'
+            title = 'Architecture'
+            file_path = 'docs/architecture.md'
+            body = 'System overview'
+
+            [[projects.context]]
+            kind = 'repo_file'
+            title = 'Review skill'
+            file_path = '.claude/skills/review.md'
+            as_instruction = true
+            "
+        );
+        let projects = super::parse(&file).unwrap();
+        let context = &projects[0].context;
+        assert_eq!(context.len(), 2);
+        assert_eq!(context[0].title.as_str(), "Architecture");
+        assert!(matches!(
+            &context[0].new,
+            database::queries::loops::NewContext::RepoFile {
+                file_path,
+                as_instruction: false,
+                body: Some(body),
+            } if file_path.as_str() == "docs/architecture.md" && body.as_str() == "System overview"
+        ));
+        assert_eq!(context[1].title.as_str(), "Review skill");
+        assert!(matches!(
+            &context[1].new,
+            database::queries::loops::NewContext::RepoFile {
+                file_path,
+                as_instruction: true,
+                body: None,
+            } if file_path.as_str() == ".claude/skills/review.md"
+        ));
     }
 }

@@ -8,6 +8,7 @@ shapes_of_one_value!(
     crate::schema::sql_types::AdminEmailLowerBlindIndex,
     crate::schema::sql_types::AdminRecoveryCodeBlindIndex,
     crate::schema::sql_types::CiConfigToml,
+    crate::schema::sql_types::ContextKind,
     crate::schema::sql_types::GitCommit,
     crate::schema::sql_types::InsightFingerprint,
     crate::schema::sql_types::InsightMetric,
@@ -35,6 +36,7 @@ shapes_of_one_value!(
     crate::schema::sql_types::WebpImage,
     crate::schema::sql_types::WorkerArch,
     crate::schema::sql_types::WorkerStatus,
+    crate::sql_functions::DueProjectFindingSql,
     crate::sql_functions::PullRequestAuthorCountSql,
     crate::sql_functions::RecentJobDurationSql,
 );

@@ -45,6 +45,7 @@
     formatDateTimeInZone,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
+    formatScheduleWindowInTimeZone,
     formatShardLabel,
     formatSliceDuration,
     formatSlotTimeRange,
@@ -55,7 +56,6 @@
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
-    localDateTimeToUtcMs,
     resolveNextUp,
     scheduleToggleControl,
     shouldShowEmptySlotsBanner,
@@ -67,6 +67,7 @@
     type ScheduleView,
     type SlotView,
   } from "$lib/schedule";
+  import { buildSlotBatchLaneChecks, hasExceedingScheduledSlotInWeek } from "$lib/week-calendar";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -447,6 +448,17 @@
   );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
+  const slotBatchLaneChecks = $derived(
+    buildSlotBatchLaneChecks(filteredSlots, data.workers, data.projects),
+  );
+  const hasExceedingScheduledSlot = $derived(
+    hasExceedingScheduledSlotInWeek(
+      filteredSlots,
+      slotBatchLaneChecks,
+      data.weekStart,
+      browserTimeZone,
+    ),
+  );
   const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
 
   function buildScheduleUrl(
@@ -498,26 +510,6 @@
   function jumpToSlotHref(slot: SlotView): string {
     const slotWeek = startOfWeekDateKey(localDateKey(new Date(slot.startsAt), browserTimeZone));
     return buildScheduleUrl({ week: slotWeek, slot: slot.publicId });
-  }
-
-  function formatScheduleStartInBrowser(schedule: ScheduleView): string | null {
-    if (!isDifferentTimeZone(schedule.timeZone, browserTimeZone)) {
-      return null;
-    }
-    const todayInScheduleTz = localDateKey(now, schedule.timeZone);
-    const utcMs = localDateTimeToUtcMs(
-      todayInScheduleTz,
-      schedule.startMinuteOfDay,
-      schedule.timeZone,
-    );
-    if (utcMs === null) {
-      return null;
-    }
-    return formatSlotTimeRange(
-      new Date(utcMs).toISOString(),
-      new Date(utcMs + schedule.durationSeconds * 1000).toISOString(),
-      browserTimeZone,
-    );
   }
 
   const formProblem = $derived.by(() => {
@@ -863,18 +855,34 @@
           {@const upcoming = nextUp.next}
           {@const diffTz = isDifferentTimeZone(upcoming.scheduleTimeZone, browserTimeZone)}
           {@const upcomingShardLabel = formatShardLabel(upcoming.shardIndex, upcoming.shardCount)}
+          {@const upcomingLaneCheck = slotBatchLaneChecks.get(upcoming.publicId)}
+          {@const upcomingExceedsLane = upcomingLaneCheck !== undefined && !upcomingLaneCheck.ok}
           <a
             href={jumpToSlotHref(upcoming)}
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
-            class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-status-warning-dot bg-status-warning-bg p-3.5 transition-colors
-                   hover:border-status-warning-text"
+            class={[
+              "flex min-h-11 flex-col justify-between gap-2 rounded-lg border p-3.5",
+              "transition-colors",
+              upcomingExceedsLane
+                ? "border-status-error-dot bg-status-error-bg hover:border-status-error-text"
+                : "border-status-warning-dot bg-status-warning-bg hover:border-status-warning-text",
+            ]}
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="font-mono text-xs font-semibold text-status-warning-text">
-                Next up · {formatCountdown(upcoming.startsAt, now.getTime())}
-              </span>
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  class={[
+                    "font-mono text-xs font-semibold",
+                    upcomingExceedsLane ? "text-status-error-text" : "text-status-warning-text",
+                  ]}
+                >
+                  Next up · {formatCountdown(upcoming.startsAt, now.getTime())}
+                </span>
+                {#if upcomingExceedsLane}
+                  <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                {/if}
+              </div>
               <span class="font-mono text-xs text-fg-secondary">on {upcoming.capacityUnit}</span>
             </div>
             <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
@@ -903,6 +911,15 @@
                 {upcoming.scheduleTimeZone}
               {/if}
             </p>
+            {#if upcomingLaneCheck && !upcomingLaneCheck.ok}
+              <p
+                class="truncate border-t border-status-error-border pt-2 font-mono text-xs
+                       text-status-error-text"
+                title={upcomingLaneCheck.message}
+              >
+                {upcomingLaneCheck.message}
+              </p>
+            {/if}
           </a>
         {/if}
       </div>
@@ -1000,6 +1017,12 @@
               {visual.label}
             </span>
           {/each}
+          {#if hasExceedingScheduledSlot}
+            <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
+              <span aria-hidden="true" class="h-2 w-2 rounded-full bg-status-error-dot"></span>
+              Exceeds lane
+            </span>
+          {/if}
           {#if filteredCiScheduleRuns.length > 0}
             <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
               <span aria-hidden="true" class="w-3.5 border-t border-dashed border-category-dot"
@@ -1135,6 +1158,7 @@
       {browserTimeZone}
       {now}
       selectedSlotId={data.selectedSlotId}
+      batchLaneChecks={slotBatchLaneChecks}
       {slotHref}
       onSelectOpenSlot={openGridBooking}
       onSelectSlot={captureTrigger}
@@ -1182,7 +1206,7 @@
         stickyLastColumn
       >
         {#each filteredSchedules as schedule (schedule.publicId)}
-          {@const browserWindow = formatScheduleStartInBrowser(schedule)}
+          {@const browserWindow = formatScheduleWindowInTimeZone(schedule, browserTimeZone, now)}
           {@const busy = togglingScheduleId === schedule.publicId}
           {@const isFailureExpanded = Boolean(expandedFailures[schedule.publicId])}
           {@const batchLaneCheck = checkScheduleItemFitsBatchLane(
