@@ -320,6 +320,7 @@ impl K8sClient {
         })
     }
 
+    #[cfg(feature = "testing")]
     pub fn new_http(
         host: &str,
         port: u16,
@@ -340,6 +341,7 @@ impl K8sClient {
         })
     }
 
+    #[cfg(feature = "testing")]
     pub fn with_request_timeout(
         mut self,
         timeout: std::time::Duration,
