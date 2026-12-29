@@ -314,46 +314,115 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             return Ok(enqueued);
         }
         let now = connection.now().get();
-        let mut due = Vec::new();
-        for project in &projects {
-            let findings = database::queries::analyses::list_findings_never_analyzed(
+        let today = day_start(now);
+        let project_ids: Vec<database::types::ProjectId> =
+            projects.iter().map(|project| project.project_id).collect();
+        let due = database::queries::analyses::list_findings_never_analyzed_for_projects(
+            connection,
+            &projects,
+            now - FINDING_IS_NEW_FOR,
+            NEW_FINDINGS_PER_PROJECT_MAX,
+        )
+        .await?;
+        let daily_counts = database::queries::analyses::count_daily_for_projects_since(
+            connection,
+            &project_ids,
+            today,
+        )
+        .await?;
+        let projects_needing_daily: Vec<database::types::ProjectId> = projects
+            .iter()
+            .map(|project| project.project_id)
+            .filter(|id| daily_counts.get(id).copied().unwrap_or(0) == 0)
+            .collect();
+        if due.is_empty() && projects_needing_daily.is_empty() {
+            return Ok(enqueued);
+        }
+
+        let mut used_today =
+            database::queries::analyses::count_requested_since(connection, today).await?;
+        let mut used_by_project = database::queries::analyses::count_requested_for_projects_since(
+            connection,
+            &project_ids,
+            today,
+        )
+        .await?;
+        let mut used_by_finding = if due.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            let fingerprints: Vec<database::types::sentinel::SentinelFingerprint> =
+                due.iter().map(|(_, finding)| finding.fingerprint.clone()).collect();
+            let since = now - time::Duration::days(FINDING_BUDGET_DAYS);
+            database::queries::analyses::count_requested_for_findings_since(
                 connection,
-                &project.slug,
-                project.enabled_at.max(now - FINDING_IS_NEW_FOR),
-                NEW_FINDINGS_PER_PROJECT_MAX,
+                &fingerprints,
+                since,
             )
-            .await?;
-            due.extend(findings.into_iter().map(|finding| (project.project_id, finding)));
-        }
-        due.sort_by_key(|(_, finding)| (std::cmp::Reverse(finding.severity), finding.first_seen));
+            .await?
+        };
+        let mut open_investigations =
+            database::queries::analyses::open_investigations_for_projects(connection, &project_ids)
+                .await?;
+
         for (project_id, finding) in due {
-            let new = database::queries::analyses::NewAnalysis {
-                project_id,
-                ask: database::queries::analyses::Ask::Explain(finding.fingerprint),
-                trigger: database::types::analyses::AnalysisTrigger::Finding,
+            let budgets = Budgets {
+                used_today,
+                used_today_by_project: used_by_project.get(&project_id).copied().unwrap_or(0),
+                resets_at: today + time::Duration::DAY,
             };
-            match enqueue_within_budget(connection, &new).await? {
-                RequestOutcome::Queued(_) => enqueued.findings += 1,
-                RequestOutcome::BudgetSpent(_) => enqueued.over_budget += 1,
-                _ => {},
+            if budgets.spent().is_some()
+                || used_by_finding.get(&finding.fingerprint).copied().unwrap_or(0)
+                    >= PER_FINDING_MAX
+            {
+                enqueued.over_budget += 1;
+                continue;
             }
-        }
-        for project in &projects {
-            let today = day_start(now);
-            let id = project.project_id;
-            if database::queries::analyses::count_daily_since(connection, id, today).await? > 0 {
+            let open_key = database::queries::analyses::OpenInvestigation {
+                project_id,
+                finding_fingerprint: Some(finding.fingerprint.clone()),
+            };
+            if open_investigations.contains(&open_key) {
                 continue;
             }
             let new = database::queries::analyses::NewAnalysis {
-                project_id: id,
+                project_id,
+                ask: database::queries::analyses::Ask::Explain(finding.fingerprint.clone()),
+                trigger: database::types::analyses::AnalysisTrigger::Finding,
+            };
+            database::queries::analyses::insert_queued(connection, &new).await?;
+            used_today += 1;
+            *used_by_project.entry(project_id).or_insert(0) += 1;
+            *used_by_finding.entry(finding.fingerprint).or_insert(0) += 1;
+            open_investigations.insert(open_key);
+            enqueued.findings += 1;
+        }
+        for project_id in projects_needing_daily {
+            let budgets = Budgets {
+                used_today,
+                used_today_by_project: used_by_project.get(&project_id).copied().unwrap_or(0),
+                resets_at: today + time::Duration::DAY,
+            };
+            if budgets.spent().is_some() {
+                enqueued.over_budget += 1;
+                continue;
+            }
+            let open_key = database::queries::analyses::OpenInvestigation {
+                project_id,
+                finding_fingerprint: None,
+            };
+            if open_investigations.contains(&open_key) {
+                continue;
+            }
+            let new = database::queries::analyses::NewAnalysis {
+                project_id,
                 ask: database::queries::analyses::Ask::Review,
                 trigger: database::types::analyses::AnalysisTrigger::Daily,
             };
-            match enqueue_within_budget(connection, &new).await? {
-                RequestOutcome::Queued(_) => enqueued.reviews += 1,
-                RequestOutcome::BudgetSpent(_) => enqueued.over_budget += 1,
-                _ => {},
-            }
+            database::queries::analyses::insert_queued(connection, &new).await?;
+            used_today += 1;
+            *used_by_project.entry(project_id).or_insert(0) += 1;
+            open_investigations.insert(open_key);
+            enqueued.reviews += 1;
         }
         Ok(enqueued)
     })

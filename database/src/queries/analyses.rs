@@ -388,6 +388,88 @@ pub async fn count_requested_for_finding_since(
     Ok(counted(count))
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::analyses)]
+struct ProjectCountRow {
+    project_id: crate::types::ProjectId,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    count: i64,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::analyses)]
+struct FindingCountRow {
+    finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    count: i64,
+}
+
+pub async fn count_requested_for_projects_since(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    since: time::OffsetDateTime,
+) -> Result<std::collections::BTreeMap<crate::types::ProjectId, u32>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<ProjectCountRow> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
+        .filter(crate::schema::analyses::kind.ne(crate::types::analyses::AnalysisKind::Revise))
+        .filter(crate::schema::analyses::requested_at.ge(since))
+        .group_by(crate::schema::analyses::project_id)
+        .select(ProjectCountRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let mut by_project = std::collections::BTreeMap::new();
+    for row in rows {
+        assert!(
+            by_project.insert(row.project_id, counted(row.count)).is_none(),
+            "grouped by project_id"
+        );
+    }
+    assert!(by_project.len() <= project_ids.len());
+    Ok(by_project)
+}
+
+pub async fn count_requested_for_findings_since(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+    since: time::OffsetDateTime,
+) -> Result<
+    std::collections::BTreeMap<crate::types::sentinel::SentinelFingerprint, u32>,
+    crate::Error,
+> {
+    if fingerprints.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(fingerprints.len())
+        .unwrap_or_else(|_| unreachable!("finding batch exceeds u16::MAX"));
+    let rows: Vec<FindingCountRow> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::finding_fingerprint.eq_any(fingerprints))
+        .filter(crate::schema::analyses::requested_at.ge(since))
+        .group_by(crate::schema::analyses::finding_fingerprint)
+        .select(FindingCountRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let mut by_finding = std::collections::BTreeMap::new();
+    for row in rows {
+        let Some(fingerprint) = row.finding_fingerprint else {
+            unreachable!("filtered by finding_fingerprint = ANY($1)");
+        };
+        assert!(
+            by_finding.insert(fingerprint, counted(row.count)).is_none(),
+            "grouped by finding_fingerprint"
+        );
+    }
+    assert!(by_finding.len() <= fingerprints.len());
+    Ok(by_finding)
+}
+
 pub async fn count_daily_since(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -403,6 +485,36 @@ pub async fn count_daily_since(
     Ok(counted(count))
 }
 
+pub async fn count_daily_for_projects_since(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    since: time::OffsetDateTime,
+) -> Result<std::collections::BTreeMap<crate::types::ProjectId, u32>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<ProjectCountRow> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
+        .filter(crate::schema::analyses::trigger.eq(crate::types::analyses::AnalysisTrigger::Daily))
+        .filter(crate::schema::analyses::requested_at.ge(since))
+        .group_by(crate::schema::analyses::project_id)
+        .select(ProjectCountRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let mut by_project = std::collections::BTreeMap::new();
+    for row in rows {
+        assert!(
+            by_project.insert(row.project_id, counted(row.count)).is_none(),
+            "grouped by project_id"
+        );
+    }
+    assert!(by_project.len() <= project_ids.len());
+    Ok(by_project)
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
@@ -411,6 +523,23 @@ pub struct RecentFinding {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub first_seen: time::OffsetDateTime,
     pub severity: crate::types::sentinel::SentinelSeverity,
+}
+
+type EvidenceProjectSlug =
+    diesel::dsl::RetrieveAsText<crate::schema::sentinel_findings::evidence_json, &'static str>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::sentinel_findings)]
+struct ProjectRecentFinding {
+    #[diesel(
+        select_expression = crate::schema::sentinel_findings::evidence_json
+            .retrieve_as_text("project_slug")
+    )]
+    #[diesel(select_expression_type = EvidenceProjectSlug)]
+    project_slug: String,
+    fingerprint: crate::types::sentinel::SentinelFingerprint,
+    first_seen: time::OffsetDateTime,
+    severity: crate::types::sentinel::SentinelSeverity,
 }
 
 #[must_use]
@@ -449,6 +578,121 @@ pub async fn list_findings_never_analyzed(
         .await
 }
 
+pub async fn list_findings_never_analyzed_for_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    projects: &[OptedIn],
+    finding_is_new_since: time::OffsetDateTime,
+    per_project_limit: std::num::NonZeroU16,
+) -> Result<Vec<(crate::types::ProjectId, RecentFinding)>, crate::Error> {
+    assert!(projects.len() <= usize::from(OPTED_IN_MAX));
+    if projects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_slug: std::collections::BTreeMap<
+        &str,
+        (crate::types::ProjectId, time::OffsetDateTime),
+    > = std::collections::BTreeMap::new();
+    let mut min_cutoff: Option<time::OffsetDateTime> = None;
+    for project in projects {
+        let cutoff = project.enabled_at.max(finding_is_new_since);
+        min_cutoff = Some(min_cutoff.map_or(cutoff, |current| current.min(cutoff)));
+        assert!(
+            by_slug.insert(project.slug.as_str(), (project.project_id, cutoff)).is_none(),
+            "opted-in project slugs are unique"
+        );
+    }
+    let Some(min_cutoff) = min_cutoff else {
+        unreachable!("projects is non-empty");
+    };
+    let slugs: Vec<&str> = by_slug.keys().copied().collect();
+    let analyzed = crate::schema::analyses::table
+        .filter(crate::schema::analyses::finding_fingerprint.is_not_null())
+        .select(crate::schema::analyses::finding_fingerprint.assume_not_null());
+    let rows: Vec<ProjectRecentFinding> = crate::schema::sentinel_findings::table
+        .filter(
+            crate::schema::sentinel_findings::evidence_json
+                .retrieve_as_text("project_slug")
+                .eq_any(&slugs),
+        )
+        .filter(crate::schema::sentinel_findings::first_seen.ge(min_cutoff))
+        .filter(crate::schema::sentinel_findings::state.eq_any([
+            crate::types::sentinel::SentinelFindingState::Held,
+            crate::types::sentinel::SentinelFindingState::Open,
+        ]))
+        .filter(diesel::dsl::not(crate::schema::sentinel_findings::fingerprint.eq_any(analyzed)))
+        .order((
+            crate::schema::sentinel_findings::severity.desc(),
+            crate::schema::sentinel_findings::first_seen.asc(),
+            crate::schema::sentinel_findings::fingerprint.asc(),
+        ))
+        .select(ProjectRecentFinding::as_select())
+        .load_up_to(connection, const { nonzero(u16::MAX) })
+        .await?;
+
+    let per_project_max = per_project_limit.get();
+    let mut kept_per_project: std::collections::BTreeMap<crate::types::ProjectId, u16> =
+        std::collections::BTreeMap::new();
+    let mut due = Vec::new();
+    for row in rows {
+        let Some(&(project_id, cutoff)) = by_slug.get(row.project_slug.as_str()) else {
+            unreachable!("filtered by evidence_json ->> 'project_slug' = ANY($1)");
+        };
+        if row.first_seen < cutoff {
+            continue;
+        }
+        let kept = kept_per_project.entry(project_id).or_insert(0);
+        if *kept >= per_project_max {
+            continue;
+        }
+        *kept += 1;
+        due.push((
+            project_id,
+            RecentFinding {
+                fingerprint: row.fingerprint,
+                first_seen: row.first_seen,
+                severity: row.severity,
+            },
+        ));
+    }
+    Ok(due)
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::analyses)]
+pub struct OpenInvestigation {
+    pub project_id: crate::types::ProjectId,
+    pub finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
+}
+
+pub async fn open_investigations_for_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<std::collections::BTreeSet<OpenInvestigation>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let rows: Vec<OpenInvestigation> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
+        .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Investigate))
+        .filter(crate::schema::analyses::loop_id.is_null())
+        .filter(crate::schema::analyses::revises_version_id.is_null())
+        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
+        .select(OpenInvestigation::as_select())
+        .load_up_to(connection, const { nonzero(u16::MAX) })
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn latest_explanation_of(
     connection: &mut crate::ReadConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -470,31 +714,16 @@ pub enum EnqueueOutcome {
     AlreadyOpen(Box<Analysis>),
 }
 
-pub async fn enqueue(
+pub async fn insert_queued(
     connection: &mut crate::WriteConnection<'_>,
     new: &NewAnalysis,
-) -> Result<EnqueueOutcome, crate::Error> {
-    let open: Option<Analysis> = crate::schema::analyses::table
-        .filter(crate::schema::analyses::project_id.eq(new.project_id))
-        .filter(crate::schema::analyses::kind.eq(new.ask.kind()))
-        .filter(
-            crate::schema::analyses::finding_fingerprint.is_not_distinct_from(new.ask.finding()),
-        )
-        .filter(crate::schema::analyses::loop_id.is_not_distinct_from(new.ask.loop_id()))
-        .filter(crate::schema::analyses::revises_version_id.is_not_distinct_from(new.ask.revises()))
-        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
-        .select(Analysis::as_select())
-        .load_at_most_one(connection)
-        .await?;
-    if let Some(open) = open {
-        return Ok(EnqueueOutcome::AlreadyOpen(Box::new(open)));
-    }
+) -> Result<Analysis, crate::Error> {
     let now = connection.now();
     let unused = crate::types::NonNegativeBigint::try_from(0)
         .unwrap_or_else(|_| unreachable!("zero isn't negative"));
     let attempts = crate::types::NonNegativeSmallint::try_from(0)
         .unwrap_or_else(|_| unreachable!("zero isn't negative"));
-    let row: Analysis = diesel::insert_into(crate::schema::analyses::table)
+    diesel::insert_into(crate::schema::analyses::table)
         .values((
             crate::schema::analyses::public_id.eq(crate::types::Uuidv7::new(now)),
             crate::schema::analyses::project_id.eq(new.project_id),
@@ -514,7 +743,29 @@ pub async fn enqueue(
         .returning(Analysis::as_returning())
         .get_one(connection)
         .await
-        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))?;
+        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))
+}
+
+pub async fn enqueue(
+    connection: &mut crate::WriteConnection<'_>,
+    new: &NewAnalysis,
+) -> Result<EnqueueOutcome, crate::Error> {
+    let open: Option<Analysis> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq(new.project_id))
+        .filter(crate::schema::analyses::kind.eq(new.ask.kind()))
+        .filter(
+            crate::schema::analyses::finding_fingerprint.is_not_distinct_from(new.ask.finding()),
+        )
+        .filter(crate::schema::analyses::loop_id.is_not_distinct_from(new.ask.loop_id()))
+        .filter(crate::schema::analyses::revises_version_id.is_not_distinct_from(new.ask.revises()))
+        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
+        .select(Analysis::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    if let Some(open) = open {
+        return Ok(EnqueueOutcome::AlreadyOpen(Box::new(open)));
+    }
+    let row = insert_queued(connection, new).await?;
     Ok(EnqueueOutcome::Enqueued(Box::new(row)))
 }
 

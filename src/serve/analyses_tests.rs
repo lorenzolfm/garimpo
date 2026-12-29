@@ -1436,3 +1436,141 @@ async fn an_unpaired_runner_waits_for_a_token_that_garimpo_takes() {
     assert_eq!(std::fs::read_to_string(state_dir.join("credential")).unwrap(), "gana_stub\n");
     std::fs::remove_dir_all(&state_dir).unwrap();
 }
+
+#[tokio::test]
+async fn enqueue_due_runs_constant_read_statement_counts() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("analyses-test"));
+    let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+
+    let bench = Box::pin(Bench::start()).await;
+    let count_statements = || -> usize {
+        spans
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .filter(|span| matches!(span.name.as_ref(), "read transaction" | "write transaction"))
+            .map(|span| span.events.len())
+            .sum()
+    };
+
+    spans.reset();
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    assert_eq!(count_statements(), 1, "enqueue_due with no opted-in projects should run 1 query");
+
+    bench.set_enabled(true).await.unwrap();
+    bench.add_finding("1000000000000001", "elo").await;
+    bench.add_finding("1000000000000002", "elo").await;
+
+    spans.reset();
+    let one_project = bench.enqueue_due().await;
+    assert_eq!(
+        one_project,
+        features::analyses::Enqueued { findings: 2, reviews: 1, over_budget: 0 }
+    );
+    assert_eq!(
+        count_statements(),
+        7 + 3,
+        "1 opted-in project with 2 findings and 1 review should run 7 reads + 3 inserts"
+    );
+
+    spans.reset();
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    assert_eq!(
+        count_statements(),
+        3,
+        "1 opted-in project with nothing due should run 3 read statements"
+    );
+
+    let extra_slugs = ["proj-2", "proj-3", "proj-4", "proj-5"];
+    for (offset, slug) in extra_slugs.iter().enumerate() {
+        let repo_id = 10 + i64::try_from(offset).unwrap();
+        let _ =
+            crate::serve::mcp_tests::upsert_test_project(&bench.signals.pool, slug, repo_id, true)
+                .await;
+        bench
+            .signals
+            .client
+            .execute(
+                "INSERT INTO project_observability
+                     (project_id, namespace, service_names, enabled, created_at, updated_at)
+                 SELECT id, 'default', ARRAY[$1::text], true, now(), now()
+                   FROM projects
+                  WHERE slug = $1::text",
+                &[slug],
+            )
+            .await
+            .unwrap();
+    }
+    let newly_opted_in = ["hello", "proj-2", "proj-3", "proj-4", "proj-5"];
+    for slug in newly_opted_in {
+        let lookup = features::observability::ProjectLookup::Slug(slug.parse().unwrap());
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::analyses::set_enabled(&bench.signals.pool, lookup, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, features::analyses::SetEnabledOutcome::Enabled);
+    }
+    for (project_idx, slug) in newly_opted_in.iter().enumerate() {
+        for finding_idx in 0..2 {
+            let fp = format!("200000000000{project_idx:02x}{finding_idx:02x}");
+            bench.add_finding(&fp, slug).await;
+        }
+    }
+
+    spans.reset();
+    let six_projects = bench.enqueue_due().await;
+    assert_eq!(
+        six_projects,
+        features::analyses::Enqueued { findings: 10, reviews: 5, over_budget: 0 }
+    );
+    assert_eq!(
+        count_statements(),
+        7 + 15,
+        "6 opted-in projects with 10 findings and 5 reviews should run 7 reads + 15 inserts"
+    );
+
+    spans.reset();
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    assert_eq!(
+        count_statements(),
+        3,
+        "6 opted-in projects with nothing due should still run 3 read statements"
+    );
+
+    for (idx, slug) in extra_slugs.iter().enumerate() {
+        let fp = format!("30000000000000{idx:02x}");
+        bench.add_finding(&fp, slug).await;
+    }
+
+    spans.reset();
+    let hitting_cap = bench.enqueue_due().await;
+    assert_eq!(
+        hitting_cap,
+        features::analyses::Enqueued { findings: 2, reviews: 0, over_budget: 2 }
+    );
+    assert_eq!(
+        count_statements(),
+        7 + 2,
+        "hitting daily budget cap should run 7 reads + 2 inserts with 0 queries for over-budget"
+    );
+
+    spans.reset();
+    let all_over_budget = bench.enqueue_due().await;
+    assert_eq!(
+        all_over_budget,
+        features::analyses::Enqueued { findings: 0, reviews: 0, over_budget: 2 }
+    );
+    assert_eq!(count_statements(), 7, "exhausted daily budget should run 7 reads + 0 inserts");
+
+    bench.signals.closer.close();
+    drop(subscriber);
+}

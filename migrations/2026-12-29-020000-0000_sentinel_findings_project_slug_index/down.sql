@@ -1,0 +1,1 @@
+DROP INDEX sentinel_findings_by_project_slug;
