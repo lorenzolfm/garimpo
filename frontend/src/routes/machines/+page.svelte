@@ -38,6 +38,7 @@
     PUBLISHER_EXAMPLE_KEY_NAME,
     PUBLISHER_EXAMPLE_MACHINE_NAME,
     WORKER_NAME_SIZE_MAX,
+    WORKER_OWNER_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
     applyDeployLabel,
     buildPublisherDaemonConfig,
@@ -45,8 +46,10 @@
     buildPublisherPublishCommand,
     buildPublisherRegisterCommand,
     buildPublisherRevokeCommand,
+    buildPairingRecoveryDraft,
     buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
+    buildWorkerCliSnippet,
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
     formatBlockedCiSlots,
@@ -69,13 +72,20 @@
     isRefuseAllCodeRule,
     nextRevokeFocusTargetId,
     pairingWorkerMode,
+    parseCodeRuleKind,
+    parsePairingTtlOption,
+    parseWorkerOwner,
     parseWorkerServerUrl,
     summarizeCacheMachines,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
+    type CodeRuleKind,
+    type NixWorkstationBudgetMode,
+    type NixWorkstationOptions,
     type OnboardingPreset,
     type PairingTokenView,
+    type PairingTtlOption,
     type PairingWorkerMode,
     type SchedulingMode,
     type WorkerSetupPlatform,
@@ -259,17 +269,28 @@
     }),
   );
   const pairingMode = $derived(pairingWorkerMode(pairLabels));
-  let pairCodeRule = $state<string>(
-    untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
+  let pairCodeRule = $state<CodeRuleKind>(
+    untrack(() =>
+      failure?.action === "pair"
+        ? (parseCodeRuleKind(failure.values.codeRule) ?? CODE_RULE_DEFAULT.kind)
+        : CODE_RULE_DEFAULT.kind,
+    ),
   );
   let pairCodeProjects = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.codeProjects : "")),
   );
-  let pairTtl = $state(
-    untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
+  let pairTtl = $state<PairingTtlOption>(
+    untrack(() =>
+      failure?.action === "pair"
+        ? (parsePairingTtlOption(failure.values.ttl) ?? PAIRING_TTL_DEFAULT)
+        : PAIRING_TTL_DEFAULT,
+    ),
   );
   let setupPlatform = $state<WorkerSetupPlatform>("cli");
   let onboardingPreset = $state<OnboardingPreset>("dedicated");
+  let onboardingOwner = $state("");
+  let onboardingBudgetMode = $state<NixWorkstationBudgetMode>("none");
+  const parsedOnboardingOwner = $derived(parseWorkerOwner(onboardingOwner));
   let serverUrl = $state<string>(
     untrack(() => {
       const parsed =
@@ -368,8 +389,12 @@
   }
 
   function mintFreshToken(issued: PairingTokenView) {
-    pairMachineName = issued.machineName;
-    pairLabels = issued.labels.join(", ");
+    const draft = buildPairingRecoveryDraft(issued);
+    pairMachineName = draft.machineName;
+    pairLabels = draft.labels;
+    pairCodeRule = draft.codeRule;
+    pairCodeProjects = draft.codeProjects;
+    pairTtl = draft.ttl;
     if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
@@ -442,15 +467,20 @@
       }
       pending = operation;
       failure = null;
-      if (action === "pair") pairingToken = null;
+      if (action === "pair") {
+        pairingToken = null;
+      }
       return async ({ result, update }) => {
         let nextFocusId: string | null = null;
         try {
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
-              if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
-                setupPlatform = "cli";
+              if (hasDeployLabel(result.data.pairing.labels)) {
+                onboardingBudgetMode = "none";
+                if (setupPlatform === "darwin") {
+                  setupPlatform = "cli";
+                }
               }
               pairMachineName = "";
               pairLabels = nextPairLabels(result.data.pairing);
@@ -474,6 +504,8 @@
                 row = null;
               } else if (action === "undrain") {
                 nextFocusId = `drain-btn-${operation.id}`;
+              } else if (action === "togglePause") {
+                nextFocusId = `pause-btn-${operation.id}`;
               }
               await invalidateMachines();
             }
@@ -531,6 +563,111 @@
     <p class="rounded-control border border-border-default bg-canvas p-3 text-xs text-fg-secondary">
       Enter a valid <code class={inlineCodeClass}>http://</code> URL above to view {target}.
     </p>
+  {/snippet}
+  {#snippet invalidOwnerNotice(target: string)}
+    <p class="rounded-control border border-border-default bg-canvas p-3 text-xs text-fg-secondary">
+      Enter a valid Unix user name for <code class={inlineCodeClass}>Owner</code> above (or leave it
+      blank) to view {target}.
+    </p>
+  {/snippet}
+  {#snippet serverUrlHint(hintId: string)}
+    {#if !parsedServerUrl.ok}
+      <AlertBanner id={hintId} tone="warning">
+        {#if serverUrlUsesHttps}
+          <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints. Use plain
+          <code>http://</code> over Tailscale or LAN (for example
+          <code>http://garimpo.tail174781.ts.net:50051</code>).
+        {:else}
+          {parsedServerUrl.problem}
+        {/if}
+      </AlertBanner>
+    {:else}
+      <p id={hintId} class="text-xs text-fg-secondary">
+        Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over Tailscale or
+        LAN (<code class={inlineCodeClass}>garimpo-worker</code> rejects
+        <code class={inlineCodeClass}>https://</code>).
+      </p>
+    {/if}
+  {/snippet}
+  {#snippet nixPresetControls(platform: "nixos" | "darwin", isDeploy: boolean)}
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-end gap-3">
+        <div class="w-44 space-y-1.5">
+          <label
+            for={`onboarding-preset-${platform}`}
+            class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+          >
+            Role preset
+          </label>
+          <SelectInput
+            id={`onboarding-preset-${platform}`}
+            name={`onboardingPreset-${platform}`}
+            size="sm"
+            bind:value={onboardingPreset}
+          >
+            <option value="dedicated">dedicated</option>
+            <option value="workstation">workstation</option>
+          </SelectInput>
+        </div>
+        {#if onboardingPreset === "workstation"}
+          <div class="w-44 space-y-1.5">
+            <label
+              for={`onboarding-owner-${platform}`}
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Owner
+            </label>
+            <TextInput
+              id={`onboarding-owner-${platform}`}
+              name={`onboardingOwner-${platform}`}
+              type="text"
+              size="sm"
+              mono
+              maxlength={WORKER_OWNER_SIZE_MAX}
+              bind:value={onboardingOwner}
+              aria-invalid={!parsedOnboardingOwner.ok ? "true" : undefined}
+              aria-describedby={!parsedOnboardingOwner.ok
+                ? `onboarding-owner-hint-${platform}`
+                : undefined}
+              placeholder={platform === "nixos" ? "your-linux-user" : "your-mac-user"}
+            />
+          </div>
+          <CheckboxInput
+            id={`onboarding-budgets-${platform}`}
+            label="Include ownerBudgets (away and present)"
+            disabled={isDeploy}
+            checked={!isDeploy && onboardingBudgetMode !== "none"}
+            onchange={(event) => {
+              onboardingBudgetMode = event.currentTarget.checked ? "budgets" : "none";
+            }}
+          />
+          {#if platform === "nixos"}
+            <CheckboxInput
+              id="onboarding-batch-nixos"
+              label="Enable batch lane (batch.enable)"
+              disabled={isDeploy || onboardingBudgetMode === "none"}
+              checked={!isDeploy && onboardingBudgetMode === "budgets-and-batch"}
+              onchange={(event) => {
+                onboardingBudgetMode = event.currentTarget.checked
+                  ? "budgets-and-batch"
+                  : "budgets";
+              }}
+            />
+          {/if}
+        {/if}
+      </div>
+      {#if onboardingPreset === "workstation" && !parsedOnboardingOwner.ok}
+        <AlertBanner id={`onboarding-owner-hint-${platform}`} tone="warning">
+          {parsedOnboardingOwner.problem}
+        </AlertBanner>
+      {/if}
+      {#if onboardingPreset === "workstation" && isDeploy}
+        <p class="text-xs text-fg-secondary">
+          Deploy workers cannot use <code class={inlineCodeClass}>ownerBudgets</code> or
+          <code class={inlineCodeClass}>batch.enable</code>.
+        </p>
+      {/if}
+    </div>
   {/snippet}
   <form id="machine-controls" method="GET" onsubmit={selectControl} hidden></form>
   <PageHeader title="Machines">
@@ -728,15 +865,31 @@
               )
             : WORKER_SETUP_PLATFORMS}
           {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
+          {@const issuedAcceptsSummary = issued.codeRule ? formatCodeRule(issued.codeRule) : null}
+          {@const effectiveBudgetMode: NixWorkstationBudgetMode = issuedHasDeploy
+            ? "none"
+            : onboardingBudgetMode}
+          {@const nixWorkstationOptions: NixWorkstationOptions | undefined =
+            onboardingPreset === "workstation" && parsedOnboardingOwner.ok
+              ? {
+                  owner: parsedOnboardingOwner.value,
+                  budgetMode: effectiveBudgetMode,
+                }
+              : undefined}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
-          {@const setupSnippets = parsedServerUrl.ok
-            ? buildWorkerSetupSnippets(
-                issued.machineName,
-                parsedServerUrl.value,
-                onboardingPreset,
-                issued.labels,
-              )
+          {@const cliSnippet = parsedServerUrl.ok
+            ? buildWorkerCliSnippet(issued.machineName, parsedServerUrl.value, issued.labels)
             : null}
+          {@const setupSnippets =
+            parsedServerUrl.ok && (onboardingPreset !== "workstation" || parsedOnboardingOwner.ok)
+              ? buildWorkerSetupSnippets(
+                  issued.machineName,
+                  parsedServerUrl.value,
+                  onboardingPreset,
+                  issued.labels,
+                  nixWorkstationOptions,
+                )
+              : null}
           <div
             role="group"
             aria-label="Issued pairing token"
@@ -777,6 +930,14 @@
                   <span class="font-mono text-[11px] text-fg-secondary">
                     {#if now}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
                     {/if}<Timestamp iso={issued.expiresAt} />
+                  </span>
+                {/if}
+                {#if issuedAcceptsSummary}
+                  <span
+                    class="inline-flex items-center rounded border border-border-default bg-surface
+                           px-2 py-0.5 font-mono text-[11px] text-fg-secondary"
+                  >
+                    Accepts: {issuedAcceptsSummary}
                   </span>
                 {/if}
               </div>
@@ -823,63 +984,6 @@
             </div>
 
             <div class="space-y-3 rounded-lg border border-border-default bg-surface p-3.5">
-              <div class="grid grid-cols-1 items-end gap-3 md:grid-cols-12">
-                <div class="space-y-1.5 md:col-span-8">
-                  <label
-                    for="onboarding-server-url"
-                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                  >
-                    Server URL (plain http:// gRPC)
-                  </label>
-                  <TextInput
-                    id="onboarding-server-url"
-                    name="onboardingServerUrl"
-                    type="text"
-                    size="sm"
-                    mono
-                    bind:value={serverUrl}
-                    aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
-                    aria-describedby="onboarding-server-url-hint"
-                    placeholder={DEFAULT_WORKER_SERVER_URL}
-                  />
-                </div>
-                <div class="space-y-1.5 md:col-span-4">
-                  <label
-                    for="onboarding-preset"
-                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                  >
-                    Role preset
-                  </label>
-                  <SelectInput
-                    id="onboarding-preset"
-                    name="onboardingPreset"
-                    size="sm"
-                    bind:value={onboardingPreset}
-                  >
-                    <option value="dedicated">dedicated</option>
-                    <option value="workstation">workstation</option>
-                  </SelectInput>
-                </div>
-              </div>
-
-              {#if !parsedServerUrl.ok}
-                <AlertBanner id="onboarding-server-url-hint" tone="warning">
-                  {#if serverUrlUsesHttps}
-                    <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints.
-                    Use plain <code>http://</code> over Tailscale or LAN (for example
-                    <code>http://garimpo.tail174781.ts.net:50051</code>).
-                  {:else}
-                    {parsedServerUrl.problem}
-                  {/if}
-                </AlertBanner>
-              {:else}
-                <p id="onboarding-server-url-hint" class="text-xs text-fg-secondary">
-                  Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over
-                  Tailscale or LAN (<code class={inlineCodeClass}>garimpo-worker</code>
-                  rejects <code class={inlineCodeClass}>https://</code>).
-                </p>
-              {/if}
-
               <TabList
                 label="Worker setup platform"
                 items={setupPlatformItems}
@@ -887,6 +991,28 @@
                 tabIdPrefix="setup-tab"
                 panelIdPrefix="setup-panel"
               />
+
+              <div class="space-y-1.5">
+                <label
+                  for="onboarding-server-url"
+                  class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+                >
+                  Server URL (plain http:// gRPC)
+                </label>
+                <TextInput
+                  id="onboarding-server-url"
+                  name="onboardingServerUrl"
+                  type="text"
+                  size="sm"
+                  mono
+                  bind:value={serverUrl}
+                  aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+                  aria-describedby="onboarding-server-url-hint"
+                  placeholder={DEFAULT_WORKER_SERVER_URL}
+                />
+              </div>
+
+              {@render serverUrlHint("onboarding-server-url-hint")}
 
               <div
                 role="tabpanel"
@@ -907,9 +1033,9 @@
                     <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
                       Linux CLI command
                     </span>
-                    {#if setupSnippets}
+                    {#if cliSnippet}
                       <CopyButton
-                        value={setupSnippets.cli}
+                        value={cliSnippet}
                         label="Copy command"
                         statusMessage="CLI command copied"
                         errorMessage="Could not copy CLI command"
@@ -919,11 +1045,10 @@
                       />
                     {/if}
                   </div>
-                  {#if setupSnippets}
+                  {#if cliSnippet}
                     <pre
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
-                             p-3 font-mono text-xs text-fg-primary"><code>{setupSnippets.cli}</code
-                      ></pre>
+                             p-3 font-mono text-xs text-fg-primary"><code>{cliSnippet}</code></pre>
                   {:else}
                     {@render invalidUrlNotice("the CLI command")}
                   {/if}
@@ -938,6 +1063,8 @@
                 hidden={setupPlatform !== "nixos"}
                 class="space-y-3"
               >
+                {@render nixPresetControls("nixos", issuedHasDeploy)}
+
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.nixosModules.garimpo-worker</code
@@ -990,16 +1117,27 @@
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.nixos}</code
                       ></pre>
-                  {:else}
+                  {:else if !parsedServerUrl.ok}
                     {@render invalidUrlNotice("the NixOS configuration")}
+                  {:else}
+                    {@render invalidOwnerNotice("the NixOS configuration")}
                   {/if}
                 </div>
 
                 <p class="text-xs text-fg-secondary">
-                  <code class="font-mono text-fg-primary">preset = "workstation"</code> enables
-                  <code class="font-mono text-fg-primary">availabilityGate.enable</code>
-                  (passing <code class="font-mono text-fg-primary">--gate-cmd</code>) with 80% lease
-                  / 85% stop disk limits and automatic Nix store GC.
+                  {#if onboardingPreset === "workstation"}
+                    <code class={inlineCodeClass}>ownerBudgets</code> throttles worker capacity
+                    while the owner is active at the console and expands capacity when away; set
+                    <code class={inlineCodeClass}>owner</code> so that user can pause or inspect
+                    state without root via <code class={inlineCodeClass}>garimpo-worker-ctl</code>.
+                  {:else}
+                    <code class={inlineCodeClass}>preset = "workstation"</code> enables
+                    <code class={inlineCodeClass}>availabilityGate.enable</code>
+                    (passing <code class={inlineCodeClass}>--gate-cmd</code>) with 80% lease / 85%
+                    stop disk limits, automatic Nix store GC, optional
+                    <code class={inlineCodeClass}>ownerBudgets</code>, and non-root
+                    <code class={inlineCodeClass}>garimpo-worker-ctl</code> control.
+                  {/if}
                 </p>
               </div>
 
@@ -1019,6 +1157,7 @@
                     <code class={inlineCodeClass}>--label deploy</code> worker.
                   </AlertBanner>
                 {/if}
+                {@render nixPresetControls("darwin", issuedHasDeploy)}
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.darwinModules.garimpo-worker</code
@@ -1053,8 +1192,10 @@
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.darwin}</code
                       ></pre>
-                  {:else}
+                  {:else if !parsedServerUrl.ok}
                     {@render invalidUrlNotice("the nix-darwin configuration")}
+                  {:else}
+                    {@render invalidOwnerNotice("the nix-darwin configuration")}
                   {/if}
                 </div>
 
@@ -1068,8 +1209,11 @@
                     <code class={inlineCodeClass}>user</code> on nix-darwin.
                   {:else}
                     <code class={inlineCodeClass}>preset = "workstation"</code> runs as a launchd
-                    agent with AC power, idle, and 80% / 85% disk gates plus Nix store GC (omit
-                    <code class={inlineCodeClass}>user</code> on nix-darwin).
+                    agent on AC power with 80% / 85% disk limits and Nix store GC (omit
+                    <code class={inlineCodeClass}>user</code> on nix-darwin). Add
+                    <code class={inlineCodeClass}>ownerBudgets</code> to throttle capacity while
+                    active and <code class={inlineCodeClass}>owner</code> for non-root
+                    <code class={inlineCodeClass}>garimpo-worker-ctl</code> control.
                   {/if}
                 </p>
 
@@ -1433,6 +1577,7 @@
                   <HiddenInput name="workerId" value={worker.id} />
                   <HiddenInput name="paused" value={worker.paused ? "false" : "true"} />
                   <Button
+                    id={`pause-btn-${worker.id}`}
                     type="submit"
                     variant="secondary"
                     size="sm"
@@ -2281,9 +2426,12 @@
               mono
               bind:value={serverUrl}
               aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+              aria-describedby="publisher-server-url-hint"
               placeholder={DEFAULT_WORKER_SERVER_URL}
             />
           </div>
+
+          {@render serverUrlHint("publisher-server-url-hint")}
 
           <div class="space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
