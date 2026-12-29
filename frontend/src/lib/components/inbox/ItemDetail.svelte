@@ -1,13 +1,7 @@
 <script lang="ts">
   import { deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
-  import StepUpModal, {
-    StepUpActionError,
-    type StepUpPayload,
-  } from "$lib/components/StepUpModal.svelte";
-  import DesignCanvas from "$lib/components/loops/DesignCanvas.svelte";
-  import DesignSystem from "$lib/components/loops/DesignSystem.svelte";
-  import SuggestionEvidence from "$lib/components/loops/SuggestionEvidence.svelte";
+  import LazyDialogFallback from "$lib/components/LazyDialogFallback.svelte";
   import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
   import { AlertBanner, Button, SurfaceCard, TabList } from "$lib/components/ui";
   import { versionToStart, type DesignVersionView } from "$lib/design-canvas";
@@ -26,19 +20,21 @@
     type ItemView,
     type SolutionView,
   } from "$lib/inbox-item";
-  import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
+  import { ssrOptionalInboxPanels, type PreloadedInboxPanels } from "$lib/inbox-ssr-panels";
   import { assertInvariant } from "$lib/invariant";
+  import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
   import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
   import { readFilingOutcome } from "$lib/sentinel";
-  import type { PasskeyEnrollment } from "$lib/step-up";
+  import {
+    StepUpActionError,
+    type PasskeyEnrollment,
+    type StepUpModalComponent,
+    type StepUpPayload,
+  } from "$lib/step-up";
   import { startVisibilityPoll } from "$lib/visibility-poll";
-  import { tick, untrack } from "svelte";
-  import FixPlan from "./FixPlan.svelte";
-  import FixResult from "./FixResult.svelte";
-  import ItemActivity from "./ItemActivity.svelte";
-  import ItemEvidence from "./ItemEvidence.svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import ItemHeader from "./ItemHeader.svelte";
-  import Runbook from "./Runbook.svelte";
   import SolutionCard, { type PromptDraft } from "./SolutionCard.svelte";
 
   interface Props {
@@ -48,6 +44,7 @@
     now: number;
     passkeyEnrollment: PasskeyEnrollment | null;
     totpEnabled: boolean;
+    preloadedPanels?: PreloadedInboxPanels;
     problem?: string;
     message?: string;
   }
@@ -59,6 +56,7 @@
     now,
     passkeyEnrollment,
     totpEnabled,
+    preloadedPanels,
     problem,
     message,
   }: Props = $props();
@@ -88,6 +86,9 @@
   let toConfirm = $state<{ action: "start" | "answerFix"; form: FormData; title: string } | null>(
     null,
   );
+  let pendingSourceFocusId = $state<string | null>(null);
+  let sourceFocusGeneration = 0;
+  let stepUpTriggerEl: HTMLElement | null = null;
   let isPollingPaused = $state(false);
   let pickedOption = $state(untrack(() => item.chosen ?? item.recommended));
   let picks = $state<Record<number, string>>(
@@ -97,6 +98,200 @@
       return first ? { [pickedOption]: first } : {};
     }),
   );
+
+  function createReactiveLazyComponent<T>(
+    label: string,
+    load: () => Promise<{ readonly default: T }>,
+    initial: T | null = null,
+  ) {
+    const controller = createLazyComponentController<T>({
+      label,
+      load,
+      initial,
+      onStateChange: (next) => {
+        state = next;
+      },
+    });
+    let state = $state.raw<LazyComponentState<T>>(controller.getState());
+
+    return {
+      get state() {
+        return state;
+      },
+      ensure: controller.ensure,
+      retry: controller.retry,
+      resetFailed: controller.resetFailed,
+      seed: controller.seed,
+      dispose: controller.dispose,
+    };
+  }
+
+  const initialOptionalPanels = untrack(() => preloadedPanels ?? ssrOptionalInboxPanels);
+
+  const designCanvasLoader = createReactiveLazyComponent(
+    "design canvas",
+    () => import("$lib/components/loops/DesignCanvas.svelte"),
+    initialOptionalPanels.designCanvas,
+  );
+  const designSystemLoader = createReactiveLazyComponent(
+    "design system",
+    () => import("$lib/components/loops/DesignSystem.svelte"),
+    initialOptionalPanels.designSystem,
+  );
+  const suggestionEvidenceLoader = createReactiveLazyComponent(
+    "suggestion evidence",
+    () => import("$lib/components/loops/SuggestionEvidence.svelte"),
+    ssrOptionalInboxPanels.suggestionEvidence,
+  );
+  const fixPlanLoader = createReactiveLazyComponent(
+    "fix plan",
+    () => import("./FixPlan.svelte"),
+    initialOptionalPanels.fixPlan,
+  );
+  const fixResultLoader = createReactiveLazyComponent(
+    "fix result",
+    () => import("./FixResult.svelte"),
+    initialOptionalPanels.fixResult,
+  );
+  const itemActivityLoader = createReactiveLazyComponent(
+    "activity",
+    () => import("./ItemActivity.svelte"),
+    ssrOptionalInboxPanels.itemActivity,
+  );
+  const itemEvidenceLoader = createReactiveLazyComponent(
+    "evidence",
+    () => import("./ItemEvidence.svelte"),
+    ssrOptionalInboxPanels.itemEvidence,
+  );
+  const runbookLoader = createReactiveLazyComponent(
+    "runbook",
+    () => import("./Runbook.svelte"),
+    initialOptionalPanels.runbook,
+  );
+  const stepUpModalLoader = createReactiveLazyComponent<StepUpModalComponent>(
+    "verification dialog",
+    () => import("$lib/components/StepUpModal.svelte"),
+  );
+
+  const allLazyLoaders = [
+    designCanvasLoader,
+    designSystemLoader,
+    suggestionEvidenceLoader,
+    fixPlanLoader,
+    fixResultLoader,
+    itemActivityLoader,
+    itemEvidenceLoader,
+    runbookLoader,
+    stepUpModalLoader,
+  ] as const;
+
+  onDestroy(() => {
+    for (const loader of allLazyLoaders) {
+      loader.dispose();
+    }
+  });
+
+  function captureStepUpTrigger() {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      stepUpTriggerEl = document.activeElement;
+    } else {
+      stepUpTriggerEl = null;
+    }
+  }
+
+  function closeStepUpConfirm() {
+    const trigger = stepUpTriggerEl;
+    stepUpTriggerEl = null;
+    toConfirm = null;
+    stepUpModalLoader.resetFailed();
+    if (trigger !== null) {
+      void tick().then(() => {
+        if (toConfirm === null && trigger.isConnected && document.activeElement !== trigger) {
+          trigger.focus();
+        }
+      });
+    }
+  }
+
+  $effect.pre(() => {
+    if (!preloadedPanels) {
+      return;
+    }
+    designCanvasLoader.seed(preloadedPanels.designCanvas);
+    designSystemLoader.seed(preloadedPanels.designSystem);
+    fixPlanLoader.seed(preloadedPanels.fixPlan);
+    fixResultLoader.seed(preloadedPanels.fixResult);
+    runbookLoader.seed(preloadedPanels.runbook);
+  });
+
+  $effect(() => {
+    if (design && suggestion) {
+      designCanvasLoader.ensure();
+    }
+    if (design) {
+      designSystemLoader.ensure();
+    }
+  });
+
+  $effect(() => {
+    if (item.plan && plan) {
+      fixPlanLoader.ensure();
+    }
+  });
+
+  $effect(() => {
+    if (item.fix) {
+      fixResultLoader.ensure();
+    }
+  });
+
+  $effect(() => {
+    if (runbook) {
+      runbookLoader.ensure();
+    }
+  });
+
+  $effect(() => {
+    if (tab === "activity") {
+      itemActivityLoader.ensure();
+    }
+    if (tab === "evidence") {
+      itemEvidenceLoader.ensure();
+      if (suggestion) {
+        suggestionEvidenceLoader.ensure();
+      }
+    }
+  });
+
+  $effect(() => {
+    const modalState = stepUpModalLoader.state;
+    if (passkeyEnrollment !== null && toConfirm !== null) {
+      stepUpModalLoader.ensure();
+    } else if (modalState.kind === "failed") {
+      stepUpModalLoader.resetFailed();
+    }
+  });
+
+  $effect(() => {
+    const targetId = pendingSourceFocusId;
+    if (targetId === null) {
+      return;
+    }
+    if (tab !== "evidence") {
+      pendingSourceFocusId = null;
+      return;
+    }
+    if (itemEvidenceLoader.state.kind !== "loaded") {
+      return;
+    }
+    const generation = sourceFocusGeneration;
+    pendingSourceFocusId = null;
+    void tick().then(() => {
+      if (tab === "evidence" && sourceFocusGeneration === generation) {
+        document.getElementById(`source-${targetId}`)?.focus();
+      }
+    });
+  });
 
   function versionOf({ option }: SolutionView): DesignVersionView | null {
     return design && versionToStart(design, option, picks);
@@ -133,6 +328,7 @@
     return ({ formData, cancel }) => {
       if (needsStepUp(item.member.kind)) {
         cancel();
+        captureStepUpTrigger();
         toConfirm = { action: "start", form: formData, title: solution.title };
         return;
       }
@@ -166,6 +362,7 @@
   const answering: SubmitFunction = ({ formData, cancel }) => {
     if (needsStepUp(item.member.kind)) {
       cancel();
+      captureStepUpTrigger();
       const title = formData.get("answer") === "reopen" ? "Reopen the issue" : "Add the comment";
       toConfirm = { action: "answerFix", form: formData, title };
       return;
@@ -212,22 +409,40 @@
       await invalidate("garimpo:inbox-item");
       throw new StepUpActionError(outcome.problem);
     }
+    stepUpTriggerEl = null;
     toConfirm = null;
     await goto(outcome.location, { refreshAll: true });
   }
 
   async function openSolution(index: number) {
+    sourceFocusGeneration += 1;
+    pendingSourceFocusId = null;
     tab = "solutions";
+    const generation = sourceFocusGeneration;
     await tick();
+    if (tab !== "solutions" || sourceFocusGeneration !== generation) {
+      return;
+    }
     const card = document.getElementById(`solution-${index + 1}`);
     card?.focus({ preventScroll: true });
     card?.scrollIntoView();
   }
 
   async function openSource(id: string) {
-    tab = id === RUNBOOK_SOURCE ? "solutions" : "evidence";
-    await tick();
-    document.getElementById(`source-${id}`)?.focus();
+    sourceFocusGeneration += 1;
+    if (id === RUNBOOK_SOURCE) {
+      pendingSourceFocusId = null;
+      tab = "solutions";
+      const generation = sourceFocusGeneration;
+      await tick();
+      if (tab === "solutions" && sourceFocusGeneration === generation) {
+        document.getElementById(`source-${id}`)?.focus();
+      }
+      return;
+    }
+    tab = "evidence";
+    pendingSourceFocusId = id;
+    itemEvidenceLoader.ensure();
   }
 
   async function handleKeydown(event: KeyboardEvent) {
@@ -275,6 +490,28 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#snippet lazyPanelFallback(label: string, state: LazyComponentState<unknown>, onRetry: () => void)}
+  {#if state.kind === "failed"}
+    <AlertBanner tone="error" title={`Could not load ${label}`}>
+      {#snippet action()}
+        <Button type="button" size="sm" variant="secondary" onclick={onRetry}>Retry</Button>
+      {/snippet}
+      <p>The {label} panel failed to load. Check your connection and try again.</p>
+    </AlertBanner>
+  {:else}
+    <p role="status" class="text-xs text-fg-muted">Loading {label}…</p>
+  {/if}
+{/snippet}
+
+{#snippet renderRunbook(text: string)}
+  {#if runbookLoader.state.kind === "loaded"}
+    {@const RunbookView = runbookLoader.state.component}
+    <RunbookView {text} />
+  {:else}
+    {@render lazyPanelFallback("runbook", runbookLoader.state, runbookLoader.retry)}
+  {/if}
+{/snippet}
+
 {#snippet steps()}
   {#if runbook && !isRunbookASolution}
     <section
@@ -285,7 +522,7 @@
              sm:p-6"
     >
       <h3 id={`${uid}-runbook`} class="text-lg font-semibold tracking-tight">Runbook</h3>
-      <Runbook text={runbook.text} />
+      {@render renderRunbook(runbook.text)}
     </section>
   {/if}
 {/snippet}
@@ -323,7 +560,16 @@
   {/if}
 
   {#if item.fix}
-    <FixResult fix={item.fix} canCheck={canCheckNow(item.fix, hasIssue)} onanswer={answering} />
+    {#if fixResultLoader.state.kind === "loaded"}
+      {@const FixResultView = fixResultLoader.state.component}
+      <FixResultView
+        fix={item.fix}
+        canCheck={canCheckNow(item.fix, hasIssue)}
+        onanswer={answering}
+      />
+    {:else}
+      {@render lazyPanelFallback("fix result", fixResultLoader.state, fixResultLoader.retry)}
+    {/if}
   {:else if canCheckNow(null, hasIssue)}
     <form method="POST" action="?/checkNow" use:enhance={checkingNow} class="space-y-2">
       <p class="max-w-3xl text-sm text-fg-secondary">
@@ -377,22 +623,38 @@
         {/each}
       </div>
       {#if design && suggestion}
-        <DesignCanvas
-          suggestionId={suggestion.item.suggestion.publicId}
-          {design}
-          isNew={suggestion.item.suggestion.state === "new"}
-          picked={picks[pickedOption] ?? null}
-          onpick={pick}
-        />
+        {#if designCanvasLoader.state.kind === "loaded"}
+          {@const DesignCanvasView = designCanvasLoader.state.component}
+          <DesignCanvasView
+            suggestionId={suggestion.item.suggestion.publicId}
+            {design}
+            isNew={suggestion.item.suggestion.state === "new"}
+            picked={picks[pickedOption] ?? null}
+            onpick={pick}
+          />
+        {:else}
+          {@render lazyPanelFallback(
+            "design canvas",
+            designCanvasLoader.state,
+            designCanvasLoader.retry,
+          )}
+        {/if}
       {/if}
       {#if item.plan && plan}
-        <FixPlan plan={item.plan} edit={plan} onedit={(edit) => (planEdits = edit)} />
+        {#if fixPlanLoader.state.kind === "loaded"}
+          {@const FixPlanView = fixPlanLoader.state.component}
+          <FixPlanView plan={item.plan} edit={plan} onedit={(edit) => (planEdits = edit)} />
+        {:else}
+          {@render lazyPanelFallback("fix plan", fixPlanLoader.state, fixPlanLoader.retry)}
+        {/if}
       {/if}
       {#if item.noRecommendation !== null}{@render steps()}{/if}
       {#each item.solutions as solution, index (solution.option)}
         <SolutionCard
           {solution}
-          runbook={solution.isRunbook ? runbook : null}
+          runbook={solution.isRunbook && runbook !== null
+            ? { source: runbook, render: renderRunbook }
+            : null}
           {index}
           count={item.solutions.length}
           isRecommended={item.noRecommendation === null}
@@ -414,7 +676,18 @@
         />
       {/each}
       {#if item.noRecommendation === null}{@render steps()}{/if}
-      {#if design}<DesignSystem system={design.system} />{/if}
+      {#if design}
+        {#if designSystemLoader.state.kind === "loaded"}
+          {@const DesignSystemView = designSystemLoader.state.component}
+          <DesignSystemView system={design.system} />
+        {:else}
+          {@render lazyPanelFallback(
+            "design system",
+            designSystemLoader.state,
+            designSystemLoader.retry,
+          )}
+        {/if}
+      {/if}
     </div>
 
     <div
@@ -425,7 +698,16 @@
     >
       <SurfaceCard as="section" ariaLabelledby={`${uid}-activity`} class="space-y-4">
         <h2 id={`${uid}-activity`} class="text-lg font-semibold tracking-tight">Activity</h2>
-        <ItemActivity summary={item.activity} events={item.events} {now} />
+        {#if itemActivityLoader.state.kind === "loaded"}
+          {@const ItemActivityView = itemActivityLoader.state.component}
+          <ItemActivityView summary={item.activity} events={item.events} {now} />
+        {:else if tab === "activity"}
+          {@render lazyPanelFallback(
+            "activity",
+            itemActivityLoader.state,
+            itemActivityLoader.retry,
+          )}
+        {/if}
       </SurfaceCard>
     </div>
 
@@ -437,30 +719,60 @@
     >
       <SurfaceCard as="section" ariaLabelledby={`${uid}-evidence`} class="space-y-4">
         <h2 id={`${uid}-evidence`} class="text-lg font-semibold tracking-tight">Evidence</h2>
-        <ItemEvidence sources={facts} chart={item.chart} {now} />
-        {#if suggestion}<SuggestionEvidence detail={suggestion} />{/if}
+        {#if itemEvidenceLoader.state.kind === "loaded"}
+          {@const ItemEvidenceView = itemEvidenceLoader.state.component}
+          <ItemEvidenceView sources={facts} chart={item.chart} {now} />
+        {:else if tab === "evidence"}
+          {@render lazyPanelFallback(
+            "evidence",
+            itemEvidenceLoader.state,
+            itemEvidenceLoader.retry,
+          )}
+        {/if}
+        {#if suggestion}
+          {#if suggestionEvidenceLoader.state.kind === "loaded"}
+            {@const SuggestionEvidenceView = suggestionEvidenceLoader.state.component}
+            <SuggestionEvidenceView detail={suggestion} />
+          {:else if tab === "evidence"}
+            {@render lazyPanelFallback(
+              "suggestion evidence",
+              suggestionEvidenceLoader.state,
+              suggestionEvidenceLoader.retry,
+            )}
+          {/if}
+        {/if}
       </SurfaceCard>
     </div>
   </div>
 </div>
 
 {#if passkeyEnrollment}
-  <StepUpModal
-    open={toConfirm !== null}
-    title={toConfirm?.action === "answerFix" ? "Answer on GitHub" : "Start"}
-    description="Verify your identity to authorize this write to GitHub."
-    summaryItems={[
-      { label: "Finding", value: item.member.title },
-      {
-        label: toConfirm?.action === "answerFix" ? "Action" : "Solution",
-        value: toConfirm?.title ?? "",
-      },
-    ]}
-    confirmLabel={toConfirm?.action === "answerFix" ? "Send" : "Start"}
-    confirmTone="primary"
-    {passkeyEnrollment}
-    {totpEnabled}
-    onConfirm={confirmStart}
-    onClose={() => (toConfirm = null)}
-  />
+  {#if stepUpModalLoader.state.kind === "loaded"}
+    {@const StepUpModalView = stepUpModalLoader.state.component}
+    <StepUpModalView
+      open={toConfirm !== null}
+      title={toConfirm?.action === "answerFix" ? "Answer on GitHub" : "Start"}
+      description="Verify your identity to authorize this write to GitHub."
+      summaryItems={[
+        { label: "Finding", value: item.member.title },
+        {
+          label: toConfirm?.action === "answerFix" ? "Action" : "Solution",
+          value: toConfirm?.title ?? "",
+        },
+      ]}
+      confirmLabel={toConfirm?.action === "answerFix" ? "Send" : "Start"}
+      confirmTone="primary"
+      {passkeyEnrollment}
+      {totpEnabled}
+      onConfirm={confirmStart}
+      onClose={closeStepUpConfirm}
+    />
+  {:else if toConfirm !== null}
+    <LazyDialogFallback
+      label="verification dialog"
+      mode={stepUpModalLoader.state.kind === "failed" ? "failed" : "loading"}
+      onClose={closeStepUpConfirm}
+      onRetry={stepUpModalLoader.retry}
+    />
+  {/if}
 {/if}

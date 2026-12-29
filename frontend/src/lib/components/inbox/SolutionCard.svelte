@@ -25,17 +25,22 @@
   import { CHECK_SOURCES, limitText, type PlanEdit } from "$lib/fix-check";
   import { labelIn } from "$lib/inbox";
   import { ISSUE_TITLE_MAX_LENGTH } from "$lib/loops";
+  import type { Snippet } from "svelte";
   import InboxIcon from "./InboxIcon.svelte";
-  import Runbook from "./Runbook.svelte";
 
   export interface PromptDraft {
     title: string;
     body: string;
   }
 
+  export interface SolutionRunbook {
+    readonly source: SourceView;
+    readonly render: Snippet<[string]>;
+  }
+
   interface Props {
     solution: SolutionView;
-    runbook: SourceView | null;
+    runbook: SolutionRunbook | null;
     index: number;
     count: number;
     isRecommended: boolean;
@@ -144,8 +149,13 @@
   </div>
 
   {#if runbook}
-    <section id={`source-${runbook.id}`} tabindex="-1" aria-label="Steps" class="scroll-mt-20">
-      <Runbook text={runbook.text} />
+    <section
+      id={`source-${runbook.source.id}`}
+      tabindex="-1"
+      aria-label="Steps"
+      class="scroll-mt-20"
+    >
+      {@render runbook.render(runbook.source.text)}
     </section>
   {/if}
   {#if tags.length > 0}
