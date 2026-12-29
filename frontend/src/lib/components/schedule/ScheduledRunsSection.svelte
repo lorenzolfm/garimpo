@@ -47,6 +47,7 @@
       ? browserTimeZone.trim()
       : detectedTimeZone,
   );
+  const referenceDate = $derived(now ?? new Date());
   const resolved = $derived(
     resolveScheduledRunsSectionState({ schedules, heading, headingId, manageHref, cardBody }),
   );
@@ -67,7 +68,11 @@
     </div>
     <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
       {#each resolved.cards as { schedule, lastRun } (schedule.publicId)}
-        {@const browserWindow = formatScheduleWindowInTimeZone(schedule, effectiveTimeZone, now)}
+        {@const browserWindow = formatScheduleWindowInTimeZone(
+          schedule,
+          effectiveTimeZone,
+          referenceDate,
+        )}
         <SurfaceCard as="div" class="space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
@@ -96,7 +101,7 @@
             {@render cardBody(schedule)}
           {/if}
           {#if lastRun}
-            {#if lastRun.isProblem}
+            {#if lastRun.kind === "problem"}
               <div
                 class="rounded-control border border-status-error-border bg-status-error-bg px-3
                        py-2 text-xs text-status-error-text"

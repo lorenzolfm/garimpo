@@ -45,6 +45,7 @@
     formatDateTimeInZone,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
+    formatScheduleWindowInTimeZone,
     formatShardLabel,
     formatSliceDuration,
     formatSlotTimeRange,
@@ -55,19 +56,18 @@
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
-    localDateTimeToUtcMs,
     resolveNextUp,
     scheduleToggleControl,
     shouldShowEmptySlotsBanner,
     startOfWeekDateKey,
     workerMetadataBadges,
     type BatchKindName,
-    type BatchLaneCheckResult,
     type ScheduleFilters,
     type GridBookingPrefill,
     type ScheduleView,
     type SlotView,
   } from "$lib/schedule";
+  import { buildSlotBatchLaneChecks, hasExceedingScheduledSlotInWeek } from "$lib/week-calendar";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -448,20 +448,16 @@
   );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
-  const slotBatchLaneChecks = $derived.by(() => {
-    const checks = new Map<string, BatchLaneCheckResult>();
-    for (const slot of filteredSlots) {
-      if (slot.status === "scheduled") {
-        checks.set(
-          slot.publicId,
-          checkScheduleItemFitsBatchLane(slot, data.workers, data.projects),
-        );
-      }
-    }
-    return checks;
-  });
+  const slotBatchLaneChecks = $derived(
+    buildSlotBatchLaneChecks(filteredSlots, data.workers, data.projects),
+  );
   const hasExceedingScheduledSlot = $derived(
-    [...slotBatchLaneChecks.values()].some((check) => !check.ok),
+    hasExceedingScheduledSlotInWeek(
+      filteredSlots,
+      slotBatchLaneChecks,
+      data.weekStart,
+      browserTimeZone,
+    ),
   );
   const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
 
@@ -514,26 +510,6 @@
   function jumpToSlotHref(slot: SlotView): string {
     const slotWeek = startOfWeekDateKey(localDateKey(new Date(slot.startsAt), browserTimeZone));
     return buildScheduleUrl({ week: slotWeek, slot: slot.publicId });
-  }
-
-  function formatScheduleStartInBrowser(schedule: ScheduleView): string | null {
-    if (!isDifferentTimeZone(schedule.timeZone, browserTimeZone)) {
-      return null;
-    }
-    const todayInScheduleTz = localDateKey(now, schedule.timeZone);
-    const utcMs = localDateTimeToUtcMs(
-      todayInScheduleTz,
-      schedule.startMinuteOfDay,
-      schedule.timeZone,
-    );
-    if (utcMs === null) {
-      return null;
-    }
-    return formatSlotTimeRange(
-      new Date(utcMs).toISOString(),
-      new Date(utcMs + schedule.durationSeconds * 1000).toISOString(),
-      browserTimeZone,
-    );
   }
 
   const formProblem = $derived.by(() => {
@@ -1230,7 +1206,7 @@
         stickyLastColumn
       >
         {#each filteredSchedules as schedule (schedule.publicId)}
-          {@const browserWindow = formatScheduleStartInBrowser(schedule)}
+          {@const browserWindow = formatScheduleWindowInTimeZone(schedule, browserTimeZone, now)}
           {@const busy = togglingScheduleId === schedule.publicId}
           {@const isFailureExpanded = Boolean(expandedFailures[schedule.publicId])}
           {@const batchLaneCheck = checkScheduleItemFitsBatchLane(

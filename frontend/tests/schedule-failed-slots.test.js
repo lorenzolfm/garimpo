@@ -492,6 +492,164 @@ describe("batch-lane inadmissibility across calendar and Next up overview", () =
     assert.equal(weekCalendarLib.isSegmentExceedingBatchLane(scheduledSegment, checks), true);
     assert.equal(weekCalendarLib.isSegmentExceedingBatchLane(completedSegment, checks), false);
     assert.equal(weekCalendarLib.isSegmentExceedingBatchLane(scheduledSegment, undefined), false);
+    assert.throws(
+      () =>
+        weekCalendarLib.isSegmentExceedingBatchLane(
+          { ...scheduledSegment, displayState: "failed" },
+          checks,
+        ),
+      /scheduled calendar segment must have displayState 'booked'/,
+    );
+    assert.throws(
+      () => weekCalendarLib.segmentAriaLabel(scheduledSegment, "Not/A_Zone"),
+      /valid IANA time zone/,
+    );
+  });
+
+  it("builds bounded slot batch-lane checks and scopes week legend to displayed week", () => {
+    const workers = [
+      {
+        name: "worker-mini",
+        status: /** @type {const} */ ("online"),
+        arch: "x86_64",
+        fuzzCapable: true,
+        paused: false,
+        batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
+      },
+    ];
+    const projects = [
+      {
+        publicId: PROJECT_ID,
+        slug: "parser-suite",
+        enabled: true,
+        config: {
+          status: /** @type {const} */ ("synced"),
+          targets: [
+            {
+              publicId: "01950000-0000-7000-8000-000000000801",
+              name: "mut-heavy",
+              kind: "mutation",
+              cpuMillicores: 4000,
+              memoryMib: 8192,
+              defaultDurationSeconds: 7200,
+              enabled: true,
+            },
+          ],
+        },
+      },
+    ];
+    const nextWeekInadmissible = makeSlot({
+      publicId: SLOT_INADMISSIBLE_ID,
+      projectSlug: "parser-suite",
+      kind: "mutation",
+      capacityUnit: "worker-mini",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      startsAt: "2026-12-29T03:00:00.000Z",
+      endsAt: "2026-12-29T05:00:00.000Z",
+      shardIndex: null,
+      shardCount: null,
+    });
+    const prevWeekCrossingIntoDisplayedWeek = makeSlot({
+      publicId: SLOT_SHORT_INADMISSIBLE_ID,
+      projectSlug: "parser-suite",
+      kind: "mutation",
+      capacityUnit: "worker-mini",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      startsAt: "2026-12-20T23:00:00.000Z",
+      endsAt: "2026-12-21T01:00:00.000Z",
+      shardIndex: null,
+      shardCount: null,
+    });
+    const completedSlot = makeSlot({
+      publicId: SLOT_DONE_ID,
+      projectSlug: "parser-suite",
+      kind: "mutation",
+      capacityUnit: "worker-mini",
+      status: "completed",
+      runState: "succeeded",
+      startsAt: "2026-12-22T01:00:00.000Z",
+      endsAt: "2026-12-22T03:00:00.000Z",
+    });
+
+    const checks = weekCalendarLib.buildSlotBatchLaneChecks(
+      [nextWeekInadmissible, prevWeekCrossingIntoDisplayedWeek, completedSlot],
+      workers,
+      projects,
+    );
+    assert.equal(checks.size, 2);
+    assert.equal(checks.has(SLOT_DONE_ID), false);
+    assert.equal(checks.get(SLOT_INADMISSIBLE_ID)?.ok, false);
+    assert.equal(
+      checks.get(SLOT_INADMISSIBLE_ID),
+      checks.get(SLOT_SHORT_INADMISSIBLE_ID),
+      "slots with the same worker, project, and kind should share a cached check result",
+    );
+
+    assert.equal(
+      weekCalendarLib.hasExceedingScheduledSlotInWeek(
+        [nextWeekInadmissible, completedSlot],
+        checks,
+        "2026-12-21",
+        "UTC",
+      ),
+      false,
+    );
+    assert.equal(
+      weekCalendarLib.hasExceedingScheduledSlotInWeek(
+        [nextWeekInadmissible, completedSlot],
+        checks,
+        "2026-12-28",
+        "UTC",
+      ),
+      true,
+    );
+    assert.equal(
+      weekCalendarLib.hasExceedingScheduledSlotInWeek(
+        [prevWeekCrossingIntoDisplayedWeek],
+        checks,
+        "2026-12-21",
+        "UTC",
+      ),
+      true,
+    );
+
+    const pastWeekRender = render(schedulePageComponent, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
+          loadedAt: "2026-12-22T01:00:00.000Z",
+          weekStart: "2026-12-21",
+          machineFilter: null,
+          projectFilter: null,
+          kindFilter: null,
+          selectedSlotId: null,
+          queryPrefill: { openBooking: false },
+          selectedSlotState: { kind: "none" },
+          projects,
+          workers,
+          schedules: [],
+          slots: [completedSlot, nextWeekInadmissible],
+        },
+        form: null,
+      },
+    });
+    assert.match(pastWeekRender.body, /Next up/);
+    assert.equal(
+      pastWeekRender.body.match(/Exceeds lane/g)?.length,
+      1,
+      "only Next up should show Exceeds lane when the displayed week has no exceeding slot",
+    );
   });
 
   it("renders Exceeds lane warnings on desktop, 30-min, and mobile WeekCalendar slots", () => {

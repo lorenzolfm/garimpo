@@ -181,11 +181,11 @@ describe("ScheduledRunsSection", () => {
         failureReason: "  oom killed  ",
       }),
       {
+        kind: "problem",
         runId: "101",
         state: "failed",
         href: "/runs/101",
         failureReason: "oom killed",
-        isProblem: true,
       },
     );
 
@@ -199,11 +199,11 @@ describe("ScheduledRunsSection", () => {
         failureReason: "Not started before its slot ended: worker offline",
       }),
       {
+        kind: "problem",
         runId: "102",
         state: "cancelled",
         href: "/runs/102",
         failureReason: "Not started before its slot ended: worker offline",
-        isProblem: true,
       },
     );
 
@@ -217,11 +217,10 @@ describe("ScheduledRunsSection", () => {
         failureReason: "   ",
       }),
       {
+        kind: "status",
         runId: "103",
         state: "cancelled",
         href: "/runs/103",
-        failureReason: null,
-        isProblem: false,
       },
     );
 
@@ -242,12 +241,23 @@ describe("ScheduledRunsSection", () => {
           failureReason: null,
         }),
         {
+          kind: "status",
           runId: "104",
           state,
           href: "/runs/104",
-          failureReason: null,
-          isProblem: false,
         },
+      );
+      assert.throws(
+        () =>
+          sectionLib.resolveScheduleLastRun({
+            runId: "104",
+            runPublicId: RUN_PUBLIC_ID,
+            state,
+            startedAt: null,
+            finishedAt: null,
+            failureReason: "unexpected reason",
+          }),
+        new RegExp(`lastRun\\.failureReason is invalid on state '${state}'`),
       );
     }
 
@@ -335,6 +345,44 @@ describe("ScheduledRunsSection", () => {
     assert.match(matching.body, /at 01:30 \(UTC\)/);
     assert.doesNotMatch(matching.body, /America\/Los_Angeles/);
     assert.doesNotMatch(matching.body, /01:30–03:30 \(UTC\)/);
+
+    const schedule = makeSchedule({ startMinuteOfDay: 90, durationSeconds: 7200, timeZone: "UTC" });
+    assert.equal(
+      scheduleLib.formatScheduleWindowInTimeZone(schedule, "America/Los_Angeles", fixedNow),
+      "17:30–19:30",
+    );
+    assert.equal(scheduleLib.formatScheduleWindowInTimeZone(schedule, "Etc/UTC", fixedNow), null);
+    assert.equal(
+      scheduleLib.formatScheduleWindowInTimeZone(schedule, "Not/A_Zone", fixedNow),
+      null,
+    );
+    assert.throws(
+      () =>
+        scheduleLib.formatScheduleWindowInTimeZone(
+          schedule,
+          "America/Los_Angeles",
+          new Date("not-a-date"),
+        ),
+      /referenceDate must be a valid Date/,
+    );
+    assert.throws(
+      () =>
+        scheduleLib.formatScheduleWindowInTimeZone(
+          { ...schedule, startMinuteOfDay: 1440 },
+          "America/Los_Angeles",
+          fixedNow,
+        ),
+      /startMinuteOfDay must be within 0\.\.1439/,
+    );
+    assert.throws(
+      () =>
+        scheduleLib.formatScheduleWindowInTimeZone(
+          { ...schedule, durationSeconds: 0 },
+          "America/Los_Angeles",
+          fixedNow,
+        ),
+      /durationSeconds must be within 1\.\.86400/,
+    );
   });
 
   it("omits failure reason paragraph when failed lastRun has blank or null failureReason", () => {
