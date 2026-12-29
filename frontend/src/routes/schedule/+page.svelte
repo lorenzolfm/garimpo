@@ -10,8 +10,14 @@
     BookingSuccessInfo,
   } from "$lib/components/schedule/SlotBookingForm.svelte";
   import WeekCalendar from "$lib/components/schedule/WeekCalendar.svelte";
+  import { assertNever } from "$lib/invariant";
   import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
-  import { ssrScheduleDrawers } from "$lib/schedule-ssr-drawers";
+  import {
+    ssrScheduleDrawers,
+    type PreloadedScheduleDrawer,
+    type SlotBookingFormComponent,
+    type SlotDetailPanelComponent,
+  } from "$lib/schedule-ssr-drawers";
   import {
     AlertBanner,
     Button,
@@ -121,9 +127,7 @@
     | { kind: "edit-schedule"; schedule: ScheduleView; resetId: number }
     | { kind: "edit-slot"; slot: SlotView; resetId: number };
 
-  type SlotDetailPanelHandle = {
-    dismissCancelConfirmation?: () => void | Promise<void>;
-  };
+  type SlotDetailPanelHandle = ReturnType<SlotDetailPanelComponent>;
 
   let newSlotButton = $state<HTMLButtonElement | undefined>(undefined);
   let bookingDialog = $state<HTMLDialogElement | undefined>(undefined);
@@ -138,6 +142,10 @@
   function allocateBookingResetId(): number {
     nextBookingResetId += 1;
     return nextBookingResetId;
+  }
+
+  function isBookingFormAction(action: string): action is "book" | "updateSchedule" | "updateSlot" {
+    return action === "book" || action === "updateSchedule" || action === "updateSlot";
   }
 
   function queryPrefillKey(prefill: PageData["queryPrefill"]): string | null {
@@ -284,9 +292,6 @@
     load: () => Promise<{ readonly default: T }>,
     initial: T | null = null,
   ) {
-    let state = $state.raw<LazyComponentState<T>>(
-      initial !== null ? { kind: "loaded", component: initial } : { kind: "idle" },
-    );
     const controller = createLazyComponentController<T>({
       label,
       load,
@@ -295,6 +300,7 @@
         state = next;
       },
     });
+    let state = $state.raw<LazyComponentState<T>>(controller.getState());
 
     return {
       get state() {
@@ -308,14 +314,41 @@
     };
   }
 
-  const initialDrawers = untrack(() => data.preloadedDrawers ?? ssrScheduleDrawers);
-  const initialBookingForm = untrack(
-    () =>
-      initialDrawers.bookingForm ??
-      (import.meta.env.SSR && form !== null && !("ok" in form)
-        ? ssrScheduleDrawers.bookingForm
-        : null),
-  );
+  function resolveInitialDrawers(preloaded: PreloadedScheduleDrawer | undefined): {
+    readonly bookingForm: SlotBookingFormComponent | null;
+    readonly detailPanel: SlotDetailPanelComponent | null;
+  } {
+    if (preloaded === undefined) {
+      return ssrScheduleDrawers;
+    }
+    switch (preloaded.kind) {
+      case "none":
+        return { bookingForm: null, detailPanel: null };
+      case "booking-form":
+        return { bookingForm: preloaded.component, detailPanel: null };
+      case "detail-panel":
+        return { bookingForm: null, detailPanel: preloaded.component };
+      default:
+        assertNever(preloaded, "PreloadedScheduleDrawer");
+    }
+  }
+
+  const initialDrawers = untrack(() => resolveInitialDrawers(data.preloadedDrawer));
+  const initialBookingForm = untrack(() => {
+    if (initialDrawers.bookingForm !== null) {
+      return initialDrawers.bookingForm;
+    }
+    if (
+      import.meta.env.SSR &&
+      bookingDrawer !== null &&
+      form !== null &&
+      !("ok" in form) &&
+      isBookingFormAction(form.action)
+    ) {
+      return ssrScheduleDrawers.bookingForm;
+    }
+    return null;
+  });
   const bookingFormLoader = createReactiveLazyComponent(
     "booking form",
     () => import("$lib/components/schedule/SlotBookingForm.svelte"),
@@ -332,13 +365,23 @@
     detailPanelLoader.dispose();
   });
 
-  $effect(() => {
-    const preloaded = data.preloadedDrawers;
+  $effect.pre(() => {
+    const preloaded = data.preloadedDrawer;
     if (preloaded === undefined) {
       return;
     }
-    bookingFormLoader.seed(preloaded.bookingForm);
-    detailPanelLoader.seed(preloaded.detailPanel);
+    switch (preloaded.kind) {
+      case "none":
+        return;
+      case "booking-form":
+        bookingFormLoader.seed(preloaded.component);
+        return;
+      case "detail-panel":
+        detailPanelLoader.seed(preloaded.component);
+        return;
+      default:
+        assertNever(preloaded, "PreloadedScheduleDrawer");
+    }
   });
 
   $effect(() => {
@@ -429,7 +472,7 @@
     if (!dialog || resetId === null) {
       return;
     }
-    if (loaderKind === "loaded" || loaderKind === "loading" || loaderKind === "failed") {
+    if (loaderKind !== "idle") {
       dialog.querySelector<HTMLElement>("#booking-form-heading")?.focus();
     }
   });
@@ -459,7 +502,7 @@
     if (!dialog || currentSlotId === null) {
       return;
     }
-    if (loaderKind === "loaded" || loaderKind === "loading" || loaderKind === "failed") {
+    if (loaderKind !== "idle") {
       dialog.querySelector<HTMLElement>("#slot-detail-heading")?.focus();
     }
   });
@@ -613,11 +656,7 @@
     if (!form || "ok" in form || dismissedFeedback) {
       return null;
     }
-    if (
-      form.action === "book" ||
-      form.action === "updateSchedule" ||
-      form.action === "updateSlot"
-    ) {
+    if (isBookingFormAction(form.action)) {
       return form.problem;
     }
     return null;
@@ -674,11 +713,7 @@
     if (!form || "ok" in form || dismissedFeedback) {
       return null;
     }
-    if (
-      form.action === "book" ||
-      form.action === "updateSchedule" ||
-      form.action === "updateSlot"
-    ) {
+    if (isBookingFormAction(form.action)) {
       return null;
     }
     return form.problem;
@@ -775,7 +810,6 @@
   async function closeDetailDrawer() {
     const target = takeLastTrigger();
     detailConfirmingCancel = false;
-    detailPanelLoader.resetFailed();
     await goto(buildScheduleUrl({ slot: null }), {
       reset: false,
     });
@@ -784,8 +818,8 @@
 
   function handleDetailDialogCancel(event: Event) {
     event.preventDefault();
-    if (detailConfirmingCancel) {
-      void detailPanel?.dismissCancelConfirmation?.();
+    if (detailConfirmingCancel && detailPanel !== undefined) {
+      void detailPanel.dismissCancelConfirmation();
       return;
     }
     void closeDetailDrawer();
@@ -1028,14 +1062,16 @@
   {#snippet lazyDrawerFallback(options: {
     headingId: string;
     label: string;
-    failed: boolean;
+    status: "loading" | "failed";
     onRetry: () => void;
     onClose: () => void;
   })}
     <SurfaceCard as="section" ariaLabelledby={options.headingId} class="space-y-4">
       <div class="flex items-start justify-between gap-3">
         <h2 id={options.headingId} tabindex="-1" class="text-base font-semibold text-fg-primary">
-          {options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
+          {options.status === "failed"
+            ? `Could not load ${options.label}`
+            : `Loading ${options.label}…`}
         </h2>
         <Button
           type="button"
@@ -1047,7 +1083,7 @@
           <span aria-hidden="true" class="text-base leading-none">×</span>
         </Button>
       </div>
-      {#if options.failed}
+      {#if options.status === "failed"}
         <AlertBanner tone="error">
           <p>The {options.label} failed to load. Check your connection and try again.</p>
         </AlertBanner>
@@ -1107,7 +1143,7 @@
           {@render lazyDrawerFallback({
             headingId: "booking-form-heading",
             label: "booking form",
-            failed: bookingFormLoader.state.kind === "failed",
+            status: bookingFormLoader.state.kind === "failed" ? "failed" : "loading",
             onRetry: bookingFormLoader.retry,
             onClose: () => void closeBookingDrawer(),
           })}
@@ -1156,7 +1192,7 @@
           {@render lazyDrawerFallback({
             headingId: "slot-detail-heading",
             label: "slot detail panel",
-            failed: detailPanelLoader.state.kind === "failed",
+            status: detailPanelLoader.state.kind === "failed" ? "failed" : "loading",
             onRetry: detailPanelLoader.retry,
             onClose: () => void closeDetailDrawer(),
           })}

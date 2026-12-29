@@ -73,7 +73,7 @@ function makeBasePageData() {
     projectFilter: null,
     kindFilter: null,
     selectedSlotId: null,
-    queryPrefill: { openBooking: false, projectPublicId: null, kind: null },
+    queryPrefill: { openBooking: false },
     selectedSlotState: { kind: "none" },
     projects: [
       {
@@ -201,17 +201,14 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
     );
   });
 
-  it("preloads only drawers needed for the initial /schedule view in +page.ts", async () => {
+  it("preloads at most one drawer for the initial /schedule view in +page.ts", async () => {
     const plainResult = await scheduleLoadModule.load(
       /** @type {any} */ ({
         data: makeBasePageData(),
       }),
     );
-    assert.ok(plainResult && "preloadedDrawers" in plainResult);
-    assert.deepEqual(plainResult.preloadedDrawers, {
-      bookingForm: null,
-      detailPanel: null,
-    });
+    assert.ok(plainResult && "preloadedDrawer" in plainResult);
+    assert.deepEqual(plainResult.preloadedDrawer, { kind: "none" });
 
     const missingSlotResult = await scheduleLoadModule.load(
       /** @type {any} */ ({
@@ -222,11 +219,20 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
         },
       }),
     );
-    assert.ok(missingSlotResult && "preloadedDrawers" in missingSlotResult);
-    assert.deepEqual(missingSlotResult.preloadedDrawers, {
-      bookingForm: null,
-      detailPanel: null,
-    });
+    assert.ok(missingSlotResult && "preloadedDrawer" in missingSlotResult);
+    assert.deepEqual(missingSlotResult.preloadedDrawer, { kind: "none" });
+
+    const errorSlotResult = await scheduleLoadModule.load(
+      /** @type {any} */ ({
+        data: {
+          ...makeBasePageData(),
+          selectedSlotId: SLOT_ID,
+          selectedSlotState: { kind: "error", message: "backend unavailable" },
+        },
+      }),
+    );
+    assert.ok(errorSlotResult && "preloadedDrawer" in errorSlotResult);
+    assert.deepEqual(errorSlotResult.preloadedDrawer, { kind: "none" });
 
     const bookingPrefillResult = await scheduleLoadModule.load(
       /** @type {any} */ ({
@@ -240,9 +246,11 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
         },
       }),
     );
-    assert.ok(bookingPrefillResult && "preloadedDrawers" in bookingPrefillResult);
-    assert.equal(typeof bookingPrefillResult.preloadedDrawers.bookingForm, "function");
-    assert.equal(bookingPrefillResult.preloadedDrawers.detailPanel, null);
+    assert.ok(bookingPrefillResult && "preloadedDrawer" in bookingPrefillResult);
+    assert.equal(bookingPrefillResult.preloadedDrawer.kind, "booking-form");
+    if (bookingPrefillResult.preloadedDrawer.kind === "booking-form") {
+      assert.equal(typeof bookingPrefillResult.preloadedDrawer.component, "function");
+    }
 
     const detailLinkResult = await scheduleLoadModule.load(
       /** @type {any} */ ({
@@ -253,9 +261,49 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
         },
       }),
     );
-    assert.ok(detailLinkResult && "preloadedDrawers" in detailLinkResult);
-    assert.equal(detailLinkResult.preloadedDrawers.bookingForm, null);
-    assert.equal(typeof detailLinkResult.preloadedDrawers.detailPanel, "function");
+    assert.ok(detailLinkResult && "preloadedDrawer" in detailLinkResult);
+    assert.equal(detailLinkResult.preloadedDrawer.kind, "detail-panel");
+    if (detailLinkResult.preloadedDrawer.kind === "detail-panel") {
+      assert.equal(typeof detailLinkResult.preloadedDrawer.component, "function");
+    }
+
+    const bothSlotAndPrefillLoadedResult = await scheduleLoadModule.load(
+      /** @type {any} */ ({
+        data: {
+          ...makeBasePageData(),
+          selectedSlotId: SLOT_ID,
+          selectedSlotState: makeLoadedSlotState(),
+          queryPrefill: {
+            openBooking: true,
+            projectPublicId: ELO_PROJECT_ID,
+            kind: "fuzz",
+          },
+        },
+      }),
+    );
+    assert.ok(
+      bothSlotAndPrefillLoadedResult && "preloadedDrawer" in bothSlotAndPrefillLoadedResult,
+    );
+    assert.equal(bothSlotAndPrefillLoadedResult.preloadedDrawer.kind, "detail-panel");
+
+    const bothSlotAndPrefillMissingResult = await scheduleLoadModule.load(
+      /** @type {any} */ ({
+        data: {
+          ...makeBasePageData(),
+          selectedSlotId: SLOT_ID,
+          selectedSlotState: { kind: "missing" },
+          queryPrefill: {
+            openBooking: true,
+            projectPublicId: ELO_PROJECT_ID,
+            kind: "fuzz",
+          },
+        },
+      }),
+    );
+    assert.ok(
+      bothSlotAndPrefillMissingResult && "preloadedDrawer" in bothSlotAndPrefillMissingResult,
+    );
+    assert.deepEqual(bothSlotAndPrefillMissingResult.preloadedDrawer, { kind: "none" });
   });
 
   it("renders calendar without drawers by default and shows loading fallback", async () => {
@@ -280,7 +328,7 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
             projectPublicId: ELO_PROJECT_ID,
             kind: "fuzz",
           },
-          preloadedDrawers: { bookingForm: null, detailPanel: null },
+          preloadedDrawer: { kind: "none" },
         },
         form: null,
       },
@@ -290,13 +338,30 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
     assert.match(bookingFallback.body, /Loading booking form/);
     assert.match(bookingFallback.body, /role="status"/);
 
+    const nonBookingFormErrorFallback = render(schedulePage, {
+      props: {
+        data: {
+          ...makeBasePageData(),
+          queryPrefill: {
+            openBooking: true,
+            projectPublicId: ELO_PROJECT_ID,
+            kind: "fuzz",
+          },
+          preloadedDrawer: { kind: "none" },
+        },
+        form: { action: "cancelSlot", problem: "Invalid slot ID." },
+      },
+    });
+    assert.match(nonBookingFormErrorFallback.body, /Loading booking form/);
+    assert.doesNotMatch(nonBookingFormErrorFallback.body, /name="durationMinutes"/);
+
     const detailFallback = render(schedulePage, {
       props: {
         data: {
           ...makeBasePageData(),
           selectedSlotId: SLOT_ID,
           selectedSlotState: makeLoadedSlotState(),
-          preloadedDrawers: { bookingForm: null, detailPanel: null },
+          preloadedDrawer: { kind: "none" },
         },
         form: null,
       },
@@ -307,7 +372,7 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
     assert.match(detailFallback.body, /role="status"/);
   });
 
-  it("renders full SSR drawer output when preloaded via +page.ts", async () => {
+  it("renders full SSR drawer when preloaded via +page.ts or booking error", async () => {
     const bookingData = await scheduleLoadModule.load(
       /** @type {any} */ ({
         data: {
@@ -326,6 +391,20 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
     assert.match(bookingRender.body, /id="booking-form-heading"/);
     assert.doesNotMatch(bookingRender.body, /Loading booking form/);
     assert.match(bookingRender.body, /name="durationMinutes"/);
+
+    const bookingFormErrorRender = render(schedulePage, {
+      props: {
+        data: {
+          ...makeBasePageData(),
+          preloadedDrawer: { kind: "none" },
+        },
+        form: { action: "book", problem: "Choose a project." },
+      },
+    });
+    assert.match(bookingFormErrorRender.body, /id="booking-form-heading"/);
+    assert.doesNotMatch(bookingFormErrorRender.body, /Loading booking form/);
+    assert.match(bookingFormErrorRender.body, /name="durationMinutes"/);
+    assert.match(bookingFormErrorRender.body, /Choose a project\./);
 
     const detailData = await scheduleLoadModule.load(
       /** @type {any} */ ({
