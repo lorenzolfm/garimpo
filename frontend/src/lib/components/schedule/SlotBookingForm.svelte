@@ -88,6 +88,11 @@
     serverProblem: string | null;
     initialValues?: Partial<BookingFormValues> | null;
     resetKey?: string;
+    embedded?: boolean;
+    formId?: string;
+    submitting?: boolean;
+    canSubmitState?: boolean;
+    submitLabelState?: string;
     onClose: () => void;
     onSuccess: (info: BookingSuccessInfo) => void;
   }
@@ -102,6 +107,11 @@
     serverProblem,
     initialValues = null,
     resetKey = "",
+    embedded = false,
+    formId = "slot-booking-form",
+    submitting = $bindable(false),
+    canSubmitState = $bindable(false),
+    submitLabelState = $bindable("Book slot"),
     onClose,
     onSuccess,
   }: Props = $props();
@@ -228,7 +238,6 @@
   let daysOfWeek = $state<DaysOfWeekValue>(initial.daysOfWeek);
   let scheduleEnabled = $state(initial.scheduleEnabled);
   let shardCount = $state(initial.shardCount);
-  let submitting = $state(false);
   let customMachineMode = $state(initial.customMachineMode);
   let userEditedTimeZone = $state(initial.userEditedTimeZone);
   let userEditedStartDate = $state(initial.userEditedStartDate);
@@ -373,6 +382,11 @@
       (!showShardConfig || isValidMutationShardCount(shardCount)),
   );
 
+  $effect(() => {
+    canSubmitState = canSubmit;
+    submitLabelState = submitLabel;
+  });
+
   const durationHours = $derived(Math.floor(Math.max(0, durationMinutes) / 60));
   const durationRemMinutes = $derived(Math.max(0, durationMinutes) % 60);
 
@@ -407,25 +421,7 @@
   };
 </script>
 
-<SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <h2
-      id="booking-form-heading"
-      tabindex="-1"
-      class="text-lg font-semibold tracking-tight text-fg-primary"
-    >
-      {headingTitle}
-    </h2>
-    <Button
-      variant="secondary"
-      size="sm"
-      onclick={onClose}
-      class="min-h-9 text-fg-secondary hover:text-fg-primary"
-    >
-      Cancel
-    </Button>
-  </div>
-
+{#snippet formBody()}
   {#if serverProblem}
     <AlertBanner tone="error">{serverProblem}</AlertBanner>
   {/if}
@@ -442,7 +438,13 @@
       page first.
     </AlertBanner>
   {:else}
-    <form method="POST" action={formAction} class="space-y-5" use:enhance={submitBooking}>
+    <form
+      id={formId}
+      method="POST"
+      action={formAction}
+      class="space-y-5"
+      use:enhance={submitBooking}
+    >
       {#if mode.kind === "edit-schedule"}
         <HiddenInput name="schedulePublicId" value={mode.schedule.publicId} />
         <HiddenInput name="enabled" value={scheduleEnabled ? "true" : "false"} />
@@ -833,25 +835,50 @@
         </p>
       {/if}
 
-      <div class="flex flex-wrap items-center justify-end gap-3 pt-1">
-        <Button
-          variant="secondary"
-          size="sm"
-          onclick={onClose}
-          class="min-h-10 bg-surface-elevated px-4 text-fg-secondary hover:text-fg-primary"
-        >
-          Cancel
-        </Button>
-        <Button
-          type="submit"
-          variant="primary"
-          size="sm"
-          disabled={!canSubmit}
-          class="min-h-10 px-4"
-        >
-          {submitting ? "Saving…" : submitLabel}
-        </Button>
-      </div>
+      {#if !embedded}
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={submitting}
+            onclick={onClose}
+            class="min-h-11 bg-surface-elevated"
+          >
+            Cancel
+          </Button>
+          <Button type="submit" variant="primary" size="md" disabled={!canSubmit} class="min-h-11">
+            {submitting ? "Saving…" : submitLabel}
+          </Button>
+        </div>
+      {/if}
     </form>
   {/if}
-</SurfaceCard>
+{/snippet}
+
+{#if embedded}
+  <div class="space-y-5">
+    {@render formBody()}
+  </div>
+{:else}
+  <SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h2
+        id="booking-form-heading"
+        tabindex="-1"
+        class="text-lg font-semibold tracking-tight text-fg-primary"
+      >
+        {headingTitle}
+      </h2>
+      <Button
+        variant="secondary"
+        size="sm"
+        disabled={submitting}
+        onclick={onClose}
+        class="min-h-9 text-fg-secondary hover:text-fg-primary"
+      >
+        Cancel
+      </Button>
+    </div>
+    {@render formBody()}
+  </SurfaceCard>
+{/if}

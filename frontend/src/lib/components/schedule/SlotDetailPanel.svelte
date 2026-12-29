@@ -46,6 +46,7 @@
     browserTimeZone: string;
     now: Date;
     closeHref: string;
+    embedded?: boolean;
     onClose?: () => void;
     confirmingCancel?: boolean;
     onEditSchedule: (schedule: ScheduleView) => void;
@@ -60,6 +61,7 @@
     browserTimeZone,
     now,
     closeHref,
+    embedded = false,
     onClose,
     confirmingCancel = $bindable(false),
     onEditSchedule,
@@ -170,17 +172,19 @@
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
-<SurfaceCard as="section" ariaLabelledby="slot-detail-heading" class="space-y-5">
+{#snippet panelContent()}
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="min-w-0 space-y-1.5">
       <div class="flex flex-wrap items-center gap-2.5">
-        <h2
-          id="slot-detail-heading"
-          tabindex="-1"
-          class="text-lg font-semibold tracking-tight text-fg-primary"
-        >
-          {slot.projectSlug} · {batchKindLabel(slot.kind)}
-        </h2>
+        {#if !embedded}
+          <h2
+            id="slot-detail-heading"
+            tabindex="-1"
+            class="text-lg font-semibold tracking-tight text-fg-primary"
+          >
+            {slot.projectSlug} · {batchKindLabel(slot.kind)}
+          </h2>
+        {/if}
         <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
         {#if slotShardLabel}
           <StatusBadge tone="neutral" label={slotShardLabel} size="sm" live={false} />
@@ -228,29 +232,31 @@
       {/if}
     </div>
 
-    <a
-      href={closeHref}
-      data-sveltekit-reset="false"
-      aria-label="Close slot details"
-      onclick={(event) => {
-        if (
-          onClose &&
-          event.button === 0 &&
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.shiftKey &&
-          !event.altKey
-        ) {
-          event.preventDefault();
-          onClose();
-        }
-      }}
-      class="inline-flex min-h-9 items-center rounded-control border border-border-control
-             bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
-             hover:border-fg-secondary hover:text-fg-primary"
-    >
-      Close
-    </a>
+    {#if !embedded}
+      <a
+        href={closeHref}
+        data-sveltekit-reset="false"
+        aria-label="Close slot details"
+        onclick={(event) => {
+          if (
+            onClose &&
+            event.button === 0 &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.shiftKey &&
+            !event.altKey
+          ) {
+            event.preventDefault();
+            onClose();
+          }
+        }}
+        class="inline-flex min-h-9 items-center rounded-control border border-border-control
+               bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
+               hover:border-fg-secondary hover:text-fg-primary"
+      >
+        Close
+      </a>
+    {/if}
   </div>
 
   {#if problem}
@@ -594,4 +600,14 @@
   {:else}
     <p class="text-sm text-fg-secondary">No jobs ran for this slot.</p>
   {/if}
-</SurfaceCard>
+{/snippet}
+
+{#if embedded}
+  <div class="space-y-5">
+    {@render panelContent()}
+  </div>
+{:else}
+  <SurfaceCard as="section" ariaLabelledby="slot-detail-heading" class="space-y-5">
+    {@render panelContent()}
+  </SurfaceCard>
+{/if}

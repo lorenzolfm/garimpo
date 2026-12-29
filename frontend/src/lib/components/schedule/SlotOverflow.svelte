@@ -125,8 +125,9 @@
     aria-haspopup="dialog"
     aria-label={`+${group.hiddenCount} more overlapping ${slotNoun} on ${header.fullLabel}`}
     onclick={() => void toggleOpen()}
-    class="rounded-control border border-border-control bg-surface-elevated px-2 py-0.5 font-mono
-           text-[11px] font-medium text-fg-primary shadow-sm hover:border-fg-secondary"
+    class="inline-flex min-h-7 items-center rounded-control border border-border-control
+           bg-surface-elevated px-2.5 py-1 font-mono text-[11px] font-medium text-fg-primary
+           shadow-sm hover:border-fg-secondary"
   >
     +{group.hiddenCount} more
   </Button>
@@ -155,7 +156,8 @@
           variant="plain"
           aria-label="Close overlapping slots"
           onclick={closeAndRestoreFocus}
-          class="rounded px-1.5 py-0.5 text-xs text-fg-secondary hover:text-fg-primary"
+          class="inline-flex min-h-7 items-center rounded px-2 py-1 text-xs text-fg-secondary
+                 hover:text-fg-primary"
         >
           Close
         </Button>

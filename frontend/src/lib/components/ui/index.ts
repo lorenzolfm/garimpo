@@ -8,6 +8,7 @@ export { default as DataTable } from "./DataTable.svelte";
 export { default as FormField } from "./FormField.svelte";
 export { default as HiddenInput } from "./HiddenInput.svelte";
 export { default as LiveRefreshControl } from "./LiveRefreshControl.svelte";
+export { default as OverlaySurface } from "./OverlaySurface.svelte";
 export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SectionHeading } from "./SectionHeading.svelte";
 export { default as SegmentedToggle } from "./SegmentedToggle.svelte";
@@ -31,6 +32,7 @@ export type {
   DataTableVariant,
 } from "./DataTable.svelte";
 export type { LiveRefreshState, LiveRefreshStatus } from "./LiveRefreshControl.svelte";
+export type { OverlaySize, OverlayVariant } from "./OverlaySurface.svelte";
 export type {
   SegmentedToggleLayout,
   SegmentedToggleOption,

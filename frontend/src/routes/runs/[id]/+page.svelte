@@ -35,6 +35,7 @@
     CopyButton,
     HiddenInput,
     LiveRefreshControl,
+    OverlaySurface,
     PageHeader,
     StatusBadge,
     SurfaceCard,
@@ -417,10 +418,6 @@
   function closeDispatchModal(): void {
     dispatchModalOpen = false;
     dispatchRunModalLoader.resetFailed();
-  }
-
-  function focusDialogOnMount(node: HTMLElement) {
-    node.focus();
   }
 
   $effect(() => {
@@ -2596,60 +2593,49 @@
     onRetry: () => void;
     onClose: () => void;
   })}
-    <div
-      role="presentation"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4
-             backdrop-blur-xs"
-      onclick={(event) => {
-        if (event.target === event.currentTarget) {
-          options.onClose();
-        }
-      }}
+    <OverlaySurface
+      open={true}
+      variant="modal"
+      size="md"
+      title={options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
+      titleId={options.titleId}
+      closeLabel={`Close ${options.label}`}
+      bodyClass="overflow-y-auto px-6 py-4"
+      onClose={options.onClose}
     >
-      <div
-        use:focusDialogOnMount
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={options.titleId}
-        tabindex="-1"
-        class="surface-card w-full max-w-md rounded-card border border-border-default p-5
-               shadow-2xl"
-      >
-        <div class="flex items-start justify-between gap-3">
-          <h2 id={options.titleId} class="text-base font-semibold text-fg-primary">
-            {options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
-          </h2>
+      {#if options.failed}
+        <AlertBanner tone="error">
+          <p>The {options.noun} failed to load. Check your connection and try again.</p>
+        </AlertBanner>
+      {:else}
+        <p role="status" class="text-xs text-fg-secondary">
+          Loading {options.label}…
+        </p>
+      {/if}
+
+      {#snippet footer()}
+        <Button
+          type="button"
+          size="md"
+          variant="secondary"
+          class="min-h-11"
+          onclick={options.onClose}
+        >
+          {options.failed ? "Close" : "Cancel"}
+        </Button>
+        {#if options.failed}
           <Button
             type="button"
-            variant="secondary"
-            size="sm"
-            aria-label={`Close ${options.label}`}
-            onclick={options.onClose}
+            size="md"
+            variant="primary"
+            class="min-h-11"
+            onclick={options.onRetry}
           >
-            <span aria-hidden="true" class="text-base leading-none">×</span>
+            Retry
           </Button>
-        </div>
-        {#if options.failed}
-          <div class="mt-3">
-            <AlertBanner tone="error">
-              <p>The {options.noun} failed to load. Check your connection and try again.</p>
-            </AlertBanner>
-          </div>
-          <div class="mt-4 flex items-center justify-end gap-2">
-            <Button type="button" size="sm" variant="secondary" onclick={options.onClose}>
-              Close
-            </Button>
-            <Button type="button" size="sm" variant="primary" onclick={options.onRetry}>
-              Retry
-            </Button>
-          </div>
-        {:else}
-          <p role="status" class="mt-3 text-xs text-fg-secondary">
-            Loading {options.label}…
-          </p>
         {/if}
-      </div>
-    </div>
+      {/snippet}
+    </OverlaySurface>
   {/snippet}
 
   {#if insightDraft && data.project}

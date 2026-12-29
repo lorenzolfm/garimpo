@@ -5,6 +5,7 @@
     Button,
     FormField,
     HiddenInput,
+    OverlaySurface,
     SelectInput,
     TextInput,
     TextareaInput,
@@ -16,7 +17,7 @@
     type CreateInsightFailure,
     type InsightMetricName,
   } from "$lib/performance";
-  import { flushSync, onMount, tick, untrack } from "svelte";
+  import { flushSync, tick, untrack } from "svelte";
 
   type Props = {
     projectSlug: string;
@@ -44,7 +45,6 @@
     onclose,
   }: Props = $props();
 
-  let dialog: HTMLDialogElement;
   let metricSelectEl: HTMLSelectElement | undefined = $state();
   let problemEl: HTMLParagraphElement | undefined = $state();
   let metric = $state(untrack(() => initialMetric));
@@ -82,37 +82,6 @@
     };
   }
 
-  let previouslyFocused: HTMLElement | null = null;
-  let focusRestored = false;
-
-  function restoreFocus(): void {
-    if (focusRestored) return;
-    focusRestored = true;
-    if (previouslyFocused?.isConnected) {
-      previouslyFocused.focus();
-    }
-  }
-
-  function handleDialogClose(): void {
-    restoreFocus();
-    onclose();
-  }
-
-  onMount(() => {
-    previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    focusRestored = false;
-    const element = dialog;
-    element.showModal();
-    metricSelectEl?.focus();
-    return () => {
-      if (element.open) {
-        element.close();
-      }
-      restoreFocus();
-    };
-  });
-
   $effect(() => {
     if (!scopeOptions.some((option) => option.value === scope)) {
       scope = scopeOptions[0]?.value ?? "";
@@ -145,7 +114,7 @@
           return;
         }
         await update({ reset: false, navigate: false });
-        if (result.type === "success" && formElement.isConnected) dialog.close();
+        if (result.type === "success" && formElement.isConnected) onclose();
       } finally {
         submitting = false;
       }
@@ -168,42 +137,19 @@
   </span>
 {/snippet}
 
-<dialog
-  bind:this={dialog}
-  closedby={submitting ? "none" : "any"}
-  oncancel={(event) => {
-    if (submitting) event.preventDefault();
-  }}
-  onclose={handleDialogClose}
-  aria-labelledby="create-insight-drawer-title"
-  class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[420px] max-w-full flex-col
-         border-l border-border-default bg-surface shadow-2xl open:flex backdrop:bg-canvas/60
-         backdrop:backdrop-blur-[1px]"
+<OverlaySurface
+  open={true}
+  variant="drawer"
+  size="md"
+  title="New tracked insight"
+  titleId="create-insight-drawer-title"
+  description={`Baseline is measured automatically from the past ${baselineDays ?? 30} days.`}
+  closeLabel="Close drawer"
+  {submitting}
+  initialFocus={metricSelectEl}
+  bodyClass="overflow-y-auto px-6 py-5"
+  onClose={onclose}
 >
-  <div class="flex items-start justify-between gap-4 border-b border-border-subtle px-6 py-5">
-    <div class="space-y-1">
-      <h2 id="create-insight-drawer-title" class="text-lg font-semibold text-fg-primary">
-        New tracked insight
-      </h2>
-      <p class="text-xs text-fg-secondary">
-        Baseline is measured automatically from the past {baselineDays ?? 30} days.
-      </p>
-    </div>
-    <Button
-      type="button"
-      variant="plain"
-      aria-label="Close drawer"
-      disabled={submitting}
-      onclick={() => dialog.close()}
-      class="rounded-control p-1.5 text-fg-secondary transition-colors hover:bg-surface-elevated
-             hover:text-fg-primary"
-    >
-      <svg class="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
-        <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke-linecap="round" />
-      </svg>
-    </Button>
-  </div>
-
   <form
     id="create-insight-form"
     method="POST"
@@ -214,7 +160,7 @@
         flushSync(() => (showAdvanced = true));
       }
     }}
-    class="flex-1 space-y-4 overflow-y-auto px-6 py-5"
+    class="space-y-4"
   >
     <HiddenInput name="projectSlug" value={projectSlug} />
 
@@ -330,6 +276,7 @@
             threshold, {reflectWindowDays ?? 7}d / {reflectMinRuns ?? 50} runs)
           </span>
           <svg
+            aria-hidden="true"
             class={`h-4 w-4 shrink-0 transition-transform ${showAdvanced ? "rotate-90" : ""}`}
             viewBox="0 0 16 16"
             fill="none"
@@ -406,27 +353,26 @@
     </fieldset>
   </form>
 
-  <div
-    class="flex items-center justify-end gap-3 border-t border-border-subtle bg-surface px-6
-           py-4"
-  >
+  {#snippet footer()}
     <Button
       type="button"
       variant="secondary"
-      size="sm"
+      size="md"
+      class="min-h-11"
       disabled={submitting}
-      onclick={() => dialog.close()}
+      onclick={onclose}
     >
       Cancel
     </Button>
     <Button
       type="submit"
       variant="primary"
-      size="sm"
+      size="md"
+      class="min-h-11"
       form="create-insight-form"
       disabled={submitting || scopeOptions.length === 0}
     >
       {submitting ? "Creating..." : "Create insight"}
     </Button>
-  </div>
-</dialog>
+  {/snippet}
+</OverlaySurface>

@@ -17,6 +17,7 @@
     DataTable,
     HiddenInput,
     LiveRefreshControl,
+    OverlaySurface,
     PageHeader,
     SectionHeading,
     SegmentedToggle,
@@ -120,13 +121,14 @@
     | { kind: "edit-slot"; slot: SlotView; resetId: number };
 
   let newSlotButton = $state<HTMLButtonElement | undefined>(undefined);
-  let bookingDialog = $state<HTMLDialogElement | undefined>(undefined);
-  let detailDialog = $state<HTMLDialogElement | undefined>(undefined);
+  let bookingDialog = $state<HTMLElement | null>(null);
+  let detailDialog = $state<HTMLElement | null>(null);
   let detailPanel = $state<SlotDetailPanel | undefined>(undefined);
   let detailConfirmingCancel = $state(false);
+  let bookingSubmitting = $state(false);
+  let bookingCanSubmit = $state(false);
+  let bookingSubmitLabel = $state("Book slot");
   let lastTriggerElement: HTMLElement | null = null;
-  let bookingBackdropDown = false;
-  let detailBackdropDown = false;
   let nextBookingResetId = 0;
 
   function allocateBookingResetId(): number {
@@ -272,6 +274,21 @@
   });
   const showBookingDrawer = $derived(bookingDrawer !== null);
   const showDetailDrawer = $derived(bookingDrawer === null && selectedSlotDetail !== null);
+  const bookingDrawerTitle = $derived.by(() => {
+    if (bookingFormMode === null) {
+      return "Book a slot";
+    }
+    if (bookingFormMode.kind === "edit-schedule") {
+      return `Edit schedule: ${bookingFormMode.schedule.projectSlug}`;
+    }
+    if (bookingFormMode.kind === "edit-slot") {
+      return `Edit slot: ${bookingFormMode.slot.projectSlug}`;
+    }
+    return "Book a slot";
+  });
+  const showBookingSubmit = $derived(
+    bookingFormMode !== null && !(bookingFormMode.kind === "new" && data.projects.length === 0),
+  );
 
   function isInsideDrawer(element: HTMLElement | null): boolean {
     return Boolean(
@@ -315,46 +332,13 @@
     if (!showBookingDrawer && !showDetailDrawer) {
       lastTriggerElement = null;
       detailConfirmingCancel = false;
-      bookingBackdropDown = false;
-      detailBackdropDown = false;
     }
   });
 
   $effect(() => {
-    const dialog = bookingDialog;
-    if (!dialog) {
-      return;
+    if ((showBookingDrawer || showDetailDrawer) && lastTriggerElement === null) {
+      captureTrigger();
     }
-    if (!dialog.open && typeof dialog.showModal === "function") {
-      if (lastTriggerElement === null) {
-        captureTrigger();
-      }
-      dialog.showModal();
-      dialog.querySelector<HTMLElement>("#booking-form-heading")?.focus();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
-  });
-
-  $effect(() => {
-    const dialog = detailDialog;
-    if (!dialog) {
-      return;
-    }
-    if (!dialog.open && typeof dialog.showModal === "function") {
-      if (lastTriggerElement === null) {
-        captureTrigger();
-      }
-      dialog.showModal();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
   });
 
   $effect(() => {
@@ -691,13 +675,12 @@
     await restoreTriggerFocus(target);
   }
 
-  function handleDetailDialogCancel(event: Event) {
-    event.preventDefault();
+  function handleDetailDrawerEscape(): boolean {
     if (detailConfirmingCancel) {
       void detailPanel?.dismissCancelConfirmation();
-      return;
+      return true;
     }
-    void closeDetailDrawer();
+    return false;
   }
 
   async function handleBookingSuccess(info: BookingSuccessInfo) {
@@ -910,81 +893,135 @@
   </SurfaceCard>
 
   {#if showBookingDrawer && bookingDrawer !== null && bookingFormMode !== null}
-    <dialog
-      bind:this={bookingDialog}
-      aria-labelledby="booking-form-heading"
-      oncancel={(event) => {
-        event.preventDefault();
-        void closeBookingDrawer();
-      }}
-      onpointerdown={(event) => {
-        bookingBackdropDown = event.target === event.currentTarget;
-      }}
-      onclick={(event) => {
-        const shouldClose = bookingBackdropDown && event.target === event.currentTarget;
-        bookingBackdropDown = false;
-        if (shouldClose) {
-          void closeBookingDrawer();
-        }
-      }}
-      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
-             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
-             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
+    <OverlaySurface
+      open={true}
+      variant="drawer"
+      size="wide"
+      title={bookingDrawerTitle}
+      titleId="booking-form-heading"
+      closeLabel="Close booking drawer"
+      submitting={bookingSubmitting}
+      restoreFocus={false}
+      bodyClass="overflow-y-auto p-5 sm:p-6"
+      bind:panelElement={bookingDialog}
+      onClose={() => void closeBookingDrawer()}
     >
-      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        <SlotBookingForm
-          mode={bookingFormMode}
-          projects={data.projects}
-          workers={data.workers}
-          existingSlots={data.slots}
-          {browserTimeZone}
-          {now}
-          serverProblem={formProblem}
-          initialValues={formInitialValues}
-          resetKey={String(bookingDrawer.resetId)}
-          onClose={() => void closeBookingDrawer()}
-          onSuccess={(info) => void handleBookingSuccess(info)}
-        />
-      </div>
-    </dialog>
+      <SlotBookingForm
+        mode={bookingFormMode}
+        projects={data.projects}
+        workers={data.workers}
+        existingSlots={data.slots}
+        {browserTimeZone}
+        {now}
+        serverProblem={formProblem}
+        initialValues={formInitialValues}
+        resetKey={String(bookingDrawer.resetId)}
+        embedded={true}
+        formId="slot-booking-form"
+        bind:submitting={bookingSubmitting}
+        bind:canSubmitState={bookingCanSubmit}
+        bind:submitLabelState={bookingSubmitLabel}
+        onClose={() => void closeBookingDrawer()}
+        onSuccess={(info) => void handleBookingSuccess(info)}
+      />
+
+      {#snippet footer()}
+        <Button
+          type="button"
+          variant="secondary"
+          size="md"
+          class="min-h-11"
+          disabled={bookingSubmitting}
+          onclick={() => void closeBookingDrawer()}
+        >
+          Cancel
+        </Button>
+        {#if showBookingSubmit}
+          <Button
+            type="submit"
+            form="slot-booking-form"
+            variant="primary"
+            size="md"
+            class="min-h-11"
+            disabled={!bookingCanSubmit}
+          >
+            {bookingSubmitting ? "Saving…" : bookingSubmitLabel}
+          </Button>
+        {/if}
+      {/snippet}
+    </OverlaySurface>
   {/if}
 
   {#if showDetailDrawer && selectedSlotDetail}
-    <dialog
-      bind:this={detailDialog}
-      aria-labelledby="slot-detail-heading"
-      oncancel={handleDetailDialogCancel}
-      onpointerdown={(event) => {
-        detailBackdropDown = event.target === event.currentTarget;
-      }}
-      onclick={(event) => {
-        const shouldClose = detailBackdropDown && event.target === event.currentTarget;
-        detailBackdropDown = false;
-        if (shouldClose) {
-          void closeDetailDrawer();
-        }
-      }}
-      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
-             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
-             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
+    <OverlaySurface
+      open={true}
+      variant="drawer"
+      size="wide"
+      title={[
+        selectedSlotDetail.slot.projectSlug,
+        batchKindLabel(selectedSlotDetail.slot.kind),
+      ].join(" · ")}
+      titleId="slot-detail-heading"
+      closeLabel="Close slot details"
+      restoreFocus={false}
+      bodyClass="overflow-y-auto p-5 sm:p-6"
+      bind:panelElement={detailDialog}
+      onEscape={handleDetailDrawerEscape}
+      onClose={() => void closeDetailDrawer()}
     >
-      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        <SlotDetailPanel
-          bind:this={detailPanel}
-          bind:confirmingCancel={detailConfirmingCancel}
-          detail={selectedSlotDetail}
-          projects={data.projects}
-          workers={data.workers}
-          {browserTimeZone}
-          {now}
-          closeHref={buildScheduleUrl({ slot: null })}
-          onClose={() => void closeDetailDrawer()}
-          onEditSchedule={(schedule) => openEditSchedule(schedule)}
-          onEditSlot={(slot) => openEditSlot(slot)}
-          onActionCompleted={() => void invalidate("app:schedule")}
-        />
-      </div>
-    </dialog>
+      <SlotDetailPanel
+        bind:this={detailPanel}
+        bind:confirmingCancel={detailConfirmingCancel}
+        detail={selectedSlotDetail}
+        projects={data.projects}
+        workers={data.workers}
+        {browserTimeZone}
+        {now}
+        closeHref={buildScheduleUrl({ slot: null })}
+        embedded={true}
+        onClose={() => void closeDetailDrawer()}
+        onEditSchedule={(schedule) => openEditSchedule(schedule)}
+        onEditSlot={(slot) => openEditSlot(slot)}
+        onActionCompleted={() => void invalidate("app:schedule")}
+      />
+
+      {#snippet footer()}
+        <Button
+          type="button"
+          variant="secondary"
+          size="md"
+          class="min-h-11"
+          onclick={() => void closeDetailDrawer()}
+        >
+          Close
+        </Button>
+        {#if selectedSlotDetail.schedule}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => {
+              if (selectedSlotDetail.schedule) {
+                openEditSchedule(selectedSlotDetail.schedule);
+              }
+            }}
+          >
+            Edit schedule
+          </Button>
+        {:else if selectedSlotDetail.slot.status === "scheduled"}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => openEditSlot(selectedSlotDetail.slot)}
+          >
+            Edit slot
+          </Button>
+        {/if}
+      {/snippet}
+    </OverlaySurface>
   {/if}
 
   <section aria-labelledby="week-view-heading" class="space-y-4">
