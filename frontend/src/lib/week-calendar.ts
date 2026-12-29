@@ -5,6 +5,7 @@ import {
   formatMinuteOfDay,
   formatShardLabel,
   formatSlotTimeRange,
+  type BatchLaneCheckResult,
   type CiCalendarEntry,
   type LocalDateTimeParts,
   type SlotCalendarSegment,
@@ -167,13 +168,37 @@ export function groupHiddenSegments(segments: readonly SlotCalendarSegment[]): O
   });
 }
 
-export function segmentAriaLabel(segment: SlotCalendarSegment, timeZone: string): string {
+export interface SegmentAriaLabelOptions {
+  readonly exceedsBatchLane?: boolean;
+}
+
+export function isSegmentExceedingBatchLane(
+  segment: SlotCalendarSegment,
+  batchLaneChecks?: ReadonlyMap<string, BatchLaneCheckResult>,
+): boolean {
+  if (segment.slot.status !== "scheduled" || batchLaneChecks === undefined) {
+    return false;
+  }
+  const check = batchLaneChecks.get(segment.slot.publicId);
+  return check !== undefined && !check.ok;
+}
+
+export function segmentAriaLabel(
+  segment: SlotCalendarSegment,
+  timeZone: string,
+  options?: SegmentAriaLabelOptions,
+): string {
   const { slot } = segment;
   const range = formatSlotTimeRange(slot.startsAt, slot.endsAt, timeZone);
   const state = SLOT_STATE_VISUALS[segment.displayState].label;
   const shard = formatShardLabel(slot.shardIndex, slot.shardCount);
   const shardPart = shard ? `, ${shard}` : "";
+  const lanePart =
+    slot.status === "scheduled" && options?.exceedsBatchLane === true
+      ? ", exceeds worker batch lane"
+      : "";
   return (
-    `${slot.projectSlug} ${slot.kind}${shardPart}, ` + `${state}, ${range} on ${slot.capacityUnit}`
+    `${slot.projectSlug} ${slot.kind}${shardPart}, ` +
+    `${state}${lanePart}, ${range} on ${slot.capacityUnit}`
   );
 }

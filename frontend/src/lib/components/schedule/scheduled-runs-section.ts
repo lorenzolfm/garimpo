@@ -1,6 +1,15 @@
 import type { Snippet } from "svelte";
 import { assertInvariant } from "$lib/invariant";
-import type { ScheduleLastRunView, ScheduleView } from "$lib/schedule";
+import {
+  formatSlotTimeRange,
+  isDifferentTimeZone,
+  isValidIanaTimeZone,
+  localDateKey,
+  localDateTimeToUtcMs,
+  type RunStateName,
+  type ScheduleLastRunView,
+  type ScheduleView,
+} from "$lib/schedule";
 
 export type InternalPath = `/${string}`;
 
@@ -9,14 +18,25 @@ export const SCHEDULED_RUNS_MAX = 256;
 const WHITESPACE_OR_CONTROL_PATTERN = /[\s\u0000-\u001f\u007f]/;
 const UNSAFE_PATH_CHAR_PATTERN = /[\\\s\u0000-\u001f\u007f]/;
 const POSITIVE_INTEGER_ID_PATTERN = /^[1-9]\d*$/;
+const VALID_RUN_STATES: ReadonlySet<RunStateName> = new Set<RunStateName>([
+  "held",
+  "pending",
+  "waiting",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+]);
 
 assertInvariant(Number.isInteger(SCHEDULED_RUNS_MAX), "SCHEDULED_RUNS_MAX must be an integer");
 assertInvariant(SCHEDULED_RUNS_MAX > 0, "SCHEDULED_RUNS_MAX must be positive");
 
-export interface FailedScheduleRunView {
+export interface ScheduleLastRunSummary {
   readonly runId: string;
+  readonly state: RunStateName;
   readonly href: InternalPath;
   readonly failureReason: string | null;
+  readonly isProblem: boolean;
 }
 
 export interface ScheduledRunsSectionInput {
@@ -29,7 +49,7 @@ export interface ScheduledRunsSectionInput {
 
 export interface ScheduledRunCardView {
   readonly schedule: ScheduleView;
-  readonly failedLastRun: FailedScheduleRunView | null;
+  readonly lastRun: ScheduleLastRunSummary | null;
 }
 
 export interface ScheduledRunsSectionState {
@@ -39,9 +59,9 @@ export interface ScheduledRunsSectionState {
   readonly cards: readonly ScheduledRunCardView[];
 }
 
-export function resolveFailedScheduleLastRun(
+export function resolveScheduleLastRun(
   lastRun: ScheduleLastRunView | null | undefined,
-): FailedScheduleRunView | null {
+): ScheduleLastRunSummary | null {
   if (lastRun === null || lastRun === undefined) {
     return null;
   }
@@ -49,28 +69,62 @@ export function resolveFailedScheduleLastRun(
     typeof lastRun === "object",
     "ScheduledRunsSection schedule.lastRun must be an object or null",
   );
-  if (lastRun.state !== "failed") {
-    return null;
-  }
+  assertInvariant(
+    typeof lastRun.state === "string" && VALID_RUN_STATES.has(lastRun.state),
+    `ScheduledRunsSection lastRun.state is invalid: ${String(lastRun.state)}`,
+  );
   assertInvariant(
     typeof lastRun.runId === "string",
-    "ScheduledRunsSection failed lastRun.runId must be a string",
+    "ScheduledRunsSection lastRun.runId must be a string",
   );
   assertInvariant(
     POSITIVE_INTEGER_ID_PATTERN.test(lastRun.runId),
-    `ScheduledRunsSection failed lastRun.runId must be a positive integer, got ${lastRun.runId}`,
+    `ScheduledRunsSection lastRun.runId must be a positive integer, got ${lastRun.runId}`,
   );
   const rawReason = lastRun.failureReason;
   assertInvariant(
     rawReason === null || rawReason === undefined || typeof rawReason === "string",
-    "ScheduledRunsSection failed lastRun.failureReason must be a string or null",
+    "ScheduledRunsSection lastRun.failureReason must be a string or null",
   );
   const trimmedReason = rawReason?.trim() ?? "";
+  const failureReason = trimmedReason.length > 0 ? trimmedReason : null;
+  const isProblem =
+    lastRun.state === "failed" || (lastRun.state === "cancelled" && failureReason !== null);
   return {
     runId: lastRun.runId,
+    state: lastRun.state,
     href: `/runs/${lastRun.runId}`,
-    failureReason: trimmedReason.length > 0 ? trimmedReason : null,
+    failureReason,
+    isProblem,
   };
+}
+
+export function formatScheduleWindowInTimeZone(
+  schedule: Pick<ScheduleView, "timeZone" | "startMinuteOfDay" | "durationSeconds">,
+  targetTimeZone: string,
+  referenceDate: Date = new Date(),
+): string | null {
+  if (
+    !isValidIanaTimeZone(targetTimeZone) ||
+    !isValidIanaTimeZone(schedule.timeZone) ||
+    !isDifferentTimeZone(schedule.timeZone, targetTimeZone)
+  ) {
+    return null;
+  }
+  const todayInScheduleTz = localDateKey(referenceDate, schedule.timeZone);
+  const utcMs = localDateTimeToUtcMs(
+    todayInScheduleTz,
+    schedule.startMinuteOfDay,
+    schedule.timeZone,
+  );
+  if (utcMs === null) {
+    return null;
+  }
+  return formatSlotTimeRange(
+    new Date(utcMs).toISOString(),
+    new Date(utcMs + schedule.durationSeconds * 1000).toISOString(),
+    targetTimeZone,
+  );
 }
 
 export function resolveScheduledRunsSectionState(
@@ -154,7 +208,7 @@ export function resolveScheduledRunsSectionState(
     seenPublicIds.add(schedule.publicId);
     cards.push({
       schedule,
-      failedLastRun: resolveFailedScheduleLastRun(schedule.lastRun),
+      lastRun: resolveScheduleLastRun(schedule.lastRun),
     });
   }
 

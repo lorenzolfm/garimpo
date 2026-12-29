@@ -13,6 +13,8 @@ const RUN_PUBLIC_ID = "01950000-0000-7000-8000-000000000301";
 let vite;
 /** @type {typeof import("../src/lib/schedule")} */
 let scheduleLib;
+/** @type {typeof import("../src/lib/week-calendar")} */
+let weekCalendarLib;
 /** @type {typeof import("../src/lib/server/schedule")} */
 let serverScheduleLib;
 /** @type {typeof import("svelte/server").render} */
@@ -21,6 +23,8 @@ let render;
 let weekCalendarComponent;
 /** @type {import("svelte").Component<any>} */
 let slotDetailPanelComponent;
+/** @type {import("svelte").Component<any>} */
+let schedulePageComponent;
 
 /**
  * @param {Partial<import("../src/lib/schedule").SlotView>} overrides
@@ -101,6 +105,9 @@ before(async () => {
   scheduleLib = /** @type {typeof import("../src/lib/schedule")} */ (
     await vite.ssrLoadModule("/src/lib/schedule.ts")
   );
+  weekCalendarLib = /** @type {typeof import("../src/lib/week-calendar")} */ (
+    await vite.ssrLoadModule("/src/lib/week-calendar.ts")
+  );
   serverScheduleLib = /** @type {typeof import("../src/lib/server/schedule")} */ (
     await vite.ssrLoadModule("/src/lib/server/schedule.ts")
   );
@@ -111,6 +118,7 @@ before(async () => {
   slotDetailPanelComponent = (
     await vite.ssrLoadModule("/src/lib/components/schedule/SlotDetailPanel.svelte")
   ).default;
+  schedulePageComponent = (await vite.ssrLoadModule("/src/routes/schedule/+page.svelte")).default;
 });
 
 after(async () => {
@@ -403,5 +411,281 @@ describe("SlotDetailPanel failure reason banner", () => {
     });
 
     assert.doesNotMatch(rendered.body, /role="alert"/);
+  });
+});
+
+describe("batch-lane inadmissibility across calendar and Next up overview", () => {
+  const SLOT_INADMISSIBLE_ID = "01950000-0000-7000-8000-000000000211";
+  const SLOT_SHORT_INADMISSIBLE_ID = "01950000-0000-7000-8000-000000000212";
+  const SLOT_ADMISSIBLE_ID = "01950000-0000-7000-8000-000000000213";
+  const SLOT_RUNNING_ID = "01950000-0000-7000-8000-000000000214";
+
+  it("extends segmentAriaLabel only for inadmissible scheduled segments", () => {
+    const scheduledSlot = makeSlot({
+      publicId: SLOT_INADMISSIBLE_ID,
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      startsAt: "2026-12-22T01:00:00.000Z",
+      endsAt: "2026-12-22T03:00:00.000Z",
+    });
+    const completedSlot = makeSlot({
+      publicId: SLOT_DONE_ID,
+      status: "completed",
+      runState: "succeeded",
+      startsAt: "2026-12-22T01:00:00.000Z",
+      endsAt: "2026-12-22T03:00:00.000Z",
+    });
+    const scheduledSegment = {
+      slot: scheduledSlot,
+      dateKey: "2026-12-22",
+      startMinute: 60,
+      endMinute: 180,
+      continuesFromPreviousDay: false,
+      continuesToNextDay: false,
+      lane: 0,
+      laneCount: 1,
+      displayState: /** @type {"booked"} */ ("booked"),
+    };
+    const completedSegment = {
+      ...scheduledSegment,
+      slot: completedSlot,
+      displayState: /** @type {"done"} */ ("done"),
+    };
+
+    assert.equal(
+      weekCalendarLib.segmentAriaLabel(scheduledSegment, "UTC", { exceedsBatchLane: true }),
+      "garimpo mutation, shard 3/7, booked, exceeds worker batch lane, 01:00–03:00 on homelab-2",
+    );
+    assert.equal(
+      weekCalendarLib.segmentAriaLabel(scheduledSegment, "UTC", { exceedsBatchLane: false }),
+      "garimpo mutation, shard 3/7, booked, 01:00–03:00 on homelab-2",
+    );
+    assert.equal(
+      weekCalendarLib.segmentAriaLabel(scheduledSegment, "UTC"),
+      "garimpo mutation, shard 3/7, booked, 01:00–03:00 on homelab-2",
+    );
+    assert.equal(
+      weekCalendarLib.segmentAriaLabel(completedSegment, "UTC", { exceedsBatchLane: true }),
+      "garimpo mutation, shard 3/7, done, 01:00–03:00 on homelab-2",
+    );
+
+    const checks = new Map([
+      [
+        SLOT_INADMISSIBLE_ID,
+        /** @type {import("../src/lib/schedule").BatchLaneCheckResult} */ ({
+          ok: false,
+          exceedingTargetIds: new Set(["t-1"]),
+          message: "homelab-2 batch lane (1.0 CPU · 1024 MiB) cannot run 1 enabled target.",
+        }),
+      ],
+      [
+        SLOT_DONE_ID,
+        /** @type {import("../src/lib/schedule").BatchLaneCheckResult} */ ({
+          ok: false,
+          exceedingTargetIds: new Set(["t-1"]),
+          message: "homelab-2 batch lane (1.0 CPU · 1024 MiB) cannot run 1 enabled target.",
+        }),
+      ],
+    ]);
+    assert.equal(weekCalendarLib.isSegmentExceedingBatchLane(scheduledSegment, checks), true);
+    assert.equal(weekCalendarLib.isSegmentExceedingBatchLane(completedSegment, checks), false);
+    assert.equal(weekCalendarLib.isSegmentExceedingBatchLane(scheduledSegment, undefined), false);
+  });
+
+  it("renders Exceeds lane warnings on desktop, 30-min, and mobile WeekCalendar slots", () => {
+    const longInadmissible = makeSlot({
+      publicId: SLOT_INADMISSIBLE_ID,
+      projectSlug: "parser-suite",
+      kind: "mutation",
+      capacityUnit: "worker-mini",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      startsAt: "2026-12-22T03:00:00.000Z",
+      endsAt: "2026-12-22T05:00:00.000Z",
+      shardIndex: null,
+      shardCount: null,
+    });
+    const shortInadmissible = makeSlot({
+      publicId: SLOT_SHORT_INADMISSIBLE_ID,
+      projectSlug: "short-suite",
+      kind: "fuzz",
+      capacityUnit: "worker-mini",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      startsAt: "2026-12-23T04:00:00.000Z",
+      endsAt: "2026-12-23T04:30:00.000Z",
+      shardIndex: null,
+      shardCount: null,
+    });
+    const healthyBooked = makeSlot({
+      publicId: SLOT_ADMISSIBLE_ID,
+      projectSlug: "healthy-suite",
+      kind: "fuzz",
+      capacityUnit: "worker-large",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      startsAt: "2026-12-24T02:00:00.000Z",
+      endsAt: "2026-12-24T04:00:00.000Z",
+      shardIndex: null,
+      shardCount: null,
+    });
+    /** @type {Map<string, import("../src/lib/schedule").BatchLaneCheckResult>} */
+    const batchLaneChecks = new Map([
+      [
+        SLOT_INADMISSIBLE_ID,
+        {
+          ok: false,
+          exceedingTargetIds: new Set(["t-heavy"]),
+          message: "worker-mini batch lane (2.0 CPU · 4096 MiB) cannot run 1 enabled target.",
+        },
+      ],
+      [
+        SLOT_SHORT_INADMISSIBLE_ID,
+        {
+          ok: false,
+          exceedingTargetIds: new Set(["t-short"]),
+          message: "worker-mini batch lane (2.0 CPU · 4096 MiB) cannot run 1 enabled target.",
+        },
+      ],
+      [SLOT_ADMISSIBLE_ID, { ok: true }],
+    ]);
+
+    const { body } = render(weekCalendarComponent, {
+      props: {
+        slots: [longInadmissible, shortInadmissible, healthyBooked],
+        ciSchedules: [],
+        ciScheduleRuns: [],
+        weekStart: "2026-12-21",
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-22T01:00:00.000Z"),
+        selectedSlotId: null,
+        batchLaneChecks,
+        slotHref: (/** @type {string} */ id) => `/schedule?slot=${id}`,
+        onSelectOpenSlot: () => {},
+      },
+    });
+
+    assert.equal(
+      body.match(/aria-label="parser-suite mutation, booked, exceeds worker batch lane,/g)?.length,
+      2,
+    );
+    assert.equal(
+      body.match(/aria-label="short-suite fuzz, booked, exceeds worker batch lane,/g)?.length,
+      2,
+    );
+    assert.equal(body.match(/aria-label="healthy-suite fuzz, booked, 02:00–04:00/g)?.length, 2);
+    assert.equal(body.match(/>Exceeds lane</g)?.length, 4);
+    assert.match(body, /border-status-warning-border bg-status-warning-bg/);
+    assert.match(body, /border-status-error-border bg-status-error-bg/);
+  });
+
+  it("renders inline Exceeds lane badge and mismatch note on Next up card", () => {
+    const runningSlot = makeSlot({
+      publicId: SLOT_RUNNING_ID,
+      projectSlug: "garimpo-core",
+      kind: "fuzz",
+      capacityUnit: "worker-large",
+      status: "active",
+      runId: "9001",
+      runPublicId: RUN_PUBLIC_ID,
+      runState: "running",
+      startsAt: "2026-12-22T00:30:00.000Z",
+      endsAt: "2026-12-22T02:30:00.000Z",
+      shardIndex: null,
+      shardCount: null,
+    });
+    const upcomingInadmissible = makeSlot({
+      publicId: SLOT_INADMISSIBLE_ID,
+      projectSlug: "parser-suite",
+      kind: "mutation",
+      capacityUnit: "worker-mini",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      startsAt: "2026-12-22T03:30:00.000Z",
+      endsAt: "2026-12-22T05:30:00.000Z",
+      shardIndex: null,
+      shardCount: null,
+    });
+
+    const { body } = render(schedulePageComponent, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
+          loadedAt: "2026-12-22T01:00:00.000Z",
+          weekStart: "2026-12-21",
+          machineFilter: null,
+          projectFilter: null,
+          kindFilter: null,
+          selectedSlotId: null,
+          queryPrefill: { openBooking: false },
+          selectedSlotState: { kind: "none" },
+          projects: [
+            {
+              publicId: PROJECT_ID,
+              slug: "parser-suite",
+              enabled: true,
+              config: {
+                status: "synced",
+                targets: [
+                  {
+                    publicId: "01950000-0000-7000-8000-000000000801",
+                    name: "mut-heavy",
+                    kind: "mutation",
+                    cpuMillicores: 4000,
+                    memoryMib: 8192,
+                    defaultDurationSeconds: 7200,
+                    enabled: true,
+                  },
+                ],
+              },
+            },
+          ],
+          workers: [
+            {
+              name: "worker-mini",
+              status: "online",
+              arch: "x86_64",
+              fuzzCapable: true,
+              paused: false,
+              batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
+            },
+            {
+              name: "worker-large",
+              status: "online",
+              arch: "x86_64",
+              fuzzCapable: true,
+              paused: false,
+              batchLane: { maxCpuMillicores: 8000, maxMemoryMib: 16384 },
+            },
+          ],
+          schedules: [],
+          slots: [runningSlot, upcomingInadmissible],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /border-status-info-dot bg-status-info-bg/);
+    assert.match(body, /border-status-error-dot bg-status-error-bg/);
+    assert.match(
+      body,
+      /worker-mini batch lane \(2\.0 CPU · 4096 MiB\) cannot run 1 enabled target: mut-heavy/,
+    );
+    assert.match(body, />Exceeds lane</);
   });
 });
