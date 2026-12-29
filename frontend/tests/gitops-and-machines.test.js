@@ -3516,7 +3516,49 @@ describe("machines page", () => {
     assert.match(body, />fuzz</);
   });
 
-  it("scopes Role preset to Nix tabs, adds pause-btn id, and links publisher hint", () => {
+  it("scopes presets to Nix tabs, echoes pairing policy on SSR, and links hints", async (t) => {
+    const expiresSeconds = BigInt(Math.floor(Date.now() / 1000) + 3600);
+    t.mock.method(
+      control(),
+      "createPairingToken",
+      (
+        /** @type {Control.CreatePairingTokenRequest} */ _request,
+        /** @type {unknown} */ _metadata,
+        /** @type {unknown} */ _options,
+        /**
+         * @type {import("@grpc/grpc-js").requestCallback<
+         *   Control.CreatePairingTokenResponse
+         * >}
+         */
+        reply,
+      ) => {
+        reply(null, {
+          tokenId: 77n,
+          token: "grp_pair_scoped_preset",
+          expiresAt: { seconds: expiresSeconds, nanos: 0 },
+        });
+      },
+    );
+
+    const paired = await machinesActions.pair({
+      request: new Request("http://localhost/machines", {
+        method: "POST",
+        body: new URLSearchParams({
+          machineName: "desk-77",
+          labels: "nix",
+          ttl: "1h",
+          codeRule: "named-projects",
+          codeProjects: " garimpo , homelab ",
+        }),
+      }),
+    });
+    assert.equal(paired.ok, true);
+    assert.deepEqual(paired.pairing.codeRule, {
+      kind: "named-projects",
+      projects: ["garimpo", "homelab"],
+    });
+    assert.equal(paired.pairing.ttlSeconds, 3600);
+
     const { body } = render(machinesPage, {
       props: {
         data: {
@@ -3544,19 +3586,11 @@ describe("machines page", () => {
             },
           ],
         },
-        form: {
-          action: "pair",
-          ok: true,
-          pairing: {
-            tokenId: "77",
-            token: "grp_pair_scoped_preset",
-            expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
-            machineName: "desk-77",
-            labels: [],
-          },
-        },
+        form: paired,
       },
     });
+
+    assert.match(body, /Accepts: only garimpo, homelab/);
 
     const tablistIdx = body.indexOf('role="tablist"');
     const serverUrlIdx = body.indexOf('id="onboarding-server-url"');

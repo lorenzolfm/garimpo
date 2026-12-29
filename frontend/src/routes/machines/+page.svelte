@@ -38,6 +38,7 @@
     PUBLISHER_EXAMPLE_KEY_NAME,
     PUBLISHER_EXAMPLE_MACHINE_NAME,
     WORKER_NAME_SIZE_MAX,
+    WORKER_OWNER_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
     applyDeployLabel,
     buildPublisherDaemonConfig,
@@ -48,6 +49,7 @@
     buildPairingRecoveryDraft,
     buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
+    buildWorkerCliSnippet,
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
     formatBlockedCiSlots,
@@ -55,7 +57,6 @@
     formatCodeRule,
     formatExpiryCountdown,
     formatMib,
-    formatPairingPolicySummary,
     formatPublicKeyPreview,
     formatRelativeTime,
     formatWorkerBatchLane,
@@ -71,15 +72,20 @@
     isRefuseAllCodeRule,
     nextRevokeFocusTargetId,
     pairingWorkerMode,
+    parseCodeRuleKind,
+    parsePairingTtlOption,
+    parseWorkerOwner,
     parseWorkerServerUrl,
     summarizeCacheMachines,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
-    type NixSnippetOptions,
+    type CodeRuleKind,
+    type NixWorkstationBudgetMode,
+    type NixWorkstationOptions,
     type OnboardingPreset,
-    type PairingTokenPolicy,
     type PairingTokenView,
+    type PairingTtlOption,
     type PairingWorkerMode,
     type SchedulingMode,
     type WorkerSetupPlatform,
@@ -248,7 +254,6 @@
   let pairingToken = $state<PairingTokenView | null>(
     untrack(() => (form?.action === "pair" && form.ok ? form.pairing : null)),
   );
-  let pairingTokenPolicy = $state<PairingTokenPolicy | null>(null);
   let pairMachineName = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
   );
@@ -264,20 +269,28 @@
     }),
   );
   const pairingMode = $derived(pairingWorkerMode(pairLabels));
-  let pairCodeRule = $state<string>(
-    untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
+  let pairCodeRule = $state<CodeRuleKind>(
+    untrack(() =>
+      failure?.action === "pair"
+        ? (parseCodeRuleKind(failure.values.codeRule) ?? CODE_RULE_DEFAULT.kind)
+        : CODE_RULE_DEFAULT.kind,
+    ),
   );
   let pairCodeProjects = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.codeProjects : "")),
   );
-  let pairTtl = $state(
-    untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
+  let pairTtl = $state<PairingTtlOption>(
+    untrack(() =>
+      failure?.action === "pair"
+        ? (parsePairingTtlOption(failure.values.ttl) ?? PAIRING_TTL_DEFAULT)
+        : PAIRING_TTL_DEFAULT,
+    ),
   );
   let setupPlatform = $state<WorkerSetupPlatform>("cli");
   let onboardingPreset = $state<OnboardingPreset>("dedicated");
   let onboardingOwner = $state("");
-  let onboardingUseOwnerBudgets = $state(false);
-  let onboardingEnableBatch = $state(false);
+  let onboardingBudgetMode = $state<NixWorkstationBudgetMode>("none");
+  const parsedOnboardingOwner = $derived(parseWorkerOwner(onboardingOwner));
   let serverUrl = $state<string>(
     untrack(() => {
       const parsed =
@@ -376,7 +389,7 @@
   }
 
   function mintFreshToken(issued: PairingTokenView) {
-    const draft = buildPairingRecoveryDraft(issued, pairingTokenPolicy);
+    const draft = buildPairingRecoveryDraft(issued);
     pairMachineName = draft.machineName;
     pairLabels = draft.labels;
     pairCodeRule = draft.codeRule;
@@ -401,7 +414,6 @@
         break;
       case "dismiss":
         pairingToken = null;
-        pairingTokenPolicy = null;
         void focusElementById("machine-name");
         break;
       case "edit": {
@@ -453,19 +465,10 @@
         cancel();
         return;
       }
-      const submittedPairingPolicy: PairingTokenPolicy | null =
-        action === "pair"
-          ? {
-              codeRule: pairCodeRule,
-              codeProjects: pairCodeRule === "named-projects" ? pairCodeProjects : "",
-              ttl: pairTtl,
-            }
-          : null;
       pending = operation;
       failure = null;
       if (action === "pair") {
         pairingToken = null;
-        pairingTokenPolicy = null;
       }
       return async ({ result, update }) => {
         let nextFocusId: string | null = null;
@@ -473,9 +476,11 @@
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
-              pairingTokenPolicy = submittedPairingPolicy;
-              if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
-                setupPlatform = "cli";
+              if (hasDeployLabel(result.data.pairing.labels)) {
+                onboardingBudgetMode = "none";
+                if (setupPlatform === "darwin") {
+                  setupPlatform = "cli";
+                }
               }
               pairMachineName = "";
               pairLabels = nextPairLabels(result.data.pairing);
@@ -559,6 +564,12 @@
       Enter a valid <code class={inlineCodeClass}>http://</code> URL above to view {target}.
     </p>
   {/snippet}
+  {#snippet invalidOwnerNotice(target: string)}
+    <p class="rounded-control border border-border-default bg-canvas p-3 text-xs text-fg-secondary">
+      Enter a valid Unix user name for <code class={inlineCodeClass}>Owner</code> above (or leave it
+      blank) to view {target}.
+    </p>
+  {/snippet}
   {#snippet serverUrlHint(hintId: string)}
     {#if !parsedServerUrl.ok}
       <AlertBanner id={hintId} tone="warning">
@@ -578,61 +589,83 @@
       </p>
     {/if}
   {/snippet}
-  {#snippet nixPresetControls(platform: "nixos" | "darwin")}
-    <div class="flex flex-wrap items-end gap-3">
-      <div class="w-44 space-y-1.5">
-        <label
-          for={`onboarding-preset-${platform}`}
-          class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-        >
-          Role preset
-        </label>
-        <SelectInput
-          id={`onboarding-preset-${platform}`}
-          name={`onboardingPreset-${platform}`}
-          size="sm"
-          bind:value={onboardingPreset}
-        >
-          <option value="dedicated">dedicated</option>
-          <option value="workstation">workstation</option>
-        </SelectInput>
-      </div>
-      {#if onboardingPreset === "workstation"}
+  {#snippet nixPresetControls(platform: "nixos" | "darwin", isDeploy: boolean)}
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-end gap-3">
         <div class="w-44 space-y-1.5">
           <label
-            for={`onboarding-owner-${platform}`}
+            for={`onboarding-preset-${platform}`}
             class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
           >
-            Owner
+            Role preset
           </label>
-          <TextInput
-            id={`onboarding-owner-${platform}`}
-            name={`onboardingOwner-${platform}`}
-            type="text"
+          <SelectInput
+            id={`onboarding-preset-${platform}`}
+            name={`onboardingPreset-${platform}`}
             size="sm"
-            mono
-            bind:value={onboardingOwner}
-            placeholder={platform === "nixos" ? "your-linux-user" : "your-mac-user"}
-          />
+            bind:value={onboardingPreset}
+          >
+            <option value="dedicated">dedicated</option>
+            <option value="workstation">workstation</option>
+          </SelectInput>
         </div>
-        <CheckboxInput
-          id={`onboarding-budgets-${platform}`}
-          label="Include ownerBudgets (away and present)"
-          bind:checked={onboardingUseOwnerBudgets}
-          onchange={(event) => {
-            if (!event.currentTarget.checked) {
-              onboardingEnableBatch = false;
-            }
-          }}
-        />
-        {#if platform === "nixos"}
+        {#if onboardingPreset === "workstation"}
+          <div class="w-44 space-y-1.5">
+            <label
+              for={`onboarding-owner-${platform}`}
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Owner
+            </label>
+            <TextInput
+              id={`onboarding-owner-${platform}`}
+              name={`onboardingOwner-${platform}`}
+              type="text"
+              size="sm"
+              mono
+              maxlength={WORKER_OWNER_SIZE_MAX}
+              bind:value={onboardingOwner}
+              aria-invalid={!parsedOnboardingOwner.ok ? "true" : undefined}
+              aria-describedby={!parsedOnboardingOwner.ok
+                ? `onboarding-owner-hint-${platform}`
+                : undefined}
+              placeholder={platform === "nixos" ? "your-linux-user" : "your-mac-user"}
+            />
+          </div>
           <CheckboxInput
-            id="onboarding-batch-nixos"
-            label="Enable batch lane (batch.enable)"
-            disabled={!onboardingUseOwnerBudgets}
-            bind:checked={onboardingEnableBatch}
+            id={`onboarding-budgets-${platform}`}
+            label="Include ownerBudgets (away and present)"
+            disabled={isDeploy}
+            checked={!isDeploy && onboardingBudgetMode !== "none"}
+            onchange={(event) => {
+              onboardingBudgetMode = event.currentTarget.checked ? "budgets" : "none";
+            }}
           />
+          {#if platform === "nixos"}
+            <CheckboxInput
+              id="onboarding-batch-nixos"
+              label="Enable batch lane (batch.enable)"
+              disabled={isDeploy || onboardingBudgetMode === "none"}
+              checked={!isDeploy && onboardingBudgetMode === "budgets-and-batch"}
+              onchange={(event) => {
+                onboardingBudgetMode = event.currentTarget.checked
+                  ? "budgets-and-batch"
+                  : "budgets";
+              }}
+            />
+          {/if}
         {/if}
+      </div>
+      {#if onboardingPreset === "workstation" && !parsedOnboardingOwner.ok}
+        <AlertBanner id={`onboarding-owner-hint-${platform}`} tone="warning">
+          {parsedOnboardingOwner.problem}
+        </AlertBanner>
+      {/if}
+      {#if onboardingPreset === "workstation" && isDeploy}
+        <p class="text-xs text-fg-secondary">
+          Deploy workers cannot use <code class={inlineCodeClass}>ownerBudgets</code> or
+          <code class={inlineCodeClass}>batch.enable</code>.
+        </p>
       {/if}
     </div>
   {/snippet}
@@ -832,27 +865,31 @@
               )
             : WORKER_SETUP_PLATFORMS}
           {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
-          {@const issuedAcceptsSummary = pairingTokenPolicy
-            ? formatPairingPolicySummary(pairingTokenPolicy)
-            : null}
-          {@const nixSnippetOptions: NixSnippetOptions | undefined =
-            onboardingPreset === "workstation"
+          {@const issuedAcceptsSummary = issued.codeRule ? formatCodeRule(issued.codeRule) : null}
+          {@const effectiveBudgetMode: NixWorkstationBudgetMode = issuedHasDeploy
+            ? "none"
+            : onboardingBudgetMode}
+          {@const nixWorkstationOptions: NixWorkstationOptions | undefined =
+            onboardingPreset === "workstation" && parsedOnboardingOwner.ok
               ? {
-                  owner: onboardingOwner,
-                  useOwnerBudgets: onboardingUseOwnerBudgets,
-                  enableBatch: onboardingUseOwnerBudgets && onboardingEnableBatch,
+                  owner: parsedOnboardingOwner.value,
+                  budgetMode: effectiveBudgetMode,
                 }
               : undefined}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
-          {@const setupSnippets = parsedServerUrl.ok
-            ? buildWorkerSetupSnippets(
-                issued.machineName,
-                parsedServerUrl.value,
-                onboardingPreset,
-                issued.labels,
-                nixSnippetOptions,
-              )
+          {@const cliSnippet = parsedServerUrl.ok
+            ? buildWorkerCliSnippet(issued.machineName, parsedServerUrl.value, issued.labels)
             : null}
+          {@const setupSnippets =
+            parsedServerUrl.ok && (onboardingPreset !== "workstation" || parsedOnboardingOwner.ok)
+              ? buildWorkerSetupSnippets(
+                  issued.machineName,
+                  parsedServerUrl.value,
+                  onboardingPreset,
+                  issued.labels,
+                  nixWorkstationOptions,
+                )
+              : null}
           <div
             role="group"
             aria-label="Issued pairing token"
@@ -996,9 +1033,9 @@
                     <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
                       Linux CLI command
                     </span>
-                    {#if setupSnippets}
+                    {#if cliSnippet}
                       <CopyButton
-                        value={setupSnippets.cli}
+                        value={cliSnippet}
                         label="Copy command"
                         statusMessage="CLI command copied"
                         errorMessage="Could not copy CLI command"
@@ -1008,11 +1045,10 @@
                       />
                     {/if}
                   </div>
-                  {#if setupSnippets}
+                  {#if cliSnippet}
                     <pre
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
-                             p-3 font-mono text-xs text-fg-primary"><code>{setupSnippets.cli}</code
-                      ></pre>
+                             p-3 font-mono text-xs text-fg-primary"><code>{cliSnippet}</code></pre>
                   {:else}
                     {@render invalidUrlNotice("the CLI command")}
                   {/if}
@@ -1027,7 +1063,7 @@
                 hidden={setupPlatform !== "nixos"}
                 class="space-y-3"
               >
-                {@render nixPresetControls("nixos")}
+                {@render nixPresetControls("nixos", issuedHasDeploy)}
 
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
@@ -1081,8 +1117,10 @@
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.nixos}</code
                       ></pre>
-                  {:else}
+                  {:else if !parsedServerUrl.ok}
                     {@render invalidUrlNotice("the NixOS configuration")}
+                  {:else}
+                    {@render invalidOwnerNotice("the NixOS configuration")}
                   {/if}
                 </div>
 
@@ -1119,7 +1157,7 @@
                     <code class={inlineCodeClass}>--label deploy</code> worker.
                   </AlertBanner>
                 {/if}
-                {@render nixPresetControls("darwin")}
+                {@render nixPresetControls("darwin", issuedHasDeploy)}
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.darwinModules.garimpo-worker</code
@@ -1154,8 +1192,10 @@
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.darwin}</code
                       ></pre>
-                  {:else}
+                  {:else if !parsedServerUrl.ok}
                     {@render invalidUrlNotice("the nix-darwin configuration")}
+                  {:else}
+                    {@render invalidOwnerNotice("the nix-darwin configuration")}
                   {/if}
                 </div>
 

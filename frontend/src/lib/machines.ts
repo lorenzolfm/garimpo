@@ -115,12 +115,15 @@ export type PairingTokenView = {
   expiresAt: string;
   machineName: string;
   labels: string[];
+  codeRule?: CodeRuleView;
+  ttlSeconds?: number;
 };
 
 export const DEPLOY_WORKER_LABEL = "deploy";
 export type PairingWorkerMode = "standard" | "deploy";
 
 export const WORKER_NAME_SIZE_MAX = 64;
+export const WORKER_OWNER_SIZE_MAX = 64;
 export const LABEL_SIZE_MAX = 64;
 export const LABELS_COUNT_MAX = 32;
 export const LABELS_INPUT_MAX = LABELS_COUNT_MAX * (LABEL_SIZE_MAX + 2);
@@ -139,29 +142,31 @@ export const WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX = 16_777_216;
 export const WORKER_BUDGET_RESERVATION_AFTER_SKIPS = 4;
 export const PAIRING_TTL_SECONDS_MIN = 1;
 export const PAIRING_TTL_SECONDS_MAX = 24 * 60 * 60;
-export const PAIRING_TTL_DEFAULT = "15m";
+export const PAIRING_TTL_OPTIONS = ["15m", "1h", "24h"] as const;
+export type PairingTtlOption = (typeof PAIRING_TTL_OPTIONS)[number];
+export const PAIRING_TTL_DEFAULT: PairingTtlOption = "15m";
 export const DEFAULT_WORKER_GRPC_PORT = 50051;
 
 export type OnboardingPreset = "dedicated" | "workstation";
+export type WorkerOwner = string & { readonly __brand: "WorkerOwner" };
+export type NixWorkstationBudgetMode = "none" | "budgets" | "budgets-and-batch";
 
-export type NixSnippetOptions = {
-  owner?: string;
-  useOwnerBudgets?: boolean;
-  enableBatch?: boolean;
+export type NixWorkstationOptions = {
+  owner?: WorkerOwner | null;
+  budgetMode?: NixWorkstationBudgetMode;
 };
 
-export type PairingTokenPolicy = {
-  codeRule: string;
-  codeProjects: string;
-  ttl: string;
+export type DarwinWorkstationOptions = {
+  owner?: WorkerOwner | null;
+  useOwnerBudgets?: boolean;
 };
 
 export type PairingDraft = {
   machineName: string;
   labels: string;
-  codeRule: string;
+  codeRule: CodeRuleKind;
   codeProjects: string;
-  ttl: string;
+  ttl: PairingTtlOption;
 };
 
 export type FleetSummary = {
@@ -197,8 +202,18 @@ export const CODE_PROJECTS_INPUT_MAX = CODE_PROJECTS_COUNT_MAX * (WORKER_NAME_SI
 export const CODE_RULE_DEFAULT: CodeRuleView = { kind: "named-projects", projects: [] };
 
 const WORKER_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const WORKER_OWNER_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 const LABEL_PATTERN = /^[a-z0-9]+([._-][a-z0-9]+)*$/;
 const TTL_TEXT_BYTES_MAX = 32;
+const PAIRING_TTL_OPTION_SECONDS: Readonly<Record<PairingTtlOption, number>> = {
+  "15m": 15 * 60,
+  "1h": 60 * 60,
+  "24h": 24 * 60 * 60,
+};
+const WORKSTATION_OWNER_BUDGETS_DEFAULT = {
+  away: { cores: 8, memoryMiB: 16384, maxJobs: 4 },
+  present: { cores: 2, memoryMiB: 4096, maxJobs: 1 },
+} as const;
 
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; problem: string };
 
@@ -250,12 +265,61 @@ export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<st
   return { ok: true, value: items };
 }
 
+export function parseWorkerOwner(raw: string): ParseResult<WorkerOwner | null> {
+  if (typeof raw !== "string") {
+    return { ok: false, problem: "Owner must be a string." };
+  }
+  const owner = raw.trim();
+  if (owner.length === 0) {
+    return { ok: true, value: null };
+  }
+  if (owner.length > WORKER_OWNER_SIZE_MAX || !WORKER_OWNER_PATTERN.test(owner)) {
+    return {
+      ok: false,
+      problem:
+        "Owner must be a valid Unix user name starting with a letter or '_' " +
+        `(letters, digits, '.', '_', '-', at most ${WORKER_OWNER_SIZE_MAX} chars).`,
+    };
+  }
+  assertInvariant(
+    !/["\\$\r\n]/.test(owner),
+    "validated worker owner must not contain Nix string metacharacters",
+  );
+  return { ok: true, value: owner as WorkerOwner };
+}
+
+export function parseCodeRuleKind(raw: string): CodeRuleKind | null {
+  return CODE_RULE_KINDS.find((known) => known === raw) ?? null;
+}
+
+export function parsePairingTtlOption(raw: string): PairingTtlOption | null {
+  return PAIRING_TTL_OPTIONS.find((known) => known === raw) ?? null;
+}
+
+export function pairingTtlOptionFromSeconds(ttlSeconds: number | undefined): PairingTtlOption {
+  if (ttlSeconds === undefined) {
+    return PAIRING_TTL_DEFAULT;
+  }
+  assertInvariant(
+    Number.isSafeInteger(ttlSeconds) &&
+      ttlSeconds >= PAIRING_TTL_SECONDS_MIN &&
+      ttlSeconds <= PAIRING_TTL_SECONDS_MAX,
+    `pairing ttlSeconds out of range: ${String(ttlSeconds)}`,
+  );
+  for (const option of PAIRING_TTL_OPTIONS) {
+    if (PAIRING_TTL_OPTION_SECONDS[option] === ttlSeconds) {
+      return option;
+    }
+  }
+  return PAIRING_TTL_DEFAULT;
+}
+
 export function parseCodeRule(
   rawKind: string,
   rawProjects: FormDataEntryValue | null,
 ): ParseResult<CodeRuleView> {
-  const kind = CODE_RULE_KINDS.find((known) => known === rawKind);
-  if (kind === undefined) {
+  const kind = parseCodeRuleKind(rawKind);
+  if (kind === null) {
     return { ok: false, problem: "Choose whose code the machine accepts." };
   }
   if (rawProjects === null && kind !== "named-projects") {
@@ -309,25 +373,23 @@ export function isRefuseAllCodeRule(rule: CodeRuleView | undefined): boolean {
   return rule?.kind === "named-projects" && rule.projects.length === 0;
 }
 
-export function formatPairingPolicySummary(
-  policy: Pick<PairingTokenPolicy, "codeRule" | "codeProjects">,
-): string | null {
-  const projects = policy.codeRule === "named-projects" ? policy.codeProjects : "";
-  const parsed = parseCodeRule(policy.codeRule, projects);
-  return parsed.ok ? formatCodeRule(parsed.value) : null;
-}
-
 export function buildPairingRecoveryDraft(
-  issued: Pick<PairingTokenView, "machineName" | "labels">,
-  policy: PairingTokenPolicy | null,
+  issued: Pick<PairingTokenView, "machineName" | "labels" | "codeRule" | "ttlSeconds">,
 ): PairingDraft {
-  const codeRule = policy?.codeRule ?? CODE_RULE_DEFAULT.kind;
+  const name = assertValidMachineName(issued.machineName);
+  const labels = assertValidLabels(issued.labels);
+  const rule = issued.codeRule ?? CODE_RULE_DEFAULT;
+  const kind = parseCodeRuleKind(rule.kind);
+  assertInvariant(kind !== null, `unknown code rule kind: ${String(rule.kind)}`);
+  if (kind !== "named-projects") {
+    assertInvariant(rule.projects.length === 0, `code rule ${kind} must not carry project slugs`);
+  }
   return {
-    machineName: issued.machineName,
-    labels: issued.labels.join(", "),
-    codeRule,
-    codeProjects: codeRule === "named-projects" ? (policy?.codeProjects ?? "") : "",
-    ttl: policy?.ttl ?? PAIRING_TTL_DEFAULT,
+    machineName: name,
+    labels: labels.join(", "),
+    codeRule: kind,
+    codeProjects: kind === "named-projects" ? rule.projects.join(", ") : "",
+    ttl: pairingTtlOptionFromSeconds(issued.ttlSeconds),
   };
 }
 
@@ -841,6 +903,33 @@ assertInvariant(
   parseWorkerServerUrl(DEFAULT_WORKER_SERVER_URL).ok,
   "DEFAULT_WORKER_SERVER_URL must satisfy parseWorkerServerUrl",
 );
+for (const option of PAIRING_TTL_OPTIONS) {
+  const parsed = parsePairingTtlSeconds(option);
+  assertInvariant(
+    parsed.ok && parsed.value === PAIRING_TTL_OPTION_SECONDS[option],
+    `PAIRING_TTL_OPTION_SECONDS mismatch for ${option}`,
+  );
+}
+assertInvariant(
+  WORKSTATION_OWNER_BUDGETS_DEFAULT.away.cores > 0 &&
+    WORKSTATION_OWNER_BUDGETS_DEFAULT.away.memoryMiB > 0 &&
+    WORKSTATION_OWNER_BUDGETS_DEFAULT.away.maxJobs > 0,
+  "default away ownerBudget must be positive",
+);
+assertInvariant(
+  WORKSTATION_OWNER_BUDGETS_DEFAULT.present.cores > 0 &&
+    WORKSTATION_OWNER_BUDGETS_DEFAULT.present.memoryMiB > 0 &&
+    WORKSTATION_OWNER_BUDGETS_DEFAULT.present.maxJobs > 0,
+  "default present ownerBudget must be positive",
+);
+assertInvariant(
+  WORKSTATION_OWNER_BUDGETS_DEFAULT.present.cores <= WORKSTATION_OWNER_BUDGETS_DEFAULT.away.cores &&
+    WORKSTATION_OWNER_BUDGETS_DEFAULT.present.memoryMiB <=
+      WORKSTATION_OWNER_BUDGETS_DEFAULT.away.memoryMiB &&
+    WORKSTATION_OWNER_BUDGETS_DEFAULT.present.maxJobs <=
+      WORKSTATION_OWNER_BUDGETS_DEFAULT.away.maxJobs,
+  "default present ownerBudget must fit within away ownerBudget",
+);
 
 function isValidWorkerHost(hostname: string): boolean {
   if (hostname.length === 0) {
@@ -1046,46 +1135,62 @@ function formatNixLabelsLine(labels: readonly string[]): string | null {
   return `  labels = [ ${labels.map((label) => `"${label}"`).join(" ")} ];`;
 }
 
-function escapeNixString(value: string): string {
-  return value
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/\$\{/g, "\\${")
-    .replace(/\r|\n/g, "");
+function assertValidWorkerOwner(owner: string): WorkerOwner {
+  const parsed = parseWorkerOwner(owner);
+  assertInvariant(
+    parsed.ok && parsed.value === owner,
+    `owner must be a canonical Unix user name: ${JSON.stringify(owner)}`,
+  );
+  return parsed.value;
 }
 
 function formatNixWorkstationLines(
-  preset: OnboardingPreset,
-  options: NixSnippetOptions | undefined,
+  options: NixWorkstationOptions | undefined,
+  labels: readonly string[],
   allowBatch: boolean,
 ): string[] {
-  if (preset !== "workstation" || options === undefined) {
+  if (options === undefined) {
     return [];
   }
   const lines: string[] = [];
-  const owner = options.owner?.trim() ?? "";
-  if (owner.length > 0) {
-    lines.push(`  owner = "${escapeNixString(owner)}";`);
+  if (options.owner !== undefined && options.owner !== null) {
+    const owner = assertValidWorkerOwner(options.owner);
+    lines.push(`  owner = "${owner}";`);
   }
-  const includeBudgets = Boolean(options.useOwnerBudgets);
-  if (includeBudgets) {
-    lines.push(
-      "  ownerBudgets = {",
-      "    away = {",
-      "      cores = 8;",
-      "      memoryMiB = 16384;",
-      "      maxJobs = 4;",
-      "    };",
-      "    present = {",
-      "      cores = 2;",
-      "      memoryMiB = 4096;",
-      "      maxJobs = 1;",
-      "    };",
-      "  };",
+  const budgetMode: NixWorkstationBudgetMode = options.budgetMode ?? "none";
+  if (budgetMode !== "none") {
+    assertInvariant(
+      !hasDeployLabel(labels),
+      "deploy workers cannot use ownerBudgets or batch.enable",
     );
   }
-  if (allowBatch && includeBudgets && options.enableBatch) {
-    lines.push("  batch.enable = true;");
+  const { away, present } = WORKSTATION_OWNER_BUDGETS_DEFAULT;
+  switch (budgetMode) {
+    case "none":
+      break;
+    case "budgets":
+    case "budgets-and-batch":
+      lines.push(
+        "  ownerBudgets = {",
+        "    away = {",
+        `      cores = ${away.cores};`,
+        `      memoryMiB = ${away.memoryMiB};`,
+        `      maxJobs = ${away.maxJobs};`,
+        "    };",
+        "    present = {",
+        `      cores = ${present.cores};`,
+        `      memoryMiB = ${present.memoryMiB};`,
+        `      maxJobs = ${present.maxJobs};`,
+        "    };",
+        "  };",
+      );
+      if (budgetMode === "budgets-and-batch") {
+        assertInvariant(allowBatch, "batch.enable is supported only on NixOS workers");
+        lines.push("  batch.enable = true;");
+      }
+      break;
+    default:
+      assertNever(budgetMode, "NixWorkstationBudgetMode");
   }
   return lines;
 }
@@ -1095,14 +1200,17 @@ export function buildWorkerNixosSnippet(
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
   labels: readonly string[] = [],
-  options?: NixSnippetOptions,
+  options?: NixWorkstationOptions,
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
   const validLabels = assertValidLabels(labels);
+  if (validPreset !== "workstation") {
+    assertInvariant(options === undefined, 'workstation options require preset "workstation"');
+  }
   const labelsLine = formatNixLabelsLine(validLabels);
-  const workstationLines = formatNixWorkstationLines(validPreset, options, true);
+  const workstationLines = formatNixWorkstationLines(options, validLabels, true);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
@@ -1122,14 +1230,24 @@ export function buildWorkerDarwinSnippet(
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
   labels: readonly string[] = [],
-  options?: NixSnippetOptions,
+  options?: DarwinWorkstationOptions,
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
   const validLabels = assertValidLabels(labels);
+  if (validPreset !== "workstation") {
+    assertInvariant(options === undefined, 'workstation options require preset "workstation"');
+  }
   const labelsLine = formatNixLabelsLine(validLabels);
-  const workstationLines = formatNixWorkstationLines(validPreset, options, false);
+  const nixOptions: NixWorkstationOptions | undefined =
+    options === undefined
+      ? undefined
+      : {
+          owner: options.owner,
+          budgetMode: options.useOwnerBudgets ? "budgets" : "none",
+        };
+  const workstationLines = formatNixWorkstationLines(nixOptions, validLabels, false);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
@@ -1154,16 +1272,26 @@ export function buildWorkerSetupSnippets(
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
   labels: readonly string[] = [],
-  options?: NixSnippetOptions,
+  options?: NixWorkstationOptions,
 ): Record<WorkerSetupPlatform, string> {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
   const validLabels = assertValidLabels(labels);
+  if (validPreset !== "workstation") {
+    assertInvariant(options === undefined, 'workstation options require preset "workstation"');
+  }
+  const darwinOptions: DarwinWorkstationOptions | undefined =
+    options === undefined
+      ? undefined
+      : {
+          owner: options.owner,
+          useOwnerBudgets: options.budgetMode !== undefined && options.budgetMode !== "none",
+        };
   return {
     cli: buildWorkerCliSnippet(name, url, validLabels),
     nixos: buildWorkerNixosSnippet(name, url, validPreset, validLabels, options),
-    darwin: buildWorkerDarwinSnippet(name, url, validPreset, validLabels, options),
+    darwin: buildWorkerDarwinSnippet(name, url, validPreset, validLabels, darwinOptions),
   };
 }
 
