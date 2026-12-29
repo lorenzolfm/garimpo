@@ -1,16 +1,17 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import SlotBookingForm, {
-    type BookingFormMode,
-    type BookingFormValues,
-    type BookingSuccessInfo,
+  import type {
+    BookingFormMode,
+    BookingFormValues,
+    BookingSuccessInfo,
   } from "$lib/components/schedule/SlotBookingForm.svelte";
-  import SlotDetailPanel from "$lib/components/schedule/SlotDetailPanel.svelte";
   import WeekCalendar from "$lib/components/schedule/WeekCalendar.svelte";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
+  import { ssrScheduleDrawers } from "$lib/schedule-ssr-drawers";
   import {
     AlertBanner,
     Button,
@@ -120,10 +121,14 @@
     | { kind: "edit-schedule"; schedule: ScheduleView; resetId: number }
     | { kind: "edit-slot"; slot: SlotView; resetId: number };
 
+  type SlotDetailPanelHandle = {
+    dismissCancelConfirmation?: () => void | Promise<void>;
+  };
+
   let newSlotButton = $state<HTMLButtonElement | undefined>(undefined);
   let bookingDialog = $state<HTMLDialogElement | undefined>(undefined);
   let detailDialog = $state<HTMLDialogElement | undefined>(undefined);
-  let detailPanel = $state<SlotDetailPanel | undefined>(undefined);
+  let detailPanel = $state<SlotDetailPanelHandle | undefined>(undefined);
   let detailConfirmingCancel = $state(false);
   let lastTriggerElement: HTMLElement | null = null;
   let bookingBackdropDown = false;
@@ -274,6 +279,84 @@
   const showBookingDrawer = $derived(bookingDrawer !== null);
   const showDetailDrawer = $derived(bookingDrawer === null && selectedSlotDetail !== null);
 
+  function createReactiveLazyComponent<T>(
+    label: string,
+    load: () => Promise<{ readonly default: T }>,
+    initial: T | null = null,
+  ) {
+    let state = $state.raw<LazyComponentState<T>>(
+      initial !== null ? { kind: "loaded", component: initial } : { kind: "idle" },
+    );
+    const controller = createLazyComponentController<T>({
+      label,
+      load,
+      initial,
+      onStateChange: (next) => {
+        state = next;
+      },
+    });
+
+    return {
+      get state() {
+        return state;
+      },
+      ensure: controller.ensure,
+      retry: controller.retry,
+      resetFailed: controller.resetFailed,
+      seed: controller.seed,
+      dispose: controller.dispose,
+    };
+  }
+
+  const initialDrawers = untrack(() => data.preloadedDrawers ?? ssrScheduleDrawers);
+  const initialBookingForm = untrack(
+    () =>
+      initialDrawers.bookingForm ??
+      (import.meta.env.SSR && form !== null && !("ok" in form)
+        ? ssrScheduleDrawers.bookingForm
+        : null),
+  );
+  const bookingFormLoader = createReactiveLazyComponent(
+    "booking form",
+    () => import("$lib/components/schedule/SlotBookingForm.svelte"),
+    initialBookingForm,
+  );
+  const detailPanelLoader = createReactiveLazyComponent(
+    "slot detail panel",
+    () => import("$lib/components/schedule/SlotDetailPanel.svelte"),
+    initialDrawers.detailPanel,
+  );
+
+  onDestroy(() => {
+    bookingFormLoader.dispose();
+    detailPanelLoader.dispose();
+  });
+
+  $effect(() => {
+    const preloaded = data.preloadedDrawers;
+    if (preloaded === undefined) {
+      return;
+    }
+    bookingFormLoader.seed(preloaded.bookingForm);
+    detailPanelLoader.seed(preloaded.detailPanel);
+  });
+
+  $effect(() => {
+    if (showBookingDrawer) {
+      bookingFormLoader.ensure();
+    } else {
+      bookingFormLoader.resetFailed();
+    }
+  });
+
+  $effect(() => {
+    if (showDetailDrawer) {
+      detailPanelLoader.ensure();
+    } else {
+      detailPanelLoader.resetFailed();
+    }
+  });
+
   function isInsideDrawer(element: HTMLElement | null): boolean {
     return Boolean(
       element && (bookingDialog?.contains(element) || detailDialog?.contains(element)),
@@ -331,13 +414,24 @@
         captureTrigger();
       }
       dialog.showModal();
-      dialog.querySelector<HTMLElement>("#booking-form-heading")?.focus();
     }
     return () => {
       if (dialog.open) {
         dialog.close();
       }
     };
+  });
+
+  $effect(() => {
+    const dialog = bookingDialog;
+    const resetId = bookingDrawer?.resetId ?? null;
+    const loaderKind = bookingFormLoader.state.kind;
+    if (!dialog || resetId === null) {
+      return;
+    }
+    if (loaderKind === "loaded" || loaderKind === "loading" || loaderKind === "failed") {
+      dialog.querySelector<HTMLElement>("#booking-form-heading")?.focus();
+    }
   });
 
   $effect(() => {
@@ -361,10 +455,13 @@
   $effect(() => {
     const dialog = detailDialog;
     const currentSlotId = selectedSlotDetail?.slot.publicId ?? null;
+    const loaderKind = detailPanelLoader.state.kind;
     if (!dialog || currentSlotId === null) {
       return;
     }
-    dialog.querySelector<HTMLElement>("#slot-detail-heading")?.focus();
+    if (loaderKind === "loaded" || loaderKind === "loading" || loaderKind === "failed") {
+      dialog.querySelector<HTMLElement>("#slot-detail-heading")?.focus();
+    }
   });
 
   const hasActiveSlot = $derived(
@@ -665,6 +762,7 @@
     const target = takeLastTrigger();
     const hadQueryPrefill = data.queryPrefill.openBooking;
     bookingDrawer = null;
+    bookingFormLoader.resetFailed();
     if (hadQueryPrefill) {
       await goto(buildScheduleUrl({}), {
         replaceState: true,
@@ -677,6 +775,7 @@
   async function closeDetailDrawer() {
     const target = takeLastTrigger();
     detailConfirmingCancel = false;
+    detailPanelLoader.resetFailed();
     await goto(buildScheduleUrl({ slot: null }), {
       reset: false,
     });
@@ -686,7 +785,7 @@
   function handleDetailDialogCancel(event: Event) {
     event.preventDefault();
     if (detailConfirmingCancel) {
-      void detailPanel?.dismissCancelConfirmation();
+      void detailPanel?.dismissCancelConfirmation?.();
       return;
     }
     void closeDetailDrawer();
@@ -926,6 +1025,46 @@
     {/if}
   </SurfaceCard>
 
+  {#snippet lazyDrawerFallback(options: {
+    headingId: string;
+    label: string;
+    failed: boolean;
+    onRetry: () => void;
+    onClose: () => void;
+  })}
+    <SurfaceCard as="section" ariaLabelledby={options.headingId} class="space-y-4">
+      <div class="flex items-start justify-between gap-3">
+        <h2 id={options.headingId} tabindex="-1" class="text-base font-semibold text-fg-primary">
+          {options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
+        </h2>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          aria-label={`Close ${options.label}`}
+          onclick={options.onClose}
+        >
+          <span aria-hidden="true" class="text-base leading-none">×</span>
+        </Button>
+      </div>
+      {#if options.failed}
+        <AlertBanner tone="error">
+          <p>The {options.label} failed to load. Check your connection and try again.</p>
+        </AlertBanner>
+        <div class="flex items-center justify-end gap-2">
+          <Button type="button" size="sm" variant="secondary" onclick={options.onClose}>
+            Close
+          </Button>
+          <Button type="button" size="sm" variant="primary" onclick={options.onRetry}>Retry</Button>
+        </div>
+      {:else}
+        <p role="status" class="text-sm text-fg-secondary">
+          Loading {options.label}…
+        </p>
+      {/if}
+    </SurfaceCard>
+  {/snippet}
+
   {#if showBookingDrawer && bookingDrawer !== null && bookingFormMode !== null}
     <dialog
       bind:this={bookingDialog}
@@ -949,19 +1088,30 @@
              shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
     >
       <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        <SlotBookingForm
-          mode={bookingFormMode}
-          projects={data.projects}
-          workers={data.workers}
-          existingSlots={data.slots}
-          {browserTimeZone}
-          {now}
-          serverProblem={formProblem}
-          initialValues={formInitialValues}
-          resetKey={String(bookingDrawer.resetId)}
-          onClose={() => void closeBookingDrawer()}
-          onSuccess={(info) => void handleBookingSuccess(info)}
-        />
+        {#if bookingFormLoader.state.kind === "loaded"}
+          {@const SlotBookingFormView = bookingFormLoader.state.component}
+          <SlotBookingFormView
+            mode={bookingFormMode}
+            projects={data.projects}
+            workers={data.workers}
+            existingSlots={data.slots}
+            {browserTimeZone}
+            {now}
+            serverProblem={formProblem}
+            initialValues={formInitialValues}
+            resetKey={String(bookingDrawer.resetId)}
+            onClose={() => void closeBookingDrawer()}
+            onSuccess={(info) => void handleBookingSuccess(info)}
+          />
+        {:else}
+          {@render lazyDrawerFallback({
+            headingId: "booking-form-heading",
+            label: "booking form",
+            failed: bookingFormLoader.state.kind === "failed",
+            onRetry: bookingFormLoader.retry,
+            onClose: () => void closeBookingDrawer(),
+          })}
+        {/if}
       </div>
     </dialog>
   {/if}
@@ -986,20 +1136,31 @@
              shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
     >
       <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        <SlotDetailPanel
-          bind:this={detailPanel}
-          bind:confirmingCancel={detailConfirmingCancel}
-          detail={selectedSlotDetail}
-          projects={data.projects}
-          workers={data.workers}
-          {browserTimeZone}
-          {now}
-          closeHref={buildScheduleUrl({ slot: null })}
-          onClose={() => void closeDetailDrawer()}
-          onEditSchedule={(schedule) => openEditSchedule(schedule)}
-          onEditSlot={(slot) => openEditSlot(slot)}
-          onActionCompleted={() => void invalidate("app:schedule")}
-        />
+        {#if detailPanelLoader.state.kind === "loaded"}
+          {@const SlotDetailPanelView = detailPanelLoader.state.component}
+          <SlotDetailPanelView
+            bind:this={detailPanel}
+            bind:confirmingCancel={detailConfirmingCancel}
+            detail={selectedSlotDetail}
+            projects={data.projects}
+            workers={data.workers}
+            {browserTimeZone}
+            {now}
+            closeHref={buildScheduleUrl({ slot: null })}
+            onClose={() => void closeDetailDrawer()}
+            onEditSchedule={(schedule) => openEditSchedule(schedule)}
+            onEditSlot={(slot) => openEditSlot(slot)}
+            onActionCompleted={() => void invalidate("app:schedule")}
+          />
+        {:else}
+          {@render lazyDrawerFallback({
+            headingId: "slot-detail-heading",
+            label: "slot detail panel",
+            failed: detailPanelLoader.state.kind === "failed",
+            onRetry: detailPanelLoader.retry,
+            onClose: () => void closeDetailDrawer(),
+          })}
+        {/if}
       </div>
     </dialog>
   {/if}
