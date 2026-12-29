@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
+    CLOSED_LEGEND_TOOLTIP_STATE,
     FAILURE_TREND_RUNS,
     causesPresent,
     failedRunsOf,
@@ -12,8 +15,13 @@
     failureShare,
     failureShareTop,
     failureTrendRunsLabel,
+    failureXAxisTicks,
     sumFailureTrend,
+    transitionLegendTooltip,
     type FailureCauseName,
+    type FailureChartViewMode,
+    type FailureLegendTooltipEvent,
+    type FailureLegendTooltipState,
     type FailureTrendDayView,
     type FailureTrendFilter,
     type FailureTrendState,
@@ -25,31 +33,129 @@
     trend,
     projectSlug,
     onFilter,
+    initialView = "chart",
   }: {
     trend: FailureTrendState;
     projectSlug: string;
     onFilter: (filter: FailureTrendFilter) => void;
+    initialView?: FailureChartViewMode;
   } = $props();
 
   const uid = $props.id();
   const headingId = `${uid}-heading`;
-  const tableId = `${uid}-table`;
 
-  let showTable = $state(false);
-  let activeDate = $state<string | null>(null);
+  let viewOverride = $state<FailureChartViewMode | null>(null);
+  const viewMode = $derived(viewOverride ?? initialView);
+  let hoveredDate = $state<string | null>(null);
+  let pinnedDate = $state<string | null>(null);
+  let legendTooltip = $state.raw<FailureLegendTooltipState>(CLOSED_LEGEND_TOOLTIP_STATE);
+  let legendListEl = $state<HTMLUListElement | undefined>(undefined);
 
   const days = $derived(trend.kind === "ready" ? trend.days : []);
   const causes = $derived(causesPresent(days));
   const total = $derived(sumFailureTrend(days));
   const top = $derived(failureShareTop(days));
   const ticks = $derived([top, top / 2, 0]);
+  const activeDate = $derived(hoveredDate ?? pinnedDate);
   const activeIndex = $derived(days.findIndex((day) => day.date === activeDate));
   const activeDay = $derived(days.at(activeIndex) ?? null);
+  const isPinned = $derived(pinnedDate !== null && activeDate === pinnedDate);
   const readout = $derived(activeIndex === -1 ? total : (activeDay ?? total));
   const readoutTitle = $derived(
     activeIndex === -1 ? `Last ${days.length} days` : (activeDay?.date ?? ""),
   );
-  const labelEvery = $derived(Math.max(1, Math.ceil(days.length / 7)));
+  const xAxisTicks = $derived(failureXAxisTicks(days));
+
+  const tableColumns = $derived<DataTableColumns>([
+    { label: "Date", align: "left" },
+    { label: "Finished", align: "right" },
+    { label: "Failed", align: "right" },
+    { label: "Share", align: "right" },
+    ...causes.map((cause) => ({
+      label: failureCauseLabel(cause),
+      align: "right" as const,
+      title: failureCauseDescription(cause),
+    })),
+  ]);
+
+  $effect(() => {
+    void trend;
+    hoveredDate = null;
+    pinnedDate = null;
+    legendTooltip = CLOSED_LEGEND_TOOLTIP_STATE;
+  });
+
+  $effect(() => {
+    if (legendTooltip.kind !== "open" || typeof window === "undefined") {
+      return;
+    }
+    const activeCause = legendTooltip.cause;
+
+    function handleWindowKeydown(event: KeyboardEvent): void {
+      if (event.key === "Escape") {
+        dispatchLegendTooltip({ kind: "dismiss" });
+      }
+    }
+
+    function handleWindowPointerDown(event: PointerEvent): void {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        dispatchLegendTooltip({ kind: "dismiss" });
+        return;
+      }
+      const wrapper = legendListEl?.querySelector(`[data-legend-tooltip="${activeCause}"]`);
+      if (!wrapper || !wrapper.contains(target)) {
+        dispatchLegendTooltip({ kind: "dismiss" });
+      }
+    }
+
+    window.addEventListener("keydown", handleWindowKeydown);
+    window.addEventListener("pointerdown", handleWindowPointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleWindowKeydown);
+      window.removeEventListener("pointerdown", handleWindowPointerDown);
+    };
+  });
+
+  function setViewMode(next: FailureChartViewMode): void {
+    if (viewMode === next) return;
+    viewOverride = next;
+    hoveredDate = null;
+    pinnedDate = null;
+    legendTooltip = CLOSED_LEGEND_TOOLTIP_STATE;
+  }
+
+  function isLegendTooltipOpen(cause: FailureCauseName): boolean {
+    return legendTooltip.kind === "open" && legendTooltip.cause === cause;
+  }
+
+  function dispatchLegendTooltip(event: FailureLegendTooltipEvent): void {
+    const current = untrack(() => legendTooltip);
+    const next = transitionLegendTooltip(current, event);
+    if (
+      next.kind !== current.kind ||
+      (next.kind === "open" &&
+        current.kind === "open" &&
+        (next.cause !== current.cause || next.reason !== current.reason))
+    ) {
+      legendTooltip = next;
+    }
+  }
+
+  function handleLegendFocus(event: FocusEvent, cause: FailureCauseName): void {
+    const target = event.currentTarget;
+    if (target instanceof HTMLElement && !target.matches(":focus-visible")) {
+      return;
+    }
+    dispatchLegendTooltip({ kind: "focus", cause });
+  }
+
+  function handleLegendKeydown(event: KeyboardEvent, cause: FailureCauseName): void {
+    if (event.key === "Escape" && isLegendTooltipOpen(cause)) {
+      event.stopPropagation();
+      dispatchLegendTooltip({ kind: "dismiss" });
+    }
+  }
 
   function runCount(runs: number): string {
     return runs === 1 ? "1 run" : `${runs} runs`;
@@ -85,20 +191,60 @@
     }[event.key];
     if (next !== undefined) {
       event.preventDefault();
-      activeDate = days[next].date;
+      hoveredDate = days[next].date;
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      const targetDate = days[current].date;
+      if (pinnedDate === targetDate) {
+        pinnedDate = null;
+        hoveredDate = null;
+      } else {
+        pinnedDate = targetDate;
+        hoveredDate = targetDate;
+      }
     } else if (event.key === "Escape") {
       event.preventDefault();
-      activeDate = null;
+      pinnedDate = null;
+      hoveredDate = null;
     }
   }
 
-  function point(event: PointerEvent): void {
+  function dateFromPointer(event: PointerEvent): string | null {
     const plot = event.currentTarget as HTMLElement;
     const box = plot.getBoundingClientRect();
-    if (box.width <= 0 || days.length === 0) return;
+    if (box.width <= 0 || days.length === 0) return null;
     const ratio = (event.clientX - box.left) / box.width;
     const index = Math.max(0, Math.min(days.length - 1, Math.floor(ratio * days.length)));
-    activeDate = days[index].date;
+    return days[index].date;
+  }
+
+  function handlePointerDown(event: PointerEvent): void {
+    if (!event.isPrimary || event.button !== 0) return;
+    const date = dateFromPointer(event);
+    if (date === null) return;
+    if (pinnedDate === date) {
+      pinnedDate = null;
+      hoveredDate = event.pointerType === "mouse" ? date : null;
+    } else {
+      pinnedDate = date;
+      hoveredDate = date;
+    }
+  }
+
+  function handlePointerMove(event: PointerEvent): void {
+    if (!event.isPrimary) return;
+    const date = dateFromPointer(event);
+    if (date !== null) {
+      hoveredDate = date;
+    }
+  }
+
+  function handlePointerLeave(): void {
+    hoveredDate = null;
+  }
+
+  function handleBlur(): void {
+    hoveredDate = null;
   }
 </script>
 
@@ -135,17 +281,17 @@
           onchange={(runs) => onFilter({ allProjects: trend.allProjects, runs })}
         />
         {#if total.finishedRuns > 0}
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            class="min-h-9 font-mono"
-            aria-expanded={showTable}
-            aria-controls={showTable ? tableId : undefined}
-            onclick={() => (showTable = !showTable)}
-          >
-            Table
-          </Button>
+          <SegmentedToggle
+            label="View"
+            hideLabel
+            layout="wrap"
+            options={[
+              { value: "chart", label: "Chart" },
+              { value: "table", label: "Table" },
+            ]}
+            value={viewMode}
+            onchange={setViewMode}
+          />
         {/if}
       </div>
     </div>
@@ -161,71 +307,127 @@
       </div>
     {:else}
       {#if causes.length > 0}
-        <ul class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fg-secondary">
+        <ul
+          bind:this={legendListEl}
+          class="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-fg-secondary"
+        >
           {#each causes as cause (cause)}
-            <li class="inline-flex items-center gap-1.5" title={failureCauseDescription(cause)}>
+            {@const tooltipId = `${uid}-legend-tip-${cause}`}
+            {@const open = isLegendTooltipOpen(cause)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <li
+              class="relative inline-flex items-center"
+              data-legend-tooltip={cause}
+              data-tooltip-open={open ? "true" : undefined}
+              onmouseenter={() => dispatchLegendTooltip({ kind: "mouse_enter", cause })}
+              onmouseleave={() => dispatchLegendTooltip({ kind: "mouse_leave", cause })}
+            >
+              <Button
+                type="button"
+                variant="plain"
+                aria-describedby={tooltipId}
+                aria-expanded={open ? "true" : "false"}
+                onfocus={(event: FocusEvent) => handleLegendFocus(event, cause)}
+                onblur={() => dispatchLegendTooltip({ kind: "blur", cause })}
+                onclick={() => dispatchLegendTooltip({ kind: "toggle", cause })}
+                onkeydown={(event: KeyboardEvent) => handleLegendKeydown(event, cause)}
+                class="inline-flex items-center gap-1.5 rounded-sm px-1 py-0.5 text-left
+                       text-fg-secondary hover:text-fg-primary focus-visible:text-fg-primary"
+              >
+                <span
+                  class="size-2.5 shrink-0 rounded-sm"
+                  style:background-color={failureCauseColor(cause)}
+                  aria-hidden="true"
+                ></span>
+                <span
+                  class="underline decoration-dotted decoration-border-strong underline-offset-2"
+                >
+                  {failureCauseLabel(cause)}
+                </span>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  class="size-3 shrink-0 text-fg-muted"
+                >
+                  <circle cx="8" cy="8" r="6.25" />
+                  <path d="M8 7.25v3.5" stroke-linecap="round" />
+                  <circle cx="8" cy="5" r="0.6" fill="currentColor" stroke="none" />
+                </svg>
+              </Button>
               <span
-                class="size-2.5 shrink-0 rounded-sm"
-                style:background-color={failureCauseColor(cause)}
-                aria-hidden="true"
-              ></span>
-              {failureCauseLabel(cause)}
+                id={tooltipId}
+                role="tooltip"
+                data-visible={open ? "true" : "false"}
+                class={[
+                  "absolute top-full left-0 z-30 w-56 max-w-[min(14rem,calc(100vw-3rem))] pt-1.5 " +
+                    "text-left font-sans text-xs font-normal tracking-normal normal-case " +
+                    "whitespace-normal transition-opacity duration-150",
+                  open ? "visible opacity-100" : "invisible pointer-events-none opacity-0",
+                ]}
+              >
+                <span
+                  class="block rounded-control border border-border-default bg-surface
+                         px-2.5 py-1.5 text-fg-primary shadow-sm"
+                >
+                  {failureCauseDescription(cause)}
+                </span>
+              </span>
             </li>
           {/each}
         </ul>
       {/if}
 
-      {#if showTable}
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll the table.) -->
-        <div
-          id={tableId}
-          role="region"
-          aria-labelledby={headingId}
-          tabindex="0"
-          class="max-h-64 overflow-auto rounded-lg border border-border-subtle bg-canvas/60"
+      {#if viewMode === "table"}
+        <DataTable
+          variant="embedded"
+          density="compact"
+          maxHeight="sm"
+          stickyHeader={true}
+          caption="Failed runs by cause for each day"
+          columns={tableColumns}
         >
-          <table class="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
-            <caption class="sr-only">Failed runs by cause for each day</caption>
-            <thead
-              class="sticky top-0 border-b border-border-subtle bg-surface-elevated
-                   text-fg-secondary"
-            >
-              <tr>
-                <th scope="col" class="px-3 py-2 font-medium">Date</th>
-                <th scope="col" class="px-3 py-2 font-medium">Finished</th>
-                <th scope="col" class="px-3 py-2 font-medium">Failed</th>
-                <th scope="col" class="px-3 py-2 font-medium">Share</th>
-                {#each causes as cause (cause)}
-                  <th scope="col" class="px-3 py-2 font-medium">{failureCauseLabel(cause)}</th>
-                {/each}
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-border-subtle text-fg-primary">
-              {#each days.toReversed() as day (day.date)}
-                {@const failed = failedRunsOf(day)}
-                <tr class="hover:bg-surface-elevated/60">
-                  <th scope="row" class="whitespace-nowrap px-3 py-2 font-normal text-fg-secondary">
-                    {day.date}
-                  </th>
-                  <td class="px-3 py-2">{day.finishedRuns}</td>
-                  <td class="px-3 py-2">{failed}</td>
-                  <td class="px-3 py-2">{formatPercent(failureShare(failed, day.finishedRuns))}</td>
-                  {#each causes as cause (cause)}
-                    <td class="px-3 py-2">{day.failedRuns[cause] ?? 0}</td>
-                  {/each}
-                </tr>
+          {#each days.toReversed() as day (day.date)}
+            {@const failed = failedRunsOf(day)}
+            <tr class="hover:bg-surface-elevated/60">
+              <th
+                scope="row"
+                class="whitespace-nowrap px-4 py-2 text-left font-mono text-xs font-normal
+                       text-fg-secondary"
+              >
+                {day.date}
+              </th>
+              <td class="px-4 py-2 text-right font-mono text-xs tabular-nums text-fg-primary">
+                {day.finishedRuns}
+              </td>
+              <td class="px-4 py-2 text-right font-mono text-xs tabular-nums text-fg-primary">
+                {failed}
+              </td>
+              <td class="px-4 py-2 text-right font-mono text-xs tabular-nums text-fg-primary">
+                {formatPercent(failureShare(failed, day.finishedRuns))}
+              </td>
+              {#each causes as cause (cause)}
+                <td class="px-4 py-2 text-right font-mono text-xs tabular-nums text-fg-primary">
+                  {day.failedRuns[cause] ?? 0}
+                </td>
               {/each}
-            </tbody>
-          </table>
-        </div>
+            </tr>
+          {/each}
+        </DataTable>
       {:else}
         <p
           class="rounded-md border border-border-subtle bg-canvas/80 px-3 py-1.5 font-mono
                text-[11px] tabular-nums text-fg-secondary"
           data-chart-readout
+          data-pinned={isPinned ? "true" : undefined}
         >
           <span class={activeIndex === -1 ? "" : "font-medium text-fg-primary"}>{readoutTitle}</span
           >
+          {#if isPinned}
+            <span class="ml-1 text-fg-muted">(pinned)</span>
+          {/if}
           <span class="text-fg-muted" aria-hidden="true">·</span>
           {summary(readout)}
         </p>
@@ -261,6 +463,7 @@
                     day.date === activeDate && "bg-surface-subtle",
                   ]}
                   data-failure-day={day.date}
+                  data-pinned={day.date === pinnedDate ? "true" : undefined}
                 >
                   {#each causes as cause (cause)}
                     {@const height = heightPercent(day, cause)}
@@ -285,27 +488,39 @@
               aria-valuemax={days.length - 1}
               aria-valuenow={activeIndex === -1 ? days.length - 1 : activeIndex}
               aria-valuetext={`${readoutTitle}: ${summary(readout)}`}
-              class="absolute inset-0 cursor-crosshair touch-pan-y"
+              class="absolute inset-0 cursor-crosshair touch-pan-y rounded-sm
+                     focus-visible:outline-2 focus-visible:-outline-offset-2
+                     focus-visible:outline-fg-primary"
               onkeydown={move}
-              onpointerdown={point}
-              onpointermove={point}
-              onpointerleave={() => (activeDate = null)}
-              onblur={() => (activeDate = null)}
+              onpointerdown={handlePointerDown}
+              onpointermove={handlePointerMove}
+              onpointerleave={handlePointerLeave}
+              onblur={handleBlur}
             ></div>
           </div>
         </div>
 
         <div
-          class="ml-14 flex select-none font-mono text-[11px] tabular-nums text-fg-muted"
+          class="@container relative ml-14 h-4 select-none whitespace-nowrap font-mono text-[11px]
+               tabular-nums text-fg-muted"
           aria-hidden="true"
+          data-x-axis
         >
-          {#each days as day, index (day.date)}
-            <span class="relative h-4 min-w-0 flex-1">
-              {#if (days.length - 1 - index) % labelEvery === 0}
-                <span class="absolute left-1/2 -translate-x-1/2 whitespace-nowrap">
-                  {day.date.slice(5)}
-                </span>
-              {/if}
+          {#each xAxisTicks as tick (tick.index)}
+            <span
+              style:left={`${tick.leftPercent}%`}
+              class={[
+                "absolute",
+                tick.compactOnly ? "hidden @min-[20rem]:inline" : "inline",
+                tick.align === "right"
+                  ? "-translate-x-full"
+                  : tick.align === "center"
+                    ? "-translate-x-1/2"
+                    : "",
+                activeIndex === tick.index && "font-medium text-fg-primary",
+              ]}
+            >
+              {tick.label}
             </span>
           {/each}
         </div>

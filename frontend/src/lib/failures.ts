@@ -28,6 +28,38 @@ export type FailureTrendFilter = {
 export type FailureTrendState = FailureTrendFilter &
   ({ kind: "ready"; days: FailureTrendDayView[] } | { kind: "error"; problem: string });
 
+export type FailureChartViewMode = "chart" | "table";
+
+export type FailureLegendTooltipReason = "hover" | "focus" | "hover-focus" | "pinned";
+
+export type FailureLegendTooltipState =
+  | { readonly kind: "closed" }
+  | {
+      readonly kind: "open";
+      readonly cause: FailureCauseName;
+      readonly reason: FailureLegendTooltipReason;
+    };
+
+export const CLOSED_LEGEND_TOOLTIP_STATE: FailureLegendTooltipState = Object.freeze({
+  kind: "closed",
+});
+
+export type FailureLegendTooltipEvent =
+  | { readonly kind: "mouse_enter"; readonly cause: FailureCauseName }
+  | { readonly kind: "mouse_leave"; readonly cause: FailureCauseName }
+  | { readonly kind: "focus"; readonly cause: FailureCauseName }
+  | { readonly kind: "blur"; readonly cause: FailureCauseName }
+  | { readonly kind: "toggle"; readonly cause: FailureCauseName }
+  | { readonly kind: "dismiss" };
+
+export type FailureXAxisTick = {
+  readonly index: number;
+  readonly label: string;
+  readonly compactOnly: boolean;
+  readonly align: "left" | "center" | "right";
+  readonly leftPercent: number;
+};
+
 const CAUSE_DESCRIPTIONS: Record<FailureCauseName, string> = {
   code: "The build, test, lint or check itself failed.",
   deploy: "The deploy hand-off failed.",
@@ -119,4 +151,118 @@ export function failureShareTop(days: readonly FailureTrendDayView[]): number {
     ...days.map((day) => failureShare(failedRunsOf(day), day.finishedRuns) ?? 0),
   );
   return SHARE_TOPS.find((top) => highest <= top) ?? 1;
+}
+
+export function transitionLegendTooltip(
+  state: FailureLegendTooltipState,
+  event: FailureLegendTooltipEvent,
+): FailureLegendTooltipState {
+  switch (event.kind) {
+    case "dismiss":
+      return CLOSED_LEGEND_TOOLTIP_STATE;
+    case "mouse_enter":
+      if (state.kind === "open" && state.cause === event.cause) {
+        return state.reason === "focus"
+          ? { kind: "open", cause: event.cause, reason: "hover-focus" }
+          : state;
+      }
+      return { kind: "open", cause: event.cause, reason: "hover" };
+    case "mouse_leave":
+      if (state.kind !== "open" || state.cause !== event.cause) {
+        return state;
+      }
+      if (state.reason === "hover") {
+        return CLOSED_LEGEND_TOOLTIP_STATE;
+      }
+      if (state.reason === "hover-focus") {
+        return { kind: "open", cause: event.cause, reason: "focus" };
+      }
+      return state;
+    case "focus":
+      if (state.kind === "open" && state.cause === event.cause) {
+        return state.reason === "hover"
+          ? { kind: "open", cause: event.cause, reason: "hover-focus" }
+          : state;
+      }
+      return { kind: "open", cause: event.cause, reason: "focus" };
+    case "blur":
+      if (state.kind !== "open" || state.cause !== event.cause) {
+        return state;
+      }
+      if (state.reason === "hover-focus") {
+        return { kind: "open", cause: event.cause, reason: "hover" };
+      }
+      if (state.reason === "focus" || state.reason === "pinned") {
+        return CLOSED_LEGEND_TOOLTIP_STATE;
+      }
+      return state;
+    case "toggle":
+      if (state.kind === "open" && state.cause === event.cause) {
+        return state.reason === "hover"
+          ? { kind: "open", cause: event.cause, reason: "pinned" }
+          : CLOSED_LEGEND_TOOLTIP_STATE;
+      }
+      return { kind: "open", cause: event.cause, reason: "pinned" };
+  }
+}
+
+export function failureXAxisTicks(days: readonly FailureTrendDayView[]): FailureXAxisTick[] {
+  const len = days.length;
+  if (len === 0) return [];
+  if (len === 1) {
+    return [
+      {
+        index: 0,
+        label: days[0].date.slice(5),
+        compactOnly: false,
+        align: "center",
+        leftPercent: 50,
+      },
+    ];
+  }
+
+  const makeTick = (index: number, compactOnly: boolean): FailureXAxisTick => {
+    if (index === 0) {
+      return {
+        index,
+        label: days[index].date.slice(5),
+        compactOnly,
+        align: "left",
+        leftPercent: 0,
+      };
+    }
+    if (index === len - 1) {
+      return {
+        index,
+        label: days[index].date.slice(5),
+        compactOnly,
+        align: "right",
+        leftPercent: 100,
+      };
+    }
+    return {
+      index,
+      label: days[index].date.slice(5),
+      compactOnly,
+      align: "center",
+      leftPercent: ((index + 0.5) / len) * 100,
+    };
+  };
+
+  if (len <= 6) {
+    const mid = Math.floor((len - 1) / 2);
+    const indices = Array.from(new Set([0, mid, len - 1]));
+    return indices.map((index) => makeTick(index, false));
+  }
+
+  const q1 = Math.round((len - 1) * 0.25);
+  const mid = Math.round((len - 1) * 0.5);
+  const q3 = Math.round((len - 1) * 0.75);
+  return [
+    makeTick(0, false),
+    makeTick(q1, true),
+    makeTick(mid, false),
+    makeTick(q3, true),
+    makeTick(len - 1, false),
+  ];
 }
