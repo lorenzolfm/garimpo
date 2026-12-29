@@ -45,6 +45,7 @@
     buildPublisherPublishCommand,
     buildPublisherRegisterCommand,
     buildPublisherRevokeCommand,
+    buildPairingRecoveryDraft,
     buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
@@ -54,6 +55,7 @@
     formatCodeRule,
     formatExpiryCountdown,
     formatMib,
+    formatPairingPolicySummary,
     formatPublicKeyPreview,
     formatRelativeTime,
     formatWorkerBatchLane,
@@ -74,7 +76,9 @@
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
+    type NixSnippetOptions,
     type OnboardingPreset,
+    type PairingTokenPolicy,
     type PairingTokenView,
     type PairingWorkerMode,
     type SchedulingMode,
@@ -244,6 +248,7 @@
   let pairingToken = $state<PairingTokenView | null>(
     untrack(() => (form?.action === "pair" && form.ok ? form.pairing : null)),
   );
+  let pairingTokenPolicy = $state<PairingTokenPolicy | null>(null);
   let pairMachineName = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
   );
@@ -270,6 +275,9 @@
   );
   let setupPlatform = $state<WorkerSetupPlatform>("cli");
   let onboardingPreset = $state<OnboardingPreset>("dedicated");
+  let onboardingOwner = $state("");
+  let onboardingUseOwnerBudgets = $state(false);
+  let onboardingEnableBatch = $state(false);
   let serverUrl = $state<string>(
     untrack(() => {
       const parsed =
@@ -368,8 +376,12 @@
   }
 
   function mintFreshToken(issued: PairingTokenView) {
-    pairMachineName = issued.machineName;
-    pairLabels = issued.labels.join(", ");
+    const draft = buildPairingRecoveryDraft(issued, pairingTokenPolicy);
+    pairMachineName = draft.machineName;
+    pairLabels = draft.labels;
+    pairCodeRule = draft.codeRule;
+    pairCodeProjects = draft.codeProjects;
+    pairTtl = draft.ttl;
     if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
@@ -389,6 +401,7 @@
         break;
       case "dismiss":
         pairingToken = null;
+        pairingTokenPolicy = null;
         void focusElementById("machine-name");
         break;
       case "edit": {
@@ -440,15 +453,27 @@
         cancel();
         return;
       }
+      const submittedPairingPolicy: PairingTokenPolicy | null =
+        action === "pair"
+          ? {
+              codeRule: pairCodeRule,
+              codeProjects: pairCodeRule === "named-projects" ? pairCodeProjects : "",
+              ttl: pairTtl,
+            }
+          : null;
       pending = operation;
       failure = null;
-      if (action === "pair") pairingToken = null;
+      if (action === "pair") {
+        pairingToken = null;
+        pairingTokenPolicy = null;
+      }
       return async ({ result, update }) => {
         let nextFocusId: string | null = null;
         try {
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
+              pairingTokenPolicy = submittedPairingPolicy;
               if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
                 setupPlatform = "cli";
               }
@@ -474,6 +499,8 @@
                 row = null;
               } else if (action === "undrain") {
                 nextFocusId = `drain-btn-${operation.id}`;
+              } else if (action === "togglePause") {
+                nextFocusId = `pause-btn-${operation.id}`;
               }
               await invalidateMachines();
             }
@@ -531,6 +558,83 @@
     <p class="rounded-control border border-border-default bg-canvas p-3 text-xs text-fg-secondary">
       Enter a valid <code class={inlineCodeClass}>http://</code> URL above to view {target}.
     </p>
+  {/snippet}
+  {#snippet serverUrlHint(hintId: string)}
+    {#if !parsedServerUrl.ok}
+      <AlertBanner id={hintId} tone="warning">
+        {#if serverUrlUsesHttps}
+          <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints. Use plain
+          <code>http://</code> over Tailscale or LAN (for example
+          <code>http://garimpo.tail174781.ts.net:50051</code>).
+        {:else}
+          {parsedServerUrl.problem}
+        {/if}
+      </AlertBanner>
+    {:else}
+      <p id={hintId} class="text-xs text-fg-secondary">
+        Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over Tailscale or
+        LAN (<code class={inlineCodeClass}>garimpo-worker</code> rejects
+        <code class={inlineCodeClass}>https://</code>).
+      </p>
+    {/if}
+  {/snippet}
+  {#snippet nixPresetControls(platform: "nixos" | "darwin")}
+    <div class="flex flex-wrap items-end gap-3">
+      <div class="w-44 space-y-1.5">
+        <label
+          for={`onboarding-preset-${platform}`}
+          class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+        >
+          Role preset
+        </label>
+        <SelectInput
+          id={`onboarding-preset-${platform}`}
+          name={`onboardingPreset-${platform}`}
+          size="sm"
+          bind:value={onboardingPreset}
+        >
+          <option value="dedicated">dedicated</option>
+          <option value="workstation">workstation</option>
+        </SelectInput>
+      </div>
+      {#if onboardingPreset === "workstation"}
+        <div class="w-44 space-y-1.5">
+          <label
+            for={`onboarding-owner-${platform}`}
+            class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+          >
+            Owner
+          </label>
+          <TextInput
+            id={`onboarding-owner-${platform}`}
+            name={`onboardingOwner-${platform}`}
+            type="text"
+            size="sm"
+            mono
+            bind:value={onboardingOwner}
+            placeholder={platform === "nixos" ? "your-linux-user" : "your-mac-user"}
+          />
+        </div>
+        <CheckboxInput
+          id={`onboarding-budgets-${platform}`}
+          label="Include ownerBudgets (away and present)"
+          bind:checked={onboardingUseOwnerBudgets}
+          onchange={(event) => {
+            if (!event.currentTarget.checked) {
+              onboardingEnableBatch = false;
+            }
+          }}
+        />
+        {#if platform === "nixos"}
+          <CheckboxInput
+            id="onboarding-batch-nixos"
+            label="Enable batch lane (batch.enable)"
+            disabled={!onboardingUseOwnerBudgets}
+            bind:checked={onboardingEnableBatch}
+          />
+        {/if}
+      {/if}
+    </div>
   {/snippet}
   <form id="machine-controls" method="GET" onsubmit={selectControl} hidden></form>
   <PageHeader title="Machines">
@@ -728,6 +832,17 @@
               )
             : WORKER_SETUP_PLATFORMS}
           {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
+          {@const issuedAcceptsSummary = pairingTokenPolicy
+            ? formatPairingPolicySummary(pairingTokenPolicy)
+            : null}
+          {@const nixSnippetOptions: NixSnippetOptions | undefined =
+            onboardingPreset === "workstation"
+              ? {
+                  owner: onboardingOwner,
+                  useOwnerBudgets: onboardingUseOwnerBudgets,
+                  enableBatch: onboardingUseOwnerBudgets && onboardingEnableBatch,
+                }
+              : undefined}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
           {@const setupSnippets = parsedServerUrl.ok
             ? buildWorkerSetupSnippets(
@@ -735,6 +850,7 @@
                 parsedServerUrl.value,
                 onboardingPreset,
                 issued.labels,
+                nixSnippetOptions,
               )
             : null}
           <div
@@ -777,6 +893,14 @@
                   <span class="font-mono text-[11px] text-fg-secondary">
                     {#if now}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
                     {/if}<Timestamp iso={issued.expiresAt} />
+                  </span>
+                {/if}
+                {#if issuedAcceptsSummary}
+                  <span
+                    class="inline-flex items-center rounded border border-border-default bg-surface
+                           px-2 py-0.5 font-mono text-[11px] text-fg-secondary"
+                  >
+                    Accepts: {issuedAcceptsSummary}
                   </span>
                 {/if}
               </div>
@@ -823,63 +947,6 @@
             </div>
 
             <div class="space-y-3 rounded-lg border border-border-default bg-surface p-3.5">
-              <div class="grid grid-cols-1 items-end gap-3 md:grid-cols-12">
-                <div class="space-y-1.5 md:col-span-8">
-                  <label
-                    for="onboarding-server-url"
-                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                  >
-                    Server URL (plain http:// gRPC)
-                  </label>
-                  <TextInput
-                    id="onboarding-server-url"
-                    name="onboardingServerUrl"
-                    type="text"
-                    size="sm"
-                    mono
-                    bind:value={serverUrl}
-                    aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
-                    aria-describedby="onboarding-server-url-hint"
-                    placeholder={DEFAULT_WORKER_SERVER_URL}
-                  />
-                </div>
-                <div class="space-y-1.5 md:col-span-4">
-                  <label
-                    for="onboarding-preset"
-                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                  >
-                    Role preset
-                  </label>
-                  <SelectInput
-                    id="onboarding-preset"
-                    name="onboardingPreset"
-                    size="sm"
-                    bind:value={onboardingPreset}
-                  >
-                    <option value="dedicated">dedicated</option>
-                    <option value="workstation">workstation</option>
-                  </SelectInput>
-                </div>
-              </div>
-
-              {#if !parsedServerUrl.ok}
-                <AlertBanner id="onboarding-server-url-hint" tone="warning">
-                  {#if serverUrlUsesHttps}
-                    <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints.
-                    Use plain <code>http://</code> over Tailscale or LAN (for example
-                    <code>http://garimpo.tail174781.ts.net:50051</code>).
-                  {:else}
-                    {parsedServerUrl.problem}
-                  {/if}
-                </AlertBanner>
-              {:else}
-                <p id="onboarding-server-url-hint" class="text-xs text-fg-secondary">
-                  Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over
-                  Tailscale or LAN (<code class={inlineCodeClass}>garimpo-worker</code>
-                  rejects <code class={inlineCodeClass}>https://</code>).
-                </p>
-              {/if}
-
               <TabList
                 label="Worker setup platform"
                 items={setupPlatformItems}
@@ -887,6 +954,28 @@
                 tabIdPrefix="setup-tab"
                 panelIdPrefix="setup-panel"
               />
+
+              <div class="space-y-1.5">
+                <label
+                  for="onboarding-server-url"
+                  class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+                >
+                  Server URL (plain http:// gRPC)
+                </label>
+                <TextInput
+                  id="onboarding-server-url"
+                  name="onboardingServerUrl"
+                  type="text"
+                  size="sm"
+                  mono
+                  bind:value={serverUrl}
+                  aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+                  aria-describedby="onboarding-server-url-hint"
+                  placeholder={DEFAULT_WORKER_SERVER_URL}
+                />
+              </div>
+
+              {@render serverUrlHint("onboarding-server-url-hint")}
 
               <div
                 role="tabpanel"
@@ -938,6 +1027,8 @@
                 hidden={setupPlatform !== "nixos"}
                 class="space-y-3"
               >
+                {@render nixPresetControls("nixos")}
+
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.nixosModules.garimpo-worker</code
@@ -996,10 +1087,19 @@
                 </div>
 
                 <p class="text-xs text-fg-secondary">
-                  <code class="font-mono text-fg-primary">preset = "workstation"</code> enables
-                  <code class="font-mono text-fg-primary">availabilityGate.enable</code>
-                  (passing <code class="font-mono text-fg-primary">--gate-cmd</code>) with 80% lease
-                  / 85% stop disk limits and automatic Nix store GC.
+                  {#if onboardingPreset === "workstation"}
+                    <code class={inlineCodeClass}>ownerBudgets</code> throttles worker capacity
+                    while the owner is active at the console and expands capacity when away; set
+                    <code class={inlineCodeClass}>owner</code> so that user can pause or inspect
+                    state without root via <code class={inlineCodeClass}>garimpo-worker-ctl</code>.
+                  {:else}
+                    <code class={inlineCodeClass}>preset = "workstation"</code> enables
+                    <code class={inlineCodeClass}>availabilityGate.enable</code>
+                    (passing <code class={inlineCodeClass}>--gate-cmd</code>) with 80% lease / 85%
+                    stop disk limits, automatic Nix store GC, optional
+                    <code class={inlineCodeClass}>ownerBudgets</code>, and non-root
+                    <code class={inlineCodeClass}>garimpo-worker-ctl</code> control.
+                  {/if}
                 </p>
               </div>
 
@@ -1019,6 +1119,7 @@
                     <code class={inlineCodeClass}>--label deploy</code> worker.
                   </AlertBanner>
                 {/if}
+                {@render nixPresetControls("darwin")}
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.darwinModules.garimpo-worker</code
@@ -1068,8 +1169,11 @@
                     <code class={inlineCodeClass}>user</code> on nix-darwin.
                   {:else}
                     <code class={inlineCodeClass}>preset = "workstation"</code> runs as a launchd
-                    agent with AC power, idle, and 80% / 85% disk gates plus Nix store GC (omit
-                    <code class={inlineCodeClass}>user</code> on nix-darwin).
+                    agent on AC power with 80% / 85% disk limits and Nix store GC (omit
+                    <code class={inlineCodeClass}>user</code> on nix-darwin). Add
+                    <code class={inlineCodeClass}>ownerBudgets</code> to throttle capacity while
+                    active and <code class={inlineCodeClass}>owner</code> for non-root
+                    <code class={inlineCodeClass}>garimpo-worker-ctl</code> control.
                   {/if}
                 </p>
 
@@ -1433,6 +1537,7 @@
                   <HiddenInput name="workerId" value={worker.id} />
                   <HiddenInput name="paused" value={worker.paused ? "false" : "true"} />
                   <Button
+                    id={`pause-btn-${worker.id}`}
                     type="submit"
                     variant="secondary"
                     size="sm"
@@ -2281,9 +2386,12 @@
               mono
               bind:value={serverUrl}
               aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+              aria-describedby="publisher-server-url-hint"
               placeholder={DEFAULT_WORKER_SERVER_URL}
             />
           </div>
+
+          {@render serverUrlHint("publisher-server-url-hint")}
 
           <div class="space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">

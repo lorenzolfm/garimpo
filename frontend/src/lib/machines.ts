@@ -144,6 +144,26 @@ export const DEFAULT_WORKER_GRPC_PORT = 50051;
 
 export type OnboardingPreset = "dedicated" | "workstation";
 
+export type NixSnippetOptions = {
+  owner?: string;
+  useOwnerBudgets?: boolean;
+  enableBatch?: boolean;
+};
+
+export type PairingTokenPolicy = {
+  codeRule: string;
+  codeProjects: string;
+  ttl: string;
+};
+
+export type PairingDraft = {
+  machineName: string;
+  labels: string;
+  codeRule: string;
+  codeProjects: string;
+  ttl: string;
+};
+
 export type FleetSummary = {
   online: number;
   gated: number;
@@ -287,6 +307,28 @@ export function formatCodeRule(rule: CodeRuleView): string {
 
 export function isRefuseAllCodeRule(rule: CodeRuleView | undefined): boolean {
   return rule?.kind === "named-projects" && rule.projects.length === 0;
+}
+
+export function formatPairingPolicySummary(
+  policy: Pick<PairingTokenPolicy, "codeRule" | "codeProjects">,
+): string | null {
+  const projects = policy.codeRule === "named-projects" ? policy.codeProjects : "";
+  const parsed = parseCodeRule(policy.codeRule, projects);
+  return parsed.ok ? formatCodeRule(parsed.value) : null;
+}
+
+export function buildPairingRecoveryDraft(
+  issued: Pick<PairingTokenView, "machineName" | "labels">,
+  policy: PairingTokenPolicy | null,
+): PairingDraft {
+  const codeRule = policy?.codeRule ?? CODE_RULE_DEFAULT.kind;
+  return {
+    machineName: issued.machineName,
+    labels: issued.labels.join(", "),
+    codeRule,
+    codeProjects: codeRule === "named-projects" ? (policy?.codeProjects ?? "") : "",
+    ttl: policy?.ttl ?? PAIRING_TTL_DEFAULT,
+  };
 }
 
 function parseBoundedInteger(
@@ -1004,17 +1046,63 @@ function formatNixLabelsLine(labels: readonly string[]): string | null {
   return `  labels = [ ${labels.map((label) => `"${label}"`).join(" ")} ];`;
 }
 
+function escapeNixString(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\$\{/g, "\\${")
+    .replace(/\r|\n/g, "");
+}
+
+function formatNixWorkstationLines(
+  preset: OnboardingPreset,
+  options: NixSnippetOptions | undefined,
+  allowBatch: boolean,
+): string[] {
+  if (preset !== "workstation" || options === undefined) {
+    return [];
+  }
+  const lines: string[] = [];
+  const owner = options.owner?.trim() ?? "";
+  if (owner.length > 0) {
+    lines.push(`  owner = "${escapeNixString(owner)}";`);
+  }
+  const includeBudgets = Boolean(options.useOwnerBudgets);
+  if (includeBudgets) {
+    lines.push(
+      "  ownerBudgets = {",
+      "    away = {",
+      "      cores = 8;",
+      "      memoryMiB = 16384;",
+      "      maxJobs = 4;",
+      "    };",
+      "    present = {",
+      "      cores = 2;",
+      "      memoryMiB = 4096;",
+      "      maxJobs = 1;",
+      "    };",
+      "  };",
+    );
+  }
+  if (allowBatch && includeBudgets && options.enableBatch) {
+    lines.push("  batch.enable = true;");
+  }
+  return lines;
+}
+
 export function buildWorkerNixosSnippet(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
   labels: readonly string[] = [],
+  options?: NixSnippetOptions,
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
   const validLabels = assertValidLabels(labels);
   const labelsLine = formatNixLabelsLine(validLabels);
+  const workstationLines = formatNixWorkstationLines(validPreset, options, true);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
@@ -1023,6 +1111,7 @@ export function buildWorkerNixosSnippet(
     ...(labelsLine !== null ? [labelsLine] : []),
     `  serverUrl = "${url}";`,
     "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
+    ...workstationLines,
     "};",
   ];
   return lines.join("\n");
@@ -1033,12 +1122,14 @@ export function buildWorkerDarwinSnippet(
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
   labels: readonly string[] = [],
+  options?: NixSnippetOptions,
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
   const validLabels = assertValidLabels(labels);
   const labelsLine = formatNixLabelsLine(validLabels);
+  const workstationLines = formatNixWorkstationLines(validPreset, options, false);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
@@ -1053,6 +1144,7 @@ export function buildWorkerDarwinSnippet(
   }
   lines.push(`  serverUrl = "${url}";`);
   lines.push(`  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`);
+  lines.push(...workstationLines);
   lines.push("};");
   return lines.join("\n");
 }
@@ -1062,6 +1154,7 @@ export function buildWorkerSetupSnippets(
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
   labels: readonly string[] = [],
+  options?: NixSnippetOptions,
 ): Record<WorkerSetupPlatform, string> {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
@@ -1069,8 +1162,8 @@ export function buildWorkerSetupSnippets(
   const validLabels = assertValidLabels(labels);
   return {
     cli: buildWorkerCliSnippet(name, url, validLabels),
-    nixos: buildWorkerNixosSnippet(name, url, validPreset, validLabels),
-    darwin: buildWorkerDarwinSnippet(name, url, validPreset, validLabels),
+    nixos: buildWorkerNixosSnippet(name, url, validPreset, validLabels, options),
+    darwin: buildWorkerDarwinSnippet(name, url, validPreset, validLabels, options),
   };
 }
 

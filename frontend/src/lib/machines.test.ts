@@ -3,10 +3,12 @@ import { describe, it } from "node:test";
 import {
   DEPLOY_WORKER_LABEL,
   applyDeployLabel,
+  buildPairingRecoveryDraft,
   buildWorkerCliSnippet,
   buildWorkerDarwinSnippet,
   buildWorkerNixosSnippet,
   buildWorkerSetupSnippets,
+  formatPairingPolicySummary,
   formatWorkerBudget,
   formatWorkerBudgetLimit,
   formatWorkerGateLabel,
@@ -140,6 +142,122 @@ describe("worker setup snippet label serialization", () => {
       () => buildWorkerNixosSnippet("deploy-linux-1", serverUrl, "dedicated", ["deploy", "deploy"]),
       /Invariant violation: duplicate worker label/,
     );
+  });
+
+  it("emits workstation owner, ownerBudgets, and guarded batch.enable in Nix snippets", () => {
+    const nixWorkstation = buildWorkerNixosSnippet("desktop-1", serverUrl, "workstation", ["nix"], {
+      owner: "lorenzo",
+      useOwnerBudgets: true,
+      enableBatch: true,
+    });
+    assert.match(nixWorkstation, /  owner = "lorenzo";/);
+    assert.ok(
+      nixWorkstation.includes(
+        [
+          "  ownerBudgets = {",
+          "    away = {",
+          "      cores = 8;",
+          "      memoryMiB = 16384;",
+          "      maxJobs = 4;",
+          "    };",
+          "    present = {",
+          "      cores = 2;",
+          "      memoryMiB = 4096;",
+          "      maxJobs = 1;",
+          "    };",
+          "  };",
+        ].join("\n"),
+      ),
+    );
+    assert.match(nixWorkstation, /  batch\.enable = true;/);
+
+    const nixBatchWithoutBudgets = buildWorkerNixosSnippet(
+      "desktop-1",
+      serverUrl,
+      "workstation",
+      [],
+      { owner: "lorenzo", useOwnerBudgets: false, enableBatch: true },
+    );
+    assert.match(nixBatchWithoutBudgets, /  owner = "lorenzo";/);
+    assert.doesNotMatch(nixBatchWithoutBudgets, /ownerBudgets/);
+    assert.doesNotMatch(nixBatchWithoutBudgets, /batch\.enable/);
+
+    const nixDedicatedIgnoresOptions = buildWorkerNixosSnippet(
+      "homelab-1",
+      serverUrl,
+      "dedicated",
+      [],
+      { owner: "lorenzo", useOwnerBudgets: true, enableBatch: true },
+    );
+    assert.doesNotMatch(nixDedicatedIgnoresOptions, /\bowner\b/);
+    assert.doesNotMatch(nixDedicatedIgnoresOptions, /ownerBudgets/);
+    assert.doesNotMatch(nixDedicatedIgnoresOptions, /batch\.enable/);
+
+    const snippets = buildWorkerSetupSnippets("desktop-1", serverUrl, "workstation", ["nix"], {
+      owner: 'a"b${c}\\d\n',
+      useOwnerBudgets: true,
+      enableBatch: true,
+    });
+    assert.doesNotMatch(snippets.cli, /ownerBudgets|batch\.enable|workstation/);
+    assert.match(snippets.nixos, /  owner = "a\\"b\\\$\{c\}\\\\d";/);
+    assert.match(snippets.nixos, /  batch\.enable = true;/);
+    assert.match(snippets.darwin, /  owner = "a\\"b\\\$\{c\}\\\\d";/);
+    assert.match(snippets.darwin, /  ownerBudgets = \{/);
+    assert.doesNotMatch(snippets.darwin, /batch\.enable/);
+  });
+});
+
+describe("pairing policy summary and expired token draft recovery", () => {
+  it("formats active pairing policy summaries and clears stale project slugs", () => {
+    assert.equal(
+      formatPairingPolicySummary({ codeRule: "person-pushed", codeProjects: "ignored-slug" }),
+      "commits a person pushed and held runs a person started",
+    );
+    assert.equal(formatPairingPolicySummary({ codeRule: "any-run", codeProjects: "" }), "any run");
+    assert.equal(
+      formatPairingPolicySummary({ codeRule: "named-projects", codeProjects: "garimpo, homelab" }),
+      "only garimpo, homelab",
+    );
+    assert.equal(
+      formatPairingPolicySummary({ codeRule: "named-projects", codeProjects: "" }),
+      "nothing yet",
+    );
+    assert.equal(formatPairingPolicySummary({ codeRule: "invalid-rule", codeProjects: "" }), null);
+  });
+
+  it("restores machine name, labels, code rule, projects, and TTL on token recovery", () => {
+    const recoveredProjects = buildPairingRecoveryDraft(
+      { machineName: "desktop-1", labels: ["nix", "workstation"] },
+      { codeRule: "named-projects", codeProjects: "garimpo, homelab", ttl: "1h" },
+    );
+    assert.deepEqual(recoveredProjects, {
+      machineName: "desktop-1",
+      labels: "nix, workstation",
+      codeRule: "named-projects",
+      codeProjects: "garimpo, homelab",
+      ttl: "1h",
+    });
+
+    const recoveredPersonPushed = buildPairingRecoveryDraft(
+      { machineName: "desktop-1", labels: [] },
+      { codeRule: "person-pushed", codeProjects: "stale-slug", ttl: "24h" },
+    );
+    assert.deepEqual(recoveredPersonPushed, {
+      machineName: "desktop-1",
+      labels: "",
+      codeRule: "person-pushed",
+      codeProjects: "",
+      ttl: "24h",
+    });
+
+    const fallback = buildPairingRecoveryDraft({ machineName: "homelab-2", labels: ["nix"] }, null);
+    assert.deepEqual(fallback, {
+      machineName: "homelab-2",
+      labels: "nix",
+      codeRule: "named-projects",
+      codeProjects: "",
+      ttl: "15m",
+    });
   });
 });
 

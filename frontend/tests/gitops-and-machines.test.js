@@ -3515,4 +3515,70 @@ describe("machines page", () => {
     assert.match(body, />podman</);
     assert.match(body, />fuzz</);
   });
+
+  it("scopes Role preset to Nix tabs, adds pause-btn id, and links publisher hint", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: null,
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workers: [
+            {
+              id: "77",
+              name: "desk-77",
+              status: "online",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 8,
+              memoryMib: 16384,
+              diskFreeMib: "100000",
+              capabilities: ["nix"],
+              labels: [],
+              maxConcurrency: 2,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: null,
+              revokedAt: null,
+            },
+          ],
+        },
+        form: {
+          action: "pair",
+          ok: true,
+          pairing: {
+            tokenId: "77",
+            token: "grp_pair_scoped_preset",
+            expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
+            machineName: "desk-77",
+            labels: [],
+          },
+        },
+      },
+    });
+
+    const tablistIdx = body.indexOf('role="tablist"');
+    const serverUrlIdx = body.indexOf('id="onboarding-server-url"');
+    assert.ok(tablistIdx >= 0 && serverUrlIdx > tablistIdx);
+
+    const cliStart = body.indexOf('id="setup-panel-cli"');
+    const nixosStart = body.indexOf('id="setup-panel-nixos"');
+    const darwinStart = body.indexOf('id="setup-panel-darwin"');
+    assert.ok(cliStart >= 0 && nixosStart > cliStart && darwinStart > nixosStart);
+
+    const cliPanel = body.slice(cliStart, nixosStart);
+    const nixosPanel = body.slice(nixosStart, darwinStart);
+    const darwinPanel = body.slice(darwinStart);
+    assert.doesNotMatch(cliPanel, /Role preset|onboarding-preset/);
+    assert.match(nixosPanel, /id="onboarding-preset-nixos"/);
+    assert.match(darwinPanel, /id="onboarding-preset-darwin"/);
+
+    assert.match(body, /id="pause-btn-77"/);
+    assert.match(
+      body,
+      /id="publisher-server-url"[^>]*aria-describedby="publisher-server-url-hint"/,
+    );
+    assert.match(body, /id="publisher-server-url-hint"/);
+  });
 });
