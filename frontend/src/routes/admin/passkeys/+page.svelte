@@ -3,15 +3,13 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
-  import {
-    AlertBanner,
-    Button,
-    FormField,
-    SectionHeading,
-    SelectInput,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { resolvePasskeyRemoveState, type RemoveDisclosureOverride } from "$lib/auth-ui";
   import { shortId } from "$lib/format";
   import type { WebAuthnSupport } from "$lib/step-up";

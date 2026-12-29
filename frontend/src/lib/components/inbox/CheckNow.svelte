@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import { Button } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
   import {
     CHECKS_HREF,
     activityText,

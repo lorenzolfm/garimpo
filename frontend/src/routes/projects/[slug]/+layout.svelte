@@ -4,7 +4,9 @@
   } from "$lib/components/DispatchRunModal.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
-  import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import { kindHref } from "$lib/inbox";
   import { normalizeDefaultBranch } from "$lib/projects";
   import {

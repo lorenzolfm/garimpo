@@ -6,7 +6,9 @@
   import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
-  import { AlertBanner, Button, TextInput } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { trapDialogTabKey } from "$lib/focus-trap";
   import { assertInvariant } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";

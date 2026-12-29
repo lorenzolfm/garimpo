@@ -1,11 +1,8 @@
 <script lang="ts">
-  import {
-    Button,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    type StatusTone,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     nextWaterfallIndex,
     type WaterfallGroupEntry,

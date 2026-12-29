@@ -2,16 +2,14 @@
   import { tick } from "svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import {
-    Button,
-    CopyButton,
-    DataTable,
-    HiddenInput,
-    SectionHeading,
-    SegmentedToggle,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { checkName } from "$lib/inbox";
   import { opinionsText, percent, timeToAction } from "$lib/sentinel";
   import {

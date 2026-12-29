@@ -2,15 +2,13 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { tick } from "svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import {
-    Button,
-    ChoiceInput,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
     COMEBACKS_WINDOW,
     INBOX_GRADES,

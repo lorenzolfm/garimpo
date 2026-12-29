@@ -149,7 +149,8 @@ before(async () => {
   copyButton = /** @type {typeof import("../src/lib/copy-button")} */ (
     await vite.ssrLoadModule("/src/lib/copy-button.ts")
   );
-  ({ AlertBanner, CopyButton } = await vite.ssrLoadModule("/src/lib/components/ui/index.ts"));
+  AlertBanner = (await vite.ssrLoadModule("/src/lib/components/ui/AlertBanner.svelte")).default;
+  CopyButton = (await vite.ssrLoadModule("/src/lib/components/ui/CopyButton.svelte")).default;
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;

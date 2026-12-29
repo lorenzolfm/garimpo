@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { assertInvariant } from "$lib/invariant";
 import { formatPoint } from "$lib/loops";
 

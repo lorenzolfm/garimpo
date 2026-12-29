@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { AlertBanner, Button } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
   import { trapDialogTabKey } from "$lib/focus-trap";
   import { assertInvariant } from "$lib/invariant";
   import { onMount } from "svelte";

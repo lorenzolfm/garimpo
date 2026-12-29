@@ -1,12 +1,11 @@
 <script lang="ts">
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    SegmentedToggle,
-    StatusBadge,
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import SegmentedToggle, {
     type SegmentedToggleOption,
-  } from "$lib/components/ui";
+  } from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     DEFAULT_MUTANT_CLUSTER_FILTER,
     PRIORITY_TIER_FILTERS,

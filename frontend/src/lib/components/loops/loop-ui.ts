@@ -1,4 +1,4 @@
-import type { TabListItem } from "$lib/components/ui";
+import type { TabListItem } from "$lib/components/ui/TabList.svelte";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import {
   LOOP_READS,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
   import { sparkline, weekOf, rowKey, type InboxGroupView } from "$lib/inbox";
   import InboxIcon, { type InboxIconName } from "./InboxIcon.svelte";
   import InboxRow from "./InboxRow.svelte";

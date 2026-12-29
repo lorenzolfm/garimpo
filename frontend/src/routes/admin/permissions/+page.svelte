@@ -4,18 +4,16 @@
   import LazyDialogFallback from "$lib/components/LazyDialogFallback.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
   import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    SegmentedToggle,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    type DataTableColumns,
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SegmentedToggle, {
     type SegmentedToggleOption,
-  } from "$lib/components/ui";
+  } from "$lib/components/ui/SegmentedToggle.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { shortId } from "$lib/format";
   import { permissionLabel } from "$lib/labels";
   import {

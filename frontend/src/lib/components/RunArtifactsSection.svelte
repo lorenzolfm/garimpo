@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
-  import { Button, SurfaceCard } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { formatBytes } from "$lib/fuzz";
   import {
     findArtifactGroupForJob,

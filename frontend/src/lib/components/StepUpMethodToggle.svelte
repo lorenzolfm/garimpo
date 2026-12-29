@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { SegmentedToggle } from "$lib/components/ui";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
   import {
     passwordStepUpLabel,
     stepUpOptions,

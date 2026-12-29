@@ -1,6 +1,10 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { Button, SelectInput, SurfaceCard, TextInput, TextareaInput } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     CHECK_QUERY_MAX_LENGTH,
     CHECK_SOURCES,
