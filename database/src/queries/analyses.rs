@@ -623,6 +623,10 @@ pub async fn latest_explanations_of(
             .select(Analysis::as_select())
             .load_at_most(connection, rows_max)
             .await?;
+        for row in &latest {
+            assert_eq!(row.state, crate::types::analyses::AnalysisState::Completed);
+            assert!(row.finding_fingerprint.is_some());
+        }
         rows.extend(latest);
     }
     assert!(rows.len() <= unique.len());

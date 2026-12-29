@@ -510,4 +510,132 @@ mod tests {
             .collect();
         assert_eq!(after_fingerprints, vec!["aa00000000000001", "aa00000000000002", due_hello]);
     }
+
+    #[tokio::test]
+    async fn latest_explanations_of_returns_latest_completed_per_fingerprint() {
+        let (test_database, client) = setup().await;
+        let fp_a =
+            database::types::sentinel::SentinelFingerprint::parse("aaaaaaaaaaaaaaaa".to_owned())
+                .unwrap();
+        let fp_b =
+            database::types::sentinel::SentinelFingerprint::parse("bbbbbbbbbbbbbbbb".to_owned())
+                .unwrap();
+        let fp_c =
+            database::types::sentinel::SentinelFingerprint::parse("cccccccccccccccc".to_owned())
+                .unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO sentinel_findings (
+                     fingerprint, probe, kind, subject, severity, title, state,
+                     evidence_json, first_seen, last_seen, absent_sweeps, updated_at
+                 )
+                 SELECT fp::sentinel_fingerprint, 'probe-a', 'alert', 'garimpo', 'warning',
+                     'alert', 'held', '{\"kind\":\"alert\"}'::jsonb, now(), now(), 0, now()
+                   FROM unnest(ARRAY['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb', 'cccccccccccccccc'])
+                     AS fp;
+                 INSERT INTO analyses (
+                     public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
+                     analyst_id, harness, input_tokens, output_tokens, summary,
+                     requested_at, finished_at, tour_json
+                 )
+                 SELECT uuidv7(), p.id, 'investigate', 'finding', 'aaaaaaaaaaaaaaaa',
+                     'completed', 1, a.id, 'claude', 1, 1, 'older summary',
+                     TIMESTAMPTZ '2026-12-28 00:00:00+00',
+                     TIMESTAMPTZ '2026-12-28 01:00:00+00', '[]'
+                   FROM projects p, analysts a WHERE p.slug = 'elo';
+                 INSERT INTO analyses (
+                     public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
+                     analyst_id, harness, input_tokens, output_tokens, summary,
+                     requested_at, finished_at, tour_json
+                 )
+                 SELECT uuidv7(), p.id, 'investigate', 'finding', 'aaaaaaaaaaaaaaaa',
+                     'completed', 1, a.id, 'claude', 1, 1, 'newer summary',
+                     TIMESTAMPTZ '2026-12-28 02:00:00+00',
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                   FROM projects p, analysts a WHERE p.slug = 'elo';
+                 INSERT INTO analyses (
+                     public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
+                     input_tokens, output_tokens, requested_at, tour_json
+                 )
+                 SELECT uuidv7(), p.id, 'investigate', 'finding', 'aaaaaaaaaaaaaaaa',
+                     'queued', 0, 0, 0, TIMESTAMPTZ '2026-12-28 04:00:00+00', '[]'
+                   FROM projects p WHERE p.slug = 'elo';
+                 INSERT INTO analyses (
+                     public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
+                     analyst_id, harness, input_tokens, output_tokens, last_failure,
+                     requested_at, finished_at, tour_json
+                 )
+                 SELECT uuidv7(), p.id, 'investigate', 'finding', 'bbbbbbbbbbbbbbbb',
+                     'failed', 3, a.id, 'claude', 1, 1, 'timeout',
+                     TIMESTAMPTZ '2026-12-28 02:00:00+00',
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                   FROM projects p, analysts a WHERE p.slug = 'elo';
+                 INSERT INTO analyses (
+                     public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
+                     analyst_id, harness, input_tokens, output_tokens, summary,
+                     requested_at, finished_at, tour_json
+                 )
+                 SELECT uuidv7(), p.id, 'investigate', 'finding', 'cccccccccccccccc',
+                     'completed', 1, a.id, 'claude', 1, 1, 'tie loser',
+                     TIMESTAMPTZ '2026-12-28 02:00:00+00',
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                   FROM projects p, analysts a WHERE p.slug = 'elo';
+                 INSERT INTO analyses (
+                     public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
+                     analyst_id, harness, input_tokens, output_tokens, summary,
+                     requested_at, finished_at, tour_json
+                 )
+                 SELECT uuidv7(), p.id, 'investigate', 'finding', 'cccccccccccccccc',
+                     'completed', 1, a.id, 'claude', 1, 1, 'tie winner',
+                     TIMESTAMPTZ '2026-12-28 02:00:00+00',
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                   FROM projects p, analysts a WHERE p.slug = 'elo';",
+            )
+            .await
+            .unwrap();
+
+        let pool = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let (empty, batch, single_a, single_b, single_c) = Box::pin(database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                let empty =
+                    database::queries::analyses::latest_explanations_of(connection, &[]).await?;
+                let batch = database::queries::analyses::latest_explanations_of(
+                    connection,
+                    &[fp_c.clone(), fp_a.clone(), fp_b.clone(), fp_a.clone()],
+                )
+                .await?;
+                let single_a =
+                    database::queries::analyses::latest_explanation_of(connection, &fp_a).await?;
+                let single_b =
+                    database::queries::analyses::latest_explanation_of(connection, &fp_b).await?;
+                let single_c =
+                    database::queries::analyses::latest_explanation_of(connection, &fp_c).await?;
+                Ok((empty, batch, single_a, single_b, single_c))
+            }),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(empty, Vec::new());
+        assert!(single_b.is_none());
+        let by_fp: std::collections::BTreeMap<_, _> =
+            batch.into_iter().map(|row| (row.finding_fingerprint.clone().unwrap(), row)).collect();
+        assert_eq!(by_fp.len(), 2);
+        assert_eq!(by_fp.get(&fp_a), single_a.as_ref());
+        assert_eq!(by_fp.get(&fp_c), single_c.as_ref());
+        assert_eq!(
+            by_fp[&fp_a].summary.as_ref().map(database::types::analyses::AnalystProse::as_str),
+            Some("newer summary")
+        );
+        assert_eq!(
+            by_fp[&fp_c].summary.as_ref().map(database::types::analyses::AnalystProse::as_str),
+            Some("tie winner")
+        );
+    }
 }

@@ -166,6 +166,8 @@ pub(super) async fn load_many(
     let chunk_size = usize::from(database::queries::analyses::LISTED_MAX);
     let ids: Vec<_> = analyses.iter().map(|analysis| analysis.id).collect();
     for chunk in ids.chunks(chunk_size) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= chunk_size);
         let results = database::queries::analyses::results_of(connection, chunk).await?;
         for cited in results.insights {
             insights_by_analysis.entry(cited.insight.analysis_id).or_default().push(cited);
@@ -181,6 +183,8 @@ pub(super) async fn load_many(
         let previous = loaded.insert(fingerprint, from_analysis(analysis, insights));
         assert!(previous.is_none(), "one latest explanation per finding fingerprint");
     }
+    assert_eq!(insights_by_analysis.len(), 0);
+    assert!(loaded.len() <= fingerprints.len());
     Ok(loaded)
 }
 
@@ -248,6 +252,9 @@ pub(super) fn enrich_with(
     write: &crate::sentinel::suggestions::SentinelWrite,
     investigation: Option<&Investigation>,
 ) -> crate::sentinel::suggestions::SentinelWrite {
+    if investigation.is_some() {
+        assert!(needs_enrichment(write));
+    }
     let mut enriched = write.clone();
     let body = match &mut enriched.write {
         crate::sentinel::SentinelWritePayload::Open { body, .. }

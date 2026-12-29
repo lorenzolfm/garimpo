@@ -1065,7 +1065,7 @@ pub enum CommitPlanOutcome {
 
 enum ActionSlot {
     Ready(Box<database::queries::sentinel::SentinelAction>),
-    PendingInsert,
+    PendingInsert(database::types::sentinel::SentinelFingerprint),
     PendingRefresh(database::types::SentinelActionId),
 }
 
@@ -1079,7 +1079,12 @@ struct PendingRefresh {
 enum PendingAction {
     Recorded(database::queries::sentinel::NewSentinelAction),
     Suggested {
-        action: database::queries::sentinel::NewSentinelAction,
+        fingerprint: database::types::sentinel::SentinelFingerprint,
+        kind: database::types::sentinel::SentinelActionKind,
+        issue: Option<database::queries::sentinel::IssueRef>,
+        grade: Option<database::types::inbox::InboxGrade>,
+        explained: bool,
+        created_at: time::OffsetDateTime,
         write: suggestions::SentinelWrite,
     },
 }
@@ -1488,10 +1493,10 @@ pub async fn commit_plan(
         }
     }
     for item in &state.pending_actions {
-        if let PendingAction::Suggested { action, write } = item
+        if let PendingAction::Suggested { fingerprint, write, .. } = item
             && investigation::needs_enrichment(write)
         {
-            enrich_fingerprints.insert(action.fingerprint.clone());
+            enrich_fingerprints.insert(fingerprint.clone());
         }
     }
     let enrich_fingerprints: Vec<_> = enrich_fingerprints.into_iter().collect();
@@ -1547,11 +1552,28 @@ pub async fn commit_plan(
         .into_iter()
         .map(|pending| match pending {
             PendingAction::Recorded(action) => action,
-            PendingAction::Suggested { mut action, write } => {
-                let enriched =
-                    investigation::enrich_with(&write, investigations.get(&action.fingerprint));
-                action.payload_json = Some(enriched.to_json());
-                action
+            PendingAction::Suggested {
+                fingerprint,
+                kind,
+                issue,
+                grade,
+                explained,
+                created_at,
+                write,
+            } => {
+                let enriched = investigation::enrich_with(&write, investigations.get(&fingerprint));
+                database::queries::sentinel::NewSentinelAction {
+                    fingerprint,
+                    kind,
+                    status: database::types::sentinel::SentinelActionStatus::Suggested,
+                    reason: None,
+                    issue,
+                    payload_json: Some(enriched.to_json()),
+                    grade,
+                    explained,
+                    created_at,
+                    completed_at: None,
+                }
             },
         })
         .collect();
@@ -1567,9 +1589,13 @@ pub async fn commit_plan(
         .into_iter()
         .map(|slot| match slot {
             ActionSlot::Ready(action) => *action,
-            ActionSlot::PendingInsert => inserted_actions
-                .next()
-                .unwrap_or_else(|| unreachable!("one inserted action per pending slot")),
+            ActionSlot::PendingInsert(expected_fingerprint) => {
+                let action = inserted_actions
+                    .next()
+                    .unwrap_or_else(|| unreachable!("one inserted action per pending slot"));
+                assert_eq!(action.fingerprint, expected_fingerprint);
+                action
+            },
             ActionSlot::PendingRefresh(id) => refreshed_by_id
                 .remove(&id)
                 .unwrap_or_else(|| unreachable!("one refreshed action per refresh slot")),
@@ -1711,7 +1737,7 @@ fn queue_recorded_if_changed(
             completed_at: Some(now),
         },
     ));
-    state.action_slots.push(ActionSlot::PendingInsert);
+    state.action_slots.push(ActionSlot::PendingInsert(fingerprint.clone()));
 }
 
 fn carry_out(
@@ -1753,21 +1779,15 @@ fn carry_out(
                 });
             }
             state.pending_actions.push(PendingAction::Suggested {
-                action: database::queries::sentinel::NewSentinelAction {
-                    fingerprint: fingerprint.clone(),
-                    kind: planned.kind,
-                    status: database::types::sentinel::SentinelActionStatus::Suggested,
-                    reason: None,
-                    issue: planned.issue,
-                    payload_json: None,
-                    grade: planned.grade.map(crate::inbox::item::to_db),
-                    explained: planned.explanation.is_some(),
-                    created_at: now,
-                    completed_at: None,
-                },
+                fingerprint: fingerprint.clone(),
+                kind: planned.kind,
+                issue: planned.issue,
+                grade: planned.grade.map(crate::inbox::item::to_db),
+                explained: planned.explanation.is_some(),
+                created_at: now,
                 write: planned.write.clone(),
             });
-            state.action_slots.push(ActionSlot::PendingInsert);
+            state.action_slots.push(ActionSlot::PendingInsert(fingerprint.clone()));
         },
         Step::Waits(_) => unreachable!("a waiting step has its suggestion"),
         Step::Started(action) => {

@@ -517,9 +517,9 @@ pub async fn replace_explanations(
     if updates.is_empty() {
         return Ok(());
     }
-    let mut seen = std::collections::BTreeSet::new();
     let mut to_delete = Vec::new();
     let mut to_upsert = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for update in updates {
         assert!(
             seen.insert(&update.fingerprint),
@@ -527,9 +527,11 @@ pub async fn replace_explanations(
         );
         match &update.explanation {
             Some(explanation) => to_upsert.push((&update.fingerprint, explanation)),
-            None => to_delete.push(update.fingerprint.clone()),
+            None => to_delete.push(&update.fingerprint),
         }
     }
+    to_delete.sort_unstable();
+    to_upsert.sort_by_key(|(fingerprint, _)| *fingerprint);
     for chunk in to_delete.chunks(usize::from(LIST_LIMIT_MAX)) {
         assert_ne!(chunk.len(), 0);
         assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
@@ -862,12 +864,13 @@ pub async fn refresh_suggestions(
     if updates.is_empty() {
         return Ok(Vec::new());
     }
-    let mut seen = std::collections::BTreeSet::new();
-    for update in updates {
-        assert!(seen.insert(update.id), "refresh_suggestions received duplicate action id");
+    let mut sorted: Vec<&RefreshSuggestion> = updates.iter().collect();
+    sorted.sort_by_key(|item| item.id);
+    for pair in sorted.windows(2) {
+        assert_ne!(pair[0].id, pair[1].id, "refresh_suggestions received duplicate action id");
     }
-    let mut refreshed = Vec::with_capacity(updates.len());
-    for chunk in updates.chunks(usize::from(LIST_LIMIT_MAX)) {
+    let mut refreshed = Vec::with_capacity(sorted.len());
+    for chunk in sorted.chunks(usize::from(LIST_LIMIT_MAX)) {
         assert_ne!(chunk.len(), 0);
         assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
         let ids: Vec<_> = chunk.iter().map(|item| item.id).collect();
@@ -1197,6 +1200,12 @@ fn plan_github_issue_sync(
     existing: &SentinelFinding,
     sync: &SyncGithubIssue,
 ) -> Option<PlannedGithubIssueSync> {
+    if existing.state == crate::types::sentinel::SentinelFindingState::Muted {
+        assert!(existing.mute_reason.is_some());
+    }
+    if existing.state == crate::types::sentinel::SentinelFindingState::Quiet {
+        assert!(existing.quiet_notified_at.is_some());
+    }
     let next_state = if existing.state == crate::types::sentinel::SentinelFindingState::Muted {
         crate::types::sentinel::SentinelFindingState::Muted
     } else {
@@ -1230,6 +1239,14 @@ fn plan_github_issue_sync(
         | crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
         | crate::types::sentinel::SentinelFindingState::Muted => existing.quiet_notified_at,
     };
+    assert_ne!(next_state, crate::types::sentinel::SentinelFindingState::Held);
+    if next_state == crate::types::sentinel::SentinelFindingState::Quiet {
+        assert!(next_quiet_notified_at.is_some());
+    }
+    if next_state == crate::types::sentinel::SentinelFindingState::Open {
+        assert!(next_hold_reason.is_none());
+        assert!(next_quiet_notified_at.is_none());
+    }
     let unchanged = existing.state == next_state
         && existing.issue_repo.as_ref() == Some(&sync.issue.reference.repo)
         && existing.issue_number == Some(sync.issue.reference.number)
@@ -1396,6 +1413,7 @@ pub async fn sync_github_issues(
     if planned.is_empty() {
         return Ok(Vec::new());
     }
+    planned.sort_by(|left, right| left.fingerprint.cmp(&right.fingerprint));
     let mut synced = Vec::with_capacity(planned.len());
     for chunk in planned.chunks(usize::from(LIST_LIMIT_MAX)) {
         assert_ne!(chunk.len(), 0);
@@ -1473,10 +1491,11 @@ pub async fn upsert_observed_findings(
     if observed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut seen = std::collections::BTreeSet::new();
-    for item in observed {
-        assert!(
-            seen.insert(&item.fingerprint),
+    let mut sorted: Vec<&UpsertObservedFinding> = observed.iter().collect();
+    sorted.sort_by(|left, right| left.fingerprint.cmp(&right.fingerprint));
+    for pair in sorted.windows(2) {
+        assert_ne!(
+            pair[0].fingerprint, pair[1].fingerprint,
             "upsert_observed_findings received duplicate fingerprint"
         );
     }
@@ -1488,8 +1507,8 @@ pub async fn upsert_observed_findings(
         crate::schema::sentinel_findings::last_seen,
         diesel::upsert::excluded(crate::schema::sentinel_findings::last_seen),
     );
-    let mut upserted = Vec::with_capacity(observed.len());
-    for chunk in observed.chunks(usize::from(LIST_LIMIT_MAX)) {
+    let mut upserted = Vec::with_capacity(sorted.len());
+    for chunk in sorted.chunks(usize::from(LIST_LIMIT_MAX)) {
         assert_ne!(chunk.len(), 0);
         assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
         let values: Vec<_> = chunk
