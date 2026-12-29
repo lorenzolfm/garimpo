@@ -6,7 +6,8 @@
   clippyFuzzRun,
   clippyGated,
   clippyIsolatedWorkersMax,
-  isolatedCrates,
+  parallelIsolatedCrates,
+  sharedIsolatedCrates,
   testRun,
   doctestLimit,
   testTools,
@@ -37,7 +38,8 @@ let
         clippyFuzzRun
         clippyGated
         clippyIsolatedWorkersMax
-        isolatedCrates
+        parallelIsolatedCrates
+        sharedIsolatedCrates
         testRun
         doctestLimit
         testTools

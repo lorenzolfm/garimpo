@@ -31,6 +31,7 @@ let
       };
     };
   packagesByName = builtins.listToAttrs (map readMember memberDirs);
+  allPackageNames = builtins.attrNames packagesByName;
   step =
     visited: _:
     lib.unique (
@@ -39,10 +40,19 @@ let
         name: builtins.filter (dep: builtins.hasAttr dep packagesByName) packagesByName.${name}.deps
       ) visited
     );
+  packageClosureOf = package: builtins.foldl' step [ package ] memberDirs;
+  closuresByName = lib.genAttrs allPackageNames packageClosureOf;
+  dependentsCount =
+    package:
+    builtins.length (
+      builtins.filter (
+        other: other != package && builtins.elem package closuresByName.${other}
+      ) allPackageNames
+    );
   closureOf =
     package:
     let
-      packages = builtins.foldl' step [ package ] memberDirs;
+      packages = packageClosureOf package;
     in
     lib.sort builtins.lessThan (map (name: packagesByName.${name}.member) packages);
   crateDirsOf =
@@ -54,7 +64,40 @@ let
       builtins.elem dir crateDirs && lib.all (crate: crate != "" && crate != ".") crateDirs
     ) "nix/crate-dirs.nix: invalid workspace crate directories for ${package}";
     crateDirs;
+  splitIsolatedCrates =
+    isolatedCrates:
+    let
+      allKnown = lib.all (crate: builtins.hasAttr crate packagesByName) isolatedCrates;
+      sharedUnsorted = builtins.filter (crate: dependentsCount crate >= 2) isolatedCrates;
+      parallelIsolatedCrates = builtins.filter (crate: dependentsCount crate < 2) isolatedCrates;
+      before = a: b: a != b && builtins.elem a closuresByName.${b};
+      sortedShared = lib.toposort before sharedUnsorted;
+      sharedIsolatedCrates =
+        assert lib.assertMsg (
+          sortedShared ? result
+        ) "nix/crate-dirs.nix: cyclic workspace dependencies among shared isolated crates";
+        sortedShared.result;
+      combined = sharedIsolatedCrates ++ parallelIsolatedCrates;
+      disjoint = lib.all (crate: !builtins.elem crate parallelIsolatedCrates) sharedIsolatedCrates;
+      sameMembers =
+        builtins.length combined == builtins.length isolatedCrates
+        && lib.sort builtins.lessThan combined == lib.sort builtins.lessThan isolatedCrates;
+    in
+    assert lib.assertMsg allKnown
+      "nix/crate-dirs.nix: isolatedCrates contains an unknown workspace crate";
+    assert lib.assertMsg disjoint
+      "nix/crate-dirs.nix: shared and parallel isolated crates must be disjoint";
+    assert lib.assertMsg sameMembers
+      "nix/crate-dirs.nix: shared and parallel isolated crates must match isolatedCrates";
+    {
+      inherit parallelIsolatedCrates sharedIsolatedCrates;
+    };
 in
 {
-  inherit closureOf crateDirsOf memberDirs;
+  inherit
+    closureOf
+    crateDirsOf
+    memberDirs
+    splitIsolatedCrates
+    ;
 }
