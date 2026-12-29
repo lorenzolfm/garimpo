@@ -1,10 +1,11 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { resolveFormLabelClass, type FormControlSize } from "./form-control";
 
   interface Props {
     for: string;
     label: string | Snippet;
-    density?: "md" | "sm";
+    density?: FormControlSize;
     labelStyle?: "uppercase" | "compact";
     class?: string;
     children: Snippet;
@@ -22,19 +23,13 @@
   const densityClasses = {
     md: "space-y-1.5",
     sm: "space-y-1",
-  } as const;
+  } as const satisfies Record<FormControlSize, string>;
 
-  const labelBaseClass =
-    "block text-xs text-fg-secondary transition-colors group-focus-within:text-fg-primary";
-
-  const labelStyleClasses = {
-    uppercase: "font-medium uppercase tracking-wider",
-    compact: "",
-  } as const;
+  const labelClass = $derived(resolveFormLabelClass(labelStyle === "compact" ? "sm" : density));
 </script>
 
 <div class={["group", densityClasses[density], className]}>
-  <label for={htmlFor} class={[labelBaseClass, labelStyleClasses[labelStyle]]}>
+  <label for={htmlFor} class={labelClass}>
     {#if typeof label === "string"}
       {label}
     {:else}

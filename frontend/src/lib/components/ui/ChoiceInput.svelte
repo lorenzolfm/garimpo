@@ -31,24 +31,25 @@
   const layoutClasses = $derived(
     layout === "card"
       ? [
-          "flex flex-col rounded-card border p-3.5 text-left transition-colors",
-          "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-fg-primary",
-          disabled ? "cursor-default" : "cursor-pointer",
-          checked && !disabled
+          "flex cursor-pointer flex-col rounded-card border p-3.5 text-left transition-colors",
+          "has-[:focus-visible]:focus-ring",
+          "has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60",
+          checked
             ? tone === "info"
               ? "border-status-info-dot bg-status-info-bg"
               : "border-fg-primary bg-surface-elevated"
             : "border-border-control bg-canvas " +
-              (disabled ? "" : "hover:border-fg-secondary hover:bg-surface-subtle"),
+              "has-[:enabled]:hover:border-fg-secondary has-[:enabled]:hover:bg-surface-subtle",
         ]
       : [
           "inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-control",
           "border px-3 text-xs font-medium transition-colors",
-          "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-fg-primary",
+          "has-[:focus-visible]:focus-ring",
+          "has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60",
           checked
             ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
             : "border-border-control bg-surface-elevated text-fg-secondary " +
-              "hover:border-fg-secondary hover:text-fg-primary",
+              "has-[:enabled]:hover:border-fg-secondary has-[:enabled]:hover:text-fg-primary",
         ],
   );
 </script>

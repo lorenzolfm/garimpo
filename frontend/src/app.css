@@ -240,6 +240,17 @@
   }
 }
 
+@utility focus-ring {
+  outline: 2px solid var(--color-fg-primary);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--color-canvas);
+
+  @media (forced-colors: active) {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
 @utility surface-card {
   background:
     linear-gradient(

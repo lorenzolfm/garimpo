@@ -3,8 +3,12 @@ import type { Snippet } from "svelte";
 export type FormControlSize = "sm" | "md";
 
 export const FORM_LABEL_CLASSES = {
-  sm: "block text-[11px] font-medium text-fg-secondary",
-  md: "block text-[11px] font-semibold uppercase tracking-wider text-fg-secondary",
+  sm:
+    "block text-[11px] font-medium text-fg-secondary transition-colors " +
+    "group-focus-within:text-fg-primary",
+  md:
+    "block text-xs font-medium uppercase tracking-wider text-fg-secondary transition-colors " +
+    "group-focus-within:text-fg-primary",
 } as const satisfies Record<FormControlSize, string>;
 
 export const TEXT_CONTROL_SIZE_CLASSES = {

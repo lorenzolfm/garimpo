@@ -13,11 +13,17 @@ let createRawSnippet;
 /** @type {import("svelte").Component<any>} */
 let FormControlWrapper;
 /** @type {import("svelte").Component<any>} */
+let FormField;
+/** @type {import("svelte").Component<any>} */
 let TextInput;
 /** @type {import("svelte").Component<any>} */
 let TextareaInput;
 /** @type {import("svelte").Component<any>} */
 let SelectInput;
+/** @type {import("svelte").Component<any>} */
+let ChoiceInput;
+/** @type {import("svelte").Component<any>} */
+let CheckboxInput;
 /** @type {import("svelte").Component<any>} */
 let SecondFactorFields;
 /** @type {typeof import("../src/lib/components/second-factor-fields")} */
@@ -44,9 +50,12 @@ before(async () => {
   FormControlWrapper = (
     await vite.ssrLoadModule("/src/lib/components/ui/FormControlWrapper.svelte")
   ).default;
+  FormField = (await vite.ssrLoadModule("/src/lib/components/ui/FormField.svelte")).default;
   TextInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextInput.svelte")).default;
   TextareaInput = (await vite.ssrLoadModule("/src/lib/components/ui/TextareaInput.svelte")).default;
   SelectInput = (await vite.ssrLoadModule("/src/lib/components/ui/SelectInput.svelte")).default;
+  ChoiceInput = (await vite.ssrLoadModule("/src/lib/components/ui/ChoiceInput.svelte")).default;
+  CheckboxInput = (await vite.ssrLoadModule("/src/lib/components/ui/CheckboxInput.svelte")).default;
   SecondFactorFields = (await vite.ssrLoadModule("/src/lib/components/SecondFactorFields.svelte"))
     .default;
   secondFactorFieldsLib = /** @type {typeof secondFactorFieldsLib} */ (
@@ -280,7 +289,7 @@ describe("accessible form controls", () => {
         component: SelectInput,
         tag: /** @type {const} */ ("select"),
         extraProps: () => ({ children: selectChildren() }),
-        mdSizeClass: "select-chevron-3 py-2 text-sm",
+        mdSizeClass: "select-chevron-3 py-2.5 text-sm",
         smSizeClass: "select-chevron-2.5 py-1.5 text-xs",
         baseFocusClass: "focus:border-fg-primary",
         supportsMono: false,
@@ -305,20 +314,21 @@ describe("accessible form controls", () => {
       const wrappedOnly = render(entry.component, {
         props: { ...entry.extraProps(), id: `${entry.name}-wrap`, wrapperClass: "mt-4" },
       });
-      assert.match(wrappedOnly.body, /<div class="space-y-1\.5 mt-4">/);
+      assert.match(wrappedOnly.body, /<div class="group space-y-1\.5 mt-4">/);
       assert.doesNotMatch(wrappedOnly.body, /<label\b/);
       findControl(wrappedOnly.body, entry.tag, `${entry.name}-wrap`);
 
       const stringLabelMd = render(entry.component, {
         props: { ...entry.extraProps(), label: "Field label" },
       });
-      assert.match(stringLabelMd.body, /<div class="space-y-1\.5">/);
+      assert.match(stringLabelMd.body, /<div class="group space-y-1\.5">/);
       const labelForMatch = stringLabelMd.body.match(/<label for="([^"]+)" class="([^"]+)"/);
       assert.ok(labelForMatch, `${entry.name} renders label with auto-generated id`);
       const [, generatedId, mdLabelClass] = labelForMatch;
       assert.equal(
         mdLabelClass,
-        "block text-[11px] font-semibold uppercase tracking-wider text-fg-secondary",
+        "block text-xs font-medium uppercase tracking-wider text-fg-secondary transition-colors " +
+          "group-focus-within:text-fg-primary",
       );
       assert.match(
         stringLabelMd.body,
@@ -335,12 +345,13 @@ describe("accessible form controls", () => {
           wrapperClass: "col-span-2",
         },
       });
-      assert.match(snippetLabelSm.body, /<div class="space-y-1\.5 col-span-2">/);
+      assert.match(snippetLabelSm.body, /<div class="group space-y-1\.5 col-span-2">/);
       assert.match(
         snippetLabelSm.body,
         new RegExp(
           `<label for="${entry.name}-sm" ` +
-            'class="block text-\\[11px\\] font-medium text-fg-secondary">',
+            'class="block text-\\[11px\\] font-medium text-fg-secondary transition-colors ' +
+            'group-focus-within:text-fg-primary">',
         ),
       );
       assert.match(snippetLabelSm.body, /<span class="custom-label">Custom<\/span>/);
@@ -690,5 +701,129 @@ describe("accessible form controls", () => {
         `SecondFactorFields must reject ${entry.label}`,
       );
     }
+  });
+
+  it("renders identical FormControlWrapper and FormField labels across layouts and sizes", () => {
+    const child = () => createRawSnippet(() => ({ render: () => '<input id="f-1" />' }));
+    for (const size of /** @type {const} */ (["md", "sm"])) {
+      const wrapperOut = render(FormControlWrapper, {
+        props: { id: "f-1", label: "Method", size, children: child() },
+      });
+      const fieldOut = render(FormField, {
+        props: { for: "f-1", label: "Method", density: size, children: child() },
+      });
+      const wrapperLabel = wrapperOut.body.match(/<label for="f-1" class="([^"]+)"/);
+      const fieldLabel = fieldOut.body.match(/<label for="f-1" class="([^"]+)"/);
+      assert.ok(wrapperLabel && fieldLabel, `expected label classes for size=${size}`);
+      assert.equal(wrapperLabel[1], fieldLabel[1]);
+      assert.match(wrapperLabel[1], /\bgroup-focus-within:text-fg-primary\b/);
+
+      /** @type {Partial<Record<"inline" | "stacked" | "grid", string>>} */
+      const classesByLayout = {};
+      for (const layout of /** @type {const} */ (["inline", "stacked", "grid"])) {
+        const out = render(SecondFactorFields, {
+          props: {
+            kindId: `sf-${layout}-${size}-kind`,
+            codeId: `sf-${layout}-${size}-code`,
+            layout,
+            size,
+            kind: "totp",
+          },
+        });
+        const kindLabel = out.body.match(
+          new RegExp(`<label for="sf-${layout}-${size}-kind" class="([^"]+)"`),
+        );
+        const codeLabel = out.body.match(
+          new RegExp(`<label for="sf-${layout}-${size}-code" class="([^"]+)"`),
+        );
+        assert.ok(kindLabel && codeLabel, `expected labels in ${layout}/${size}`);
+        assert.equal(kindLabel[1], codeLabel[1]);
+        classesByLayout[layout] = kindLabel[1];
+      }
+      assert.equal(classesByLayout.inline, classesByLayout.stacked);
+      assert.equal(classesByLayout.stacked, classesByLayout.grid);
+    }
+  });
+
+  it("applies CSS :has() disabled and focus states on ChoiceInput and CheckboxInput", () => {
+    /** @param {string} text */
+    const labelText = (text) => createRawSnippet(() => ({ render: () => `<span>${text}</span>` }));
+
+    const pillDisabled = render(ChoiceInput, {
+      props: {
+        name: "choice",
+        value: "0",
+        disabled: true,
+        children: labelText("Choose"),
+      },
+    });
+    assert.match(pillDisabled.body, /\bhas-\[:focus-visible\]:focus-ring\b/);
+    assert.match(pillDisabled.body, /\bhas-\[:disabled\]:cursor-not-allowed\b/);
+    assert.match(pillDisabled.body, /\bhas-\[:disabled\]:opacity-60\b/);
+    assert.match(pillDisabled.body, /\bhas-\[:enabled\]:hover:border-fg-secondary\b/);
+    assert.doesNotMatch(pillDisabled.body, /focus-within:outline-2/);
+
+    const cardCheckedDisabled = render(ChoiceInput, {
+      props: {
+        layout: "card",
+        tone: "strong",
+        name: "mode",
+        value: "seq",
+        checked: true,
+        disabled: true,
+        children: labelText("Sequential"),
+      },
+    });
+    assert.match(cardCheckedDisabled.body, /\bhas-\[:focus-visible\]:focus-ring\b/);
+    assert.match(cardCheckedDisabled.body, /\bhas-\[:disabled\]:cursor-not-allowed\b/);
+    assert.match(cardCheckedDisabled.body, /\bhas-\[:disabled\]:opacity-60\b/);
+    assert.match(cardCheckedDisabled.body, /\bborder-fg-primary bg-surface-elevated\b/);
+    assert.doesNotMatch(cardCheckedDisabled.body, /focus-within:outline-2/);
+
+    const cardInfoCheckedDisabled = render(ChoiceInput, {
+      props: {
+        layout: "card",
+        tone: "info",
+        name: "mode",
+        value: "info",
+        checked: true,
+        disabled: true,
+        children: labelText("Info"),
+      },
+    });
+    assert.match(cardInfoCheckedDisabled.body, /\bborder-status-info-dot bg-status-info-bg\b/);
+
+    const cardUnchecked = render(ChoiceInput, {
+      props: {
+        layout: "card",
+        name: "mode",
+        value: "par",
+        checked: false,
+        children: labelText("Parallel"),
+      },
+    });
+    assert.match(cardUnchecked.body, /\bhas-\[:enabled\]:hover:border-fg-secondary\b/);
+    assert.match(cardUnchecked.body, /\bhas-\[:enabled\]:hover:bg-surface-subtle\b/);
+
+    const checkbox = render(CheckboxInput, {
+      props: {
+        id: "dry-run",
+        label: "Dry run",
+        description: "Validate without queuing",
+      },
+    });
+    assert.match(checkbox.body, /\bhas-\[:disabled\]:cursor-not-allowed\b/);
+    assert.match(checkbox.body, /\bhas-\[:disabled\]:opacity-60\b/);
+    assert.match(checkbox.body, /\bhas-\[:enabled\]:hover:border-border-default\b/);
+    assert.doesNotMatch(checkbox.body, /focus:ring-2/);
+
+    const appCss = readFileSync("src/app.css", "utf8");
+    const focusRingUtility = appCss.match(/@utility focus-ring \{[\s\S]*?\n\}/);
+    assert.ok(focusRingUtility, "expected @utility focus-ring in src/app.css");
+    assert.match(focusRingUtility[0], /box-shadow: 0 0 0 2px var\(--color-canvas\)/);
+    assert.match(
+      focusRingUtility[0],
+      /@media \(forced-colors: active\) \{[\s\S]*outline: 2px solid Highlight/,
+    );
   });
 });

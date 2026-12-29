@@ -23,7 +23,9 @@
   for={id}
   class={[
     "flex cursor-pointer items-start gap-2.5 rounded-control border border-border-subtle",
-    "bg-surface-subtle/60 px-3 py-2 text-xs transition-colors hover:border-border-default",
+    "bg-surface-subtle/60 px-3 py-2 text-xs transition-colors",
+    "has-[:enabled]:hover:border-border-default",
+    "has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60",
     className,
   ]}
 >
@@ -33,8 +35,7 @@
     {...rest}
     bind:checked
     class="mt-0.5 h-4 w-4 shrink-0 rounded border border-border-control bg-canvas accent-fg-primary
-           focus:ring-2 focus:ring-fg-primary disabled:cursor-not-allowed
-           disabled:opacity-60"
+           disabled:cursor-not-allowed"
   />
   <span class="min-w-0 space-y-0.5">
     <span class="block font-medium text-fg-primary">{label}</span>

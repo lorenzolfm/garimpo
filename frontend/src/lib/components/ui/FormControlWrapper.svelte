@@ -16,7 +16,7 @@
 </script>
 
 {#if resolved.hasWrapper}
-  <div class={["space-y-1.5", resolved.wrapperClass]}>
+  <div class={["group space-y-1.5", resolved.wrapperClass]}>
     {#if label !== undefined}
       <label for={id} class={resolved.labelClass}>
         {#if typeof label === "string"}
