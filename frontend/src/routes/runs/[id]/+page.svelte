@@ -1,7 +1,7 @@
 <script lang="ts">
   import { failureCauseDescription } from "$lib/failures";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { viewerZone } from "$lib/viewer-zone.svelte";
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
@@ -2242,7 +2242,9 @@
                 value={() =>
                   joinJobLogText(
                     logs[selectedJob.id],
-                    showTimes ? { startedAt: selectedJob.startedAt, zone: $viewerZone } : null,
+                    showTimes
+                      ? { startedAt: selectedJob.startedAt, zone: viewerZone.current }
+                      : null,
                   )}
                 resetKey={`${runId}:${selectedJob.id}`}
                 disabled={!hasOutput}
