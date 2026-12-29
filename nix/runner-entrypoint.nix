@@ -3,6 +3,72 @@
   systems,
 }:
 let
+  strykerWrapperConfig = pkgs.writeText "garimpo-stryker.config.mjs" ''
+    import fs from "node:fs";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+
+    const baseDir = process.env.GARIMPO_STRYKER_BASE_DIR;
+    const reportPath = process.env.GARIMPO_STRYKER_REPORT_PATH;
+    const tempDir = process.env.GARIMPO_STRYKER_TEMP_DIR;
+    if (!baseDir || !reportPath || !tempDir) {
+      throw new Error("missing garimpo stryker wrapper environment variables");
+    }
+    const names = [
+      "stryker.conf.json",
+      "stryker.conf.js",
+      "stryker.conf.mjs",
+      "stryker.conf.cjs",
+      "stryker.config.json",
+      "stryker.config.js",
+      "stryker.config.mjs",
+      "stryker.config.cjs",
+      ".stryker.conf.json",
+      ".stryker.conf.js",
+      ".stryker.conf.mjs",
+      ".stryker.conf.cjs",
+      ".stryker.config.json",
+      ".stryker.config.js",
+      ".stryker.config.mjs",
+      ".stryker.config.cjs",
+    ];
+    let base = {};
+    for (const name of names) {
+      const candidate = path.join(baseDir, name);
+      if (!fs.existsSync(candidate)) {
+        continue;
+      }
+      if (name.endsWith(".json")) {
+        base = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      } else {
+        const loaded = await import(pathToFileURL(candidate).href);
+        const exported = loaded.default;
+        if (!exported || typeof exported !== "object" || Array.isArray(exported)) {
+          throw new Error("invalid stryker config default export in " + candidate);
+        }
+        base = { ...exported };
+      }
+      break;
+    }
+    const existingJsonReporter =
+      base.jsonReporter &&
+      typeof base.jsonReporter === "object" &&
+      !Array.isArray(base.jsonReporter)
+        ? base.jsonReporter
+        : {};
+    export default {
+      ...base,
+      reporters: ["json"],
+      jsonReporter: {
+        ...existingJsonReporter,
+        fileName: reportPath,
+      },
+      tempDirName: tempDir,
+      inPlace: false,
+      fileLogLevel: "off",
+    };
+  '';
+
   runnerEntrypoint = pkgs.writeShellApplication {
     name = "garimpo-job-run";
     runtimeInputs = [
@@ -17,6 +83,7 @@ let
       umask 077
 
       readonly SEGMENT_BYTES_MAX=255
+      readonly MUTATION_DIR_BYTES_MAX=256
       readonly PATH_BYTES_MAX=4096
       readonly CRASH_KIND_BYTES_MAX=9
       readonly SHA256_HEX_LEN=64
@@ -146,13 +213,13 @@ let
 
       normalize_rel_dir() {
         local LC_ALL=C
-        local name="$1" value="$2" segment
+        local name="$1" value="$2" segment rest
         [ -n "$name" ] || die 1 "internal invariant: empty relative directory variable name"
         if [ -z "$value" ]; then
           die 64 "$name must not be empty"
         fi
-        if [ "''${#value}" -gt "$PATH_BYTES_MAX" ]; then
-          die 64 "$name exceeds $PATH_BYTES_MAX bytes"
+        if [ "''${#value}" -gt "$MUTATION_DIR_BYTES_MAX" ]; then
+          die 64 "$name exceeds $MUTATION_DIR_BYTES_MAX bytes"
         fi
         if [[ "$value" == /* ]]; then
           die 64 "$name must be a relative path: $value"
@@ -166,8 +233,10 @@ let
         if [ -z "$value" ] || [[ "$value" == */ ]]; then
           die 64 "$name is not a valid relative directory: $value"
         fi
-        local IFS='/'
-        for segment in $value; do
+        rest="$value/"
+        while [ -n "$rest" ]; do
+          segment="''${rest%%/*}"
+          rest="''${rest#*/}"
           if [ -z "$segment" ] || [ "$segment" = "." ] || [ "$segment" = ".." ]; then
             die 64 "$name contains invalid path segment: $value"
           fi
@@ -209,23 +278,53 @@ let
 
       reject_stryker_override() {
         local arg
+        if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
+          die 64 "do not pass positional config file $1; garimpo-job-run manages Stryker config"
+        fi
         for arg in "$@"; do
           case "$arg" in
-            --) return 0 ;;
-            --reporters | --reporters=* | --jsonReporter | --jsonReporter=* \
-              | --jsonReporter.* | --json-reporter | --json-reporter=* | --json-reporter.* \
+            -- | -b | -b* \
+              | --reporters | --reporters=* \
+              | --jsonReporter | --jsonReporter=* | --jsonReporter.* \
+              | --json-reporter | --json-reporter=* | --json-reporter.* \
+              | --reportFileName | --reportFileName=* \
+              | --report-file-name | --report-file-name=* \
               | --inPlace | --inPlace=* | --in-place | --in-place=* \
-              | --tempDirName | --tempDirName=* | --temp-dir-name | --temp-dir-name=*)
-              die 64 "do not pass $arg; garimpo-job-run manages Stryker JSON report output"
+              | --tempDirName | --tempDirName=* | --temp-dir-name | --temp-dir-name=* \
+              | --cleanTempDir | --cleanTempDir=* | --clean-temp-dir | --clean-temp-dir=* \
+              | --configFile | --configFile=* | --config-file | --config-file=* \
+              | --buildCommand | --buildCommand=* | --build-command | --build-command=* \
+              | --commandRunner | --commandRunner=* | --commandRunner.* \
+              | --command-runner | --command-runner=* | --command-runner.* \
+              | --testRunner | --testRunner=* | --test-runner | --test-runner=* \
+              | --testRunnerNodeArgs | --testRunnerNodeArgs=* \
+              | --test-runner-node-args | --test-runner-node-args=* \
+              | --checkerNodeArgs | --checkerNodeArgs=* \
+              | --checker-node-args | --checker-node-args=* \
+              | --plugins | --plugins=* \
+              | --appendPlugins | --appendPlugins=* \
+              | --append-plugins | --append-plugins=* \
+              | --timeoutMS | --timeoutMS=* | --timeout-ms | --timeout-ms=* \
+              | --timeoutFactor | --timeoutFactor=* | --timeout-factor | --timeout-factor=* \
+              | --dryRunTimeoutMinutes | --dryRunTimeoutMinutes=* \
+              | --dry-run-timeout-minutes | --dry-run-timeout-minutes=* \
+              | --incremental | --incremental=* \
+              | --incrementalFile | --incrementalFile=* \
+              | --incremental-file | --incremental-file=* \
+              | --fileLogLevel | --fileLogLevel=* | --file-log-level | --file-log-level=* \
+              | --dashboard | --dashboard=* | --dashboard.*)
+              die 64 "do not pass $arg; garimpo-job-run manages Stryker execution and output"
               ;;
           esac
         done
       }
 
       verify_no_symlink_ancestors() {
-        local current="$1" rel="$2" segment
-        local IFS='/'
-        for segment in $rel; do
+        local current="$1" rel="$2" segment rest
+        rest="$rel/"
+        while [ -n "$rest" ]; do
+          segment="''${rest%%/*}"
+          rest="''${rest#*/}"
           [ -n "$segment" ] || continue
           current="$current/$segment"
           if [ -L "$current" ]; then
@@ -1256,6 +1355,10 @@ let
 
       if [ "$mutation_tool" = "stryker" ]; then
         stryker_report="$mutants_out/mutation-report.json"
+        stryker_tmp="$run_tmp/stryker-tmp"
+        stryker_config="$run_tmp/garimpo-stryker.config.mjs"
+        mkdir --parents -- "$stryker_tmp"
+        cp -- "${strykerWrapperConfig}" "$stryker_config"
         if [ -n "$mutation_dir" ]; then
           verify_no_symlink_ancestors "$PWD" "$mutation_dir"
           if [ ! -d "$mutation_dir" ] || [ -L "$mutation_dir" ]; then
@@ -1263,17 +1366,28 @@ let
           fi
           cd -- "$mutation_dir"
         fi
+        export GARIMPO_STRYKER_BASE_DIR="$PWD"
+        export GARIMPO_STRYKER_REPORT_PATH="$stryker_report"
+        export GARIMPO_STRYKER_TEMP_DIR="$stryker_tmp"
         if is_stryker_run_cmd "$@"; then
           stryker_bin="$1"
           shift 2
           mutation_cmd=(
-            "$stryker_bin" run --reporters json --jsonReporter.fileName "$stryker_report" "$@"
+            "$stryker_bin" run "$stryker_config"
+            --reporters json
+            --tempDirName "$stryker_tmp"
+            --fileLogLevel off
+            "$@"
           )
         else
           stryker_bin="$1"
           shift
           mutation_cmd=(
-            "$stryker_bin" --reporters json --jsonReporter.fileName "$stryker_report" "$@"
+            "$stryker_bin" "$stryker_config"
+            --reporters json
+            --tempDirName "$stryker_tmp"
+            --fileLogLevel off
+            "$@"
           )
         fi
       elif is_cargo_mutants_cmd "$@"; then
@@ -1600,8 +1714,14 @@ let
     if [ "''${1:-}" = "run" ]; then
       shift
     fi
+    config_file=""
+    if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
+      config_file="$1"
+      shift
+    fi
     reporters=""
-    report_file=""
+    temp_dir=""
+    file_log_level=""
     saw_extra=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -1609,8 +1729,12 @@ let
           reporters="$2"
           shift 2
           ;;
-        --jsonReporter.fileName)
-          report_file="$2"
+        --tempDirName)
+          temp_dir="$2"
+          shift 2
+          ;;
+        --fileLogLevel)
+          file_log_level="$2"
           shift 2
           ;;
         --concurrency)
@@ -1618,14 +1742,19 @@ let
           shift 2
           ;;
         *)
-          shift
+          exit 96
           ;;
       esac
     done
-    [ -n "$report_file" ] || exit 97
+    [ -n "$config_file" ] && [ -f "$config_file" ] || exit 97
+    [ -n "$temp_dir" ] && [ -d "$temp_dir" ] || exit 95
+    [ "$file_log_level" = "off" ] || exit 94
+    report_file="''${GARIMPO_STRYKER_REPORT_PATH:-}"
+    [ -n "$report_file" ] || exit 93
     if [ -n "''${MOCK_ARGS_LOG:-}" ]; then
-      printf 'cwd=%s\nreporters=%s\nfile=%s\nextra=%s\n' \
-        "$PWD" "$reporters" "$report_file" "$saw_extra" > "$MOCK_ARGS_LOG"
+      printf 'cwd=%s\nconfig=%s\nreporters=%s\ntemp=%s\nfile_log=%s\nfile=%s\nextra=%s\n' \
+        "$PWD" "$config_file" "$reporters" "$temp_dir" "$file_log_level" "$report_file" \
+        "$saw_extra" > "$MOCK_ARGS_LOG"
     fi
     case "''${MOCK_MODE:-normal}" in
       normal)
@@ -2557,8 +2686,15 @@ let
           assert_eq "$status" "0" "stryker exit code"
           grep --quiet --fixed-strings "cwd=$work/frontend" "$args_log" \
             || fail "stryker did not enter GARIMPO_MUTATION_DIR"
+          grep --quiet --extended-regexp \
+            "^config=$tmp/garimpo-run\.[^/]+/garimpo-stryker\.config\.mjs$" "$args_log" \
+            || fail "stryker missing generated wrapper config"
           grep --quiet --fixed-strings "reporters=json" "$args_log" \
             || fail "stryker missing --reporters json"
+          grep --quiet --extended-regexp "^temp=$tmp/garimpo-run\.[^/]+/stryker-tmp$" \
+            "$args_log" || fail "stryker missing isolated --tempDirName"
+          grep --quiet --fixed-strings "file_log=off" "$args_log" \
+            || fail "stryker missing --fileLogLevel off"
           grep --quiet --fixed-strings "extra=1" "$args_log" \
             || fail "stryker missing forwarded scope args"
           [ -f "$report/mutation-report.json" ] || fail "missing copied mutation-report.json"
@@ -2581,17 +2717,52 @@ let
           ) || status=$?
           assert_eq "$status" "1" "symlinked stryker report rejected"
 
+          local bad_flag
+          for bad_flag in "--reporters" "--buildCommand=id" "-bid" "--plugins=evil" \
+            "--testRunner=command" "--configFile=evil.mjs" "--" "evil.config.mjs"; do
+            status=0
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-bad-flag" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+              garimpo-job-run ${mockStryker} run "$bad_flag" > /dev/null 2>&1 || status=$?
+            assert_eq "$status" "64" "stryker forbidden arg rejected: $bad_flag"
+          done
+
+          local overlong_dir
+          overlong_dir="$(printf 'a%.0s' {1..257})"
           status=0
           TMPDIR="$tmp" \
-          GARIMPO_RUN_ID="stryker-bad-flag" \
+          GARIMPO_RUN_ID="stryker-long-dir" \
           GARIMPO_PROJECT="web" \
           GARIMPO_TARGET="frontend-stryker" \
           GARIMPO_KIND="mutation" \
           GARIMPO_MUTATION_TOOL="stryker" \
+          GARIMPO_MUTATION_DIR="$overlong_dir" \
           GARIMPO_COMMIT_SHA="a1b2c3d" \
           GARIMPO_DATA_DIR="$data" \
-            garimpo-job-run ${mockStryker} run --reporters html > /dev/null 2>&1 || status=$?
-          assert_eq "$status" "64" "stryker reporter override rejected"
+            garimpo-job-run ${mockStryker} run > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "64" "overlong GARIMPO_MUTATION_DIR rejected"
+
+          status=0
+          (
+            cd "$work"
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-glob-dir" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_MUTATION_DIR="front*" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+              garimpo-job-run ${mockStryker} run > /dev/null 2>&1
+          ) || status=$?
+          assert_eq "$status" "1" "glob in GARIMPO_MUTATION_DIR must not expand to frontend"
 
           status=0
           TMPDIR="$tmp" \

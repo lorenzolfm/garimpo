@@ -1,9 +1,24 @@
-import type { ListMutationJobsRequest } from "$lib/proto/garimpo/v1/runs";
+import { MutationTool, type ListMutationJobsRequest } from "$lib/proto/garimpo/v1/runs";
 import { JobState } from "$lib/proto/garimpo/v1/types";
+import type { MutationToolName } from "$lib/mutants";
 import { isValidMutationShardCount } from "$lib/schedule";
 import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
 
 const REPORTS_PER_PAGE = 4;
+
+function validateJobTool(jobId: string, tool: MutationTool | undefined): MutationToolName {
+  if (
+    tool === undefined ||
+    tool === MutationTool.UNSPECIFIED ||
+    tool === MutationTool.CARGO_MUTANTS
+  ) {
+    return "cargo_mutants";
+  }
+  if (tool === MutationTool.STRYKER) {
+    return "stryker";
+  }
+  throw new InvalidResponseError(`MutationJob ${jobId} has unknown tool ${String(tool)}`);
+}
 
 function validateJobShard(
   jobId: string,
@@ -47,7 +62,7 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
         jobId,
         runId: job.runId.toString(),
         target: job.target,
-        tool: job.tool === "stryker" ? ("stryker" as const) : ("cargo_mutants" as const),
+        tool: validateJobTool(jobId, job.tool),
         incomplete: job.state === JobState.INCOMPLETE,
         shardIndex: shard.shardIndex,
         shardCount: shard.shardCount,

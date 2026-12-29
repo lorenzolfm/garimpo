@@ -2002,6 +2002,7 @@ mod tests {
                     ("runs[].target_name", "String"),
                     ("runs[].tested", "Option<u64>"),
                     ("runs[].timeout", "Option<u64>"),
+                    ("runs[].tool", "String"),
                     ("runs[].top_surviving_mutants", "Vec<McpSurvivingMutantOutput>"),
                     ("runs[].top_surviving_mutants[].column", "u32"),
                     ("runs[].top_surviving_mutants[].file", "String"),

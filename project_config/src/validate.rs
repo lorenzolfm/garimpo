@@ -105,18 +105,18 @@ pub(crate) fn validate(
     }
 
     let mut seen_names = std::collections::BTreeSet::new();
-    let mut mutation_names = std::collections::BTreeSet::new();
+    let mut mutation_tools = std::collections::BTreeMap::new();
 
     for (index, target) in raw.fuzz_targets.iter().enumerate().take(TARGETS_MAX) {
         validate_fuzz_target(index, target, &mut seen_names, &mut errors);
     }
 
     for (index, target) in raw.mutation_targets.iter().enumerate().take(TARGETS_MAX) {
-        validate_mutation_target(index, target, &mut seen_names, &mut mutation_names, &mut errors);
+        validate_mutation_target(index, target, &mut seen_names, &mut mutation_tools, &mut errors);
     }
 
     if let Some(diff) = &raw.mutation_diff {
-        validate_mutation_diff(diff, &mutation_names, &mut errors);
+        validate_mutation_diff(diff, &mutation_tools, &mut errors);
     }
     let priority_path_prefixes = validate_mutation_triage(&raw.mutation_triage, &mut errors);
     if let Some(minutes) = &raw.machine_minutes {
@@ -136,7 +136,10 @@ pub(crate) fn validate(
     assert!(raw.triggers.schedules.len() <= TRIGGER_SCHEDULES_MAX);
     assert!(priority_path_prefixes.len() <= PRIORITY_PATH_PREFIXES_MAX);
     if let Some(diff) = &raw.mutation_diff {
-        assert!(mutation_names.contains(diff.target.as_str()));
+        assert_eq!(
+            mutation_tools.get(diff.target.as_str()).copied(),
+            Some(crate::schema::MutationTool::CargoMutants)
+        );
         assert!(diff.timeout_seconds >= MUTATION_DIFF_TIMEOUT_SECONDS_MIN);
         assert!(diff.timeout_seconds <= MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
     }
@@ -194,19 +197,34 @@ pub(crate) fn validate(
         mutation_targets: raw
             .mutation_targets
             .into_iter()
-            .map(|target| crate::schema::MutationTarget {
-                name: target.name,
-                image: target.image,
-                nix_flake_attr: target.nix_flake_attr,
-                tool: target.tool,
-                package: target.package,
-                directory: target.directory.as_deref().and_then(normalize_priority_path_prefix),
-                scope: target.scope,
-                default_duration_seconds: target.default_duration_seconds,
-                default_overrun_policy: target.default_overrun_policy,
-                cpu_millicores: target.cpu_millicores,
-                memory_mib: target.memory_mib,
-                ci_slot_weight: target.ci_slot_weight,
+            .map(|target| {
+                let tool_config = match target.tool {
+                    crate::schema::MutationTool::CargoMutants => {
+                        assert!(target.directory.is_none());
+                        crate::schema::MutationTargetTool::CargoMutants { package: target.package }
+                    },
+                    crate::schema::MutationTool::Stryker => {
+                        assert!(target.package.is_none());
+                        let directory = target.directory.as_deref().map(|raw_dir| {
+                            normalize_priority_path_prefix(raw_dir).unwrap_or_else(|| {
+                                unreachable!("validated stryker directory must normalize")
+                            })
+                        });
+                        crate::schema::MutationTargetTool::Stryker { directory }
+                    },
+                };
+                crate::schema::MutationTarget {
+                    name: target.name,
+                    image: target.image,
+                    nix_flake_attr: target.nix_flake_attr,
+                    tool_config,
+                    scope: target.scope,
+                    default_duration_seconds: target.default_duration_seconds,
+                    default_overrun_policy: target.default_overrun_policy,
+                    cpu_millicores: target.cpu_millicores,
+                    memory_mib: target.memory_mib,
+                    ci_slot_weight: target.ci_slot_weight,
+                }
             })
             .collect(),
         mutation_diff: raw.mutation_diff.map(|diff| crate::schema::MutationDiffConfig {
@@ -451,13 +469,13 @@ fn validate_mutation_target(
     index: usize,
     target: &crate::schema::RawMutationTarget,
     seen_names: &mut std::collections::BTreeSet<String>,
-    mutation_names: &mut std::collections::BTreeSet<String>,
+    mutation_tools: &mut std::collections::BTreeMap<String, crate::schema::MutationTool>,
     errors: &mut Vec<crate::error::ValidationError>,
 ) {
     assert!(index < TARGETS_MAX);
     let prefix = format!("mutation_targets[{index}]");
     if validate_target_name(&prefix, &target.name, seen_names, errors) {
-        mutation_names.insert(target.name.clone());
+        mutation_tools.insert(target.name.clone(), target.tool);
     }
     validate_image(&prefix, &target.image, errors);
     if let Some(attr) = &target.nix_flake_attr
@@ -513,9 +531,13 @@ fn validate_mutation_target(
     }
     for (arg_index, arg) in target.scope.iter().enumerate().take(SCOPE_ARGS_MAX) {
         assert!(arg_index < SCOPE_ARGS_MAX);
+        let leading_stryker_positional = target.tool == crate::schema::MutationTool::Stryker
+            && arg_index == 0
+            && !arg.starts_with('-');
         if arg.len() > SCOPE_ARG_MAX_LEN
             || arg.trim().is_empty()
             || arg.chars().any(char::is_control)
+            || leading_stryker_positional
             || is_forbidden_mutation_scope_arg(target.tool, arg)
         {
             errors.push(crate::error::ValidationError::InvalidScopeArg {
@@ -536,14 +558,24 @@ fn validate_mutation_target(
 
 fn validate_mutation_diff(
     diff: &crate::schema::RawMutationDiffConfig,
-    mutation_names: &std::collections::BTreeSet<String>,
+    mutation_tools: &std::collections::BTreeMap<String, crate::schema::MutationTool>,
     errors: &mut Vec<crate::error::ValidationError>,
 ) {
-    if !mutation_names.contains(diff.target.as_str()) {
-        errors.push(crate::error::ValidationError::UnknownMutationDiffTarget {
-            path: String::from("mutation_diff.target"),
-            value: diff.target.clone(),
-        });
+    match mutation_tools.get(diff.target.as_str()).copied() {
+        Some(crate::schema::MutationTool::CargoMutants) => {},
+        Some(tool) => {
+            errors.push(crate::error::ValidationError::MutationFieldNotAllowed {
+                path: String::from("mutation_diff.target"),
+                field: "mutation_diff",
+                tool: tool.as_str(),
+            });
+        },
+        None => {
+            errors.push(crate::error::ValidationError::UnknownMutationDiffTarget {
+                path: String::from("mutation_diff.target"),
+                value: diff.target.clone(),
+            });
+        },
     }
     check_bounds(
         "mutation_diff.timeout_seconds",
@@ -1011,15 +1043,51 @@ pub fn is_forbidden_mutation_scope_arg(tool: crate::schema::MutationTool, arg: &
         crate::schema::MutationTool::Stryker => {
             matches!(
                 flag,
-                "--reporters"
+                "--" | "-b"
+                    | "--reporters"
                     | "--jsonReporter"
                     | "--json-reporter"
+                    | "--reportFileName"
+                    | "--report-file-name"
                     | "--inPlace"
                     | "--in-place"
                     | "--tempDirName"
                     | "--temp-dir-name"
-            ) || flag.starts_with("--jsonReporter.")
+                    | "--cleanTempDir"
+                    | "--clean-temp-dir"
+                    | "--configFile"
+                    | "--config-file"
+                    | "--buildCommand"
+                    | "--build-command"
+                    | "--commandRunner"
+                    | "--command-runner"
+                    | "--testRunner"
+                    | "--test-runner"
+                    | "--testRunnerNodeArgs"
+                    | "--test-runner-node-args"
+                    | "--checkerNodeArgs"
+                    | "--checker-node-args"
+                    | "--plugins"
+                    | "--appendPlugins"
+                    | "--append-plugins"
+                    | "--timeoutMS"
+                    | "--timeout-ms"
+                    | "--timeoutFactor"
+                    | "--timeout-factor"
+                    | "--dryRunTimeoutMinutes"
+                    | "--dry-run-timeout-minutes"
+                    | "--incremental"
+                    | "--incrementalFile"
+                    | "--incremental-file"
+                    | "--fileLogLevel"
+                    | "--file-log-level"
+                    | "--dashboard"
+            ) || arg.starts_with("-b")
+                || flag.starts_with("--jsonReporter.")
                 || flag.starts_with("--json-reporter.")
+                || flag.starts_with("--commandRunner.")
+                || flag.starts_with("--command-runner.")
+                || flag.starts_with("--dashboard.")
         },
     }
 }

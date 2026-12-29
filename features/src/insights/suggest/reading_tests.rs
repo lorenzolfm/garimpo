@@ -197,7 +197,7 @@ fn the_mutation_rule_reads_well() {
             }],
             sample_survivors: vec!["12:4 replace == with !=".to_owned()],
             sample_diffs: Vec::new(),
-            exclude_re: r"parser/src/header\.rs:.*parse_header".to_owned(),
+            exclude_re: Some(r"parser/src/header\.rs:.*parse_header".to_owned()),
             run_id: None,
         }];
         let card = only(&inputs);

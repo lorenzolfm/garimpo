@@ -1495,6 +1495,13 @@ scope = [
   "--jsonReporter.fileName=/tmp/out.json",
   "--inPlace",
   "--tempDirName=tmp",
+  "--buildCommand=id",
+  "-bid",
+  "--commandRunner.command=id",
+  "--testRunner=command",
+  "--plugins=evil",
+  "--configFile=evil.mjs",
+  "--",
 ]
 default_duration_seconds = 1800
 default_overrun_policy = "kill_at_end"
@@ -1510,6 +1517,11 @@ default_duration_seconds = 1800
 default_overrun_policy = "kill_at_end"
 cpu_millicores = 2000
 memory_mib = 2048
+
+[mutation_diff]
+enabled = true
+target = "stryker-bad"
+timeout_seconds = 600
 "#;
     let errors = project_config::parse(invalid).unwrap_err().into_vec();
     assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
@@ -1521,27 +1533,58 @@ memory_mib = 2048
         path: String::from("mutation_targets[0].directory"),
         value: String::from("../frontend"),
     }));
-    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
-        path: String::from("mutation_targets[0].scope[0]"),
-        value: String::from("--reporters"),
-    }));
-    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
-        path: String::from("mutation_targets[0].scope[2]"),
-        value: String::from("--jsonReporter.fileName=/tmp/out.json"),
-    }));
-    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
-        path: String::from("mutation_targets[0].scope[3]"),
-        value: String::from("--inPlace"),
-    }));
-    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
-        path: String::from("mutation_targets[0].scope[4]"),
-        value: String::from("--tempDirName=tmp"),
-    }));
+    for (idx, value) in [
+        (0, "--reporters"),
+        (2, "--jsonReporter.fileName=/tmp/out.json"),
+        (3, "--inPlace"),
+        (4, "--tempDirName=tmp"),
+        (5, "--buildCommand=id"),
+        (6, "-bid"),
+        (7, "--commandRunner.command=id"),
+        (8, "--testRunner=command"),
+        (9, "--plugins=evil"),
+        (10, "--configFile=evil.mjs"),
+        (11, "--"),
+    ] {
+        assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
+            path: format!("mutation_targets[0].scope[{idx}]"),
+            value: String::from(value),
+        }));
+    }
     assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
         path: String::from("mutation_targets[1].directory"),
         field: "directory",
         tool: "cargo_mutants",
     }));
+    assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
+        path: String::from("mutation_diff.target"),
+        field: "mutation_diff",
+        tool: "stryker",
+    }));
+
+    let positional_config = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "frontend"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+scope = ["evil.config.mjs"]
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+"#;
+    assert_eq!(
+        project_config::parse(positional_config).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::InvalidScopeArg {
+            path: String::from("mutation_targets[0].scope[0]"),
+            value: String::from("evil.config.mjs"),
+        }]
+    );
 
     let unknown_tool = r#"
 [project]

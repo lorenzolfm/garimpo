@@ -51,7 +51,7 @@ segment **before** touching `/data` or spawning the target executable.
 | `GARIMPO_TIME_BUDGET_SECONDS` | Fuzz only | - | Positive integer (`^[1-9][0-9]*$`, <= 9 digits). |
 | `GARIMPO_SEED_CORPUS_DIR` | No | - | Optional baked-in seed corpus dir; normalized abs path. |
 | `GARIMPO_MUTATION_TOOL` | No | `cargo_mutants` | Mutation only: `cargo_mutants` or `stryker`. |
-| `GARIMPO_MUTATION_DIR` | No | - | Stryker only: relative dir (`<= 256` B, no `..` or `/`). |
+| `GARIMPO_MUTATION_DIR` | No | - | Stryker only: relative dir (`<= 256` B, no leading `/` or `..`). |
 | `GARIMPO_WORKER_UID` | Kubernetes only | - | Worker UID in decimal, 1 through 4294967294. |
 | `TMPDIR` | No | `/tmp` | Writable ephemeral abs path, disjoint from data dir. |
 
@@ -144,14 +144,23 @@ out of memory or its machine loses power, thus keeps what it tested up to the la
 
 #### `stryker`
 
-1. Rejects any caller-supplied `--reporters`, `--jsonReporter.fileName`, or `--reportFileName` flag
-   so report routing cannot be redirected away from the wrapper.
-2. Creates `/data/projects/<project>/reports/<run_id>` and an isolated per-run scratch directory
-   (`$TMPDIR/garimpo-run.XXXXXX/stryker-out`). If `GARIMPO_MUTATION_DIR` is set, enters that
-   relative directory before invoking Stryker.
-3. Runs `stryker run` with `--reporters json` and
-   `--jsonReporter.fileName <stryker-out>/mutation-report.json` inserted right after `stryker run`,
-   forwarding `SIGTERM` and `SIGINT` to the child.
+1. Rejects positional config files, `--`, and caller-supplied overrides that alter reporting,
+   sandbox/temp paths, commands, plugins, timeouts, or logging (`--reporters`, `--jsonReporter*`,
+   `--reportFileName`, `--inPlace`, `--tempDirName`, `--cleanTempDir`, `--configFile`,
+   `-b`/`--buildCommand`, `--commandRunner*`, `--testRunner*`, `--checkerNodeArgs`,
+   `--plugins`/`--appendPlugins`, `--timeout*`/`--dryRunTimeoutMinutes`, `--incremental*`,
+   `--fileLogLevel`, `--dashboard*`).
+2. Creates `/data/projects/<project>/reports/<run_id>` and isolated per-run scratch directories
+   under `$TMPDIR/garimpo-run.XXXXXX` (`mutants-out` for the report and `stryker-tmp` for the
+   sandbox) so Stryker runs cleanly on a read-only container root filesystem. If
+   `GARIMPO_MUTATION_DIR` is set, verifies no symlink ancestors and enters that relative directory
+   before invoking Stryker.
+3. Generates an ESM wrapper config (`$TMPDIR/garimpo-run.XXXXXX/garimpo-stryker.config.mjs`) that
+   loads any existing project Stryker config in the working directory and forces
+   `reporters: ["json"]`, `jsonReporter.fileName` into `mutants-out/mutation-report.json`,
+   `tempDirName` into `stryker-tmp`, `inPlace: false`, and `fileLogLevel: "off"`. Runs
+   `stryker run <wrapper-config> --reporters json --tempDirName <stryker-tmp> --fileLogLevel off`
+   followed by the allowed scope args, forwarding `SIGTERM` and `SIGINT` to the child.
 4. After the child exits, rejects symlinked report outputs and atomically copies the generated JSON
    report to `/data/projects/<project>/reports/<run_id>/mutation-report.json` with the worker read
    ACL.

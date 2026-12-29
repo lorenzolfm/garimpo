@@ -405,7 +405,14 @@ impl StrykerStatus {
     }
 }
 
+const STRYKER_SCHEMA_VERSION_BYTES_MAX: usize = 32;
+
+const _: () = assert!(STRYKER_SCHEMA_VERSION_BYTES_MAX > 0);
+
 fn is_supported_stryker_schema_version(version: &str) -> bool {
+    if version.len() > STRYKER_SCHEMA_VERSION_BYTES_MAX {
+        return false;
+    }
     let mut parts = version.split('.');
     let Some(major) = parts.next() else {
         return false;
@@ -435,6 +442,13 @@ pub fn parse_stryker_report_json(json: &str) -> Result<MutationReport, MutantsPa
 
     if !is_supported_stryker_schema_version(&raw.schema_version) {
         return Err(MutantsParseError::UnsupportedSchemaVersion(raw.schema_version));
+    }
+
+    if raw.files.len() > OUTCOMES_MAX {
+        return Err(MutantsParseError::TooManyOutcomes {
+            count: raw.files.len(),
+            max: OUTCOMES_MAX,
+        });
     }
 
     let mut total_seen: usize = 0;
@@ -498,6 +512,7 @@ pub fn parse_stryker_report_json(json: &str) -> Result<MutationReport, MutantsPa
 }
 
 fn sort_missed_mutants(missed_mutants: &mut [SurvivingMutant]) {
+    assert!(missed_mutants.len() <= OUTCOMES_MAX);
     missed_mutants.sort_by(|left, right| {
         (
             &left.file,
@@ -529,8 +544,6 @@ fn usize_to_u64(value: usize) -> u64 {
 
 #[cfg(test)]
 mod stryker_tests {
-    use super::*;
-
     #[test]
     fn maps_every_stryker_status_except_pending() {
         let json = r#"{
@@ -614,7 +627,7 @@ mod stryker_tests {
                 }
             }
         }"#;
-        let report = parse_stryker_report_json(json).unwrap();
+        let report = super::parse_stryker_report_json(json).unwrap();
         assert_eq!(report.caught, 1);
         assert_eq!(report.missed(), 2);
         assert_eq!(report.timeout, 1);
@@ -650,38 +663,45 @@ mod stryker_tests {
             }
         }"#;
         assert!(matches!(
-            parse_stryker_report_json(pending),
-            Err(MutantsParseError::IncompleteRun)
+            super::parse_stryker_report_json(pending),
+            Err(super::MutantsParseError::IncompleteRun)
         ));
 
         let unknown_status = pending.replace("Pending", "MysteryStatus");
         assert!(matches!(
-            parse_stryker_report_json(&unknown_status),
-            Err(MutantsParseError::UnknownOutcomeSummary(status)) if status == "MysteryStatus"
+            super::parse_stryker_report_json(&unknown_status),
+            Err(super::MutantsParseError::UnknownOutcomeSummary(status))
+                if status == "MysteryStatus"
         ));
 
         for bad_version in ["", "0", "3", "3.0", "1.x", "2.0.0.1"] {
             let report = format!(r#"{{"schemaVersion":"{bad_version}","files":{{}}}}"#);
             assert!(matches!(
-                parse_stryker_report_json(&report),
-                Err(MutantsParseError::UnsupportedSchemaVersion(v)) if v == bad_version
+                super::parse_stryker_report_json(&report),
+                Err(super::MutantsParseError::UnsupportedSchemaVersion(v)) if v == bad_version
             ));
         }
     }
 
     #[test]
     fn rejects_empty_truncated_oversized_invalid_path_and_inverted_span() {
-        assert!(matches!(parse_stryker_report_json(""), Err(MutantsParseError::InvalidJson(_))));
         assert!(matches!(
-            parse_stryker_report_json(r#"{"schemaVersion":"1","files":{"src/a.ts":{"mutants":[{"#),
-            Err(MutantsParseError::InvalidJson(_))
+            super::parse_stryker_report_json(""),
+            Err(super::MutantsParseError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            super::parse_stryker_report_json(
+                r#"{"schemaVersion":"1","files":{"src/a.ts":{"mutants":[{"#
+            ),
+            Err(super::MutantsParseError::InvalidJson(_))
         ));
 
-        let oversized = " ".repeat(OUTCOMES_JSON_BYTES_MAX + 1);
+        let oversized = " ".repeat(super::OUTCOMES_JSON_BYTES_MAX + 1);
         assert!(matches!(
-            parse_stryker_report_json(&oversized),
-            Err(MutantsParseError::InputTooLarge { bytes, max })
-                if bytes == OUTCOMES_JSON_BYTES_MAX + 1 && max == OUTCOMES_JSON_BYTES_MAX
+            super::parse_stryker_report_json(&oversized),
+            Err(super::MutantsParseError::InputTooLarge { bytes, max })
+                if bytes == super::OUTCOMES_JSON_BYTES_MAX + 1
+                    && max == super::OUTCOMES_JSON_BYTES_MAX
         ));
 
         let bad_path = r#"{
@@ -691,8 +711,8 @@ mod stryker_tests {
             }
         }"#;
         assert!(matches!(
-            parse_stryker_report_json(bad_path),
-            Err(MutantsParseError::InvalidFilePath(_))
+            super::parse_stryker_report_json(bad_path),
+            Err(super::MutantsParseError::InvalidFilePath(_))
         ));
 
         let inverted_span = r#"{
@@ -712,8 +732,27 @@ mod stryker_tests {
             }
         }"#;
         assert!(matches!(
-            parse_stryker_report_json(inverted_span),
-            Err(MutantsParseError::InvalidSpan { .. })
+            super::parse_stryker_report_json(inverted_span),
+            Err(super::MutantsParseError::InvalidSpan { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_excessive_empty_file_entries() {
+        use std::fmt::Write as _;
+        let mut json = String::with_capacity(super::OUTCOMES_MAX * 22);
+        json.push_str(r#"{"schemaVersion":"1","files":{"#);
+        for index in 0..=super::OUTCOMES_MAX {
+            if index > 0 {
+                json.push(',');
+            }
+            write!(&mut json, r#""f{index}":{{"mutants":[]}}"#).unwrap();
+        }
+        json.push_str("}}");
+        assert!(matches!(
+            super::parse_stryker_report_json(&json),
+            Err(super::MutantsParseError::TooManyOutcomes { count, max })
+                if count == super::OUTCOMES_MAX + 1 && max == super::OUTCOMES_MAX
         ));
     }
 }

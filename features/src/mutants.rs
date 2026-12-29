@@ -186,29 +186,13 @@ pub struct ExclusionSnippets {
     pub skip_attribute: String,
 }
 
-impl ExclusionSnippets {
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            exclude_re: String::new(),
-            mutants_toml: String::new(),
-            skip_attribute: String::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.exclude_re.is_empty() && self.mutants_toml.is_empty() && self.skip_attribute.is_empty()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusteredMutant {
     pub mutant: artifacts::mutants::SurvivingMutant,
     pub kind: String,
     pub newly_missed: bool,
     pub cosmetic_reason: Option<CosmeticReason>,
-    pub exclusion: ExclusionSnippets,
+    pub exclusion: Option<ExclusionSnippets>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +208,7 @@ pub struct SurvivorCluster {
     pub disposition: ClusterDisposition,
     pub mutant_kinds: Vec<MutantKindCount>,
     pub sample_diffs: Vec<String>,
-    pub exclusion: ExclusionSnippets,
+    pub exclusion: Option<ExclusionSnippets>,
     pub mutants: Vec<ClusteredMutant>,
 }
 
@@ -873,10 +857,12 @@ pub fn build_cluster_exclusions_for_tool(
     tool: project_config::MutationTool,
     file: &str,
     function_name: Option<&str>,
-) -> ExclusionSnippets {
+) -> Option<ExclusionSnippets> {
     match tool {
-        project_config::MutationTool::CargoMutants => build_cluster_exclusions(file, function_name),
-        project_config::MutationTool::Stryker => ExclusionSnippets::empty(),
+        project_config::MutationTool::CargoMutants => {
+            Some(build_cluster_exclusions(file, function_name))
+        },
+        project_config::MutationTool::Stryker => None,
     }
 }
 
@@ -898,10 +884,10 @@ pub fn build_mutant_exclusions(mutant: &artifacts::mutants::SurvivingMutant) -> 
 pub fn build_mutant_exclusions_for_tool(
     tool: project_config::MutationTool,
     mutant: &artifacts::mutants::SurvivingMutant,
-) -> ExclusionSnippets {
+) -> Option<ExclusionSnippets> {
     match tool {
-        project_config::MutationTool::CargoMutants => build_mutant_exclusions(mutant),
-        project_config::MutationTool::Stryker => ExclusionSnippets::empty(),
+        project_config::MutationTool::CargoMutants => Some(build_mutant_exclusions(mutant)),
+        project_config::MutationTool::Stryker => None,
     }
 }
 
@@ -1363,6 +1349,7 @@ pub(crate) fn aggregate_mutation_jobs_from_payloads(
     let missed_mutants: Vec<artifacts::mutants::SurvivingMutant> =
         mutants_by_key.into_values().collect();
     assert!(missed_mutants.len() <= artifacts::mutants::OUTCOMES_MAX);
+    assert_eq!(missed_mutants.len(), mutant_tools.len());
 
     AggregatedMutationReports {
         missed_mutants,
@@ -1392,8 +1379,8 @@ pub fn job_shard(job: &database::queries::runs::JobRow) -> Option<database::type
 pub fn job_tool(job: &database::queries::runs::JobRow) -> project_config::MutationTool {
     job.spec_json["tool"]
         .as_str()
-        .or_else(|| job.summary_json["tool"].as_str())
         .and_then(project_config::MutationTool::parse)
+        .or_else(|| job.summary_json["tool"].as_str().and_then(project_config::MutationTool::parse))
         .unwrap_or(project_config::MutationTool::CargoMutants)
 }
 
@@ -1736,10 +1723,11 @@ mod tests {
             display_cluster.cosmetic_reasons(),
             &[super::CosmeticReason::DisplayOrDebugFormatting]
         );
-        assert!(display_cluster.exclusion.exclude_re.starts_with(r"^database/src/error\.rs:.*"));
-        assert!(display_cluster.exclusion.exclude_re.contains("Display for Error"));
-        assert!(display_cluster.exclusion.mutants_toml.contains("exclude_re = ["));
-        assert_eq!(display_cluster.exclusion.skip_attribute, "#[mutants::skip]");
+        let display_exclusion = display_cluster.exclusion.as_ref().expect("exclusion present");
+        assert!(display_exclusion.exclude_re.starts_with(r"^database/src/error\.rs:.*"));
+        assert!(display_exclusion.exclude_re.contains("Display for Error"));
+        assert!(display_exclusion.mutants_toml.contains("exclude_re = ["));
+        assert_eq!(display_exclusion.skip_attribute, "#[mutants::skip]");
 
         let logging_cluster = clustered
             .cosmetic
@@ -1932,7 +1920,10 @@ mod tests {
             .expect("module cluster present");
         assert_eq!(module_cluster.package, "root");
         assert_eq!(module_cluster.function_name, None);
-        assert_eq!(module_cluster.exclusion.exclude_re, r"^src/module_level\.rs:");
+        assert_eq!(
+            module_cluster.exclusion.as_ref().expect("exclusion present").exclude_re,
+            r"^src/module_level\.rs:"
+        );
     }
 
     #[test]
@@ -1954,7 +1945,7 @@ mod tests {
             &super::PriorityConfig::default(),
         );
         assert_eq!(clustered.actionable.len(), 1);
-        assert!(clustered.actionable[0].exclusion.is_empty());
-        assert!(clustered.actionable[0].mutants[0].exclusion.is_empty());
+        assert!(clustered.actionable[0].exclusion.is_none());
+        assert!(clustered.actionable[0].mutants[0].exclusion.is_none());
     }
 }

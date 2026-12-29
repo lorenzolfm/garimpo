@@ -1577,13 +1577,13 @@ describe("Stryker mutation report rendering", () => {
       jobId: "77",
       runId: "105",
       target: "frontend-stryker",
-      tool: "stryker",
+      tool: /** @type {const} */ ("stryker"),
       incomplete: false,
       offset: 0,
       shardIndex: null,
       shardCount: null,
       details: {
-        tool: "stryker",
+        tool: runsProto.MutationTool.STRYKER,
         caught: 18n,
         missed: 2n,
         timeout: 0n,
@@ -1625,9 +1625,16 @@ describe("Stryker mutation report rendering", () => {
 
     const resolved = mutantsLib.resolveMutationClusters(report.details, report.tool);
     assert.equal(resolved.actionable.length, 1);
-    assert.equal(resolved.actionable[0].exclusion.mutantsTomlSnippet, "");
-    assert.equal(resolved.actionable[0].exclusion.skipAttributeSnippet, "");
-    assert.equal(resolved.actionable[0].mutants[0].excludeRe, "");
+    assert.equal(resolved.actionable[0].exclusion, null);
+    assert.equal(resolved.actionable[0].mutants[0].excludeRe, null);
+    assert.equal(resolved.actionable[0].mutants[0].mutantsTomlSnippet, null);
+
+    const unspecifiedDetails = {
+      ...report.details,
+      tool: runsProto.MutationTool.UNSPECIFIED,
+    };
+    const resolvedFallback = mutantsLib.resolveMutationClusters(unspecifiedDetails, "stryker");
+    assert.equal(resolvedFallback.actionable[0].exclusion, null);
 
     const { body } = render(mutationReportComponent, { props: { report } });
     assert.match(body, /stryker/);

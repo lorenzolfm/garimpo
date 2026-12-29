@@ -90,7 +90,7 @@ pub struct MutationClusterSignal {
     pub mutant_kinds: Vec<crate::mutants::MutantKindCount>,
     pub sample_survivors: Vec<String>,
     pub sample_diffs: Vec<String>,
-    pub exclude_re: String,
+    pub exclude_re: Option<String>,
     pub run_id: Option<database::types::RunId>,
 }
 
@@ -704,8 +704,8 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
         if !kinds.is_empty() {
             details.push(format!("kinds: {}", kinds.join(", ")));
         }
-        if !cluster.exclude_re.is_empty() {
-            details.push(format!("exclude_re: {}", cluster.exclude_re));
+        if let Some(exclude_re) = cluster.exclude_re.as_deref().filter(|value| !value.is_empty()) {
+            details.push(format!("exclude_re: {exclude_re}"));
         }
         for sample in cluster.sample_survivors.iter().take(4) {
             details.push(sanitize_single_line(sample, 220));
@@ -1977,8 +1977,10 @@ fn build_project_inputs(
                 .and_then(|item| aggregated_mutants.mutant_tools.get(&item.mutant.key()).copied())
                 .unwrap_or(project_config::MutationTool::CargoMutants);
             let exclude_re = match tool {
-                project_config::MutationTool::CargoMutants => cluster.exclusion.exclude_re,
-                project_config::MutationTool::Stryker => String::new(),
+                project_config::MutationTool::CargoMutants => {
+                    cluster.exclusion.map(|exclusion| exclusion.exclude_re)
+                },
+                project_config::MutationTool::Stryker => None,
             };
             MutationClusterSignal {
                 tool,
@@ -2472,7 +2474,7 @@ mod tests {
                 }],
                 sample_survivors: vec!["120:5 replace > with >=".to_owned()],
                 sample_diffs: Vec::new(),
-                exclude_re: r"database/src/queries/insights\.rs:.*check_bounds".to_owned(),
+                exclude_re: Some(r"database/src/queries/insights\.rs:.*check_bounds".to_owned()),
                 run_id: None,
             }],
             completed_runs: (1..=12)
@@ -2837,7 +2839,7 @@ mod tests {
                     }],
                     sample_survivors: vec!["12:4 replace == with !=".to_owned()],
                     sample_diffs: Vec::new(),
-                    exclude_re: r"misc/src/helper\.rs:.*parse_csv".to_owned(),
+                    exclude_re: Some(r"misc/src/helper\.rs:.*parse_csv".to_owned()),
                     run_id: None,
                 },
                 super::MutationClusterSignal {
@@ -2855,7 +2857,7 @@ mod tests {
                     }],
                     sample_survivors: vec!["42:8 replace == with !=".to_owned()],
                     sample_diffs: Vec::new(),
-                    exclude_re: r"seal/src/lib\.rs:.*open".to_owned(),
+                    exclude_re: Some(r"seal/src/lib\.rs:.*open".to_owned()),
                     run_id: None,
                 },
             ],
@@ -3033,7 +3035,7 @@ mod tests {
                 }],
                 sample_survivors: vec!["12:4 ArithmeticOperator: replace with -".to_owned()],
                 sample_diffs: Vec::new(),
-                exclude_re: String::new(),
+                exclude_re: None,
                 run_id: None,
             }],
             completed_runs: Vec::new(),

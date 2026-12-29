@@ -1809,6 +1809,12 @@ fn parse_batch_job_spec(
     };
     let mut raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
         .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
+    if raw.env.contains_key("GARIMPO_MUTATION_TOOL") || raw.env.contains_key("GARIMPO_MUTATION_DIR")
+    {
+        return Err(
+            "GARIMPO_MUTATION_TOOL and GARIMPO_MUTATION_DIR are managed by the worker".to_owned()
+        );
+    }
     if kind != runner::RunKind::Mutation
         && (raw.mode.is_some() || raw.tool.is_some() || raw.directory.is_some())
     {
@@ -1831,6 +1837,9 @@ fn parse_batch_job_spec(
             project_config::MutationTool::Stryker => {
                 if raw.package.is_some() {
                     return Err("package is not supported for stryker mutation jobs".to_owned());
+                }
+                if raw.shard_index.is_some() || raw.shard_count.is_some() {
+                    return Err("sharding is not supported for stryker mutation jobs".to_owned());
                 }
             },
         }
@@ -1901,10 +1910,19 @@ fn parse_batch_job_spec(
                 (vec!["garimpo-job-run".to_owned(), "cargo".to_owned(), "mutants".to_owned()], args)
             },
             project_config::MutationTool::Stryker => {
-                for arg in &raw.scope {
+                if raw.scope.len() > project_config::SCOPE_ARGS_MAX {
+                    return Err(format!(
+                        "stryker scope has {} args, exceeding maximum {}",
+                        raw.scope.len(),
+                        project_config::SCOPE_ARGS_MAX,
+                    ));
+                }
+                for (index, arg) in raw.scope.iter().enumerate() {
+                    let leading_positional = index == 0 && !arg.starts_with('-');
                     if arg.len() > project_config::SCOPE_ARG_MAX_LEN
                         || arg.trim().is_empty()
                         || arg.chars().any(char::is_control)
+                        || leading_positional
                         || project_config::is_forbidden_mutation_scope_arg(
                             project_config::MutationTool::Stryker,
                             arg,
@@ -2522,10 +2540,15 @@ async fn finish_mutation(
                 | runner::JobState::Cancelled
                 | runner::JobState::Failed { exit_code: Some(130 | 143), .. }
         );
-    let is_partial = interrupted || crate::batch::died_early(&batch.state);
+    let mutation_tool = match crate::batch::mutation_tool_for_spec(spec) {
+        Ok(tool) => tool,
+        Err(error) => {
+            return (failed(None, format!("Mutation spec: {error}")), ExecutionStats::default());
+        },
+    };
+    let is_partial = interrupted || crate::batch::died_early_for_tool(mutation_tool, &batch.state);
     let allow_missing_outcomes =
         diff_policy.is_some() && !interrupted && matches!(batch.state, runner::JobState::Succeeded);
-    let mutation_tool = crate::batch::mutation_tool_for_spec(spec);
     let raw_report_file = match mutation_tool {
         project_config::MutationTool::CargoMutants => "outcomes.json",
         project_config::MutationTool::Stryker => "mutation-report.json",
@@ -15708,8 +15731,44 @@ image = "alpine:3.21"
                 "scope": ["--reporters=html"],
             })
             .to_string(),
-            ..stryker_job
+            ..stryker_job.clone()
         };
         assert!(crate::job::build_batch_run_spec(&forbidden_stryker, &run, &project, 1).is_err());
+
+        let sharded_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "shard_index": 0,
+                "shard_count": 4,
+            })
+            .to_string(),
+            ..stryker_job.clone()
+        };
+        assert!(crate::job::build_batch_run_spec(&sharded_stryker, &run, &project, 1).is_err());
+
+        let smuggled_env = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "core",
+                "image": "ghcr.io/lorenzolfm/garimpo-mutants:main",
+                "env": { "GARIMPO_MUTATION_TOOL": "stryker" },
+            })
+            .to_string(),
+            ..cargo_job
+        };
+        assert!(crate::job::build_batch_run_spec(&smuggled_env, &run, &project, 1).is_err());
+
+        let positional_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "scope": ["evil.config.mjs"],
+            })
+            .to_string(),
+            ..stryker_job
+        };
+        assert!(crate::job::build_batch_run_spec(&positional_stryker, &run, &project, 1).is_err());
     }
 }

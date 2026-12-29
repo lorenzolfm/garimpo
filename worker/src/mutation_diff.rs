@@ -161,6 +161,13 @@ pub fn plan_mutation_diff_job(
         .iter()
         .find(|candidate| candidate.name() == diff_cfg.target())
         .unwrap_or_else(|| unreachable!("validated mutation_diff.target must exist"));
+    if target.tool() != project_config::MutationTool::CargoMutants {
+        return Err(format!(
+            "mutation_diff target `{}` uses unsupported tool `{}`",
+            target.name(),
+            target.tool().as_str(),
+        ));
+    }
     let required_arch = match crate::proto::WorkerArch::try_from(eval_job.required_arch) {
         Ok(crate::proto::WorkerArch::X8664) => crate::proto::worker_arch_input::Arch::X8664(()),
         Ok(crate::proto::WorkerArch::Aarch64) => crate::proto::worker_arch_input::Arch::Aarch64(()),
@@ -174,6 +181,7 @@ pub fn plan_mutation_diff_job(
     };
     let mut spec = serde_json::Map::new();
     spec.insert("mode".to_owned(), serde_json::json!("diff"));
+    spec.insert("tool".to_owned(), serde_json::json!(target.tool()));
     spec.insert("target".to_owned(), serde_json::json!(target.name()));
     spec.insert("image".to_owned(), serde_json::json!(target.image()));
     if let Some(package) = target.package() {

@@ -14,11 +14,12 @@
     firstClusterSampleDiff,
     formatClusterHeading,
     mutationToolLabel,
-    normalizeMutationTool,
     priorityTierFilterLabel,
     priorityTierLabel,
     priorityTierTone,
     resolveMutationClusters,
+    resolveMutationTool,
+    type ExclusionHelperView,
     type MutantClusterView,
     type PriorityTierFilter,
   } from "$lib/mutants";
@@ -43,7 +44,7 @@
       label: priorityTierFilterLabel(tier),
     }));
   const details = $derived(report.details);
-  const tool = $derived(normalizeMutationTool(details?.tool ?? report.tool));
+  const tool = $derived(resolveMutationTool(details?.tool, report.tool));
   const isStryker = $derived(tool === "stryker");
   const shardLabel = $derived(formatShardLabel(report.shardIndex, report.shardCount));
   const clustered = $derived(details ? resolveMutationClusters(details, tool) : null);
@@ -91,7 +92,7 @@
   }
 </script>
 
-{#snippet exclusionSnippetPanel(cluster: MutantClusterView, emphasize: boolean)}
+{#snippet exclusionSnippetPanel(exclusion: ExclusionHelperView, emphasize: boolean)}
   <div
     class={emphasize
       ? "space-y-2 rounded-control border border-status-warning-border bg-surface p-3"
@@ -102,12 +103,12 @@
         .cargo/mutants.toml exclusion preview
       </span>
       <code class="break-all font-mono text-[11px] text-fg-muted">
-        {cluster.exclusion.excludeRe}
+        {exclusion.excludeRe}
       </code>
     </div>
     <pre
       class="overflow-x-auto rounded-control border border-border-subtle bg-canvas p-2 font-mono
-             text-xs text-fg-secondary"><code>{cluster.exclusion.mutantsTomlSnippet}</code></pre>
+             text-xs text-fg-secondary"><code>{exclusion.mutantsTomlSnippet}</code></pre>
   </div>
 {/snippet}
 
@@ -174,7 +175,7 @@
       </div>
 
       <div class="flex shrink-0 flex-wrap items-center gap-2">
-        {#if !isStryker && cluster.exclusion.mutantsTomlSnippet}
+        {#if cluster.exclusion}
           <CopyButton
             value={cluster.exclusion.mutantsTomlSnippet}
             label="Copy .cargo/mutants.toml"
@@ -188,8 +189,6 @@
             size="sm"
             class="font-mono"
           />
-        {/if}
-        {#if !isStryker && cluster.exclusion.skipAttributeSnippet}
           <CopyButton
             value={cluster.exclusion.skipAttributeSnippet}
             label="Copy #[mutants::skip]"
@@ -235,11 +234,9 @@
       >
         {#if cluster.mutants.length > 0}
           Inspect {cluster.mutants.length}
-          {cluster.mutants.length === 1
-            ? "mutant"
-            : "mutants"}{#if !isStryker && cluster.exclusion.mutantsTomlSnippet}
+          {cluster.mutants.length === 1 ? "mutant" : "mutants"}{#if cluster.exclusion}
             {" "}and exclusion snippet{/if}
-        {:else if !isStryker && cluster.exclusion.mutantsTomlSnippet}
+        {:else if cluster.exclusion}
           Inspect exclusion snippet
         {:else}
           Inspect mutants
@@ -258,7 +255,8 @@
                   <span class="text-status-warning-text">New · </span>
                 {/if}
                 {mutantLocation}
-                {mutant.functionName ?? ""} → {mutant.replacement}
+                {mutant.functionName ?? ""}{#if mutant.replacement}
+                  → {mutant.replacement}{/if}
               </span>
               <span
                 class="rounded-control bg-surface-elevated px-1.5 py-0.5 text-[11px]
@@ -274,7 +272,7 @@
             {:else}
               <p class="text-xs text-fg-secondary">Diff unavailable.</p>
             {/if}
-            {#if !isStryker && mutant.excludeRe && mutant.mutantsTomlSnippet}
+            {#if mutant.excludeRe && mutant.mutantsTomlSnippet}
               <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                 <code class="break-all font-mono text-[11px] text-fg-muted">
                   {mutant.excludeRe}
@@ -301,8 +299,8 @@
             Showing {cluster.mutants.length} of {cluster.survivorCount} survivors in this cluster.
           </p>
         {/if}
-        {#if !isStryker && cluster.exclusion.mutantsTomlSnippet}
-          {@render exclusionSnippetPanel(cluster, cosmeticBucket)}
+        {#if cluster.exclusion}
+          {@render exclusionSnippetPanel(cluster.exclusion, cosmeticBucket)}
         {/if}
       </div>
     </details>
