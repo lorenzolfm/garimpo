@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { status } from "@grpc/grpc-js";
 import { refused, startFakeGarimpo, token } from "./fake-garimpo.js";
@@ -15,6 +16,8 @@ const at = { seconds: 1_790_000_000n, nanos: 0 };
 let app;
 /** @type {typeof import("../src/lib/loops")} */
 let lib;
+/** @type {typeof import("../src/lib/list-focus")} */
+let listFocus;
 /** @type {typeof import("../src/lib/components/loops/loop-ui")} */
 let loopUi;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
@@ -45,6 +48,7 @@ before(async () => {
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts")
   );
   lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/loops.ts"));
+  listFocus = /** @type {typeof listFocus} */ (await vite.ssrLoadModule("/src/lib/list-focus.ts"));
   loopUi = /** @type {typeof loopUi} */ (
     await vite.ssrLoadModule("/src/lib/components/loops/loop-ui.ts")
   );
@@ -1131,6 +1135,115 @@ describe("loops of a project", () => {
       },
     ]);
     assert.equal(picked[0]?.filePath, "ok.md");
+  });
+
+  it("hardens context drafts, busy locking, path validation, and focus", async () => {
+    const source = readFileSync("src/routes/projects/[slug]/loops/+page.svelte", "utf8");
+
+    assert.match(source, /let addTitle = \$state\(""\);/);
+    assert.match(source, /let addUrl = \$state\(""\);/);
+    assert.match(source, /let addFilePath = \$state\(""\);/);
+    assert.match(source, /let addBody = \$state\(""\);/);
+    assert.match(source, /bind:value=\{addTitle\}/);
+    assert.match(source, /bind:value=\{addUrl\}/);
+    assert.match(source, /bind:value=\{addFilePath\}/);
+    assert.match(source, /bind:value=\{addBody\}/);
+
+    const updateCalls = [...source.matchAll(/\bawait update\(([^)]*)\)/g)].map((m) => m[1].trim());
+    assert.equal(updateCalls.length, 3);
+    for (const arg of updateCalls) {
+      assert.equal(arg, "{ reset: false }");
+    }
+
+    assert.match(
+      source,
+      new RegExp(
+        "const contextBusy = \\$derived\\(\\s*adding \\|\\| " +
+          "\\(editing\\?\\.isSending \\?\\? false\\) \\|\\| " +
+          "\\(removal\\?\\.isSending \\?\\? false\\),\\s*\\);",
+      ),
+    );
+    assert.match(source, /if \(contextBusy \|\| item\.kind === "design_system"\)/);
+    assert.match(source, /async function toggleRemoval[\s\S]*?if \(contextBusy\)/);
+    const disabledBusyMatches = source.match(/disabled=\{contextBusy/g) ?? [];
+    assert.ok(
+      disabledBusyMatches.length >= 7,
+      `expected contextBusy on row/panel/Add controls, found ${disabledBusyMatches.length}`,
+    );
+
+    assert.match(source, /bind:element=\{editKindSelect\}/);
+    assert.match(
+      source,
+      /async function toggleEdit[\s\S]*?await tick\(\);\s*editKindSelect\?\.focus\(\);/,
+    );
+    assert.match(
+      source,
+      /id=\{editPanelId\}[\s\S]*?use:escapeDismiss=\{\(\) => closeEdit\(item\.publicId\)\}/,
+    );
+    assert.match(
+      source,
+      /id=\{confirmPanelId\}[\s\S]*?use:escapeDismiss=\{\(\) => closeRemoval\(item\.publicId\)\}/,
+    );
+    assert.match(source, /event\.key !== "Escape"[\s\S]*?contextBusy/);
+
+    assert.match(source, /captureDeleteFocusNeighbors\(/);
+    assert.match(source, /deleteFocusCandidateIds\(/);
+    assert.match(source, /focusEnabledById\("add-context-trigger"\)/);
+
+    assert.match(source, /isSafeRepoFilePath\(trimmed\)/);
+    assert.match(source, /aria-invalid=\{editFilePathError !== null \? "true" : undefined\}/);
+    assert.match(source, /aria-describedby=\{editFilePathError !== null/);
+    assert.match(source, /aria-invalid=\{addFilePathError !== null \? "true" : undefined\}/);
+    assert.match(source, /aria-describedby=\{addFilePathError !== null/);
+    assert.match(source, /if \(editFilePathError !== null\)\s*\{\s*cancel\(\);/);
+    assert.match(source, /if \(addFilePathError !== null\)\s*\{\s*cancel\(\);/);
+
+    const contextSection = source.slice(source.indexOf('<section aria-labelledby="context"'));
+    assert.match(contextSection, /<AlertBanner tone=\{activeContextFeedback\.tone\}>/);
+    assert.match(contextSection, /\{activeContextFeedback\.text\}<\/AlertBanner>/);
+
+    assert.equal(lib.isSafeRepoFilePath("docs/architecture.md"), true);
+    assert.equal(lib.isSafeRepoFilePath(".claude/skills/perf.md"), true);
+    for (const unsafe of [
+      "",
+      "/docs/loop-rules.md",
+      "../secret.md",
+      "docs/../secret.md",
+      "docs//arch.md",
+      "docs/./arch.md",
+      "docs/",
+    ]) {
+      assert.equal(lib.isSafeRepoFilePath(unsafe), false, unsafe);
+    }
+
+    const ids = ["c1", "c2", "c3"];
+    const firstNeighbors = listFocus.captureDeleteFocusNeighbors(ids, "c1");
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(firstNeighbors, "deleted", "c2"), ["c2"]);
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(firstNeighbors, "retained", "c1"), [
+      "c1",
+      "c2",
+    ]);
+
+    const lastNeighbors = listFocus.captureDeleteFocusNeighbors(ids, "c3");
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(lastNeighbors, "deleted", "c1"), [
+      "c2",
+      "c1",
+    ]);
+
+    const onlyNeighbors = listFocus.captureDeleteFocusNeighbors(["c1"], "c1");
+    assert.deepEqual(listFocus.deleteFocusCandidateIds(onlyNeighbors, "deleted", null), []);
+
+    const rendered = (await page("/projects/elo/loops")).body;
+    assert.match(rendered, /<summary id="add-context-trigger"[^>]*>Add context<\/summary>/);
+
+    const nonJsBadPath = await submit("/projects/elo/loops?/add", [
+      ["kind", "repo_file"],
+      ["title", "Bad path"],
+      ["file_path", "/docs/loop-rules.md"],
+    ]);
+    assert.equal(nonJsBadPath.status, 400);
+    assert.match(nonJsBadPath.body, /role="alert"/);
+    assert.match(nonJsBadPath.body, /Give a relative repository path like docs\/architecture\.md/);
   });
 });
 

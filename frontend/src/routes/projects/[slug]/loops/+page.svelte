@@ -16,6 +16,7 @@
     TextareaInput,
   } from "$lib/components/ui";
   import { analysisStateBadge } from "$lib/analyses";
+  import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import {
     ALL_TEMPLATES,
     CONTEXT_BODY_MAX_LENGTH,
@@ -27,6 +28,7 @@
     WRITABLE_CONTEXT_KINDS,
     contextFileStatusBadge,
     contextFileWarning,
+    isSafeRepoFilePath,
     labelOf,
     latestRunContextFiles,
     shortSha,
@@ -48,29 +50,127 @@
     isSending: boolean;
   }
 
+  interface ContextFeedback {
+    tone: "error" | "ok";
+    text: string;
+  }
+
+  const REPO_FILE_PATH_ERROR =
+    "Give a relative repository path like docs/architecture.md (no leading slash or ..).";
+
   let { data, form, params }: PageProps = $props();
   let kind = $state<WritableContextKindName>("link");
+  let addTitle = $state("");
+  let addUrl = $state("");
+  let addFilePath = $state("");
+  let addBody = $state("");
   let addAsInstruction = $state(false);
   let adding = $state(false);
   let editing = $state<EditDraft | null>(null);
   let removal = $state<{ id: string; isSending: boolean } | null>(null);
+  let editKindSelect = $state<HTMLSelectElement | undefined>(undefined);
+  let editFilePathInput = $state<HTMLInputElement | undefined>(undefined);
+  let addFilePathInput = $state<HTMLInputElement | undefined>(undefined);
   let keepContextButton = $state<HTMLButtonElement | undefined>(undefined);
+  let contextFeedback = $state<ContextFeedback | null>(null);
+  let contextFormRef = $state.raw<PageProps["form"]>(null);
+
   const areas = $derived(templatesByArea(data.templates));
   const templateGalleryOpen = $derived(data.loops.length === 0 || data.isChoosing);
   const latestFiles = $derived(latestRunContextFiles(data.loops));
   const latestFileByPath = $derived(new Map(latestFiles.map((file) => [file.filePath, file])));
   const skippedFiles = $derived(latestFiles.filter((file) => file.status !== "loaded"));
+  const contextBusy = $derived(
+    adding || (editing?.isSending ?? false) || (removal?.isSending ?? false),
+  );
+  const addFilePathError = $derived(repoFilePathError(kind, addFilePath));
+  const editFilePathError = $derived(
+    editing ? repoFilePathError(editing.kind, editing.filePath) : null,
+  );
+  const isContextFormActive = $derived(
+    contextFeedback !== null && form !== null && form === contextFormRef,
+  );
+  const activeContextFeedback = $derived(isContextFormActive ? contextFeedback : null);
 
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
+
+  function repoFilePathError(kindValue: WritableContextKindName, value: string): string | null {
+    if (kindValue !== "repo_file") {
+      return null;
+    }
+    const trimmed = value.trim();
+    if (trimmed === "") {
+      return null;
+    }
+    return isSafeRepoFilePath(trimmed) ? null : REPO_FILE_PATH_ERROR;
+  }
+
+  async function recordContextFeedback(result: { type: string; data?: Record<string, unknown> }) {
+    if (
+      result.type === "failure" &&
+      result.data &&
+      "problem" in result.data &&
+      typeof result.data.problem === "string"
+    ) {
+      await tick();
+      contextFeedback = { tone: "error", text: result.data.problem };
+      contextFormRef = form;
+    } else if (
+      result.type === "success" &&
+      result.data &&
+      "message" in result.data &&
+      typeof result.data.message === "string"
+    ) {
+      await tick();
+      contextFeedback = { tone: "ok", text: result.data.message };
+      contextFormRef = form;
+    }
+  }
+
+  function focusEnabledById(elementId: string): boolean {
+    if (typeof document === "undefined") {
+      return false;
+    }
+    const target = document.getElementById(elementId);
+    if (!target) {
+      return false;
+    }
+    if (target instanceof HTMLButtonElement && target.disabled) {
+      return false;
+    }
+    target.focus();
+    return true;
+  }
+
+  function escapeDismiss(node: HTMLElement, onDismiss: () => Promise<void>) {
+    let dismiss = onDismiss;
+    function onKeydown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || contextBusy) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      void dismiss();
+    }
+    node.addEventListener("keydown", onKeydown);
+    return {
+      update(nextDismiss: () => Promise<void>) {
+        dismiss = nextDismiss;
+      },
+      destroy() {
+        node.removeEventListener("keydown", onKeydown);
+      },
+    };
+  }
 
   async function closeEdit(itemId: string) {
     editing = null;
     await tick();
-    document.getElementById(`edit-context-trigger-${itemId}`)?.focus();
+    focusEnabledById(`edit-context-trigger-${itemId}`);
   }
 
   async function toggleEdit(item: ContextItemView) {
-    if (item.kind === "design_system") {
+    if (contextBusy || item.kind === "design_system") {
       return;
     }
     if (editing?.id === item.publicId) {
@@ -88,15 +188,20 @@
       asInstruction: item.asInstruction,
       isSending: false,
     };
+    await tick();
+    editKindSelect?.focus();
   }
 
   async function closeRemoval(itemId: string) {
     removal = null;
     await tick();
-    document.getElementById(`remove-context-trigger-${itemId}`)?.focus();
+    focusEnabledById(`remove-context-trigger-${itemId}`);
   }
 
   async function toggleRemoval(itemId: string) {
+    if (contextBusy) {
+      return;
+    }
     if (removal?.id === itemId) {
       await closeRemoval(itemId);
       return;
@@ -109,9 +214,9 @@
 </script>
 
 <div class="space-y-6">
-  {#if form && "problem" in form && form.problem}
+  {#if !isContextFormActive && form && "problem" in form && form.problem}
     <AlertBanner>{form.problem}</AlertBanner>
-  {:else if form && "message" in form && form.message}
+  {:else if !isContextFormActive && form && "message" in form && form.message}
     <AlertBanner tone="ok">{form.message}</AlertBanner>
   {/if}
 
@@ -240,6 +345,9 @@
       Every loop of this project reads this before it runs. Repository files are read from the
       default branch with secrets masked.
     </p>
+    {#if activeContextFeedback}
+      <AlertBanner tone={activeContextFeedback.tone}>{activeContextFeedback.text}</AlertBanner>
+    {/if}
     {#if skippedFiles.length > 0}
       <AlertBanner tone="warning">
         Last run skipped {skippedFiles.length} context
@@ -321,7 +429,7 @@
                     aria-expanded={isEditing}
                     aria-controls={editPanelId}
                     aria-label={isEditing ? `Cancel editing ${item.title}` : `Edit ${item.title}`}
-                    disabled={isSaving || isSending}
+                    disabled={contextBusy}
                     onclick={() => void toggleEdit(item)}
                   >
                     {isEditing ? "Cancel" : "Edit"}
@@ -338,7 +446,7 @@
                   aria-label={isConfirming
                     ? `Cancel removing ${item.title}`
                     : `Remove ${item.title}`}
-                  disabled={isSending || isSaving}
+                  disabled={contextBusy}
                   onclick={() => void toggleRemoval(item.publicId)}
                 >
                   {isConfirming ? "Cancel" : "Remove"}
@@ -346,22 +454,34 @@
               </div>
             </div>
             {#if isEditing && editing}
+              {@const editFilePathErrorId = `edit-context-file-path-error-${item.publicId}`}
               <div
                 id={editPanelId}
                 class="rounded-control border border-border-default bg-surface-subtle/50 p-4"
+                use:escapeDismiss={() => closeEdit(item.publicId)}
               >
                 <form
                   method="POST"
                   action="?/edit"
                   class="space-y-4"
-                  use:enhance={() => {
+                  use:enhance={({ cancel }) => {
+                    if (contextBusy) {
+                      cancel();
+                      return;
+                    }
+                    if (editFilePathError !== null) {
+                      cancel();
+                      editFilePathInput?.focus();
+                      return;
+                    }
                     if (editing?.id === item.publicId) {
                       editing = { ...editing, isSending: true };
                     }
                     return async ({ result, update }) => {
                       let succeeded = false;
                       try {
-                        await update();
+                        await update({ reset: false });
+                        await recordContextFeedback(result);
                         succeeded = result.type === "success";
                       } finally {
                         if (succeeded) {
@@ -375,7 +495,12 @@
                 >
                   <HiddenInput name="id" value={item.publicId} />
                   <div class="grid gap-4 sm:grid-cols-[12rem_1fr]">
-                    <SelectInput name="kind" label="Kind" bind:value={editing.kind}>
+                    <SelectInput
+                      name="kind"
+                      label="Kind"
+                      bind:element={editKindSelect}
+                      bind:value={editing.kind}
+                    >
                       {#each WRITABLE_CONTEXT_KINDS as choice (choice.id)}
                         <option value={choice.id}>{choice.label}</option>
                       {/each}
@@ -399,15 +524,33 @@
                       bind:value={editing.url}
                     />
                   {:else if editing.kind === "repo_file"}
-                    <TextInput
-                      name="file_path"
-                      label="File path"
-                      required
-                      maxlength={CONTEXT_FILE_PATH_MAX_LENGTH}
-                      placeholder="docs/architecture.md"
-                      class="font-mono"
-                      bind:value={editing.filePath}
-                    />
+                    <div class="space-y-1.5">
+                      <TextInput
+                        name="file_path"
+                        label="File path"
+                        required
+                        maxlength={CONTEXT_FILE_PATH_MAX_LENGTH}
+                        placeholder="docs/architecture.md"
+                        class={editFilePathError !== null
+                          ? "font-mono border-status-error-border"
+                          : "font-mono"}
+                        aria-invalid={editFilePathError !== null ? "true" : undefined}
+                        aria-describedby={editFilePathError !== null
+                          ? editFilePathErrorId
+                          : undefined}
+                        bind:element={editFilePathInput}
+                        bind:value={editing.filePath}
+                      />
+                      {#if editFilePathError !== null}
+                        <p
+                          id={editFilePathErrorId}
+                          role="alert"
+                          class="text-xs text-status-error-text"
+                        >
+                          {editFilePathError}
+                        </p>
+                      {/if}
+                    </div>
                     <CheckboxInput
                       name="as_instruction"
                       value="true"
@@ -429,16 +572,21 @@
                     bind:value={editing.body}
                   />
                   <div class="flex flex-wrap items-center justify-end gap-2">
+                    <span class="text-xs text-fg-secondary">Esc to cancel</span>
                     <Button
                       type="button"
                       variant="secondary"
                       size="sm"
-                      disabled={isSaving}
+                      disabled={contextBusy}
                       onclick={() => void closeEdit(item.publicId)}
                     >
                       Cancel
                     </Button>
-                    <Button type="submit" size="sm" disabled={isSaving}>
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={contextBusy || editFilePathError !== null}
+                    >
                       {isSaving ? "Saving…" : "Save"}
                     </Button>
                   </div>
@@ -449,19 +597,44 @@
               <div
                 id={confirmPanelId}
                 class="rounded-control border border-status-error-border bg-status-error-bg/40 p-3"
+                use:escapeDismiss={() => closeRemoval(item.publicId)}
               >
                 <form
                   method="POST"
                   action="?/remove"
                   class="flex flex-wrap items-center justify-between gap-3"
-                  use:enhance={() => {
+                  use:enhance={({ cancel }) => {
+                    if (contextBusy) {
+                      cancel();
+                      return;
+                    }
+                    const neighbors = captureDeleteFocusNeighbors(
+                      data.context.map((entry) => entry.publicId),
+                      item.publicId,
+                    );
                     removal = { id: item.publicId, isSending: true };
-                    return async ({ update }) => {
+                    return async ({ result, update }) => {
                       try {
-                        await update();
+                        await update({ reset: false });
+                        await recordContextFeedback(result);
                       } finally {
-                        await closeRemoval(item.publicId);
+                        removal = null;
                       }
+                      if (result.type === "redirect") {
+                        return;
+                      }
+                      await tick();
+                      const candidateIds = deleteFocusCandidateIds(
+                        neighbors,
+                        result.type === "success" ? "deleted" : "retained",
+                        data.context[0]?.publicId ?? null,
+                      );
+                      for (const candidateId of candidateIds) {
+                        if (focusEnabledById(`remove-context-trigger-${candidateId}`)) {
+                          return;
+                        }
+                      }
+                      focusEnabledById("add-context-trigger");
                     };
                   }}
                 >
@@ -475,13 +648,13 @@
                       type="button"
                       variant="secondary"
                       size="sm"
-                      disabled={isSending}
+                      disabled={contextBusy}
                       bind:element={keepContextButton}
                       onclick={() => void closeRemoval(item.publicId)}
                     >
                       Keep
                     </Button>
-                    <Button type="submit" variant="danger" size="sm" disabled={isSending}>
+                    <Button type="submit" variant="danger" size="sm" disabled={contextBusy}>
                       {isSending ? "Removing…" : "Confirm remove"}
                     </Button>
                   </div>
@@ -493,17 +666,31 @@
       </ul>
     {/if}
     <details class="rounded-card border border-border-subtle p-5">
-      <summary class="cursor-pointer font-medium">Add context</summary>
+      <summary id="add-context-trigger" class="cursor-pointer font-medium">Add context</summary>
       <form
         method="POST"
         action="?/add"
         class="mt-5 space-y-4"
-        use:enhance={() => {
+        use:enhance={({ cancel }) => {
+          if (contextBusy) {
+            cancel();
+            return;
+          }
+          if (addFilePathError !== null) {
+            cancel();
+            addFilePathInput?.focus();
+            return;
+          }
           adding = true;
           return async ({ result, update }) => {
             try {
-              await update();
+              await update({ reset: false });
+              await recordContextFeedback(result);
               if (result.type === "success") {
+                addTitle = "";
+                addUrl = "";
+                addFilePath = "";
+                addBody = "";
                 addAsInstruction = false;
               }
             } finally {
@@ -518,7 +705,13 @@
               <option value={choice.id}>{choice.label}</option>
             {/each}
           </SelectInput>
-          <TextInput name="title" label="Title" required maxlength={LOOP_NAME_MAX_LENGTH} />
+          <TextInput
+            name="title"
+            label="Title"
+            required
+            maxlength={LOOP_NAME_MAX_LENGTH}
+            bind:value={addTitle}
+          />
         </div>
         {#if kind === "link"}
           <TextInput
@@ -528,16 +721,36 @@
             required
             pattern="https://.*"
             placeholder="https://"
+            bind:value={addUrl}
           />
         {:else if kind === "repo_file"}
-          <TextInput
-            name="file_path"
-            label="File path"
-            required
-            maxlength={CONTEXT_FILE_PATH_MAX_LENGTH}
-            placeholder="docs/architecture.md"
-            class="font-mono"
-          />
+          <div class="space-y-1.5">
+            <TextInput
+              name="file_path"
+              label="File path"
+              required
+              maxlength={CONTEXT_FILE_PATH_MAX_LENGTH}
+              placeholder="docs/architecture.md"
+              class={addFilePathError !== null
+                ? "font-mono border-status-error-border"
+                : "font-mono"}
+              aria-invalid={addFilePathError !== null ? "true" : undefined}
+              aria-describedby={addFilePathError !== null
+                ? "add-context-file-path-error"
+                : undefined}
+              bind:element={addFilePathInput}
+              bind:value={addFilePath}
+            />
+            {#if addFilePathError !== null}
+              <p
+                id="add-context-file-path-error"
+                role="alert"
+                class="text-xs text-status-error-text"
+              >
+                {addFilePathError}
+              </p>
+            {/if}
+          </div>
           <CheckboxInput
             name="as_instruction"
             value="true"
@@ -556,8 +769,13 @@
           required={kind !== "link" && kind !== "repo_file"}
           rows={5}
           maxlength={CONTEXT_BODY_MAX_LENGTH}
+          bind:value={addBody}
         />
-        <Button type="submit" variant="secondary" disabled={adding}>
+        <Button
+          type="submit"
+          variant="secondary"
+          disabled={contextBusy || addFilePathError !== null}
+        >
           {adding ? "Adding…" : "Add"}
         </Button>
       </form>
