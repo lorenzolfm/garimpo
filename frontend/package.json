@@ -6,11 +6,14 @@
   "type": "module",
   "scripts": {
     "proto": "sh scripts/proto.sh",
+    "sync": "npm run proto && svelte-kit sync",
     "dev": "npm run proto && vite dev",
     "build": "npm run proto && vite build",
     "preview": "vite preview",
-    "check": "npm run proto && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "test": "npm run proto && svelte-kit sync && node --test --test-concurrency=1",
+    "check:only": "svelte-check --tsconfig ./tsconfig.json",
+    "check": "npm run sync && npm run check:only",
+    "test:only": "node scripts/test.js",
+    "test": "npm run sync && npm run test:only",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "audit": "npm audit --package-lock-only"

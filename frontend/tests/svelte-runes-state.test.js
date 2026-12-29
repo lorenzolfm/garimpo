@@ -4,7 +4,8 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { compileModule } from "svelte/compiler";
-import { createServer, transformWithOxc } from "vite";
+import { transformWithOxc } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
 const SCANNED_EXTENSIONS = new Set([".svelte", ".ts", ".js"]);
@@ -222,11 +223,7 @@ describe("Svelte 5 rune state modules (SSR)", () => {
   let Timestamp;
 
   before(async () => {
-    ssrVite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    ssrVite = await createTestViteServer({ appType: "custom" });
     ({ render } = await ssrVite.ssrLoadModule("svelte/server"));
     ssrClockMod = /** @type {typeof ssrClockMod} */ (
       await ssrVite.ssrLoadModule("/src/lib/clock.svelte.ts")
@@ -283,10 +280,7 @@ describe("Svelte 5 rune state modules (client reactivity)", () => {
   let clientViewerZoneMod;
 
   before(async () => {
-    clientVite = await createServer({
-      configFile: false,
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
+    clientVite = await createTestViteServer({
       appType: "custom",
       resolve: { conditions: ["browser", "development"] },
       ssr: {

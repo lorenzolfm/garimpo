@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -37,11 +37,7 @@ let projectOverviewPage;
 let createRawSnippet;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   ({
@@ -474,11 +470,7 @@ describe("projects page server loader with ListRuns", () => {
     previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
     process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
 
-    loaderVite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    loaderVite = await createTestViteServer({ appType: "custom" });
     ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
       "/src/routes/projects/+page.server.ts",
     ));
@@ -1497,11 +1489,7 @@ describe("project detail layout server loader", () => {
     );
     const previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
     process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
-    const layoutVite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    const layoutVite = await createTestViteServer({ appType: "custom" });
     try {
       const { load } = await layoutVite.ssrLoadModule(
         "/src/routes/projects/[slug]/+layout.server.ts",
