@@ -581,6 +581,54 @@ pub async fn latest_explanation_of(
     Ok(latest.into_iter().next())
 }
 
+pub async fn latest_explanations_of(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+) -> Result<Vec<Analysis>, crate::Error> {
+    let max_batch = crate::queries::sentinel::BATCH_ITEMS_MAX;
+    assert!(
+        fingerprints.len() <= max_batch,
+        "latest_explanations_of batch size {} exceeds {max_batch}",
+        fingerprints.len()
+    );
+    if fingerprints.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique: Vec<_> = fingerprints
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let chunk_size = usize::from(crate::queries::sentinel::LIST_LIMIT_MAX);
+    let mut rows = Vec::with_capacity(unique.len());
+    for chunk in unique.chunks(chunk_size) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= chunk_size);
+        let asked: Vec<Option<crate::types::sentinel::SentinelFingerprint>> =
+            chunk.iter().cloned().map(Some).collect();
+        let rows_max = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
+        let latest = crate::schema::analyses::table
+            .filter(crate::schema::analyses::finding_fingerprint.eq_any(asked))
+            .filter(
+                crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Completed),
+            )
+            .distinct_on(crate::schema::analyses::finding_fingerprint)
+            .order((
+                crate::schema::analyses::finding_fingerprint.asc(),
+                crate::schema::analyses::finished_at.desc(),
+                crate::schema::analyses::id.desc(),
+            ))
+            .select(Analysis::as_select())
+            .load_at_most(connection, rows_max)
+            .await?;
+        rows.extend(latest);
+    }
+    assert!(rows.len() <= unique.len());
+    Ok(rows)
+}
+
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnqueueOutcome {
