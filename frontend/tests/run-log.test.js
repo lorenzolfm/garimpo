@@ -579,7 +579,9 @@ describe("collapsible log groups", () => {
       [1, 2, 3, 4, 5, 6, 7, 8, 9],
     );
 
-    const groups = runLog.buildLogGroups(lines);
+    const groupsById = new Map();
+    runLog.scanLogGroups(lines, groupsById, { open: [], overflow: 0 }, new Set());
+    const groups = [...groupsById.values()];
     assert.deepEqual(groups, [
       {
         id: "group-2",

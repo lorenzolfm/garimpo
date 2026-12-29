@@ -64,13 +64,6 @@ describe("visual-system constants", () => {
     assert.equal(visualSystem.isLifecycleState("in-progress"), true);
     assert.equal(visualSystem.isLifecycleState("running"), true);
     assert.equal(visualSystem.isLifecycleState("expand"), false);
-    assert.equal(visualSystem.runLifecycleState("succeeded"), "succeeded");
-    assert.equal(visualSystem.runLifecycleState("failed"), "failed");
-    assert.equal(visualSystem.runLifecycleState("running"), "running");
-    assert.equal(visualSystem.runLifecycleState("queued"), "queued");
-    assert.equal(visualSystem.runLifecycleState("stopping"), "stopping");
-    assert.equal(visualSystem.runLifecycleState("incomplete"), "incomplete");
-    assert.equal(visualSystem.runLifecycleState("unknown_state"), null);
     assert.throws(
       () => visualSystem.lifecycleVisual(/** @type {any} */ ("unknown_state")),
       /unknown LifecycleState/,

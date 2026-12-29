@@ -760,10 +760,6 @@ export function annotationEncoding(state: InsightStateName): AnnotationEncoding 
   }
 }
 
-export function annotationStroke(state: InsightStateName): string {
-  return annotationEncoding(state).stroke;
-}
-
 export function buildAnnotations(
   insights: InsightView[],
   dates: string[],

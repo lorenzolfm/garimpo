@@ -559,21 +559,6 @@ export function suggestionBadge(state: SuggestionStateName): { tone: Tone; label
   return STATES[state];
 }
 
-const NEXT_STEPS: Record<SuggestionStateName, string> = {
-  new: "Pick an option and start it, or dismiss it with a reason.",
-  started: "The issue is filed. No pull request closes it yet.",
-  in_progress: "A draft pull request will close the issue.",
-  ready_for_review: "Review the pull request.",
-  merged: "Say whether it worked, so the loop learns from it.",
-  closed: "The issue closed without a merge. Say what happened.",
-  reflected: "Done. The loop reads this outcome before each run.",
-  dismissed: "Done. The loop reads this reason before each run.",
-};
-
-export function nextStep(state: SuggestionStateName): string {
-  return NEXT_STEPS[state];
-}
-
 export type BoardColumnId = "new" | "progress" | "review" | "reflect" | "done";
 
 export const BOARD_COLUMNS: readonly {

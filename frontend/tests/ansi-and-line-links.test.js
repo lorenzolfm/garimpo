@@ -57,7 +57,7 @@ after(async () => {
 
 describe("ANSI SGR tokenizer", () => {
   it("parses 16-color, bright, bold, dim, italic, underline, and reset codes", () => {
-    const runs = ansi.parseAnsi(
+    const runs = new ansi.AnsiStreamParser().feed(
       "\x1b[1;31merror[E0308]\x1b[0m: \x1b[2;3;4;96mmismatched types\x1b[22;23;24;39m plain",
     );
     assert.equal(runs.length, 4);
@@ -79,7 +79,7 @@ describe("ANSI SGR tokenizer", () => {
   });
 
   it("parses 256-color and 24-bit truecolor foreground and background codes", () => {
-    const runs = ansi.parseAnsi(
+    const runs = new ansi.AnsiStreamParser().feed(
       "\x1b[38;5;208;48;5;236morange\x1b[38;2;12;34;56;48;2;200;150;100mrgb" +
         "\x1b[38:2:0:99:188:44mcolon\x1b[0m",
     );
@@ -121,7 +121,7 @@ describe("ANSI SGR tokenizer", () => {
       "\x1b]8;;https://example.com\x1b\\docs\x1b]8;;\x1b\\ " +
       "\x1b[?25l\x1b[2K\x1b[32mPASS\x1b[0m\x1b[?25h";
     assert.equal(ansi.stripAnsi(input), "docs PASS");
-    const runs = ansi.parseAnsi(input);
+    const runs = new ansi.AnsiStreamParser().feed(input);
     assert.equal(runs.map((run) => run.text).join(""), "docs PASS");
     assert.equal(runs[1].style.fg, "#4ade80");
   });
