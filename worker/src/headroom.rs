@@ -161,13 +161,13 @@ impl HeadroomSampler {
 
     pub async fn pressure(&self, state_dir: &std::path::Path) -> crate::pressure::Readings {
         let mut readings = self.node_pressure().await;
-        let owner_cpu_stall = linux_owner_cpu_stall(
-            std::path::Path::new("/proc"),
-            std::path::Path::new("/sys/fs/cgroup"),
-            self.nix_daemon_cgroup.as_deref(),
-        );
-        if let Some(percent) = owner_cpu_stall {
-            readings.insert(crate::pressure::Signal::CpuStall, percent.into());
+        if !cfg!(target_os = "macos") {
+            apply_linux_cgroup_stalls(
+                &mut readings,
+                std::path::Path::new("/proc"),
+                std::path::Path::new("/sys/fs/cgroup"),
+                self.nix_daemon_cgroup.as_deref(),
+            );
         }
         let disk_used = fuller_disk(state_dir, crate::nix_gc::DiskUsage::for_path);
         readings.extend(disk_used.map(|disk| (crate::pressure::Signal::DiskUsed, disk)));
@@ -515,6 +515,35 @@ pub(crate) fn linux_pressure(proc_root: &std::path::Path) -> crate::pressure::Re
         .chain(memory_available_mib.map(|mib| (crate::pressure::Signal::MemoryAvailable, mib)))
         .map(|(signal, value)| (signal, value.into()))
         .collect()
+}
+
+fn apply_linux_cgroup_stalls(
+    readings: &mut crate::pressure::Readings,
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    nix_daemon_cgroup: Option<&std::path::Path>,
+) {
+    if let Some(percent) = linux_owner_cpu_stall(proc_root, cgroup_root, nix_daemon_cgroup) {
+        readings.insert(crate::pressure::Signal::CpuStall, percent.into());
+    }
+    if let Some(percent) = linux_ci_io_stall(proc_root, cgroup_root, nix_daemon_cgroup) {
+        readings.insert(crate::pressure::Signal::IoStall, percent.into());
+    }
+}
+
+fn linux_ci_io_stall(
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    nix_daemon_cgroup: Option<&std::path::Path>,
+) -> Option<u32> {
+    let own_cgroup =
+        read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
+    [own_cgroup.as_deref(), nix_daemon_cgroup]
+        .into_iter()
+        .flatten()
+        .filter_map(|cgroup| read_psi_avg10(&cgroup.join("io.pressure"), StallOf::EveryTask))
+        .max_by(f64::total_cmp)
+        .map(|percent| whole_percent(percent, 100))
 }
 
 fn linux_owner_cpu_stall(
@@ -1443,5 +1472,96 @@ Pages speculative:                         2768.
         assert_eq!(crate::headroom::parse_macos_memory_stall("3\n"), None);
         let load = crate::headroom::parse_macos_load_percent(8, "{ 12.00 3.00 2.00 }\n");
         assert_eq!(load, Some(150));
+    }
+
+    #[test]
+    fn workstation_io_stall_ignores_user_slice_io_uring_and_tracks_ci_cgroups() {
+        let dir = unique_temp_dir("ci-io-stall");
+        let (proc_root, cgroup_root) = (dir.join("proc"), dir.join("cgroup"));
+        let worker_cg = cgroup_root.join("garimpo.slice/w.service");
+        let nix_cg = cgroup_root.join("system.slice/nix-daemon.service");
+        let user_slice = cgroup_root.join("user.slice");
+        std::fs::create_dir_all(proc_root.join("pressure")).unwrap();
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::create_dir_all(&worker_cg).unwrap();
+        std::fs::create_dir_all(&nix_cg).unwrap();
+        std::fs::create_dir_all(&user_slice).unwrap();
+
+        let psi = |some: u32, full: u32| {
+            format!(
+                "some avg10={some}.00 avg60=0.00 avg300=0.00 total=1\n\
+                 full avg10={full}.00 avg60=0.00 avg300=0.00 total=1\n"
+            )
+        };
+        std::fs::write(proc_root.join("self/cgroup"), "0::/garimpo.slice/w.service\n").unwrap();
+        std::fs::write(proc_root.join("pressure/io"), psi(90, 88)).unwrap();
+        std::fs::write(user_slice.join("io.pressure"), psi(90, 88)).unwrap();
+        std::fs::write(worker_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(nix_cg.join("io.pressure"), psi(0, 0)).unwrap();
+
+        let sample = |daemon: Option<&std::path::Path>| {
+            let mut readings = super::linux_pressure(&proc_root);
+            super::apply_linux_cgroup_stalls(&mut readings, &proc_root, &cgroup_root, daemon);
+            readings
+        };
+
+        let baseline = super::linux_pressure(&proc_root);
+        assert_eq!(baseline[&crate::pressure::Signal::IoStall].value, 88);
+
+        let idle_ci = sample(Some(&nix_cg));
+        assert_eq!(idle_ci[&crate::pressure::Signal::IoStall].value, 0);
+        let mut watch = crate::pressure::Watch::new(crate::pressure::Thresholds::default());
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(watch.see(t0, &idle_ci, false), None);
+        assert_eq!(watch.hold(), None);
+
+        std::fs::write(worker_cg.join("io.pressure"), psi(30, 25)).unwrap();
+        let worker_busy = sample(Some(&nix_cg));
+        assert_eq!(worker_busy[&crate::pressure::Signal::IoStall].value, 25);
+        assert_eq!(watch.see(t0 + crate::pressure::CHECK_EVERY, &worker_busy, false), None);
+        assert!(watch.hold().is_some());
+
+        std::fs::write(nix_cg.join("io.pressure"), psi(50, 45)).unwrap();
+        let nix_saturated = sample(Some(&nix_cg));
+        assert_eq!(nix_saturated[&crate::pressure::Signal::IoStall].value, 45);
+        let t2 = t0 + crate::pressure::CHECK_EVERY * 2;
+        assert_eq!(watch.see(t2, &nix_saturated, false), None);
+        let t3 = t0 + crate::pressure::CHECK_EVERY * 3;
+        assert!(watch.see(t3, &nix_saturated, false).is_some());
+
+        std::fs::write(worker_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(nix_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        let calm = sample(Some(&nix_cg));
+        let t4 = t0 + crate::pressure::CHECK_EVERY * 4;
+        assert_eq!(watch.see(t4, &calm, false), None);
+        assert!(watch.hold().is_some());
+        assert_eq!(watch.see(t4 + crate::pressure::RESUME_AFTER, &calm, false), None);
+        assert_eq!(watch.hold(), None);
+
+        std::fs::remove_file(nix_cg.join("io.pressure")).unwrap();
+        std::fs::write(worker_cg.join("io.pressure"), psi(35, 30)).unwrap();
+        let only_worker = sample(Some(&nix_cg));
+        assert_eq!(only_worker[&crate::pressure::Signal::IoStall].value, 30);
+
+        std::fs::remove_file(worker_cg.join("io.pressure")).unwrap();
+        std::fs::write(nix_cg.join("io.pressure"), psi(40, 35)).unwrap();
+        let only_nix = sample(Some(&nix_cg));
+        assert_eq!(only_nix[&crate::pressure::Signal::IoStall].value, 35);
+
+        std::fs::remove_file(nix_cg.join("io.pressure")).unwrap();
+        let fallback = sample(Some(&nix_cg));
+        assert_eq!(fallback[&crate::pressure::Signal::IoStall].value, 88);
+
+        let no_cgroup_v2 = super::linux_pressure(&proc_root);
+        let mut fallback_no_cg = no_cgroup_v2;
+        super::apply_linux_cgroup_stalls(
+            &mut fallback_no_cg,
+            &proc_root,
+            &dir.join("missing-cgroup-v2"),
+            None,
+        );
+        assert_eq!(fallback_no_cg[&crate::pressure::Signal::IoStall].value, 88);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
