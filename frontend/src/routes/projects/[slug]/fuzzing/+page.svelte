@@ -3,7 +3,9 @@
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
   import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import { enhance } from "$app/forms";
-  import { tick } from "svelte";
+  import { replaceState } from "$app/navigation";
+  import { page } from "$app/state";
+  import { tick, untrack } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -15,6 +17,8 @@
   import type { DataTableColumns } from "$lib/components/ui";
   import {
     acknowledgeConfirmPrompt,
+    buildFuzzingFilterUrl,
+    buildFuzzingHref,
     collectCrashKinds,
     collectCrashTargets,
     crashKindTone,
@@ -25,18 +29,23 @@
     formatCorpusSummary,
     formatCount,
     formatMetricDelta,
+    formatTargetResources,
+    parseCrashListFilters,
     shortCommit,
     shortSignature,
   } from "$lib/fuzz";
+  import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import { stateTone } from "$lib/runs";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
+  const urlFilters = $derived(parseCrashListFilters(page.url.searchParams));
+
   let acknowledgingId = $state<string | null>(null);
   let confirmingArtifactId = $state<string | null>(null);
-  let selectedTarget = $state("");
-  let selectedKind = $state("");
+  let selectedTarget = $state(untrack(() => urlFilters.target));
+  let selectedKind = $state(untrack(() => urlFilters.kind));
 
   const slug = $derived(data.project.slug);
   const targets = $derived(data.fuzzing.targets);
@@ -49,6 +58,20 @@
   const kindOptions = $derived(collectCrashKinds(allCrashes));
   const hasActiveFilters = $derived(selectedTarget !== "" || selectedKind !== "");
   const visibleCrashes = $derived(filterCrashGroups(tabCrashes, selectedTarget, selectedKind));
+  const unackedTabHref = $derived(
+    buildFuzzingHref(slug, {
+      crashes: "unacknowledged",
+      target: selectedTarget,
+      kind: selectedKind,
+    }),
+  );
+  const ackedTabHref = $derived(
+    buildFuzzingHref(slug, {
+      crashes: "acknowledged",
+      target: selectedTarget,
+      kind: selectedKind,
+    }),
+  );
   const bookFuzzSlotHref = $derived(`/schedule?project=${encodeURIComponent(slug)}&kind=fuzz`);
   const manageFuzzScheduleHref = $derived<InternalPath>(
     `/schedule?project=${encodeURIComponent(slug)}&kind=fuzz&book=0`,
@@ -65,6 +88,11 @@
   ];
 
   $effect(() => {
+    selectedTarget = urlFilters.target;
+    selectedKind = urlFilters.kind;
+  });
+
+  $effect(() => {
     void showingAcked;
     void selectedTarget;
     void selectedKind;
@@ -79,21 +107,41 @@
     return `cancel-acknowledge-${artifactPublicId}`;
   }
 
+  function syncFilterUrl(nextTarget: string, nextKind: string): void {
+    selectedTarget = nextTarget;
+    selectedKind = nextKind;
+    const nextUrl = buildFuzzingFilterUrl(page.url, {
+      target: nextTarget,
+      kind: nextKind,
+    });
+    if (nextUrl.href === page.url.href) {
+      return;
+    }
+    try {
+      replaceState(nextUrl, page.state);
+    } catch (caught) {
+      console.error("Failed to sync fuzzing filters to URL:", caught);
+    }
+  }
+
   async function openConfirm(artifactPublicId: string) {
     confirmingArtifactId = artifactPublicId;
     await tick();
-    document.getElementById(ackCancelId(artifactPublicId))?.focus();
+    if (typeof document !== "undefined") {
+      document.getElementById(ackCancelId(artifactPublicId))?.focus();
+    }
   }
 
   async function cancelConfirm(artifactPublicId: string) {
     confirmingArtifactId = null;
     await tick();
-    document.getElementById(ackTriggerId(artifactPublicId))?.focus();
+    if (typeof document !== "undefined") {
+      document.getElementById(ackTriggerId(artifactPublicId))?.focus();
+    }
   }
 
   function resetFilters() {
-    selectedTarget = "";
-    selectedKind = "";
+    syncFilterUrl("", "");
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
@@ -115,10 +163,7 @@
   {:else if form?.acknowledged}
     <AlertBanner tone="ok">
       Crash acknowledged and moved to
-      <a
-        href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
-        class="ml-1 font-mono font-semibold underline underline-offset-2"
-      >
+      <a href={ackedTabHref} class="ml-1 font-mono font-semibold underline underline-offset-2">
         Acknowledged
       </a>.
     </AlertBanner>
@@ -190,8 +235,7 @@
                 {/if}
               </div>
               <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
-                {target.cpuMillicores}m CPU · {target.memoryMib} MiB ·
-                {target.defaultDurationSeconds}s
+                {formatTargetResources(target)}
               </p>
             </td>
 
@@ -316,6 +360,7 @@
           size="sm"
           class="min-h-9"
           bind:value={selectedTarget}
+          onchange={(event) => syncFilterUrl(event.currentTarget.value, selectedKind)}
         >
           <option value="">Target: All targets</option>
           {#each targetOptions as targetName (targetName)}
@@ -329,6 +374,7 @@
           size="sm"
           class="min-h-9"
           bind:value={selectedKind}
+          onchange={(event) => syncFilterUrl(selectedTarget, event.currentTarget.value)}
         >
           <option value="">Kind: All kinds</option>
           {#each kindOptions as kind (kind)}
@@ -352,7 +398,8 @@
           class="inline-flex rounded-control border border-border-default bg-canvas p-0.5 text-xs"
         >
           <a
-            href={`/projects/${slug}/fuzzing?crashes=unacknowledged`}
+            id="crashes-tab-unacknowledged"
+            href={unackedTabHref}
             aria-current={!showingAcked ? "page" : undefined}
             class="inline-flex min-h-8 items-center gap-1.5 rounded-control px-3 font-medium
                    text-fg-secondary transition-colors hover:text-fg-primary
@@ -370,7 +417,8 @@
             </span>
           </a>
           <a
-            href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
+            id="crashes-tab-acknowledged"
+            href={ackedTabHref}
             aria-current={showingAcked ? "page" : undefined}
             class="inline-flex min-h-8 items-center gap-1.5 rounded-control px-3 font-medium
                    text-fg-secondary transition-colors hover:text-fg-primary
@@ -399,7 +447,7 @@
           No unacknowledged crashes for <code class="font-mono text-fg-primary">{slug}</code>.
           {#if acked.length > 0}
             <a
-              href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
+              href={ackedTabHref}
               class="ml-1 font-mono text-fg-primary underline underline-offset-2
                      hover:decoration-2"
             >
@@ -504,6 +552,7 @@
                 variant="secondary"
                 size="sm"
                 class="min-h-9"
+                aria-label={`Inspect and reproduce ${crash.targetName} ${crash.kind} crash`}
               >
                 Inspect &amp; reproduce
               </Button>
@@ -515,13 +564,43 @@
                   method="POST"
                   action="?/acknowledge"
                   use:enhance={() => {
-                    acknowledgingId = crash.latestArtifactPublicId;
-                    return async ({ update }) => {
+                    const deletingId = crash.latestArtifactPublicId;
+                    const neighbors = captureDeleteFocusNeighbors(
+                      visibleCrashes.map((item) => item.latestArtifactPublicId),
+                      deletingId,
+                    );
+                    acknowledgingId = deletingId;
+                    return async ({ result, update }) => {
                       try {
                         await update();
                       } finally {
                         acknowledgingId = null;
                         confirmingArtifactId = null;
+                      }
+                      if (result.type === "redirect") {
+                        return;
+                      }
+                      await tick();
+                      if (typeof document === "undefined") {
+                        return;
+                      }
+                      const candidateIds = deleteFocusCandidateIds(
+                        neighbors,
+                        result.type === "success" ? "deleted" : "retained",
+                        visibleCrashes[0]?.latestArtifactPublicId ?? null,
+                      );
+                      for (const candidateId of candidateIds) {
+                        const trigger = document.getElementById(ackTriggerId(candidateId));
+                        if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
+                          trigger.focus();
+                          return;
+                        }
+                      }
+                      const fallbackTab = document.getElementById(
+                        showingAcked ? "crashes-tab-acknowledged" : "crashes-tab-unacknowledged",
+                      );
+                      if (fallbackTab instanceof HTMLElement) {
+                        fallbackTab.focus();
                       }
                     };
                   }}
@@ -533,6 +612,7 @@
                     size="sm"
                     class="min-h-9"
                     disabled={acknowledgingId !== null}
+                    aria-label={`Confirm acknowledge ${crash.targetName} ${crash.kind} crash`}
                   >
                     {acknowledgingId === crash.latestArtifactPublicId
                       ? "Acknowledging…"

@@ -15,6 +15,7 @@
     acknowledgeConfirmPrompt,
     crashKindTone,
     formatBytes,
+    formatCount,
     sanitizeDownloadFilename,
     shortCommit,
   } from "$lib/fuzz";
@@ -27,6 +28,8 @@
 
   const ackTriggerId = "acknowledge-crash";
   const ackCancelId = "cancel-acknowledge-crash";
+  const ackBannerLinkId = "crash-acknowledged-link";
+  const backLinkId = "crash-back-to-fuzzing";
 
   const report = $derived(data.report);
   const artifactPublicId = $derived(report.artifactPublicId);
@@ -54,13 +57,17 @@
   async function openConfirm() {
     confirmingAck = true;
     await tick();
-    document.getElementById(ackCancelId)?.focus();
+    if (typeof document !== "undefined") {
+      document.getElementById(ackCancelId)?.focus();
+    }
   }
 
   async function cancelConfirm() {
     confirmingAck = false;
     await tick();
-    document.getElementById(ackTriggerId)?.focus();
+    if (typeof document !== "undefined") {
+      document.getElementById(ackTriggerId)?.focus();
+    }
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
@@ -79,6 +86,7 @@
 <div class="space-y-6">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <a
+      id={backLinkId}
       href={groupAcknowledged
         ? `/projects/${slug}/fuzzing?crashes=acknowledged`
         : `/projects/${slug}/fuzzing`}
@@ -96,6 +104,7 @@
     <AlertBanner tone="ok">
       Crash acknowledged. It is now listed under
       <a
+        id={ackBannerLinkId}
         href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
         class="ml-1 font-mono font-semibold underline underline-offset-2"
       >
@@ -153,12 +162,35 @@
               action="?/acknowledge"
               use:enhance={() => {
                 acknowledging = true;
-                return async ({ update }) => {
+                return async ({ result, update }) => {
                   try {
                     await update();
                   } finally {
                     acknowledging = false;
                     confirmingAck = false;
+                  }
+                  if (result.type === "redirect") {
+                    return;
+                  }
+                  await tick();
+                  if (typeof document === "undefined") {
+                    return;
+                  }
+                  if (result.type === "success") {
+                    const ackLink = document.getElementById(ackBannerLinkId);
+                    if (ackLink instanceof HTMLElement) {
+                      ackLink.focus();
+                      return;
+                    }
+                    const backLink = document.getElementById(backLinkId);
+                    if (backLink instanceof HTMLElement) {
+                      backLink.focus();
+                    }
+                    return;
+                  }
+                  const ackTrigger = document.getElementById(ackTriggerId);
+                  if (ackTrigger instanceof HTMLButtonElement && !ackTrigger.disabled) {
+                    ackTrigger.focus();
                   }
                 };
               }}
@@ -434,8 +466,13 @@
         Occurrences
       </h2>
       <span class="font-mono text-xs text-fg-muted">
-        {report.occurrences.length}
-        {report.occurrences.length === 1 ? "occurrence" : "occurrences"} with this signature
+        {#if report.occurrences.length < occurrenceCount}
+          Showing {formatCount(report.occurrences.length)} of {formatCount(occurrenceCount)}
+          occurrences with this signature
+        {:else}
+          {formatCount(occurrenceCount)}
+          {occurrenceCount === 1 ? "occurrence" : "occurrences"} with this signature
+        {/if}
       </span>
     </div>
     <DataTable
@@ -457,6 +494,7 @@
             {:else}
               <a
                 href={`/projects/${slug}/crashes/${occurrence.artifactPublicId}`}
+                aria-label={`Inspect crash occurrence from run #${occurrence.runId}`}
                 class="ml-2 text-[11px] text-fg-secondary underline underline-offset-2
                        hover:text-fg-primary"
               >

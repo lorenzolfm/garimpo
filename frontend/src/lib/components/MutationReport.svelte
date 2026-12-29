@@ -104,6 +104,7 @@
 
 {#snippet clusterCard(cluster: MutantClusterView, cosmeticBucket: boolean)}
   {@const previewDiff = firstClusterSampleDiff(cluster)}
+  {@const clusterLabel = formatClusterHeading(cluster.file, cluster.functionName)}
   <article
     class={cosmeticBucket
       ? "min-w-0 space-y-3 rounded-lg border border-status-warning-border bg-surface p-3.5"
@@ -147,7 +148,7 @@
           {/if}
         </div>
         <div class="break-words font-mono text-xs font-semibold text-fg-primary">
-          {formatClusterHeading(cluster.file, cluster.functionName)}
+          {clusterLabel}
         </div>
         {#if cluster.mutantKinds.length > 0}
           <div class="flex flex-wrap gap-1.5">
@@ -167,6 +168,11 @@
         <CopyButton
           value={cluster.exclusion.mutantsTomlSnippet}
           label="Copy .cargo/mutants.toml"
+          ariaLabels={{
+            idle: `Copy .cargo/mutants.toml exclusion for ${clusterLabel}`,
+            copied: `Copied .cargo/mutants.toml exclusion for ${clusterLabel}`,
+            failed: `Copy failed for .cargo/mutants.toml exclusion for ${clusterLabel}`,
+          }}
           statusMessage="Copied .cargo/mutants.toml exclude_re snippet"
           variant="secondary"
           size="sm"
@@ -175,6 +181,11 @@
         <CopyButton
           value={cluster.exclusion.skipAttributeSnippet}
           label="Copy #[mutants::skip]"
+          ariaLabels={{
+            idle: `Copy #[mutants::skip] attribute for ${clusterLabel}`,
+            copied: `Copied #[mutants::skip] attribute for ${clusterLabel}`,
+            failed: `Copy failed for #[mutants::skip] attribute for ${clusterLabel}`,
+          }}
           statusMessage="Copied #[mutants::skip] attribute"
           variant="secondary"
           size="sm"
@@ -184,6 +195,7 @@
           <Button
             variant="secondary"
             size="sm"
+            aria-label={`Create insight for ${clusterLabel}`}
             onclick={() => onCreateInsight(cluster, report.target)}
           >
             Create insight
@@ -218,6 +230,7 @@
 
       <div class="space-y-2.5 border-t border-border-subtle p-3">
         {#each cluster.mutants as mutant}
+          {@const mutantLocation = `${mutant.file}:${mutant.line}:${mutant.column}`}
           <div
             class="min-w-0 space-y-2 rounded-control border border-border-default bg-surface p-2.5"
           >
@@ -226,7 +239,7 @@
                 {#if mutant.newlyMissed}
                   <span class="text-status-warning-text">New · </span>
                 {/if}
-                {mutant.file}:{mutant.line}:{mutant.column}
+                {mutantLocation}
                 {mutant.functionName ?? ""} → {mutant.replacement}
               </span>
               <span
@@ -250,6 +263,11 @@
               <CopyButton
                 value={mutant.mutantsTomlSnippet}
                 label="Copy mutant exclude_re"
+                ariaLabels={{
+                  idle: `Copy mutant exclude_re for ${mutantLocation}`,
+                  copied: `Copied mutant exclude_re for ${mutantLocation}`,
+                  failed: `Copy failed for mutant exclude_re for ${mutantLocation}`,
+                }}
                 statusMessage="Copied mutant exclude_re snippet"
                 variant="secondary"
                 size="sm"
@@ -274,7 +292,12 @@
   class="min-w-0 space-y-4 rounded-lg border border-border-default bg-canvas p-4 text-sm"
 >
   <header class="flex flex-wrap items-center gap-3">
-    <h2 class="font-mono font-semibold text-fg-primary">{report.target}</h2>
+    <svelte:element
+      this={projectPage ? "h3" : "h2"}
+      class="font-mono font-semibold text-fg-primary"
+    >
+      {report.target}
+    </svelte:element>
     {#if shardLabel}
       <span
         class="rounded-full border border-category-border bg-category-bg px-2.5 py-0.5 font-mono
@@ -310,7 +333,9 @@
     </dl>
     <div class="flex flex-wrap items-baseline justify-between gap-2">
       <div class="flex flex-wrap items-baseline gap-2">
-        <h3 class="font-semibold text-fg-primary">Surviving mutant clusters</h3>
+        <svelte:element this={projectPage ? "h4" : "h3"} class="font-semibold text-fg-primary">
+          Surviving mutant clusters
+        </svelte:element>
         {#if details.missed > 0n}
           <span class="font-mono text-xs text-fg-secondary">
             {clustered.actionableCount} actionable · {clustered.cosmeticCount} likely cosmetic
@@ -401,11 +426,14 @@
                    p-4"
           >
             <div class="space-y-1">
-              <h4 class="font-semibold text-status-warning-text">
+              <svelte:element
+                this={projectPage ? "h5" : "h4"}
+                class="font-semibold text-status-warning-text"
+              >
                 Likely cosmetic / review for exclusion ({filtered.hasActiveFilter
                   ? `${filteredCosmeticSurvivorCount} of ${clustered.cosmeticCount}`
                   : clustered.cosmeticCount})
-              </h4>
+              </svelte:element>
               <p class="text-xs text-fg-secondary">
                 Logging, telemetry, and Display/Debug formatting mutations — review and mute cleanly
                 in <code class="font-mono">.cargo/mutants.toml</code> or with

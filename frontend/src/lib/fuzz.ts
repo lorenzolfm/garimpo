@@ -1,9 +1,14 @@
+import { formatDuration } from "$lib/format";
 import { isStrictUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
 
 export type CrashFilterTab = "unacknowledged" | "acknowledged";
 export type CrashKindName = "panic" | "asan" | "oom" | "timeout" | "leak" | "slow_unit" | "crash";
+export type CrashListFilters = {
+  readonly target: string;
+  readonly kind: string;
+};
 
 export type CrashPayloadPreviewView = {
   hexDump: string;
@@ -184,6 +189,92 @@ export function parseCrashFilterTab(raw: string | null | undefined): CrashFilter
     return "acknowledged";
   }
   return "unacknowledged";
+}
+
+export function parseCrashListFilters(
+  searchParams: Pick<URLSearchParams, "get">,
+): CrashListFilters {
+  return {
+    target: searchParams.get("target")?.trim() ?? "",
+    kind: searchParams.get("kind")?.trim() ?? "",
+  };
+}
+
+export function buildFuzzingHref(
+  slug: string,
+  options: {
+    crashes?: CrashFilterTab;
+    target?: string;
+    kind?: string;
+  } = {},
+): string {
+  const params = new URLSearchParams();
+  if (options.crashes) {
+    params.set("crashes", options.crashes);
+  }
+  const target = options.target?.trim() ?? "";
+  if (target.length > 0) {
+    params.set("target", target);
+  }
+  const kind = options.kind?.trim() ?? "";
+  if (kind.length > 0) {
+    params.set("kind", kind);
+  }
+  const query = params.toString();
+  return query.length > 0 ? `/projects/${slug}/fuzzing?${query}` : `/projects/${slug}/fuzzing`;
+}
+
+export function buildFuzzingFilterUrl(
+  currentUrl: Pick<URL, "href">,
+  filters: CrashListFilters,
+): URL {
+  const next = new URL(currentUrl.href);
+  const target = filters.target.trim();
+  const kind = filters.kind.trim();
+  if (target.length > 0) {
+    next.searchParams.set("target", target);
+  } else {
+    next.searchParams.delete("target");
+  }
+  if (kind.length > 0) {
+    next.searchParams.set("kind", kind);
+  } else {
+    next.searchParams.delete("kind");
+  }
+  return next;
+}
+
+export function formatTargetCpu(cpuMillicores: number | null): string {
+  if (cpuMillicores === null || !Number.isFinite(cpuMillicores) || cpuMillicores < 0) {
+    return "—";
+  }
+  const cores = (cpuMillicores / 1000).toLocaleString("en-US", {
+    maximumFractionDigits: 3,
+    useGrouping: false,
+  });
+  return `${cores} CPU`;
+}
+
+export function formatTargetMemory(memoryMib: number | null): string {
+  if (memoryMib === null || !Number.isFinite(memoryMib) || memoryMib < 0) {
+    return "—";
+  }
+  if (memoryMib >= 1024) {
+    const gib = memoryMib / 1024;
+    const formatted = Number.isInteger(gib) ? String(gib) : gib.toFixed(1);
+    return `${formatted} GiB`;
+  }
+  return `${Math.round(memoryMib)} MiB`;
+}
+
+export function formatTargetResources(
+  target: Pick<FuzzTargetSummaryView, "cpuMillicores" | "memoryMib" | "defaultDurationSeconds">,
+): string {
+  return (
+    `${formatTargetCpu(target.cpuMillicores)} · ` +
+    `${formatTargetMemory(target.memoryMib)} · ` +
+    `${formatDuration(target.defaultDurationSeconds)}`
+  );
 }
 
 export function sanitizeDownloadFilename(raw: string): string {
