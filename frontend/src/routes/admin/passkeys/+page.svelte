@@ -10,7 +10,12 @@
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
-  import { resolvePasskeyRemoveState, type RemoveDisclosureOverride } from "$lib/auth-ui";
+  import {
+    canDismissPasskeyRemove,
+    resolvePasskeyRemoveState,
+    type RemoveDisclosureOverride,
+  } from "$lib/auth-ui";
+  import { createGuardedEnhance } from "$lib/form-submit";
   import { shortId } from "$lib/format";
   import type { WebAuthnSupport } from "$lib/step-up";
   import {
@@ -59,17 +64,34 @@
   );
   let removing = $state(false);
 
+  const removeEnhance = createGuardedEnhance({
+    isPending: () => removing,
+    onStart: () => {
+      removing = true;
+    },
+    onFinish: () => {
+      removing = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
+
   onMount(() => {
     webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function openRemovePanel(credentialId: string) {
+    if (removing) {
+      return;
+    }
     removeOverride = { forForm: form, state: "open", credentialId };
     await tick();
     document.getElementById(`rm-pwd-${credentialId}`)?.focus();
   }
 
   async function closeRemovePanel(credentialId: string) {
+    if (!canDismissPasskeyRemove(activeRemoveId, removing)) {
+      return;
+    }
     removeOverride = { forForm: form, state: "closed" };
     await tick();
     document.getElementById(`rm-trigger-${credentialId}`)?.focus();
@@ -77,6 +99,7 @@
 
   function handleWindowKeydown(event: KeyboardEvent) {
     if (
+      !canDismissPasskeyRemove(activeRemoveId, removing) ||
       activeRemoveId === null ||
       event.key !== "Escape" ||
       event.isComposing ||
@@ -93,6 +116,9 @@
 
   async function handleAddPasskey(event: SubmitEvent) {
     event.preventDefault();
+    if (adding) {
+      return;
+    }
     addError = null;
     addSuccess = null;
 
@@ -162,8 +188,15 @@
     } catch (caught) {
       addError = caught instanceof Error ? caught.message : String(caught);
     } finally {
-      adding = false;
-      await invalidateAll();
+      try {
+        await invalidateAll();
+      } catch {
+        if (addSuccess !== null) {
+          addSuccess = `${addSuccess} Reload the page to see the updated list.`;
+        }
+      } finally {
+        adding = false;
+      }
     }
   }
 </script>
@@ -212,6 +245,7 @@
                   type="button"
                   variant={isRemoveOpen ? "secondary" : "danger"}
                   size="sm"
+                  disabled={removing}
                   aria-expanded={isRemoveOpen}
                   aria-controls={removeFormId}
                   aria-label={isRemoveOpen
@@ -234,13 +268,7 @@
                   id={removeFormId}
                   method="POST"
                   action="?/remove"
-                  use:enhance={() => {
-                    removing = true;
-                    return async ({ update }) => {
-                      removing = false;
-                      await update({ refreshAll: true });
-                    };
-                  }}
+                  use:enhance={removeEnhance}
                   class="space-y-3 rounded-control border border-border-subtle bg-surface-header/70
                          p-4"
                 >

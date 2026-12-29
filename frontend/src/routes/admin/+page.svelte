@@ -7,6 +7,7 @@
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { createGuardedEnhance } from "$lib/form-submit";
   import { formatDuration, shortId } from "$lib/format";
   import { assertNever } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
@@ -17,6 +18,18 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let togglingKey = $state<string | null>(null);
+
+  function toggleCronEnhance(cronKey: string) {
+    return createGuardedEnhance({
+      isPending: () => togglingKey !== null,
+      onStart: () => {
+        togglingKey = cronKey;
+      },
+      onFinish: () => {
+        togglingKey = null;
+      },
+    });
+  }
 
   const cronColumns: DataTableColumns = [
     { label: "Cron Key" },
@@ -266,24 +279,14 @@
               {/if}
             </td>
             <td class="px-4 py-3.5 text-right">
-              <form
-                method="POST"
-                action="?/toggleCron"
-                use:enhance={() => {
-                  togglingKey = cron.key;
-                  return async ({ update }) => {
-                    togglingKey = null;
-                    await update();
-                  };
-                }}
-              >
+              <form method="POST" action="?/toggleCron" use:enhance={toggleCronEnhance(cron.key)}>
                 <input type="hidden" name="key" value={cron.key} />
                 <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
                 <Button
                   type="submit"
                   variant="secondary"
                   size="sm"
-                  disabled={isToggling}
+                  disabled={togglingKey !== null}
                   aria-label={isToggling
                     ? `Saving... cron ${cron.key}`
                     : isEnabled

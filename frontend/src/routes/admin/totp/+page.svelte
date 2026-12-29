@@ -9,7 +9,9 @@
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { createGuardedEnhance } from "$lib/form-submit";
   import { encodeQrSvg } from "$lib/qr";
+  import { tick } from "svelte";
   import type { ActionData, PageData } from "./$types";
 
   type EnrollmentData = NonNullable<NonNullable<ActionData>["enrollment"]>;
@@ -17,10 +19,44 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let persistedEnrollment = $state<EnrollmentData | null>(null);
+  let lastFocusedEnrollment: EnrollmentData | null = null;
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let enrolling = $state(false);
   let confirming = $state(false);
   let removing = $state(false);
+
+  const enrolEnhance = createGuardedEnhance({
+    isPending: () => enrolling || confirming,
+    onStart: () => {
+      enrolling = true;
+    },
+    onFinish: () => {
+      enrolling = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
+
+  const confirmEnhance = createGuardedEnhance({
+    isPending: () => confirming || enrolling,
+    onStart: () => {
+      confirming = true;
+    },
+    onFinish: () => {
+      confirming = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
+
+  const removeEnhance = createGuardedEnhance({
+    isPending: () => removing,
+    onStart: () => {
+      removing = true;
+    },
+    onFinish: () => {
+      removing = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
 
   const totpEnabled = $derived(
     form?.removed
@@ -51,6 +87,22 @@
     }
     if (form?.removeSecondFactorKind) {
       removeSecondFactorKind = form.removeSecondFactorKind;
+    }
+  });
+
+  $effect(() => {
+    const current = activeEnrollment;
+    if (current === null) {
+      lastFocusedEnrollment = null;
+      return;
+    }
+    if (current !== lastFocusedEnrollment) {
+      lastFocusedEnrollment = current;
+      void tick().then(() => {
+        if (activeEnrollment === current) {
+          document.getElementById("confirmPassword")?.focus();
+        }
+      });
     }
   });
 </script>
@@ -112,18 +164,12 @@
         <AlertBanner tone="error">{form.removeError}</AlertBanner>
       {/if}
 
-      <form
-        method="POST"
-        action="?/enrol"
-        use:enhance={() => {
-          enrolling = true;
-          return async ({ update }) => {
-            enrolling = false;
-            await update({ refreshAll: true });
-          };
-        }}
-      >
-        <Button type="submit" variant="primary" disabled={enrolling}>
+      <form method="POST" action="?/enrol" use:enhance={enrolEnhance}>
+        <Button
+          type="submit"
+          variant={activeEnrollment ? "secondary" : "primary"}
+          disabled={enrolling || confirming}
+        >
           {enrolling
             ? "Starting enrollment..."
             : activeEnrollment
@@ -216,13 +262,7 @@
           <form
             method="POST"
             action="?/confirm"
-            use:enhance={() => {
-              confirming = true;
-              return async ({ update }) => {
-                confirming = false;
-                await update({ refreshAll: true });
-              };
-            }}
+            use:enhance={confirmEnhance}
             class="space-y-4 border-t border-border-subtle pt-4"
           >
             <FormField for="confirmPassword" label="Current Password">
@@ -248,7 +288,7 @@
               />
             </FormField>
 
-            <Button type="submit" variant="primary" disabled={confirming}>
+            <Button type="submit" variant="primary" disabled={confirming || enrolling}>
               {confirming ? "Confirming..." : "Confirm & Enable TOTP"}
             </Button>
           </form>
@@ -281,18 +321,7 @@
         <AlertBanner tone="error">{form.removeError}</AlertBanner>
       {/if}
 
-      <form
-        method="POST"
-        action="?/remove"
-        use:enhance={() => {
-          removing = true;
-          return async ({ update }) => {
-            removing = false;
-            await update({ refreshAll: true });
-          };
-        }}
-        class="space-y-4"
-      >
+      <form method="POST" action="?/remove" use:enhance={removeEnhance} class="space-y-4">
         <FormField for="removePassword" label="Current Password">
           <TextInput
             id="removePassword"

@@ -28,6 +28,7 @@
   } from "$lib/permissions";
   import {
     StepUpActionError,
+    canTriggerStepUp,
     isMethodEnabled,
     resolveStepUp,
     stepUpMethodLabel,
@@ -195,12 +196,11 @@
 
   const targetValid = $derived(data.targetValid ?? isValidAdminPublicId(data.targetPublicId));
   const targetNotFound = $derived(data.permissions.status === "not_found");
+  const stepUpReady = $derived(canTriggerStepUp(stepUpResolution));
   const canOpenGrantModal = $derived(
-    targetValid &&
-      !targetNotFound &&
-      expiryPreview.kind !== "invalid" &&
-      stepUpResolution.kind === "ready",
+    targetValid && !targetNotFound && expiryPreview.kind !== "invalid" && stepUpReady,
   );
+  const canOpenRevokeModal = $derived(targetValid && stepUpReady);
 
   const modalSummary = $derived.by((): StepUpSummaryItem[] => {
     if (!pendingAction) {
@@ -227,7 +227,7 @@
   });
 
   function openGrantModal() {
-    if (!targetValid || targetNotFound || stepUpResolution.kind !== "ready") {
+    if (!targetValid || targetNotFound || !stepUpReady) {
       return;
     }
     nowTick = Date.now();
@@ -243,7 +243,7 @@
   }
 
   function openRevokeModal(method: PermissionedAdminMethod) {
-    if (!targetValid) {
+    if (!canOpenRevokeModal) {
       return;
     }
     statusMessage = null;
@@ -486,6 +486,7 @@
                 <Button
                   variant="danger"
                   size="sm"
+                  disabled={!canOpenRevokeModal}
                   aria-label={revokeLabel}
                   onclick={() => openRevokeModal(method)}
                 >

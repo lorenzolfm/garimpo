@@ -180,3 +180,12 @@ export function resolvePasskeyRemoveState<TForm extends PasskeyRemoveFormLike | 
 
   return result;
 }
+
+export function canDismissPasskeyRemove(activeRemoveId: string | null, removing: boolean): boolean {
+  assertInvariant(
+    activeRemoveId === null || typeof activeRemoveId === "string",
+    "activeRemoveId must be a string or null",
+  );
+  assertInvariant(typeof removing === "boolean", "removing must be a boolean");
+  return activeRemoveId !== null && !removing;
+}

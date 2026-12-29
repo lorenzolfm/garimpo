@@ -184,6 +184,18 @@ export function resolveStepUp(
   };
 }
 
+export function canTriggerStepUp(resolution: StepUpResolution): boolean {
+  invariant(
+    resolution !== null &&
+      typeof resolution === "object" &&
+      (resolution.kind === "ready" ||
+        resolution.kind === "checking" ||
+        resolution.kind === "blocked"),
+    `unknown StepUpResolution kind ${String((resolution as { kind?: unknown } | null)?.kind)}`,
+  );
+  return resolution.kind === "ready";
+}
+
 export function isMethodEnabled(resolution: StepUpResolution, method: StepUpMethod): boolean {
   invariant(isStepUpMethod(method), `unknown StepUpMethod ${String(method)}`);
   return method === "passkey" ? resolution.passkeyEnabled : resolution.passwordEnabled;
