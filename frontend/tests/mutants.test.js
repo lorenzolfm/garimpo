@@ -1570,3 +1570,69 @@ describe("/runs/[id] server load concurrency", () => {
     assert.equal(consoleError.mock.calls[1].arguments[0], "ListArtifacts(step_artifact) failed:");
   });
 });
+
+describe("Stryker mutation report rendering", () => {
+  it("shows stryker badge and hides cargo-mutants exclusion helpers", () => {
+    const report = {
+      jobId: "77",
+      runId: "105",
+      target: "frontend-stryker",
+      tool: "stryker",
+      incomplete: false,
+      offset: 0,
+      shardIndex: null,
+      shardCount: null,
+      details: {
+        tool: "stryker",
+        caught: 18n,
+        missed: 2n,
+        timeout: 0n,
+        unviable: 1n,
+        total: 21n,
+        newlyMissed: 1n,
+        actionableSurvivors: 2n,
+        cosmeticSurvivors: 0n,
+        survivors: [],
+        actionableClusters: [
+          {
+            package: "frontend",
+            file: "frontend/src/lib/mutants.ts",
+            survivorCount: 2,
+            newlyMissedCount: 1,
+            priorityTier: 2,
+            priorityScore: 16,
+            cosmetic: false,
+            cosmeticReasons: [],
+            mutantKinds: [{ kind: "ArithmeticOperator", count: 2 }],
+            sampleDiffs: ["-a + b\n+a - b"],
+            mutants: [
+              {
+                file: "frontend/src/lib/mutants.ts",
+                line: 12,
+                column: 5,
+                replacement: "ArithmeticOperator: replace with -",
+                diff: "-a + b\n+a - b",
+                newlyMissed: true,
+                package: "frontend",
+                kind: "ArithmeticOperator",
+              },
+            ],
+          },
+        ],
+        cosmeticClusters: [],
+      },
+    };
+
+    const resolved = mutantsLib.resolveMutationClusters(report.details, report.tool);
+    assert.equal(resolved.actionable.length, 1);
+    assert.equal(resolved.actionable[0].exclusion.mutantsTomlSnippet, "");
+    assert.equal(resolved.actionable[0].exclusion.skipAttributeSnippet, "");
+    assert.equal(resolved.actionable[0].mutants[0].excludeRe, "");
+
+    const { body } = render(mutationReportComponent, { props: { report } });
+    assert.match(body, /stryker/);
+    assert.doesNotMatch(body, /\.cargo\/mutants\.toml/);
+    assert.doesNotMatch(body, /#\[mutants::skip\]/);
+    assert.doesNotMatch(body, /Copy mutant exclude_re/);
+  });
+});

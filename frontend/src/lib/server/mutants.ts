@@ -47,6 +47,7 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
         jobId,
         runId: job.runId.toString(),
         target: job.target,
+        tool: job.tool === "stryker" ? ("stryker" as const) : ("cargo_mutants" as const),
         incomplete: job.state === JobState.INCOMPLETE,
         shardIndex: shard.shardIndex,
         shardCount: shard.shardCount,

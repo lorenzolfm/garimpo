@@ -200,6 +200,7 @@ pub(crate) fn validate(
                 nix_flake_attr: target.nix_flake_attr,
                 tool: target.tool,
                 package: target.package,
+                directory: target.directory.as_deref().and_then(normalize_priority_path_prefix),
                 scope: target.scope,
                 default_duration_seconds: target.default_duration_seconds,
                 default_overrun_policy: target.default_overrun_policy,
@@ -467,13 +468,41 @@ fn validate_mutation_target(
             value: attr.clone(),
         });
     }
-    if let Some(package) = &target.package
-        && !is_valid_package_name(package)
-    {
-        errors.push(crate::error::ValidationError::InvalidPackageName {
-            path: format!("{prefix}.package"),
-            value: package.clone(),
-        });
+    match target.tool {
+        crate::schema::MutationTool::CargoMutants => {
+            if let Some(package) = &target.package
+                && !is_valid_package_name(package)
+            {
+                errors.push(crate::error::ValidationError::InvalidPackageName {
+                    path: format!("{prefix}.package"),
+                    value: package.clone(),
+                });
+            }
+            if target.directory.is_some() {
+                errors.push(crate::error::ValidationError::MutationFieldNotAllowed {
+                    path: format!("{prefix}.directory"),
+                    field: "directory",
+                    tool: target.tool.as_str(),
+                });
+            }
+        },
+        crate::schema::MutationTool::Stryker => {
+            if target.package.is_some() {
+                errors.push(crate::error::ValidationError::MutationFieldNotAllowed {
+                    path: format!("{prefix}.package"),
+                    field: "package",
+                    tool: target.tool.as_str(),
+                });
+            }
+            if let Some(directory) = &target.directory
+                && normalize_priority_path_prefix(directory).is_none()
+            {
+                errors.push(crate::error::ValidationError::InvalidMutationDirectory {
+                    path: format!("{prefix}.directory"),
+                    value: directory.clone(),
+                });
+            }
+        },
     }
     if target.scope.len() > SCOPE_ARGS_MAX {
         errors.push(crate::error::ValidationError::TooManyScopeArgs {
@@ -487,7 +516,7 @@ fn validate_mutation_target(
         if arg.len() > SCOPE_ARG_MAX_LEN
             || arg.trim().is_empty()
             || arg.chars().any(char::is_control)
-            || is_forbidden_mutation_scope_arg(arg)
+            || is_forbidden_mutation_scope_arg(target.tool, arg)
         {
             errors.push(crate::error::ValidationError::InvalidScopeArg {
                 path: format!("{prefix}.scope[{arg_index}]"),
@@ -947,34 +976,52 @@ fn is_valid_oci_digest_algorithm(algorithm: &str) -> bool {
     true
 }
 
-fn is_forbidden_mutation_scope_arg(arg: &str) -> bool {
+#[must_use]
+pub fn is_forbidden_mutation_scope_arg(tool: crate::schema::MutationTool, arg: &str) -> bool {
     let flag = arg.split_once('=').map_or(arg, |(head, _)| head);
-    matches!(
-        flag,
-        "-o" | "--output"
-            | "-i"
-            | "--in-place"
-            | "-d"
-            | "--dir"
-            | "-t"
-            | "--timeout"
-            | "--minimum-test-timeout"
-            | "--timeout-multiplier"
-            | "--build-timeout"
-            | "--cargo-arg"
-            | "--cargo-test-arg"
-            | "-C"
-            | "--manifest-path"
-            | "--config"
-            | "--no-config"
-            | "--test-tool"
-            | "--baseline"
-            | "-D"
-            | "--in-diff"
-    ) || arg.starts_with("-o")
-        || arg.starts_with("-C")
-        || arg.starts_with("-t")
-        || arg.starts_with("-D")
+    match tool {
+        crate::schema::MutationTool::CargoMutants => {
+            matches!(
+                flag,
+                "-o" | "--output"
+                    | "-i"
+                    | "--in-place"
+                    | "-d"
+                    | "--dir"
+                    | "-t"
+                    | "--timeout"
+                    | "--minimum-test-timeout"
+                    | "--timeout-multiplier"
+                    | "--build-timeout"
+                    | "--cargo-arg"
+                    | "--cargo-test-arg"
+                    | "-C"
+                    | "--manifest-path"
+                    | "--config"
+                    | "--no-config"
+                    | "--test-tool"
+                    | "--baseline"
+                    | "-D"
+                    | "--in-diff"
+            ) || arg.starts_with("-o")
+                || arg.starts_with("-C")
+                || arg.starts_with("-t")
+                || arg.starts_with("-D")
+        },
+        crate::schema::MutationTool::Stryker => {
+            matches!(
+                flag,
+                "--reporters"
+                    | "--jsonReporter"
+                    | "--json-reporter"
+                    | "--inPlace"
+                    | "--in-place"
+                    | "--tempDirName"
+                    | "--temp-dir-name"
+            ) || flag.starts_with("--jsonReporter.")
+                || flag.starts_with("--json-reporter.")
+        },
+    }
 }
 
 fn is_valid_container_path(value: &str) -> bool {

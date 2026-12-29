@@ -186,6 +186,22 @@ pub struct ExclusionSnippets {
     pub skip_attribute: String,
 }
 
+impl ExclusionSnippets {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            exclude_re: String::new(),
+            mutants_toml: String::new(),
+            skip_attribute: String::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exclude_re.is_empty() && self.mutants_toml.is_empty() && self.skip_attribute.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusteredMutant {
     pub mutant: artifacts::mutants::SurvivingMutant,
@@ -853,6 +869,18 @@ pub fn build_cluster_exclusions(file: &str, function_name: Option<&str>) -> Excl
 }
 
 #[must_use]
+pub fn build_cluster_exclusions_for_tool(
+    tool: project_config::MutationTool,
+    file: &str,
+    function_name: Option<&str>,
+) -> ExclusionSnippets {
+    match tool {
+        project_config::MutationTool::CargoMutants => build_cluster_exclusions(file, function_name),
+        project_config::MutationTool::Stryker => ExclusionSnippets::empty(),
+    }
+}
+
+#[must_use]
 pub fn build_mutant_exclusions(mutant: &artifacts::mutants::SurvivingMutant) -> ExclusionSnippets {
     let escaped_file = escape_regex_literal(mutant.file.as_ref());
     let exclude_re = format!("^{escaped_file}:{}:{}:", mutant.line(), mutant.column());
@@ -863,6 +891,17 @@ pub fn build_mutant_exclusions(mutant: &artifacts::mutants::SurvivingMutant) -> 
         exclude_re,
         mutants_toml,
         skip_attribute: MUTANTS_SKIP_ATTRIBUTE.to_owned(),
+    }
+}
+
+#[must_use]
+pub fn build_mutant_exclusions_for_tool(
+    tool: project_config::MutationTool,
+    mutant: &artifacts::mutants::SurvivingMutant,
+) -> ExclusionSnippets {
+    match tool {
+        project_config::MutationTool::CargoMutants => build_mutant_exclusions(mutant),
+        project_config::MutationTool::Stryker => ExclusionSnippets::empty(),
     }
 }
 
@@ -948,7 +987,11 @@ struct ClusterAccumulator {
 }
 
 impl ClusterAccumulator {
-    fn into_cluster(self, config: &PriorityConfig) -> SurvivorCluster {
+    fn into_cluster(
+        self,
+        config: &PriorityConfig,
+        tool: project_config::MutationTool,
+    ) -> SurvivorCluster {
         let survivor_count = u32::try_from(self.mutants.len()).unwrap_or(u32::MAX);
         assert!(survivor_count > 0);
         assert!(self.newly_missed_count <= survivor_count);
@@ -970,7 +1013,8 @@ impl ClusterAccumulator {
         mutant_kinds.sort_by(|left, right| {
             right.count.cmp(&left.count).then_with(|| left.kind.cmp(&right.kind))
         });
-        let exclusion = build_cluster_exclusions(&self.file, self.function_name.as_deref());
+        let exclusion =
+            build_cluster_exclusions_for_tool(tool, &self.file, self.function_name.as_deref());
         let fingerprint =
             cluster_fingerprint(&self.package, &self.file, self.function_name.as_deref());
         SurvivorCluster {
@@ -1011,6 +1055,21 @@ pub fn cluster_survivors(
     newly_missed: &std::collections::BTreeSet<artifacts::mutants::MutantKey>,
     config: &PriorityConfig,
 ) -> ClusteredSurvivors {
+    cluster_survivors_for_tool(
+        project_config::MutationTool::CargoMutants,
+        mutants,
+        newly_missed,
+        config,
+    )
+}
+
+#[must_use]
+pub fn cluster_survivors_for_tool(
+    tool: project_config::MutationTool,
+    mutants: &[artifacts::mutants::SurvivingMutant],
+    newly_missed: &std::collections::BTreeSet<artifacts::mutants::MutantKey>,
+    config: &PriorityConfig,
+) -> ClusteredSurvivors {
     type ClusterKey = (bool, String, String, Option<String>);
     assert!(mutants.len() <= artifacts::mutants::OUTCOMES_MAX);
     let mut groups: std::collections::BTreeMap<ClusterKey, ClusterAccumulator> =
@@ -1029,7 +1088,7 @@ pub fn cluster_survivors(
         let cosmetic = cosmetic_reason.is_some();
         let is_new = newly_missed.contains(&mutant.key());
         let kind = infer_mutant_kind(mutant);
-        let exclusion = build_mutant_exclusions(mutant);
+        let exclusion = build_mutant_exclusions_for_tool(tool, mutant);
 
         let key = (cosmetic, package.clone(), file.clone(), function_name.clone());
         let entry = groups.entry(key).or_insert_with(|| ClusterAccumulator {
@@ -1070,7 +1129,7 @@ pub fn cluster_survivors(
     let mut actionable_survivor_count: u32 = 0;
     let mut cosmetic_survivor_count: u32 = 0;
     for accumulator in groups.into_values() {
-        let cluster = accumulator.into_cluster(config);
+        let cluster = accumulator.into_cluster(config, tool);
         if cluster.is_cosmetic() {
             cosmetic_survivor_count =
                 cosmetic_survivor_count.saturating_add(cluster.survivor_count);
@@ -1110,6 +1169,8 @@ impl MutationTargetKey {
 
 pub(crate) struct AggregatedMutationReports {
     pub(crate) missed_mutants: Vec<artifacts::mutants::SurvivingMutant>,
+    pub(crate) mutant_tools:
+        std::collections::BTreeMap<artifacts::mutants::MutantKey, project_config::MutationTool>,
     pub(crate) total_mutants: u32,
     pub(crate) evaluated_reports: u32,
     pub(crate) complete_cycle: bool,
@@ -1207,6 +1268,10 @@ pub(crate) fn aggregate_mutation_jobs_from_payloads(
         artifacts::mutants::MutantKey,
         artifacts::mutants::SurvivingMutant,
     > = std::collections::BTreeMap::new();
+    let mut mutant_tools: std::collections::BTreeMap<
+        artifacts::mutants::MutantKey,
+        project_config::MutationTool,
+    > = std::collections::BTreeMap::new();
     let mut total_mutants: u32 = 0;
     let mut evaluated_reports: u32 = 0;
     let mut latest_run_id: Option<database::types::RunId> = None;
@@ -1239,6 +1304,7 @@ pub(crate) fn aggregate_mutation_jobs_from_payloads(
                 if report.baseline_failed {
                     continue;
                 }
+                let tool = job_tool(job);
                 evaluated_reports = evaluated_reports.saturating_add(1);
                 latest_run_id = latest_run_id.max(Some(job.run_id));
                 total_mutants =
@@ -1246,7 +1312,9 @@ pub(crate) fn aggregate_mutation_jobs_from_payloads(
                 loaded_shards.insert(shard.index().get());
                 for mutant in report.missed_mutants {
                     if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
-                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
+                        let key = mutant.key();
+                        mutants_by_key.entry(key.clone()).or_insert(mutant);
+                        mutant_tools.entry(key).or_insert(tool);
                     }
                 }
             }
@@ -1264,13 +1332,16 @@ pub(crate) fn aggregate_mutation_jobs_from_payloads(
                 if report.baseline_failed {
                     continue;
                 }
+                let tool = job_tool(job);
                 evaluated_reports = evaluated_reports.saturating_add(1);
                 latest_run_id = latest_run_id.max(Some(job.run_id));
                 total_mutants =
                     total_mutants.saturating_add(u32::try_from(report.total()).unwrap_or(u32::MAX));
                 for mutant in report.missed_mutants {
                     if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
-                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
+                        let key = mutant.key();
+                        mutants_by_key.entry(key.clone()).or_insert(mutant);
+                        mutant_tools.entry(key).or_insert(tool);
                     }
                 }
                 target_complete = true;
@@ -1295,6 +1366,7 @@ pub(crate) fn aggregate_mutation_jobs_from_payloads(
 
     AggregatedMutationReports {
         missed_mutants,
+        mutant_tools,
         total_mutants,
         evaluated_reports,
         complete_cycle,
@@ -1316,6 +1388,15 @@ pub fn job_shard(job: &database::queries::runs::JobRow) -> Option<database::type
     database::types::MutationShard::from_spec_json(&job.spec_json)
 }
 
+#[must_use]
+pub fn job_tool(job: &database::queries::runs::JobRow) -> project_config::MutationTool {
+    job.spec_json["tool"]
+        .as_str()
+        .or_else(|| job.summary_json["tool"].as_str())
+        .and_then(project_config::MutationTool::parse)
+        .unwrap_or(project_config::MutationTool::CargoMutants)
+}
+
 pub async fn list_jobs(
     pool: &database::Pool,
     scope: Scope,
@@ -1334,6 +1415,7 @@ pub async fn list_jobs(
 }
 
 pub struct Report {
+    pub tool: project_config::MutationTool,
     pub current: artifacts::mutants::MutationReport,
     pub total: Option<u64>,
     pub comparison: Option<Comparison>,
@@ -1468,9 +1550,14 @@ pub async fn get_report(
             .map_or_default(PriorityConfig::from_project_row);
         let empty_new = std::collections::BTreeSet::new();
         let newly_missed_ref = comparison.as_ref().map_or(&empty_new, |cmp| &cmp.newly_missed);
-        let clusters =
-            cluster_survivors(&current.missed_mutants, newly_missed_ref, &priority_config);
-        Ok(GetReportOutcome::Found(Report { current, total, comparison, clusters }))
+        let tool = job_tool(&job);
+        let clusters = cluster_survivors_for_tool(
+            tool,
+            &current.missed_mutants,
+            newly_missed_ref,
+            &priority_config,
+        );
+        Ok(GetReportOutcome::Found(Report { tool, current, total, comparison, clusters }))
     })
     .await
 }
@@ -1846,5 +1933,28 @@ mod tests {
         assert_eq!(module_cluster.package, "root");
         assert_eq!(module_cluster.function_name, None);
         assert_eq!(module_cluster.exclusion.exclude_re, r"^src/module_level\.rs:");
+    }
+
+    #[test]
+    fn stryker_clusters_omit_cargo_mutants_exclusion_snippets() {
+        let mutants = vec![mutant(
+            Some("frontend"),
+            "frontend/src/lib/mutants.ts",
+            12,
+            5,
+            None,
+            "ArithmeticOperator: replace with -",
+            Some("ArithmeticOperator"),
+            Some("-a + b\n+a - b"),
+        )];
+        let clustered = super::cluster_survivors_for_tool(
+            project_config::MutationTool::Stryker,
+            &mutants,
+            &std::collections::BTreeSet::new(),
+            &super::PriorityConfig::default(),
+        );
+        assert_eq!(clustered.actionable.len(), 1);
+        assert!(clustered.actionable[0].exclusion.is_empty());
+        assert!(clustered.actionable[0].mutants[0].exclusion.is_empty());
     }
 }

@@ -11,7 +11,7 @@ let
       pkgs.gnugrep
     ]
     ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.acl;
-    passthru = { inherit mockFuzz mockMutants; };
+    passthru = { inherit mockFuzz mockMutants mockStryker; };
     excludeShellChecks = [ "SC2329" ];
     text = ''
       umask 077
@@ -144,8 +144,43 @@ let
         printf '%s' "''${value,,}"
       }
 
+      normalize_rel_dir() {
+        local LC_ALL=C
+        local name="$1" value="$2" segment
+        [ -n "$name" ] || die 1 "internal invariant: empty relative directory variable name"
+        if [ -z "$value" ]; then
+          die 64 "$name must not be empty"
+        fi
+        if [ "''${#value}" -gt "$PATH_BYTES_MAX" ]; then
+          die 64 "$name exceeds $PATH_BYTES_MAX bytes"
+        fi
+        if [[ "$value" == /* ]]; then
+          die 64 "$name must be a relative path: $value"
+        fi
+        if [[ "$value" =~ [[:space:][:cntrl:]] ]] || [[ "$value" == *"\\"* ]]; then
+          die 64 "$name contains whitespace, control characters, or backslashes"
+        fi
+        if [[ "$value" == */ ]]; then
+          value="''${value%/}"
+        fi
+        if [ -z "$value" ] || [[ "$value" == */ ]]; then
+          die 64 "$name is not a valid relative directory: $value"
+        fi
+        local IFS='/'
+        for segment in $value; do
+          if [ -z "$segment" ] || [ "$segment" = "." ] || [ "$segment" = ".." ]; then
+            die 64 "$name contains invalid path segment: $value"
+          fi
+        done
+        printf '%s' "$value"
+      }
+
       is_cargo_mutants_cmd() {
         [ "$#" -ge 2 ] && { [ "$1" = "cargo" ] || [[ "$1" == */cargo ]]; } && [ "$2" = "mutants" ]
+      }
+
+      is_stryker_run_cmd() {
+        [ "$#" -ge 2 ] && { [ "$1" = "stryker" ] || [[ "$1" == */stryker ]]; } && [ "$2" = "run" ]
       }
 
       reject_fuzzer_override() {
@@ -167,6 +202,21 @@ let
             --) return 0 ;;
             -o | -o* | --output | --output=*)
               die 64 "do not pass $arg; garimpo-job-run manages --output"
+              ;;
+          esac
+        done
+      }
+
+      reject_stryker_override() {
+        local arg
+        for arg in "$@"; do
+          case "$arg" in
+            --) return 0 ;;
+            --reporters | --reporters=* | --jsonReporter | --jsonReporter=* \
+              | --jsonReporter.* | --json-reporter | --json-reporter=* | --json-reporter.* \
+              | --inPlace | --inPlace=* | --in-place | --in-place=* \
+              | --tempDirName | --tempDirName=* | --temp-dir-name | --temp-dir-name=*)
+              die 64 "do not pass $arg; garimpo-job-run manages Stryker JSON report output"
               ;;
           esac
         done
@@ -750,6 +800,25 @@ let
         snapshot_json "$src_dir/outcomes.json" "$report_dir/outcomes.json"
       }
 
+      copy_stryker_output() {
+        local report_src="$1" report_dir="$2"
+        if [ -L "$report_dir" ] || [ ! -d "$report_dir" ]; then
+          die 1 "refusing non-directory or symlink report directory: $report_dir"
+        fi
+        if [ -L "$report_dir/mutation-report.json" ]; then
+          die 1 "refusing symlink stryker report destination: $report_dir/mutation-report.json"
+        fi
+        if [ -L "$report_src" ]; then
+          die 1 "refusing symlink stryker report output: $report_src"
+        fi
+        if [ -e "$report_src" ]; then
+          if [ ! -f "$report_src" ]; then
+            die 1 "refusing non-regular stryker report output: $report_src"
+          fi
+          atomic_copy "$report_src" "$report_dir/mutation-report.json" worker
+        fi
+      }
+
       if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
         shift
       fi
@@ -770,6 +839,9 @@ let
       commit_raw="''${GARIMPO_COMMIT_SHA:-''${GARIMPO_COMMIT_REF:-}}"
       budget="''${GARIMPO_TIME_BUDGET_SECONDS:-}"
       seed_corpus_raw="''${GARIMPO_SEED_CORPUS_DIR:-}"
+      mutation_tool="''${GARIMPO_MUTATION_TOOL:-cargo_mutants}"
+      mutation_dir_raw="''${GARIMPO_MUTATION_DIR:-}"
+      mutation_dir=""
 
       worker_uid="''${GARIMPO_WORKER_UID:-}"
       if [ -n "$worker_uid" ]; then
@@ -803,6 +875,9 @@ let
           if [ -z "$budget" ]; then
             die 64 "GARIMPO_TIME_BUDGET_SECONDS is required for fuzz runs"
           fi
+          if [ -n "$mutation_dir_raw" ]; then
+            die 64 "GARIMPO_MUTATION_DIR is only allowed for stryker mutation runs"
+          fi
           validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
           commit="$(validate_fuzz_commit "$target" "$commit_raw")"
           reject_fuzzer_override "''${@:2}"
@@ -811,11 +886,31 @@ let
           if [ -n "$budget" ]; then
             validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
           fi
-          if is_cargo_mutants_cmd "$@"; then
-            reject_output_override "''${@:3}"
-          else
-            reject_output_override "''${@:2}"
-          fi
+          case "$mutation_tool" in
+            cargo_mutants)
+              if [ -n "$mutation_dir_raw" ]; then
+                die 64 "GARIMPO_MUTATION_DIR is not allowed for cargo_mutants runs"
+              fi
+              if is_cargo_mutants_cmd "$@"; then
+                reject_output_override "''${@:3}"
+              else
+                reject_output_override "''${@:2}"
+              fi
+              ;;
+            stryker)
+              if [ -n "$mutation_dir_raw" ]; then
+                mutation_dir="$(normalize_rel_dir "GARIMPO_MUTATION_DIR" "$mutation_dir_raw")"
+              fi
+              if is_stryker_run_cmd "$@"; then
+                reject_stryker_override "''${@:3}"
+              else
+                reject_stryker_override "''${@:2}"
+              fi
+              ;;
+            *)
+              die 64 "GARIMPO_MUTATION_TOOL must be cargo_mutants or stryker (got '$mutation_tool')"
+              ;;
+          esac
           ;;
         *)
           die 64 "GARIMPO_KIND must be 'fuzz' or 'mutation' (got '$kind')"
@@ -1159,7 +1254,29 @@ let
         cd "$staged_src"
       fi
 
-      if is_cargo_mutants_cmd "$@"; then
+      if [ "$mutation_tool" = "stryker" ]; then
+        stryker_report="$mutants_out/mutation-report.json"
+        if [ -n "$mutation_dir" ]; then
+          verify_no_symlink_ancestors "$PWD" "$mutation_dir"
+          if [ ! -d "$mutation_dir" ] || [ -L "$mutation_dir" ]; then
+            die 1 "mutation directory is missing or not a directory: $mutation_dir"
+          fi
+          cd -- "$mutation_dir"
+        fi
+        if is_stryker_run_cmd "$@"; then
+          stryker_bin="$1"
+          shift 2
+          mutation_cmd=(
+            "$stryker_bin" run --reporters json --jsonReporter.fileName "$stryker_report" "$@"
+          )
+        else
+          stryker_bin="$1"
+          shift
+          mutation_cmd=(
+            "$stryker_bin" --reporters json --jsonReporter.fileName "$stryker_report" "$@"
+          )
+        fi
+      elif is_cargo_mutants_cmd "$@"; then
         cargo_bin="$1"
         shift 2
         mutation_cmd=("$cargo_bin" mutants --output "$mutants_out" "$@")
@@ -1183,12 +1300,18 @@ let
         kill "-$termination_signal" "$child_pid" 2>/dev/null || true
       fi
 
-      start_snapshots "$mutants_out" "$report_dir"
+      if [ "$mutation_tool" = "cargo_mutants" ]; then
+        start_snapshots "$mutants_out" "$report_dir"
+      fi
       wait_for_child "$child_pid"
       child_pid=""
       stop_watchdog
 
-      copy_mutation_outputs "$mutants_out" "$report_dir"
+      if [ "$mutation_tool" = "stryker" ]; then
+        copy_stryker_output "$stryker_report" "$report_dir"
+      else
+        copy_mutation_outputs "$mutants_out" "$report_dir"
+      fi
       if [ "$termination_signal" = "INT" ]; then
         exit 130
       fi
@@ -1470,6 +1593,67 @@ let
     fi
     shift
     exec ${mockMutants} "$@"
+  '';
+
+  mockStryker = pkgs.writeShellScript "stryker" ''
+    set -euo pipefail
+    if [ "''${1:-}" = "run" ]; then
+      shift
+    fi
+    reporters=""
+    report_file=""
+    saw_extra=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --reporters)
+          reporters="$2"
+          shift 2
+          ;;
+        --jsonReporter.fileName)
+          report_file="$2"
+          shift 2
+          ;;
+        --concurrency)
+          saw_extra=1
+          shift 2
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+    [ -n "$report_file" ] || exit 97
+    if [ -n "''${MOCK_ARGS_LOG:-}" ]; then
+      printf 'cwd=%s\nreporters=%s\nfile=%s\nextra=%s\n' \
+        "$PWD" "$reporters" "$report_file" "$saw_extra" > "$MOCK_ARGS_LOG"
+    fi
+    case "''${MOCK_MODE:-normal}" in
+      normal)
+        printf '%s\n' '{"schemaVersion":"1","files":{}}' > "$report_file"
+        chmod 0666 "$report_file"
+        exit 0
+        ;;
+      symlink)
+        ln -s /etc/hosts "$report_file"
+        exit 0
+        ;;
+      sigterm)
+        on_term() {
+          printf '%s\n' '{"schemaVersion":"1","files":{}}' > "$report_file"
+          exit 143
+        }
+        trap on_term TERM
+        if [ -n "''${MOCK_READY_FILE:-}" ]; then
+          printf 'ready\n' > "$MOCK_READY_FILE"
+        fi
+        while true; do
+          sleep 0.1
+        done
+        ;;
+      *)
+        exit 99
+        ;;
+    esac
   '';
 
   runnerEntrypointCheck =
@@ -2345,6 +2529,108 @@ let
             "snapshot did not write through symlinked diff directory"
         }
 
+        test_mutation_stryker_outputs_dir_symlinks_and_sigterm() {
+          local root data tmp work report args_log status=0 mode ready pid
+          root="$(mktemp --directory "$NIX_BUILD_TOP/stryker.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          work="$root/repo"
+          args_log="$root/args.log"
+          report="$data/projects/web/reports/stryker-1"
+          mkdir --parents "$data" "$tmp" "$work/frontend"
+
+          (
+            cd "$work"
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-1" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_MUTATION_DIR="frontend/" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+            MOCK_ARGS_LOG="$args_log" \
+              garimpo-job-run ${mockStryker} run --concurrency 2
+          ) || status=$?
+
+          assert_eq "$status" "0" "stryker exit code"
+          grep --quiet --fixed-strings "cwd=$work/frontend" "$args_log" \
+            || fail "stryker did not enter GARIMPO_MUTATION_DIR"
+          grep --quiet --fixed-strings "reporters=json" "$args_log" \
+            || fail "stryker missing --reporters json"
+          grep --quiet --fixed-strings "extra=1" "$args_log" \
+            || fail "stryker missing forwarded scope args"
+          [ -f "$report/mutation-report.json" ] || fail "missing copied mutation-report.json"
+          mode="$(stat --format='%a' "$report/mutation-report.json")"
+          assert_eq "$mode" "600" "stryker report mode stripped to 0600"
+
+          status=0
+          (
+            cd "$work"
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-link" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+            MOCK_MODE="symlink" \
+              garimpo-job-run ${mockStryker} run > /dev/null 2>&1
+          ) || status=$?
+          assert_eq "$status" "1" "symlinked stryker report rejected"
+
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="stryker-bad-flag" \
+          GARIMPO_PROJECT="web" \
+          GARIMPO_TARGET="frontend-stryker" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_MUTATION_TOOL="stryker" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+            garimpo-job-run ${mockStryker} run --reporters html > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "64" "stryker reporter override rejected"
+
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="stryker-bad-tool" \
+          GARIMPO_PROJECT="web" \
+          GARIMPO_TARGET="frontend-stryker" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_MUTATION_TOOL="unknown" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+            garimpo-job-run ${mockStryker} run > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "64" "unknown GARIMPO_MUTATION_TOOL rejected"
+
+          ready="$root/stryker-ready"
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="stryker-term" \
+          GARIMPO_PROJECT="web" \
+          GARIMPO_TARGET="frontend-stryker" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_MUTATION_TOOL="stryker" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="sigterm" \
+          MOCK_READY_FILE="$ready" \
+            garimpo-job-run ${mockStryker} run &
+          pid=$!
+          for _ in $(seq 1 50); do
+            [ -f "$ready" ] && break
+            sleep 0.1
+          done
+          [ -f "$ready" ] || fail "stryker sigterm child did not start"
+          kill -TERM "$pid"
+          status=0
+          wait "$pid" || status=$?
+          assert_eq "$status" "143" "stryker SIGTERM exit code"
+          [ -f "$data/projects/web/reports/stryker-term/mutation-report.json" ] \
+            || fail "stryker SIGTERM did not persist report"
+        }
+
         test_fuzz_normal_and_corpus_merge
         test_fuzz_crashes_hashing_and_classification
         test_fuzz_sigterm_forwarding
@@ -2356,6 +2642,7 @@ let
         test_mutation_sigterm_stubborn_child
         test_mutation_keeps_results_when_killed
         test_mutation_staged_source_and_cargo_home
+        test_mutation_stryker_outputs_dir_symlinks_and_sigterm
         test_invalid_inputs_never_touch_data
 
         touch "$out"

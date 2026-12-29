@@ -183,6 +183,7 @@ fn the_mutation_rule_reads_well() {
         (None, 12, "Tests of acme miss 12 changes in parser/src/header.rs"),
     ] {
         inputs.mutation_clusters = vec![crate::insights::suggest::MutationClusterSignal {
+            tool: project_config::MutationTool::CargoMutants,
             package: "parser".to_owned(),
             file: "parser/src/header.rs".to_owned(),
             function_name: function.map(str::to_owned),

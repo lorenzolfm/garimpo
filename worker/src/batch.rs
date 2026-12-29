@@ -1095,6 +1095,7 @@ fn read_bounded_regular_file(
     Ok(bytes)
 }
 
+#[derive(Debug)]
 pub(crate) struct MutationArtifacts {
     pub directory: String,
     pub outcomes: Option<Vec<u8>>,
@@ -1116,6 +1117,14 @@ pub(crate) fn died_early(state: &runner::JobState) -> bool {
         )
 }
 
+#[must_use]
+pub(crate) fn mutation_tool_for_spec(spec: &runner::RunSpec) -> project_config::MutationTool {
+    spec.env
+        .get("GARIMPO_MUTATION_TOOL")
+        .and_then(|value| project_config::MutationTool::parse(value))
+        .unwrap_or(project_config::MutationTool::CargoMutants)
+}
+
 pub(crate) fn collect_mutation(
     root: &std::path::Path,
     spec: &runner::RunSpec,
@@ -1123,6 +1132,7 @@ pub(crate) fn collect_mutation(
     allow_missing_outcomes: bool,
 ) -> Result<MutationArtifacts, BatchError> {
     assert_eq!(spec.kind, runner::RunKind::Mutation);
+    let tool = mutation_tool_for_spec(spec);
     let directory = validate_spec_layout(spec)?.reports;
     let read = |name: &str, limit: usize| {
         let relative = format!("{directory}/{name}");
@@ -1135,6 +1145,42 @@ pub(crate) fn collect_mutation(
             Err(error) => Err(error),
         }
     };
+    if tool == project_config::MutationTool::Stryker {
+        let Some(bytes) =
+            read("mutation-report.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)?
+        else {
+            return Err(BatchError::InvalidSpec(
+                "stryker: missing mutation-report.json".to_owned(),
+            ));
+        };
+        let json = std::str::from_utf8(&bytes)
+            .map_err(|error| BatchError::InvalidSpec(format!("stryker: {error}")))?;
+        let mut report = artifacts::mutants::parse_stryker_report_json(json)
+            .map_err(|error| BatchError::InvalidSpec(format!("stryker: {error}")))?;
+        if let Some(dir) = spec
+            .env
+            .get("GARIMPO_MUTATION_DIR")
+            .and_then(|raw| project_config::normalize_priority_path_prefix(raw))
+        {
+            for mutant in &mut report.missed_mutants {
+                if mutant.package.is_none() {
+                    mutant.package = Some(dir.clone());
+                }
+                let prefixed = format!("{dir}/{}", mutant.file);
+                mutant.file = artifacts::layout::RelativePath::parse(&prefixed)
+                    .map_err(|error| BatchError::InvalidSpec(format!("stryker: {error}")))?;
+            }
+        }
+        let base_size = serde_json::to_vec(&report)
+            .map_err(|error| BatchError::InvalidSpec(error.to_string()))?
+            .len();
+        if base_size > CRASH_ARTIFACT_BYTES_MAX {
+            return Err(BatchError::LimitExceeded("mutation report exceeds size limit"));
+        }
+        let total = Some(report.total());
+        let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
+        return Ok(MutationArtifacts { directory: directory.to_string(), outcomes, report, total });
+    }
     let outcomes = read("outcomes.json", CRASH_ARTIFACT_BYTES_MAX)?;
     let empty = || artifacts::mutants::MutationReport {
         caught: 0,
@@ -1582,6 +1628,85 @@ mod tests {
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: None,
         }
+    }
+
+    #[test]
+    fn collect_mutation_stryker_reads_mutation_report_and_rejects_missing_or_pending() {
+        let mut spec = sample_spec(30);
+        spec.kind = runner::RunKind::Mutation;
+        spec.env.insert("GARIMPO_MUTATION_TOOL".to_owned(), "stryker".to_owned());
+        spec.env.insert("GARIMPO_MUTATION_DIR".to_owned(), "frontend".to_owned());
+        let root = std::env::temp_dir().join(spec.run_id.to_string());
+        let directory = crate::batch::validate_spec_layout(&spec).unwrap().reports;
+        let dir = root.join(directory.as_str());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing_err = crate::batch::collect_mutation(&root, &spec, true, true).unwrap_err();
+        assert!(missing_err.to_string().contains("stryker: missing mutation-report.json"));
+
+        let report_path = dir.join("mutation-report.json");
+        std::fs::write(
+            &report_path,
+            r#"{
+                "schemaVersion": "1",
+                "files": {
+                    "src/lib/math.ts": {
+                        "mutants": [
+                            {
+                                "mutatorName": "ArithmeticOperator",
+                                "replacement": "a - b",
+                                "location": {
+                                    "start": { "line": 3, "column": 12 },
+                                    "end": { "line": 3, "column": 17 }
+                                },
+                                "status": "Killed"
+                            },
+                            {
+                                "mutatorName": "ConditionalExpression",
+                                "replacement": "true",
+                                "location": {
+                                    "start": { "line": 7, "column": 4 },
+                                    "end": { "line": 7, "column": 10 }
+                                },
+                                "status": "Survived"
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let collected = crate::batch::collect_mutation(&root, &spec, false, false).unwrap();
+        assert_eq!(collected.total, Some(2));
+        assert_eq!(collected.report.caught, 1);
+        assert_eq!(collected.report.missed(), 1);
+        assert_eq!(collected.report.missed_mutants[0].file.as_str(), "frontend/src/lib/math.ts");
+        assert_eq!(collected.report.missed_mutants[0].package.as_deref(), Some("frontend"));
+
+        std::fs::write(
+            &report_path,
+            r#"{
+                "schemaVersion": "1",
+                "files": {
+                    "src/lib/math.ts": {
+                        "mutants": [{
+                            "mutatorName": "BooleanLiteral",
+                            "replacement": "false",
+                            "location": {
+                                "start": { "line": 1, "column": 1 },
+                                "end": { "line": 1, "column": 5 }
+                            },
+                            "status": "Pending"
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let pending_err = crate::batch::collect_mutation(&root, &spec, true, false).unwrap_err();
+        assert!(pending_err.to_string().contains("stryker"));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -394,6 +394,7 @@ message MutationJob {
   JobState state = 4;
   optional uint32 shard_index = 5;
   optional uint32 shard_count = 6;
+  optional string tool = 7;
 }
 
 message ListMutationJobsResponse {
@@ -469,4 +470,5 @@ message GetMutationReportResponse {
   repeated SurvivingMutantCluster cosmetic_clusters = 11;
   uint64 actionable_survivors = 12;
   uint64 cosmetic_survivors = 13;
+  optional string tool = 14;
 }

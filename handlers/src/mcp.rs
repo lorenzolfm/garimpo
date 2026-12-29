@@ -1950,6 +1950,7 @@ mod tests {
                         project_public_id: "01900000-0000-7000-8000-000000000002".to_owned(),
                         project_slug: "garimpo".to_owned(),
                         target_name: "mutants".to_owned(),
+                        tool: "cargo_mutants".to_owned(),
                         job_name: "mutation:mutants".to_owned(),
                         head_sha: "0".repeat(40),
                         state: "succeeded".to_owned(),

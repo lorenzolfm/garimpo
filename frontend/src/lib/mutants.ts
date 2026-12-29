@@ -8,6 +8,22 @@ import type { StatusTone } from "./components/ui/StatusBadge.svelte";
 
 export type PriorityTierName = "configured" | "security" | "core" | "standard";
 
+export type MutationToolName = "cargo_mutants" | "stryker";
+
+export function normalizeMutationTool(raw: string | undefined): MutationToolName {
+  return raw === "stryker" ? "stryker" : "cargo_mutants";
+}
+
+export function mutationToolLabel(tool: MutationToolName): string {
+  return tool === "stryker" ? "stryker" : "cargo-mutants";
+}
+
+const EMPTY_EXCLUSION_HELPER: ExclusionHelperView = Object.freeze({
+  excludeRe: "",
+  mutantsTomlSnippet: "",
+  skipAttributeSnippet: "",
+});
+
 export type MutantKindView = {
   kind: string;
   count: number;
@@ -197,8 +213,15 @@ export function formatClusterHeading(file: string, functionName: string | null):
   return trimmed.length > 0 ? `${file}::${trimmed}` : file;
 }
 
-function mapMutant(mutant: SurvivingMutant, fallbackPackage: string): ClusteredMutantView {
-  const fallbackExclusion = buildMutantExclusionHelper(mutant.file, mutant.line, mutant.column);
+function mapMutant(
+  mutant: SurvivingMutant,
+  fallbackPackage: string,
+  tool: MutationToolName,
+): ClusteredMutantView {
+  const fallbackExclusion =
+    tool === "stryker"
+      ? EMPTY_EXCLUSION_HELPER
+      : buildMutantExclusionHelper(mutant.file, mutant.line, mutant.column);
   return {
     file: mutant.file,
     line: mutant.line,
@@ -218,9 +241,14 @@ function mapMutant(mutant: SurvivingMutant, fallbackPackage: string): ClusteredM
   };
 }
 
-function mapProtoCluster(cluster: SurvivingMutantCluster, index: number): MutantClusterView {
+function mapProtoCluster(
+  cluster: SurvivingMutantCluster,
+  index: number,
+  tool: MutationToolName,
+): MutantClusterView {
   const fnName = cluster.functionName?.trim() ? cluster.functionName.trim() : null;
-  const fallbackExclusion = buildClusterExclusionHelper(cluster.file, fnName);
+  const fallbackExclusion =
+    tool === "stryker" ? EMPTY_EXCLUSION_HELPER : buildClusterExclusionHelper(cluster.file, fnName);
   const exclusion: ExclusionHelperView = cluster.exclusion
     ? {
         excludeRe: cluster.exclusion.excludeRe || fallbackExclusion.excludeRe,
@@ -246,18 +274,22 @@ function mapProtoCluster(cluster: SurvivingMutantCluster, index: number): Mutant
     mutantKinds: cluster.mutantKinds.map((entry) => ({ kind: entry.kind, count: entry.count })),
     sampleDiffs: [...cluster.sampleDiffs],
     exclusion,
-    mutants: cluster.mutants.map((item) => mapMutant(item, cluster.package)),
+    mutants: cluster.mutants.map((item) => mapMutant(item, cluster.package, tool)),
   };
 }
 
 export function resolveMutationClusters(
   details: GetMutationReportResponse,
+  toolOverride?: string,
 ): ResolvedMutationClusters {
+  const tool = normalizeMutationTool(details.tool ?? toolOverride);
   const protoActionable = details.actionableClusters ?? [];
   const protoCosmetic = details.cosmeticClusters ?? [];
   if (protoActionable.length > 0 || protoCosmetic.length > 0) {
-    const actionable = protoActionable.map((cluster, index) => mapProtoCluster(cluster, index));
-    const cosmetic = protoCosmetic.map((cluster, index) => mapProtoCluster(cluster, index));
+    const actionable = protoActionable.map((cluster, index) =>
+      mapProtoCluster(cluster, index, tool),
+    );
+    const cosmetic = protoCosmetic.map((cluster, index) => mapProtoCluster(cluster, index, tool));
     const actionableCount =
       details.actionableSurvivors !== undefined && details.actionableSurvivors > 0n
         ? Number(details.actionableSurvivors)
@@ -303,7 +335,7 @@ export function resolveMutationClusters(
       };
       groups.set(key, group);
     }
-    const mapped = mapMutant(raw, packageName);
+    const mapped = mapMutant(raw, packageName, tool);
     group.mutants.push(mapped);
     if (mapped.newlyMissed) {
       group.newlyMissedCount += 1;
@@ -340,7 +372,10 @@ export function resolveMutationClusters(
       cosmeticReasons: Array.from(group.cosmeticReasons),
       mutantKinds,
       sampleDiffs,
-      exclusion: buildClusterExclusionHelper(group.file, group.functionName),
+      exclusion:
+        tool === "stryker"
+          ? EMPTY_EXCLUSION_HELPER
+          : buildClusterExclusionHelper(group.file, group.functionName),
       mutants: group.mutants,
     };
     idx += 1;

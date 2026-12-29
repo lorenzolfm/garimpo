@@ -1440,3 +1440,126 @@ fn validates_trigger_schedules_defaults_limits_and_errors() {
         vec![project_config::ValidationError::TooManyTriggerSchedules { count: max + 1, max }],
     );
 }
+
+#[test]
+fn validates_stryker_mutation_target_directory_package_and_scope() {
+    let valid = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "frontend-stryker"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+directory = "frontend/"
+scope = ["--concurrency", "2", "--mutate", "src/lib/**/*.ts"]
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+
+[[mutation_targets]]
+name = "root-stryker"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+default_duration_seconds = 1800
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 2000
+memory_mib = 2048
+"#;
+    let parsed = project_config::parse(valid).unwrap();
+    assert_eq!(parsed.mutation_targets().len(), 2);
+    assert_eq!(parsed.mutation_targets()[0].tool(), project_config::MutationTool::Stryker);
+    assert_eq!(parsed.mutation_targets()[0].directory(), Some("frontend"));
+    assert_eq!(parsed.mutation_targets()[0].package(), None);
+    assert_eq!(parsed.mutation_targets()[1].tool(), project_config::MutationTool::Stryker);
+    assert_eq!(parsed.mutation_targets()[1].directory(), None);
+
+    let invalid = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "stryker-bad"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+package = "web"
+directory = "../frontend"
+scope = [
+  "--reporters",
+  "html",
+  "--jsonReporter.fileName=/tmp/out.json",
+  "--inPlace",
+  "--tempDirName=tmp",
+]
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+
+[[mutation_targets]]
+name = "cargo-with-dir"
+image = "ghcr.io/lorenzolfm/web-app-mutants:main"
+tool = "cargo_mutants"
+directory = "crates/core"
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+"#;
+    let errors = project_config::parse(invalid).unwrap_err().into_vec();
+    assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
+        path: String::from("mutation_targets[0].package"),
+        field: "package",
+        tool: "stryker",
+    }));
+    assert!(errors.contains(&project_config::ValidationError::InvalidMutationDirectory {
+        path: String::from("mutation_targets[0].directory"),
+        value: String::from("../frontend"),
+    }));
+    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
+        path: String::from("mutation_targets[0].scope[0]"),
+        value: String::from("--reporters"),
+    }));
+    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
+        path: String::from("mutation_targets[0].scope[2]"),
+        value: String::from("--jsonReporter.fileName=/tmp/out.json"),
+    }));
+    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
+        path: String::from("mutation_targets[0].scope[3]"),
+        value: String::from("--inPlace"),
+    }));
+    assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
+        path: String::from("mutation_targets[0].scope[4]"),
+        value: String::from("--tempDirName=tmp"),
+    }));
+    assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
+        path: String::from("mutation_targets[1].directory"),
+        field: "directory",
+        tool: "cargo_mutants",
+    }));
+
+    let unknown_tool = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "other"
+image = "ghcr.io/lorenzolfm/web-app-other:main"
+tool = "mutmut"
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+"#;
+    assert!(matches!(
+        project_config::parse(unknown_tool).unwrap_err().into_vec().as_slice(),
+        [project_config::ValidationError::Syntax { .. }]
+    ));
+}

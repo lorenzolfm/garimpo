@@ -1281,6 +1281,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                         state: proto_job_state(job.state),
                         shard_index,
                         shard_count,
+                        tool: Some(features::mutants::job_tool(job).as_str().to_owned()),
                     }
                 })
                 .collect(),
@@ -1318,7 +1319,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
             let kind = features::mutants::infer_mutant_kind(mutant);
             let cosmetic_reason =
                 features::mutants::classify_cosmetic(mutant).map(|r| r.label().to_owned());
-            let exclusion = features::mutants::build_mutant_exclusions(mutant);
+            let exclusion =
+                features::mutants::build_mutant_exclusions_for_tool(report.tool, mutant);
             let mut entry = crate::proto::SurvivingMutant {
                 file,
                 line: mutant.line(),
@@ -1333,8 +1335,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 package: Some(package),
                 kind: Some(kind),
                 cosmetic_reason,
-                exclude_re: Some(exclusion.exclude_re),
-                mutants_toml_snippet: Some(exclusion.mutants_toml),
+                exclude_re: (!exclusion.exclude_re.is_empty()).then_some(exclusion.exclude_re),
+                mutants_toml_snippet: (!exclusion.mutants_toml.is_empty())
+                    .then_some(exclusion.mutants_toml),
             };
             if prost::Message::encoded_len(&entry) > PAGE_BYTES_MAX {
                 entry.diff = None;
@@ -1388,6 +1391,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
             cosmetic_clusters,
             actionable_survivors: u64::from(report.clusters.actionable_survivor_count),
             cosmetic_survivors: u64::from(report.clusters.cosmetic_survivor_count),
+            tool: Some(report.tool.as_str().to_owned()),
         }))
     }
 
@@ -1613,8 +1617,10 @@ fn encode_mutant_clusters(
                 package: Some(cluster.package.clone()),
                 kind: Some(item.kind.clone()),
                 cosmetic_reason: item.cosmetic_reason.map(|reason| reason.label().to_owned()),
-                exclude_re: Some(item.exclusion.exclude_re.clone()),
-                mutants_toml_snippet: Some(item.exclusion.mutants_toml.clone()),
+                exclude_re: (!item.exclusion.exclude_re.is_empty())
+                    .then(|| item.exclusion.exclude_re.clone()),
+                mutants_toml_snippet: (!item.exclusion.mutants_toml.is_empty())
+                    .then(|| item.exclusion.mutants_toml.clone()),
             });
         }
         let mut proto_cluster = crate::proto::SurvivingMutantCluster {
@@ -1640,10 +1646,12 @@ fn encode_mutant_clusters(
                 })
                 .collect(),
             sample_diffs: cluster.sample_diffs.clone(),
-            exclusion: Some(crate::proto::MutationExclusionHelper {
-                exclude_re: cluster.exclusion.exclude_re.clone(),
-                mutants_toml_snippet: cluster.exclusion.mutants_toml.clone(),
-                skip_attribute_snippet: cluster.exclusion.skip_attribute.clone(),
+            exclusion: (!cluster.exclusion.is_empty()).then(|| {
+                crate::proto::MutationExclusionHelper {
+                    exclude_re: cluster.exclusion.exclude_re.clone(),
+                    mutants_toml_snippet: cluster.exclusion.mutants_toml.clone(),
+                    skip_attribute_snippet: cluster.exclusion.skip_attribute.clone(),
+                }
             }),
             mutants,
         };
