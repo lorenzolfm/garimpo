@@ -1575,6 +1575,32 @@ let
         };
       });
 
+      nixosIdleOverrideEval = assertAllPassed "nixos-idle-override" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          preset = "workstation";
+          serverUrl = "http://garimpo.test:50051";
+          ownerBudgets.away = smallAway;
+          resources = {
+            cpuWeight = "idle";
+            cpuSchedulingPolicy = "idle";
+            ioSchedulingClass = "idle";
+            nice = 19;
+          };
+        };
+      });
+
+      nixosDedicatedBudgetedEval = assertAllPassed "nixos-dedicated-budgeted" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          preset = "dedicated";
+          serverUrl = "http://garimpo.test:50051";
+          ownerBudgets.away = smallAway;
+        };
+      });
+
       nixosNixConfig =
         nix:
         (evalNixos {
@@ -1646,10 +1672,23 @@ let
       nixosBudgetedSlices = nixosBudgetedCfg.systemd.slices;
 
       nixosBudgetedOnlyCfg = nixosBudgetedOnlyEval.config;
-      nixosBudgetedOnlySvc = nixosBudgetedOnlyCfg.systemd.services.garimpo-worker.serviceConfig;
-      nixosBudgetedOnlyDaemon =
-        nixosBudgetedOnlyCfg.systemd.services.garimpo-nix-daemon.serviceConfig;
+      nixosBudgetedOnlyServices = nixosBudgetedOnlyCfg.systemd.services;
+      nixosBudgetedOnlySvc = nixosBudgetedOnlyServices.garimpo-worker.serviceConfig;
+      nixosBudgetedOnlyDaemon = nixosBudgetedOnlyServices.garimpo-nix-daemon.serviceConfig;
       nixosBudgetedOnlySlices = nixosBudgetedOnlyCfg.systemd.slices;
+
+      nixosIdleOverrideCfg = nixosIdleOverrideEval.config;
+      nixosIdleOverrideServices = nixosIdleOverrideCfg.systemd.services;
+      nixosIdleOverrideSvc = nixosIdleOverrideServices.garimpo-worker.serviceConfig;
+      nixosIdleOverrideDaemon = nixosIdleOverrideServices.garimpo-nix-daemon.serviceConfig;
+      nixosIdleOverrideSlices = nixosIdleOverrideCfg.systemd.slices;
+
+      dedicatedBudgetedCfg = nixosDedicatedBudgetedEval.config;
+      dedicatedBudgetedServices = dedicatedBudgetedCfg.systemd.services;
+      dedicatedBudgetedSvc = dedicatedBudgetedServices.garimpo-worker.serviceConfig;
+      dedicatedBudgetedDaemon = dedicatedBudgetedServices.garimpo-nix-daemon.serviceConfig;
+      dedicatedBudgetedSlices = dedicatedBudgetedCfg.systemd.slices;
+      gateSvc = gateHarnessEval.config.systemd.services.garimpo-worker.serviceConfig;
 
       nixosBudgetFailures = map (
         settings:
@@ -1756,6 +1795,28 @@ let
           && nixosBudgetedOnlySvc.Nice == 10
         ) "ownerBudgets.away must apply low cgroup weights and normal scheduling without preset";
         assert lib.assertMsg (
+          nixosIdleOverrideSlices.garimpo.sliceConfig.CPUWeight == "idle"
+          && nixosIdleOverrideSlices.garimpo-worker.sliceConfig.CPUWeight == "idle"
+          && nixosIdleOverrideSvc.CPUSchedulingPolicy == "idle"
+          && nixosIdleOverrideSvc.IOSchedulingClass == "idle"
+          && nixosIdleOverrideSvc.Nice == 19
+          && nixosIdleOverrideDaemon.CPUSchedulingPolicy == "idle"
+          && nixosIdleOverrideDaemon.IOSchedulingClass == "idle"
+          && nixosIdleOverrideDaemon.Nice == 19
+        ) "idle cgroup weight and scheduling classes must remain available as explicit overrides";
+        assert lib.assertMsg (
+          dedicatedBudgetedSlices.garimpo.sliceConfig.CPUWeight == 100
+          && dedicatedBudgetedSlices.garimpo.sliceConfig.IOWeight == 100
+          && dedicatedBudgetedSlices.garimpo-worker.sliceConfig.CPUWeight == 100
+          && dedicatedBudgetedSlices.garimpo-worker.sliceConfig.IOWeight == 100
+          && dedicatedBudgetedDaemon.CPUSchedulingPolicy == "other"
+          && dedicatedBudgetedDaemon.IOSchedulingClass == "best-effort"
+          && dedicatedBudgetedDaemon.Nice == 0
+          && dedicatedBudgetedSvc.CPUSchedulingPolicy == "other"
+          && dedicatedBudgetedSvc.IOSchedulingClass == "best-effort"
+          && dedicatedBudgetedSvc.Nice == 0
+        ) "dedicated preset must keep full priority even with ownerBudgets.away";
+        assert lib.assertMsg (
           let
             worker = nixosBudgetedCfg.services.garimpo-worker;
           in
@@ -1810,13 +1871,12 @@ let
           gateHarnessEval.config.systemd.slices.garimpo-worker.sliceConfig.CPUWeight == 10
         ) "gated workstation CPUWeight must default to 10";
         assert lib.assertMsg (
-          let
-            svc = gateHarnessEval.config.systemd.services.garimpo-worker.serviceConfig;
-          in
-          svc.IOSchedulingClass == "best-effort"
-          && svc.CPUSchedulingPolicy == "other"
-          && svc.Nice == 10
-        ) "gated workstation must default to normal scheduling and nice 10";
+          gateSvc.IOSchedulingClass == "best-effort"
+        ) "gated workstation IOSchedulingClass must default to best-effort";
+        assert lib.assertMsg (
+          gateSvc.CPUSchedulingPolicy == "other"
+        ) "gated workstation CPUSchedulingPolicy must default to other";
+        assert lib.assertMsg (gateSvc.Nice == 10) "gated workstation Nice must default to 10";
         assert lib.assertMsg (
           gateHarnessEval.config.services.garimpo-worker.availabilityGate.intervalSeconds == 15
         ) "nvidia gate intervalSeconds must default to 15";

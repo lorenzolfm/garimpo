@@ -114,7 +114,7 @@ services.garimpo-worker = {
 
 - Leave out `present` to take no jobs while the owner is there.
 - `pressure.<signal> = { hold = …; shed = …; }` changes a limit.
-- Builds go through `garimpo-nix-daemon.service`, at idle priority and inside `resources.memoryMax`.
+- Builds go through `garimpo-nix-daemon.service`, at low priority and inside `resources.memoryMax`.
 - The compositor must tell logind when the session is idle. GNOME does. For Hyprland or Sway, run
   `swayidle -w idlehint 600`. Without it, the owner always counts as present.
 - `garimpo-worker-ctl pause [2h]`, `resume` and `status` work without `sudo` for `owner`.

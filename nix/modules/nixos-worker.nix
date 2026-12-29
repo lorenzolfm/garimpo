@@ -12,6 +12,7 @@ let
   res = cfg.resources;
   sched = cfg.schedule;
   common = import ./common.nix { inherit lib; };
+  budgeted = common.isBudgeted cfg;
   workstationMode = common.resolveWorkstationMode cfg.preset (
     sched.enable || gate.enable || budgeted
   );
@@ -219,7 +220,6 @@ let
   batchUnits = import ./nixos-batch.nix { inherit lib pkgs cfg; };
   hasSubIds = podman.enable || batch.enable;
 
-  budgeted = common.isBudgeted cfg;
   nixDaemon = cfg.nixDaemon.enable;
   nixDaemonSocket = "/run/garimpo-nix-daemon/socket";
   nixDaemonCgroup = "/sys/fs/cgroup/garimpo.slice/garimpo-worker.slice/garimpo-nix-daemon.service";
@@ -477,9 +477,9 @@ in
           defaultText = lib.literalExpression "if workstationMode then 10 else 100";
           description = ''
             cgroup v2 IOWeight for garimpo.slice and garimpo-worker.slice (100 for
-            dedicated hosts, 10 when schedule or availabilityGate is enabled). The
-            kernel uses it only with the bfq scheduler or with io.cost. workstationMode
-            follows preset when set.
+            dedicated hosts, 10 when schedule, availabilityGate, or ownerBudgets is
+            enabled). The kernel uses it only with the bfq scheduler or with
+            io.cost. workstationMode follows preset when set.
           '';
         };
 

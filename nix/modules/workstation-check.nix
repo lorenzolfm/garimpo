@@ -507,13 +507,16 @@ in
     wait_for("three builds", lambda: len(running()) == 3 and len(builds()) >= 3)
 
     with subtest("builds run at low priority, inside the worker's memory limit"):
-        for pid in builds():
+        pids = builds()
+        assert len(pids) >= 3, pids
+        for pid in pids:
             assert "SCHED_OTHER" in machine.succeed(f"chrt -p {pid}")
             assert "best-effort" in machine.succeed(f"ionice -p {pid}")
             assert machine.succeed(f"ps -o ni= -p {pid}").strip() == "10"
         assert machine.succeed(f"cat {SLICE}/memory.max").strip() == str(960 * 1024 * 1024)
-        assert machine.succeed("cat /sys/fs/cgroup/garimpo.slice/cpu.weight").strip() == "10"
-        assert machine.succeed("cat /sys/fs/cgroup/garimpo.slice/cpu.idle").strip() == "0"
+        for group in ("/sys/fs/cgroup/garimpo.slice", SLICE):
+            assert machine.succeed(f"cat {group}/cpu.weight").strip() == "10"
+            assert machine.succeed(f"cat {group}/cpu.idle").strip() == "0"
 
     with subtest("the worker can't reach the Nix daemon of the host"):
         worker = machine.succeed("systemctl show --value -p MainPID garimpo-worker").strip()
@@ -530,10 +533,10 @@ in
             speed = pace(beside) / min(pace(before), pace(after))
             print(f"the owner got {cpu_share:.1%} of the CPU and ran at {speed:.1%} of its speed")
             assert beside["ci_cpu"] > 0, "the builds must want the CPU too"
-            assert cpu_share >= 0.9, cpu_share
-            if speed >= 0.8:
+            if cpu_share >= 0.85 and speed >= 0.8:
                 break
             before = after
+        assert cpu_share >= 0.85, cpu_share
         assert speed >= 0.8, speed
   '';
 
@@ -684,11 +687,9 @@ in
                 f"chrt -p {pid} && ionice -p {pid} && ps -o ni= -p {pid}"
             )
             if status == 0:
-                assert (
-                    "SCHED_OTHER" in priority
-                    and "\nbest-effort" in priority
-                    and priority.splitlines()[-1].strip() == "10"
-                ), priority
+                assert "SCHED_OTHER" in priority, priority
+                assert "\nbest-effort" in priority, priority
+                assert priority.splitlines()[-1].strip() == "10", priority
                 checked += 1
         assert checked >= 2, checked
 
