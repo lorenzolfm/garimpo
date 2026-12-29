@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
+  import { SvelteSet } from "svelte/reactivity";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { Button, HiddenInput, SelectInput, StateIcon } from "$lib/components/ui";
   import {
@@ -20,6 +21,7 @@
     type InboxRowView,
   } from "$lib/inbox";
   import { EXACT_ZONE } from "$lib/format";
+  import { assertInvariant } from "$lib/invariant";
   import GradeLabel from "./GradeLabel.svelte";
   import InboxIcon from "./InboxIcon.svelte";
 
@@ -34,20 +36,29 @@
   let { row, now, gradeAction, isPinned = false, open = $bindable(false) }: Props = $props();
 
   const uid = $props.id();
-  let pendingGrades = $state<Record<string, boolean>>({});
+  const pendingGrades = new SvelteSet<string>();
 
   function memberKey(item: InboxMemberView): string {
     return `${item.kind}:${item.id}`;
   }
 
-  function submittingGrade(key: string): SubmitFunction {
-    return () => {
-      pendingGrades[key] = true;
+  function submittingGrade(getKey: () => string): SubmitFunction {
+    return ({ cancel }) => {
+      const key = getKey();
+      if (pendingGrades.has(key)) {
+        cancel();
+        return;
+      }
+      pendingGrades.add(key);
       return async ({ update }) => {
         try {
           await update({ reset: false });
         } finally {
-          delete pendingGrades[key];
+          assertInvariant(
+            pendingGrades.has(key),
+            `submittingGrade must own pending state for ${key}`,
+          );
+          pendingGrades.delete(key);
         }
       };
     };
@@ -78,8 +89,7 @@
 {/snippet}
 
 {#snippet details(item: InboxMemberView, index: number)}
-  {@const key = memberKey(item)}
-  {@const isGrading = Boolean(pendingGrades[key])}
+  {@const isGrading = pendingGrades.has(memberKey(item))}
   <dl class="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[7rem_1fr]">
     <dt class="text-fg-muted">State</dt>
     <dd class="wrap-anywhere">
@@ -130,7 +140,7 @@
   <form
     method="POST"
     action={gradeAction}
-    use:enhance={submittingGrade(key)}
+    use:enhance={submittingGrade(() => memberKey(item))}
     class="flex flex-wrap items-center gap-2"
   >
     <HiddenInput name="kind" value={item.kind} />
@@ -272,7 +282,7 @@
         {@render details(head, 0)}
       {:else}
         <ul aria-label="What this row holds" class="divide-y divide-border-subtle">
-          {#each row.members as item, index (`${item.kind}:${item.id}`)}
+          {#each row.members as item, index (memberKey(item))}
             {@const memberStart = startHref(item)}
             <li class="space-y-3 py-3 first:pt-0 last:pb-0">
               <div class="flex items-center gap-3">

@@ -1324,7 +1324,9 @@ describe("item helpers", () => {
           "[\\s\\S]*?disabled=\\{isPending\\}[\\s\\S]*?Add this comment",
       ),
     );
-    assert.match(fixResultSource, /if \(cancelled\)\s*\{\s*return;\s*\}/);
+    assert.match(fixResultSource, /if \(isPending\)\s*\{\s*input\.cancel\(\);\s*return;\s*\}/);
+    assert.match(fixResultSource, /if \(cancelled\)\s*\{\s*isPending = false;\s*return;\s*\}/);
+    assert.match(itemDetailSource, /if \(isCheckingNow\)\s*\{\s*cancel\(\);\s*return;\s*\}/);
     assert.match(
       itemDetailSource,
       new RegExp(

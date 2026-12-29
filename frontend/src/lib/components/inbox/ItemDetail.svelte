@@ -27,6 +27,7 @@
     type SolutionView,
   } from "$lib/inbox-item";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
+  import { assertInvariant } from "$lib/invariant";
   import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
   import { readFilingOutcome } from "$lib/sentinel";
   import type { PasskeyEnrollment } from "$lib/step-up";
@@ -146,12 +147,17 @@
     };
   }
 
-  const checkingNow: SubmitFunction = () => {
+  const checkingNow: SubmitFunction = ({ cancel }) => {
+    if (isCheckingNow) {
+      cancel();
+      return;
+    }
     isCheckingNow = true;
     return async ({ update }) => {
       try {
         await update({ reset: false });
       } finally {
+        assertInvariant(isCheckingNow, "checkingNow must own pending state");
         isCheckingNow = false;
       }
     };

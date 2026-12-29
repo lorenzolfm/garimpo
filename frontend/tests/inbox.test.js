@@ -538,6 +538,10 @@ describe("inbox page", () => {
     inbox.groups = [group("reliability", "Reliability", [])];
     const { body } = await visit("/inbox?tray=snoozed&group=reliability");
     assert.match(body, /Nothing from this group is here/);
+    const [card = ""] =
+      body.match(/<section[^>]*data-group="reliability"[\s\S]*?<\/section>/) ?? [];
+    assert.match(card, /<h2[^>]*>[\s\S]*?Reliability/);
+    assert.doesNotMatch(card, /<h2[^>]*>\s*<button[^>]*aria-expanded/);
   });
 
   it("doesn't call the inbox empty while a source is missing", async () => {
@@ -722,11 +726,13 @@ describe("inbox helpers", () => {
       new URL("../src/lib/components/inbox/InboxRow.svelte", import.meta.url),
       "utf8",
     );
-    assert.match(source, /let pendingGrades = \$state<Record<string, boolean>>\(\{\}\);/);
+    assert.match(source, /const pendingGrades = new SvelteSet<string>\(\);/);
+    assert.match(source, /if \(pendingGrades\.has\(key\)\)\s*\{\s*cancel\(\);\s*return;\s*\}/);
     assert.match(
       source,
       new RegExp(
-        "action=\\{gradeAction\\}[\\s\\S]*?use:enhance=\\{submittingGrade\\(key\\)\\}" +
+        "action=\\{gradeAction\\}[\\s\\S]*?" +
+          "use:enhance=\\{submittingGrade\\(\\(\\) => memberKey\\(item\\)\\)\\}" +
           "[\\s\\S]*?disabled=\\{isGrading\\}[\\s\\S]*?Change grade",
       ),
     );

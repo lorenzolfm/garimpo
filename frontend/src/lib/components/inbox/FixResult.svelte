@@ -11,6 +11,7 @@
     SurfaceCard,
   } from "$lib/components/ui";
   import { dueText } from "$lib/inbox";
+  import { assertInvariant } from "$lib/invariant";
   import {
     VERDICTS,
     beforeLines,
@@ -44,30 +45,46 @@
     { label: "Verdict" },
   ] as const;
 
-  const submitting: SubmitFunction = () => {
+  const submitting: SubmitFunction = ({ cancel }) => {
+    if (isPending) {
+      cancel();
+      return;
+    }
     isPending = true;
     return async ({ update }) => {
       try {
         await update({ reset: false });
       } finally {
+        assertInvariant(isPending, "submitting must own pending state");
         isPending = false;
       }
     };
   };
 
   const submittingAnswer: SubmitFunction = async (input) => {
-    let cancelled = false;
-    const after = await onanswer({
-      ...input,
-      cancel: () => {
-        cancelled = true;
-        input.cancel();
-      },
-    });
-    if (cancelled) {
+    if (isPending) {
+      input.cancel();
       return;
     }
     isPending = true;
+    let cancelled = false;
+    let after: Awaited<ReturnType<SubmitFunction>>;
+    try {
+      after = await onanswer({
+        ...input,
+        cancel: () => {
+          cancelled = true;
+          input.cancel();
+        },
+      });
+    } catch (caught) {
+      isPending = false;
+      throw caught;
+    }
+    if (cancelled) {
+      isPending = false;
+      return;
+    }
     return async (result) => {
       try {
         if (typeof after === "function") {
@@ -76,6 +93,7 @@
           await result.update({ reset: false });
         }
       } finally {
+        assertInvariant(isPending, "submittingAnswer must own pending state");
         isPending = false;
       }
     };
