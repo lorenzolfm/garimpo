@@ -817,6 +817,19 @@ describe("accessible form controls", () => {
     assert.match(checkbox.body, /\bhas-\[:enabled\]:hover:border-border-default\b/);
     assert.doesNotMatch(checkbox.body, /focus:ring-2/);
 
+    const checkboxDisabled = render(CheckboxInput, {
+      props: {
+        id: "dry-run-disabled",
+        label: "Dry run",
+        description: "   ",
+        disabled: true,
+      },
+    });
+    const disabledCheckboxInput = findControl(checkboxDisabled.body, "input", "dry-run-disabled");
+    assert.match(disabledCheckboxInput, /\bdisabled\b/);
+    assert.doesNotMatch(disabledCheckboxInput, /\bdisabled:opacity-60\b/);
+    assert.doesNotMatch(checkboxDisabled.body, /\btext-fg-secondary\b/);
+
     const appCss = readFileSync("src/app.css", "utf8");
     const focusRingUtility = appCss.match(/@utility focus-ring \{[\s\S]*?\n\}/);
     assert.ok(focusRingUtility, "expected @utility focus-ring in src/app.css");
@@ -824,6 +837,103 @@ describe("accessible form controls", () => {
     assert.match(
       focusRingUtility[0],
       /@media \(forced-colors: active\) \{[\s\S]*outline: 2px solid Highlight/,
+    );
+    assert.match(appCss, /:focus-visible \{\s*@apply focus-ring;\s*\}/);
+  });
+
+  it("rejects illegal FormField, ChoiceInput, and CheckboxInput prop invariants", () => {
+    const child = () => createRawSnippet(() => ({ render: () => '<input id="f-1" />' }));
+    /** @param {string} text */
+    const labelText = (text) => createRawSnippet(() => ({ render: () => `<span>${text}</span>` }));
+
+    for (const badDensity of ["lg", "toString", ""]) {
+      assert.throws(
+        () =>
+          render(FormField, {
+            props: { for: "f-1", label: "Method", density: badDensity, children: child() },
+          }).body,
+        /unknown FormControlSize/,
+      );
+    }
+    for (const badFor of ["", "   ", null]) {
+      assert.throws(
+        () =>
+          render(FormField, {
+            props: { for: badFor, label: "Method", children: child() },
+          }).body,
+        /FormField for must be non-empty/,
+      );
+    }
+    for (const badLabel of ["", "   ", null]) {
+      assert.throws(
+        () =>
+          render(FormField, {
+            props: { for: "f-1", label: badLabel, children: child() },
+          }).body,
+        /FormField label/,
+      );
+    }
+    assert.throws(
+      () =>
+        render(FormField, {
+          props: { for: "f-1", label: "Method", class: null, children: child() },
+        }).body,
+      /FormField class must be a string/,
+    );
+
+    assert.throws(
+      () =>
+        render(ChoiceInput, {
+          props: { name: "mode", layout: "pill", tone: "info", children: labelText("X") },
+        }).body,
+      /ChoiceInput tone is only allowed when layout is "card"/,
+    );
+    assert.throws(
+      () =>
+        render(ChoiceInput, {
+          props: { name: "mode", layout: "grid", children: labelText("X") },
+        }).body,
+      /unexpected ChoiceInputLayout: grid/,
+    );
+    assert.throws(
+      () =>
+        render(ChoiceInput, {
+          props: { name: "mode", layout: "card", tone: "danger", children: labelText("X") },
+        }).body,
+      /unexpected ChoiceInputTone: danger/,
+    );
+    assert.throws(
+      () =>
+        render(ChoiceInput, {
+          props: { name: "mode", type: "text", children: labelText("X") },
+        }).body,
+      /unexpected ChoiceInputType: text/,
+    );
+    for (const badName of ["", "   ", null]) {
+      assert.throws(
+        () =>
+          render(ChoiceInput, {
+            props: { name: badName, children: labelText("X") },
+          }).body,
+        /ChoiceInput name must be non-empty/,
+      );
+    }
+
+    for (const badId of ["", "   ", null]) {
+      assert.throws(
+        () => render(CheckboxInput, { props: { id: badId, label: "Dry run" } }).body,
+        /CheckboxInput id must be non-empty/,
+      );
+    }
+    for (const badLabel of ["", "   ", null]) {
+      assert.throws(
+        () => render(CheckboxInput, { props: { label: badLabel } }).body,
+        /CheckboxInput label must be non-empty/,
+      );
+    }
+    assert.throws(
+      () => render(CheckboxInput, { props: { label: "Dry run", class: null } }).body,
+      /CheckboxInput class must be a string/,
     );
   });
 });
