@@ -847,7 +847,10 @@ fn map_provider_status(
     }
 }
 
-fn anthropic_user_content(ask: &crate::harness::Ask<'_>) -> serde_json::Value {
+fn user_content(
+    ask: &crate::harness::Ask<'_>,
+    image_block: impl Fn(String) -> serde_json::Value,
+) -> serde_json::Value {
     if ask.images.is_empty() {
         return serde_json::Value::String(ask.prompt.to_owned());
     }
@@ -855,63 +858,9 @@ fn anthropic_user_content(ask: &crate::harness::Ask<'_>) -> serde_json::Value {
     for image in ask.images {
         let data = base64::engine::general_purpose::STANDARD.encode(&image.webp);
         blocks.push(serde_json::json!({ "type": "text", "text": image.label }));
-        blocks.push(serde_json::json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/webp",
-                "data": data,
-            }
-        }));
+        blocks.push(image_block(data));
     }
     serde_json::Value::Array(blocks)
-}
-
-fn openai_user_content(ask: &crate::harness::Ask<'_>) -> serde_json::Value {
-    if ask.images.is_empty() {
-        return serde_json::Value::String(ask.prompt.to_owned());
-    }
-    let mut parts = vec![serde_json::json!({ "type": "text", "text": ask.prompt })];
-    for image in ask.images {
-        let data = base64::engine::general_purpose::STANDARD.encode(&image.webp);
-        parts.push(serde_json::json!({ "type": "text", "text": image.label }));
-        parts.push(serde_json::json!({
-            "type": "image_url",
-            "image_url": {
-                "url": format!("data:image/webp;base64,{data}"),
-            }
-        }));
-    }
-    serde_json::Value::Array(parts)
-}
-
-fn anthropic_tools(specs: &[McpToolSpec]) -> Vec<serde_json::Value> {
-    specs
-        .iter()
-        .map(|spec| {
-            serde_json::json!({
-                "name": spec.name,
-                "description": spec.description,
-                "input_schema": spec.input_schema,
-            })
-        })
-        .collect()
-}
-
-fn openai_tools(specs: &[McpToolSpec]) -> Vec<serde_json::Value> {
-    specs
-        .iter()
-        .map(|spec| {
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": spec.name,
-                    "description": spec.description,
-                    "parameters": spec.input_schema,
-                }
-            })
-        })
-        .collect()
 }
 
 #[derive(serde::Deserialize)]
@@ -987,6 +936,296 @@ struct OpenAiUsage {
     completion_tokens: u64,
 }
 
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: Result<serde_json::Value, String>,
+}
+
+struct ParsedResponse {
+    model: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+    turn: ParsedTurn,
+}
+
+enum ParsedTurn {
+    Text(String),
+    ToolCalls(Vec<PendingToolCall>),
+    InvalidAnswer,
+    Failed,
+}
+
+trait ProviderProtocol {
+    fn name(&self) -> &'static str;
+    fn path(&self) -> &str;
+    fn headers(&self) -> &[(http::HeaderName, http::HeaderValue)];
+    fn build_request_body(&self, model: &str) -> serde_json::Value;
+    fn parse_response(&mut self, body: &[u8]) -> Result<ParsedResponse, serde_json::Error>;
+    fn record_tool_results(&mut self, results: Vec<(String, ToolOutcome)>);
+}
+
+fn non_empty_str<'a>(block: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    block.get(key).and_then(serde_json::Value::as_str).filter(|value| !value.is_empty())
+}
+
+fn attach_tools(mut body: serde_json::Value, tool_defs: &[serde_json::Value]) -> serde_json::Value {
+    if !tool_defs.is_empty() {
+        body["tools"] = serde_json::Value::Array(tool_defs.to_vec());
+    }
+    body
+}
+
+struct AnthropicProtocol {
+    messages: Vec<serde_json::Value>,
+    system: String,
+    tool_defs: Vec<serde_json::Value>,
+    path: String,
+    headers: [(http::HeaderName, http::HeaderValue); 2],
+}
+
+impl AnthropicProtocol {
+    fn new(harness: &ApiHarness, ask: &crate::harness::Ask<'_>, tools: &[McpToolSpec]) -> Self {
+        let content = user_content(ask, |data| {
+            serde_json::json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/webp", "data": data },
+            })
+        });
+        let tool_defs = tools
+            .iter()
+            .map(|spec| {
+                serde_json::json!({
+                    "name": spec.name, "description": spec.description,
+                    "input_schema": spec.input_schema,
+                })
+            })
+            .collect();
+        Self {
+            messages: vec![serde_json::json!({ "role": "user", "content": content })],
+            system: system_prompt(ask.result_schema_json),
+            tool_defs,
+            path: harness.api_url.path_with_suffix(ANTHROPIC_PATH),
+            headers: [
+                harness.api_key.raw_header(http::HeaderName::from_static("x-api-key")),
+                (
+                    http::HeaderName::from_static("anthropic-version"),
+                    http::HeaderValue::from_static(ANTHROPIC_VERSION),
+                ),
+            ],
+        }
+    }
+}
+
+impl ProviderProtocol for AnthropicProtocol {
+    fn name(&self) -> &'static str {
+        ANTHROPIC_NAME
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn headers(&self) -> &[(http::HeaderName, http::HeaderValue)] {
+        &self.headers
+    }
+
+    fn build_request_body(&self, model: &str) -> serde_json::Value {
+        attach_tools(
+            serde_json::json!({
+                "model": model, "max_tokens": MAX_TOKENS,
+                "system": self.system, "messages": self.messages,
+            }),
+            &self.tool_defs,
+        )
+    }
+
+    fn parse_response(&mut self, body: &[u8]) -> Result<ParsedResponse, serde_json::Error> {
+        let parsed: AnthropicResponse = serde_json::from_slice(body)?;
+        let (input_tokens, output_tokens) = parsed.usage.map_or((0, 0), |u| {
+            (
+                u.input.saturating_add(u.cache_creation_input).saturating_add(u.cache_read_input),
+                u.output,
+            )
+        });
+        let turn = 'turn: {
+            let mut tool_calls = Vec::new();
+            let mut text = String::new();
+            for block in &parsed.content {
+                match block.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text") => {
+                        if let Some(chunk) = block.get("text").and_then(serde_json::Value::as_str) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(chunk);
+                        }
+                    },
+                    Some("tool_use") => {
+                        let Some(id) = non_empty_str(block, "id") else {
+                            tracing::warn!(provider = ANTHROPIC_NAME, "tool_use block missing id");
+                            break 'turn ParsedTurn::Failed;
+                        };
+                        let Some(name) = non_empty_str(block, "name") else {
+                            tracing::warn!(
+                                provider = ANTHROPIC_NAME,
+                                "tool_use block missing name"
+                            );
+                            break 'turn ParsedTurn::Failed;
+                        };
+                        let input = block
+                            .get("input")
+                            .filter(|value| !value.is_null())
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        tool_calls.push(PendingToolCall {
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                            arguments: Ok(input),
+                        });
+                    },
+                    _ => {},
+                }
+            }
+            if tool_calls.is_empty() {
+                break 'turn ParsedTurn::Text(text);
+            }
+            self.messages
+                .push(serde_json::json!({ "role": "assistant", "content": parsed.content }));
+            ParsedTurn::ToolCalls(tool_calls)
+        };
+        Ok(ParsedResponse { model: parsed.model, input_tokens, output_tokens, turn })
+    }
+
+    fn record_tool_results(&mut self, results: Vec<(String, ToolOutcome)>) {
+        let blocks: Vec<_> = results
+            .into_iter()
+            .map(|(id, o)| {
+                serde_json::json!({
+                    "type": "tool_result", "tool_use_id": id,
+                    "content": o.content, "is_error": o.is_error,
+                })
+            })
+            .collect();
+        self.messages.push(serde_json::json!({ "role": "user", "content": blocks }));
+    }
+}
+
+struct OpenAiProtocol {
+    messages: Vec<serde_json::Value>,
+    tool_defs: Vec<serde_json::Value>,
+    path: String,
+    headers: [(http::HeaderName, http::HeaderValue); 1],
+}
+
+impl OpenAiProtocol {
+    fn new(harness: &ApiHarness, ask: &crate::harness::Ask<'_>, tools: &[McpToolSpec]) -> Self {
+        let content = user_content(ask, |data| {
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/webp;base64,{data}") },
+            })
+        });
+        let tool_defs = tools
+            .iter()
+            .map(|spec| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name, "description": spec.description,
+                        "parameters": spec.input_schema,
+                    },
+                })
+            })
+            .collect();
+        Self {
+            messages: vec![
+                serde_json::json!({
+                    "role": "system", "content": system_prompt(ask.result_schema_json),
+                }),
+                serde_json::json!({ "role": "user", "content": content }),
+            ],
+            tool_defs,
+            path: harness.api_url.path_with_suffix(OPENAI_PATH),
+            headers: [harness.api_key.bearer_header()],
+        }
+    }
+}
+
+impl ProviderProtocol for OpenAiProtocol {
+    fn name(&self) -> &'static str {
+        OPENAI_NAME
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn headers(&self) -> &[(http::HeaderName, http::HeaderValue)] {
+        &self.headers
+    }
+
+    fn build_request_body(&self, model: &str) -> serde_json::Value {
+        attach_tools(
+            serde_json::json!({
+                "model": model, "max_tokens": MAX_TOKENS,
+                "response_format": { "type": "json_object" }, "messages": self.messages,
+            }),
+            &self.tool_defs,
+        )
+    }
+
+    fn parse_response(&mut self, body: &[u8]) -> Result<ParsedResponse, serde_json::Error> {
+        let parsed: OpenAiResponse = serde_json::from_slice(body)?;
+        let (input_tokens, output_tokens) =
+            parsed.usage.map_or((0, 0), |u| (u.prompt_tokens, u.completion_tokens));
+        let turn = 'turn: {
+            let Some(message) = parsed.choices.into_iter().find_map(|choice| choice.message) else {
+                break 'turn ParsedTurn::InvalidAnswer;
+            };
+            if message.tool_calls.is_empty() {
+                break 'turn ParsedTurn::Text(message.content.unwrap_or_default());
+            }
+            if message.tool_calls.iter().any(|c| c.id.is_empty() || c.function.name.is_empty()) {
+                tracing::warn!(provider = OPENAI_NAME, "tool_call missing id or function name");
+                break 'turn ParsedTurn::Failed;
+            }
+            self.messages.push(serde_json::json!({
+                "role": "assistant", "content": message.content,
+                "tool_calls": message.tool_calls,
+            }));
+            let tool_calls = message
+                .tool_calls
+                .into_iter()
+                .map(|tool_call| {
+                    let arguments = if tool_call.function.arguments.trim().is_empty() {
+                        Ok(serde_json::json!({}))
+                    } else {
+                        serde_json::from_str(&tool_call.function.arguments)
+                            .map_err(|error| format!("invalid tool arguments JSON: {error}"))
+                    };
+                    PendingToolCall { id: tool_call.id, name: tool_call.function.name, arguments }
+                })
+                .collect();
+            ParsedTurn::ToolCalls(tool_calls)
+        };
+        Ok(ParsedResponse { model: parsed.model, input_tokens, output_tokens, turn })
+    }
+
+    fn record_tool_results(&mut self, results: Vec<(String, ToolOutcome)>) {
+        for (id, outcome) in results {
+            let content = if outcome.is_error && outcome.content.is_empty() {
+                "tool returned an error".to_owned()
+            } else {
+                outcome.content
+            };
+            self.messages.push(
+                serde_json::json!({ "role": "tool", "tool_call_id": id, "content": content }),
+            );
+        }
+    }
+}
+
 pub struct ApiHarness {
     provider: Provider,
     model: crate::harness::ModelName,
@@ -1049,239 +1288,43 @@ impl ApiHarness {
             },
         };
         match self.provider {
-            Provider::Anthropic => self.run_anthropic(ask, &mcp_url, &tools, &cancel).await,
-            Provider::OpenAi => self.run_openai(ask, &mcp_url, &tools, &cancel).await,
-        }
-    }
-
-    async fn run_anthropic(
-        &self,
-        ask: &crate::harness::Ask<'_>,
-        mcp_url: &Endpoint,
-        tools: &[McpToolSpec],
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> crate::harness::Outcome {
-        let mut usage = crate::harness::Usage {
-            model: Some(self.model.as_str().to_owned()),
-            ..Default::default()
-        };
-        let mut messages = vec![serde_json::json!({
-            "role": "user",
-            "content": anthropic_user_content(ask),
-        })];
-        let system = system_prompt(ask.result_schema_json);
-        let tool_defs = anthropic_tools(tools);
-        let path = self.api_url.path_with_suffix(ANTHROPIC_PATH);
-        let headers = [
-            self.api_key.raw_header(http::HeaderName::from_static("x-api-key")),
-            (
-                http::HeaderName::from_static("anthropic-version"),
-                http::HeaderValue::from_static(ANTHROPIC_VERSION),
-            ),
-        ];
-        let turns_max = ask.turns_max.clamp(1, TURNS_LIMIT_MAX);
-        assert!((1..=TURNS_LIMIT_MAX).contains(&turns_max));
-        let mut call_id: u64 = 1;
-
-        for _turn in 0..turns_max {
-            let mut body = serde_json::json!({
-                "model": self.model.as_str(),
-                "max_tokens": MAX_TOKENS,
-                "system": system,
-                "messages": messages,
-            });
-            if !tool_defs.is_empty() {
-                body["tools"] = serde_json::Value::Array(tool_defs.clone());
-            }
-            let response = match post_json(
-                &self.api_url,
-                &path,
-                &headers,
-                &body,
-                self.tls.as_ref(),
-                REQUEST_TIMEOUT,
-                cancel,
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(HttpError::Cancelled) => {
-                    return crate::harness::Outcome::Failed { usage: Some(usage) };
-                },
-                Err(error) => {
-                    tracing::warn!(provider = ANTHROPIC_NAME, %error, "provider request failed");
-                    return crate::harness::Outcome::Failed { usage: Some(usage) };
-                },
-            };
-            if !response.status.is_success() {
-                tracing::warn!(
-                    provider = ANTHROPIC_NAME,
-                    status = %response.status,
-                    "provider returned an error"
-                );
-                return map_provider_status(response.status, response.retry_after, &usage);
-            }
-            let parsed: AnthropicResponse = match serde_json::from_slice(&response.body) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    tracing::warn!(provider = ANTHROPIC_NAME, %error, "invalid response JSON");
-                    return crate::harness::Outcome::Failed { usage: Some(usage) };
-                },
-            };
-            self.record_model(&mut usage, parsed.model.as_deref());
-            if let Some(turn_usage) = parsed.usage {
-                usage.input_tokens = usage
-                    .input_tokens
-                    .saturating_add(turn_usage.input)
-                    .saturating_add(turn_usage.cache_creation_input)
-                    .saturating_add(turn_usage.cache_read_input);
-                usage.output_tokens = usage.output_tokens.saturating_add(turn_usage.output);
-            }
-            let mut tool_uses = Vec::new();
-            let mut text = String::new();
-            for block in &parsed.content {
-                match block.get("type").and_then(serde_json::Value::as_str) {
-                    Some("text") => {
-                        if let Some(chunk) = block.get("text").and_then(serde_json::Value::as_str) {
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            text.push_str(chunk);
-                        }
-                    },
-                    Some("tool_use") => {
-                        let Some(id) = block
-                            .get("id")
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|id| !id.is_empty())
-                        else {
-                            tracing::warn!(provider = ANTHROPIC_NAME, "tool_use block missing id");
-                            return crate::harness::Outcome::Failed { usage: Some(usage) };
-                        };
-                        let Some(name) = block
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|name| !name.is_empty())
-                        else {
-                            tracing::warn!(
-                                provider = ANTHROPIC_NAME,
-                                "tool_use block missing name"
-                            );
-                            return crate::harness::Outcome::Failed { usage: Some(usage) };
-                        };
-                        let input = match block.get("input") {
-                            None | Some(serde_json::Value::Null) => {
-                                serde_json::Value::Object(serde_json::Map::new())
-                            },
-                            Some(value) => value.clone(),
-                        };
-                        tool_uses.push((id.to_owned(), name.to_owned(), input));
-                        if tool_uses.len() > TOOL_CALLS_PER_TURN_MAX {
-                            tracing::warn!(
-                                provider = ANTHROPIC_NAME,
-                                limit = TOOL_CALLS_PER_TURN_MAX,
-                                "turn exceeded max tool calls"
-                            );
-                            return crate::harness::Outcome::Failed { usage: Some(usage) };
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if tool_uses.is_empty() {
-                return match extract_json_object(&text, ask.result_schema_json) {
-                    Some(result_json) => {
-                        crate::harness::Outcome::Answered { result_json, usage, pause: None }
-                    },
-                    None => crate::harness::Outcome::InvalidAnswer { usage },
-                };
-            }
-            assert!(tool_uses.len() <= TOOL_CALLS_PER_TURN_MAX);
-            messages.push(serde_json::json!({
-                "role": "assistant",
-                "content": parsed.content,
-            }));
-            let mut results = Vec::with_capacity(tool_uses.len());
-            for (use_id, name, input) in tool_uses {
-                call_id += 1;
-                let outcome = match mcp_call_tool(
-                    mcp_url,
-                    ask.mcp_token,
-                    self.tls.as_ref(),
-                    call_id,
-                    &name,
-                    input,
-                    cancel,
+            Provider::Anthropic => {
+                self.run_turn_loop(
+                    AnthropicProtocol::new(self, ask, &tools),
+                    ask,
+                    &mcp_url,
+                    &cancel,
                 )
                 .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(HttpError::Cancelled) => {
-                        return crate::harness::Outcome::Failed { usage: Some(usage) };
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, tool = name, "MCP tool call failed");
-                        return crate::harness::Outcome::Failed { usage: Some(usage) };
-                    },
-                };
-                results.push(serde_json::json!({
-                    "type": "tool_result",
-                    "tool_use_id": use_id,
-                    "content": outcome.content,
-                    "is_error": outcome.is_error,
-                }));
-            }
-            messages.push(serde_json::json!({
-                "role": "user",
-                "content": results,
-            }));
+            },
+            Provider::OpenAi => {
+                self.run_turn_loop(OpenAiProtocol::new(self, ask, &tools), ask, &mcp_url, &cancel)
+                    .await
+            },
         }
-        tracing::warn!(provider = ANTHROPIC_NAME, turns_max, "reached max turns without an answer");
-        crate::harness::Outcome::Failed { usage: Some(usage) }
     }
 
-    async fn run_openai(
+    async fn run_turn_loop<P: ProviderProtocol>(
         &self,
+        mut protocol: P,
         ask: &crate::harness::Ask<'_>,
         mcp_url: &Endpoint,
-        tools: &[McpToolSpec],
         cancel: &tokio_util::sync::CancellationToken,
     ) -> crate::harness::Outcome {
         let mut usage = crate::harness::Usage {
             model: Some(self.model.as_str().to_owned()),
             ..Default::default()
         };
-        let mut messages = vec![
-            serde_json::json!({
-                "role": "system",
-                "content": system_prompt(ask.result_schema_json),
-            }),
-            serde_json::json!({
-                "role": "user",
-                "content": openai_user_content(ask),
-            }),
-        ];
-        let tool_defs = openai_tools(tools);
-        let path = self.api_url.path_with_suffix(OPENAI_PATH);
-        let headers = [self.api_key.bearer_header()];
         let turns_max = ask.turns_max.clamp(1, TURNS_LIMIT_MAX);
         assert!((1..=TURNS_LIMIT_MAX).contains(&turns_max));
         let mut call_id: u64 = 1;
 
         for _turn in 0..turns_max {
-            let mut body = serde_json::json!({
-                "model": self.model.as_str(),
-                "max_tokens": MAX_TOKENS,
-                "response_format": { "type": "json_object" },
-                "messages": messages,
-            });
-            if !tool_defs.is_empty() {
-                body["tools"] = serde_json::Value::Array(tool_defs.clone());
-            }
+            let body = protocol.build_request_body(self.model.as_str());
             let response = match post_json(
                 &self.api_url,
-                &path,
-                &headers,
+                protocol.path(),
+                protocol.headers(),
                 &body,
                 self.tls.as_ref(),
                 REQUEST_TIMEOUT,
@@ -1294,119 +1337,89 @@ impl ApiHarness {
                     return crate::harness::Outcome::Failed { usage: Some(usage) };
                 },
                 Err(error) => {
-                    tracing::warn!(provider = OPENAI_NAME, %error, "provider request failed");
+                    tracing::warn!(provider = protocol.name(), %error, "provider request failed");
                     return crate::harness::Outcome::Failed { usage: Some(usage) };
                 },
             };
             if !response.status.is_success() {
                 tracing::warn!(
-                    provider = OPENAI_NAME,
+                    provider = protocol.name(),
                     status = %response.status,
                     "provider returned an error"
                 );
                 return map_provider_status(response.status, response.retry_after, &usage);
             }
-            let parsed: OpenAiResponse = match serde_json::from_slice(&response.body) {
+            let parsed = match protocol.parse_response(&response.body) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    tracing::warn!(provider = OPENAI_NAME, %error, "invalid response JSON");
+                    tracing::warn!(provider = protocol.name(), %error, "invalid response JSON");
                     return crate::harness::Outcome::Failed { usage: Some(usage) };
                 },
             };
             self.record_model(&mut usage, parsed.model.as_deref());
-            if let Some(turn_usage) = parsed.usage {
-                usage.input_tokens = usage.input_tokens.saturating_add(turn_usage.prompt_tokens);
-                usage.output_tokens =
-                    usage.output_tokens.saturating_add(turn_usage.completion_tokens);
-            }
-            let Some(message) = parsed.choices.into_iter().find_map(|choice| choice.message) else {
-                return crate::harness::Outcome::InvalidAnswer { usage };
+            usage.input_tokens = usage.input_tokens.saturating_add(parsed.input_tokens);
+            usage.output_tokens = usage.output_tokens.saturating_add(parsed.output_tokens);
+            let tool_calls = match parsed.turn {
+                ParsedTurn::InvalidAnswer => {
+                    return crate::harness::Outcome::InvalidAnswer { usage };
+                },
+                ParsedTurn::Failed => {
+                    return crate::harness::Outcome::Failed { usage: Some(usage) };
+                },
+                ParsedTurn::Text(text) => {
+                    return match extract_json_object(&text, ask.result_schema_json) {
+                        Some(result_json) => {
+                            crate::harness::Outcome::Answered { result_json, usage, pause: None }
+                        },
+                        None => crate::harness::Outcome::InvalidAnswer { usage },
+                    };
+                },
+                ParsedTurn::ToolCalls(tool_calls) => tool_calls,
             };
-            if message.tool_calls.is_empty() {
-                let text = message.content.unwrap_or_default();
-                return match extract_json_object(&text, ask.result_schema_json) {
-                    Some(result_json) => {
-                        crate::harness::Outcome::Answered { result_json, usage, pause: None }
-                    },
-                    None => crate::harness::Outcome::InvalidAnswer { usage },
-                };
-            }
-            if message.tool_calls.len() > TOOL_CALLS_PER_TURN_MAX {
+            if tool_calls.len() > TOOL_CALLS_PER_TURN_MAX {
                 tracing::warn!(
-                    provider = OPENAI_NAME,
+                    provider = protocol.name(),
                     limit = TOOL_CALLS_PER_TURN_MAX,
                     "turn exceeded max tool calls"
                 );
                 return crate::harness::Outcome::Failed { usage: Some(usage) };
             }
-            if message
-                .tool_calls
-                .iter()
-                .any(|call| call.id.is_empty() || call.function.name.is_empty())
-            {
-                tracing::warn!(provider = OPENAI_NAME, "tool_call missing id or function name");
-                return crate::harness::Outcome::Failed { usage: Some(usage) };
-            }
-            assert!(message.tool_calls.len() <= TOOL_CALLS_PER_TURN_MAX);
-            messages.push(serde_json::json!({
-                "role": "assistant",
-                "content": message.content,
-                "tool_calls": message.tool_calls,
-            }));
-            for tool_call in message.tool_calls {
+            assert!(tool_calls.len() <= TOOL_CALLS_PER_TURN_MAX);
+            let mut results = Vec::with_capacity(tool_calls.len());
+            for call in tool_calls {
                 call_id += 1;
-                let args: serde_json::Value = if tool_call.function.arguments.trim().is_empty() {
-                    serde_json::json!({})
-                } else {
-                    match serde_json::from_str(&tool_call.function.arguments) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            messages.push(serde_json::json!({
-                                "role": "tool",
-                                "tool_call_id": tool_call.id,
-                                "content": format!("invalid tool arguments JSON: {error}"),
-                            }));
-                            continue;
+                let outcome = match call.arguments {
+                    Ok(arguments) => match mcp_call_tool(
+                        mcp_url,
+                        ask.mcp_token,
+                        self.tls.as_ref(),
+                        call_id,
+                        &call.name,
+                        arguments,
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(HttpError::Cancelled) => {
+                            return crate::harness::Outcome::Failed { usage: Some(usage) };
                         },
-                    }
-                };
-                let outcome = match mcp_call_tool(
-                    mcp_url,
-                    ask.mcp_token,
-                    self.tls.as_ref(),
-                    call_id,
-                    &tool_call.function.name,
-                    args,
-                    cancel,
-                )
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(HttpError::Cancelled) => {
-                        return crate::harness::Outcome::Failed { usage: Some(usage) };
+                        Err(error) => {
+                            tracing::warn!(%error, tool = call.name, "MCP tool call failed");
+                            return crate::harness::Outcome::Failed { usage: Some(usage) };
+                        },
                     },
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            tool = tool_call.function.name,
-                            "MCP tool call failed"
-                        );
-                        return crate::harness::Outcome::Failed { usage: Some(usage) };
-                    },
+                    Err(message) => ToolOutcome { content: message, is_error: true },
                 };
-                let content = if outcome.is_error && outcome.content.is_empty() {
-                    "tool returned an error".to_owned()
-                } else {
-                    outcome.content
-                };
-                messages.push(serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": tool_call.id,
-                    "content": content,
-                }));
+                results.push((call.id, outcome));
             }
+            protocol.record_tool_results(results);
         }
-        tracing::warn!(provider = OPENAI_NAME, turns_max, "reached max turns without an answer");
+        tracing::warn!(
+            provider = protocol.name(),
+            turns_max,
+            "reached max turns without an answer"
+        );
         crate::harness::Outcome::Failed { usage: Some(usage) }
     }
 }
@@ -2139,5 +2152,213 @@ mod tests {
         assert_eq!(mcp_reqs.len(), 2);
         assert_eq!(mcp_reqs[0].body["method"], "tools/list");
         assert_eq!(mcp_reqs[1].body["method"], "tools/call");
+    }
+
+    #[tokio::test]
+    async fn openai_malformed_tool_arguments_empty_error_and_empty_choices() {
+        let empty_error = MockResponse::ok(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": { "content": [], "isError": true }
+        }));
+        let mcp = MockServer::start(vec![mcp_tools_list_response(), empty_error]).await;
+        let provider = MockServer::start(vec![
+            MockResponse::ok(serde_json::json!({
+                "model": "gpt-4.1",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {
+                                "id": "call_malformed",
+                                "type": "function",
+                                "function": { "name": "list_runs", "arguments": "{not-json" }
+                            },
+                            {
+                                "id": "call_empty_err",
+                                "type": "function",
+                                "function": { "name": "list_runs", "arguments": "" }
+                            }
+                        ]
+                    }
+                }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 8 }
+            })),
+            MockResponse::ok(serde_json::json!({
+                "model": "gpt-4.1",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "{\"summary\":\"recovered\"}"
+                    }
+                }],
+                "usage": { "prompt_tokens": 30, "completion_tokens": 12 }
+            })),
+        ])
+        .await;
+        let harness = super::ApiHarness::new(
+            super::Provider::OpenAi,
+            crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+            super::Endpoint::parse(&provider.url).unwrap(),
+            super::ApiKey::new("sk-test").unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let mcp_url = format!("{}/mcp", mcp.url);
+        let ask = crate::harness::Ask {
+            prompt: "check",
+            images: &[],
+            result_schema_json: r#"{"type":"object","required":["summary"]}"#,
+            mcp_url: &mcp_url,
+            mcp_token: "gmcp_tok",
+            turns_max: 3,
+        };
+        let outcome = harness.run(&ask, tokio_util::sync::CancellationToken::new()).await;
+        assert_eq!(
+            outcome,
+            crate::harness::Outcome::Answered {
+                result_json: r#"{"summary":"recovered"}"#.to_owned(),
+                usage: crate::harness::Usage {
+                    model: Some("gpt-4.1".to_owned()),
+                    input_tokens: 50,
+                    output_tokens: 20,
+                    cost_microusd: None,
+                },
+                pause: None,
+            }
+        );
+        let provider_reqs = provider.requests();
+        assert_eq!(provider_reqs.len(), 2);
+        let messages = provider_reqs[1].body["messages"].as_array().unwrap();
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "call_malformed");
+        assert!(
+            messages[3]["content"].as_str().unwrap().starts_with("invalid tool arguments JSON: ")
+        );
+        assert_eq!(messages[4]["role"], "tool");
+        assert_eq!(messages[4]["tool_call_id"], "call_empty_err");
+        assert_eq!(messages[4]["content"], "tool returned an error");
+        let mcp_reqs = mcp.requests();
+        assert_eq!(mcp_reqs.len(), 2);
+        assert_eq!(mcp_reqs[0].body["method"], "tools/list");
+        assert_eq!(mcp_reqs[1].body["method"], "tools/call");
+        assert_eq!(mcp_reqs[1].body["id"], 3);
+
+        let mcp_empty = MockServer::start(vec![mcp_tools_list_response()]).await;
+        let provider_empty = MockServer::start(vec![MockResponse::ok(serde_json::json!({
+            "model": "gpt-4.1",
+            "choices": [],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 1 }
+        }))])
+        .await;
+        let empty_harness = super::ApiHarness::new(
+            super::Provider::OpenAi,
+            crate::harness::ModelName::parse("gpt-4.1").unwrap(),
+            super::Endpoint::parse(&provider_empty.url).unwrap(),
+            super::ApiKey::new("sk-test").unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let mcp_empty_url = format!("{}/mcp", mcp_empty.url);
+        let ask_empty = crate::harness::Ask { mcp_url: &mcp_empty_url, ..ask };
+        let empty_outcome =
+            empty_harness.run(&ask_empty, tokio_util::sync::CancellationToken::new()).await;
+        assert_eq!(
+            empty_outcome,
+            crate::harness::Outcome::InvalidAnswer {
+                usage: crate::harness::Usage {
+                    model: Some("gpt-4.1".to_owned()),
+                    input_tokens: 5,
+                    output_tokens: 1,
+                    cost_microusd: None,
+                },
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn max_turns_exhaustion_fails_with_accumulated_usage_for_both_providers() {
+        for (provider_kind, model_name, turn_body) in [
+            (
+                super::Provider::Anthropic,
+                "claude-sonnet-4-20250514",
+                serde_json::json!({
+                    "model": "claude-sonnet-4-20250514",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tu_loop",
+                        "name": "list_runs",
+                        "input": {}
+                    }],
+                    "usage": { "input_tokens": 15, "output_tokens": 4 }
+                }),
+            ),
+            (
+                super::Provider::OpenAi,
+                "gpt-4.1",
+                serde_json::json!({
+                    "model": "gpt-4.1",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_loop",
+                                "type": "function",
+                                "function": { "name": "list_runs", "arguments": "{}" }
+                            }]
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 15, "completion_tokens": 4 }
+                }),
+            ),
+        ] {
+            let mcp = MockServer::start(vec![
+                mcp_tools_list_response(),
+                mcp_tool_call_response(r#"{"runs":[]}"#),
+                mcp_tool_call_response(r#"{"runs":[]}"#),
+            ])
+            .await;
+            let provider = MockServer::start(vec![
+                MockResponse::ok(turn_body.clone()),
+                MockResponse::ok(turn_body),
+            ])
+            .await;
+            let harness = super::ApiHarness::new(
+                provider_kind,
+                crate::harness::ModelName::parse(model_name).unwrap(),
+                super::Endpoint::parse(&provider.url).unwrap(),
+                super::ApiKey::new("sk-test").unwrap(),
+                false,
+                None,
+            )
+            .unwrap();
+            let mcp_url = format!("{}/mcp", mcp.url);
+            let ask = crate::harness::Ask {
+                prompt: "check",
+                images: &[],
+                result_schema_json: r#"{"type":"object"}"#,
+                mcp_url: &mcp_url,
+                mcp_token: "gmcp_tok",
+                turns_max: 2,
+            };
+            let outcome = harness.run(&ask, tokio_util::sync::CancellationToken::new()).await;
+            assert_eq!(
+                outcome,
+                crate::harness::Outcome::Failed {
+                    usage: Some(crate::harness::Usage {
+                        model: Some(model_name.to_owned()),
+                        input_tokens: 30,
+                        output_tokens: 8,
+                        cost_microusd: None,
+                    }),
+                }
+            );
+            assert_eq!(provider.requests().len(), 2);
+            assert_eq!(mcp.requests().len(), 3);
+        }
     }
 }
