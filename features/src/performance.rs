@@ -745,6 +745,25 @@ fn compute_machine_overall_utilisation(
     Some((util, slice_count))
 }
 
+fn build_daily_duration_points(
+    day_keys: &[time::Date],
+    samples_by_day: Option<&std::collections::BTreeMap<time::Date, Vec<f64>>>,
+) -> Vec<DailyDurationPoint> {
+    day_keys
+        .iter()
+        .map(|&date| {
+            let samples =
+                samples_by_day.and_then(|map| map.get(&date)).map_or(&[][..], Vec::as_slice);
+            DailyDurationPoint {
+                date,
+                sample_count: u32_count(samples.len()),
+                p50_seconds: percentile(samples, 0.50),
+                p95_seconds: percentile(samples, 0.95),
+            }
+        })
+        .collect()
+}
+
 #[must_use]
 pub(crate) fn compute_daily_check_durations(
     jobs: &[database::queries::performance::PerformanceJob],
@@ -784,19 +803,7 @@ pub(crate) fn compute_daily_check_durations(
         .into_iter()
         .map(|check_name| {
             let per_day = check_durations_by_day.get(check_name);
-            let daily = day_keys
-                .iter()
-                .map(|&date| {
-                    let day_samples =
-                        per_day.and_then(|map| map.get(&date)).map_or(&[][..], Vec::as_slice);
-                    DailyDurationPoint {
-                        date,
-                        sample_count: u32_count(day_samples.len()),
-                        p50_seconds: percentile(day_samples, 0.50),
-                        p95_seconds: percentile(day_samples, 0.95),
-                    }
-                })
-                .collect();
+            let daily = build_daily_duration_points(&day_keys, per_day);
             (check_name.to_owned(), daily)
         })
         .collect()
@@ -872,18 +879,7 @@ pub fn compute_project_performance(
             run_durations_by_day.entry(run.created_at.date()).or_default().push(secs);
         }
     }
-    let run_duration_daily: Vec<DailyDurationPoint> = day_keys
-        .iter()
-        .map(|&date| {
-            let samples = run_durations_by_day.get(&date).map_or(&[][..], Vec::as_slice);
-            DailyDurationPoint {
-                date,
-                sample_count: u32_count(samples.len()),
-                p50_seconds: percentile(samples, 0.50),
-                p95_seconds: percentile(samples, 0.95),
-            }
-        })
-        .collect();
+    let run_duration_daily = build_daily_duration_points(&day_keys, Some(&run_durations_by_day));
 
     let queue_waits = compute_queue_wait_samples(jobs);
     let mut queue_wait_all: Vec<f64> = Vec::with_capacity(queue_waits.len());
@@ -893,18 +889,7 @@ pub fn compute_project_performance(
         queue_wait_all.push(*secs);
         queue_wait_by_day.entry(*day).or_default().push(*secs);
     }
-    let queue_wait_daily: Vec<DailyDurationPoint> = day_keys
-        .iter()
-        .map(|&date| {
-            let samples = queue_wait_by_day.get(&date).map_or(&[][..], Vec::as_slice);
-            DailyDurationPoint {
-                date,
-                sample_count: u32_count(samples.len()),
-                p50_seconds: percentile(samples, 0.50),
-                p95_seconds: percentile(samples, 0.95),
-            }
-        })
-        .collect();
+    let queue_wait_daily = build_daily_duration_points(&day_keys, Some(&queue_wait_by_day));
 
     let flaky = analyze_flaky_checks(jobs, &day_keys);
     let flaky_by_check: std::collections::BTreeMap<&str, (u32, u32)> = flaky
@@ -976,19 +961,7 @@ pub fn compute_project_performance(
         .into_iter()
         .map(|(check_name, (kind, samples))| {
             let per_day = check_durations_by_day.get(check_name);
-            let daily = day_keys
-                .iter()
-                .map(|&date| {
-                    let day_samples =
-                        per_day.and_then(|map| map.get(&date)).map_or(&[][..], Vec::as_slice);
-                    DailyDurationPoint {
-                        date,
-                        sample_count: u32_count(day_samples.len()),
-                        p50_seconds: percentile(day_samples, 0.50),
-                        p95_seconds: percentile(day_samples, 0.95),
-                    }
-                })
-                .collect();
+            let daily = build_daily_duration_points(&day_keys, per_day);
             let (evaluated_commits, flaky_commits) =
                 flaky_by_check.get(check_name).copied().unwrap_or((0, 0));
             let uncached = uncached_durations.get(check_name).map_or(&[][..], Vec::as_slice);
@@ -2134,5 +2107,72 @@ mod tests {
         assert!((revoked.total_busy_seconds - expected_revoked_total).abs() < 1e-6);
         let expected_revoked_util = expected_revoked_total / (30.0 * 3600.0);
         assert!((revoked.overall_utilisation - expected_revoked_util).abs() < 1e-9);
+    }
+
+    #[test]
+    fn build_daily_duration_points_handles_populated_missing_and_none_maps() {
+        let day0 = time::macros::date!(2026 - 12 - 20);
+        let day1 = time::macros::date!(2026 - 12 - 21);
+        let day2 = time::macros::date!(2026 - 12 - 22);
+        let outside_day = time::macros::date!(2026 - 12 - 25);
+        let day_keys = [day0, day1, day2];
+
+        let mut samples_by_day = std::collections::BTreeMap::new();
+        samples_by_day.insert(day0, vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+        samples_by_day.insert(day2, vec![12.5]);
+        samples_by_day.insert(outside_day, vec![99.0]);
+
+        let populated = super::build_daily_duration_points(&day_keys, Some(&samples_by_day));
+        assert_eq!(
+            populated,
+            vec![
+                crate::performance::DailyDurationPoint {
+                    date: day0,
+                    sample_count: 5,
+                    p50_seconds: Some(30.0),
+                    p95_seconds: Some(48.0),
+                },
+                crate::performance::DailyDurationPoint {
+                    date: day1,
+                    sample_count: 0,
+                    p50_seconds: None,
+                    p95_seconds: None,
+                },
+                crate::performance::DailyDurationPoint {
+                    date: day2,
+                    sample_count: 1,
+                    p50_seconds: Some(12.5),
+                    p95_seconds: Some(12.5),
+                },
+            ]
+        );
+
+        let absent = super::build_daily_duration_points(&day_keys, None);
+        assert_eq!(
+            absent,
+            vec![
+                crate::performance::DailyDurationPoint {
+                    date: day0,
+                    sample_count: 0,
+                    p50_seconds: None,
+                    p95_seconds: None,
+                },
+                crate::performance::DailyDurationPoint {
+                    date: day1,
+                    sample_count: 0,
+                    p50_seconds: None,
+                    p95_seconds: None,
+                },
+                crate::performance::DailyDurationPoint {
+                    date: day2,
+                    sample_count: 0,
+                    p50_seconds: None,
+                    p95_seconds: None,
+                },
+            ]
+        );
+
+        assert_eq!(super::build_daily_duration_points(&[], Some(&samples_by_day)), Vec::new());
+        assert_eq!(super::build_daily_duration_points(&[], None), Vec::new());
     }
 }
