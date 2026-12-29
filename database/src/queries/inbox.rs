@@ -343,7 +343,7 @@ pub async fn last_pull_requests(
         .await
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Item {
     Finding(crate::types::sentinel::SentinelFingerprint),
     Insight(crate::types::InsightId),

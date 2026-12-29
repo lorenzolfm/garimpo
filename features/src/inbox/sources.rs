@@ -22,52 +22,78 @@ pub(super) struct ActNowLoaded {
     pub items: Vec<crate::inbox::item::Item>,
 }
 
-pub(crate) struct Projects(Vec<database::queries::inbox::ProjectName>);
+pub(crate) struct Projects {
+    rows: Vec<database::queries::inbox::ProjectName>,
+    by_id: std::collections::BTreeMap<database::types::ProjectId, usize>,
+    by_repo: std::collections::BTreeMap<(String, String), usize>,
+    by_slug: std::collections::BTreeMap<String, usize>,
+}
 
 impl Projects {
+    pub(crate) fn from_rows(rows: Vec<database::queries::inbox::ProjectName>) -> Self {
+        let mut by_id = std::collections::BTreeMap::new();
+        let mut by_repo = std::collections::BTreeMap::new();
+        let mut by_slug = std::collections::BTreeMap::new();
+        for (index, project) in rows.iter().enumerate() {
+            by_id.entry(project.id).or_insert(index);
+            by_repo
+                .entry((
+                    project.github_owner.as_str().to_ascii_lowercase(),
+                    project.github_repo.as_str().to_ascii_lowercase(),
+                ))
+                .or_insert(index);
+            by_slug.entry(project.slug.as_str().to_owned()).or_insert(index);
+        }
+        Self { rows, by_id, by_repo, by_slug }
+    }
+
     pub(crate) async fn load(
         connection: &mut database::ReadConnection<'_>,
     ) -> Result<Self, database::Error> {
-        Ok(Self(database::queries::inbox::projects(connection).await?))
+        Ok(Self::from_rows(database::queries::inbox::projects(connection).await?))
     }
 
-    fn of_id(&self, id: database::types::ProjectId) -> Option<String> {
-        self.0
-            .iter()
-            .find(|project| project.id == id)
-            .map(|project| project.slug.as_str().to_owned())
-    }
-
-    fn of_repo(&self, repo: &str) -> Option<String> {
+    fn index_of_repo(&self, repo: &str) -> Option<usize> {
         let (owner, name) = repo.split_once('/')?;
-        self.0
-            .iter()
-            .find(|project| {
-                project.github_owner.as_str().eq_ignore_ascii_case(owner)
-                    && project.github_repo.as_str().eq_ignore_ascii_case(name)
-            })
-            .map(|project| project.slug.as_str().to_owned())
+        let key = (owner.to_ascii_lowercase(), name.to_ascii_lowercase());
+        self.by_repo.get(&key).copied()
+    }
+
+    pub(super) fn of_id(&self, id: database::types::ProjectId) -> Option<String> {
+        self.by_id.get(&id).map(|&index| self.rows[index].slug.as_str().to_owned())
+    }
+
+    pub(super) fn repo_of_id(&self, id: database::types::ProjectId) -> Option<String> {
+        self.by_id.get(&id).map(|&index| {
+            let project = &self.rows[index];
+            format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str())
+        })
+    }
+
+    pub(super) fn of_repo(&self, repo: &str) -> Option<String> {
+        self.index_of_repo(repo).map(|index| self.rows[index].slug.as_str().to_owned())
     }
 
     pub(crate) fn id_of_repo(&self, repo: &str) -> Option<database::types::ProjectId> {
         let slug = self.of_repo(repo)?;
-        self.0.iter().find(|project| project.slug.as_str() == slug).map(|project| project.id)
+        self.by_slug.get(&slug).map(|&index| self.rows[index].id)
     }
 
-    fn of_subject(&self, subject: &str) -> Option<String> {
-        self.0
-            .iter()
-            .map(|project| project.slug.as_str())
-            .find(|slug| *slug == subject)
-            .map(str::to_owned)
+    pub(super) fn of_subject(&self, subject: &str) -> Option<String> {
+        self.by_slug.get(subject).map(|&index| self.rows[index].slug.as_str().to_owned())
     }
 }
 
 type Issue = (database::types::ProjectId, database::types::PositiveInteger);
 
-struct Closing(std::collections::BTreeMap<Issue, database::types::PositiveInteger>);
+pub(super) struct Closing(std::collections::BTreeMap<Issue, database::types::PositiveInteger>);
 
 impl Closing {
+    #[cfg(test)]
+    pub(super) const fn empty() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
     async fn load(
         connection: &mut database::ReadConnection<'_>,
         issues: impl Iterator<Item = database::types::PositiveInteger>,
@@ -547,15 +573,15 @@ fn state_of_insight(
 }
 
 #[derive(Clone, Copy)]
-enum InsightMode<'a> {
+pub(super) enum InsightMode<'a> {
     Full { projects: &'a Projects, closing: &'a Closing },
     ActNow,
 }
 
-fn item_of_insight(
+pub(super) fn item_of_insight(
     insight: &database::queries::insights::Insight,
-    improved: &[database::types::InsightId],
-    regrades: &[database::queries::inbox::Regrade],
+    improved: &std::collections::BTreeSet<database::types::InsightId>,
+    regrades: &std::collections::BTreeMap<database::queries::inbox::Item, sentinel::grade::Choice>,
     checked: &crate::fixes::view::Checked,
     mode: InsightMode<'_>,
 ) -> crate::inbox::item::Item {
@@ -563,15 +589,12 @@ fn item_of_insight(
     let ruled = grade_insight(insight, came_back);
     let (state, note) = state_of_insight(insight);
     let id = database::queries::inbox::Item::Insight(insight.id);
-    let choice = crate::inbox::item::choice_in(regrades, &id);
+    let choice = regrades.get(&id).copied();
     let issue_number = insight.lifecycle.github_issue_number();
     let (title, project, issue_url, pull_request_url, fix) = match mode {
         InsightMode::Full { projects, closing } => {
             let project = projects.of_id(insight.project_id);
-            let repository =
-                projects.0.iter().find(|found| found.id == insight.project_id).map(|found| {
-                    format!("{}/{}", found.github_owner.as_str(), found.github_repo.as_str())
-                });
+            let repository = projects.repo_of_id(insight.project_id);
             let issue_url = repository
                 .as_ref()
                 .zip(issue_number)
@@ -630,10 +653,16 @@ pub(super) async fn insight_items(
 ) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
     let previous: Vec<_> =
         insights.iter().filter_map(|insight| insight.previous_insight_id).collect();
-    let improved = database::queries::inbox::improved_insights(connection, &previous).await?;
+    let improved: std::collections::BTreeSet<_> =
+        database::queries::inbox::improved_insights(connection, &previous)
+            .await?
+            .into_iter()
+            .collect();
     let projects = Projects::load(connection).await?;
     let kind = database::queries::inbox::Kind::Insight;
-    let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let regrades = crate::inbox::item::choices_by_item(
+        database::queries::inbox::last_regrades(connection, kind).await?,
+    );
     let checked = crate::fixes::view::Checked::load(connection, kind).await?;
     let issues = insights.iter().filter_map(|insight| insight.lifecycle.github_issue_number());
     let closing = Closing::load(connection, issues).await?;
@@ -688,12 +717,17 @@ pub(super) async fn insights_for_act_now(
     }
     let previous: Vec<_> =
         insights.iter().filter_map(|insight| insight.previous_insight_id).collect();
-    let improved = if previous.is_empty() {
-        Vec::new()
+    let improved: std::collections::BTreeSet<_> = if previous.is_empty() {
+        std::collections::BTreeSet::new()
     } else {
-        database::queries::inbox::improved_insights(connection, &previous).await?
+        database::queries::inbox::improved_insights(connection, &previous)
+            .await?
+            .into_iter()
+            .collect()
     };
-    let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let regrades = crate::inbox::item::choices_by_item(
+        database::queries::inbox::last_regrades(connection, kind).await?,
+    );
     let items = insights
         .iter()
         .map(|insight| {
@@ -762,21 +796,21 @@ fn grade_suggestion(
 }
 
 #[derive(Clone, Copy)]
-enum SuggestionMode<'a> {
+pub(super) enum SuggestionMode<'a> {
     Full(&'a database::queries::suggestions::Listed),
     ActNow,
 }
 
-fn item_of_suggestion(
+pub(super) fn item_of_suggestion(
     suggestion: &database::queries::suggestions::Suggestion,
-    measured: &[database::types::SuggestionId],
-    regrades: &[database::queries::inbox::Regrade],
+    measured: &std::collections::BTreeSet<database::types::SuggestionId>,
+    regrades: &std::collections::BTreeMap<database::queries::inbox::Item, sentinel::grade::Choice>,
     checked: &crate::fixes::view::Checked,
     mode: SuggestionMode<'_>,
 ) -> crate::inbox::item::Item {
     let ruled = grade_suggestion(suggestion.impact, measured.contains(&suggestion.id));
     let id = database::queries::inbox::Item::Suggestion(suggestion.id);
-    let choice = crate::inbox::item::choice_in(regrades, &id);
+    let choice = regrades.get(&id).copied();
     let weight = match suggestion.impact {
         database::types::loops::SuggestionLevel::Low => 0.0,
         database::types::loops::SuggestionLevel::Medium => 1.0,
@@ -838,9 +872,15 @@ pub(super) async fn suggestion_items(
     rows: Vec<database::queries::suggestions::Listed>,
 ) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
     let ids: Vec<_> = rows.iter().map(|row| row.suggestion.id).collect();
-    let measured = database::queries::inbox::measured_suggestions(connection, &ids).await?;
+    let measured: std::collections::BTreeSet<_> =
+        database::queries::inbox::measured_suggestions(connection, &ids)
+            .await?
+            .into_iter()
+            .collect();
     let kind = database::queries::inbox::Kind::Suggestion;
-    let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let regrades = crate::inbox::item::choices_by_item(
+        database::queries::inbox::last_regrades(connection, kind).await?,
+    );
     let checked = crate::fixes::view::Checked::load(connection, kind).await?;
     Ok(rows
         .iter()
@@ -910,12 +950,17 @@ pub(super) async fn suggestions_for_act_now(
         .filter(|suggestion| suggestion.impact == database::types::loops::SuggestionLevel::High)
         .map(|suggestion| suggestion.id)
         .collect();
-    let measured = if high_ids.is_empty() {
-        Vec::new()
+    let measured: std::collections::BTreeSet<_> = if high_ids.is_empty() {
+        std::collections::BTreeSet::new()
     } else {
-        database::queries::inbox::measured_suggestions(connection, &high_ids).await?
+        database::queries::inbox::measured_suggestions(connection, &high_ids)
+            .await?
+            .into_iter()
+            .collect()
     };
-    let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let regrades = crate::inbox::item::choices_by_item(
+        database::queries::inbox::last_regrades(connection, kind).await?,
+    );
     let items = rows
         .iter()
         .map(|suggestion| {

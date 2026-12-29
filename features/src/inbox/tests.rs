@@ -880,6 +880,275 @@ fn count_act_now_matches_full_view_across_trays_and_clusters() {
     );
 }
 
+fn project_row(
+    id: i64,
+    slug: &str,
+    owner: &str,
+    repo: &str,
+) -> database::queries::inbox::ProjectName {
+    database::queries::inbox::ProjectName {
+        id: id.try_into().unwrap(),
+        slug: slug.try_into().unwrap(),
+        github_owner: owner.try_into().unwrap(),
+        github_repo: repo.try_into().unwrap(),
+    }
+}
+
+fn insight_row(
+    id: i64,
+    project_id: i64,
+    previous_insight_id: Option<i64>,
+    issue_number: Option<i32>,
+) -> database::queries::insights::Insight {
+    let metric = database::types::insights::InsightMetric::JobDurationP95;
+    let check = database::types::JobName::try_from("test").unwrap();
+    database::queries::insights::Insight {
+        id: id.try_into().unwrap(),
+        project_id: project_id.try_into().unwrap(),
+        signal_kind: database::types::insights::InsightSignalKind::Ci,
+        fingerprint: Some(
+            database::types::insights::InsightFingerprint::parse(format!(
+                "metrics:slowest-check:c{id}"
+            ))
+            .unwrap(),
+        ),
+        target: database::types::insights::InsightTarget::try_new(
+            metric,
+            database::types::insights::InsightScope::Check(check),
+        )
+        .unwrap(),
+        title: database::types::insights::InsightTitle::parse(format!("Slow check {id}")).unwrap(),
+        summary: None,
+        action: database::types::insights::InsightAction::parse("Speed up".to_owned()).unwrap(),
+        evidence: database::types::insights::InsightEvidence::try_new(
+            database::types::insights::InsightEvidenceInput {
+                summary: "Slow.".to_owned(),
+                metric_name: None,
+                query: None,
+                link: None,
+                link_label: None,
+                sample_count: 10,
+                details: Vec::new(),
+            },
+        )
+        .unwrap(),
+        options: database::types::insights::InsightOptions::try_new(Vec::new()).unwrap(),
+        expected_impact: None,
+        confidence: database::types::insights::InsightConfidence::try_new(0.9).unwrap(),
+        rank_score: database::types::insights::InsightRankScore::try_new(1.0).unwrap(),
+        chosen_option: None,
+        expiry_reason: None,
+        previous_insight_id: previous_insight_id.map(|prev| prev.try_into().unwrap()),
+        recheck_note: None,
+        baseline_value: database::types::insights::MetricValue::try_new(metric, 10.0).unwrap(),
+        baseline_window_start: ago(60 * 24 * 10),
+        baseline_window_end: ago(60 * 24),
+        baseline_sample_count: 10.try_into().unwrap(),
+        threshold_ratio: database::types::insights::ThresholdRatio::try_new(0.1).unwrap(),
+        reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7).unwrap(),
+        reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(50).unwrap(),
+        lifecycle: database::types::insights::InsightLifecycle::Open {
+            github_issue_number: issue_number.map(|n| n.try_into().unwrap()),
+        },
+        resolution: None,
+        created_at: ago(60),
+        updated_at: ago(30),
+    }
+}
+
+fn suggestion_row(
+    id: i64,
+    impact: database::types::loops::SuggestionLevel,
+) -> database::queries::suggestions::Suggestion {
+    let public_id = format!("0198b2f0-0000-7000-8000-{id:012}").parse().unwrap();
+    database::queries::suggestions::Suggestion {
+        id: id.try_into().unwrap(),
+        public_id,
+        loop_id: 1_i64.try_into().unwrap(),
+        project_id: 1_i64.try_into().unwrap(),
+        analysis_id: 1_i64.try_into().unwrap(),
+        title: database::types::insights::InsightTitle::parse(format!("Suggestion {id}")).unwrap(),
+        problem: "Slow.".parse().unwrap(),
+        impact,
+        recommended_position: 0_i16.try_into().unwrap(),
+        state: database::types::loops::SuggestionState::New,
+        handoff_until: None,
+        chosen_position: None,
+        comparison_json: serde_json::json!([]),
+        issue_number: None,
+        issue_url: None,
+        pull_request_number: None,
+        dismiss_reason: None,
+        outcome: None,
+        outcome_note: None,
+        created_at: ago(60),
+        state_changed_at: ago(30),
+        chosen_version_id: None,
+    }
+}
+
+#[test]
+fn projects_index_matches_repos_case_insensitively_and_keeps_first_match() {
+    let projects = crate::inbox::sources::Projects::from_rows(vec![
+        project_row(1, "elo", "Acme", "Elo-App"),
+        project_row(2, "elo-dup-repo", "acme", "elo-app"),
+        project_row(1, "elo-dup-id", "other", "other"),
+        project_row(3, "lune", "Beta", "Lune"),
+        project_row(4, "lune", "Gamma", "Lune-Two"),
+    ]);
+
+    assert_eq!(projects.of_id(1.try_into().unwrap()).as_deref(), Some("elo"));
+    assert_eq!(projects.repo_of_id(1.try_into().unwrap()).as_deref(), Some("Acme/Elo-App"));
+    assert_eq!(projects.of_id(99.try_into().unwrap()), None);
+    assert_eq!(projects.repo_of_id(99.try_into().unwrap()), None);
+
+    assert_eq!(projects.of_repo("acme/elo-app").as_deref(), Some("elo"));
+    assert_eq!(projects.of_repo("ACME/ELO-APP").as_deref(), Some("elo"));
+    assert_eq!(projects.of_repo("Acme/Elo-App").as_deref(), Some("elo"));
+    assert_eq!(projects.of_repo("missing/repo"), None);
+    assert_eq!(projects.of_repo("not-a-repo"), None);
+
+    assert_eq!(projects.id_of_repo("ACME/elo-app"), Some(1.try_into().unwrap()));
+    assert_eq!(projects.id_of_repo("gamma/lune-two"), Some(3.try_into().unwrap()));
+    assert_eq!(projects.id_of_repo("missing/repo"), None);
+
+    assert_eq!(projects.of_subject("elo").as_deref(), Some("elo"));
+    assert_eq!(projects.of_subject("lune").as_deref(), Some("lune"));
+    assert_eq!(projects.of_subject("ELO"), None);
+}
+
+#[test]
+fn item_of_insight_uses_indexed_improved_regrades_and_projects() {
+    let projects =
+        crate::inbox::sources::Projects::from_rows(vec![project_row(1, "elo", "Acme", "Elo")]);
+    let closing = crate::inbox::sources::Closing::empty();
+    let checked = crate::fixes::view::Checked::empty(database::queries::inbox::Kind::Insight);
+    let mode = crate::inbox::sources::InsightMode::Full { projects: &projects, closing: &closing };
+
+    let improved: std::collections::BTreeSet<_> =
+        [100_i64.try_into().unwrap()].into_iter().collect();
+    let regrades = crate::inbox::item::choices_by_item(vec![
+        database::queries::inbox::Regrade {
+            item: database::queries::inbox::Item::Insight(2.try_into().unwrap()),
+            ruled: database::types::inbox::InboxGrade::Low,
+            chosen: Some(database::types::inbox::InboxGrade::Critical),
+            chosen_at: NOW,
+            admin: None,
+        },
+        database::queries::inbox::Regrade {
+            item: database::queries::inbox::Item::Insight(2.try_into().unwrap()),
+            ruled: database::types::inbox::InboxGrade::Low,
+            chosen: Some(database::types::inbox::InboxGrade::Medium),
+            chosen_at: ago(10),
+            admin: None,
+        },
+        database::queries::inbox::Regrade {
+            item: database::queries::inbox::Item::Insight(3.try_into().unwrap()),
+            ruled: database::types::inbox::InboxGrade::Low,
+            chosen: None,
+            chosen_at: NOW,
+            admin: None,
+        },
+        database::queries::inbox::Regrade {
+            item: database::queries::inbox::Item::Insight(3.try_into().unwrap()),
+            ruled: database::types::inbox::InboxGrade::Low,
+            chosen: Some(database::types::inbox::InboxGrade::Critical),
+            chosen_at: ago(10),
+            admin: None,
+        },
+    ]);
+
+    let came_back = crate::inbox::sources::item_of_insight(
+        &insight_row(1, 1, Some(100), Some(42)),
+        &improved,
+        &regrades,
+        &checked,
+        mode,
+    );
+    assert_eq!(came_back.grade, sentinel::grade::Grade::High);
+    assert_eq!(came_back.reason, "It was fixed once and came back.");
+    assert_eq!(came_back.project.as_deref(), Some("elo"));
+    assert_eq!(came_back.issue_url.as_deref(), Some("https://github.com/Acme/Elo/issues/42"));
+
+    let chosen_item = crate::inbox::sources::item_of_insight(
+        &insight_row(2, 1, Some(999), None),
+        &improved,
+        &regrades,
+        &checked,
+        mode,
+    );
+    assert_eq!(chosen_item.grade, sentinel::grade::Grade::Critical);
+    assert_eq!(
+        chosen_item.choice,
+        Some(sentinel::grade::Choice {
+            grade: sentinel::grade::Grade::Critical,
+            ruled_then: sentinel::grade::Grade::Low,
+        })
+    );
+
+    let cleared = crate::inbox::sources::item_of_insight(
+        &insight_row(3, 1, None, None),
+        &improved,
+        &regrades,
+        &checked,
+        mode,
+    );
+    assert_eq!(cleared.choice, None);
+    assert_eq!(cleared.grade, sentinel::grade::Grade::Low);
+}
+
+#[test]
+fn item_of_suggestion_uses_indexed_measured_and_regrades() {
+    let checked = crate::fixes::view::Checked::empty(database::queries::inbox::Kind::Suggestion);
+    let measured: std::collections::BTreeSet<_> = [1_i64.try_into().unwrap()].into_iter().collect();
+    let regrades = crate::inbox::item::choices_by_item(vec![
+        database::queries::inbox::Regrade {
+            item: database::queries::inbox::Item::Suggestion(2.try_into().unwrap()),
+            ruled: database::types::inbox::InboxGrade::Low,
+            chosen: Some(database::types::inbox::InboxGrade::High),
+            chosen_at: NOW,
+            admin: None,
+        },
+        database::queries::inbox::Regrade {
+            item: database::queries::inbox::Item::Suggestion(2.try_into().unwrap()),
+            ruled: database::types::inbox::InboxGrade::Low,
+            chosen: Some(database::types::inbox::InboxGrade::Critical),
+            chosen_at: ago(10),
+            admin: None,
+        },
+    ]);
+
+    let measured_item = crate::inbox::sources::item_of_suggestion(
+        &suggestion_row(1, database::types::loops::SuggestionLevel::High),
+        &measured,
+        &regrades,
+        &checked,
+        crate::inbox::sources::SuggestionMode::ActNow,
+    );
+    assert_eq!(measured_item.grade, sentinel::grade::Grade::Medium);
+    assert_eq!(
+        measured_item.reason,
+        "It claims a high impact and cites data that garimpo checked.",
+    );
+
+    let unmeasured_regraded = crate::inbox::sources::item_of_suggestion(
+        &suggestion_row(2, database::types::loops::SuggestionLevel::High),
+        &measured,
+        &regrades,
+        &checked,
+        crate::inbox::sources::SuggestionMode::ActNow,
+    );
+    assert_eq!(unmeasured_regraded.ruled.grade, sentinel::grade::Grade::Low);
+    assert_eq!(unmeasured_regraded.grade, sentinel::grade::Grade::High);
+    assert_eq!(
+        unmeasured_regraded.choice,
+        Some(sentinel::grade::Choice {
+            grade: sentinel::grade::Grade::High,
+            ruled_then: sentinel::grade::Grade::Low,
+        })
+    );
+}
+
 #[cfg(test)]
 mod database_tests {
     async fn seed_shop_and_loop(pool: &database::Pool, client: &tokio_postgres::Client) {

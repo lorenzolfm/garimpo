@@ -9,6 +9,11 @@ pub(crate) struct Checked {
 }
 
 impl Checked {
+    #[cfg(test)]
+    pub(crate) const fn empty(kind: database::queries::inbox::Kind) -> Self {
+        Self { kind, watches: Vec::new(), archives: Vec::new() }
+    }
+
     pub(crate) async fn load(
         connection: &mut database::ReadConnection<'_>,
         kind: database::queries::inbox::Kind,

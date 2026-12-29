@@ -347,6 +347,11 @@ pub(super) fn repo_visibility(
 pub struct Visibilities(std::collections::BTreeMap<String, sentinel::config::RepoVisibility>);
 
 impl Visibilities {
+    #[cfg(test)]
+    pub(crate) const fn empty() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
     pub async fn load(
         connection: &mut database::ReadConnection<'_>,
     ) -> Result<Self, database::Error> {

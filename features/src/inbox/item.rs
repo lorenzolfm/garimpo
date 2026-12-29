@@ -193,11 +193,19 @@ pub(super) fn choice_of(
     })
 }
 
-pub(super) fn choice_in(
-    regrades: &[database::queries::inbox::Regrade],
-    item: &database::queries::inbox::Item,
-) -> Option<sentinel::grade::Choice> {
-    choice_of(regrades.iter().find(|regrade| regrade.item == *item)?)
+pub(super) fn choices_by_item(
+    regrades: Vec<database::queries::inbox::Regrade>,
+) -> std::collections::BTreeMap<database::queries::inbox::Item, sentinel::grade::Choice> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut choices = std::collections::BTreeMap::new();
+    for regrade in regrades {
+        if seen.insert(regrade.item.clone())
+            && let Some(choice) = choice_of(&regrade)
+        {
+            choices.insert(regrade.item, choice);
+        }
+    }
+    choices
 }
 
 #[derive(Debug, Clone, PartialEq)]
