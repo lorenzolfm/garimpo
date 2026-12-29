@@ -411,6 +411,23 @@ pub async fn list_in(
         .await
 }
 
+pub async fn list_for_summary(
+    connection: &mut crate::ReadConnection<'_>,
+    states: &[crate::types::loops::SuggestionState],
+    limit: std::num::NonZeroU16,
+) -> Result<crate::Page<Suggestion>, crate::Error> {
+    assert!(limit <= crate::queries::inbox::ACTIVE_MAX);
+    crate::schema::suggestions::table
+        .filter(crate::schema::suggestions::state.eq_any(states))
+        .order((
+            crate::schema::suggestions::state_changed_at.desc(),
+            crate::schema::suggestions::id.desc(),
+        ))
+        .select(Suggestion::as_select())
+        .load_page(connection, limit)
+        .await
+}
+
 pub async fn list_for_act_now(
     connection: &mut crate::ReadConnection<'_>,
     states: &[crate::types::loops::SuggestionState],

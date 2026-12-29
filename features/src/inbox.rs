@@ -64,6 +64,21 @@ async fn load(pool: &database::Pool) -> Result<Everything, database::Error> {
     ])
 }
 
+async fn load_summary(pool: &database::Pool) -> Result<Everything, database::Error> {
+    let findings =
+        pool.read(async move |connection| sources::findings_for_summary(connection).await);
+    let insights =
+        pool.read(async move |connection| sources::insights_for_summary(connection).await);
+    let suggestions =
+        pool.read(async move |connection| sources::suggestions_for_summary(connection).await);
+    let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
+    put_together([
+        (item::Kind::Finding, findings),
+        (item::Kind::Insight, insights),
+        (item::Kind::Suggestion, suggestions),
+    ])
+}
+
 struct ActNowCandidates {
     items: Vec<item::Item>,
     missing: Vec<item::Kind>,
@@ -272,11 +287,10 @@ pub async fn summary(pool: &database::Pool) -> Result<InboxSummary, database::Er
     let paused = pool.read(async move |connection| {
         Ok(database::queries::sentinel::control(connection).await?.paused())
     });
-    let (everything, paused) = tokio::join!(load(pool), paused);
+    let (everything, paused) = tokio::join!(load_summary(pool), paused);
     let everything = everything?;
-    let rows = view::rows(everything.items);
     Ok(InboxSummary {
-        summary: view::summary(&rows),
+        summary: view::summary_of(everything.items),
         missing: everything.missing,
         is_cut: everything.is_cut,
         paused: paused?,

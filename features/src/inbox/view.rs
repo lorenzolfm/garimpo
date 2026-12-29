@@ -319,8 +319,7 @@ fn cluster_tray(tray: crate::inbox::item::Tray, problems: Vec<Problem>) -> Vec<R
     rows
 }
 
-#[must_use]
-pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
+fn grouped_rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
     let mut trays: [Vec<Problem>; 4] = Default::default();
     for problem in problems(items) {
         let tray = problem.head().state.tray();
@@ -334,6 +333,12 @@ pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
     for (tray, problems) in crate::inbox::item::Tray::ALL.into_iter().zip(trays) {
         rows.extend(cluster_tray(tray, problems));
     }
+    rows
+}
+
+#[must_use]
+pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
+    let mut rows = grouped_rows(items);
     rows.sort_by(compare_rows);
     rows
 }
@@ -497,6 +502,12 @@ pub struct Summary {
 }
 
 #[must_use]
+pub fn summary_of(items: Vec<crate::inbox::item::Item>) -> Summary {
+    let rows = grouped_rows(items);
+    summary(&rows)
+}
+
+#[must_use]
 pub fn summary(rows: &[Row]) -> Summary {
     let tray_count = |wanted: crate::inbox::item::Tray| {
         count_problems(rows.iter().filter(|row| row.tray() == wanted))
@@ -508,7 +519,7 @@ pub fn summary(rows: &[Row]) -> Summary {
         }))
     };
     Summary {
-        act_now: count_problems(act_now(rows)),
+        act_now: count_problems(rows.iter().filter(|row| row.is_act_now())),
         needs_you: tray_count(crate::inbox::item::Tray::NeedsYou),
         in_flight: tray_count(crate::inbox::item::Tray::InFlight),
         snoozed: tray_count(crate::inbox::item::Tray::Snoozed),
