@@ -35,6 +35,10 @@ const _: () = assert!(RENEW_EVERY.whole_seconds() * 2 < LEASE.whole_seconds());
 const _: () = assert!(LEASE.whole_seconds() < RUN_MAX.whole_seconds());
 const _: () = assert!(VERIFY_MAX.as_secs() < VERIFY_LEASE.whole_seconds().unsigned_abs());
 const _: () = assert!(PER_PROJECT_PER_DAY_MAX <= PER_DAY_MAX);
+const _: () = assert!(PER_FINDING_MAX >= 1);
+const _: () = assert!(
+    NEW_FINDINGS_PER_PROJECT_MAX.get() <= database::queries::analyses::DUE_FINDINGS_PER_PROJECT_MAX
+);
 const _: () =
     assert!(BEARER_PREFIX.len() + crate::mcp_tokens::ENCODED_TOKEN_BODY_BYTES <= TOKEN_BYTES_MAX);
 const _: () =
@@ -324,16 +328,13 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             NEW_FINDINGS_PER_PROJECT_MAX,
         )
         .await?;
-        let daily_counts = database::queries::analyses::count_daily_for_projects_since(
-            connection,
-            &project_ids,
-            today,
-        )
-        .await?;
+        let had_daily =
+            database::queries::analyses::projects_with_daily_since(connection, &project_ids, today)
+                .await?;
         let projects_needing_daily: Vec<database::types::ProjectId> = projects
             .iter()
             .map(|project| project.project_id)
-            .filter(|id| daily_counts.get(id).copied().unwrap_or(0) == 0)
+            .filter(|id| !had_daily.contains(id))
             .collect();
         if due.is_empty() && projects_needing_daily.is_empty() {
             return Ok(enqueued);
@@ -347,53 +348,45 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             today,
         )
         .await?;
-        let mut used_by_finding = if due.is_empty() {
-            std::collections::BTreeMap::new()
+        let open_reviews = if projects_needing_daily.is_empty() {
+            std::collections::BTreeSet::new()
         } else {
-            let fingerprints: Vec<database::types::sentinel::SentinelFingerprint> =
-                due.iter().map(|(_, finding)| finding.fingerprint.clone()).collect();
-            let since = now - time::Duration::days(FINDING_BUDGET_DAYS);
-            database::queries::analyses::count_requested_for_findings_since(
+            database::queries::analyses::open_reviews_for_projects(
                 connection,
-                &fingerprints,
-                since,
+                &projects_needing_daily,
             )
             .await?
         };
-        let mut open_investigations =
-            database::queries::analyses::open_investigations_for_projects(connection, &project_ids)
-                .await?;
 
+        let used_by_projects_total: u64 =
+            used_by_project.values().map(|count| u64::from(*count)).sum();
+        assert!(
+            used_by_projects_total <= u64::from(used_today),
+            "non-revise per-project counts cannot exceed global count"
+        );
+
+        let candidates_total = due.len() + projects_needing_daily.len();
+        let mut to_insert = Vec::with_capacity(
+            usize::try_from(PER_DAY_MAX.saturating_sub(used_today))
+                .unwrap_or_else(|_| unreachable!("PER_DAY_MAX fits in usize")),
+        );
         for (project_id, finding) in due {
             let budgets = Budgets {
                 used_today,
                 used_today_by_project: used_by_project.get(&project_id).copied().unwrap_or(0),
                 resets_at: today + time::Duration::DAY,
             };
-            if budgets.spent().is_some()
-                || used_by_finding.get(&finding.fingerprint).copied().unwrap_or(0)
-                    >= PER_FINDING_MAX
-            {
+            if budgets.spent().is_some() {
                 enqueued.over_budget += 1;
                 continue;
             }
-            let open_key = database::queries::analyses::OpenInvestigation {
+            to_insert.push(database::queries::analyses::NewAnalysis {
                 project_id,
-                finding_fingerprint: Some(finding.fingerprint.clone()),
-            };
-            if open_investigations.contains(&open_key) {
-                continue;
-            }
-            let new = database::queries::analyses::NewAnalysis {
-                project_id,
-                ask: database::queries::analyses::Ask::Explain(finding.fingerprint.clone()),
+                ask: database::queries::analyses::Ask::Explain(finding.fingerprint),
                 trigger: database::types::analyses::AnalysisTrigger::Finding,
-            };
-            database::queries::analyses::insert_queued(connection, &new).await?;
+            });
             used_today += 1;
             *used_by_project.entry(project_id).or_insert(0) += 1;
-            *used_by_finding.entry(finding.fingerprint).or_insert(0) += 1;
-            open_investigations.insert(open_key);
             enqueued.findings += 1;
         }
         for project_id in projects_needing_daily {
@@ -406,24 +399,32 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
                 enqueued.over_budget += 1;
                 continue;
             }
-            let open_key = database::queries::analyses::OpenInvestigation {
-                project_id,
-                finding_fingerprint: None,
-            };
-            if open_investigations.contains(&open_key) {
+            if open_reviews.contains(&project_id) {
                 continue;
             }
-            let new = database::queries::analyses::NewAnalysis {
+            to_insert.push(database::queries::analyses::NewAnalysis {
                 project_id,
                 ask: database::queries::analyses::Ask::Review,
                 trigger: database::types::analyses::AnalysisTrigger::Daily,
-            };
-            database::queries::analyses::insert_queued(connection, &new).await?;
+            });
             used_today += 1;
             *used_by_project.entry(project_id).or_insert(0) += 1;
-            open_investigations.insert(open_key);
             enqueued.reviews += 1;
         }
+
+        let inserted_count = enqueued.findings + enqueued.reviews;
+        assert_eq!(
+            to_insert.len(),
+            usize::try_from(inserted_count)
+                .unwrap_or_else(|_| unreachable!("bounded by PER_DAY_MAX"))
+        );
+        assert!(inserted_count <= PER_DAY_MAX);
+        assert!(
+            usize::try_from(inserted_count + enqueued.over_budget)
+                .unwrap_or_else(|_| unreachable!("bounded by candidates_total"))
+                <= candidates_total
+        );
+        database::queries::analyses::insert_queued_batch(connection, &to_insert).await?;
         Ok(enqueued)
     })
     .await

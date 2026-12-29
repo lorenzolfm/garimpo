@@ -1438,7 +1438,7 @@ async fn an_unpaired_runner_waits_for_a_token_that_garimpo_takes() {
 }
 
 #[tokio::test]
-async fn enqueue_due_runs_constant_read_statement_counts() {
+async fn enqueue_due_runs_constant_statement_counts() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -1476,8 +1476,8 @@ async fn enqueue_due_runs_constant_read_statement_counts() {
     );
     assert_eq!(
         count_statements(),
-        7 + 3,
-        "1 opted-in project with 2 findings and 1 review should run 7 reads + 3 inserts"
+        6 + 1,
+        "1 opted-in project with 2 findings and 1 review should run 6 reads + 1 batch insert"
     );
 
     spans.reset();
@@ -1491,9 +1491,10 @@ async fn enqueue_due_runs_constant_read_statement_counts() {
     let extra_slugs = ["proj-2", "proj-3", "proj-4", "proj-5"];
     for (offset, slug) in extra_slugs.iter().enumerate() {
         let repo_id = 10 + i64::try_from(offset).unwrap();
-        let _ =
+        drop(
             crate::serve::mcp_tests::upsert_test_project(&bench.signals.pool, slug, repo_id, true)
-                .await;
+                .await,
+        );
         bench
             .signals
             .client
@@ -1519,10 +1520,10 @@ async fn enqueue_due_runs_constant_read_statement_counts() {
         .unwrap();
         assert_eq!(outcome, features::analyses::SetEnabledOutcome::Enabled);
     }
-    for (project_idx, slug) in newly_opted_in.iter().enumerate() {
-        for finding_idx in 0..2 {
-            let fp = format!("200000000000{project_idx:02x}{finding_idx:02x}");
-            bench.add_finding(&fp, slug).await;
+    for (project_index, slug) in newly_opted_in.iter().enumerate() {
+        for finding_index in 0..2 {
+            let fingerprint = format!("200000000000{project_index:02x}{finding_index:02x}");
+            bench.add_finding(&fingerprint, slug).await;
         }
     }
 
@@ -1534,8 +1535,8 @@ async fn enqueue_due_runs_constant_read_statement_counts() {
     );
     assert_eq!(
         count_statements(),
-        7 + 15,
-        "6 opted-in projects with 10 findings and 5 reviews should run 7 reads + 15 inserts"
+        6 + 1,
+        "6 opted-in projects with 10 findings and 5 reviews should run 6 reads + 1 batch insert"
     );
 
     spans.reset();
@@ -1546,9 +1547,9 @@ async fn enqueue_due_runs_constant_read_statement_counts() {
         "6 opted-in projects with nothing due should still run 3 read statements"
     );
 
-    for (idx, slug) in extra_slugs.iter().enumerate() {
-        let fp = format!("30000000000000{idx:02x}");
-        bench.add_finding(&fp, slug).await;
+    for (index, slug) in extra_slugs.iter().enumerate() {
+        let fingerprint = format!("30000000000000{index:02x}");
+        bench.add_finding(&fingerprint, slug).await;
     }
 
     spans.reset();
@@ -1559,8 +1560,8 @@ async fn enqueue_due_runs_constant_read_statement_counts() {
     );
     assert_eq!(
         count_statements(),
-        7 + 2,
-        "hitting daily budget cap should run 7 reads + 2 inserts with 0 queries for over-budget"
+        5 + 1,
+        "hitting daily budget cap with no reviews due should run 5 reads + 1 batch insert"
     );
 
     spans.reset();
@@ -1569,8 +1570,23 @@ async fn enqueue_due_runs_constant_read_statement_counts() {
         all_over_budget,
         features::analyses::Enqueued { findings: 0, reviews: 0, over_budget: 2 }
     );
-    assert_eq!(count_statements(), 7, "exhausted daily budget should run 7 reads + 0 inserts");
+    assert_eq!(
+        count_statements(),
+        5,
+        "exhausted daily budget with no reviews due should run 5 reads + 0 inserts"
+    );
 
     bench.signals.closer.close();
     drop(subscriber);
+}
+
+#[tokio::test]
+async fn an_open_manual_review_skips_the_daily_review_in_enqueue_due() {
+    let bench = Bench::enabled().await;
+    bench.review().await;
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    let listed = bench.list().await;
+    assert_eq!(listed.analyses.len(), 1);
+    assert_eq!(listed.analyses[0].trigger(), crate::proto::AnalysisTrigger::Manual);
+    bench.signals.closer.close();
 }
