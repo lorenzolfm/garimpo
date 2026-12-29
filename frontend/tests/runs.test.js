@@ -115,6 +115,53 @@ describe("runs helpers", () => {
     );
   });
 
+  it("merges valid pending text filter drafts into preset and table filter link URLs", () => {
+    const current = {
+      projectId: "42",
+      state: /** @type {import("../src/lib/runs").RunStateFilter | null} */ (null),
+      branch: null,
+      trigger: /** @type {import("../src/lib/runs").RunTriggerFilter | null} */ ("push"),
+      actor: null,
+      sha: null,
+    };
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: " main ", actor: " lorenzolfm ", sha: " A1B2C3D " },
+        { state: "failed" },
+      ),
+      "/runs?project=42&state=failed&branch=main&trigger=push&actor=lorenzolfm&sha=a1b2c3d",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        { ...current, branch: "release", actor: "alice", sha: "deadbeef" },
+        { branch: "bad ref", actor: "-bad", sha: "abc" },
+        { state: "running" },
+      ),
+      "/runs?project=42&state=running&branch=release&trigger=push&actor=alice&sha=deadbeef",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        { ...current, branch: "release", actor: "alice", sha: "deadbeef" },
+        { branch: "   ", actor: "", sha: "" },
+        { state: "succeeded" },
+      ),
+      "/runs?project=42&state=succeeded&trigger=push",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "feature/draft", actor: "bob", sha: "1234abcd" },
+        { branch: "main" },
+      ),
+      "/runs?project=42&branch=main&trigger=push&actor=bob&sha=1234abcd",
+    );
+  });
+
   it("identifies rerunnable job states", () => {
     for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
       assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);

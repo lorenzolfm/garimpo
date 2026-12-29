@@ -13,15 +13,14 @@
     LiveRefreshControl,
     PageHeader,
     StatusBadge,
-    type LiveRefreshStatus,
   } from "$lib/components/ui";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import {
     deriveBriefingViewState,
     makeBriefingErrorState,
     type MorningBriefing,
   } from "$lib/morning-briefing";
   import MorningBriefingCards from "./MorningBriefingCards.svelte";
-  import { startVisibilityPoll } from "$lib/visibility-poll";
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 10_000;
@@ -32,9 +31,6 @@
   let settledBriefing: { load: PageData["briefing"]; value: MorningBriefing } | undefined =
     $state.raw();
   let retrying = $state(false);
-  let paused = $state(false);
-  let refreshing = $state(false);
-  let refreshFailed = $state(false);
 
   const checking = $derived(
     retrying || (settled?.status.state !== "connected" && settled?.check !== data.backend),
@@ -71,13 +67,13 @@
       (value) => {
         if (current) {
           settledBriefing = { load, value };
-          refreshFailed = false;
+          poll.setRefreshFailed(false);
         }
       },
       (caught) => {
         console.error("Morning briefing stream failed:", caught);
         if (current) {
-          refreshFailed = true;
+          poll.setRefreshFailed(true);
           settledBriefing = {
             load,
             value: makeBriefingErrorState(
@@ -95,51 +91,25 @@
 
   const overview = $derived(deriveOverviewState(settled?.status, checking));
   const briefingState = $derived(deriveBriefingViewState(overview.kind, settledBriefing?.value));
-  const refreshStatus = $derived<LiveRefreshStatus>(
-    refreshFailed ? "retrying" : briefingState.kind === "ready" ? "live" : "connecting",
-  );
-
-  async function refreshBriefing() {
-    if (refreshing || retrying) {
-      return;
-    }
-    refreshing = true;
-    try {
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
       await invalidate("garimpo:briefing");
-      refreshFailed = false;
-    } catch (caught) {
-      console.error("Refreshing morning briefing failed:", caught);
-      refreshFailed = true;
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function togglePause() {
-    paused = !paused;
-    if (!paused) {
-      void refreshBriefing();
-    }
-  }
-
-  $effect(() => {
-    if (paused || overview.kind !== "connected") {
-      return;
-    }
-    return startVisibilityPoll({
-      intervalMs: REFRESH_MS,
-      tick: refreshBriefing,
-    });
+    },
+    errorMessage: "Refreshing morning briefing failed:",
+    enabled: () => overview.kind === "connected",
+    canRefresh: () => !retrying,
+    baseStatus: () => (briefingState.kind === "ready" ? "live" : "connecting"),
   });
 
   async function retry() {
-    if (checking || refreshing) {
+    if (checking || poll.refreshing) {
       return;
     }
     retrying = true;
     try {
       await invalidate("ci:backend-status");
-      refreshFailed = false;
+      poll.setRefreshFailed(false);
     } catch (caught) {
       console.error("Control plane status retry failed:", caught);
       settled = { check: data.backend, status: makeBackendErrorStatus("unreachable") };
@@ -155,10 +125,11 @@
       <StatusBadge {...overview.badge} state={overviewBadgeState(overview)} />
       {#if overview.kind === "connected"}
         <LiveRefreshControl
-          {paused}
-          status={refreshStatus}
-          onToggle={togglePause}
-          onRefresh={() => void refreshBriefing()}
+          paused={poll.paused}
+          status={poll.status}
+          refreshing={poll.refreshing}
+          onToggle={poll.togglePause}
+          onRefresh={() => void poll.refresh()}
         />
       {:else if overview.kind === "error"}
         <Button
@@ -196,6 +167,6 @@
 
 <MorningBriefingCards
   state={briefingState}
-  retrying={refreshing}
-  onRetry={() => void refreshBriefing()}
+  retrying={poll.refreshing}
+  onRetry={() => void poll.refresh()}
 />

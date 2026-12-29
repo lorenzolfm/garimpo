@@ -81,7 +81,7 @@
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
-  import { startVisibilityPoll } from "$lib/visibility-poll";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -109,9 +109,6 @@
   ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
-
-  let paused = $state(false);
-  let refreshing = false;
 
   type Failure = Extract<NonNullable<ActionData>, { ok: false }>;
   type Row =
@@ -429,7 +426,9 @@
   async function invalidateMachines() {
     try {
       await invalidate("garimpo:machines");
+      poll.setRefreshFailed(false);
     } catch (caught) {
+      poll.setRefreshFailed(true);
       console.error("Refreshing machines failed:", caught);
     }
   }
@@ -497,33 +496,14 @@
     };
   }
 
-  async function refresh() {
-    if (refreshing) {
-      return;
-    }
-    refreshing = true;
-    try {
-      await invalidateMachines();
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function togglePause() {
-    paused = !paused;
-    if (!paused) {
-      void refresh();
-    }
-  }
-
-  $effect(() => {
-    if (paused || controlsActive) {
-      return;
-    }
-    return startVisibilityPoll({
-      intervalMs: REFRESH_MS,
-      tick: refresh,
-    });
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
+      await invalidate("garimpo:machines");
+    },
+    errorMessage: "Refreshing machines failed:",
+    enabled: () => !controlsActive,
+    canRefresh: () => !controlsActive,
   });
 
   $effect(() => {
@@ -559,10 +539,12 @@
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
         <LiveRefreshControl
-          paused={paused || controlsActive}
+          paused={poll.effectivePaused}
           disabled={controlsActive}
-          onToggle={togglePause}
-          onRefresh={controlsActive ? undefined : () => void refresh()}
+          status={poll.status}
+          refreshing={poll.refreshing}
+          onToggle={poll.togglePause}
+          onRefresh={controlsActive ? undefined : () => void poll.refresh()}
         />
         <Button
           type="submit"

@@ -1100,6 +1100,30 @@ export function isValidShaFilter(value: string): boolean {
   return COMMIT_PREFIX_PATTERN.test(value);
 }
 
+export function mergeValidTextFilterDrafts(
+  current: RunsFilters,
+  drafts: RunsTextDrafts,
+): RunsFilters {
+  const branchDraft = normalizeBranchFilter(drafts.branch);
+  const actorDraft = normalizeActorFilter(drafts.actor);
+  const shaDraft = normalizeShaFilter(drafts.sha);
+  return {
+    ...current,
+    branch:
+      branchDraft === null ? null : isValidBranchFilter(branchDraft) ? branchDraft : current.branch,
+    actor: actorDraft === null ? null : isValidActorFilter(actorDraft) ? actorDraft : current.actor,
+    sha: shaDraft === null ? null : isValidShaFilter(shaDraft) ? shaDraft : current.sha,
+  };
+}
+
+export function buildRunsFilterLinkUrl(
+  current: RunsFilters,
+  drafts: RunsTextDrafts,
+  overrides: Partial<RunsFilters>,
+): string {
+  return buildRunsUrl({ ...mergeValidTextFilterDrafts(current, drafts), ...overrides });
+}
+
 export function buildRunsUrl(filters: Partial<RunsFilters>, show?: number): string {
   const params = new URLSearchParams();
   if (filters.projectId !== undefined && filters.projectId !== null) {
