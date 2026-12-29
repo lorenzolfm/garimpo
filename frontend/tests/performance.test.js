@@ -1749,4 +1749,85 @@ describe("project observability route and layout", () => {
     assert.match(chartHtml, /grid-row:\s*1[^>]*>\s*<button[^>]*data-annotation="1"/);
     assert.match(chartHtml, /grid-row:\s*2[^>]*>\s*<button[^>]*data-annotation="2"/);
   });
+
+  it("shares PerformanceDashboardHost and AlertBanner error markup across both routes", () => {
+    const stripComments = (/** @type {string} */ html) => html.replace(/<!--[\s\S]*?-->/g, "");
+    const perfSource = readFileSync(
+      new URL("../src/routes/performance/+page.svelte", import.meta.url),
+      "utf8",
+    );
+    const obsSource = readFileSync(
+      new URL("../src/routes/projects/[slug]/observability/+page.svelte", import.meta.url),
+      "utf8",
+    );
+
+    for (const source of [perfSource, obsSource]) {
+      assert.match(source, /PerformanceDashboardHost\.svelte/);
+      assert.doesNotMatch(source, /\blocalCheckSelection\b/);
+      assert.doesNotMatch(source, /\bretryFailure\b/);
+      assert.doesNotMatch(source, /\bretrying\b/);
+      assert.doesNotMatch(source, /\bfunction selectCheck\b/);
+      assert.doesNotMatch(source, /\bfunction retry\b/);
+    }
+
+    const { body: perfErrBody } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 14,
+          state: {
+            kind: "performance_error",
+            selectedSlug: "garimpo",
+            selectedCheck: "clippy",
+            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            problem: "timeout",
+          },
+        },
+      },
+    });
+    const { body: obsErrBody } = render(observabilityPage, {
+      props: {
+        data: {
+          pageTitle: "garimpo · Observability",
+          project: {
+            publicId: "01900000-0000-7000-8000-000000000001",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "public",
+            enabled: true,
+            mode: "gate",
+          },
+          canManage: false,
+          dataSources: null,
+          feeds: [],
+          feedsProblem: null,
+          observability: null,
+          probes: [],
+          windowDays: 14,
+          state: {
+            kind: "performance_error",
+            selectedCheck: null,
+            problem: "timeout",
+          },
+        },
+      },
+    });
+
+    const alertPattern = new RegExp(
+      '<div role="alert" class="rounded-control border px-4 py-3 text-sm ' +
+        "border-status-error-border bg-status-error-bg text-status-error-text " +
+        'flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">' +
+        "[\\s\\S]*?Could not load performance data: timeout[\\s\\S]*?" +
+        'aria-disabled="false"[^>]*>\\s*Retry\\s*</button>',
+    );
+
+    for (const raw of [perfErrBody, obsErrBody]) {
+      const html = stripComments(raw);
+      assert.match(html, /<section class="space-y-8" aria-busy="false">/);
+      assert.match(html, /role="status" aria-live="polite"/);
+      assert.match(html, /role="group" aria-label="Time window"/);
+      assert.match(html, alertPattern);
+    }
+  });
 });
