@@ -9,6 +9,7 @@ pub const MCP_TOKEN_TTL_MIN: std::time::Duration = std::time::Duration::from_sec
 pub const MCP_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(30 * 24);
 pub const ANALYST_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
+const _: () = assert!(MCP_TOKEN_NAME_SIZE_MAX == 64);
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == MCP_TOKEN_DIGEST_BYTES);
 const _: () = assert!(MCP_TOKEN_TTL_MIN.as_secs() < MCP_TOKEN_TTL_MAX.as_secs());
 const _: () = assert!(ANALYST_TOKEN_TTL_MAX.as_secs() < MCP_TOKEN_TTL_MAX.as_secs());
@@ -85,9 +86,8 @@ impl McpTokenName {
         text: impl Into<std::borrow::Cow<'text, str>>,
     ) -> Result<Self, McpTokenValueError> {
         let text = text.into();
-        if !crate::types::diesel_macros::is_lowercase_word_identifier(
+        if !crate::types::diesel_macros::is_lowercase_word_identifier::<MCP_TOKEN_NAME_SIZE_MAX>(
             &text,
-            MCP_TOKEN_NAME_SIZE_MAX,
         ) {
             return Err(INVALID_MCP_TOKEN_NAME);
         }
@@ -276,7 +276,10 @@ impl McpTokenDigest {
     }
 }
 
-crate::types::diesel_macros::binary_to_sql!(McpTokenDigest as crate::schema::sql_types::Sha256);
+crate::types::diesel_macros::binary_to_sql!(
+    McpTokenDigest as crate::schema::sql_types::Sha256,
+    bytes: MCP_TOKEN_DIGEST_BYTES
+);
 
 #[cfg(test)]
 mod tests {

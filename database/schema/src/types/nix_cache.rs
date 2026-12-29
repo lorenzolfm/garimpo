@@ -19,6 +19,7 @@ pub const NIX_PUBLIC_KEY_BASE64_LEN: usize = 44;
 pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 pub const NIX_CACHE_PRIORITY_DEFAULT: i32 = 40;
 
+const _: () = assert!(NIX_CACHE_NAME_SIZE_MAX == 64);
 const _: () = assert!(ED25519_PUBLIC_KEY_BYTES == 32);
 const _: () = assert!(NIX_CACHE_PRIORITY_DEFAULT > 0);
 
@@ -130,9 +131,8 @@ crate::types::diesel_macros::text_newtype!(NixCacheName as crate::schema::sql_ty
 impl NixCacheName {
     pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
-        if !crate::types::diesel_macros::is_lowercase_word_identifier(
+        if !crate::types::diesel_macros::is_lowercase_word_identifier::<NIX_CACHE_NAME_SIZE_MAX>(
             &text,
-            NIX_CACHE_NAME_SIZE_MAX,
         ) {
             return Err(nix_cache_core::NixCacheValueError::new(
                 "cache name must be lowercase alphanumeric words joined by '.', '_' or '-', \
@@ -761,7 +761,8 @@ impl TryFrom<&[u8]> for Ed25519PublicKey {
 }
 
 crate::types::diesel_macros::binary_to_sql!(
-    Ed25519PublicKey as crate::schema::sql_types::Ed25519PublicKey
+    Ed25519PublicKey as crate::schema::sql_types::Ed25519PublicKey,
+    bytes: ED25519_PUBLIC_KEY_BYTES
 );
 
 impl diesel::deserialize::FromSql<crate::schema::sql_types::Ed25519PublicKey, diesel::pg::Pg>

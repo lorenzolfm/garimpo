@@ -10,10 +10,12 @@ pub const JOB_MAX_ATTEMPTS_MAX: i16 = 100;
 pub const LOST_LEASE_REQUEUES_MAX: usize = 2;
 pub const LOST_WORKERS_MAX: usize = LOST_LEASE_REQUEUES_MAX + 1;
 
+const _: () = assert!(LABEL_SIZE_MAX == 64);
 const _: () = assert!(LOST_LEASE_REQUEUES_MAX > 0);
 const _: () = assert!(LOST_WORKERS_MAX == LOST_LEASE_REQUEUES_MAX + 1);
 const _: () = assert!(JOB_MAX_ATTEMPTS_MAX == 100 && LOST_WORKERS_MAX <= 100);
 pub const JOB_LOG_CHUNK_BYTES_MAX: usize = 65_536;
+const _: () = assert!(JOB_LOG_CHUNK_BYTES_MAX == 65_536);
 pub const JOB_LOG_TOTAL_BYTES_MAX: i32 = 16_777_216;
 pub const JOB_SPEC_JSON_BYTES_MAX: usize = 65_536;
 pub const RUN_INPUTS_COUNT_MAX: usize = 32;
@@ -561,7 +563,7 @@ pub struct Label(String);
 impl Label {
     pub fn parse(text: impl Into<String>) -> Result<Self, InvalidValue> {
         let text = text.into();
-        if !crate::types::diesel_macros::is_lowercase_word_identifier(&text, LABEL_SIZE_MAX) {
+        if !crate::types::diesel_macros::is_lowercase_word_identifier::<LABEL_SIZE_MAX>(&text) {
             return Err(InvalidValue(
                 "must be lowercase alphanumeric words joined by '.', '_' or '-', at most 64 bytes",
             ));
@@ -1197,7 +1199,9 @@ impl TryFrom<Vec<u8>> for JobLogChunkData {
 }
 
 crate::types::diesel_macros::binary_to_sql!(
-    JobLogChunkData as crate::schema::sql_types::JobLogChunkData
+    JobLogChunkData as crate::schema::sql_types::JobLogChunkData,
+    bytes_min: 1,
+    bytes_max: JOB_LOG_CHUNK_BYTES_MAX
 );
 
 impl diesel::deserialize::FromSql<crate::schema::sql_types::JobLogChunkData, diesel::pg::Pg>
@@ -1447,7 +1451,10 @@ impl CiTokenDigest {
     }
 }
 
-crate::types::diesel_macros::binary_to_sql!(CiTokenDigest as crate::schema::sql_types::Sha256);
+crate::types::diesel_macros::binary_to_sql!(
+    CiTokenDigest as crate::schema::sql_types::Sha256,
+    bytes: CI_TOKEN_DIGEST_BYTES
+);
 
 #[cfg(test)]
 mod tests {
