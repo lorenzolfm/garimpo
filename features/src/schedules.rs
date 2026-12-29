@@ -1550,18 +1550,19 @@ fn scope_has_shard_flag(scope: &[String]) -> bool {
         .any(|arg| arg == "--shard" || arg.starts_with("--shard="))
 }
 
-fn target_scope_has_shard_flag(
+fn target_supports_sharding(
     target: &database::queries::projects::TargetRow,
     project: Option<&project_config::ProjectConfig>,
 ) -> bool {
     let Some(project) = project else {
-        return false;
+        return true;
     };
-    project
-        .mutation_targets()
-        .iter()
-        .find(|item| item.name() == &*target.name)
-        .is_some_and(|config| scope_has_shard_flag(config.scope()))
+    project.mutation_targets().iter().find(|item| item.name() == &*target.name).is_none_or(
+        |config| {
+            config.tool() == project_config::MutationTool::CargoMutants
+                && !scope_has_shard_flag(config.scope())
+        },
+    )
 }
 
 fn target_overrun_policy(
@@ -1764,7 +1765,7 @@ async fn start_slot_run_in_tx(
             None => (serde_json::json!({}), crate::runs::BatchSpecBudget::DeferredToLease),
         };
         if let Some(shard) = assigned_shard
-            && !target_scope_has_shard_flag(target, parsed_config.as_ref())
+            && target_supports_sharding(target, parsed_config.as_ref())
         {
             base["shard_index"] = serde_json::json!(shard.index().get());
             base["shard_count"] = serde_json::json!(shard.count().get());
