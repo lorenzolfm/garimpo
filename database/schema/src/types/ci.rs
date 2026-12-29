@@ -405,24 +405,6 @@ impl std::fmt::Display for InvalidValue {
 
 impl std::error::Error for InvalidValue {}
 
-pub(crate) const fn is_label(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > LABEL_SIZE_MAX {
-        return false;
-    }
-    let mut word_starts = true;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
-            b'.' | b'_' | b'-' if !word_starts => word_starts = true,
-            _ => return false,
-        }
-        index += 1;
-    }
-    !word_starts
-}
-
 const fn has_double(bytes: &[u8], target: u8) -> bool {
     let mut index = 1;
     while index < bytes.len() {
@@ -579,7 +561,7 @@ pub struct Label(String);
 impl Label {
     pub fn parse(text: impl Into<String>) -> Result<Self, InvalidValue> {
         let text = text.into();
-        if !is_label(&text) {
+        if !crate::types::diesel_macros::is_lowercase_word_identifier(&text, LABEL_SIZE_MAX) {
             return Err(InvalidValue(
                 "must be lowercase alphanumeric words joined by '.', '_' or '-', at most 64 bytes",
             ));
@@ -664,22 +646,6 @@ macro_rules! text_array_sql {
                 }
                 ($parse)(strings)
                     .map_err(|error| format!(concat!("invalid ", $column, ": {}"), error).into())
-            }
-        }
-    };
-}
-
-macro_rules! binary_to_sql {
-    ($name:ident as $sql:ty) => {
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-                    self.0.as_slice(),
-                    &mut out.reborrow(),
-                )
             }
         }
     };
@@ -1230,7 +1196,9 @@ impl TryFrom<Vec<u8>> for JobLogChunkData {
     }
 }
 
-binary_to_sql!(JobLogChunkData as crate::schema::sql_types::JobLogChunkData);
+crate::types::diesel_macros::binary_to_sql!(
+    JobLogChunkData as crate::schema::sql_types::JobLogChunkData
+);
 
 impl diesel::deserialize::FromSql<crate::schema::sql_types::JobLogChunkData, diesel::pg::Pg>
     for JobLogChunkData
@@ -1479,7 +1447,7 @@ impl CiTokenDigest {
     }
 }
 
-binary_to_sql!(CiTokenDigest as crate::schema::sql_types::Sha256);
+crate::types::diesel_macros::binary_to_sql!(CiTokenDigest as crate::schema::sql_types::Sha256);
 
 #[cfg(test)]
 mod tests {

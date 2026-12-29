@@ -235,6 +235,24 @@ pub(crate) const fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+pub(crate) const fn is_lowercase_word_identifier(text: &str, max_bytes: usize) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return false;
+    }
+    let mut word_starts = true;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
+            b'.' | b'_' | b'-' if !word_starts => word_starts = true,
+            _ => return false,
+        }
+        index += 1;
+    }
+    !word_starts
+}
+
 macro_rules! impl_sql_enum {
     (@to_sql $name:ident as $sql:ty, accessor: $accessor:ident) => {
         impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
@@ -506,6 +524,23 @@ macro_rules! impl_int_sql {
     };
 }
 
+macro_rules! binary_to_sql {
+    ($name:ident as $sql:ty) => {
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+                    self.0.as_slice(),
+                    &mut out.reborrow(),
+                )
+            }
+        }
+    };
+}
+
+pub(crate) use binary_to_sql;
 pub(crate) use impl_int_sql;
 pub(crate) use impl_sql_enum;
 pub(crate) use impl_text_deref;
@@ -766,5 +801,51 @@ mod tests {
             refused::<SlotStatusSql, SlotStatus>(b"other"),
             "unknown slot_status value \"other\""
         );
+    }
+
+    #[test]
+    fn lowercase_word_identifier_accepts_words_and_rejects_boundaries() {
+        use crate::types::diesel_macros::is_lowercase_word_identifier;
+
+        for good in ["a", "0", "abc123", "a.b_c-d", "linux-x86_64.v1"] {
+            assert!(is_lowercase_word_identifier(good, 64), "{good:?}");
+        }
+        let max_len = "a".repeat(64);
+        assert!(is_lowercase_word_identifier(&max_len, 64));
+        assert!(!is_lowercase_word_identifier(&"a".repeat(65), 64));
+        assert!(is_lowercase_word_identifier("a", 1));
+        assert!(!is_lowercase_word_identifier("ab", 1));
+        assert!(!is_lowercase_word_identifier("a", 0));
+
+        for bad in [
+            "", ".a", "_a", "-a", "a.", "a_", "a-", "a..b", "a__b", "a--b", "a.-b", "a_-b", "A",
+            "aB", "a b", "a/b", "café", "α",
+        ] {
+            assert!(!is_lowercase_word_identifier(bad, 64), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn binary_wrappers_encode_to_sql() {
+        type Chunk = crate::types::ci::JobLogChunkData;
+        type ChunkSql = crate::schema::sql_types::JobLogChunkData;
+        type CiDigest = crate::types::ci::CiTokenDigest;
+        type McpDigest = crate::types::mcp::McpTokenDigest;
+        type Sha256Sql = crate::schema::sql_types::Sha256;
+        type PublicKey = crate::types::nix_cache::Ed25519PublicKey;
+        type PublicKeySql = crate::schema::sql_types::Ed25519PublicKey;
+
+        let chunk = Chunk::try_new(b"build output\n".to_vec()).unwrap();
+        assert_encodes::<ChunkSql, Chunk>(&chunk);
+
+        let ci_digest = CiDigest::from_token_bytes(b"gci_secret");
+        assert_encodes::<Sha256Sql, CiDigest>(&ci_digest);
+
+        let mcp_digest = McpDigest::from_token_bytes(b"gmcp_secret");
+        assert_encodes::<Sha256Sql, McpDigest>(&mcp_digest);
+
+        let public_key =
+            PublicKey::from_bytes([7_u8; crate::types::nix_cache::ED25519_PUBLIC_KEY_BYTES]);
+        assert_encodes::<PublicKeySql, PublicKey>(&public_key);
     }
 }

@@ -109,24 +109,6 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::NixNarCompression, d
     }
 }
 
-const fn is_cache_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > NIX_CACHE_NAME_SIZE_MAX {
-        return false;
-    }
-    let mut word_starts = true;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
-            b'.' | b'_' | b'-' if !word_starts => word_starts = true,
-            _ => return false,
-        }
-        index += 1;
-    }
-    !word_starts
-}
-
 fn is_public_key_text(text: &str) -> bool {
     let Some((name, key)) = text.split_once(':') else {
         return false;
@@ -148,7 +130,10 @@ crate::types::diesel_macros::text_newtype!(NixCacheName as crate::schema::sql_ty
 impl NixCacheName {
     pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
-        if !is_cache_name(&text) {
+        if !crate::types::diesel_macros::is_lowercase_word_identifier(
+            &text,
+            NIX_CACHE_NAME_SIZE_MAX,
+        ) {
             return Err(nix_cache_core::NixCacheValueError::new(
                 "cache name must be lowercase alphanumeric words joined by '.', '_' or '-', \
                  at most 64 bytes",
@@ -775,19 +760,9 @@ impl TryFrom<&[u8]> for Ed25519PublicKey {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Ed25519PublicKey, diesel::pg::Pg>
-    for Ed25519PublicKey
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::binary_to_sql!(
+    Ed25519PublicKey as crate::schema::sql_types::Ed25519PublicKey
+);
 
 impl diesel::deserialize::FromSql<crate::schema::sql_types::Ed25519PublicKey, diesel::pg::Pg>
     for Ed25519PublicKey
