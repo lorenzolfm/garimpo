@@ -268,6 +268,14 @@ describe("inbox page", () => {
 
   it("shows each group with its counts, its week and a way to see all of it", async () => {
     const { body } = await visit("/inbox");
+    assert.match(
+      body,
+      new RegExp(
+        '<section[^>]*data-group="reliability"[^>]*>\\s*<h2[^>]*>\\s*' +
+          '<button[^>]*aria-expanded="true"[^>]*aria-controls="[^"]+"',
+      ),
+    );
+    assert.doesNotMatch(body, /<summary[^>]*>[\s\S]*?<h2/);
     assert.match(body, /5 new this week/);
     assert.match(body, /3 more than last week/);
     assert.match(body, /Suggestions <b[^>]*>4</);
@@ -706,5 +714,21 @@ describe("inbox helpers", () => {
     assert.equal(lib.INBOX_STATES.length + 1, count(proto.InboxState));
     assert.equal(lib.INBOX_KINDS.length + 1, count(proto.InboxKind));
     assert.equal(lib.INBOX_TRAYS.length + 1, count(proto.InboxTray));
+  });
+
+  it("guards InboxRow Change grade submissions per member key", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const source = await readFile(
+      new URL("../src/lib/components/inbox/InboxRow.svelte", import.meta.url),
+      "utf8",
+    );
+    assert.match(source, /let pendingGrades = \$state<Record<string, boolean>>\(\{\}\);/);
+    assert.match(
+      source,
+      new RegExp(
+        "action=\\{gradeAction\\}[\\s\\S]*?use:enhance=\\{submittingGrade\\(key\\)\\}" +
+          "[\\s\\S]*?disabled=\\{isGrading\\}[\\s\\S]*?Change grade",
+      ),
+    );
   });
 });

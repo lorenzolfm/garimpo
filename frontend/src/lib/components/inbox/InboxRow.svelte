@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { Button, HiddenInput, SelectInput, StateIcon } from "$lib/components/ui";
   import {
@@ -34,6 +34,24 @@
   let { row, now, gradeAction, isPinned = false, open = $bindable(false) }: Props = $props();
 
   const uid = $props.id();
+  let pendingGrades = $state<Record<string, boolean>>({});
+
+  function memberKey(item: InboxMemberView): string {
+    return `${item.kind}:${item.id}`;
+  }
+
+  function submittingGrade(key: string): SubmitFunction {
+    return () => {
+      pendingGrades[key] = true;
+      return async ({ update }) => {
+        try {
+          await update({ reset: false });
+        } finally {
+          delete pendingGrades[key];
+        }
+      };
+    };
+  }
 
   const head = $derived(row.members[0]);
   const start = $derived(row.sharesCause ? null : startHref(head));
@@ -60,6 +78,8 @@
 {/snippet}
 
 {#snippet details(item: InboxMemberView, index: number)}
+  {@const key = memberKey(item)}
+  {@const isGrading = Boolean(pendingGrades[key])}
   <dl class="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[7rem_1fr]">
     <dt class="text-fg-muted">State</dt>
     <dd class="wrap-anywhere">
@@ -110,9 +130,7 @@
   <form
     method="POST"
     action={gradeAction}
-    use:enhance={() =>
-      ({ update }) =>
-        update({ reset: false })}
+    use:enhance={submittingGrade(key)}
     class="flex flex-wrap items-center gap-2"
   >
     <HiddenInput name="kind" value={item.kind} />
@@ -130,7 +148,13 @@
         <option value={grade.id}>{grade.label}: {grade.meaning}</option>
       {/each}
     </SelectInput>
-    <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-8">
+    <Button
+      type="submit"
+      variant="secondary"
+      size="sm"
+      class="min-h-11 sm:min-h-8"
+      disabled={isGrading}
+    >
       Change grade
     </Button>
   </form>
