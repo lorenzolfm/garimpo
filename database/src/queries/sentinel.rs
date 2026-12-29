@@ -581,6 +581,7 @@ pub async fn replace_explanations(
     Ok(())
 }
 
+#[cfg(feature = "testing")]
 pub async fn replace_explanation(
     connection: &mut crate::WriteConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -1450,6 +1451,7 @@ pub async fn sync_github_issues(
     Ok(synced)
 }
 
+#[cfg(feature = "testing")]
 pub async fn sync_github_issue(
     connection: &mut crate::WriteConnection<'_>,
     existing: SentinelFinding,
