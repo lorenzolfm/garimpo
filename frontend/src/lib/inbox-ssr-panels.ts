@@ -1,3 +1,6 @@
+import { assertInvariant } from "$lib/invariant";
+import { isValidComponentValue } from "$lib/lazy-component";
+
 export type DesignCanvasComponent =
   typeof import("$lib/components/loops/DesignCanvas.svelte").default;
 export type DesignSystemComponent =
@@ -11,20 +14,27 @@ export type ItemActivityComponent =
 export type ItemEvidenceComponent =
   typeof import("$lib/components/inbox/ItemEvidence.svelte").default;
 export type RunbookComponent = typeof import("$lib/components/inbox/Runbook.svelte").default;
-export type StepUpModalComponent = typeof import("$lib/components/StepUpModal.svelte").default;
 
-export interface PreloadedInboxDesignPanels {
+export interface PreloadedInboxPanels {
   readonly designCanvas: DesignCanvasComponent | null;
   readonly designSystem: DesignSystemComponent | null;
-}
-
-export interface OptionalInboxPanelMap extends PreloadedInboxDesignPanels {
-  readonly suggestionEvidence: SuggestionEvidenceComponent | null;
   readonly fixPlan: FixPlanComponent | null;
   readonly fixResult: FixResultComponent | null;
+  readonly runbook: RunbookComponent | null;
+}
+
+export interface OptionalInboxPanelMap extends PreloadedInboxPanels {
+  readonly suggestionEvidence: SuggestionEvidenceComponent | null;
   readonly itemActivity: ItemActivityComponent | null;
   readonly itemEvidence: ItemEvidenceComponent | null;
-  readonly runbook: RunbookComponent | null;
+}
+
+function assertValidPanelComponent(value: unknown, label: string): void {
+  assertInvariant(label.trim().length > 0, "SSR inbox panel label must be non-empty");
+  assertInvariant(
+    isValidComponentValue(value),
+    `SSR inbox panel "${label}" must resolve to a valid component`,
+  );
 }
 
 export const ssrOptionalInboxPanels: OptionalInboxPanelMap = import.meta.env.SSR
@@ -47,8 +57,16 @@ export const ssrOptionalInboxPanels: OptionalInboxPanelMap = import.meta.env.SSR
         itemActivity,
         itemEvidence,
         runbook,
-      ]) =>
-        Object.freeze({
+      ]) => {
+        assertValidPanelComponent(designCanvas.default, "design canvas");
+        assertValidPanelComponent(designSystem.default, "design system");
+        assertValidPanelComponent(suggestionEvidence.default, "suggestion evidence");
+        assertValidPanelComponent(fixPlan.default, "fix plan");
+        assertValidPanelComponent(fixResult.default, "fix result");
+        assertValidPanelComponent(itemActivity.default, "activity");
+        assertValidPanelComponent(itemEvidence.default, "evidence");
+        assertValidPanelComponent(runbook.default, "runbook");
+        return Object.freeze({
           designCanvas: designCanvas.default,
           designSystem: designSystem.default,
           suggestionEvidence: suggestionEvidence.default,
@@ -57,7 +75,8 @@ export const ssrOptionalInboxPanels: OptionalInboxPanelMap = import.meta.env.SSR
           itemActivity: itemActivity.default,
           itemEvidence: itemEvidence.default,
           runbook: runbook.default,
-        }),
+        });
+      },
     )
   : Object.freeze({
       designCanvas: null,

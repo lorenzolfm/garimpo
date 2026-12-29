@@ -23,7 +23,7 @@ export interface LazyComponentController<T> {
   readonly dispose: () => void;
 }
 
-function isValidComponentValue<T>(value: unknown): value is T {
+export function isValidComponentValue<T>(value: unknown): value is T {
   return (
     value !== null &&
     value !== undefined &&

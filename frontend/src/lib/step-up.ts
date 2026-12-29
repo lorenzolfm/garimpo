@@ -23,8 +23,10 @@ export type StepUpSummaryItem = { label: string; mono?: boolean } & (
   { value: string; timestamp?: never } | { value?: string; timestamp: string }
 );
 
+export type StepUpModalComponent = typeof import("$lib/components/StepUpModal.svelte").default;
+
 export class StepUpActionError extends Error {
-  requiredPermission?: string;
+  readonly requiredPermission?: string;
 
   constructor(message: string, requiredPermission?: string) {
     super(message);

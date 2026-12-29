@@ -33,10 +33,14 @@
     body: string;
   }
 
+  export interface SolutionRunbook {
+    readonly source: SourceView;
+    readonly render: Snippet<[string]>;
+  }
+
   interface Props {
     solution: SolutionView;
-    runbook: SourceView | null;
-    renderRunbook?: Snippet<[string]>;
+    runbook: SolutionRunbook | null;
     index: number;
     count: number;
     isRecommended: boolean;
@@ -57,7 +61,6 @@
   let {
     solution,
     runbook,
-    renderRunbook,
     index,
     count,
     isRecommended,
@@ -145,9 +148,14 @@
     {/if}
   </div>
 
-  {#if runbook && renderRunbook}
-    <section id={`source-${runbook.id}`} tabindex="-1" aria-label="Steps" class="scroll-mt-20">
-      {@render renderRunbook(runbook.text)}
+  {#if runbook}
+    <section
+      id={`source-${runbook.source.id}`}
+      tabindex="-1"
+      aria-label="Steps"
+      class="scroll-mt-20"
+    >
+      {@render runbook.render(runbook.source.text)}
     </section>
   {/if}
   {#if tags.length > 0}

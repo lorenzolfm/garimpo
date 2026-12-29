@@ -1,6 +1,7 @@
 <script lang="ts">
   import { deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
+  import LazyDialogFallback from "$lib/components/LazyDialogFallback.svelte";
   import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
   import { AlertBanner, Button, SurfaceCard, TabList } from "$lib/components/ui";
   import { versionToStart, type DesignVersionView } from "$lib/design-canvas";
@@ -19,17 +20,18 @@
     type ItemView,
     type SolutionView,
   } from "$lib/inbox-item";
-  import {
-    ssrOptionalInboxPanels,
-    type PreloadedInboxDesignPanels,
-    type StepUpModalComponent,
-  } from "$lib/inbox-ssr-panels";
+  import { ssrOptionalInboxPanels, type PreloadedInboxPanels } from "$lib/inbox-ssr-panels";
   import { assertInvariant } from "$lib/invariant";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
   import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
   import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
   import { readFilingOutcome } from "$lib/sentinel";
-  import { StepUpActionError, type PasskeyEnrollment, type StepUpPayload } from "$lib/step-up";
+  import {
+    StepUpActionError,
+    type PasskeyEnrollment,
+    type StepUpModalComponent,
+    type StepUpPayload,
+  } from "$lib/step-up";
   import { startVisibilityPoll } from "$lib/visibility-poll";
   import { onDestroy, tick, untrack } from "svelte";
   import ItemHeader from "./ItemHeader.svelte";
@@ -42,7 +44,7 @@
     now: number;
     passkeyEnrollment: PasskeyEnrollment | null;
     totpEnabled: boolean;
-    preloadedDesignPanels?: PreloadedInboxDesignPanels;
+    preloadedPanels?: PreloadedInboxPanels;
     problem?: string;
     message?: string;
   }
@@ -54,7 +56,7 @@
     now,
     passkeyEnrollment,
     totpEnabled,
-    preloadedDesignPanels,
+    preloadedPanels,
     problem,
     message,
   }: Props = $props();
@@ -85,6 +87,7 @@
     null,
   );
   let pendingSourceFocusId = $state<string | null>(null);
+  let sourceFocusGeneration = 0;
   let stepUpTriggerEl: HTMLElement | null = null;
   let isPollingPaused = $state(false);
   let pickedOption = $state(untrack(() => item.chosen ?? item.recommended));
@@ -101,9 +104,6 @@
     load: () => Promise<{ readonly default: T }>,
     initial: T | null = null,
   ) {
-    let state = $state.raw<LazyComponentState<T>>(
-      initial !== null ? { kind: "loaded", component: initial } : { kind: "idle" },
-    );
     const controller = createLazyComponentController<T>({
       label,
       load,
@@ -112,6 +112,7 @@
         state = next;
       },
     });
+    let state = $state.raw<LazyComponentState<T>>(controller.getState());
 
     return {
       get state() {
@@ -125,22 +126,17 @@
     };
   }
 
-  const initialDesignCanvas = untrack(
-    () => preloadedDesignPanels?.designCanvas ?? ssrOptionalInboxPanels.designCanvas,
-  );
-  const initialDesignSystem = untrack(
-    () => preloadedDesignPanels?.designSystem ?? ssrOptionalInboxPanels.designSystem,
-  );
+  const initialOptionalPanels = untrack(() => preloadedPanels ?? ssrOptionalInboxPanels);
 
   const designCanvasLoader = createReactiveLazyComponent(
     "design canvas",
     () => import("$lib/components/loops/DesignCanvas.svelte"),
-    initialDesignCanvas,
+    initialOptionalPanels.designCanvas,
   );
   const designSystemLoader = createReactiveLazyComponent(
     "design system",
     () => import("$lib/components/loops/DesignSystem.svelte"),
-    initialDesignSystem,
+    initialOptionalPanels.designSystem,
   );
   const suggestionEvidenceLoader = createReactiveLazyComponent(
     "suggestion evidence",
@@ -150,12 +146,12 @@
   const fixPlanLoader = createReactiveLazyComponent(
     "fix plan",
     () => import("./FixPlan.svelte"),
-    ssrOptionalInboxPanels.fixPlan,
+    initialOptionalPanels.fixPlan,
   );
   const fixResultLoader = createReactiveLazyComponent(
     "fix result",
     () => import("./FixResult.svelte"),
-    ssrOptionalInboxPanels.fixResult,
+    initialOptionalPanels.fixResult,
   );
   const itemActivityLoader = createReactiveLazyComponent(
     "activity",
@@ -170,7 +166,7 @@
   const runbookLoader = createReactiveLazyComponent(
     "runbook",
     () => import("./Runbook.svelte"),
-    ssrOptionalInboxPanels.runbook,
+    initialOptionalPanels.runbook,
   );
   const stepUpModalLoader = createReactiveLazyComponent<StepUpModalComponent>(
     "verification dialog",
@@ -195,10 +191,6 @@
     }
   });
 
-  function focusDialogOnMount(node: HTMLElement) {
-    node.focus();
-  }
-
   function captureStepUpTrigger() {
     if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
       stepUpTriggerEl = document.activeElement;
@@ -214,27 +206,22 @@
     stepUpModalLoader.resetFailed();
     if (trigger !== null) {
       void tick().then(() => {
-        if (trigger.isConnected && document.activeElement !== trigger) {
+        if (toConfirm === null && trigger.isConnected && document.activeElement !== trigger) {
           trigger.focus();
         }
       });
     }
   }
 
-  function handleLazyStepUpKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeStepUpConfirm();
+  $effect.pre(() => {
+    if (!preloadedPanels) {
+      return;
     }
-  }
-
-  $effect(() => {
-    if (preloadedDesignPanels?.designCanvas) {
-      designCanvasLoader.seed(preloadedDesignPanels.designCanvas);
-    }
-    if (preloadedDesignPanels?.designSystem) {
-      designSystemLoader.seed(preloadedDesignPanels.designSystem);
-    }
+    designCanvasLoader.seed(preloadedPanels.designCanvas);
+    designSystemLoader.seed(preloadedPanels.designSystem);
+    fixPlanLoader.seed(preloadedPanels.fixPlan);
+    fixResultLoader.seed(preloadedPanels.fixResult);
+    runbookLoader.seed(preloadedPanels.runbook);
   });
 
   $effect(() => {
@@ -277,8 +264,11 @@
   });
 
   $effect(() => {
+    const modalState = stepUpModalLoader.state;
     if (passkeyEnrollment !== null && toConfirm !== null) {
       stepUpModalLoader.ensure();
+    } else if (modalState.kind === "failed") {
+      stepUpModalLoader.resetFailed();
     }
   });
 
@@ -294,9 +284,10 @@
     if (itemEvidenceLoader.state.kind !== "loaded") {
       return;
     }
+    const generation = sourceFocusGeneration;
     pendingSourceFocusId = null;
     void tick().then(() => {
-      if (tab === "evidence") {
+      if (tab === "evidence" && sourceFocusGeneration === generation) {
         document.getElementById(`source-${targetId}`)?.focus();
       }
     });
@@ -424,31 +415,34 @@
   }
 
   async function openSolution(index: number) {
+    sourceFocusGeneration += 1;
+    pendingSourceFocusId = null;
     tab = "solutions";
+    const generation = sourceFocusGeneration;
     await tick();
+    if (tab !== "solutions" || sourceFocusGeneration !== generation) {
+      return;
+    }
     const card = document.getElementById(`solution-${index + 1}`);
     card?.focus({ preventScroll: true });
     card?.scrollIntoView();
   }
 
   async function openSource(id: string) {
+    sourceFocusGeneration += 1;
     if (id === RUNBOOK_SOURCE) {
       pendingSourceFocusId = null;
       tab = "solutions";
+      const generation = sourceFocusGeneration;
       await tick();
-      document.getElementById(`source-${id}`)?.focus();
+      if (tab === "solutions" && sourceFocusGeneration === generation) {
+        document.getElementById(`source-${id}`)?.focus();
+      }
       return;
     }
     tab = "evidence";
     pendingSourceFocusId = id;
     itemEvidenceLoader.ensure();
-    if (itemEvidenceLoader.state.kind === "loaded") {
-      await tick();
-      if (tab === "evidence" && pendingSourceFocusId === id) {
-        pendingSourceFocusId = null;
-        document.getElementById(`source-${id}`)?.focus();
-      }
-    }
   }
 
   async function handleKeydown(event: KeyboardEvent) {
@@ -658,8 +652,9 @@
       {#each item.solutions as solution, index (solution.option)}
         <SolutionCard
           {solution}
-          runbook={solution.isRunbook ? runbook : null}
-          {renderRunbook}
+          runbook={solution.isRunbook && runbook !== null
+            ? { source: runbook, render: renderRunbook }
+            : null}
           {index}
           count={item.solutions.length}
           isRecommended={item.noRecommendation === null}
@@ -773,59 +768,11 @@
       onClose={closeStepUpConfirm}
     />
   {:else if toConfirm !== null}
-    <div
-      class="fixed inset-0 z-50 flex items-center justify-center bg-canvas/75 p-4 backdrop-blur-xs"
-      role="presentation"
-      onkeydown={handleLazyStepUpKeydown}
-      onclick={(event) => {
-        if (event.target === event.currentTarget) {
-          closeStepUpConfirm();
-        }
-      }}
-    >
-      <div
-        use:focusDialogOnMount
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={`${uid}-lazy-step-up-title`}
-        tabindex="-1"
-        class="surface-card w-full max-w-md rounded-card border border-border-default p-5
-               shadow-2xl"
-      >
-        <div class="flex items-start justify-between gap-3">
-          <h2 id={`${uid}-lazy-step-up-title`} class="text-base font-semibold text-fg-primary">
-            {stepUpModalLoader.state.kind === "failed"
-              ? "Could not load verification dialog"
-              : "Loading verification dialog…"}
-          </h2>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            aria-label="Close verification dialog"
-            onclick={closeStepUpConfirm}
-          >
-            <span aria-hidden="true" class="text-base leading-none">×</span>
-          </Button>
-        </div>
-        {#if stepUpModalLoader.state.kind === "failed"}
-          <div class="mt-3">
-            <AlertBanner tone="error">
-              <p>The verification dialog failed to load. Check your connection and try again.</p>
-            </AlertBanner>
-          </div>
-          <div class="mt-4 flex items-center justify-end gap-2">
-            <Button type="button" size="sm" variant="secondary" onclick={closeStepUpConfirm}>
-              Close
-            </Button>
-            <Button type="button" size="sm" variant="primary" onclick={stepUpModalLoader.retry}>
-              Retry
-            </Button>
-          </div>
-        {:else}
-          <p role="status" class="mt-3 text-xs text-fg-secondary">Loading verification dialog…</p>
-        {/if}
-      </div>
-    </div>
+    <LazyDialogFallback
+      label="verification dialog"
+      mode={stepUpModalLoader.state.kind === "failed" ? "failed" : "loading"}
+      onClose={closeStepUpConfirm}
+      onRetry={stepUpModalLoader.retry}
+    />
   {/if}
 {/if}
