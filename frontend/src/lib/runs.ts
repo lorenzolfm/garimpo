@@ -1100,6 +1100,68 @@ export function isValidShaFilter(value: string): boolean {
   return COMMIT_PREFIX_PATTERN.test(value);
 }
 
+function resolveValidTextFilterDraft(
+  rawDraft: string,
+  currentValue: string | null | undefined,
+  normalize: (raw: string | null | undefined) => string | null,
+  isValid: (value: string) => boolean,
+): string | null {
+  assertInvariant(typeof rawDraft === "string", "text filter draft must be a string");
+  assertInvariant(
+    currentValue === null || currentValue === undefined || typeof currentValue === "string",
+    "current text filter must be a string, null, or undefined",
+  );
+  const normalized = normalize(rawDraft);
+  if (normalized === null) {
+    return null;
+  }
+  if (isValid(normalized)) {
+    return normalized;
+  }
+  return currentValue ?? null;
+}
+
+export function mergeValidTextFilterDrafts(
+  current: RunsFilters,
+  drafts: RunsTextDrafts,
+): RunsFilters {
+  assertInvariant(
+    current !== null && typeof current === "object",
+    "current filters must be an object",
+  );
+  assertInvariant(drafts !== null && typeof drafts === "object", "text drafts must be an object");
+  return {
+    ...current,
+    branch: resolveValidTextFilterDraft(
+      drafts.branch,
+      current.branch,
+      normalizeBranchFilter,
+      isValidBranchFilter,
+    ),
+    actor: resolveValidTextFilterDraft(
+      drafts.actor,
+      current.actor,
+      normalizeActorFilter,
+      isValidActorFilter,
+    ),
+    sha: resolveValidTextFilterDraft(drafts.sha, current.sha, normalizeShaFilter, isValidShaFilter),
+  };
+}
+
+export function buildRunsFilterLinkUrl(
+  current: RunsFilters,
+  drafts: RunsTextDrafts,
+  overrides: Partial<RunsFilters>,
+): string {
+  assertInvariant(
+    overrides !== null && typeof overrides === "object",
+    "filter overrides must be an object",
+  );
+  const url = buildRunsUrl({ ...mergeValidTextFilterDrafts(current, drafts), ...overrides });
+  assertInvariant(url === "/runs" || url.startsWith("/runs?"), `unexpected runs url: ${url}`);
+  return url;
+}
+
 export function buildRunsUrl(filters: Partial<RunsFilters>, show?: number): string {
   const params = new URLSearchParams();
   if (filters.projectId !== undefined && filters.projectId !== null) {
