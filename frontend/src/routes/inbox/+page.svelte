@@ -362,14 +362,18 @@
       {/if}
       {#if data.groups.length > 0}
         {#each data.groups as group (group.key)}
-          <InboxCard
-            {group}
-            {now}
-            {gradeAction}
-            showAllHref={query.group === null ? inboxHref(query, { group: group.key }) : null}
-            isOpen={query.group !== null || !collapsed.includes(group.key)}
-            ontoggle={(isOpen) => query.group === null && remember(group.key, isOpen)}
-          />
+          {#if query.group === null}
+            <InboxCard
+              {group}
+              {now}
+              {gradeAction}
+              showAllHref={inboxHref(query, { group: group.key })}
+              isOpen={!collapsed.includes(group.key)}
+              ontoggle={(isOpen) => remember(group.key, isOpen)}
+            />
+          {:else}
+            <InboxCard {group} {now} {gradeAction} showAllHref={null} />
+          {/if}
         {/each}
         {#if openGroup && openGroup.rowsTotal > 0}
           {@const first = query.skip + 1}

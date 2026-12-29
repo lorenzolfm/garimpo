@@ -27,14 +27,20 @@
     formatDayHeader,
     formatShardLabel,
     formatSlotTimeRange,
+    type BatchLaneCheckResult,
   } from "$lib/schedule";
-  import { segmentAriaLabel, type OverflowGroup } from "$lib/week-calendar";
+  import {
+    isSegmentExceedingBatchLane,
+    segmentAriaLabel,
+    type OverflowGroup,
+  } from "$lib/week-calendar";
 
   interface Props {
     group: OverflowGroup;
     dateKey: string;
     browserTimeZone: string;
     selectedSlotId: string | null;
+    batchLaneChecks?: ReadonlyMap<string, BatchLaneCheckResult>;
     slotHref: (slotPublicId: string) => string;
     onSelectSlot?: (trigger: HTMLElement) => void;
     topPx: number;
@@ -47,6 +53,7 @@
     dateKey,
     browserTimeZone,
     selectedSlotId,
+    batchLaneChecks,
     slotHref,
     onSelectSlot,
     topPx,
@@ -166,6 +173,7 @@
         {#each group.segments as segment (segment.slot.publicId)}
           {@const slot = segment.slot}
           {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+          {@const exceedsLane = isSegmentExceedingBatchLane(segment, batchLaneChecks)}
           {@const shardLabel = formatShardLabel(slot.shardIndex, slot.shardCount)}
           {@const selected = selectedSlotId === slot.publicId}
           <li>
@@ -173,11 +181,15 @@
               href={slotHref(slot.publicId)}
               data-sveltekit-reset="false"
               aria-current={selected ? "true" : undefined}
-              aria-label={segmentAriaLabel(segment, browserTimeZone)}
+              aria-label={segmentAriaLabel(segment, browserTimeZone, {
+                exceedsBatchLane: exceedsLane,
+              })}
               onclick={selectSlot}
               class={[
-                "block rounded-md border border-border-control bg-surface p-2",
-                "transition-colors hover:border-fg-secondary",
+                "block rounded-md border p-2 transition-colors",
+                exceedsLane
+                  ? "border-status-error-dot bg-status-error-bg hover:border-status-error-text"
+                  : "border-border-control bg-surface hover:border-fg-secondary",
                 selected && "ring-2 ring-fg-primary",
               ]}
             >
@@ -185,7 +197,12 @@
                 <span class="truncate text-xs font-semibold text-fg-primary">
                   {slot.projectSlug}
                 </span>
-                <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                <div class="flex flex-wrap items-center gap-1">
+                  {#if exceedsLane}
+                    <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                  {/if}
+                  <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                </div>
               </div>
               <div
                 class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11px]

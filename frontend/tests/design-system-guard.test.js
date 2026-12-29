@@ -54,7 +54,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
  * @type {Readonly<Record<string, number>>}
  */
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
-  "routes/+error.svelte": 1,
   "routes/admin/+page.svelte": 2,
   "routes/admin/passkeys/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
@@ -68,7 +67,6 @@ const ACCENT_ALLOWED_FILES = new Set([
   "error.html",
   "lib/components/BrandMark.svelte",
   "lib/components/ui/Button.svelte",
-  "routes/+error.svelte",
 ]);
 
 /**

@@ -1003,6 +1003,135 @@ describe("loops of a project", () => {
       assert.equal(loopUi.tokenBudgetHelper(invalid), "100K–100M tokens/week");
     }
   });
+
+  it("renders repo file context, warnings, and inline edits", async () => {
+    const repoContextId = "01900000-0000-7000-8000-000000000081";
+    const oversizedContextId = "01900000-0000-7000-8000-000000000082";
+    const designSystemId = "01900000-0000-7000-8000-000000000083";
+    contextItems = [
+      proto.ContextItem.create({
+        publicId: repoContextId,
+        kind: proto.ContextKind.REPO_FILE,
+        title: "Performance skill",
+        filePath: ".claude/skills/perf.md",
+        asInstruction: true,
+        body: "Always check p95 before suggesting changes.",
+      }),
+      proto.ContextItem.create({
+        publicId: oversizedContextId,
+        kind: proto.ContextKind.REPO_FILE,
+        title: "Large spec",
+        filePath: "docs/large-spec.md",
+        asInstruction: false,
+      }),
+      proto.ContextItem.create({
+        publicId: designSystemId,
+        kind: proto.ContextKind.DESIGN_SYSTEM,
+        title: "Generated tokens",
+        body: "Palette and type scale.",
+      }),
+    ];
+    loops[0].lastRun = proto.LoopRun.create({
+      publicId: "01900000-0000-7000-8000-000000000091",
+      trigger: analyses.AnalysisTrigger.MANUAL,
+      state: analyses.AnalysisState.COMPLETED,
+      attempts: 1,
+      requestedAt: at,
+      finishedAt: at,
+      contextFiles: [
+        {
+          title: "Performance skill",
+          filePath: ".claude/skills/perf.md",
+          commitSha: "8eb6fc80123456789abcdef0123456789abcdef0",
+          byteLen: 2048,
+          status: proto.ContextFileStatus.LOADED,
+        },
+        {
+          title: "Large spec",
+          filePath: "docs/large-spec.md",
+          commitSha: "8eb6fc80123456789abcdef0123456789abcdef0",
+          byteLen: 49357,
+          status: proto.ContextFileStatus.OVERSIZED,
+        },
+      ],
+    });
+
+    const rendered = (await page("/projects/elo/loops")).body;
+    const text = rendered.replaceAll(/<!--[^>]*-->/g, "").replaceAll(/\s+/g, " ");
+    assert.match(text, /Repository files are read from the default branch with secrets masked/);
+    assert.match(text, /Last run skipped 1 context file/);
+    assert.match(text, /docs\/large-spec\.md exceeded 32 KiB \(48\.2 KiB\)/);
+    assert.match(text, /\.claude\/skills\/perf\.md/);
+    assert.match(text, /8eb6fc8/);
+    assert.match(text, />Instruction</);
+    assert.match(text, />Oversized</);
+    assert.match(rendered, new RegExp(`id="edit-context-trigger-${repoContextId}"`));
+    assert.doesNotMatch(rendered, new RegExp(`id="edit-context-trigger-${designSystemId}"`));
+
+    calls = [];
+    const added = await submit("/projects/elo/loops?/add", [
+      ["kind", "repo_file"],
+      ["title", "Architecture"],
+      ["file_path", "docs/architecture.md"],
+      ["as_instruction", "true"],
+      ["body", "System overview"],
+    ]);
+    assert.equal(added.status, 200);
+    const addReq = requestOf("AddContextItem");
+    assert.equal(addReq.kind, proto.ContextKind.REPO_FILE);
+    assert.equal(addReq.title, "Architecture");
+    assert.equal(addReq.filePath, "docs/architecture.md");
+    assert.equal(addReq.asInstruction, true);
+    assert.equal(addReq.body, "System overview");
+
+    calls = [];
+    for (const badPath of ["../secret.md", "/etc/passwd", "docs//arch.md", "docs/./arch.md"]) {
+      const rejected = await submit("/projects/elo/loops?/add", [
+        ["kind", "repo_file"],
+        ["title", "Bad"],
+        ["file_path", badPath],
+      ]);
+      assert.equal(rejected.status, 400, badPath);
+    }
+    assert.equal(requestOf("AddContextItem"), undefined);
+
+    calls = [];
+    const edited = await submit("/projects/elo/loops?/edit", [
+      ["id", repoContextId],
+      ["kind", "repo_file"],
+      ["title", "Updated perf skill"],
+      ["file_path", ".claude/skills/perf-v2.md"],
+      ["body", "Refreshed notes"],
+    ]);
+    assert.equal(edited.status, 200);
+    const editReq = requestOf("UpdateContextItem");
+    assert.equal(editReq.itemPublicId, repoContextId);
+    assert.equal(editReq.kind, proto.ContextKind.REPO_FILE);
+    assert.equal(editReq.title, "Updated perf skill");
+    assert.equal(editReq.filePath, ".claude/skills/perf-v2.md");
+    assert.equal(editReq.asInstruction, false);
+    assert.equal(editReq.body, "Refreshed notes");
+
+    const picked = lib.latestRunContextFiles([
+      {
+        lastRun: {
+          requestedAt: "not-a-date",
+          contextFiles: [
+            { title: "Bad", filePath: "bad.md", commitSha: null, byteLen: null, status: "missing" },
+          ],
+        },
+      },
+      {
+        lastRun: {
+          requestedAt: "2026-12-29T12:00:00Z",
+          contextFiles: [
+            { title: "Good", filePath: "ok.md", commitSha: null, byteLen: null, status: "loaded" },
+          ],
+        },
+      },
+    ]);
+    assert.equal(picked[0]?.filePath, "ok.md");
+  });
 });
 
 /**

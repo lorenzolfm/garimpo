@@ -256,7 +256,6 @@
           size="sm"
           class="min-h-11 sm:min-h-9"
           aria-label={`${isEditing ? "Close the editor" : "Edit the prompt"} of solution ${letter}`}
-          aria-pressed={isEditing}
           onclick={() => (isEditing = !isEditing)}
         >
           {isEditing ? "Done" : "Edit"}

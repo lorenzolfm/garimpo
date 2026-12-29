@@ -6,6 +6,7 @@
   import {
     AlertBanner,
     Button,
+    CheckboxInput,
     HiddenInput,
     SectionHeading,
     SelectInput,
@@ -18,27 +19,76 @@
   import {
     ALL_TEMPLATES,
     CONTEXT_BODY_MAX_LENGTH,
+    CONTEXT_FILE_PATH_MAX_LENGTH,
     CONTEXT_KINDS,
     LOOP_CADENCES,
     LOOP_NAME_MAX_LENGTH,
     OWN_LOOP,
     WRITABLE_CONTEXT_KINDS,
+    contextFileStatusBadge,
+    contextFileWarning,
     labelOf,
+    latestRunContextFiles,
+    shortSha,
     templatesByArea,
     usageText,
+    type ContextItemView,
     type WritableContextKindName,
   } from "$lib/loops";
   import type { PageProps } from "./$types";
 
+  interface EditDraft {
+    id: string;
+    kind: WritableContextKindName;
+    title: string;
+    url: string;
+    body: string;
+    filePath: string;
+    asInstruction: boolean;
+    isSending: boolean;
+  }
+
   let { data, form, params }: PageProps = $props();
   let kind = $state<WritableContextKindName>("link");
+  let addAsInstruction = $state(false);
   let adding = $state(false);
+  let editing = $state<EditDraft | null>(null);
   let removal = $state<{ id: string; isSending: boolean } | null>(null);
   let keepContextButton = $state<HTMLButtonElement | undefined>(undefined);
   const areas = $derived(templatesByArea(data.templates));
   const templateGalleryOpen = $derived(data.loops.length === 0 || data.isChoosing);
+  const latestFiles = $derived(latestRunContextFiles(data.loops));
+  const latestFileByPath = $derived(new Map(latestFiles.map((file) => [file.filePath, file])));
+  const skippedFiles = $derived(latestFiles.filter((file) => file.status !== "loaded"));
 
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
+
+  async function closeEdit(itemId: string) {
+    editing = null;
+    await tick();
+    document.getElementById(`edit-context-trigger-${itemId}`)?.focus();
+  }
+
+  async function toggleEdit(item: ContextItemView) {
+    if (item.kind === "design_system") {
+      return;
+    }
+    if (editing?.id === item.publicId) {
+      await closeEdit(item.publicId);
+      return;
+    }
+    removal = null;
+    editing = {
+      id: item.publicId,
+      kind: item.kind,
+      title: item.title,
+      url: item.url ?? "",
+      body: item.body ?? "",
+      filePath: item.filePath ?? "",
+      asInstruction: item.asInstruction,
+      isSending: false,
+    };
+  }
 
   async function closeRemoval(itemId: string) {
     removal = null;
@@ -51,6 +101,7 @@
       await closeRemoval(itemId);
       return;
     }
+    editing = null;
     removal = { id: itemId, isSending: false };
     await tick();
     keepContextButton?.focus();
@@ -186,15 +237,29 @@
   <section aria-labelledby="context" class="space-y-4">
     <SectionHeading id="context" title="Context" />
     <p class="text-sm text-fg-secondary">
-      Every loop of this project reads this before it runs. It sees the address of a link and your
-      description, but it can't open the page. Don't put secrets here.
+      Every loop of this project reads this before it runs. Repository files are read from the
+      default branch with secrets masked.
     </p>
+    {#if skippedFiles.length > 0}
+      <AlertBanner tone="warning">
+        Last run skipped {skippedFiles.length} context
+        {skippedFiles.length === 1 ? "file" : "files"}:
+        {skippedFiles.map(contextFileWarning).join("; ")}. The run completed normally.
+      </AlertBanner>
+    {/if}
     {#if data.context.length > 0}
       <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle">
         {#each data.context as item (item.publicId)}
+          {@const isEditing = editing?.id === item.publicId}
+          {@const isSaving = isEditing && (editing?.isSending ?? false)}
           {@const isConfirming = removal?.id === item.publicId}
           {@const isSending = removal?.isSending ?? false}
+          {@const editPanelId = `edit-context-form-${item.publicId}`}
           {@const confirmPanelId = `remove-context-confirm-${item.publicId}`}
+          {@const latestFile =
+            item.kind === "repo_file" && item.filePath
+              ? (latestFileByPath.get(item.filePath) ?? null)
+              : null}
           <li class="space-y-3 px-5 py-4">
             <div class="flex items-start justify-between gap-4">
               <div class="min-w-0 space-y-1">
@@ -205,12 +270,38 @@
                     size="sm"
                     live={false}
                   />
+                  {#if item.kind === "repo_file" && item.asInstruction}
+                    <StatusBadge tone="info" label="Instruction" size="sm" live={false} />
+                  {/if}
+                  {#if latestFile && latestFile.status !== "loaded"}
+                    {@const fileBadge = contextFileStatusBadge(latestFile.status)}
+                    <StatusBadge
+                      tone={fileBadge.tone}
+                      label={fileBadge.label}
+                      size="sm"
+                      live={false}
+                    />
+                  {/if}
                   {#if item.url}
                     <a class={[link, "wrap-anywhere"]} href={item.url} rel="noreferrer"
                       >{item.title}</a
                     >
                   {:else}
                     <span class="font-medium wrap-anywhere">{item.title}</span>
+                  {/if}
+                  {#if item.kind === "repo_file" && item.filePath}
+                    <code class="text-xs font-mono text-fg-secondary wrap-anywhere"
+                      >{item.filePath}</code
+                    >
+                  {/if}
+                  {#if latestFile?.status === "loaded" && latestFile.commitSha}
+                    <code
+                      class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5
+                             text-xs font-mono text-fg-secondary"
+                      title={`Loaded at commit ${latestFile.commitSha}`}
+                    >
+                      {shortSha(latestFile.commitSha)}
+                    </code>
                   {/if}
                 </p>
                 {#if item.body}
@@ -219,21 +310,141 @@
                   </p>
                 {/if}
               </div>
-              <Button
-                id={`remove-context-trigger-${item.publicId}`}
-                type="button"
-                variant={isConfirming ? "secondary" : "danger"}
-                size="sm"
-                class="min-h-11 shrink-0"
-                aria-expanded={isConfirming}
-                aria-controls={confirmPanelId}
-                aria-label={isConfirming ? `Cancel removing ${item.title}` : `Remove ${item.title}`}
-                disabled={isSending}
-                onclick={() => void toggleRemoval(item.publicId)}
-              >
-                {isConfirming ? "Cancel" : "Remove"}
-              </Button>
+              <div class="flex shrink-0 items-center gap-2">
+                {#if item.kind !== "design_system"}
+                  <Button
+                    id={`edit-context-trigger-${item.publicId}`}
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    class="min-h-11 shrink-0"
+                    aria-expanded={isEditing}
+                    aria-controls={editPanelId}
+                    aria-label={isEditing ? `Cancel editing ${item.title}` : `Edit ${item.title}`}
+                    disabled={isSaving || isSending}
+                    onclick={() => void toggleEdit(item)}
+                  >
+                    {isEditing ? "Cancel" : "Edit"}
+                  </Button>
+                {/if}
+                <Button
+                  id={`remove-context-trigger-${item.publicId}`}
+                  type="button"
+                  variant={isConfirming ? "secondary" : "danger"}
+                  size="sm"
+                  class="min-h-11 shrink-0"
+                  aria-expanded={isConfirming}
+                  aria-controls={confirmPanelId}
+                  aria-label={isConfirming
+                    ? `Cancel removing ${item.title}`
+                    : `Remove ${item.title}`}
+                  disabled={isSending || isSaving}
+                  onclick={() => void toggleRemoval(item.publicId)}
+                >
+                  {isConfirming ? "Cancel" : "Remove"}
+                </Button>
+              </div>
             </div>
+            {#if isEditing && editing}
+              <div
+                id={editPanelId}
+                class="rounded-control border border-border-default bg-surface-subtle/50 p-4"
+              >
+                <form
+                  method="POST"
+                  action="?/edit"
+                  class="space-y-4"
+                  use:enhance={() => {
+                    if (editing?.id === item.publicId) {
+                      editing = { ...editing, isSending: true };
+                    }
+                    return async ({ result, update }) => {
+                      let succeeded = false;
+                      try {
+                        await update();
+                        succeeded = result.type === "success";
+                      } finally {
+                        if (succeeded) {
+                          await closeEdit(item.publicId);
+                        } else if (editing?.id === item.publicId) {
+                          editing = { ...editing, isSending: false };
+                        }
+                      }
+                    };
+                  }}
+                >
+                  <HiddenInput name="id" value={item.publicId} />
+                  <div class="grid gap-4 sm:grid-cols-[12rem_1fr]">
+                    <SelectInput name="kind" label="Kind" bind:value={editing.kind}>
+                      {#each WRITABLE_CONTEXT_KINDS as choice (choice.id)}
+                        <option value={choice.id}>{choice.label}</option>
+                      {/each}
+                    </SelectInput>
+                    <TextInput
+                      name="title"
+                      label="Title"
+                      required
+                      maxlength={LOOP_NAME_MAX_LENGTH}
+                      bind:value={editing.title}
+                    />
+                  </div>
+                  {#if editing.kind === "link"}
+                    <TextInput
+                      type="url"
+                      name="url"
+                      label="Address"
+                      required
+                      pattern="https://.*"
+                      placeholder="https://"
+                      bind:value={editing.url}
+                    />
+                  {:else if editing.kind === "repo_file"}
+                    <TextInput
+                      name="file_path"
+                      label="File path"
+                      required
+                      maxlength={CONTEXT_FILE_PATH_MAX_LENGTH}
+                      placeholder="docs/architecture.md"
+                      class="font-mono"
+                      bind:value={editing.filePath}
+                    />
+                    <CheckboxInput
+                      name="as_instruction"
+                      value="true"
+                      label="Treat as instruction (default: read as data)"
+                      description="Use for skills, playbooks, or rules the agent should follow."
+                      bind:checked={editing.asInstruction}
+                    />
+                  {/if}
+                  <TextareaInput
+                    name="body"
+                    label={editing.kind === "link"
+                      ? "What it is (optional)"
+                      : editing.kind === "repo_file"
+                        ? "Description (optional)"
+                        : "Text"}
+                    required={editing.kind !== "link" && editing.kind !== "repo_file"}
+                    rows={4}
+                    maxlength={CONTEXT_BODY_MAX_LENGTH}
+                    bind:value={editing.body}
+                  />
+                  <div class="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={isSaving}
+                      onclick={() => void closeEdit(item.publicId)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button type="submit" size="sm" disabled={isSaving}>
+                      {isSaving ? "Saving…" : "Save"}
+                    </Button>
+                  </div>
+                </form>
+              </div>
+            {/if}
             {#if isConfirming}
               <div
                 id={confirmPanelId}
@@ -289,9 +500,12 @@
         class="mt-5 space-y-4"
         use:enhance={() => {
           adding = true;
-          return async ({ update }) => {
+          return async ({ result, update }) => {
             try {
               await update();
+              if (result.type === "success") {
+                addAsInstruction = false;
+              }
             } finally {
               adding = false;
             }
@@ -315,11 +529,31 @@
             pattern="https://.*"
             placeholder="https://"
           />
+        {:else if kind === "repo_file"}
+          <TextInput
+            name="file_path"
+            label="File path"
+            required
+            maxlength={CONTEXT_FILE_PATH_MAX_LENGTH}
+            placeholder="docs/architecture.md"
+            class="font-mono"
+          />
+          <CheckboxInput
+            name="as_instruction"
+            value="true"
+            label="Treat as instruction (default: read as data)"
+            description="Use for skills, playbooks, or rules the agent should follow."
+            bind:checked={addAsInstruction}
+          />
         {/if}
         <TextareaInput
           name="body"
-          label={kind === "link" ? "What it is (optional)" : "Text"}
-          required={kind !== "link"}
+          label={kind === "link"
+            ? "What it is (optional)"
+            : kind === "repo_file"
+              ? "Description (optional)"
+              : "Text"}
+          required={kind !== "link" && kind !== "repo_file"}
           rows={5}
           maxlength={CONTEXT_BODY_MAX_LENGTH}
         />

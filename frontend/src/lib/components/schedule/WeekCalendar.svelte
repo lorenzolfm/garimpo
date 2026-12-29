@@ -16,6 +16,7 @@
     nextGridCell,
     segmentSlotsForWeek,
     weekDateKeys,
+    type BatchLaneCheckResult,
     type CiCalendarRun,
     type CiScheduleRunsView,
     type CiScheduleView,
@@ -28,6 +29,7 @@
     bandRangeLabel,
     buildCalendarBands,
     groupHiddenSegments,
+    isSegmentExceedingBatchLane,
     resolveFocusedHour,
     segmentAriaLabel,
     visibleBandHours,
@@ -44,6 +46,7 @@
     browserTimeZone: string;
     now: Date;
     selectedSlotId: string | null;
+    batchLaneChecks?: ReadonlyMap<string, BatchLaneCheckResult>;
     slotHref: (slotPublicId: string) => string;
     onSelectOpenSlot: (dateKey: string, startMinute: number, trigger: HTMLElement) => void;
     onSelectSlot?: (trigger: HTMLElement) => void;
@@ -62,6 +65,7 @@
     browserTimeZone,
     now,
     selectedSlotId,
+    batchLaneChecks,
     slotHref,
     onSelectOpenSlot,
     onSelectSlot,
@@ -268,6 +272,14 @@
 
         {#each visibleSegments as segment (segment.slot.publicId)}
           {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+          {@const exceedsLane = isSegmentExceedingBatchLane(segment, batchLaneChecks)}
+          {@const blockClass = exceedsLane
+            ? SLOT_STATE_VISUALS.failed.blockClass
+            : visual.blockClass}
+          {@const statusDotClass = exceedsLane
+            ? SLOT_STATE_VISUALS.failed.dotClass
+            : visual.dotClass}
+          {@const statusLabel = exceedsLane ? "Exceeds lane" : visual.label}
           {@const selected = selectedSlotId === segment.slot.publicId}
           {@const durationMinutes = segment.endMinute - segment.startMinute}
           {@const shardLabel = formatShardLabel(segment.slot.shardIndex, segment.slot.shardCount)}
@@ -279,7 +291,9 @@
             href={slotHref(segment.slot.publicId)}
             data-sveltekit-reset="false"
             aria-current={selected ? "true" : undefined}
-            aria-label={segmentAriaLabel(segment, browserTimeZone)}
+            aria-label={segmentAriaLabel(segment, browserTimeZone, {
+              exceedsBatchLane: exceedsLane,
+            })}
             onclick={(event) => onSelectSlot?.(event.currentTarget)}
             style={segmentStyle(segment, band.startHour, bandHeightPx)}
             class={[
@@ -288,7 +302,7 @@
               !segment.continuesFromPreviousDay && "rounded-t-md",
               !segment.continuesToNextDay && "rounded-b-md",
               (segment.continuesFromPreviousDay || segment.continuesToNextDay) && "border-dashed",
-              visual.blockClass,
+              blockClass,
               selected && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
             ]}
           >
@@ -320,10 +334,10 @@
                 <p class="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px]">
                   <span
                     aria-hidden="true"
-                    class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                    class={["h-1.5 w-1.5 shrink-0 rounded-full", statusDotClass]}
                   ></span>
                   <span class="truncate">
-                    {shardLabel ? `${shardLabel} · ${visual.label}` : visual.label}
+                    {shardLabel ? `${shardLabel} · ${statusLabel}` : statusLabel}
                   </span>
                 </p>
               {:else if durationMinutes >= 75}
@@ -348,14 +362,18 @@
 
             {#if durationMinutes >= 45}
               <div class="flex items-center justify-between gap-1">
-                <span class="inline-flex items-center gap-1 font-mono text-[10px] font-medium">
+                <span
+                  class="inline-flex min-w-0 items-center gap-1 font-mono text-[10px] font-medium"
+                >
                   <span
                     aria-hidden="true"
-                    class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                    class={["h-1.5 w-1.5 shrink-0 rounded-full", statusDotClass]}
                   ></span>
-                  {durationMinutes < 75 && shardLabel
-                    ? `${shardLabel} · ${visual.label}`
-                    : visual.label}
+                  <span class="truncate">
+                    {durationMinutes < 75 && shardLabel
+                      ? `${shardLabel} · ${statusLabel}`
+                      : statusLabel}
+                  </span>
                 </span>
                 {#if durationMinutes >= 105}
                   <span class="truncate font-mono text-[10px] text-fg-muted">
@@ -374,6 +392,7 @@
             {dateKey}
             {browserTimeZone}
             {selectedSlotId}
+            {batchLaneChecks}
             {slotHref}
             {onSelectSlot}
             {topPx}
@@ -520,6 +539,10 @@
           <ul class="mt-2.5 space-y-2">
             {#each daySegments as segment (`mobile:${segment.slot.publicId}:${segment.dateKey}`)}
               {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+              {@const exceedsLane = isSegmentExceedingBatchLane(segment, batchLaneChecks)}
+              {@const mobileBlockClass = exceedsLane
+                ? SLOT_STATE_VISUALS.failed.blockClass
+                : visual.blockClass}
               {@const selected = selectedSlotId === segment.slot.publicId}
               {@const mobileShardLabel = formatShardLabel(
                 segment.slot.shardIndex,
@@ -534,11 +557,13 @@
                   href={slotHref(segment.slot.publicId)}
                   data-sveltekit-reset="false"
                   aria-current={selected ? "true" : undefined}
-                  aria-label={segmentAriaLabel(segment, browserTimeZone)}
+                  aria-label={segmentAriaLabel(segment, browserTimeZone, {
+                    exceedsBatchLane: exceedsLane,
+                  })}
                   onclick={(event) => onSelectSlot?.(event.currentTarget)}
                   class={[
                     "block min-h-11 rounded-md border px-3 py-2.5 transition-colors",
-                    visual.blockClass,
+                    mobileBlockClass,
                     selected && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
                   ]}
                 >
@@ -562,7 +587,12 @@
                         />
                       {/if}
                     </div>
-                    <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#if exceedsLane}
+                        <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                      {/if}
+                      <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                    </div>
                   </div>
 
                   <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs">

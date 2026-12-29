@@ -315,4 +315,199 @@ mod tests {
         let left: Vec<&str> = left.iter().map(|row| row.get(0)).collect();
         assert_eq!(left, ["Logs", "Both"]);
     }
+
+    #[tokio::test]
+    async fn list_findings_never_analyzed_for_projects_rejects_invalid_sql_arguments() {
+        let (_test_database, client) = setup().await;
+        for sql in [
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               NULL, ARRAY['elo']::ci_slug[], ARRAY[now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], NULL, ARRAY[now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY['elo']::ci_slug[], NULL, 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY['elo']::ci_slug[], ARRAY[now()], NULL)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[[1]]::bigint[], ARRAY['elo']::ci_slug[], ARRAY[now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1, 2]::bigint[], ARRAY['elo']::ci_slug[], ARRAY[now(), now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1, 2]::bigint[], ARRAY['elo', 'hello']::ci_slug[], ARRAY[now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[NULL]::bigint[], ARRAY['elo']::ci_slug[], ARRAY[now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY[NULL]::ci_slug[], ARRAY[now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY['elo']::ci_slug[], ARRAY[NULL]::timestamptz[], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY['elo']::ci_slug[], ARRAY['infinity'::timestamptz], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY['elo']::ci_slug[], ARRAY['-infinity'::timestamptz], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1, 1]::bigint[], ARRAY['elo', 'hello']::ci_slug[], ARRAY[now(), now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1, 2]::bigint[], ARRAY['elo', 'elo']::ci_slug[], ARRAY[now(), now()], 5)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY['elo']::ci_slug[], ARRAY[now()], 0)",
+            "SELECT * FROM list_findings_never_analyzed_for_projects(\
+               ARRAY[1]::bigint[], ARRAY['elo']::ci_slug[], ARRAY[now()], -1)",
+        ] {
+            let error = client
+                .query(sql, &[])
+                .await
+                .expect_err("list_findings_never_analyzed_for_projects must reject invalid args");
+            assert!(error.as_db_error().is_some(), "{sql}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_findings_never_analyzed_for_projects_respects_per_project_cutoff_and_limit() {
+        let (test_database, client) = setup().await;
+        let connections = std::num::NonZeroU16::new(2).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
+        let pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+        let project_rows =
+            client.query("SELECT id, slug::text FROM projects ORDER BY id", &[]).await.unwrap();
+        let (elo_id, hello_id) = (
+            database::types::ProjectId::try_from(project_rows[0].get::<_, i64>(0)).unwrap(),
+            database::types::ProjectId::try_from(project_rows[1].get::<_, i64>(0)).unwrap(),
+        );
+        let base = time::OffsetDateTime::from_unix_timestamp(1_767_000_000).unwrap();
+        let insert = "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity,
+                 title, state, hold_reason, evidence_json, first_seen, last_seen,
+                 absent_sweeps, updated_at)
+             VALUES ($1::text, 'project-probe', 'metric', $2::text, $3::text::sentinel_severity,
+                 'Errors rise', 'held', 'no issue yet',
+                 jsonb_build_object('project_slug', $2::text),
+                 to_timestamp($4::double precision), to_timestamp($4::double precision),
+                 0, to_timestamp($4::double precision))";
+        for index in 0..8_i64 {
+            let fingerprint = format!("aa000000000000{index:02x}");
+            let seen = i32::try_from(base.unix_timestamp() + index * 10).unwrap();
+            client
+                .execute(insert, &[&fingerprint, &"elo", &"critical", &f64::from(seen)])
+                .await
+                .unwrap();
+        }
+        let old_hello = "bb00000000000001";
+        let old_seen = i32::try_from(base.unix_timestamp() - 3_600).unwrap();
+        client
+            .execute(insert, &[&old_hello, &"hello", &"critical", &f64::from(old_seen)])
+            .await
+            .unwrap();
+        let due_hello = "bb00000000000002";
+        let due_seen = i32::try_from(base.unix_timestamp() + 5).unwrap();
+        client
+            .execute(insert, &[&due_hello, &"hello", &"warning", &f64::from(due_seen)])
+            .await
+            .unwrap();
+
+        let opted_in = vec![
+            database::queries::analyses::OptedIn {
+                project_id: elo_id,
+                slug: "elo".parse().unwrap(),
+                enabled_at: base - time::Duration::hours(2),
+            },
+            database::queries::analyses::OptedIn {
+                project_id: hello_id,
+                slug: "hello".parse().unwrap(),
+                enabled_at: base,
+            },
+        ];
+        let limit = std::num::NonZeroU16::new(2).unwrap();
+        let found = database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                database::queries::analyses::list_findings_never_analyzed_for_projects(
+                    connection,
+                    &opted_in,
+                    base - time::Duration::hours(24),
+                    limit,
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+        let fingerprints: Vec<(database::types::ProjectId, String)> = found
+            .into_iter()
+            .map(|(project_id, finding)| (project_id, finding.fingerprint.as_str().to_owned()))
+            .collect();
+        assert_eq!(
+            fingerprints,
+            vec![
+                (elo_id, "aa00000000000000".to_owned()),
+                (elo_id, "aa00000000000001".to_owned()),
+                (hello_id, due_hello.to_owned()),
+            ]
+        );
+
+        let batch = vec![
+            database::queries::analyses::NewAnalysis {
+                project_id: elo_id,
+                ask: database::queries::analyses::Ask::Explain("aa00000000000000".parse().unwrap()),
+                trigger: database::types::analyses::AnalysisTrigger::Finding,
+            },
+            database::queries::analyses::NewAnalysis {
+                project_id: hello_id,
+                ask: database::queries::analyses::Ask::Review,
+                trigger: database::types::analyses::AnalysisTrigger::Daily,
+            },
+        ];
+        let (open_reviews, had_daily, requested_counts) = database::within(
+            database::Budget::of(1),
+            pool.write(async |connection| {
+                database::queries::analyses::insert_queued_batch(connection, &batch).await?;
+                let since = connection.now().get() - time::Duration::minutes(1);
+                let duplicate_ids = [elo_id, hello_id, elo_id];
+                let open = database::queries::analyses::open_reviews_for_projects(
+                    connection,
+                    &duplicate_ids,
+                )
+                .await?;
+                let daily = database::queries::analyses::projects_with_daily_since(
+                    connection,
+                    &duplicate_ids,
+                    since,
+                )
+                .await?;
+                let counts = database::queries::analyses::count_requested_for_projects_since(
+                    connection,
+                    &duplicate_ids,
+                    since,
+                )
+                .await?;
+                Ok((open, daily, counts))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(open_reviews, std::collections::BTreeSet::from([hello_id]));
+        assert_eq!(had_daily, std::collections::BTreeSet::from([hello_id]));
+        assert_eq!(
+            requested_counts,
+            std::collections::BTreeMap::from([(elo_id, 1), (hello_id, 1)])
+        );
+
+        let after_insert = database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                database::queries::analyses::list_findings_never_analyzed_for_projects(
+                    connection,
+                    &opted_in,
+                    base - time::Duration::hours(24),
+                    limit,
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+        let after_fingerprints: Vec<String> = after_insert
+            .into_iter()
+            .map(|(_, finding)| finding.fingerprint.as_str().to_owned())
+            .collect();
+        assert_eq!(after_fingerprints, vec!["aa00000000000001", "aa00000000000002", due_hello]);
+    }
 }

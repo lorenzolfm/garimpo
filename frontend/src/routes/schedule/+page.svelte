@@ -1,16 +1,23 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import SlotBookingForm, {
-    type BookingFormMode,
-    type BookingFormValues,
-    type BookingSuccessInfo,
+  import type {
+    BookingFormMode,
+    BookingFormValues,
+    BookingSuccessInfo,
   } from "$lib/components/schedule/SlotBookingForm.svelte";
-  import SlotDetailPanel from "$lib/components/schedule/SlotDetailPanel.svelte";
   import WeekCalendar from "$lib/components/schedule/WeekCalendar.svelte";
+  import { assertNever } from "$lib/invariant";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
+  import {
+    ssrScheduleDrawers,
+    type PreloadedScheduleDrawer,
+    type SlotBookingFormComponent,
+    type SlotDetailPanelComponent,
+  } from "$lib/schedule-ssr-drawers";
   import {
     AlertBanner,
     Button,
@@ -46,6 +53,7 @@
     formatDateTimeInZone,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
+    formatScheduleWindowInTimeZone,
     formatShardLabel,
     formatSliceDuration,
     formatSlotTimeRange,
@@ -56,7 +64,6 @@
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
-    localDateTimeToUtcMs,
     resolveNextUp,
     scheduleToggleControl,
     shouldShowEmptySlotsBanner,
@@ -68,6 +75,7 @@
     type ScheduleView,
     type SlotView,
   } from "$lib/schedule";
+  import { buildSlotBatchLaneChecks, hasExceedingScheduledSlotInWeek } from "$lib/week-calendar";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -120,10 +128,12 @@
     | { kind: "edit-schedule"; schedule: ScheduleView; resetId: number }
     | { kind: "edit-slot"; slot: SlotView; resetId: number };
 
+  type SlotDetailPanelHandle = ReturnType<SlotDetailPanelComponent>;
+
   let newSlotButton = $state<HTMLButtonElement | undefined>(undefined);
   let bookingDialog = $state<HTMLElement | null>(null);
   let detailDialog = $state<HTMLElement | null>(null);
-  let detailPanel = $state<SlotDetailPanel | undefined>(undefined);
+  let detailPanel = $state<SlotDetailPanelHandle | undefined>(undefined);
   let detailConfirmingCancel = $state(false);
   let bookingSubmitting = $state(false);
   let bookingCanSubmit = $state(false);
@@ -134,6 +144,10 @@
   function allocateBookingResetId(): number {
     nextBookingResetId += 1;
     return nextBookingResetId;
+  }
+
+  function isBookingFormAction(action: string): action is "book" | "updateSchedule" | "updateSlot" {
+    return action === "book" || action === "updateSchedule" || action === "updateSlot";
   }
 
   function queryPrefillKey(prefill: PageData["queryPrefill"]): string | null {
@@ -290,6 +304,119 @@
     bookingFormMode !== null && !(bookingFormMode.kind === "new" && data.projects.length === 0),
   );
 
+  function createReactiveLazyComponent<T>(
+    label: string,
+    load: () => Promise<{ readonly default: T }>,
+    initial: T | null = null,
+  ) {
+    const controller = createLazyComponentController<T>({
+      label,
+      load,
+      initial,
+      onStateChange: (next) => {
+        state = next;
+      },
+    });
+    let state = $state.raw<LazyComponentState<T>>(controller.getState());
+
+    return {
+      get state() {
+        return state;
+      },
+      ensure: controller.ensure,
+      retry: controller.retry,
+      resetFailed: controller.resetFailed,
+      seed: controller.seed,
+      dispose: controller.dispose,
+    };
+  }
+
+  function resolveInitialDrawers(preloaded: PreloadedScheduleDrawer | undefined): {
+    readonly bookingForm: SlotBookingFormComponent | null;
+    readonly detailPanel: SlotDetailPanelComponent | null;
+  } {
+    if (preloaded === undefined) {
+      return ssrScheduleDrawers;
+    }
+    switch (preloaded.kind) {
+      case "none":
+        return { bookingForm: null, detailPanel: null };
+      case "booking-form":
+        return { bookingForm: preloaded.component, detailPanel: null };
+      case "detail-panel":
+        return { bookingForm: null, detailPanel: preloaded.component };
+      default:
+        assertNever(preloaded, "PreloadedScheduleDrawer");
+    }
+  }
+
+  const initialDrawers = untrack(() => resolveInitialDrawers(data.preloadedDrawer));
+  const initialBookingForm = untrack(() => {
+    if (initialDrawers.bookingForm !== null) {
+      return initialDrawers.bookingForm;
+    }
+    if (
+      import.meta.env.SSR &&
+      bookingDrawer !== null &&
+      form !== null &&
+      !("ok" in form) &&
+      isBookingFormAction(form.action)
+    ) {
+      return ssrScheduleDrawers.bookingForm;
+    }
+    return null;
+  });
+  const bookingFormLoader = createReactiveLazyComponent(
+    "booking form",
+    () => import("$lib/components/schedule/SlotBookingForm.svelte"),
+    initialBookingForm,
+  );
+  const detailPanelLoader = createReactiveLazyComponent(
+    "slot detail panel",
+    () => import("$lib/components/schedule/SlotDetailPanel.svelte"),
+    initialDrawers.detailPanel,
+  );
+
+  onDestroy(() => {
+    bookingFormLoader.dispose();
+    detailPanelLoader.dispose();
+  });
+
+  $effect.pre(() => {
+    const preloaded = data.preloadedDrawer;
+    if (preloaded === undefined) {
+      return;
+    }
+    switch (preloaded.kind) {
+      case "none":
+        return;
+      case "booking-form":
+        bookingFormLoader.seed(preloaded.component);
+        return;
+      case "detail-panel":
+        detailPanelLoader.seed(preloaded.component);
+        return;
+      default:
+        assertNever(preloaded, "PreloadedScheduleDrawer");
+    }
+  });
+
+  $effect(() => {
+    if (showBookingDrawer) {
+      bookingFormLoader.ensure();
+    } else {
+      bookingFormLoader.resetFailed();
+    }
+  });
+
+  $effect(() => {
+    if (showDetailDrawer) {
+      detailPanelLoader.ensure();
+    } else {
+      detailPanelLoader.resetFailed();
+    }
+  });
+
   function isInsideDrawer(element: HTMLElement | null): boolean {
     return Boolean(
       element && (bookingDialog?.contains(element) || detailDialog?.contains(element)),
@@ -342,12 +469,27 @@
   });
 
   $effect(() => {
+    const dialog = bookingDialog;
+    const resetId = bookingDrawer?.resetId ?? null;
+    const loaderKind = bookingFormLoader.state.kind;
+    if (!dialog || resetId === null) {
+      return;
+    }
+    if (loaderKind !== "idle") {
+      dialog.querySelector<HTMLElement>("#booking-form-heading")?.focus();
+    }
+  });
+
+  $effect(() => {
     const dialog = detailDialog;
     const currentSlotId = selectedSlotDetail?.slot.publicId ?? null;
+    const loaderKind = detailPanelLoader.state.kind;
     if (!dialog || currentSlotId === null) {
       return;
     }
-    dialog.querySelector<HTMLElement>("#slot-detail-heading")?.focus();
+    if (loaderKind !== "idle") {
+      dialog.querySelector<HTMLElement>("#slot-detail-heading")?.focus();
+    }
   });
 
   const hasActiveSlot = $derived(
@@ -431,6 +573,17 @@
   );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
+  const slotBatchLaneChecks = $derived(
+    buildSlotBatchLaneChecks(filteredSlots, data.workers, data.projects),
+  );
+  const hasExceedingScheduledSlot = $derived(
+    hasExceedingScheduledSlotInWeek(
+      filteredSlots,
+      slotBatchLaneChecks,
+      data.weekStart,
+      browserTimeZone,
+    ),
+  );
   const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
 
   function buildScheduleUrl(
@@ -484,35 +637,11 @@
     return buildScheduleUrl({ week: slotWeek, slot: slot.publicId });
   }
 
-  function formatScheduleStartInBrowser(schedule: ScheduleView): string | null {
-    if (!isDifferentTimeZone(schedule.timeZone, browserTimeZone)) {
-      return null;
-    }
-    const todayInScheduleTz = localDateKey(now, schedule.timeZone);
-    const utcMs = localDateTimeToUtcMs(
-      todayInScheduleTz,
-      schedule.startMinuteOfDay,
-      schedule.timeZone,
-    );
-    if (utcMs === null) {
-      return null;
-    }
-    return formatSlotTimeRange(
-      new Date(utcMs).toISOString(),
-      new Date(utcMs + schedule.durationSeconds * 1000).toISOString(),
-      browserTimeZone,
-    );
-  }
-
   const formProblem = $derived.by(() => {
     if (!form || "ok" in form || dismissedFeedback) {
       return null;
     }
-    if (
-      form.action === "book" ||
-      form.action === "updateSchedule" ||
-      form.action === "updateSlot"
-    ) {
+    if (isBookingFormAction(form.action)) {
       return form.problem;
     }
     return null;
@@ -569,11 +698,7 @@
     if (!form || "ok" in form || dismissedFeedback) {
       return null;
     }
-    if (
-      form.action === "book" ||
-      form.action === "updateSchedule" ||
-      form.action === "updateSlot"
-    ) {
+    if (isBookingFormAction(form.action)) {
       return null;
     }
     return form.problem;
@@ -657,6 +782,7 @@
     const target = takeLastTrigger();
     const hadQueryPrefill = data.queryPrefill.openBooking;
     bookingDrawer = null;
+    bookingFormLoader.resetFailed();
     if (hadQueryPrefill) {
       await goto(buildScheduleUrl({}), {
         replaceState: true,
@@ -676,8 +802,8 @@
   }
 
   function handleDetailDrawerEscape(): boolean {
-    if (detailConfirmingCancel) {
-      void detailPanel?.dismissCancelConfirmation();
+    if (detailConfirmingCancel && detailPanel !== undefined) {
+      void detailPanel.dismissCancelConfirmation();
       return true;
     }
     return false;
@@ -846,18 +972,34 @@
           {@const upcoming = nextUp.next}
           {@const diffTz = isDifferentTimeZone(upcoming.scheduleTimeZone, browserTimeZone)}
           {@const upcomingShardLabel = formatShardLabel(upcoming.shardIndex, upcoming.shardCount)}
+          {@const upcomingLaneCheck = slotBatchLaneChecks.get(upcoming.publicId)}
+          {@const upcomingExceedsLane = upcomingLaneCheck !== undefined && !upcomingLaneCheck.ok}
           <a
             href={jumpToSlotHref(upcoming)}
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
-            class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-status-warning-dot bg-status-warning-bg p-3.5 transition-colors
-                   hover:border-status-warning-text"
+            class={[
+              "flex min-h-11 flex-col justify-between gap-2 rounded-lg border p-3.5",
+              "transition-colors",
+              upcomingExceedsLane
+                ? "border-status-error-dot bg-status-error-bg hover:border-status-error-text"
+                : "border-status-warning-dot bg-status-warning-bg hover:border-status-warning-text",
+            ]}
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="font-mono text-xs font-semibold text-status-warning-text">
-                Next up · {formatCountdown(upcoming.startsAt, now.getTime())}
-              </span>
+              <div class="flex flex-wrap items-center gap-2">
+                <span
+                  class={[
+                    "font-mono text-xs font-semibold",
+                    upcomingExceedsLane ? "text-status-error-text" : "text-status-warning-text",
+                  ]}
+                >
+                  Next up · {formatCountdown(upcoming.startsAt, now.getTime())}
+                </span>
+                {#if upcomingExceedsLane}
+                  <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                {/if}
+              </div>
               <span class="font-mono text-xs text-fg-secondary">on {upcoming.capacityUnit}</span>
             </div>
             <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
@@ -886,18 +1028,43 @@
                 {upcoming.scheduleTimeZone}
               {/if}
             </p>
+            {#if upcomingLaneCheck && !upcomingLaneCheck.ok}
+              <p
+                class="truncate border-t border-status-error-border pt-2 font-mono text-xs
+                       text-status-error-text"
+                title={upcomingLaneCheck.message}
+              >
+                {upcomingLaneCheck.message}
+              </p>
+            {/if}
           </a>
         {/if}
       </div>
     {/if}
   </SurfaceCard>
 
+  {#snippet lazyDrawerBody(options: { label: string; status: "loading" | "failed" })}
+    {#if options.status === "failed"}
+      <AlertBanner tone="error">
+        <p>The {options.label} failed to load. Check your connection and try again.</p>
+      </AlertBanner>
+    {:else}
+      <p role="status" class="text-sm text-fg-secondary">
+        Loading {options.label}…
+      </p>
+    {/if}
+  {/snippet}
+
   {#if showBookingDrawer && bookingDrawer !== null && bookingFormMode !== null}
     <OverlaySurface
       open={true}
       variant="drawer"
       size="wide"
-      title={bookingDrawerTitle}
+      title={bookingFormLoader.state.kind === "loaded"
+        ? bookingDrawerTitle
+        : bookingFormLoader.state.kind === "failed"
+          ? "Could not load booking form"
+          : "Loading booking form…"}
       titleId="booking-form-heading"
       closeLabel="Close booking drawer"
       submitting={bookingSubmitting}
@@ -906,46 +1073,85 @@
       bind:panelElement={bookingDialog}
       onClose={() => void closeBookingDrawer()}
     >
-      <SlotBookingForm
-        mode={bookingFormMode}
-        projects={data.projects}
-        workers={data.workers}
-        existingSlots={data.slots}
-        {browserTimeZone}
-        {now}
-        serverProblem={formProblem}
-        initialValues={formInitialValues}
-        resetKey={String(bookingDrawer.resetId)}
-        embedded={true}
-        formId="slot-booking-form"
-        bind:submitting={bookingSubmitting}
-        bind:canSubmitState={bookingCanSubmit}
-        bind:submitLabelState={bookingSubmitLabel}
-        onClose={() => void closeBookingDrawer()}
-        onSuccess={(info) => void handleBookingSuccess(info)}
-      />
+      {#if bookingFormLoader.state.kind === "loaded"}
+        {@const SlotBookingFormView = bookingFormLoader.state.component}
+        <SlotBookingFormView
+          mode={bookingFormMode}
+          projects={data.projects}
+          workers={data.workers}
+          existingSlots={data.slots}
+          {browserTimeZone}
+          {now}
+          serverProblem={formProblem}
+          initialValues={formInitialValues}
+          resetKey={String(bookingDrawer.resetId)}
+          embedded={true}
+          formId="slot-booking-form"
+          bind:submitting={bookingSubmitting}
+          bind:canSubmitState={bookingCanSubmit}
+          bind:submitLabelState={bookingSubmitLabel}
+          onClose={() => void closeBookingDrawer()}
+          onSuccess={(info) => void handleBookingSuccess(info)}
+        />
+      {:else}
+        {@render lazyDrawerBody({
+          label: "booking form",
+          status: bookingFormLoader.state.kind === "failed" ? "failed" : "loading",
+        })}
+      {/if}
 
       {#snippet footer()}
-        <Button
-          type="button"
-          variant="secondary"
-          size="md"
-          class="min-h-11"
-          disabled={bookingSubmitting}
-          onclick={() => void closeBookingDrawer()}
-        >
-          Cancel
-        </Button>
-        {#if showBookingSubmit}
+        {#if bookingFormLoader.state.kind === "loaded"}
           <Button
-            type="submit"
-            form="slot-booking-form"
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            disabled={bookingSubmitting}
+            onclick={() => void closeBookingDrawer()}
+          >
+            Cancel
+          </Button>
+          {#if showBookingSubmit}
+            <Button
+              type="submit"
+              form="slot-booking-form"
+              variant="primary"
+              size="md"
+              class="min-h-11"
+              disabled={!bookingCanSubmit}
+            >
+              {bookingSubmitting ? "Saving…" : bookingSubmitLabel}
+            </Button>
+          {/if}
+        {:else if bookingFormLoader.state.kind === "failed"}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => void closeBookingDrawer()}
+          >
+            Close
+          </Button>
+          <Button
+            type="button"
             variant="primary"
             size="md"
             class="min-h-11"
-            disabled={!bookingCanSubmit}
+            onclick={bookingFormLoader.retry}
           >
-            {bookingSubmitting ? "Saving…" : bookingSubmitLabel}
+            Retry
+          </Button>
+        {:else}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => void closeBookingDrawer()}
+          >
+            Cancel
           </Button>
         {/if}
       {/snippet}
@@ -957,10 +1163,13 @@
       open={true}
       variant="drawer"
       size="wide"
-      title={[
-        selectedSlotDetail.slot.projectSlug,
-        batchKindLabel(selectedSlotDetail.slot.kind),
-      ].join(" · ")}
+      title={detailPanelLoader.state.kind === "loaded"
+        ? [selectedSlotDetail.slot.projectSlug, batchKindLabel(selectedSlotDetail.slot.kind)].join(
+            " · ",
+          )
+        : detailPanelLoader.state.kind === "failed"
+          ? "Could not load slot detail panel"
+          : "Loading slot detail panel…"}
       titleId="slot-detail-heading"
       closeLabel="Close slot details"
       restoreFocus={false}
@@ -969,21 +1178,29 @@
       onEscape={handleDetailDrawerEscape}
       onClose={() => void closeDetailDrawer()}
     >
-      <SlotDetailPanel
-        bind:this={detailPanel}
-        bind:confirmingCancel={detailConfirmingCancel}
-        detail={selectedSlotDetail}
-        projects={data.projects}
-        workers={data.workers}
-        {browserTimeZone}
-        {now}
-        closeHref={buildScheduleUrl({ slot: null })}
-        embedded={true}
-        onClose={() => void closeDetailDrawer()}
-        onEditSchedule={(schedule) => openEditSchedule(schedule)}
-        onEditSlot={(slot) => openEditSlot(slot)}
-        onActionCompleted={() => void invalidate("app:schedule")}
-      />
+      {#if detailPanelLoader.state.kind === "loaded"}
+        {@const SlotDetailPanelView = detailPanelLoader.state.component}
+        <SlotDetailPanelView
+          bind:this={detailPanel}
+          bind:confirmingCancel={detailConfirmingCancel}
+          detail={selectedSlotDetail}
+          projects={data.projects}
+          workers={data.workers}
+          {browserTimeZone}
+          {now}
+          closeHref={buildScheduleUrl({ slot: null })}
+          embedded={true}
+          onClose={() => void closeDetailDrawer()}
+          onEditSchedule={(schedule) => openEditSchedule(schedule)}
+          onEditSlot={(slot) => openEditSlot(slot)}
+          onActionCompleted={() => void invalidate("app:schedule")}
+        />
+      {:else}
+        {@render lazyDrawerBody({
+          label: "slot detail panel",
+          status: detailPanelLoader.state.kind === "failed" ? "failed" : "loading",
+        })}
+      {/if}
 
       {#snippet footer()}
         <Button
@@ -995,29 +1212,41 @@
         >
           Close
         </Button>
-        {#if selectedSlotDetail.schedule}
+        {#if detailPanelLoader.state.kind === "loaded"}
+          {#if selectedSlotDetail.schedule}
+            <Button
+              type="button"
+              variant="secondary"
+              size="md"
+              class="min-h-11"
+              onclick={() => {
+                if (selectedSlotDetail.schedule) {
+                  openEditSchedule(selectedSlotDetail.schedule);
+                }
+              }}
+            >
+              Edit schedule
+            </Button>
+          {:else if selectedSlotDetail.slot.status === "scheduled"}
+            <Button
+              type="button"
+              variant="secondary"
+              size="md"
+              class="min-h-11"
+              onclick={() => openEditSlot(selectedSlotDetail.slot)}
+            >
+              Edit slot
+            </Button>
+          {/if}
+        {:else if detailPanelLoader.state.kind === "failed"}
           <Button
             type="button"
-            variant="secondary"
+            variant="primary"
             size="md"
             class="min-h-11"
-            onclick={() => {
-              if (selectedSlotDetail.schedule) {
-                openEditSchedule(selectedSlotDetail.schedule);
-              }
-            }}
+            onclick={detailPanelLoader.retry}
           >
-            Edit schedule
-          </Button>
-        {:else if selectedSlotDetail.slot.status === "scheduled"}
-          <Button
-            type="button"
-            variant="secondary"
-            size="md"
-            class="min-h-11"
-            onclick={() => openEditSlot(selectedSlotDetail.slot)}
-          >
-            Edit slot
+            Retry
           </Button>
         {/if}
       {/snippet}
@@ -1037,6 +1266,12 @@
               {visual.label}
             </span>
           {/each}
+          {#if hasExceedingScheduledSlot}
+            <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
+              <span aria-hidden="true" class="h-2 w-2 rounded-full bg-status-error-dot"></span>
+              Exceeds lane
+            </span>
+          {/if}
           {#if filteredCiScheduleRuns.length > 0}
             <span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-secondary">
               <span aria-hidden="true" class="w-3.5 border-t border-dashed border-category-dot"
@@ -1172,6 +1407,7 @@
       {browserTimeZone}
       {now}
       selectedSlotId={data.selectedSlotId}
+      batchLaneChecks={slotBatchLaneChecks}
       {slotHref}
       onSelectOpenSlot={openGridBooking}
       onSelectSlot={captureTrigger}
@@ -1219,7 +1455,7 @@
         stickyLastColumn
       >
         {#each filteredSchedules as schedule (schedule.publicId)}
-          {@const browserWindow = formatScheduleStartInBrowser(schedule)}
+          {@const browserWindow = formatScheduleWindowInTimeZone(schedule, browserTimeZone, now)}
           {@const busy = togglingScheduleId === schedule.publicId}
           {@const isFailureExpanded = Boolean(expandedFailures[schedule.publicId])}
           {@const batchLaneCheck = checkScheduleItemFitsBatchLane(
