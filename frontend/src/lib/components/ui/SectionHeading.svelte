@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { HEADING_CLASSES } from "$lib/visual-system";
   import type { Snippet } from "svelte";
 
   interface Props {
@@ -17,7 +18,7 @@
       {@render icon()}
     </span>
   {/if}
-  <svelte:element this={level} {id} class="text-lg font-semibold tracking-tight text-fg-primary">
+  <svelte:element this={level} {id} class={HEADING_CLASSES.sectionTitle}>
     {title}
   </svelte:element>
 </div>

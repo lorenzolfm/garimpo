@@ -56,10 +56,11 @@
     <a
       href={section.href}
       aria-current={current === section.href ? "page" : undefined}
-      class="rounded-control border border-transparent px-3 py-1.5 font-mono text-xs
-             font-medium text-fg-secondary transition-colors hover:text-fg-primary
-             aria-[current=page]:border-fg-primary aria-[current=page]:bg-surface-elevated
-             aria-[current=page]:font-semibold aria-[current=page]:text-fg-primary"
+      class="inline-flex items-center min-h-11 sm:min-h-9 rounded-control border border-transparent
+             px-3 py-1.5 font-mono text-xs font-medium text-fg-secondary transition-colors
+             hover:text-fg-primary aria-[current=page]:border-fg-primary
+             aria-[current=page]:bg-surface-elevated aria-[current=page]:font-semibold
+             aria-[current=page]:text-fg-primary"
     >
       {section.label}
     </a>

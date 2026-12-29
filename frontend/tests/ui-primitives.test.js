@@ -54,6 +54,18 @@ describe("AdminSubNav", () => {
     assert.match(body, /Passkeys/);
     assert.match(body, /Permissions/);
   });
+
+  it("enforces 44px mobile touch targets and compact desktop height on section links", () => {
+    const { body } = render(AdminSubNav, { props: { current: "/admin" } });
+    const links = body.match(/<a\b[^>]*>/g) ?? [];
+    assert.ok(links.length >= 5, "expected AdminSubNav section links");
+    for (const link of links) {
+      assert.match(link, /\binline-flex\b/);
+      assert.match(link, /\bitems-center\b/);
+      assert.match(link, /\bmin-h-11\b/);
+      assert.match(link, /\bsm:min-h-9\b/);
+    }
+  });
 });
 
 describe("native control semantics", () => {
@@ -73,6 +85,50 @@ describe("native control semantics", () => {
     const submit = render(Button, { props: { type: "submit", disabled: true, children } });
     assert.match(submit.body, /<button\b[^>]*type="submit"/);
     assert.match(submit.body, / disabled(?: |>|=)/);
+    assert.match(action.body, /\bmin-h-11\b/);
+    assert.match(action.body, /\bsm:min-h-10\b/);
+    const compact = render(Button, { props: { size: "sm", variant: "secondary", children } });
+    assert.match(compact.body, /\bmin-h-11\b/);
+    assert.match(compact.body, /\bsm:min-h-9\b/);
+    const compactLink = render(Button, {
+      props: { href: "/admin", size: "sm", variant: "secondary", children },
+    });
+    assert.match(compactLink.body, /<a\b[^>]*class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+  });
+
+  it("renders TabList with 44px mobile targets and sr-only warning labels", async () => {
+    const { default: TabList } = await vite.ssrLoadModule("/src/lib/components/ui/TabList.svelte");
+    const { body } = render(TabList, {
+      props: {
+        label: "Worker setup platforms",
+        value: "linux",
+        items: [
+          { id: "linux", label: "Linux" },
+          { id: "darwin", label: "macOS", warning: true },
+          {
+            id: "container",
+            label: "Container",
+            warning: true,
+            warningLabel: "needs extra setup",
+          },
+        ],
+      },
+    });
+    const tabs = body.match(/<button\b[^>]*role="tab"[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    assert.equal(tabs.length, 3);
+    for (const tab of tabs) {
+      assert.match(tab, /\bmin-h-11\b/);
+      assert.match(tab, /\bsm:min-h-9\b/);
+    }
+    assert.doesNotMatch(tabs[0], /bg-status-warning-dot/);
+    assert.doesNotMatch(tabs[0], /\bsr-only\b/);
+    assert.match(tabs[1], /<span[^>]*aria-hidden="true"[^>]*bg-status-warning-dot/);
+    assert.match(tabs[1], /<span[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*\(warning\)\s*<\/span>/);
+    assert.match(tabs[2], /<span[^>]*aria-hidden="true"[^>]*bg-status-warning-dot/);
+    assert.match(
+      tabs[2],
+      /<span[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*\(needs extra setup\)\s*<\/span>/,
+    );
   });
 
   it("associates labels with controls when the caller omits the id", async () => {
