@@ -12,7 +12,9 @@ let
   res = cfg.resources;
   sched = cfg.schedule;
   common = import ./common.nix { inherit lib; };
-  workstationMode = common.resolveWorkstationMode cfg.preset (sched.enable || gate.enable);
+  workstationMode = common.resolveWorkstationMode cfg.preset (
+    sched.enable || gate.enable || budgeted
+  );
 
   cgroupsFeature = "extra-experimental-features = cgroups";
   nixOptionLines = lib.splitString "\n" (lib.trim config.nix.extraOptions);
@@ -452,21 +454,13 @@ in
       resources = {
         cpuWeight = lib.mkOption {
           type = lib.types.either (lib.types.ints.between 1 10000) (lib.types.enum [ "idle" ]);
-          default =
-            if budgeted then
-              "idle"
-            else if workstationMode then
-              10
-            else
-              100;
-          defaultText = lib.literalExpression ''
-            if ownerBudgets.away != null then "idle" else if workstationMode then 10 else 100
-          '';
+          default = if workstationMode then 10 else 100;
+          defaultText = lib.literalExpression "if workstationMode then 10 else 100";
           description = ''
             cgroup v2 CPUWeight for garimpo.slice and garimpo-worker.slice (100 for
-            dedicated hosts, 10 when schedule or availabilityGate is enabled).
-            "idle" gives CI a weight of 3 against 100 for the owner's programs, and
-            they preempt it at once. workstationMode follows preset when set.
+            dedicated hosts, 10 when schedule, availabilityGate, or ownerBudgets is
+            enabled). "idle" remains available as an explicit override.
+            workstationMode follows preset when set.
           '';
         };
 
@@ -496,8 +490,7 @@ in
             "best-effort"
             "idle"
           ];
-          default = if workstationMode then "idle" else "best-effort";
-          defaultText = lib.literalExpression ''if workstationMode then "idle" else "best-effort"'';
+          default = "best-effort";
           description = "systemd IOSchedulingClass for the worker service.";
         };
 
@@ -507,15 +500,14 @@ in
             "batch"
             "idle"
           ];
-          default = if workstationMode then "idle" else "other";
-          defaultText = lib.literalExpression ''if workstationMode then "idle" else "other"'';
+          default = "other";
           description = "systemd CPUSchedulingPolicy for the worker service.";
         };
 
         nice = lib.mkOption {
           type = lib.types.ints.between (-20) 19;
-          default = if workstationMode then 19 else 0;
-          defaultText = lib.literalExpression "if workstationMode then 19 else 0";
+          default = if workstationMode then 10 else 0;
+          defaultText = lib.literalExpression "if workstationMode then 10 else 0";
           description = "Process nice priority for the worker service.";
         };
 

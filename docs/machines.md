@@ -14,13 +14,13 @@ one-time pairing token and enabling `services.garimpo-worker` with a role preset
 | `availabilityGate.maxRootDiskPercent` | unchanged | `85` (stops running job) |
 | `availabilityGate.leaseMaxRootDiskPercent` | unchanged | `80` (refuses new leases) |
 | `nixGc` (`min-free` / `max-free`) | `16 GiB` / `48 GiB`, GC at `75%` -> `70%` | `16 GiB` / `48 GiB`, GC at `75%` -> `70%` |
-| NixOS CPU/IO priority | `CPUWeight = 100`, `IOWeight = 100`, `Nice = 0` | `CPUWeight = 10`, `IOWeight = 10`, `Nice = 19`, `idle` scheduling |
+| NixOS CPU/IO priority | `CPUWeight = 100`, `IOWeight = 100`, `Nice = 0` | `CPUWeight = 10`, `IOWeight = 10`, `Nice = 10`, `other` / `best-effort` |
 | NixOS `schedule.enable` | `false` | `false` (retries via availability gate timer) |
 | macOS `mode` | `"daemon"` (`launchd.daemons`) | `"agent"` (`launchd.user.agents`) |
 | macOS `alwaysOn` | `true` (`caffeinate -s -i`) | `false` |
 | macOS QoS & Nix caps | `Standard`, `Nice = 0`, uncapped Nix | `Background`, `Nice = 19`, `LowPriorityIO`, `nixCores = 4`, `nixMaxJobs = 1` |
 | macOS gate defaults | disabled | AC power (`pmset`), 10m idle (`ioreg`), 80% lease / 85% stop disk |
-| With `ownerBudgets.away` | not needed | `CPUWeight = "idle"`, own Nix daemon, no disk or idle gate |
+| With `ownerBudgets.away` | not needed | `CPUWeight = 10`, own Nix daemon, no disk or idle gate |
 
 Leave `preset = null` (the default) to keep every option at its plain module default.
 Any option set by a preset can be overridden directly in your host config.

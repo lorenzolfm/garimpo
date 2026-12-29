@@ -506,12 +506,14 @@ in
     second, third = filler, queue()
     wait_for("three builds", lambda: len(running()) == 3 and len(builds()) >= 3)
 
-    with subtest("builds run at idle priority, inside the worker's memory limit"):
+    with subtest("builds run at low priority, inside the worker's memory limit"):
         for pid in builds():
-            assert "SCHED_IDLE" in machine.succeed(f"chrt -p {pid}")
-            assert "idle" in machine.succeed(f"ionice -p {pid}")
+            assert "SCHED_OTHER" in machine.succeed(f"chrt -p {pid}")
+            assert "best-effort" in machine.succeed(f"ionice -p {pid}")
+            assert machine.succeed(f"ps -o ni= -p {pid}").strip() == "10"
         assert machine.succeed(f"cat {SLICE}/memory.max").strip() == str(960 * 1024 * 1024)
-        assert machine.succeed("cat /sys/fs/cgroup/garimpo.slice/cpu.idle").strip() == "1"
+        assert machine.succeed("cat /sys/fs/cgroup/garimpo.slice/cpu.weight").strip() == "10"
+        assert machine.succeed("cat /sys/fs/cgroup/garimpo.slice/cpu.idle").strip() == "0"
 
     with subtest("the worker can't reach the Nix daemon of the host"):
         worker = machine.succeed("systemctl show --value -p MainPID garimpo-worker").strip()
@@ -673,14 +675,20 @@ in
         files = machine.succeed("ls -R /run/credentials")
         assert "registry-auth" not in files, files
 
-    with subtest("it runs at idle priority, inside its own memory limit and the worker's slice"):
+    with subtest("it runs at low priority, inside its own memory limit and the worker's slice"):
         limits = machine.succeed(f"cat {JOBS}/libpod-*/memory.max").split()
         assert limits == [str(256 * 1024 * 1024)], limits
         checked = 0
         for pid in machine.succeed(f"cat {JOBS}/libpod-*/cgroup.procs").split():
-            status, priority = machine.execute(f"chrt -p {pid} && ionice -p {pid}")
+            status, priority = machine.execute(
+                f"chrt -p {pid} && ionice -p {pid} && ps -o ni= -p {pid}"
+            )
             if status == 0:
-                assert "SCHED_IDLE" in priority and "\nidle" in priority, priority
+                assert (
+                    "SCHED_OTHER" in priority
+                    and "\nbest-effort" in priority
+                    and priority.splitlines()[-1].strip() == "10"
+                ), priority
                 checked += 1
         assert checked >= 2, checked
 
