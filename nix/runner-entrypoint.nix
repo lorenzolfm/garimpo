@@ -2659,17 +2659,20 @@ let
         }
 
         test_mutation_stryker_outputs_dir_symlinks_and_sigterm() {
-          local root data tmp work report args_log status=0 mode ready pid
+          local root data tmp work bin_dir report args_log status=0 mode ready pid
           root="$(mktemp --directory "$NIX_BUILD_TOP/stryker.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
           work="$root/repo"
+          bin_dir="$root/bin"
           args_log="$root/args.log"
           report="$data/projects/web/reports/stryker-1"
-          mkdir --parents "$data" "$tmp" "$work/frontend"
+          mkdir --parents "$data" "$tmp" "$work/frontend" "$bin_dir"
+          ln -s ${mockStryker} "$bin_dir/stryker"
 
           (
             cd "$work"
+            PATH="$bin_dir:$PATH" \
             TMPDIR="$tmp" \
             GARIMPO_RUN_ID="stryker-1" \
             GARIMPO_PROJECT="web" \
@@ -2680,7 +2683,7 @@ let
             GARIMPO_COMMIT_SHA="a1b2c3d" \
             GARIMPO_DATA_DIR="$data" \
             MOCK_ARGS_LOG="$args_log" \
-              garimpo-job-run ${mockStryker} run --concurrency 2
+              garimpo-job-run stryker run --concurrency 2
           ) || status=$?
 
           assert_eq "$status" "0" "stryker exit code"
@@ -2704,6 +2707,7 @@ let
           status=0
           (
             cd "$work"
+            PATH="$bin_dir:$PATH" \
             TMPDIR="$tmp" \
             GARIMPO_RUN_ID="stryker-link" \
             GARIMPO_PROJECT="web" \
@@ -2713,7 +2717,7 @@ let
             GARIMPO_COMMIT_SHA="a1b2c3d" \
             GARIMPO_DATA_DIR="$data" \
             MOCK_MODE="symlink" \
-              garimpo-job-run ${mockStryker} run > /dev/null 2>&1
+              garimpo-job-run stryker run > /dev/null 2>&1
           ) || status=$?
           assert_eq "$status" "1" "symlinked stryker report rejected"
 
@@ -2721,6 +2725,7 @@ let
           for bad_flag in "--reporters" "--buildCommand=id" "-bid" "--plugins=evil" \
             "--testRunner=command" "--configFile=evil.mjs" "--" "evil.config.mjs"; do
             status=0
+            PATH="$bin_dir:$PATH" \
             TMPDIR="$tmp" \
             GARIMPO_RUN_ID="stryker-bad-flag" \
             GARIMPO_PROJECT="web" \
@@ -2729,13 +2734,14 @@ let
             GARIMPO_MUTATION_TOOL="stryker" \
             GARIMPO_COMMIT_SHA="a1b2c3d" \
             GARIMPO_DATA_DIR="$data" \
-              garimpo-job-run ${mockStryker} run "$bad_flag" > /dev/null 2>&1 || status=$?
+              garimpo-job-run stryker run "$bad_flag" > /dev/null 2>&1 || status=$?
             assert_eq "$status" "64" "stryker forbidden arg rejected: $bad_flag"
           done
 
           local overlong_dir
           overlong_dir="$(printf 'a%.0s' {1..257})"
           status=0
+          PATH="$bin_dir:$PATH" \
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="stryker-long-dir" \
           GARIMPO_PROJECT="web" \
@@ -2745,12 +2751,13 @@ let
           GARIMPO_MUTATION_DIR="$overlong_dir" \
           GARIMPO_COMMIT_SHA="a1b2c3d" \
           GARIMPO_DATA_DIR="$data" \
-            garimpo-job-run ${mockStryker} run > /dev/null 2>&1 || status=$?
+            garimpo-job-run stryker run > /dev/null 2>&1 || status=$?
           assert_eq "$status" "64" "overlong GARIMPO_MUTATION_DIR rejected"
 
           status=0
           (
             cd "$work"
+            PATH="$bin_dir:$PATH" \
             TMPDIR="$tmp" \
             GARIMPO_RUN_ID="stryker-glob-dir" \
             GARIMPO_PROJECT="web" \
@@ -2760,11 +2767,12 @@ let
             GARIMPO_MUTATION_DIR="front*" \
             GARIMPO_COMMIT_SHA="a1b2c3d" \
             GARIMPO_DATA_DIR="$data" \
-              garimpo-job-run ${mockStryker} run > /dev/null 2>&1
+              garimpo-job-run stryker run > /dev/null 2>&1
           ) || status=$?
           assert_eq "$status" "1" "glob in GARIMPO_MUTATION_DIR must not expand to frontend"
 
           status=0
+          PATH="$bin_dir:$PATH" \
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="stryker-bad-tool" \
           GARIMPO_PROJECT="web" \
@@ -2773,10 +2781,11 @@ let
           GARIMPO_MUTATION_TOOL="unknown" \
           GARIMPO_COMMIT_SHA="a1b2c3d" \
           GARIMPO_DATA_DIR="$data" \
-            garimpo-job-run ${mockStryker} run > /dev/null 2>&1 || status=$?
+            garimpo-job-run stryker run > /dev/null 2>&1 || status=$?
           assert_eq "$status" "64" "unknown GARIMPO_MUTATION_TOOL rejected"
 
           ready="$root/stryker-ready"
+          PATH="$bin_dir:$PATH" \
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="stryker-term" \
           GARIMPO_PROJECT="web" \
@@ -2787,7 +2796,7 @@ let
           GARIMPO_DATA_DIR="$data" \
           MOCK_MODE="sigterm" \
           MOCK_READY_FILE="$ready" \
-            garimpo-job-run ${mockStryker} run &
+            garimpo-job-run stryker run &
           pid=$!
           for _ in $(seq 1 50); do
             [ -f "$ready" ] && break
