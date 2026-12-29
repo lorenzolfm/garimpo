@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { assertInvariant } from "$lib/invariant";
   import {
     resolveLiveRefreshAnnouncement,
     resolveLiveRefreshIndicator,
@@ -31,6 +32,20 @@
 
   const liveState = $derived(resolveLiveRefreshState(paused, status));
   const indicator = $derived(resolveLiveRefreshIndicator(liveState));
+  const isDisabled = $derived.by(() => {
+    assertInvariant(
+      typeof disabled === "boolean",
+      `disabled must be a boolean, got ${String(disabled)}`,
+    );
+    return disabled;
+  });
+  const isRefreshing = $derived.by(() => {
+    assertInvariant(
+      typeof refreshing === "boolean",
+      `refreshing must be a boolean, got ${String(refreshing)}`,
+    );
+    return refreshing;
+  });
 
   let announcement = $state("");
   let previousState: LiveRefreshState | undefined;
@@ -65,7 +80,7 @@
 
   <button
     type="button"
-    {disabled}
+    disabled={isDisabled}
     onclick={onToggle}
     class="inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs
            font-medium text-fg-primary transition-colors hover:bg-surface-elevated
@@ -90,22 +105,22 @@
 
     <button
       type="button"
-      aria-busy={refreshing}
-      disabled={refreshing}
+      aria-busy={isRefreshing}
+      aria-disabled={isRefreshing}
       onclick={() => {
-        if (!refreshing) {
+        if (!isRefreshing) {
           onRefresh();
         }
       }}
       class={[
         "inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs",
         "font-medium text-fg-secondary transition-colors",
-        refreshing
+        isRefreshing
           ? "cursor-wait bg-surface-elevated/60"
           : "hover:bg-surface-elevated hover:text-fg-primary",
       ]}
     >
-      {#if refreshing}
+      {#if isRefreshing}
         <svg
           aria-hidden="true"
           viewBox="0 0 16 16"

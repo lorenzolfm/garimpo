@@ -213,7 +213,6 @@
     },
     errorMessage: "Refreshing projects failed:",
     enabled: () => !pollingPausedByForm,
-    canRefresh: () => !pollingPausedByForm,
   });
 
   function openDispatchModal(project: DispatchRunProject) {

@@ -160,6 +160,27 @@ describe("runs helpers", () => {
       ),
       "/runs?project=42&branch=main&trigger=push&actor=bob&sha=1234abcd",
     );
+
+    const partial = /** @type {import("../src/lib/runs").RunsFilters} */ (
+      /** @type {unknown} */ ({ projectId: null, state: null })
+    );
+    assert.deepEqual(
+      runsLib.mergeValidTextFilterDrafts(partial, {
+        branch: "bad ref",
+        actor: "-bad",
+        sha: "abc",
+      }),
+      { projectId: null, state: null, branch: null, actor: null, sha: null },
+    );
+
+    assert.throws(
+      () =>
+        runsLib.mergeValidTextFilterDrafts(
+          current,
+          /** @type {any} */ ({ branch: 123, actor: "", sha: "" }),
+        ),
+      /text filter draft must be a string/,
+    );
   });
 
   it("identifies rerunnable job states", () => {

@@ -1100,19 +1100,51 @@ export function isValidShaFilter(value: string): boolean {
   return COMMIT_PREFIX_PATTERN.test(value);
 }
 
+function resolveValidTextFilterDraft(
+  rawDraft: string,
+  currentValue: string | null | undefined,
+  normalize: (raw: string | null | undefined) => string | null,
+  isValid: (value: string) => boolean,
+): string | null {
+  assertInvariant(typeof rawDraft === "string", "text filter draft must be a string");
+  assertInvariant(
+    currentValue === null || currentValue === undefined || typeof currentValue === "string",
+    "current text filter must be a string, null, or undefined",
+  );
+  const normalized = normalize(rawDraft);
+  if (normalized === null) {
+    return null;
+  }
+  if (isValid(normalized)) {
+    return normalized;
+  }
+  return currentValue ?? null;
+}
+
 export function mergeValidTextFilterDrafts(
   current: RunsFilters,
   drafts: RunsTextDrafts,
 ): RunsFilters {
-  const branchDraft = normalizeBranchFilter(drafts.branch);
-  const actorDraft = normalizeActorFilter(drafts.actor);
-  const shaDraft = normalizeShaFilter(drafts.sha);
+  assertInvariant(
+    current !== null && typeof current === "object",
+    "current filters must be an object",
+  );
+  assertInvariant(drafts !== null && typeof drafts === "object", "text drafts must be an object");
   return {
     ...current,
-    branch:
-      branchDraft === null ? null : isValidBranchFilter(branchDraft) ? branchDraft : current.branch,
-    actor: actorDraft === null ? null : isValidActorFilter(actorDraft) ? actorDraft : current.actor,
-    sha: shaDraft === null ? null : isValidShaFilter(shaDraft) ? shaDraft : current.sha,
+    branch: resolveValidTextFilterDraft(
+      drafts.branch,
+      current.branch,
+      normalizeBranchFilter,
+      isValidBranchFilter,
+    ),
+    actor: resolveValidTextFilterDraft(
+      drafts.actor,
+      current.actor,
+      normalizeActorFilter,
+      isValidActorFilter,
+    ),
+    sha: resolveValidTextFilterDraft(drafts.sha, current.sha, normalizeShaFilter, isValidShaFilter),
   };
 }
 
@@ -1121,7 +1153,13 @@ export function buildRunsFilterLinkUrl(
   drafts: RunsTextDrafts,
   overrides: Partial<RunsFilters>,
 ): string {
-  return buildRunsUrl({ ...mergeValidTextFilterDrafts(current, drafts), ...overrides });
+  assertInvariant(
+    overrides !== null && typeof overrides === "object",
+    "filter overrides must be an object",
+  );
+  const url = buildRunsUrl({ ...mergeValidTextFilterDrafts(current, drafts), ...overrides });
+  assertInvariant(url === "/runs" || url.startsWith("/runs?"), `unexpected runs url: ${url}`);
+  return url;
 }
 
 export function buildRunsUrl(filters: Partial<RunsFilters>, show?: number): string {

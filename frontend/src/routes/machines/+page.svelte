@@ -503,7 +503,6 @@
     },
     errorMessage: "Refreshing machines failed:",
     enabled: () => !controlsActive,
-    canRefresh: () => !controlsActive,
   });
 
   $effect(() => {
