@@ -113,6 +113,7 @@ let
     requiredDirs = [
       "data"
       "tmp"
+      "workspace"
     ];
     checkJobRun = true;
     extraRuntimeInputs = [ pkgs.gnused ];
@@ -154,10 +155,6 @@ let
         fi
       done
 
-      if [ ! -d "$rootfs/workspace" ] || [ -L "$rootfs/workspace" ]; then
-        echo "mutants image /workspace must be a real directory" >&2
-        exit 1
-      fi
       for required_file in \
         Cargo.toml \
         Cargo.lock \
