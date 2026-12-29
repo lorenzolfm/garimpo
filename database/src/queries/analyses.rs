@@ -13,8 +13,11 @@ pub const INSIGHTS_PER_ANALYSIS_MAX: u16 = 8;
 pub const EVIDENCE_PER_INSIGHT_MAX: u16 = 8;
 pub const SUGGESTIONS_PER_ANALYSIS_MAX: u16 = 5;
 pub const REJECTIONS_PER_ANALYSIS_MAX: u16 = PROPOSALS_PER_ANALYSIS_MAX + INSIGHTS_PER_ANALYSIS_MAX;
+pub const CONTEXT_FILES_PER_ANALYSIS_MAX: u16 =
+    crate::queries::loops::CONTEXT_ITEMS_PER_PROJECT_MAX;
 
 const _: () = assert!(SUGGESTIONS_PER_ANALYSIS_MAX <= REJECTIONS_PER_ANALYSIS_MAX);
+const _: () = assert!(LISTED_MAX.checked_mul(CONTEXT_FILES_PER_ANALYSIS_MAX).is_some());
 
 pub const TITLES_COMPARED_MAX: u16 = 500;
 pub const OPTED_IN_MAX: u16 = 200;
@@ -1275,6 +1278,141 @@ pub async fn insert_rejections(
         .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextFileOutcome {
+    Loaded {
+        commit_sha: crate::types::Commit,
+        byte_len: crate::types::NonNegativeInteger,
+    },
+    Missing {
+        commit_sha: crate::types::Commit,
+    },
+    Oversized {
+        commit_sha: crate::types::Commit,
+        byte_len: Option<crate::types::NonNegativeInteger>,
+    },
+    Unreadable {
+        commit_sha: Option<crate::types::Commit>,
+    },
+}
+
+impl ContextFileOutcome {
+    #[must_use]
+    pub fn loaded(
+        commit_sha: crate::types::Commit,
+        byte_len: crate::types::NonNegativeInteger,
+    ) -> Self {
+        assert!(
+            usize::try_from(*byte_len)
+                .is_ok_and(|len| len <= crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+        );
+        Self::Loaded { commit_sha, byte_len }
+    }
+
+    #[must_use]
+    pub fn oversized(
+        commit_sha: crate::types::Commit,
+        byte_len: Option<crate::types::NonNegativeInteger>,
+    ) -> Self {
+        assert!(byte_len.is_none_or(|len| {
+            usize::try_from(*len)
+                .is_ok_and(|value| value > crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+        }));
+        Self::Oversized { commit_sha, byte_len }
+    }
+
+    #[must_use]
+    pub const fn status(self) -> crate::types::loops::ContextFileStatus {
+        match self {
+            Self::Loaded { .. } => crate::types::loops::ContextFileStatus::Loaded,
+            Self::Missing { .. } => crate::types::loops::ContextFileStatus::Missing,
+            Self::Oversized { .. } => crate::types::loops::ContextFileStatus::Oversized,
+            Self::Unreadable { .. } => crate::types::loops::ContextFileStatus::Unreadable,
+        }
+    }
+
+    #[must_use]
+    pub const fn commit_sha(self) -> Option<crate::types::Commit> {
+        match self {
+            Self::Loaded { commit_sha, .. }
+            | Self::Missing { commit_sha }
+            | Self::Oversized { commit_sha, .. } => Some(commit_sha),
+            Self::Unreadable { commit_sha } => commit_sha,
+        }
+    }
+
+    #[must_use]
+    pub const fn byte_len(self) -> Option<crate::types::NonNegativeInteger> {
+        match self {
+            Self::Loaded { byte_len, .. } => Some(byte_len),
+            Self::Oversized { byte_len, .. } => byte_len,
+            Self::Missing { .. } | Self::Unreadable { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewContextFile {
+    pub title: crate::types::loops::LoopName,
+    pub file_path: crate::types::loops::ContextFilePath,
+    pub outcome: ContextFileOutcome,
+}
+
+pub async fn replace_context_files(
+    connection: &mut crate::WriteConnection<'_>,
+    analysis_id: crate::types::AnalysisId,
+    files: &[NewContextFile],
+) -> Result<(), crate::Error> {
+    assert!(files.len() <= usize::from(CONTEXT_FILES_PER_ANALYSIS_MAX));
+    let deleted = diesel::delete(
+        crate::schema::analysis_context_files::table
+            .filter(crate::schema::analysis_context_files::analysis_id.eq(analysis_id)),
+    )
+    .execute_any(connection)
+    .await?;
+    assert!(deleted <= usize::from(CONTEXT_FILES_PER_ANALYSIS_MAX));
+    if files.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            match file.outcome {
+                ContextFileOutcome::Loaded { byte_len, .. } => {
+                    assert!(
+                        usize::try_from(*byte_len)
+                            .is_ok_and(|len| len <= crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+                    );
+                },
+                ContextFileOutcome::Oversized { byte_len: Some(byte_len), .. } => {
+                    assert!(
+                        usize::try_from(*byte_len)
+                            .is_ok_and(|len| len > crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+                    );
+                },
+                ContextFileOutcome::Missing { .. }
+                | ContextFileOutcome::Oversized { byte_len: None, .. }
+                | ContextFileOutcome::Unreadable { .. } => {},
+            }
+            (
+                crate::schema::analysis_context_files::analysis_id.eq(analysis_id),
+                crate::schema::analysis_context_files::position.eq(position(index)),
+                crate::schema::analysis_context_files::title.eq(&file.title),
+                crate::schema::analysis_context_files::file_path.eq(&file.file_path),
+                crate::schema::analysis_context_files::commit_sha.eq(file.outcome.commit_sha()),
+                crate::schema::analysis_context_files::byte_len.eq(file.outcome.byte_len()),
+                crate::schema::analysis_context_files::status.eq(file.outcome.status()),
+            )
+        })
+        .collect();
+    let count = rows.len();
+    diesel::insert_into(crate::schema::analysis_context_files::table)
+        .values(rows)
+        .execute_exact(connection, count)
+        .await
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Known {
     pub proposals: usize,
@@ -1548,6 +1686,91 @@ pub struct Rejection {
     pub item: crate::types::analyses::AnalysisItem,
     pub title: crate::types::insights::InsightTitle,
     pub reason: crate::types::analyses::AnalysisRejection,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::analysis_context_files)]
+struct ContextFileRow {
+    analysis_id: crate::types::AnalysisId,
+    title: crate::types::loops::LoopName,
+    file_path: crate::types::loops::ContextFilePath,
+    commit_sha: Option<crate::types::Commit>,
+    byte_len: Option<crate::types::NonNegativeInteger>,
+    status: crate::types::loops::ContextFileStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextFile {
+    pub analysis_id: crate::types::AnalysisId,
+    pub title: crate::types::loops::LoopName,
+    pub file_path: crate::types::loops::ContextFilePath,
+    pub outcome: ContextFileOutcome,
+}
+
+impl TryFrom<ContextFileRow> for ContextFile {
+    type Error = crate::Error;
+
+    fn try_from(row: ContextFileRow) -> Result<Self, Self::Error> {
+        let outcome = match (row.status, row.commit_sha, row.byte_len) {
+            (crate::types::loops::ContextFileStatus::Loaded, Some(commit_sha), Some(byte_len))
+                if usize::try_from(*byte_len)
+                    .is_ok_and(|len| len <= crate::types::loops::CONTEXT_FILE_BYTES_MAX) =>
+            {
+                ContextFileOutcome::Loaded { commit_sha, byte_len }
+            },
+            (crate::types::loops::ContextFileStatus::Missing, Some(commit_sha), None) => {
+                ContextFileOutcome::Missing { commit_sha }
+            },
+            (crate::types::loops::ContextFileStatus::Oversized, Some(commit_sha), byte_len)
+                if byte_len.is_none_or(|len| {
+                    usize::try_from(*len)
+                        .is_ok_and(|value| value > crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+                }) =>
+            {
+                ContextFileOutcome::Oversized { commit_sha, byte_len }
+            },
+            (crate::types::loops::ContextFileStatus::Unreadable, commit_sha, None) => {
+                ContextFileOutcome::Unreadable { commit_sha }
+            },
+            _ => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!(
+                        "analysis_context_files row for analysis {} violates fields_by_status",
+                        *row.analysis_id
+                    )
+                    .into(),
+                )));
+            },
+        };
+        Ok(Self {
+            analysis_id: row.analysis_id,
+            title: row.title,
+            file_path: row.file_path,
+            outcome,
+        })
+    }
+}
+
+pub async fn context_files_of(
+    connection: &mut crate::ReadConnection<'_>,
+    analyses: &[crate::types::AnalysisId],
+) -> Result<Vec<ContextFile>, crate::Error> {
+    assert!(analyses.len() <= usize::from(LISTED_MAX));
+    if analyses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = crate::schema::analysis_context_files::table
+        .filter(crate::schema::analysis_context_files::analysis_id.eq_any(analyses))
+        .order((
+            crate::schema::analysis_context_files::analysis_id.asc(),
+            crate::schema::analysis_context_files::position.asc(),
+        ))
+        .select(ContextFileRow::as_select())
+        .load_up_to(connection, const { nonzero(LISTED_MAX * CONTEXT_FILES_PER_ANALYSIS_MAX) })
+        .await?;
+    rows.into_iter().map(ContextFile::try_from).collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

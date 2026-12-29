@@ -306,6 +306,14 @@ async fn serve(
             let fetcher: std::sync::Arc<dyn features::github::RepoFileFetcher> = cloned;
             fetcher
         });
+    let context_file_reader: Option<
+        std::sync::Arc<dyn features::analyses::context_files::ContextFileReader>,
+    > = github_client.as_ref().map(|client| {
+        let cloned = std::sync::Arc::clone(client);
+        let reader: std::sync::Arc<dyn features::analyses::context_files::ContextFileReader> =
+            cloned;
+        reader
+    });
     let issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>> =
         github_client.as_ref().map(|client| {
             let cloned = std::sync::Arc::clone(client);
@@ -402,6 +410,7 @@ async fn serve(
         clone_token_minter,
         accessible_repo_lister,
         repo_file_fetcher,
+        context_file_reader,
         issue_opener,
         nar_writer,
         nar_reader,
