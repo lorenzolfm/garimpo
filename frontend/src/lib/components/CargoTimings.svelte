@@ -13,10 +13,16 @@
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import DiagnosticSection from "$lib/components/ui/DiagnosticSection.svelte";
   import SegmentedToggle, {
     type SegmentedToggleOption,
   } from "$lib/components/ui/SegmentedToggle.svelte";
   import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+  import {
+    formatDurationSeconds,
+    MISSING_DURATION_LABEL,
+    MISSING_DURATION_SYMBOL,
+  } from "$lib/diagnostic-duration";
 
   const MAX_VISIBLE_CRATES = 6;
   const MAX_SUMMARY_CRATES = 8;
@@ -49,12 +55,33 @@
       cacheMissesOnly = false;
     }
   });
-  const seconds = $derived(
+  const rebuildSeconds = $derived(
     rebuilds.reduce<number | null>(
       (sum, timing) => (sum === null || timing.seconds === null ? null : sum + timing.seconds),
       0,
     ),
   );
+  const rebuildDuration = $derived(formatDurationSeconds(rebuildSeconds));
+  const totalSeconds = $derived(
+    timings.length > 0
+      ? timings.reduce<number | null>(
+          (sum, timing) => (sum === null || timing.seconds === null ? null : sum + timing.seconds),
+          0,
+        )
+      : null,
+  );
+  const totalDuration = $derived(formatDurationSeconds(totalSeconds));
+  const sectionMeta = $derived(
+    `${timings.length} ${timings.length === 1 ? "command" : "commands"}${
+      totalDuration !== null ? ` · ${totalDuration}` : ""
+    }`,
+  );
+  const disclosureLabel = $derived(
+    `Cargo commands (${
+      effectiveCacheMissesOnly ? `${visibleTimings.length} of ${timings.length}` : timings.length
+    })`,
+  );
+  const disclosureMeta = $derived(totalDuration !== null ? `${totalDuration} total` : undefined);
   const packages = $derived(perPackageMisses(timings));
   const rebuiltCrates = $derived.by(() => {
     const names = new Set<string>();
@@ -64,12 +91,7 @@
     return [...names];
   });
 
-  function duration(totalSeconds: number) {
-    return `${Number(totalSeconds.toFixed(2))}s`;
-  }
-
-  function handleDetailsToggle(event: Event & { currentTarget: HTMLDetailsElement }) {
-    const nextOpen = event.currentTarget.open;
+  function handleDetailsToggle(nextOpen: boolean) {
     if (nextOpen !== isOpen) {
       detailsOpenOverride = nextOpen;
     }
@@ -97,41 +119,63 @@
   }
 </script>
 
-<section class="space-y-2 border-b border-border-subtle px-5 py-3 text-sm">
-  {#if hasCacheMisses}
-    <AlertBanner tone="warning" title="Possible dependency cache miss">
-      <p>
-        After restoring cached dependencies, Cargo ran {externalWork(count)}.{#if seconds !== null}
-          {" "}The affected commands took {duration(seconds)} in total.{/if}
-      </p>
-      {#if rebuiltCrates.length > 0}
-        <p class="mt-1 font-mono text-xs wrap-anywhere text-fg-secondary">
-          Observed crates: {formatCrateList(rebuiltCrates, MAX_SUMMARY_CRATES)}
+<DiagnosticSection
+  title="Cargo Commands"
+  meta={sectionMeta}
+  {disclosureLabel}
+  {disclosureMeta}
+  disclosureOpen={isOpen}
+  onDisclosureToggle={handleDetailsToggle}
+>
+  {#snippet badges()}
+    {#if hasCacheMisses}
+      <StatusBadge
+        tone="warning"
+        label={`${count} ${count === 1 ? "cache miss" : "cache misses"}`}
+        size="sm"
+        live={false}
+      />
+    {/if}
+  {/snippet}
+
+  {#snippet alert()}
+    {#if hasCacheMisses}
+      <AlertBanner tone="warning" title="Possible dependency cache miss">
+        <p class="tabular-nums">
+          After restoring cached dependencies, Cargo ran {externalWork(
+            count,
+          )}.{#if rebuildDuration !== null}
+            {" "}The affected commands took {rebuildDuration} in total.{/if}
         </p>
-      {/if}
-      {#each packages as group}
-        <p class="mt-2">
-          <code class="block break-all text-xs">
-            {#if group.derivation}{group.derivation}&gt;{/if}
-            {group.command}
-          </code>
-          {externalWork(group.external)} ·
-          {#if group.seconds === null}
-            {group.commands} per-crate commands
-          {:else}
-            {duration(group.seconds)} across all {group.commands} per-crate commands
-          {/if}
-        </p>
-      {/each}
-    </AlertBanner>
-  {/if}
-  <details open={isOpen} ontoggle={handleDetailsToggle}>
-    <summary class="cursor-pointer font-semibold text-fg-primary">
-      Cargo commands ({effectiveCacheMissesOnly
-        ? `${visibleTimings.length} of ${timings.length}`
-        : timings.length})
-    </summary>
-    <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+        {#if rebuiltCrates.length > 0}
+          <p class="mt-1 font-mono text-xs wrap-anywhere text-fg-secondary">
+            Observed crates: {formatCrateList(rebuiltCrates, MAX_SUMMARY_CRATES)}
+          </p>
+        {/if}
+        {#each packages as group}
+          {@const groupDuration = formatDurationSeconds(group.seconds)}
+          <p class="mt-2 tabular-nums">
+            <code class="block break-all text-xs">
+              {#if group.derivation}{group.derivation}&gt;{/if}
+              {group.command}
+            </code>
+            {externalWork(group.external)} ·
+            {#if groupDuration === null}
+              {group.commands} per-crate commands
+            {:else}
+              {groupDuration} across all {group.commands} per-crate commands
+            {/if}
+          </p>
+        {/each}
+      </AlertBanner>
+    {/if}
+  {/snippet}
+
+  {#snippet disclosure()}
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle
+             px-3 py-2"
+    >
       <CheckboxInput
         label="Cache misses only"
         bind:checked={
@@ -159,12 +203,12 @@
       density="compact"
       caption="Cargo command timings"
       columns={commandColumns}
-      class="mt-2 rounded-control border border-border-subtle"
     >
       {#each visibleTimings as timing}
         {@const status = statuses[timing.status]}
         {@const crateSummary = formatCrateList(timing.crates, MAX_VISIBLE_CRATES)}
         {@const missed = hasCacheMiss(timing)}
+        {@const formattedDuration = formatDurationSeconds(timing.seconds)}
         <tr class="transition-colors hover:bg-surface-subtle">
           <td class="px-4 py-2 font-mono text-xs text-fg-primary">
             <div class="break-all">
@@ -189,17 +233,24 @@
           </td>
           <td
             class={[
-              "px-4 py-2 text-right font-mono text-xs whitespace-nowrap",
+              "px-4 py-2 text-right font-mono text-xs whitespace-nowrap tabular-nums",
               missed ? "text-status-warning-text" : "text-fg-secondary",
             ]}
           >
             {timing.external}
           </td>
-          <td class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-secondary">
-            {timing.seconds !== null ? `${timing.seconds}s` : "—"}
+          <td
+            class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-secondary
+                   tabular-nums"
+          >
+            {#if formattedDuration !== null}
+              {formattedDuration}
+            {:else}
+              <span aria-label={MISSING_DURATION_LABEL}>{MISSING_DURATION_SYMBOL}</span>
+            {/if}
           </td>
         </tr>
       {/each}
     </DataTable>
-  </details>
-</section>
+  {/snippet}
+</DiagnosticSection>

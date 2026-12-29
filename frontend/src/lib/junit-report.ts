@@ -3,23 +3,13 @@ import type {
   JunitTestFailure,
   JunitTestReport,
 } from "$lib/proto/garimpo/v1/control";
+import { formatDurationMs } from "./diagnostic-duration.ts";
 import { assertInvariant } from "./invariant.ts";
 
 export const JUNIT_FAILURES_PER_JOB_MAX = 200;
 
 export function formatTestDuration(ms: number | undefined): string | null {
-  if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
-    return null;
-  }
-  if (ms < 1000) {
-    return `${Math.round(ms)}ms`;
-  }
-  if (ms < 60_000) {
-    return `${(ms / 1000).toFixed(2)}s`;
-  }
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = (ms % 60_000) / 1000;
-  return `${minutes}m ${seconds.toFixed(1)}s`;
+  return formatDurationMs(ms);
 }
 
 export function formatFailureDisplayName(failure: JunitTestFailure): string {
