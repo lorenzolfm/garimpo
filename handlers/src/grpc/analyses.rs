@@ -447,9 +447,14 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             (true, false) => database::queries::analyses::Renders::Pages,
             (false, false) => database::queries::analyses::Renders::Nothing,
         };
-        let leased = features::analyses::lease(&self.state.database, analyst_id, renders)
-            .await
-            .map_err(|error| token_status(&error))?;
+        let leased = features::analyses::lease(
+            &self.state.database,
+            analyst_id,
+            renders,
+            self.state.context_file_reader.as_deref(),
+        )
+        .await
+        .map_err(|error| token_status(&error))?;
         let assignment = match leased {
             features::analyses::LeaseOutcome::QueueEmpty => None,
             features::analyses::LeaseOutcome::Leased(assignment) => {

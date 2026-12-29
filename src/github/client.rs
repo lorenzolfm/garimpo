@@ -3370,6 +3370,146 @@ impl features::github::RepoFileFetcher for Client {
     }
 }
 
+impl Client {
+    async fn resolve_branch_head_inner(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        default_branch: &str,
+    ) -> Result<Option<database::types::Commit>, GithubError> {
+        let path =
+            format!("/repos/{}/{}/git/ref/heads/{default_branch}", owner.as_str(), repo.as_str());
+        let path_ref = path.as_str();
+        let expected_ref = format!("refs/heads/{default_branch}");
+        let (reference, _) = self
+            .with_installation_refresh(
+                owner,
+                repo,
+                hint_installation_id,
+                TokenInvalidation::OnInstallationChange,
+                |installation_id| async move {
+                    let (mut token, origin) = self
+                        .get_or_mint_repo_scoped_token(
+                            installation_id,
+                            repo,
+                            RepoTokenScope::ContentsRead,
+                        )
+                        .await?;
+                    let mut response: Result<GitReference, GithubError> =
+                        self.send_get(path_ref, token.bearer.as_str()).await;
+                    if origin == TokenOrigin::Cached
+                        && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+                    {
+                        self.contents_tokens.lock().await.remove_rejected(&token);
+                        (token, _) = self
+                            .get_or_mint_repo_scoped_token(
+                                installation_id,
+                                repo,
+                                RepoTokenScope::ContentsRead,
+                            )
+                            .await?;
+                        response = self.send_get(path_ref, token.bearer.as_str()).await;
+                    }
+                    if matches!(response, Err(GithubError::HttpStatus { status: 401, .. })) {
+                        self.contents_tokens.lock().await.remove_rejected(&token);
+                    }
+                    response
+                },
+            )
+            .await?;
+        if reference.name != expected_ref {
+            return Ok(None);
+        }
+        Ok(reference.object.sha.parse().ok())
+    }
+}
+
+fn parse_oversized_bytes(message: &str) -> Option<usize> {
+    let rest = message.strip_prefix("repository file is ")?;
+    let digits = rest.split_once(" bytes, exceeding maximum ")?.0;
+    digits.parse().ok()
+}
+
+impl features::analyses::context_files::ContextFileReader for Client {
+    fn resolve_default_branch_head<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repository: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        default_branch: &'a str,
+    ) -> features::analyses::context_files::BranchHeadFuture<'a> {
+        Box::pin(async move {
+            match tokio::time::timeout(
+                OPERATION_TIMEOUT,
+                self.resolve_branch_head_inner(owner, repository, installation_id, default_branch),
+            )
+            .await
+            {
+                Ok(Ok(sha)) => sha,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        %error,
+                        default_branch,
+                        "failed to resolve default branch head commit for loop context"
+                    );
+                    None
+                },
+                Err(_) => None,
+            }
+        })
+    }
+
+    fn fetch_context_file<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repository: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        file_path: &'a str,
+        commit_sha: database::types::Commit,
+        max_bytes: usize,
+    ) -> features::analyses::context_files::ContextFileFuture<'a> {
+        Box::pin(async move {
+            match self
+                .fetch_repo_file(
+                    owner,
+                    repository,
+                    installation_id,
+                    file_path,
+                    commit_sha.as_str(),
+                    max_bytes,
+                )
+                .await
+            {
+                Ok(RepoFileFetch { file: RepoFileLookup::Found(content), .. }) => {
+                    features::analyses::context_files::ContextFileFetch::Loaded(content)
+                },
+                Ok(RepoFileFetch { file: RepoFileLookup::NotFound, .. }) => {
+                    features::analyses::context_files::ContextFileFetch::Missing
+                },
+                Err(GithubError::InvalidResponse(message)) => {
+                    if let Some(bytes) = parse_oversized_bytes(&message) {
+                        features::analyses::context_files::ContextFileFetch::Oversized {
+                            bytes: Some(bytes),
+                        }
+                    } else {
+                        features::analyses::context_files::ContextFileFetch::Unreadable
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        file_path,
+                        commit = commit_sha.as_str(),
+                        "failed to fetch loop context file"
+                    );
+                    features::analyses::context_files::ContextFileFetch::Unreadable
+                },
+            }
+        })
+    }
+}
+
 fn parse_tracked_issue(
     response: TrackedIssueResponse,
     owner: &database::types::GithubLogin,

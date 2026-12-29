@@ -563,6 +563,8 @@ async fn the_next_run_learns_why_a_suggestion_was_dismissed() {
         title: "House rules".to_owned(),
         url: None,
         body: Some("Never raise a timeout.".to_owned()),
+        file_path: None,
+        as_instruction: false,
     };
     let request = bench.analyses.with_session(request);
     let added = bench.loops.clone().add_context_item(request).await.unwrap().into_inner();

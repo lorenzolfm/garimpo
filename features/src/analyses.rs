@@ -1,5 +1,6 @@
 pub mod answer;
 pub mod ask;
+pub mod context_files;
 pub mod issue;
 pub mod quotes;
 pub mod reflect;
@@ -569,6 +570,7 @@ pub async fn lease(
     pool: &database::Pool,
     analyst_id: database::types::AnalystId,
     renders: database::queries::analyses::Renders,
+    context_file_reader: Option<&dyn context_files::ContextFileReader>,
 ) -> Result<LeaseOutcome, Error> {
     let (token, digest) = crate::mcp_tokens::generate_token()?;
     let leased = pool
@@ -603,9 +605,31 @@ pub async fn lease(
             Ok(Some((analysis, background)))
         })
         .await?;
-    let Some((analysis, background)) = leased else {
+    let Some((analysis, mut background)) = leased else {
         return Ok(LeaseOutcome::QueueEmpty);
     };
+    if let Some(looking) = background.task.looking_mut() {
+        let loaded = context_files::load_for_run(
+            context_file_reader,
+            &looking.project_repo,
+            &looking.context,
+        )
+        .await;
+        if !loaded.recorded.is_empty() {
+            let analysis_id = analysis.id;
+            let recorded = loaded.recorded;
+            pool.write(async move |connection| {
+                database::queries::analyses::replace_context_files(
+                    connection,
+                    analysis_id,
+                    &recorded,
+                )
+                .await
+            })
+            .await?;
+        }
+        looking.repo_files = loaded.bodies;
+    }
     Ok(LeaseOutcome::Leased(Box::new(Assignment {
         prompt: ask::prompt(&background),
         schema: answer::schema(&analysis.ask()),

@@ -27,6 +27,7 @@ pub struct ProjectLoops {
     pub project: ProjectRef,
     pub context: Vec<database::queries::loops::ContextItem>,
     pub loops: Vec<LoopSummary>,
+    pub context_files: Vec<database::queries::analyses::ContextFile>,
 }
 
 const ONE: std::num::NonZeroU16 = std::num::NonZeroU16::new(1).unwrap();
@@ -100,10 +101,23 @@ pub async fn of_project(
             assert!(last_runs.is_empty());
             loops
         };
+        let context = database::queries::loops::list_context(connection, project.id).await?;
+        let has_repo_files =
+            context.iter().any(|item| item.kind == database::types::loops::ContextKind::RepoFile);
+        let context_files = if has_repo_files {
+            let last_run_ids: Vec<database::types::AnalysisId> = loops
+                .iter()
+                .filter_map(|found| found.last_run.as_ref().map(|run| run.id))
+                .collect();
+            database::queries::analyses::context_files_of(connection, &last_run_ids).await?
+        } else {
+            Vec::new()
+        };
         Ok(ProjectLoopsOutcome::Found(Box::new(ProjectLoops {
             project: ProjectRef { public_id: project.public_id, slug: project.slug },
-            context: database::queries::loops::list_context(connection, project.id).await?,
+            context,
             loops,
+            context_files,
         })))
     })
     .await
@@ -115,6 +129,7 @@ pub struct LoopDetail {
     pub summary: LoopSummary,
     pub runs: Vec<database::queries::analyses::Analysis>,
     pub rejections: Vec<database::queries::analyses::Rejection>,
+    pub context_files: Vec<database::queries::analyses::ContextFile>,
     pub suggestions: Vec<database::queries::suggestions::Suggestion>,
 }
 
@@ -144,6 +159,7 @@ pub async fn get(
         Ok(LoopOutcome::Found(Box::new(LoopDetail {
             project: ProjectRef { public_id: project.public_id, slug: project.slug },
             rejections: database::queries::analyses::results_of(connection, &ids).await?.rejections,
+            context_files: database::queries::analyses::context_files_of(connection, &ids).await?,
             summary: summary(connection, found).await?,
             runs,
             suggestions,
@@ -260,6 +276,38 @@ pub async fn add_context(
                 AddContextOutcome::Added(item)
             },
             database::queries::loops::AddContextOutcome::TooMany => AddContextOutcome::TooMany,
+        })
+    })
+    .await
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateContextOutcome {
+    Updated(database::queries::loops::ContextItem),
+    NotFound,
+    ReadOnly,
+}
+
+pub async fn update_context(
+    pool: &database::Pool,
+    public_id: database::types::Uuidv7,
+    title: database::types::loops::LoopName,
+    new: database::queries::loops::NewContext,
+) -> Result<UpdateContextOutcome, database::Error> {
+    pool.write(async move |connection| {
+        let updated =
+            database::queries::loops::update_context(connection, public_id, &title, &new).await?;
+        Ok(match updated {
+            database::queries::loops::UpdateContextOutcome::Updated(item) => {
+                UpdateContextOutcome::Updated(item)
+            },
+            database::queries::loops::UpdateContextOutcome::NotFound => {
+                UpdateContextOutcome::NotFound
+            },
+            database::queries::loops::UpdateContextOutcome::ReadOnly => {
+                UpdateContextOutcome::ReadOnly
+            },
         })
     })
     .await

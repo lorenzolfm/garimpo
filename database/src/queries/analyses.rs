@@ -13,8 +13,11 @@ pub const INSIGHTS_PER_ANALYSIS_MAX: u16 = 8;
 pub const EVIDENCE_PER_INSIGHT_MAX: u16 = 8;
 pub const SUGGESTIONS_PER_ANALYSIS_MAX: u16 = 5;
 pub const REJECTIONS_PER_ANALYSIS_MAX: u16 = PROPOSALS_PER_ANALYSIS_MAX + INSIGHTS_PER_ANALYSIS_MAX;
+pub const CONTEXT_FILES_PER_ANALYSIS_MAX: u16 =
+    crate::queries::loops::CONTEXT_ITEMS_PER_PROJECT_MAX;
 
 const _: () = assert!(SUGGESTIONS_PER_ANALYSIS_MAX <= REJECTIONS_PER_ANALYSIS_MAX);
+const _: () = assert!(LISTED_MAX.checked_mul(CONTEXT_FILES_PER_ANALYSIS_MAX).is_some());
 
 pub const TITLES_COMPARED_MAX: u16 = 500;
 pub const OPTED_IN_MAX: u16 = 200;
@@ -1275,6 +1278,52 @@ pub async fn insert_rejections(
         .await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewContextFile {
+    pub title: crate::types::loops::LoopName,
+    pub file_path: crate::types::loops::ContextFilePath,
+    pub commit_sha: Option<crate::types::Commit>,
+    pub byte_len: Option<crate::types::NonNegativeInteger>,
+    pub status: crate::types::loops::ContextFileStatus,
+}
+
+pub async fn replace_context_files(
+    connection: &mut crate::WriteConnection<'_>,
+    analysis_id: crate::types::AnalysisId,
+    files: &[NewContextFile],
+) -> Result<(), crate::Error> {
+    assert!(files.len() <= usize::from(CONTEXT_FILES_PER_ANALYSIS_MAX));
+    let _ = diesel::delete(
+        crate::schema::analysis_context_files::table
+            .filter(crate::schema::analysis_context_files::analysis_id.eq(analysis_id)),
+    )
+    .execute_any(connection)
+    .await?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            (
+                crate::schema::analysis_context_files::analysis_id.eq(analysis_id),
+                crate::schema::analysis_context_files::position.eq(position(index)),
+                crate::schema::analysis_context_files::title.eq(&file.title),
+                crate::schema::analysis_context_files::file_path.eq(&file.file_path),
+                crate::schema::analysis_context_files::commit_sha.eq(file.commit_sha),
+                crate::schema::analysis_context_files::byte_len.eq(file.byte_len),
+                crate::schema::analysis_context_files::status.eq(file.status),
+            )
+        })
+        .collect();
+    let count = rows.len();
+    diesel::insert_into(crate::schema::analysis_context_files::table)
+        .values(rows)
+        .execute_exact(connection, count)
+        .await
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Known {
     pub proposals: usize,
@@ -1548,6 +1597,38 @@ pub struct Rejection {
     pub item: crate::types::analyses::AnalysisItem,
     pub title: crate::types::insights::InsightTitle,
     pub reason: crate::types::analyses::AnalysisRejection,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::analysis_context_files)]
+pub struct ContextFile {
+    pub analysis_id: crate::types::AnalysisId,
+    pub title: crate::types::loops::LoopName,
+    pub file_path: crate::types::loops::ContextFilePath,
+    pub commit_sha: Option<crate::types::Commit>,
+    pub byte_len: Option<crate::types::NonNegativeInteger>,
+    pub status: crate::types::loops::ContextFileStatus,
+}
+
+pub async fn context_files_of(
+    connection: &mut crate::ReadConnection<'_>,
+    analyses: &[crate::types::AnalysisId],
+) -> Result<Vec<ContextFile>, crate::Error> {
+    assert!(analyses.len() <= usize::from(LISTED_MAX));
+    if analyses.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::schema::analysis_context_files::table
+        .filter(crate::schema::analysis_context_files::analysis_id.eq_any(analyses))
+        .order((
+            crate::schema::analysis_context_files::analysis_id.asc(),
+            crate::schema::analysis_context_files::position.asc(),
+        ))
+        .select(ContextFile::as_select())
+        .load_up_to(connection, const { nonzero(LISTED_MAX * CONTEXT_FILES_PER_ANALYSIS_MAX) })
+        .await
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

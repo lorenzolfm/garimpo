@@ -10,6 +10,7 @@ import {
   readContext,
   readSettings,
   removeContextItem,
+  updateContextItem,
 } from "$lib/server/loops";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -69,6 +70,27 @@ export const actions = {
       const { projectPublicId } = await getProjectLoops(token, params.slug);
       await addContextItem(token, projectPublicId, item);
       return { message: `Added ${item.title}.` };
+    } catch (caught) {
+      return failed(caught);
+    }
+  },
+  edit: async ({ locals, params, request }) => {
+    const { token } = requireAuthenticatedSession(locals);
+    if (!isValidProjectSlug(params.slug)) {
+      error(404, "No such project.");
+    }
+    const form = await request.formData();
+    const id = readFormString(form, "id");
+    if (!isValidUuid(id)) {
+      return fail(400, { problem: "No such context." });
+    }
+    const item = readContext(form);
+    if (typeof item === "string") {
+      return fail(400, { problem: item });
+    }
+    try {
+      await updateContextItem(token, id, item);
+      return { message: `Saved ${item.title}.` };
     } catch (caught) {
       return failed(caught);
     }

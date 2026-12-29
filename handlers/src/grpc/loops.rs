@@ -30,6 +30,26 @@ const fn proto_context_kind(
         database::types::loops::ContextKind::DesignSystem => {
             crate::proto::ContextKind::DesignSystem
         },
+        database::types::loops::ContextKind::RepoFile => crate::proto::ContextKind::RepoFile,
+    }
+}
+
+const fn proto_context_file_status(
+    status: database::types::loops::ContextFileStatus,
+) -> crate::proto::ContextFileStatus {
+    match status {
+        database::types::loops::ContextFileStatus::Loaded => {
+            crate::proto::ContextFileStatus::Loaded
+        },
+        database::types::loops::ContextFileStatus::Missing => {
+            crate::proto::ContextFileStatus::Missing
+        },
+        database::types::loops::ContextFileStatus::Oversized => {
+            crate::proto::ContextFileStatus::Oversized
+        },
+        database::types::loops::ContextFileStatus::Unreadable => {
+            crate::proto::ContextFileStatus::Unreadable
+        },
     }
 }
 
@@ -97,12 +117,27 @@ fn proto_context(item: database::queries::loops::ContextItem) -> crate::proto::C
         title: item.title.into_string(),
         url: item.url.map(database::types::loops::ContextUrl::into_string),
         body: item.body.map(database::types::loops::LoopText::into_string),
+        file_path: item.file_path.map(database::types::loops::ContextFilePath::into_string),
+        as_instruction: item.as_instruction,
+    }
+}
+
+fn proto_context_file(
+    file: &database::queries::analyses::ContextFile,
+) -> crate::proto::AnalysisContextFile {
+    crate::proto::AnalysisContextFile {
+        title: file.title.as_str().to_owned(),
+        file_path: file.file_path.as_str().to_owned(),
+        commit_sha: file.commit_sha.map(|sha| sha.as_str().to_owned()),
+        byte_len: file.byte_len.map(|len| crate::grpc::analyses::unsigned(*len)),
+        status: proto_context_file_status(file.status).into(),
     }
 }
 
 fn proto_run(
     run: &database::queries::analyses::Analysis,
     rejections: &[database::queries::analyses::Rejection],
+    context_files: &[database::queries::analyses::ContextFile],
 ) -> crate::proto::LoopRun {
     crate::proto::LoopRun {
         public_id: run.public_id.to_string(),
@@ -127,6 +162,11 @@ fn proto_run(
             .iter()
             .filter(|rejection| rejection.analysis_id == run.id)
             .map(crate::grpc::analyses::proto_rejected)
+            .collect(),
+        context_files: context_files
+            .iter()
+            .filter(|file| file.analysis_id == run.id)
+            .map(proto_context_file)
             .collect(),
     }
 }
@@ -188,7 +228,10 @@ fn proto_template(template: &features::loops::templates::Template) -> crate::pro
     }
 }
 
-fn proto_loop(summary: &features::loops::LoopSummary) -> crate::proto::Loop {
+fn proto_loop(
+    summary: &features::loops::LoopSummary,
+    context_files: &[database::queries::analyses::ContextFile],
+) -> crate::proto::Loop {
     let features::loops::LoopSummary { found, used, last_run, new_suggestions } = summary;
     crate::proto::Loop {
         public_id: found.public_id.to_string(),
@@ -200,7 +243,7 @@ fn proto_loop(summary: &features::loops::LoopSummary) -> crate::proto::Loop {
             cost_microusd: used.cost_microusd,
             spent: proto_spent(features::loops::spent(found, used)).into(),
         }),
-        last_run: last_run.as_ref().map(|run| proto_run(run, &[])),
+        last_run: last_run.as_ref().map(|run| proto_run(run, &[], context_files)),
         new_suggestions: *new_suggestions,
         created_at: Some(crate::grpc::timestamp(found.created_at)),
     }
@@ -435,7 +478,7 @@ fn proto_design(
             .iter()
             .map(|version| proto_version(detail, design, version, base_url))
             .collect(),
-        revision: design.revision.as_ref().map(|run| proto_run(run, &[])),
+        revision: design.revision.as_ref().map(|run| proto_run(run, &[], &[])),
         revised_version_public_id: named(
             design.revision.as_ref().and_then(|run| run.revises_version_id),
         ),
@@ -630,34 +673,55 @@ fn parse_context(
     kind: crate::proto::ContextKind,
     url: Option<String>,
     body: Option<String>,
+    file_path: Option<String>,
+    as_instruction: bool,
 ) -> Result<database::queries::loops::NewContext, tonic::Status> {
     let url: Option<database::types::loops::ContextUrl> = parse_optional("url", url)?;
     let body: Option<database::types::loops::LoopText> = parse_optional("body", body)?;
-    match (kind, url, body) {
-        (crate::proto::ContextKind::Link, Some(url), body) => {
+    let file_path: Option<database::types::loops::ContextFilePath> =
+        parse_optional("file_path", file_path)?;
+    match (kind, url, body, file_path, as_instruction) {
+        (crate::proto::ContextKind::Link, Some(url), body, None, false) => {
             Ok(database::queries::loops::NewContext::Link { url, body })
         },
-        (crate::proto::ContextKind::Link, None, _) => {
+        (crate::proto::ContextKind::Link, None, _, _, _) => {
             Err(crate::grpc::analyses::invalid("url", "a link needs its address"))
         },
-        (crate::proto::ContextKind::Note, None, Some(body)) => {
+        (crate::proto::ContextKind::Note, None, Some(body), None, false) => {
             Ok(database::queries::loops::NewContext::Note(body))
         },
-        (crate::proto::ContextKind::Instruction, None, Some(body)) => {
+        (crate::proto::ContextKind::Instruction, None, Some(body), None, false) => {
             Ok(database::queries::loops::NewContext::Instruction(body))
         },
-        (crate::proto::ContextKind::Note | crate::proto::ContextKind::Instruction, Some(_), _) => {
-            Err(crate::grpc::analyses::invalid("url", "only a link has an address"))
+        (crate::proto::ContextKind::RepoFile, None, body, Some(file_path), as_instruction) => {
+            Ok(database::queries::loops::NewContext::RepoFile { file_path, as_instruction, body })
         },
-        (crate::proto::ContextKind::Note | crate::proto::ContextKind::Instruction, None, None) => {
-            Err(crate::grpc::analyses::invalid("body", "must be given"))
+        (crate::proto::ContextKind::RepoFile, None, _, None, _) => {
+            Err(crate::grpc::analyses::invalid("file_path", "a repository file needs its path"))
         },
-        (crate::proto::ContextKind::DesignSystem, _, _) => {
+        (crate::proto::ContextKind::DesignSystem, _, _, _, _) => {
             Err(crate::grpc::analyses::invalid("kind", "a design loop writes this itself"))
         },
-        (crate::proto::ContextKind::Unspecified, _, _) => {
+        (crate::proto::ContextKind::Unspecified, _, _, _, _) => {
             Err(crate::grpc::analyses::invalid("kind", "must be given"))
         },
+        (_, Some(_), _, _, _) => {
+            Err(crate::grpc::analyses::invalid("url", "only a link has an address"))
+        },
+        (_, _, _, Some(_), _) => {
+            Err(crate::grpc::analyses::invalid("file_path", "only a repository file has a path"))
+        },
+        (_, _, _, _, true) => Err(crate::grpc::analyses::invalid(
+            "as_instruction",
+            "only a repository file can set as_instruction",
+        )),
+        (
+            crate::proto::ContextKind::Note | crate::proto::ContextKind::Instruction,
+            None,
+            None,
+            None,
+            false,
+        ) => Err(crate::grpc::analyses::invalid("body", "must be given")),
     }
 }
 
@@ -1018,6 +1082,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     const GET_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const ADD_CONTEXT_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const UPDATE_CONTEXT_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REMOVE_CONTEXT_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const CREATE_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const UPDATE_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -1396,7 +1461,11 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             return Err(project_not_found());
         };
         Ok(tonic::Response::new(crate::proto::GetProjectLoopsResponse {
-            loops: found.loops.iter().map(proto_loop).collect(),
+            loops: found
+                .loops
+                .iter()
+                .map(|summary| proto_loop(summary, &found.context_files))
+                .collect(),
             context: found.context.into_iter().map(proto_context).collect(),
             project_public_id: found.project.public_id.to_string(),
             templates: features::loops::templates::ALL.iter().map(proto_template).collect(),
@@ -1422,8 +1491,12 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         });
         Ok(tonic::Response::new(crate::proto::GetLoopResponse {
             project_slug: found.project.slug.as_str().to_owned(),
-            r#loop: Some(proto_loop(&found.summary)),
-            runs: found.runs.iter().map(|run| proto_run(run, &found.rejections)).collect(),
+            r#loop: Some(proto_loop(&found.summary, &found.context_files)),
+            runs: found
+                .runs
+                .iter()
+                .map(|run| proto_run(run, &found.rejections, &found.context_files))
+                .collect(),
             suggestions: found.suggestions.iter().map(proto_suggestion).collect(),
             template,
         }))
@@ -1461,6 +1534,8 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "title": req.title,
             "url": req.url,
             "body": req.body,
+            "file_path": req.file_path,
+            "as_instruction": req.as_instruction,
         });
         crate::grpc::audited::write(
             &self.state,
@@ -1470,7 +1545,8 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             || async {
                 let lookup = parse_project(&req.project_public_id)?;
                 let title = parse("title", &req.title)?;
-                let new = parse_context(req.kind, req.url, req.body)?;
+                let new =
+                    parse_context(req.kind, req.url, req.body, req.file_path, req.as_instruction)?;
                 let outcome =
                     features::loops::add_context(&self.state.database, lookup, title, new)
                         .await
@@ -1482,6 +1558,53 @@ impl crate::grpc::whole::public::LoopsService for Loops {
                     features::loops::AddContextOutcome::ProjectNotFound => Err(project_not_found()),
                     features::loops::AddContextOutcome::TooMany => {
                         Err(tonic::Status::resource_exhausted("remove some of the context first"))
+                    },
+                }
+            },
+        )
+        .await
+    }
+
+    async fn update_context_item(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpdateContextItemRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpdateContextItemResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "item_public_id": req.item_public_id,
+            "kind": req.kind.as_str_name(),
+            "title": req.title,
+            "url": req.url,
+            "body": req.body,
+            "file_path": req.file_path,
+            "as_instruction": req.as_instruction,
+        });
+        crate::grpc::audited::write(
+            &self.state,
+            &metadata,
+            crate::grpc::audited::method!(Loops, "UpdateContextItem"),
+            &audit_body,
+            || async {
+                let id = crate::grpc::domain::parse_uuid("item_public_id", &req.item_public_id)?;
+                let title = parse("title", &req.title)?;
+                let new =
+                    parse_context(req.kind, req.url, req.body, req.file_path, req.as_instruction)?;
+                let outcome = features::loops::update_context(&self.state.database, id, title, new)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+                match outcome {
+                    features::loops::UpdateContextOutcome::Updated(item) => {
+                        Ok(crate::proto::UpdateContextItemResponse {
+                            item: Some(proto_context(item)),
+                        })
+                    },
+                    features::loops::UpdateContextOutcome::NotFound => {
+                        Err(tonic::Status::not_found("this context is already gone"))
+                    },
+                    features::loops::UpdateContextOutcome::ReadOnly => {
+                        Err(tonic::Status::failed_precondition(
+                            "a design system context item is refreshed by garimpo",
+                        ))
                     },
                 }
             },

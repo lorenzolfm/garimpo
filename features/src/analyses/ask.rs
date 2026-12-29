@@ -24,6 +24,15 @@ pub enum Task {
 }
 
 impl Task {
+    pub(crate) const fn looking_mut(&mut self) -> Option<&mut Looking> {
+        match self {
+            Self::Observe | Self::Review | Self::Explain(_) => None,
+            Self::Suggest { looking, .. }
+            | Self::Design { looking, .. }
+            | Self::Revise { looking, .. } => Some(looking),
+        }
+    }
+
     #[must_use]
     pub fn subject(&self) -> Option<crate::designs::Subject> {
         match self {
@@ -49,8 +58,11 @@ pub struct Revising {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Looking {
+    pub project_repo: database::queries::loops::ProjectRepo,
     pub asked: database::queries::loops::Loop,
     pub context: Vec<database::queries::loops::ContextItem>,
+    pub repo_files:
+        std::collections::BTreeMap<database::types::Uuidv7, super::context_files::LoadedRepoFile>,
     pub earlier: Vec<database::queries::suggestions::Suggestion>,
     pub measured: std::collections::BTreeMap<database::types::SuggestionId, String>,
 }
@@ -73,10 +85,12 @@ async fn looking(
         })
         .collect();
     Ok(Box::new(Looking {
+        project_repo: database::queries::loops::project_repo(connection, project_id).await?,
         measured,
         earlier,
         asked: database::queries::loops::get_by_id(connection, loop_id).await?,
         context: database::queries::loops::list_context(connection, project_id).await?,
+        repo_files: std::collections::BTreeMap::new(),
     }))
 }
 
@@ -493,12 +507,43 @@ fn loop_prompt(rules: &str, background: &Background, looking: &Looking) -> Strin
         listed(&mut prompt, "Services:", background.services.iter().cloned());
     }
     for item in &looking.context {
+        if item.kind == database::types::loops::ContextKind::RepoFile {
+            let Some(file_path) = item.file_path.as_ref() else {
+                continue;
+            };
+            let Some(loaded) = looking.repo_files.get(&item.public_id) else {
+                continue;
+            };
+            let short_sha = &loaded.commit_sha.as_str()[..7];
+            let mode = if item.as_instruction { "instruction" } else { "data" };
+            prompt.push_str("\nRepository file ");
+            prompt.push_str(file_path.as_str());
+            prompt.push_str(" at ");
+            prompt.push_str(short_sha);
+            prompt.push_str(" (");
+            prompt.push_str(mode);
+            prompt.push_str("), ");
+            prompt.push_str(item.title.as_str());
+            prompt.push_str(":\n");
+            if let Some(description) = item.body.as_deref() {
+                prompt.push_str(&shown(description));
+                prompt.push('\n');
+            }
+            prompt.push_str(&loaded.body);
+            if !loaded.body.ends_with('\n') {
+                prompt.push('\n');
+            }
+            continue;
+        }
         prompt.push_str(match item.kind {
             database::types::loops::ContextKind::Link => "\nLink, ",
             database::types::loops::ContextKind::Note => "\nNote, ",
             database::types::loops::ContextKind::Instruction => "\nInstruction, ",
             database::types::loops::ContextKind::DesignSystem => {
                 "\nDesign system that garimpo read from a page (data), "
+            },
+            database::types::loops::ContextKind::RepoFile => {
+                unreachable!("repo_file is handled above")
             },
         });
         prompt.push_str(item.title.as_str());
@@ -733,4 +778,116 @@ pub fn prompt(background: &Background) -> String {
         );
     }
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn loop_prompt_frames_repo_files_as_data_or_instruction() {
+        let data_id: database::types::Uuidv7 =
+            "01900000-0000-7000-8000-000000000001".parse().unwrap();
+        let skill_id: database::types::Uuidv7 =
+            "01900000-0000-7000-8000-000000000002".parse().unwrap();
+        let missing_id: database::types::Uuidv7 =
+            "01900000-0000-7000-8000-000000000003".parse().unwrap();
+        let sha: database::types::Commit =
+            "8eb6fc80123456789abcdef0123456789abcdef0".parse().unwrap();
+        let mut repo_files = std::collections::BTreeMap::new();
+        repo_files.insert(
+            data_id,
+            crate::analyses::context_files::LoadedRepoFile {
+                commit_sha: sha,
+                body: "service graph body".to_owned(),
+            },
+        );
+        repo_files.insert(
+            skill_id,
+            crate::analyses::context_files::LoadedRepoFile {
+                commit_sha: sha,
+                body: "always verify latency".to_owned(),
+            },
+        );
+        let looking = super::Looking {
+            project_repo: database::queries::loops::ProjectRepo {
+                github_owner: "acme".try_into().unwrap(),
+                github_repo: "elo".try_into().unwrap(),
+                installation_id: None,
+                default_branch: "main".to_owned().try_into().unwrap(),
+            },
+            asked: database::queries::loops::Loop {
+                id: database::types::LoopId::try_from(1).unwrap(),
+                public_id: data_id,
+                project_id: database::types::ProjectId::try_from(1).unwrap(),
+                name: "Reliability".to_owned().try_into().unwrap(),
+                objective: "Find regressions".to_owned().try_into().unwrap(),
+                cadence: database::types::loops::LoopCadence::Weekly,
+                reads: database::queries::loops::LoopReads {
+                    reads_runs: true,
+                    reads_job_logs: false,
+                    reads_tests: false,
+                    reads_signals: false,
+                    reads_insights: false,
+                },
+                runs_per_week_max: database::types::PositiveSmallint::try_from(3).unwrap(),
+                tokens_per_week_max: database::types::PositiveBigint::try_from(1_000_000).unwrap(),
+                page_url: None,
+                template: None,
+                tour: database::types::loops::Tour::default(),
+                paused_at: None,
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            context: vec![
+                database::queries::loops::ContextItem {
+                    public_id: data_id,
+                    kind: database::types::loops::ContextKind::RepoFile,
+                    title: "Architecture".to_owned().try_into().unwrap(),
+                    url: None,
+                    body: Some("System map".to_owned().try_into().unwrap()),
+                    file_path: Some("docs/architecture.md".to_owned().try_into().unwrap()),
+                    as_instruction: false,
+                },
+                database::queries::loops::ContextItem {
+                    public_id: skill_id,
+                    kind: database::types::loops::ContextKind::RepoFile,
+                    title: "Perf skill".to_owned().try_into().unwrap(),
+                    url: None,
+                    body: None,
+                    file_path: Some(".claude/skills/perf.md".to_owned().try_into().unwrap()),
+                    as_instruction: true,
+                },
+                database::queries::loops::ContextItem {
+                    public_id: missing_id,
+                    kind: database::types::loops::ContextKind::RepoFile,
+                    title: "Missing doc".to_owned().try_into().unwrap(),
+                    url: None,
+                    body: None,
+                    file_path: Some("docs/missing.md".to_owned().try_into().unwrap()),
+                    as_instruction: false,
+                },
+            ],
+            earlier: Vec::new(),
+            measured: std::collections::BTreeMap::new(),
+            repo_files,
+        };
+        let background = super::Background {
+            project_slug: "elo".to_owned().try_into().unwrap(),
+            services: Vec::new(),
+            known: database::queries::analyses::Known::default(),
+            rejected: Vec::new(),
+            past: Vec::new(),
+            tried: Vec::new(),
+            task: super::Task::Observe,
+        };
+        let prompt = super::loop_prompt("Rules.", &background, &looking);
+        assert!(prompt.contains(concat!(
+            "Repository file docs/architecture.md at 8eb6fc8 (data), Architecture:\n",
+            "System map\n",
+            "service graph body\n",
+        )));
+        assert!(prompt.contains(concat!(
+            "Repository file .claude/skills/perf.md at 8eb6fc8 (instruction), Perf skill:\n",
+            "always verify latency\n",
+        )));
+        assert!(!prompt.contains("docs/missing.md"));
+    }
 }
