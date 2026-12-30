@@ -1604,6 +1604,7 @@ pub async fn force_kill_run_for_slot(
         }
     }
 
+    assert!(preempted_jobs.len() <= preempted_count);
     let run_concluded =
         reconcile_terminal_run(connection, run_id, crate::types::RunCancelReason::Timeout).await?;
     Ok(ForceKillOutcome { cancelled, preempted_count, preempted_jobs, run_concluded })
@@ -1623,9 +1624,9 @@ async fn reconcile_terminal_run(
         return Ok(false);
     };
 
-    let (final_state, cancel_reason) = match run.state {
+    let conclusion = match run.state {
         crate::types::RunState::Held | crate::types::RunState::Pending => {
-            (crate::types::RunState::Cancelled, Some(pending_cancel_reason))
+            crate::queries::runs::RunConclusion::Cancelled(pending_cancel_reason)
         },
         crate::types::RunState::Waiting | crate::types::RunState::Running => {
             let jobs = crate::schema::jobs::table
@@ -1638,15 +1639,24 @@ async fn reconcile_terminal_run(
             else {
                 return Ok(false);
             };
-            (final_state, None)
+            match final_state {
+                crate::types::RunState::Succeeded => crate::queries::runs::RunConclusion::Succeeded,
+                crate::types::RunState::Failed => crate::queries::runs::RunConclusion::Failed,
+                crate::types::RunState::Held
+                | crate::types::RunState::Pending
+                | crate::types::RunState::Waiting
+                | crate::types::RunState::Running
+                | crate::types::RunState::Cancelled => {
+                    unreachable!("terminal_run_state returns only Succeeded or Failed")
+                },
+            }
         },
         crate::types::RunState::Succeeded
         | crate::types::RunState::Failed
         | crate::types::RunState::Cancelled => return Ok(false),
     };
     let concluded =
-        crate::queries::runs::conclude_run_versioned(connection, &run, final_state, cancel_reason)
-            .await?;
+        crate::queries::runs::conclude_run_versioned(connection, &run, conclusion).await?;
     if concluded {
         notify_run_changed(connection, run.id).await?;
     }
