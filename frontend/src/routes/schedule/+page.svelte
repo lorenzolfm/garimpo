@@ -29,7 +29,7 @@
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
-  import { runStateLabel } from "$lib/labels";
+  import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { createLivePoll } from "$lib/live-poll.svelte";
   import { stateTone } from "$lib/runs";
   import {
@@ -43,6 +43,7 @@
     ciScheduleReadinessLabel,
     ciScheduleReadinessTone,
     filterCiSchedulesByProject,
+    filterIdleRuns,
     filterScheduleItems,
     filtersForBooking,
     findWorkerByName,
@@ -58,6 +59,7 @@
     formatWorkerOptionLabel,
     hasActiveScheduleFilters,
     hasCiScheduleRunsInWeek,
+    isActiveIdleRun,
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
@@ -98,6 +100,14 @@
     { label: "Last fired" },
     { label: "Readiness" },
     { label: "Runs", align: "right" },
+  ];
+
+  const idleRunColumns: DataTableColumns = [
+    { label: "Run" },
+    { label: "Project" },
+    { label: "Status" },
+    { label: "Started" },
+    { label: "Finished", align: "right" },
   ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
@@ -487,7 +497,8 @@
 
   const hasActiveSlot = $derived(
     selectedSlotDetail?.slot.status === "active" ||
-      data.slots.some((slot) => slot.status === "active"),
+      data.slots.some((slot) => slot.status === "active") ||
+      (data.idleRuns ?? []).some((run) => isActiveIdleRun(run)),
   );
 
   $effect(() => {
@@ -533,6 +544,8 @@
 
   const ciSchedules = $derived(data.ciSchedules);
   const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
+  const idleRuns = $derived(data.idleRuns ?? []);
+  const idleRunsProblem = $derived(data.idleRunsProblem ?? null);
 
   const projectChoices = $derived.by(() =>
     buildProjectChoices(data.projects, [
@@ -540,6 +553,7 @@
       ...data.schedules.map((schedule) => schedule.projectSlug),
       ...ciSchedules.map((schedule) => schedule.projectSlug),
       ...data.ciScheduleRuns.map((schedule) => schedule.projectSlug),
+      ...idleRuns.map((run) => run.projectSlug),
       ...(activeFilters.project ? [activeFilters.project] : []),
     ]),
   );
@@ -558,6 +572,8 @@
   const filteredCiScheduleRuns = $derived(
     filterCiSchedulesByProject(data.ciScheduleRuns, activeFilters.project),
   );
+  const filteredIdleRuns = $derived(filterIdleRuns(idleRuns, activeFilters));
+  const activeIdleRuns = $derived(filteredIdleRuns.filter((run) => isActiveIdleRun(run)));
   const hasVisibleCiScheduleRuns = $derived(
     hasCiScheduleRunsInWeek(filteredCiScheduleRuns, data.weekStart, browserTimeZone),
   );
@@ -894,7 +910,7 @@
       <span class="font-mono text-xs text-fg-muted">Times shown in {browserTimeZone}</span>
     </div>
 
-    {#if nextUp.running.length === 0 && nextUp.next === null}
+    {#if nextUp.running.length === 0 && nextUp.next === null && activeIdleRuns.length === 0}
       {#if hasActiveFilters}
         <div class="flex flex-wrap items-center justify-between gap-3">
           <p class="text-sm text-fg-secondary">
@@ -1035,6 +1051,39 @@
             {/if}
           </a>
         {/if}
+
+        {#each activeIdleRuns as idleRun (idleRun.id)}
+          <a
+            href={`/runs/${idleRun.id}`}
+            class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border border-dashed
+                   border-category-border bg-surface-subtle p-3.5 transition-colors
+                   hover:border-fg-secondary"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <StatusBadge
+                  tone="neutral"
+                  label={runTriggerLabel(idleRun.trigger)}
+                  size="sm"
+                  live={false}
+                />
+                <StatusBadge
+                  tone={stateTone(idleRun.state)}
+                  label={runStateLabel(idleRun.state)}
+                  size="sm"
+                  live={idleRun.state === "running"}
+                />
+              </div>
+              <span class="font-mono text-xs text-fg-secondary">#{idleRun.id}</span>
+            </div>
+            <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
+              <span>{idleRun.projectSlug} · Fuzzing</span>
+            </p>
+            <p class="font-mono text-xs text-fg-secondary">
+              Started <Timestamp iso={idleRun.startedAt ?? idleRun.createdAt} /> · preemptible
+            </p>
+          </a>
+        {/each}
       </div>
     {/if}
   </SurfaceCard>
@@ -1564,6 +1613,113 @@
                   </Button>
                 </form>
               </div>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {/if}
+  </section>
+
+  <section aria-labelledby="idle-runs-heading" class="space-y-3">
+    <div class="flex flex-wrap items-end justify-between gap-2">
+      <div class="space-y-1">
+        <div class="flex flex-wrap items-baseline gap-3">
+          <SectionHeading id="idle-runs-heading" title="Idle fuzzing runs" />
+          {#if hasActiveFilters}
+            <span class="font-mono text-xs text-fg-secondary">
+              Filtered: {activeFilterSummary}
+            </span>
+          {/if}
+        </div>
+        <p class="text-xs text-fg-secondary">
+          Opportunistic fuzzing on free batch capacity, distinct from booked slots
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        {#if idleRuns.length > 0}
+          <span class="font-mono text-xs tabular-nums text-fg-muted">
+            {filteredIdleRuns.length} of {idleRuns.length}
+          </span>
+        {/if}
+        <a
+          href="/runs?trigger=idle"
+          class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
+                 hover:decoration-2"
+        >
+          View all idle runs
+        </a>
+      </div>
+    </div>
+
+    {#if idleRunsProblem}
+      <AlertBanner tone="error">
+        Could not load idle fuzzing runs: {idleRunsProblem}
+      </AlertBanner>
+    {:else if idleRuns.length === 0}
+      <SurfaceCard as="div">
+        <p class="text-sm text-fg-secondary">
+          No idle fuzzing runs recorded yet. Eligible fuzz targets start automatically when batch
+          workers have free capacity between booked slots.
+        </p>
+      </SurfaceCard>
+    {:else if filteredIdleRuns.length === 0}
+      <SurfaceCard as="div" class="flex flex-wrap items-center justify-between gap-3">
+        <p class="text-sm text-fg-secondary">
+          No idle fuzzing runs match the current filters ({activeFilterSummary}).
+        </p>
+        <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
+      </SurfaceCard>
+    {:else}
+      <DataTable caption="Recent idle fuzzing runs" columns={idleRunColumns}>
+        {#each filteredIdleRuns as run (run.id)}
+          <tr class="hover:bg-surface-subtle">
+            <td class="whitespace-nowrap px-4 py-3 font-mono text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <a
+                  href={`/runs/${run.id}`}
+                  class="font-medium text-fg-primary underline underline-offset-4
+                         hover:decoration-2"
+                >
+                  #{run.id}
+                </a>
+                <StatusBadge
+                  tone="neutral"
+                  label={runTriggerLabel(run.trigger)}
+                  live={false}
+                  size="sm"
+                />
+              </div>
+            </td>
+            <td class="whitespace-nowrap px-4 py-3 font-medium text-fg-primary">
+              <a
+                href={`/projects/${encodeURIComponent(run.projectSlug)}`}
+                class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
+              >
+                {run.projectSlug}
+              </a>
+            </td>
+            <td class="whitespace-nowrap px-4 py-3">
+              <StatusBadge
+                tone={stateTone(run.state)}
+                label={runStateLabel(run.state)}
+                live={run.state === "running"}
+                size="sm"
+              />
+            </td>
+            <td
+              class="whitespace-nowrap px-4 py-3 font-mono text-xs tabular-nums text-fg-secondary"
+            >
+              <Timestamp iso={run.startedAt ?? run.createdAt} />
+            </td>
+            <td
+              class="whitespace-nowrap px-4 py-3 text-right font-mono text-xs tabular-nums
+                     text-fg-secondary"
+            >
+              {#if run.finishedAt}
+                <Timestamp iso={run.finishedAt} />
+              {:else}
+                <span class="text-fg-muted">—</span>
+              {/if}
             </td>
           </tr>
         {/each}

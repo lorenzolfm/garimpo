@@ -4336,3 +4336,85 @@ describe("schedule batch-lane inline warnings and guards", () => {
     assert.match(fittingSlotWithOversizedPausedSchedule.body, disabledResumeButton);
   });
 });
+
+describe("idle fuzzing runs on /schedule", () => {
+  /** @type {import("../src/lib/schedule").IdleRunView} */
+  const activeIdleRun = {
+    id: "901",
+    publicId: "01950000-0000-7000-8000-000000000901",
+    projectId: "1",
+    projectSlug: "elo",
+    trigger: "idle",
+    state: "running",
+    createdAt: "2026-12-27T11:55:00.000Z",
+    startedAt: "2026-12-27T11:55:05.000Z",
+    finishedAt: null,
+  };
+  /** @type {import("../src/lib/schedule").IdleRunView} */
+  const completedIdleRun = {
+    id: "900",
+    publicId: "01950000-0000-7000-8000-000000000900",
+    projectId: "2",
+    projectSlug: "other",
+    trigger: "idle",
+    state: "succeeded",
+    createdAt: "2026-12-27T10:00:00.000Z",
+    startedAt: "2026-12-27T10:00:02.000Z",
+    finishedAt: "2026-12-27T10:30:00.000Z",
+  };
+
+  it("classifies active idle runs and filters by project and kind", () => {
+    assert.equal(scheduleLib.isActiveIdleRun(activeIdleRun), true);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...activeIdleRun, state: "pending" }), true);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...activeIdleRun, state: "waiting" }), true);
+    assert.equal(scheduleLib.isActiveIdleRun(completedIdleRun), false);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...completedIdleRun, state: "failed" }), false);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...completedIdleRun, state: "cancelled" }), false);
+
+    const all = [activeIdleRun, completedIdleRun];
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: null }).length, 2);
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "fuzz" }).length, 2);
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "mutation" }).length, 0);
+    const eloOnly = scheduleLib.filterIdleRuns(all, { project: "elo", kind: null });
+    assert.deepEqual(
+      eloOnly.map((run) => run.id),
+      ["901"],
+    );
+  });
+
+  it("renders active Idle badge in Next up and recent Idle fuzzing runs section", () => {
+    const { body } = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
+          idleRuns: [activeIdleRun, completedIdleRun],
+          idleRunsProblem: null,
+          loadedAt: "2026-12-27T12:00:00.000Z",
+          weekStart: "2026-12-28",
+          machineFilter: null,
+          projectFilter: null,
+          kindFilter: null,
+          selectedSlotId: null,
+          queryPrefill: { openBooking: false },
+          selectedSlotState: { kind: "none" },
+          projects: [],
+          workers: [],
+          schedules: [],
+          slots: [],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /Idle fuzzing runs/);
+    assert.match(body, /border-dashed/);
+    assert.match(body, />Idle</);
+    assert.match(body, /href="\/runs\/901"/);
+    assert.match(body, /href="\/runs\?trigger=idle"/);
+  });
+});

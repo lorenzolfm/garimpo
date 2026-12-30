@@ -1893,6 +1893,69 @@ pub async fn list_active_batch_fleet(
     Ok(ActiveBatchFleet { lane_workers, has_unreported_worker })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleBatchWorker {
+    pub id: crate::types::WorkerId,
+    pub name: crate::types::WorkerName,
+    pub arch: crate::types::WorkerArch,
+    pub labels: crate::types::ci::Labels,
+    pub cap_nix: bool,
+    pub lane: Option<crate::types::ci::BatchLaneCapacity>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers)]
+struct IdleBatchWorkerRow {
+    id: crate::types::WorkerId,
+    name: crate::types::WorkerName,
+    arch: crate::types::WorkerArch,
+    labels: crate::types::ci::Labels,
+    cap_nix: bool,
+    batch_max_cpu_millicores: Option<crate::types::PositiveInteger>,
+    batch_max_memory_mib: Option<crate::types::PositiveInteger>,
+}
+
+pub async fn list_idle_batch_workers(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<IdleBatchWorker>, crate::Error> {
+    let rows: Vec<IdleBatchWorkerRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
+        .filter(crate::schema::workers::paused.eq(false))
+        .filter(crate::schema::workers::accepting_work.eq(true))
+        .filter(crate::schema::workers::cap_fuzz.eq(Some(true)))
+        .order(crate::schema::workers::name.asc())
+        .select(IdleBatchWorkerRow::as_select())
+        .load_up_to(connection, ACTIVE_BATCH_WORKERS_MAX_NZ)
+        .await?;
+    let mut workers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let lane = match (row.batch_max_cpu_millicores, row.batch_max_memory_mib) {
+            (Some(max_cpu_millicores), Some(max_memory_mib)) => {
+                Some(crate::types::ci::BatchLaneCapacity { max_cpu_millicores, max_memory_mib })
+            },
+            (None, None) => None,
+            (cpu, mem) => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!(
+                        "worker {} has unpaired batch_lane cpu={cpu:?} memory={mem:?}",
+                        row.name.as_str(),
+                    )
+                    .into(),
+                )));
+            },
+        };
+        workers.push(IdleBatchWorker {
+            id: row.id,
+            name: row.name,
+            arch: row.arch,
+            labels: row.labels,
+            cap_nix: row.cap_nix,
+            lane,
+        });
+    }
+    Ok(workers)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkerSchedulingUpdate {
     #[default]

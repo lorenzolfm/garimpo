@@ -24,6 +24,7 @@ import {
   JobState,
   RunCancelReason,
   RunState,
+  RunTriggerEvent,
   WorkerArch,
   WorkerStatus,
   type Worker,
@@ -48,6 +49,7 @@ import {
   type CiScheduleSkipReason as CiScheduleSkipReasonName,
   type CiScheduleView,
   type DaysOfWeekValue,
+  type IdleRunView,
   type ProjectConfigState,
   type ProjectScheduleOption,
   type RunStateName,
@@ -62,6 +64,7 @@ import {
   type TargetView,
   type WorkerOption,
 } from "$lib/schedule";
+import { listProjects, runView } from "$lib/server/ci";
 import {
   InvalidResponseError,
   authMetadata,
@@ -86,6 +89,7 @@ const PROJECTS_MAX_PAGES = 20;
 const WORKERS_LIMIT = 200;
 const SCHEDULES_LIMIT = 256;
 const SLOTS_LIMIT = 500;
+const IDLE_RUNS_LIMIT = 20;
 const MAX_SINGLE_RANGE_MS = 88 * 24 * 60 * 60 * 1000;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MINUTES_PER_DAY = 1440;
@@ -95,6 +99,7 @@ invariant(PROJECTS_MAX_PAGES >= 1, "PROJECTS_MAX_PAGES must be positive");
 invariant(WORKERS_LIMIT >= 1 && WORKERS_LIMIT <= 500, "WORKERS_LIMIT <= 500");
 invariant(SCHEDULES_LIMIT >= 1 && SCHEDULES_LIMIT <= 256, "SCHEDULES_LIMIT <= 256");
 invariant(SLOTS_LIMIT >= 1 && SLOTS_LIMIT <= 500, "SLOTS_LIMIT <= 500");
+invariant(IDLE_RUNS_LIMIT >= 1 && IDLE_RUNS_LIMIT <= 100, "IDLE_RUNS_LIMIT <= 100");
 
 function missingScheduleTimestamp(field: string): InvalidResponseError {
   return new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
@@ -1127,6 +1132,48 @@ export async function startSlotNow(
     run: slotRunView(response.run),
     jobs: response.jobs.map(slotJobView),
   };
+}
+
+export async function listRecentIdleRuns(limit = IDLE_RUNS_LIMIT): Promise<IdleRunView[]> {
+  invariant(
+    Number.isInteger(limit) && limit >= 1 && limit <= 100,
+    "listRecentIdleRuns limit must be in 1..=100",
+  );
+  const client = control();
+  const [response, listedProjects] = await Promise.all([
+    unary(client, client.listRuns, {
+      limit,
+      triggerEvent: RunTriggerEvent.IDLE,
+    }),
+    listProjects(),
+  ]);
+  const slugById = new Map<string, string>(
+    listedProjects.map((project) => [project.id.toString(), project.slug]),
+  );
+  return response.runs.map((raw) => {
+    const view = runView(raw);
+    const state =
+      view.state === "held" ||
+      view.state === "pending" ||
+      view.state === "waiting" ||
+      view.state === "running" ||
+      view.state === "succeeded" ||
+      view.state === "failed" ||
+      view.state === "cancelled"
+        ? view.state
+        : "pending";
+    return {
+      id: view.id,
+      publicId: view.publicId ?? null,
+      projectId: view.projectId,
+      projectSlug: slugById.get(view.projectId) ?? `#${view.projectId}`,
+      trigger: view.trigger,
+      state,
+      createdAt: view.createdAt,
+      startedAt: view.startedAt,
+      finishedAt: view.finishedAt,
+    };
+  });
 }
 
 export function scheduleProblem(caught: unknown): { status: number; message: string } {
