@@ -1,0 +1,6 @@
+garimpo-deps> copying cargo artifacts from /nix/store/aaa-deps/target to target
+garimpo-deps> Running phase: unpackPhase
+garimpo-test> cargoArtifacts not set
+garimpo-test> +++ cargo +nightly clippy --all-targets
+garimpo-test>    Checking tokio v1.42.0 (https://github.com/tokio-rs/tokio)
+garimpo-test>     Finished `dev` profile [unoptimized] target(s) in 0.42s

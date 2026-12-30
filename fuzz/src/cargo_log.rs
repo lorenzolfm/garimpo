@@ -440,19 +440,26 @@ pub fn run(data: &[u8]) {
     let requested_step = usize::from(input.chunk_chars).max(1);
     let mut combined = String::new();
 
+    let mut remaining_chunks = CHUNKS_MAX;
     for segment in input.segments.iter().take(SEGMENTS_MAX) {
         whole_timings.extend(whole.append(segment.stream, segment.text));
-        let segment_chars = segment.text.chars().count();
-        let step = requested_step.max(segment_chars.div_ceil(CHUNKS_MAX)).max(1);
-        let mut chars = segment.text.chars();
-        for _ in 0..CHUNKS_MAX {
-            let piece: String = chars.by_ref().take(step).collect();
-            if piece.is_empty() {
-                break;
-            }
-            chunked_timings.extend(chunked.append(segment.stream, &piece));
+        let mut rest = segment.text;
+        let step = requested_step.max(rest.len().div_ceil(remaining_chunks.max(1))).max(1);
+        while !rest.is_empty() {
+            let split = if remaining_chunks <= 1 || rest.len() <= step {
+                rest.len()
+            } else {
+                let mut end = rest.floor_char_boundary(step);
+                if end == 0 {
+                    end = rest.ceil_char_boundary(step);
+                }
+                end
+            };
+            let (piece, tail) = rest.split_at(split);
+            chunked_timings.extend(chunked.append(segment.stream, piece));
+            remaining_chunks = remaining_chunks.saturating_sub(1);
+            rest = tail;
         }
-        assert!(chars.next().is_none());
         if combined.len() < LINE_CHARS_MAX {
             combined.push_str(segment.text);
         }

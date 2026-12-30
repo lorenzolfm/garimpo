@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"rerun_job","arguments":{"job_id":"42"}}}
