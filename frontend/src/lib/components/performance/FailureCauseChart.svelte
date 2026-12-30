@@ -8,24 +8,32 @@
   import {
     CLOSED_LEGEND_TOOLTIP_STATE,
     FAILURE_TREND_RUNS,
+    SUMMARY_FAILURE_READOUT_STATE,
     causesPresent,
     failedRunsOf,
     failureCauseColor,
     failureCauseDescription,
+    failureReadoutKeyEvent,
     failureShare,
     failureShareTop,
     failureTrendRunsLabel,
     failureXAxisTicks,
+    isFailureChartViewMode,
+    resolveFailureReadout,
     sumFailureTrend,
+    transitionFailureReadout,
     transitionLegendTooltip,
     type FailureCauseName,
     type FailureChartViewMode,
     type FailureLegendTooltipEvent,
     type FailureLegendTooltipState,
+    type FailureReadoutEvent,
+    type FailureReadoutState,
     type FailureTrendDayView,
     type FailureTrendFilter,
     type FailureTrendState,
   } from "$lib/failures";
+  import { assertInvariant, assertNever } from "$lib/invariant";
   import { failureCauseLabel } from "$lib/labels";
   import { formatPercent } from "$lib/performance";
 
@@ -45,9 +53,15 @@
   const headingId = `${uid}-heading`;
 
   let viewOverride = $state<FailureChartViewMode | null>(null);
-  const viewMode = $derived(viewOverride ?? initialView);
-  let hoveredDate = $state<string | null>(null);
-  let pinnedDate = $state<string | null>(null);
+  const viewMode = $derived.by(() => {
+    const resolved = viewOverride ?? initialView;
+    assertInvariant(
+      isFailureChartViewMode(resolved),
+      `unknown FailureChartViewMode: ${String(resolved)}`,
+    );
+    return resolved;
+  });
+  let readoutState = $state.raw<FailureReadoutState>(SUMMARY_FAILURE_READOUT_STATE);
   let legendTooltip = $state.raw<FailureLegendTooltipState>(CLOSED_LEGEND_TOOLTIP_STATE);
   let legendListEl = $state<HTMLUListElement | undefined>(undefined);
 
@@ -56,13 +70,14 @@
   const total = $derived(sumFailureTrend(days));
   const top = $derived(failureShareTop(days));
   const ticks = $derived([top, top / 2, 0]);
-  const activeDate = $derived(hoveredDate ?? pinnedDate);
-  const activeIndex = $derived(days.findIndex((day) => day.date === activeDate));
-  const activeDay = $derived(days.at(activeIndex) ?? null);
-  const isPinned = $derived(pinnedDate !== null && activeDate === pinnedDate);
-  const readout = $derived(activeIndex === -1 ? total : (activeDay ?? total));
+  const resolvedReadout = $derived(resolveFailureReadout(days, readoutState));
+  const activeIndex = $derived(resolvedReadout.activeIndex);
+  const activeDate = $derived(resolvedReadout.activeDate);
+  const pinnedDate = $derived(resolvedReadout.pinnedDate);
+  const isPinned = $derived(resolvedReadout.isPinned);
+  const readout = $derived(resolvedReadout.kind === "day" ? resolvedReadout.activeDay : total);
   const readoutTitle = $derived(
-    activeIndex === -1 ? `Last ${days.length} days` : (activeDay?.date ?? ""),
+    resolvedReadout.kind === "day" ? resolvedReadout.activeDay.date : `Last ${days.length} days`,
   );
   const xAxisTicks = $derived(failureXAxisTicks(days));
 
@@ -80,9 +95,17 @@
 
   $effect(() => {
     void trend;
-    hoveredDate = null;
-    pinnedDate = null;
+    readoutState = SUMMARY_FAILURE_READOUT_STATE;
     legendTooltip = CLOSED_LEGEND_TOOLTIP_STATE;
+  });
+
+  $effect(() => {
+    const presentCauses = causes;
+    untrack(() => {
+      if (legendTooltip.kind === "open" && !presentCauses.includes(legendTooltip.cause)) {
+        legendTooltip = CLOSED_LEGEND_TOOLTIP_STATE;
+      }
+    });
   });
 
   $effect(() => {
@@ -118,11 +141,38 @@
   });
 
   function setViewMode(next: FailureChartViewMode): void {
+    assertInvariant(isFailureChartViewMode(next), `unknown FailureChartViewMode: ${String(next)}`);
     if (viewMode === next) return;
     viewOverride = next;
-    hoveredDate = null;
-    pinnedDate = null;
+    readoutState = SUMMARY_FAILURE_READOUT_STATE;
     legendTooltip = CLOSED_LEGEND_TOOLTIP_STATE;
+  }
+
+  function readoutStatesEqual(a: FailureReadoutState, b: FailureReadoutState): boolean {
+    if (a.kind !== b.kind) return false;
+    switch (a.kind) {
+      case "summary":
+        return true;
+      case "preview":
+      case "pinned":
+        return b.kind === a.kind && a.date === b.date;
+      case "pinned_preview":
+        return (
+          b.kind === "pinned_preview" &&
+          a.pinnedDate === b.pinnedDate &&
+          a.previewDate === b.previewDate
+        );
+      default:
+        return assertNever(a, "FailureReadoutState");
+    }
+  }
+
+  function dispatchReadout(event: FailureReadoutEvent): void {
+    const current = untrack(() => readoutState);
+    const next = transitionFailureReadout(current, event);
+    if (!readoutStatesEqual(current, next)) {
+      readoutState = next;
+    }
   }
 
   function isLegendTooltipOpen(cause: FailureCauseName): boolean {
@@ -178,43 +228,42 @@
   }
 
   function move(event: KeyboardEvent): void {
-    if (days.length === 0) return;
-    const last = days.length - 1;
-    const current = activeIndex === -1 ? last : activeIndex;
-    const next = {
-      ArrowLeft: Math.max(0, current - 1),
-      ArrowDown: Math.max(0, current - 1),
-      ArrowRight: Math.min(last, current + 1),
-      ArrowUp: Math.min(last, current + 1),
-      Home: 0,
-      End: last,
-    }[event.key];
-    if (next !== undefined) {
-      event.preventDefault();
-      hoveredDate = days[next].date;
-    } else if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      const targetDate = days[current].date;
-      if (pinnedDate === targetDate) {
-        pinnedDate = null;
-        hoveredDate = null;
-      } else {
-        pinnedDate = targetDate;
-        hoveredDate = targetDate;
-      }
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      pinnedDate = null;
-      hoveredDate = null;
+    if (
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.isComposing
+    ) {
+      return;
     }
+    const action = failureReadoutKeyEvent(
+      event.key,
+      days,
+      activeIndex,
+      untrack(() => readoutState),
+    );
+    if (action === null) return;
+    event.preventDefault();
+    dispatchReadout(action);
   }
 
   function dateFromPointer(event: PointerEvent): string | null {
-    const plot = event.currentTarget as HTMLElement;
-    const box = plot.getBoundingClientRect();
-    if (box.width <= 0 || days.length === 0) return null;
+    if (!(event.currentTarget instanceof HTMLElement)) return null;
+    const box = event.currentTarget.getBoundingClientRect();
+    if (
+      !Number.isFinite(box.left) ||
+      !Number.isFinite(box.width) ||
+      box.width <= 0 ||
+      !Number.isFinite(event.clientX) ||
+      days.length === 0
+    ) {
+      return null;
+    }
     const ratio = (event.clientX - box.left) / box.width;
+    if (!Number.isFinite(ratio)) return null;
     const index = Math.max(0, Math.min(days.length - 1, Math.floor(ratio * days.length)));
+    assertInvariant(index >= 0 && index < days.length, "pointer day index out of bounds");
     return days[index].date;
   }
 
@@ -222,29 +271,27 @@
     if (!event.isPrimary || event.button !== 0) return;
     const date = dateFromPointer(event);
     if (date === null) return;
-    if (pinnedDate === date) {
-      pinnedDate = null;
-      hoveredDate = event.pointerType === "mouse" ? date : null;
-    } else {
-      pinnedDate = date;
-      hoveredDate = date;
-    }
+    dispatchReadout({
+      kind: "toggle_pin",
+      date,
+      keepPreview: event.pointerType === "mouse",
+    });
   }
 
   function handlePointerMove(event: PointerEvent): void {
     if (!event.isPrimary) return;
     const date = dateFromPointer(event);
     if (date !== null) {
-      hoveredDate = date;
+      dispatchReadout({ kind: "preview", date });
     }
   }
 
   function handlePointerLeave(): void {
-    hoveredDate = null;
+    dispatchReadout({ kind: "clear_preview" });
   }
 
   function handleBlur(): void {
-    hoveredDate = null;
+    dispatchReadout({ kind: "clear_preview" });
   }
 </script>
 
@@ -423,7 +470,8 @@
           data-chart-readout
           data-pinned={isPinned ? "true" : undefined}
         >
-          <span class={activeIndex === -1 ? "" : "font-medium text-fg-primary"}>{readoutTitle}</span
+          <span class={resolvedReadout.kind === "day" ? "font-medium text-fg-primary" : ""}
+            >{readoutTitle}</span
           >
           {#if isPinned}
             <span class="ml-1 text-fg-muted">(pinned)</span>
@@ -485,9 +533,9 @@
               tabindex="0"
               aria-label="Failed runs by cause, day by day"
               aria-valuemin={0}
-              aria-valuemax={days.length - 1}
-              aria-valuenow={activeIndex === -1 ? days.length - 1 : activeIndex}
-              aria-valuetext={`${readoutTitle}: ${summary(readout)}`}
+              aria-valuemax={Math.max(0, days.length - 1)}
+              aria-valuenow={activeIndex ?? Math.max(0, days.length - 1)}
+              aria-valuetext={`${readoutTitle}${isPinned ? " (pinned)" : ""}: ${summary(readout)}`}
               class="absolute inset-0 cursor-crosshair touch-pan-y rounded-sm
                      focus-visible:outline-2 focus-visible:-outline-offset-2
                      focus-visible:outline-fg-primary"
@@ -495,6 +543,7 @@
               onpointerdown={handlePointerDown}
               onpointermove={handlePointerMove}
               onpointerleave={handlePointerLeave}
+              onpointercancel={handlePointerLeave}
               onblur={handleBlur}
             ></div>
           </div>
@@ -511,7 +560,7 @@
               style:left={`${tick.leftPercent}%`}
               class={[
                 "absolute",
-                tick.compactOnly ? "hidden @min-[20rem]:inline" : "inline",
+                tick.wideOnly ? "hidden @min-[20rem]:inline" : "inline",
                 tick.align === "right"
                   ? "-translate-x-full"
                   : tick.align === "center"

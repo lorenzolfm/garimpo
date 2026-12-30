@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
@@ -99,17 +98,162 @@ describe("failure trend helpers", () => {
       { kind: "open", cause: "network", reason: "pinned" },
     );
     assert.deepEqual(failures.transitionLegendTooltip(pinned, { kind: "dismiss" }), closed);
+
+    assert.throws(
+      () =>
+        failures.transitionLegendTooltip(closed, {
+          kind: "mouse_enter",
+          cause: /** @type {any} */ ("bogus"),
+        }),
+      /unknown FailureCauseName/,
+    );
+    assert.throws(
+      () =>
+        failures.transitionLegendTooltip(
+          closed,
+          /** @type {any} */ ({ kind: "unknown_event", cause: "code" }),
+        ),
+      /FailureLegendTooltipEvent/,
+    );
+  });
+
+  it("transitions and resolves readout pinning, previewing, keyboard keys, and stale dates", () => {
+    const summary = failures.SUMMARY_FAILURE_READOUT_STATE;
+
+    const previewed = failures.transitionFailureReadout(summary, {
+      kind: "preview",
+      date: "2026-12-23",
+    });
+    assert.deepEqual(previewed, { kind: "preview", date: "2026-12-23" });
+    assert.deepEqual(failures.resolveFailureReadout(DAYS, summary), {
+      kind: "summary",
+      activeIndex: null,
+      activeDay: null,
+      activeDate: null,
+      pinnedDate: null,
+      isPinned: false,
+    });
+    assert.deepEqual(failures.resolveFailureReadout(DAYS, previewed), {
+      kind: "day",
+      activeIndex: 1,
+      activeDay: DAYS[1],
+      activeDate: "2026-12-23",
+      pinnedDate: null,
+      isPinned: false,
+    });
+
+    const pinned = failures.transitionFailureReadout(previewed, {
+      kind: "toggle_pin",
+      date: "2026-12-23",
+      keepPreview: true,
+    });
+    assert.deepEqual(pinned, { kind: "pinned", date: "2026-12-23" });
+    assert.deepEqual(failures.transitionFailureReadout(pinned, { kind: "clear_preview" }), pinned);
+
+    const peeking = failures.transitionFailureReadout(pinned, {
+      kind: "preview",
+      date: "2026-12-24",
+    });
+    assert.deepEqual(peeking, {
+      kind: "pinned_preview",
+      pinnedDate: "2026-12-23",
+      previewDate: "2026-12-24",
+    });
+    assert.deepEqual(failures.resolveFailureReadout(DAYS, peeking), {
+      kind: "day",
+      activeIndex: 2,
+      activeDay: DAYS[2],
+      activeDate: "2026-12-24",
+      pinnedDate: "2026-12-23",
+      isPinned: false,
+    });
+
+    assert.deepEqual(
+      failures.transitionFailureReadout(peeking, { kind: "preview", date: "2026-12-23" }),
+      pinned,
+    );
+    assert.deepEqual(failures.transitionFailureReadout(peeking, { kind: "clear_preview" }), pinned);
+
+    assert.deepEqual(
+      failures.transitionFailureReadout(pinned, {
+        kind: "toggle_pin",
+        date: "2026-12-23",
+        keepPreview: true,
+      }),
+      previewed,
+    );
+    assert.deepEqual(
+      failures.transitionFailureReadout(pinned, {
+        kind: "toggle_pin",
+        date: "2026-12-23",
+        keepPreview: false,
+      }),
+      summary,
+    );
+    assert.deepEqual(failures.transitionFailureReadout(pinned, { kind: "reset" }), summary);
+
+    const stalePinned = failures.resolveFailureReadout(DAYS, {
+      kind: "pinned",
+      date: "2026-11-01",
+    });
+    assert.deepEqual(stalePinned, {
+      kind: "summary",
+      activeIndex: null,
+      activeDay: null,
+      activeDate: null,
+      pinnedDate: null,
+      isPinned: false,
+    });
+
+    assert.deepEqual(failures.failureReadoutKeyEvent("ArrowLeft", DAYS, null, summary), {
+      kind: "preview",
+      date: "2026-12-23",
+    });
+    assert.deepEqual(failures.failureReadoutKeyEvent("Home", DAYS, 2, summary), {
+      kind: "preview",
+      date: "2026-12-22",
+    });
+    assert.deepEqual(failures.failureReadoutKeyEvent("End", DAYS, 0, summary), {
+      kind: "preview",
+      date: "2026-12-24",
+    });
+    assert.deepEqual(failures.failureReadoutKeyEvent("Enter", DAYS, 1, previewed), {
+      kind: "toggle_pin",
+      date: "2026-12-23",
+      keepPreview: false,
+    });
+    assert.deepEqual(failures.failureReadoutKeyEvent(" ", DAYS, 1, pinned), {
+      kind: "toggle_pin",
+      date: "2026-12-23",
+      keepPreview: false,
+    });
+    assert.equal(failures.failureReadoutKeyEvent("Escape", DAYS, null, summary), null);
+    assert.deepEqual(failures.failureReadoutKeyEvent("Escape", DAYS, 1, pinned), {
+      kind: "reset",
+    });
+    assert.equal(failures.failureReadoutKeyEvent("toString", DAYS, 1, summary), null);
+    assert.equal(failures.failureReadoutKeyEvent("constructor", DAYS, 1, summary), null);
+
+    assert.throws(
+      () =>
+        failures.resolveFailureReadout(DAYS, {
+          kind: "pinned_preview",
+          pinnedDate: "2026-12-23",
+          previewDate: "2026-12-23",
+        }),
+      /distinct pinnedDate and previewDate/,
+    );
   });
 
   it("computes clamped X-axis ticks and centers single-day charts", () => {
     assert.deepEqual(failures.failureXAxisTicks([]), []);
     assert.deepEqual(failures.failureXAxisTicks([DAYS[1]]), [
-      { index: 0, label: "12-23", compactOnly: false, align: "center", leftPercent: 50 },
+      { index: 0, label: "12-23", wideOnly: false, align: "center", leftPercent: 50 },
     ]);
     assert.deepEqual(failures.failureXAxisTicks(DAYS), [
-      { index: 0, label: "12-22", compactOnly: false, align: "left", leftPercent: 0 },
-      { index: 1, label: "12-23", compactOnly: false, align: "center", leftPercent: 50 },
-      { index: 2, label: "12-24", compactOnly: false, align: "right", leftPercent: 100 },
+      { index: 0, label: "12-22", wideOnly: false, align: "left", leftPercent: 0 },
+      { index: 1, label: "12-23", wideOnly: false, align: "center", leftPercent: 50 },
+      { index: 2, label: "12-24", wideOnly: false, align: "right", leftPercent: 100 },
     ]);
 
     const fourteenDays = Array.from({ length: 14 }, (_, i) => ({
@@ -121,13 +265,20 @@ describe("failure trend helpers", () => {
     assert.equal(ticks.length, 5);
     assert.equal(ticks[0].align, "left");
     assert.equal(ticks[0].leftPercent, 0);
-    assert.equal(ticks[0].compactOnly, false);
-    assert.equal(ticks[1].compactOnly, true);
-    assert.equal(ticks[2].compactOnly, false);
-    assert.equal(ticks[3].compactOnly, true);
+    assert.equal(ticks[0].wideOnly, false);
+    assert.equal(ticks[1].wideOnly, true);
+    assert.equal(ticks[2].wideOnly, false);
+    assert.equal(ticks[3].wideOnly, true);
     assert.equal(ticks[4].align, "right");
     assert.equal(ticks[4].leftPercent, 100);
-    assert.equal(ticks[4].compactOnly, false);
+    assert.equal(ticks[4].wideOnly, false);
+
+    const tooManyDays = Array.from({ length: failures.FAILURE_TREND_DAYS_MAX + 1 }, (_, i) => ({
+      date: `2026-01-${String(i + 1).padStart(2, "0")}`,
+      finishedRuns: 1,
+      failedRuns: {},
+    }));
+    assert.throws(() => failures.failureXAxisTicks(tooManyDays), /FAILURE_TREND_DAYS_MAX/);
   });
 });
 
@@ -222,16 +373,15 @@ describe("failure cause chart", () => {
     assert.doesNotMatch(body, /role="slider"/);
   });
 
-  it("pins and unpins the readout on pointer click, Enter, Space, Escape, and state resets", () => {
-    const source = readFileSync(
-      new URL("../src/lib/components/performance/FailureCauseChart.svelte", import.meta.url),
-      "utf8",
+  it("rejects an invalid initialView at runtime", () => {
+    assert.throws(
+      () =>
+        chartHtml(
+          { kind: "ready", allProjects: false, runs: "all", days: DAYS },
+          { initialView: "bogus" },
+        ),
+      /FailureChartViewMode/,
     );
-    assert.match(source, /let pinnedDate = \$state<string \| null>\(null\)/);
-    assert.match(source, /event\.key === "Enter" \|\| event\.key === " "/);
-    assert.match(source, /pinnedDate = null/);
-    assert.match(source, /onpointerleave=\{handlePointerLeave\}/);
-    assert.match(source, /onblur=\{handleBlur\}/);
   });
 
   it("says when there is nothing to show or the trend can't load", () => {
