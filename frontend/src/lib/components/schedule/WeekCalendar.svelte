@@ -53,8 +53,8 @@
     onSelectSlot?: (trigger: HTMLElement) => void;
   }
 
-  const HOUR_HEIGHT_PX = 36;
-  const MIN_BLOCK_HEIGHT_PX = 28;
+  const HOUR_HEIGHT_PX = 44;
+  const MIN_BLOCK_HEIGHT_PX = 36;
   const OVERFLOW_TRIGGER_HEIGHT_PX = 26;
   const DEFAULT_MOBILE_BOOK_MINUTE = 60;
 
@@ -313,7 +313,7 @@
                   {segment.slot.projectSlug}
                 </span>
                 <span
-                  class="block truncate font-mono text-[10px] font-medium uppercase
+                  class="block truncate font-mono text-xs font-medium uppercase leading-tight
                          tracking-wide opacity-85"
                 >
                   {segment.slot.kind}
@@ -324,7 +324,7 @@
                     {segment.slot.projectSlug}
                   </span>
                   <span
-                    class="shrink-0 font-mono text-[10px] font-medium uppercase
+                    class="shrink-0 font-mono text-xs font-medium uppercase leading-tight
                            tracking-wide"
                   >
                     {segment.slot.kind}
@@ -332,7 +332,7 @@
                 </div>
               {/if}
               {#if durationMinutes < 45}
-                <p class="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px]">
+                <p class="mt-0.5 flex items-center gap-1 truncate font-mono text-xs leading-tight">
                   <span
                     aria-hidden="true"
                     class={["h-1.5 w-1.5 shrink-0 rounded-full", statusDotClass]}
@@ -342,14 +342,14 @@
                   </span>
                 </p>
               {:else if durationMinutes >= 75}
-                <p class="mt-0.5 truncate font-mono text-[10px] text-fg-secondary">
+                <p class="mt-0.5 truncate font-mono text-xs leading-tight text-fg-secondary">
                   {formatSlotTimeRange(segment.slot.startsAt, segment.slot.endsAt, browserTimeZone)}
                   {#if shardLabel}
                     · {shardLabel}
                   {/if}
                 </p>
                 {#if showBlockTz && segment.slot.scheduleTimeZone}
-                  <p class="truncate font-mono text-[10px]">
+                  <p class="truncate font-mono text-xs leading-tight">
                     {formatSlotTimeRange(
                       segment.slot.startsAt,
                       segment.slot.endsAt,
@@ -364,7 +364,8 @@
             {#if durationMinutes >= 45}
               <div class="flex items-center justify-between gap-1">
                 <span
-                  class="inline-flex min-w-0 items-center gap-1 font-mono text-[10px] font-medium"
+                  class="inline-flex min-w-0 items-center gap-1 font-mono text-xs font-medium
+                         leading-tight"
                 >
                   <span
                     aria-hidden="true"
@@ -377,7 +378,7 @@
                   </span>
                 </span>
                 {#if durationMinutes >= 105}
-                  <span class="truncate font-mono text-[10px] text-fg-muted">
+                  <span class="truncate font-mono text-xs leading-tight text-fg-muted">
                     {segment.slot.capacityUnit}
                   </span>
                 {/if}
@@ -438,32 +439,37 @@
     </div>
 
     {#if hasCiEntries}
-      <div
-        class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))] border-b border-border-default"
-        data-ci-schedules="desktop"
-      >
+      <div class="border-b border-border-default" data-ci-schedules="desktop">
         <div
-          class="bg-surface-subtle px-2 py-1.5 text-right font-mono text-[11px] text-fg-muted"
-          title="CI schedules reserve no machine"
+          class="flex items-center justify-between gap-2 border-b border-border-subtle
+                 bg-surface-subtle px-3 py-1.5"
         >
-          CI
-          <span class="sr-only">schedules</span>
+          <span class="font-mono text-xs font-medium text-fg-secondary">CI schedules</span>
+          <p class="text-xs text-fg-muted">CI schedules reserve no machine</p>
         </div>
-        {#each days as dateKey (dateKey)}
-          {@const isToday = dateKey === todayDateKey}
-          <div
-            class={["min-w-0 border-l border-border-subtle p-1", isToday && "bg-fg-primary/[0.03]"]}
-          >
-            {#if ciEntriesByDay[dateKey].length > 0}
-              {@const dayLabel = formatDayHeader(dateKey).fullLabel}
-              <ul class="space-y-1" aria-label={`CI schedules on ${dayLabel}`}>
-                {#each ciEntriesByDay[dateKey] as entry (entry.key)}
-                  <li><CiScheduleEntry {entry} {dayLabel} {browserTimeZone} compact /></li>
-                {/each}
-              </ul>
-            {/if}
+        <div class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))]">
+          <div class="bg-surface-subtle px-2 py-1.5 text-right font-mono text-xs text-fg-muted">
+            <span aria-hidden="true">CI</span>
           </div>
-        {/each}
+          {#each days as dateKey (dateKey)}
+            {@const isToday = dateKey === todayDateKey}
+            <div
+              class={[
+                "min-w-0 border-l border-border-subtle p-1",
+                isToday && "bg-fg-primary/[0.03]",
+              ]}
+            >
+              {#if ciEntriesByDay[dateKey].length > 0}
+                {@const dayLabel = formatDayHeader(dateKey).fullLabel}
+                <ul class="space-y-1" aria-label={`CI schedules on ${dayLabel}`}>
+                  {#each ciEntriesByDay[dateKey] as entry (entry.key)}
+                    <li><CiScheduleEntry {entry} {dayLabel} {browserTimeZone} compact /></li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {/each}
+        </div>
       </div>
     {/if}
 
@@ -528,7 +534,7 @@
             aria-label={`Book slot on ${header.fullLabel}`}
             onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
               onSelectOpenSlot(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
-            class="min-h-9 bg-surface-elevated px-2.5 hover:border-fg-primary"
+            class="min-h-11 bg-surface-elevated px-2.5 hover:border-fg-primary"
           >
             + Book
           </Button>
