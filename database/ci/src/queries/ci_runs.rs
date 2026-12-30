@@ -7902,8 +7902,16 @@ pub enum ReleaseLeaseMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ReleaseLeaseOutcome {
-    Requeued { job: Box<JobRecord>, run: Box<RunRecord> },
-    WorkerLost { job: Box<JobRecord>, run: Box<RunRecord>, cascaded: Vec<TerminatedJobRef> },
+    Requeued {
+        job: Box<JobRecord>,
+        run: Box<RunRecord>,
+        retried: Option<crate::queries::retries::RetriedAttempt>,
+    },
+    WorkerLost {
+        job: Box<JobRecord>,
+        run: Box<RunRecord>,
+        cascaded: Vec<TerminatedJobRef>,
+    },
     RefundUnsupported,
     StaleLease,
 }
@@ -8164,8 +8172,33 @@ pub async fn release_lease_with_gate(
             *job.attempt,
             job.max_attempts.get(),
         );
+        let retried = if mode == ReleaseLeaseMode::ConsumeAttempt {
+            let line = crate::types::NonEmptyText::try_from(GIVEN_BACK_SUMMARY.to_owned())
+                .unwrap_or_else(|_| unreachable!("static given back summary is non-empty"));
+            let retry = crate::queries::retries::NewRetry {
+                job_id,
+                attempt: active.attempt,
+                kind: crate::types::RetryKind::Automatic,
+                cause: crate::types::FailureCause::Infrastructure,
+                line: Some(line),
+                worker_id,
+            };
+            crate::queries::retries::record(connection, &[retry]).await?;
+            Some(crate::queries::retries::RetriedAttempt {
+                job_id,
+                run_id: job.run_id,
+                job_name: job.name.clone(),
+                state: crate::types::TerminalJobState::WorkerLost,
+                cause: crate::types::FailureCause::Infrastructure,
+                kind: crate::types::RetryKind::Automatic,
+                worker_id,
+                retried_at: now.get(),
+            })
+        } else {
+            None
+        };
         let run = bump_run_version_locked(connection, &run_row, annotations).await?;
-        Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run) })
+        Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run), retried })
     } else {
         assert!(
             stopping
@@ -10453,6 +10486,7 @@ pub struct RunCheckContext {
     pub jobs: Vec<JobRecord>,
     pub deploy_waits: DeployWaits,
     pub wait_reasons: JobWaitReasons,
+    pub earlier_attempts: crate::queries::retries::EarlierAttempts,
 }
 
 pub async fn get_run_check_context(
@@ -10471,6 +10505,7 @@ pub async fn get_run_check_context(
         jobs: run_with_jobs.jobs,
         deploy_waits: run_with_jobs.deploy_waits,
         wait_reasons: run_with_jobs.wait_reasons,
+        earlier_attempts: run_with_jobs.earlier_attempts,
     }))
 }
 
@@ -10483,6 +10518,7 @@ pub struct JobCheckContext {
     pub test_report_json: Option<serde_json::Value>,
     pub waits_for_deploy_worker: bool,
     pub wait_reason: Option<String>,
+    pub earlier_attempts: Vec<crate::queries::retries::EarlierAttempt>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -10521,6 +10557,7 @@ pub async fn get_job_check_context(
     } else {
         None
     };
+    let earlier_attempts = crate::queries::retries::of_job(connection, job.id).await?;
     Ok(Some(JobCheckContext {
         project,
         run,
@@ -10529,6 +10566,7 @@ pub async fn get_job_check_context(
         test_report_json,
         waits_for_deploy_worker,
         wait_reason,
+        earlier_attempts,
     }))
 }
 

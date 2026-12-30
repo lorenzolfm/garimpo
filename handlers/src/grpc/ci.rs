@@ -2707,7 +2707,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .await
             .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
-                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
+                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run, .. }
                 | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
                     job, run, ..
                 } => Ok(tonic::Response::new(crate::proto::ReleaseLeaseResponse {
