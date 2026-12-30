@@ -8,11 +8,10 @@
   import { tick, untrack } from "svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
-  import DataTable from "$lib/components/ui/DataTable.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
-  import type { DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import {
     acknowledgeConfirmPrompt,
     buildFuzzingFilterUrl,

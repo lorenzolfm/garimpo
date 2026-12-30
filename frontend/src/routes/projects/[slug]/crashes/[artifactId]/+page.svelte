@@ -6,10 +6,9 @@
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import CopyButton from "$lib/components/ui/CopyButton.svelte";
-  import DataTable from "$lib/components/ui/DataTable.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
-  import type { DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import {
     acknowledgeConfirmPrompt,
     crashKindTone,
