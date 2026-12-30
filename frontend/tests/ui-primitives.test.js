@@ -10,6 +10,8 @@ let render;
 let stateTone;
 /** @type {import("svelte").Component<any>} */
 let AdminSubNav;
+/** @type {readonly { readonly href: string; readonly label: string }[]} */
+let adminSections;
 
 before(async () => {
   vite = await createServer({
@@ -19,7 +21,9 @@ before(async () => {
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ stateTone } = await vite.ssrLoadModule("/src/lib/runs.ts"));
-  AdminSubNav = (await vite.ssrLoadModule("/src/lib/components/ui/AdminSubNav.svelte")).default;
+  const adminSubNavModule = await vite.ssrLoadModule("/src/lib/components/ui/AdminSubNav.svelte");
+  AdminSubNav = adminSubNavModule.default;
+  adminSections = adminSubNavModule.adminSections;
 });
 
 after(async () => {
@@ -58,13 +62,17 @@ describe("AdminSubNav", () => {
   it("enforces 44px mobile touch targets and compact desktop height on section links", () => {
     const { body } = render(AdminSubNav, { props: { current: "/admin" } });
     const links = body.match(/<a\b[^>]*>/g) ?? [];
-    assert.ok(links.length >= 5, "expected AdminSubNav section links");
+    assert.equal(links.length, adminSections.length);
     for (const link of links) {
       assert.match(link, /\binline-flex\b/);
       assert.match(link, /\bitems-center\b/);
       assert.match(link, /\bmin-h-11\b/);
       assert.match(link, /\bsm:min-h-9\b/);
     }
+    assert.throws(
+      () => render(AdminSubNav, { props: { current: "/admin/unknown" } }).body,
+      /unknown AdminSubNav section/,
+    );
   });
 });
 
@@ -94,10 +102,57 @@ describe("native control semantics", () => {
       props: { href: "/admin", size: "sm", variant: "secondary", children },
     });
     assert.match(compactLink.body, /<a\b[^>]*class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+
+    const desktopCompact = render(Button, {
+      props: {
+        size: "sm",
+        variant: "primary",
+        class: ["min-h-11 px-3 py-0 sm:min-h-6", "opacity-0"],
+        children,
+      },
+    });
+    assert.match(desktopCompact.body, /\bmin-h-11\b/);
+    assert.match(desktopCompact.body, /\bsm:min-h-6\b/);
+    assert.doesNotMatch(desktopCompact.body, /\bsm:min-h-9\b/);
+
+    const alwaysTouch = render(Button, {
+      props: {
+        size: "md",
+        variant: "secondary",
+        class: "min-h-11 min-w-11 shrink-0",
+        children,
+      },
+    });
+    assert.match(alwaysTouch.body, /\bmin-h-11\b/);
+    assert.doesNotMatch(alwaysTouch.body, /\bsm:min-h-10\b/);
+
+    const smallWithTen = render(Button, {
+      props: { size: "sm", variant: "secondary", class: "min-h-10", children },
+    });
+    assert.match(smallWithTen.body, /\bmin-h-11\b/);
+    assert.match(smallWithTen.body, /\bsm:min-h-10\b/);
+    assert.doesNotMatch(smallWithTen.body, /\bsm:min-h-9\b/);
+
+    const legacySmall = render(Button, {
+      props: { size: "sm", variant: "secondary", class: "min-h-9", children },
+    });
+    assert.match(legacySmall.body, /\bmin-h-11\b/);
+    assert.match(legacySmall.body, /\bsm:min-h-9\b/);
+
+    assert.throws(
+      () => render(Button, { props: { variant: "toString", children } }).body,
+      /unknown Button variant/,
+    );
+    assert.throws(
+      () => render(Button, { props: { size: "xl", children } }).body,
+      /unknown Button size/,
+    );
   });
 
   it("renders TabList with 44px mobile targets and sr-only warning labels", async () => {
-    const { default: TabList } = await vite.ssrLoadModule("/src/lib/components/ui/TabList.svelte");
+    const { default: TabList, TAB_LIST_ITEMS_MAX } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/TabList.svelte",
+    );
     const { body } = render(TabList, {
       props: {
         label: "Worker setup platforms",
@@ -109,7 +164,7 @@ describe("native control semantics", () => {
             id: "container",
             label: "Container",
             warning: true,
-            warningLabel: "needs extra setup",
+            warningLabel: "  needs extra setup  ",
           },
         ],
       },
@@ -128,6 +183,63 @@ describe("native control semantics", () => {
     assert.match(
       tabs[2],
       /<span[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*\(needs extra setup\)\s*<\/span>/,
+    );
+
+    assert.throws(
+      () =>
+        render(TabList, {
+          props: {
+            label: "Worker setup platforms",
+            value: "linux",
+            items: [
+              { id: "linux", label: "Linux" },
+              { id: "darwin", label: "macOS", warning: true, warningLabel: "   " },
+            ],
+          },
+        }).body,
+      /warningLabel must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(TabList, {
+          props: {
+            label: "Worker setup platforms",
+            value: "linux",
+            items: [
+              { id: "linux", label: "Linux" },
+              { id: "darwin", label: "macOS", warningLabel: "needs extra setup" },
+            ],
+          },
+        }).body,
+      /warningLabel requires warning: true/,
+    );
+    assert.throws(
+      () =>
+        render(TabList, {
+          props: {
+            label: "Worker setup platforms",
+            value: "linux",
+            items: [
+              { id: "linux", label: "Linux" },
+              { id: "darwin", label: "macOS", warning: false, warningLabel: "needs extra setup" },
+            ],
+          },
+        }).body,
+      /warningLabel requires warning: true/,
+    );
+    assert.throws(
+      () =>
+        render(TabList, {
+          props: {
+            label: "Too many tabs",
+            value: "tab-0",
+            items: Array.from({ length: TAB_LIST_ITEMS_MAX + 1 }, (_, i) => ({
+              id: `tab-${i}`,
+              label: `Tab ${i}`,
+            })),
+          },
+        }).body,
+      /supports at most/,
     );
   });
 
