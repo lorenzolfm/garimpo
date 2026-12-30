@@ -1,0 +1,3 @@
+ALTER TABLE analyses
+  ALTER COLUMN tour_json TYPE JSONB USING COALESCE(tour_json, '[]'::JSONB),
+  ALTER COLUMN tour_json SET NOT NULL;

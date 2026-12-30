@@ -37,7 +37,7 @@ import type {
   StartView,
   VerbName,
 } from "$lib/inbox-item";
-import { SuggestionLevel } from "$lib/proto/garimpo/v1/analyses";
+import { SolutionLevel } from "$lib/proto/garimpo/v1/analyses";
 import {
   FixAnswer,
   FixComparison,
@@ -68,8 +68,15 @@ import {
   type InboxRow,
   type InboxSameProblem,
   type InboxSource,
-} from "$lib/proto/garimpo/v1/loops";
-import { authMetadata, InvalidResponseError, loops, unary } from "./grpc";
+} from "$lib/proto/garimpo/v1/inbox";
+import {
+  authMetadata,
+  describeGrpcError,
+  grpcStatusToHttp,
+  InvalidResponseError,
+  inbox,
+  unary,
+} from "./grpc";
 import { timestampToIso } from "./proto";
 
 const ACT_NOW_TIMEOUT_MS = 1_500;
@@ -85,7 +92,6 @@ const TRAYS: Record<InboxTrayName, InboxTray> = {
 const KINDS: Record<InboxKindName, InboxKind> = {
   finding: InboxKind.FINDING,
   insight: InboxKind.INSIGHT,
-  suggestion: InboxKind.SUGGESTION,
 };
 
 const GRADES: Record<InboxGradeName, InboxGrade> = {
@@ -96,13 +102,10 @@ const GRADES: Record<InboxGradeName, InboxGrade> = {
 };
 
 const STATES: Record<InboxStateName, InboxState> = {
-  "ready-for-review": InboxState.READY_FOR_REVIEW,
   suggested: InboxState.SUGGESTED,
   held: InboxState.HELD,
-  reflect: InboxState.REFLECT,
   filing: InboxState.FILING,
   filed: InboxState.FILED,
-  "in-progress": InboxState.IN_PROGRESS,
   measuring: InboxState.MEASURING,
   snoozed: InboxState.SNOOZED,
   muted: InboxState.MUTED,
@@ -128,7 +131,6 @@ const ORIGINS: Record<OriginName, InboxOrigin> = {
   model: InboxOrigin.MODEL,
   runbook: InboxOrigin.RUNBOOK,
   rules: InboxOrigin.RULES,
-  loop: InboxOrigin.LOOP,
   evidence: InboxOrigin.EVIDENCE,
 };
 
@@ -140,10 +142,10 @@ const VERBS: Record<VerbName, InboxVerb> = {
   "note-and-close": InboxVerb.NOTE_AND_CLOSE,
 };
 
-const LEVELS: Record<LevelName, SuggestionLevel> = {
-  low: SuggestionLevel.LOW,
-  medium: SuggestionLevel.MEDIUM,
-  high: SuggestionLevel.HIGH,
+const LEVELS: Record<LevelName, SolutionLevel> = {
+  low: SolutionLevel.LOW,
+  medium: SolutionLevel.MEDIUM,
+  high: SolutionLevel.HIGH,
 };
 
 const REASONS: Record<ArchiveReasonName, InboxArchiveReason> = {
@@ -225,7 +227,6 @@ function memberView(member: InboxMember): InboxMemberView {
     subject: member.subject || null,
     probe: member.probe || null,
     projectSlug: member.projectSlug || null,
-    loopName: member.loopName || null,
     state: nameOf(STATES, member.state),
     note: member.note || null,
     grade: nameOf(GRADES, member.grade),
@@ -300,7 +301,7 @@ export async function listInbox(
   query: InboxQuery,
   grouping: InboxGroupingName,
 ): Promise<InboxView> {
-  const client = loops();
+  const client = inbox();
   const response = await unary(
     client,
     client.listInbox,
@@ -335,7 +336,6 @@ export async function listInbox(
       suggested: group.suggested,
       held: group.held,
       inProgress: group.inProgress,
-      readyForReview: group.readyForReview,
       newByDay: group.newByDay,
       rowsTotal: group.rowsTotal,
       rows: group.rows.map(rowView),
@@ -348,7 +348,7 @@ export async function listInbox(
 }
 
 export async function listSourceChecks(token: string): Promise<SourceCheckView[]> {
-  const client = loops();
+  const client = inbox();
   const response = await unary(
     client,
     client.listSourceChecks,
@@ -362,7 +362,7 @@ export async function getInboxSummary(
   token: string,
   options?: { timeoutMs?: number },
 ): Promise<InboxSummaryView> {
-  const client = loops();
+  const client = inbox();
   const response = await unary(
     client,
     client.getInboxSummary,
@@ -383,7 +383,6 @@ export async function getInboxSummary(
     pendingByKind: {
       findings: response.pendingByKind.findings,
       insights: response.pendingByKind.insights,
-      suggestions: response.pendingByKind.suggestions,
     },
     isPartial: response.isPartial,
     missing: response.missing.map((kind) => nameOf(KINDS, kind)),
@@ -406,7 +405,7 @@ export async function setInboxGrade(
   item: { kind: InboxKindName; id: string },
   grade: InboxGradeName | null,
 ): Promise<{ grade: InboxGradeName; reason: string }> {
-  const client = loops();
+  const client = inbox();
   const response = await unary(
     client,
     client.setInboxGrade,
@@ -444,9 +443,9 @@ function sourceView(source: InboxSource): SourceView {
 }
 
 function ratingView(rating: InboxRating | undefined): RatingView {
-  const level = rating?.level ?? SuggestionLevel.UNSPECIFIED;
+  const level = rating?.level ?? SolutionLevel.UNSPECIFIED;
   return {
-    level: level === SuggestionLevel.UNSPECIFIED ? null : nameOf(LEVELS, level),
+    level: level === SolutionLevel.UNSPECIFIED ? null : nameOf(LEVELS, level),
     note: rating?.note ?? "",
   };
 }
@@ -614,7 +613,7 @@ function sameProblemView({ item, title, isUnderWay }: InboxSameProblem): SamePro
 }
 
 export async function getInboxItem(token: string, item: ItemRef): Promise<ItemView> {
-  const client = loops();
+  const client = inbox();
   const found = await unary(
     client,
     client.getInboxItem,
@@ -684,12 +683,11 @@ export interface ItemStart {
   solutionTitle: string;
   text: { title: string; body: string } | null;
   digest: string | null;
-  designVersion: string | null;
   plan: PlanEdit | null;
 }
 
 export async function startInboxItem(token: string, item: ItemRef, start: ItemStart) {
-  const client = loops();
+  const client = inbox();
   const { outcome } = await unary(
     client,
     client.startInboxItem,
@@ -699,7 +697,6 @@ export async function startInboxItem(token: string, item: ItemRef, start: ItemSt
       solutionTitle: start.solutionTitle,
       text: start.text ?? undefined,
       digest: start.digest ?? undefined,
-      designVersionPublicId: start.designVersion ?? undefined,
       plan: start.plan === null ? undefined : toPlanEdit(start.plan),
     },
     { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
@@ -715,7 +712,7 @@ export async function archiveInboxItem(
   reason: ArchiveReasonName,
   note: string,
 ) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.archiveInboxItem,
@@ -725,7 +722,7 @@ export async function archiveInboxItem(
 }
 
 export async function setInboxHeart(token: string, item: ItemRef, isHearted: boolean) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.setInboxHeart,
@@ -735,7 +732,7 @@ export async function setInboxHeart(token: string, item: ItemRef, isHearted: boo
 }
 
 export async function snoozeInboxItem(token: string, item: ItemRef, hours: number) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.snoozeInboxItem,
@@ -745,7 +742,7 @@ export async function snoozeInboxItem(token: string, item: ItemRef, hours: numbe
 }
 
 export async function unmuteInboxItem(token: string, item: ItemRef) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.unmuteInboxItem,
@@ -755,12 +752,12 @@ export async function unmuteInboxItem(token: string, item: ItemRef) {
 }
 
 export async function checkFixNow(token: string, item: ItemRef) {
-  const client = loops();
+  const client = inbox();
   await unary(client, client.checkFixNow, { item: toRef(item) }, { metadata: authMetadata(token) });
 }
 
 export async function overruleFix(token: string, item: ItemRef, verdict: VerdictName) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.overruleFix,
@@ -770,11 +767,16 @@ export async function overruleFix(token: string, item: ItemRef, verdict: Verdict
 }
 
 export async function answerFixIssue(token: string, item: ItemRef, answer: FixAnswerName) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.answerFixIssue,
     { item: toRef(item), answer: ANSWERS[answer] },
     { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
   );
+}
+
+export function inboxProblem(caught: unknown): { status: number; message: string } {
+  const info = describeGrpcError(caught, { service: "control" });
+  return { status: grpcStatusToHttp(info.code), message: info.message };
 }

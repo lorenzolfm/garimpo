@@ -1,5 +1,3 @@
-use base64::Engine as _;
-
 pub const NAME: &str = "claude";
 
 pub const READ_TOOLS: [&str; 20] = [
@@ -128,22 +126,6 @@ fn events(stdout: &[u8]) -> Option<Vec<serde_json::Value>> {
     lines.map(|line| serde_json::from_slice(line).ok()).collect()
 }
 
-fn message(ask: &crate::harness::Ask<'_>) -> String {
-    let mut content = vec![serde_json::json!({ "type": "text", "text": ask.prompt })];
-    for image in ask.images {
-        let data = base64::engine::general_purpose::STANDARD.encode(&image.webp);
-        content.push(serde_json::json!({ "type": "text", "text": image.label }));
-        content.push(serde_json::json!({
-            "type": "image",
-            "source": { "type": "base64", "media_type": "image/webp", "data": data }
-        }));
-    }
-    let message = serde_json::json!({
-        "type": "user", "message": { "role": "user", "content": content }
-    });
-    format!("{message}\n")
-}
-
 fn outcome(stdout: &[u8], now: std::time::Duration) -> crate::harness::Outcome {
     let failed = crate::harness::Outcome::Failed { usage: None };
     let Some(events) = events(stdout) else {
@@ -244,12 +226,9 @@ impl Claude {
             .arg("--no-session-persistence")
             .args(["--setting-sources", ""])
             .args(["--json-schema", ask.result_schema_json])
-            .args(["--output-format", if ask.images.is_empty() { "json" } else { "stream-json" }])
+            .args(["--output-format", "json"])
             .arg("--verbose")
             .args(["--max-turns", &ask.turns_max.to_string()]);
-        if !ask.images.is_empty() {
-            command.args(["--input-format", "stream-json"]);
-        }
         if let Some(model) = &self.model {
             command.args(["--model", model]);
         }
@@ -297,7 +276,7 @@ impl Claude {
             return refused;
         }
         let mut command = self.analysis(ask, &work_dir);
-        let stdin = if ask.images.is_empty() { ask.prompt.to_owned() } else { message(ask) };
+        let stdin = ask.prompt.to_owned();
         let ended = crate::process::run(&mut command, stdin.as_bytes(), OUTPUT_BYTES_MAX, &cancel);
         match ended.await {
             crate::process::End::Finished(finished) => {

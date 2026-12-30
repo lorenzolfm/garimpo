@@ -1,6 +1,5 @@
 pub mod answer;
 pub mod ask;
-pub mod context_files;
 pub mod issue;
 pub mod quotes;
 pub mod reflect;
@@ -232,13 +231,7 @@ pub(crate) async fn enqueue_within_budget(
     new: &database::queries::analyses::NewAnalysis,
 ) -> Result<RequestOutcome, database::Error> {
     let budgets = budgets(connection, new.project_id).await?;
-    let spent = match new.ask {
-        database::queries::analyses::Ask::Revise { .. } => {
-            (budgets.used_today >= PER_DAY_MAX).then_some(Spent::Day)
-        },
-        _ => budgets.spent(),
-    };
-    if let Some(spent) = spent {
+    if let Some(spent) = budgets.spent() {
         return Ok(RequestOutcome::BudgetSpent(spent));
     }
     if let Some(fingerprint) = new.ask.finding() {
@@ -363,7 +356,7 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             used_by_project.values().map(|count| u64::from(*count)).sum();
         assert!(
             used_by_projects_total <= u64::from(used_today),
-            "non-revise per-project counts cannot exceed global count"
+            "per-project counts cannot exceed global count"
         );
 
         let candidates_total = due.len() + projects_needing_daily.len();
@@ -537,7 +530,6 @@ pub struct Assignment {
     pub prompt: String,
     pub schema: serde_json::Value,
     pub mcp_token: zeroize::Zeroizing<String>,
-    pub subject: Option<crate::designs::Subject>,
 }
 
 impl std::fmt::Debug for Assignment {
@@ -569,8 +561,6 @@ pub enum LeaseOutcome {
 pub async fn lease(
     pool: &database::Pool,
     analyst_id: database::types::AnalystId,
-    renders: database::queries::analyses::Renders,
-    context_file_reader: Option<&dyn context_files::ContextFileReader>,
 ) -> Result<LeaseOutcome, Error> {
     let (token, digest) = crate::mcp_tokens::generate_token()?;
     let leased = pool
@@ -584,9 +574,7 @@ pub async fn lease(
                 let why = database::queries::analyses::Return::Failed(expired);
                 database::queries::analyses::give_back(connection, &left, why).await?;
             }
-            let Some(queued) =
-                database::queries::analyses::next_queued(connection, renders).await?
-            else {
+            let Some(queued) = database::queries::analyses::next_queued(connection).await? else {
                 return Ok(None);
             };
             let now = connection.now().get();
@@ -598,10 +586,6 @@ pub async fn lease(
                 now + RUN_MAX,
             )
             .await?;
-            if *analysis.attempts > 1 {
-                database::queries::analyses::replace_context_files(connection, analysis.id, &[])
-                    .await?;
-            }
             let ttl = token_ttl();
             database::queries::mcp_tokens::create_for_analysis(connection, &analysis, ttl, &digest)
                 .await?;
@@ -609,35 +593,12 @@ pub async fn lease(
             Ok(Some((analysis, background)))
         })
         .await?;
-    let Some((analysis, mut background)) = leased else {
+    let Some((analysis, background)) = leased else {
         return Ok(LeaseOutcome::QueueEmpty);
     };
-    if let Some(looking) = background.task.looking_mut() {
-        let loaded = context_files::load_for_run(
-            context_file_reader,
-            &looking.project_repo,
-            &looking.context,
-        )
-        .await;
-        if !loaded.recorded.is_empty() {
-            let analysis_id = analysis.id;
-            let recorded = loaded.recorded;
-            pool.write(async move |connection| {
-                database::queries::analyses::replace_context_files(
-                    connection,
-                    analysis_id,
-                    &recorded,
-                )
-                .await
-            })
-            .await?;
-        }
-        looking.repo_files = loaded.bodies;
-    }
     Ok(LeaseOutcome::Leased(Box::new(Assignment {
         prompt: ask::prompt(&background),
         schema: answer::schema(&analysis.ask()),
-        subject: background.task.subject(),
         project_slug: background.project_slug,
         mcp_token: token,
         analysis,
@@ -736,14 +697,13 @@ async fn begin(
     claim: Claim,
     usage: database::queries::analyses::Usage,
     result_json: String,
-    rendering: crate::designs::Rendering,
 ) -> Result<Begun, database::Error> {
     pool.write(async move |connection| {
         let Some(held) = claimed(connection, claim).await? else {
             return Ok(Begun::Ended(EndOutcome::NotHeld));
         };
         database::queries::analyses::record_usage(connection, &held, &usage).await?;
-        let answer = match answer::parse(&held.ask(), &result_json, rendering.clone()) {
+        let answer = match answer::parse(&held.ask(), &result_json) {
             Ok(answer) => answer,
             Err(error) => {
                 tracing::info!(analysis = %*held.public_id, %error, "an analysis isn't valid");
@@ -769,10 +729,9 @@ pub async fn complete(
     claim: Claim,
     usage: database::queries::analyses::Usage,
     result_json: String,
-    rendering: crate::designs::Rendering,
 ) -> Result<EndOutcome, database::Error> {
     let pool = sources.garimpo.pool;
-    let begun = begin(pool, claim, usage, result_json, rendering).await?;
+    let begun = begin(pool, claim, usage, result_json).await?;
     let (analysis, token_id, answer) = match begun {
         Begun::Ended(outcome) => return Ok(outcome),
         Begun::Verifying { analysis, token_id, answer } => (analysis, token_id, answer),

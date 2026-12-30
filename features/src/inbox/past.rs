@@ -45,8 +45,7 @@ impl Pasts {
                     database::queries::inbox::Item::Finding(fingerprint) => {
                         Some((fingerprint, choice))
                     },
-                    database::queries::inbox::Item::Insight(_)
-                    | database::queries::inbox::Item::Suggestion(_) => None,
+                    database::queries::inbox::Item::Insight(_) => None,
                 }
             })
             .collect();

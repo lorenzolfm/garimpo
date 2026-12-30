@@ -22,12 +22,6 @@ options (run):
   --model-name <model>        model name for anthropic or openai (env: MODEL_NAME)
   --model-api-url <url>       optional API base URL (env: MODEL_API_URL)
   --model-api-key-file <file> file holding the provider API key (env: MODEL_API_KEY_FILE)
-  --browser-binary <path>     path or name of a Chrome or Chromium that captures pages and
-                              draws designs; without it, design loops wait for a runner
-                              that has one
-  --axe-script <file>         axe-core's axe.min.js, which then checks the accessibility of
-                              the pages that a loop visits; without it, only the runner's
-                              own checks do
 
 options (save-token):
   --token-file <file>         where to save the token, as for run (required)";
@@ -64,8 +58,6 @@ pub struct RunOptions {
     pub state_dir: std::path::PathBuf,
     pub token_file: Option<std::path::PathBuf>,
     pub harness: HarnessOptions,
-    pub browser_binary: Option<String>,
-    pub axe_script: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,8 +202,6 @@ impl RunOptions {
         let mut model_name = None;
         let mut model_api_url = None;
         let mut model_api_key_file = None;
-        let mut browser_binary = None;
-        let mut axe_script = None;
         while let Some(flag) = words.next() {
             match flag.as_str() {
                 "--server" => set_once(&mut server, "--server", words.next())?,
@@ -232,10 +222,6 @@ impl RunOptions {
                 "--model-api-key-file" => {
                     set_once(&mut model_api_key_file, "--model-api-key-file", words.next())?;
                 },
-                "--browser-binary" => {
-                    set_once(&mut browser_binary, "--browser-binary", words.next())?;
-                },
-                "--axe-script" => set_once(&mut axe_script, "--axe-script", words.next())?,
                 _ => return Err(UsageError::UnknownOption(flag)),
             }
         }
@@ -256,16 +242,6 @@ impl RunOptions {
         let state_dir =
             absolute("--state-dir", state_dir.ok_or(UsageError::Missing("--state-dir"))?)?;
         let token_file = token_file.map(|raw| absolute("--token-file", raw)).transpose()?;
-        if let Some(binary) = &browser_binary {
-            validate_binary("--browser-binary", binary)?;
-        }
-        let axe_script = axe_script.map(|raw| absolute("--axe-script", raw)).transpose()?;
-        if axe_script.is_some() && browser_binary.is_none() {
-            return Err(UsageError::Invalid {
-                flag: "--axe-script",
-                reason: "needs --browser-binary, which opens the pages to check",
-            });
-        }
         let provider_raw = match model_provider {
             Some(value) => Some(value),
             None => read_env(&lookup, "MODEL_PROVIDER", "--model-provider")?,
@@ -290,7 +266,7 @@ impl RunOptions {
             api_url_raw,
             api_key_file_raw,
         )?;
-        Ok(Self { server, mcp_url, state_dir, token_file, harness, browser_binary, axe_script })
+        Ok(Self { server, mcp_url, state_dir, token_file, harness })
     }
 }
 
@@ -450,13 +426,6 @@ mod tests {
             let error = parse(&words).unwrap_err();
             assert_eq!(error, crate::options::UsageError::Missing(REQUIRED[missing]));
         }
-        assert_eq!(options.browser_binary, None);
-        let browser = run(&["--browser-binary", "google-chrome"]).unwrap();
-        assert_eq!(browser.browser_binary.as_deref(), Some("google-chrome"));
-        let axe = ["--axe-script", "/axe.min.js"];
-        assert!(run(&axe).is_err());
-        let both = run(&[&["--browser-binary", "google-chrome"][..], &axe].concat()).unwrap();
-        assert_eq!(both.axe_script.unwrap(), std::path::Path::new("/axe.min.js"));
         let model = run(&["--claude-model", "sonnet", "--token-file", "/run/pair"]).unwrap();
         assert_eq!(
             model.harness,
@@ -654,7 +623,6 @@ mod tests {
             &["--token-file"],
             &["--token-file", "relative"],
             &["--claude-binary", " "],
-            &["--browser-binary", ""],
             &["--claude-model", "--bare"],
             &["--claude-model", "a b"],
         ] {

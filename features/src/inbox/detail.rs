@@ -1,6 +1,5 @@
 mod finding;
 mod insight;
-mod suggestion;
 
 pub(crate) const PAUSED: &str = "Sentinel is paused. Resume it before you start.";
 
@@ -44,7 +43,7 @@ pub struct Offer {
     pub scope: Rating,
     pub risk: Rating,
     pub is_runbook: bool,
-    pub draft: crate::loops::brief::Draft,
+    pub draft: crate::brief::Draft,
     pub checks: Vec<sentinel::check::Proposal>,
 }
 
@@ -55,7 +54,6 @@ pub enum Origin {
     Runbook,
     Evidence,
     Rules,
-    Loop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,9 +380,6 @@ async fn read(
             finding::read(connection, fingerprint, around).await?
         },
         crate::inbox::item::ItemId::Insight(id) => insight::read(connection, *id, around).await?,
-        crate::inbox::item::ItemId::Suggestion(public_id) => {
-            suggestion::read(connection, *public_id, around).await?
-        },
     };
     let Some(mut found) = found else {
         return Ok(None);

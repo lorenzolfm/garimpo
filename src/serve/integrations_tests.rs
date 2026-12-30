@@ -695,7 +695,7 @@ async fn pages_are_read_without_credentials_and_audits_come_with_a_picture() {
 }
 
 #[tokio::test]
-async fn a_loop_sees_what_its_own_project_may_read_and_nobody_else_can_ask() {
+async fn an_analyst_sees_what_its_own_project_may_read_and_nobody_else_can_ask() {
     let harness = Harness::start(|config| config).await;
     let listed = harness.read("list_integrations", serde_json::json!({})).await;
     assert_eq!((&listed["project"], &listed["configured"]), (&"elo".into(), &true.into()));

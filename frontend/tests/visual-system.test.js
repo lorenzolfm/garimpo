@@ -72,10 +72,10 @@ describe("visual-system constants", () => {
 });
 
 describe("StateIcon and InboxIcon delegation", () => {
-  const familyStates = ["suggested", "in-progress", "ready-for-review", "done", "failed"];
+  const familyStates = ["suggested", "in-progress", "fixed", "done", "failed"];
   const inboxStates = [
     "suggested",
-    "in-progress",
+    "measuring",
     "filed",
     "snoozed",
     "muted",
@@ -282,7 +282,6 @@ describe("InboxRow compact layout and expandable details", () => {
         reason: "Disk is almost full",
         subject: "media",
         projectSlug: null,
-        loopName: null,
         comebacks: 0,
         changedAt: "2023-11-14T21:00:00.000Z",
         stoppedAt: null,

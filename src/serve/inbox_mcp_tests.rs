@@ -1,4 +1,4 @@
-type Bench = crate::serve::loops_tests::Bench;
+type Bench = crate::serve::inbox_tests::Bench;
 type Item = crate::serve::inbox_item_tests::Item;
 
 const DOWN: &str = crate::serve::inbox_tests::DOWN;
@@ -159,7 +159,6 @@ async fn page_and_tool_agree(
                 "name": card.name,
                 "suggested": card.suggested,
                 "in_progress": card.in_progress,
-                "ready_for_review": card.ready_for_review,
                 "rows_total": card.rows_total,
             })
         })
@@ -215,7 +214,6 @@ async fn add_restart(bench: &Bench, fingerprint: &str, subject: &str) {
 }
 
 async fn fill(bench: &Bench) {
-    bench.suggestion().await;
     crate::serve::inbox_tests::add_alert(bench, DOWN, "PublicSiteDown").await;
     crate::serve::inbox_tests::add_alert(bench, SLOW, "Slow requests").await;
     for (fingerprint, alertname, change) in [
@@ -280,11 +278,7 @@ async fn the_tool_lists_the_rows_the_order_the_groups_and_the_counts_of_the_page
                 crate::proto::ListInboxRequest { project_slug: project.to_owned(), ..all() };
             asked.push((request, serde_json::json!({ "project": project })));
         }
-        for kind in [
-            crate::proto::InboxKind::Finding,
-            crate::proto::InboxKind::Insight,
-            crate::proto::InboxKind::Suggestion,
-        ] {
+        for kind in [crate::proto::InboxKind::Finding, crate::proto::InboxKind::Insight] {
             let request = crate::proto::ListInboxRequest { kind: kind.into(), ..all() };
             let kind = name(kind.as_str_name(), "INBOX_KIND_");
             asked.push((request, serde_json::json!({ "kind": kind })));
@@ -307,7 +301,7 @@ async fn the_tool_lists_the_rows_the_order_the_groups_and_the_counts_of_the_page
             }
         }
     }
-    assert_eq!(shown, [4, 2, 1, 1], "each tray was compared with something in it");
+    assert_eq!(shown, [3, 2, 1, 1], "each tray was compared with something in it");
     for (tray, state) in [
         (crate::proto::InboxTray::NeedsYou, crate::proto::InboxState::Held),
         (crate::proto::InboxTray::NeedsYou, crate::proto::InboxState::Suggested),
@@ -370,7 +364,7 @@ async fn a_project_is_found_by_slug_or_id_and_a_wrong_filter_is_refused() {
     }
     for refused in [
         serde_json::json!({ "project": "Not a slug!" }),
-        serde_json::json!({ "kind": "crash" }),
+        serde_json::json!({ "kind": "suggestion" }),
         serde_json::json!({ "grade": "urgent" }),
         serde_json::json!({ "tray": "inbox" }),
         serde_json::json!({ "state": "open" }),
@@ -385,10 +379,9 @@ async fn a_project_is_found_by_slug_or_id_and_a_wrong_filter_is_refused() {
     for (kind, id, message) in [
         ("finding", "00000000000000ff", "inbox item not found"),
         ("insight", "999999", "inbox item not found"),
-        ("suggestion", "0198b2f0-0000-7000-8000-00000000ffff", "inbox item not found"),
         ("finding", "7", "id isn't an id of the kind finding"),
         ("insight", DOWN, "id isn't an id of the kind insight"),
-        ("crash", DOWN, "kind must be one of: finding, insight, suggestion"),
+        ("suggestion", DOWN, "kind must be one of: finding, insight"),
     ] {
         let arguments = serde_json::json!({ "kind": kind, "id": id });
         assert_eq!(reader.error("get_inbox_item", arguments).await, message);
@@ -402,10 +395,7 @@ async fn a_source_that_fails_is_named_in_the_tool_as_on_the_page() {
     fill(&bench).await;
     let reader = Reader::new(bench.pool(), None).await;
     let asks = || crate::serve::inbox_tests::asks(crate::proto::InboxTray::NeedsYou);
-    for (table, failed, rows) in [
-        ("suggestions", serde_json::json!(["suggestion"]), 3),
-        ("sentinel_findings", serde_json::json!(["finding", "suggestion"]), 1),
-    ] {
+    for (table, failed, rows) in [("sentinel_findings", serde_json::json!(["finding"]), 1)] {
         let hide = format!("ALTER TABLE {table} RENAME TO {table}_gone");
         bench.client().batch_execute(&hide).await.unwrap();
         let shown = reader.list(serde_json::json!({})).await;
@@ -635,26 +625,11 @@ async fn a_started_item_shows_its_plan_its_verdict_and_that_a_person_acted_witho
 }
 
 #[tokio::test]
-async fn insights_and_suggestions_open_with_their_own_solutions() {
+async fn insights_open_with_their_own_solutions() {
     let bench = Box::pin(Bench::start()).await;
-    let (_, suggestion) = bench.suggestion().await;
     let clippy = "metrics:slowest-check:clippy";
     let insight = crate::serve::inbox_tests::add_insight(&bench, "Slow clippy", clippy).await;
     let reader = Reader::new(bench.pool(), None).await;
-    let shown = reader.item("suggestion", &suggestion).await;
-    assert_eq!(shown["solutions_from"], "loop");
-    assert_eq!(shown["goal"], "Tests");
-    let solutions = shown["solutions"].as_array().unwrap();
-    assert_eq!(solutions.len(), 2);
-    assert_eq!(solutions[0]["recommended"], serde_json::json!(true));
-    assert_eq!(solutions[0]["title"], "Fake the clock");
-    let evidence = shown["evidence"].as_array().unwrap();
-    let run = format!("{BASE}/runs/");
-    let is_run = |source: &serde_json::Value| {
-        source["url"].as_str().is_some_and(|url| url.starts_with(&run))
-    };
-    assert!(evidence.iter().any(is_run), "links open from anywhere: {evidence:?}");
-
     let shown = reader.item("insight", &insight).await;
     assert_eq!(shown["title"], "Slow clippy");
     assert_eq!(shown["solutions_from"], "evidence");
@@ -681,51 +656,4 @@ async fn insights_and_suggestions_open_with_their_own_solutions() {
     assert_eq!(shown["issue_url"], "https://github.com/lorenzolfm/elo/issues/7");
     assert_eq!(shown["pull_request_url"], "https://github.com/lorenzolfm/elo/pull/8");
     bench.analyses.signals.closer.close();
-}
-
-#[tokio::test]
-async fn a_suggestion_with_a_design_gives_the_prompt_of_the_version_on_the_page() {
-    let bench = Box::pin(crate::serve::designs_tests::Bench::start()).await;
-    let id = bench.suggestion().await;
-    let reader = Reader::new(bench.loops.pool(), None).await;
-    let prompt = async |option: u64| {
-        let shown = reader.item("suggestion", &id).await;
-        let solutions = shown["solutions"].as_array().unwrap();
-        let of_option = |found: &&serde_json::Value| found["option"].as_u64() == Some(option);
-        prompt_of(&solutions.iter().find(of_option).unwrap()["prompt"]).1
-    };
-    let first = bench.canvas(&id).await.versions[0].public_id.clone();
-    bench.comment(&id, Some(&first), None).await.unwrap();
-    bench.ask_revision(&id, &first).await.unwrap();
-    bench.revise(&id, &crate::serve::designs_tests::FakeBrowser::new()).await;
-    let newest = prompt(0).await;
-    assert!(newest.contains("Version 2 of this design"), "{newest}");
-    assert!(newest.contains("## HTML and CSS"), "{newest}");
-    let other = prompt(1).await;
-    assert!(other.contains("Version 1 of this design"), "{other}");
-
-    let contrast = serde_json::json!([{
-        "check": "contrast", "blocks": true, "viewport": "mobile", "element": "h1",
-        "detail": "2.1:1",
-    }]);
-    let find = async |findings: serde_json::Value, from_number: i16| {
-        let sql = "UPDATE design_versions SET findings_json = $1::text::jsonb
-                    WHERE number >= $2::int2";
-        let findings = findings.to_string();
-        bench.loops.client().execute(sql, &[&findings, &from_number]).await.unwrap()
-    };
-    assert_eq!(find(contrast.clone(), 2).await, 1);
-    let passing = prompt(0).await;
-    assert!(passing.contains("Version 1 of this design"), "{passing}");
-    assert_eq!(find(contrast, 1).await, 3);
-    let plain = prompt(0).await;
-    assert!(!plain.contains("of this design"), "no version passes: {plain}");
-    assert_eq!(find(serde_json::json!([]), 1).await, 3);
-
-    let opener = crate::serve::loops_tests::FakeOpener::default();
-    let started = bench.pick(&opener, &id, 0, Some(&first)).await;
-    assert!(matches!(started, features::loops::StartOutcome::Started { .. }), "{started:?}");
-    let chosen = prompt(0).await;
-    assert!(chosen.contains("Version 1 of this design"), "the started one stays: {chosen}");
-    bench.loops.analyses.signals.closer.close();
 }

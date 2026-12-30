@@ -29,24 +29,11 @@ function loadOptionalPanel<T>(
 }
 
 export const load: PageLoad = async ({ data }) => {
-  const needsDesign = Boolean(data.suggestion?.design);
   const needsFixPlan = data.item.plan !== null;
   const needsFixResult = data.item.fix !== null;
   const needsRunbook = data.item.sources.some(({ id }) => id === RUNBOOK_SOURCE);
 
-  const [designCanvas, designSystem, fixPlan, fixResult, runbook] = await Promise.all([
-    needsDesign
-      ? loadOptionalPanel(
-          "design canvas",
-          () => import("$lib/components/loops/DesignCanvas.svelte"),
-        )
-      : Promise.resolve(null),
-    needsDesign
-      ? loadOptionalPanel(
-          "design system",
-          () => import("$lib/components/loops/DesignSystem.svelte"),
-        )
-      : Promise.resolve(null),
+  const [fixPlan, fixResult, runbook] = await Promise.all([
     needsFixPlan
       ? loadOptionalPanel("fix plan", () => import("$lib/components/inbox/FixPlan.svelte"))
       : Promise.resolve(null),
@@ -59,8 +46,6 @@ export const load: PageLoad = async ({ data }) => {
   ]);
 
   const preloadedPanels: PreloadedInboxPanels = {
-    designCanvas,
-    designSystem,
     fixPlan,
     fixResult,
     runbook,

@@ -208,11 +208,11 @@ const fn severity_weight(severity: database::types::observability::ProjectProbeS
     }
 }
 
-const fn confidence_weight(confidence: Option<database::types::loops::SuggestionLevel>) -> u32 {
+const fn confidence_weight(confidence: Option<database::types::analyses::SolutionLevel>) -> u32 {
     match confidence {
-        Some(database::types::loops::SuggestionLevel::Low) => 1,
-        Some(database::types::loops::SuggestionLevel::Medium) | None => 2,
-        Some(database::types::loops::SuggestionLevel::High) => 3,
+        Some(database::types::analyses::SolutionLevel::Low) => 1,
+        Some(database::types::analyses::SolutionLevel::Medium) | None => 2,
+        Some(database::types::analyses::SolutionLevel::High) => 3,
     }
 }
 
@@ -334,7 +334,7 @@ pub async fn file(
     opener: Option<&dyn crate::insights::IssueOpener>,
     public_id: database::types::Uuidv7,
     option: Option<usize>,
-    draft: &crate::loops::brief::Draft,
+    draft: &crate::brief::Draft,
 ) -> Result<FileOutcome, database::Error> {
     let Some(opener) = opener else {
         return Ok(FileOutcome::GithubNotConfigured);
@@ -376,11 +376,11 @@ pub async fn file(
         Err(error) => {
             let (why, outcome) = match error {
                 crate::insights::IssueOpenError::Refused(message) => (
-                    database::queries::suggestions::Unfiled::Refused,
+                    database::queries::reviews::Unfiled::Refused,
                     FileOutcome::GithubRefused(message),
                 ),
                 crate::insights::IssueOpenError::Unconfirmed(message) => (
-                    database::queries::suggestions::Unfiled::Unconfirmed,
+                    database::queries::reviews::Unfiled::Unconfirmed,
                     FileOutcome::GithubUnconfirmed(message),
                 ),
             };

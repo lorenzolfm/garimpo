@@ -309,7 +309,7 @@ isn't a dismissal. Started cards keep their issue, their history and their follo
 The sweep makes no card from a Sentinel finding, because the finding is already in the inbox. It used
 to, and it closes the old cards that nobody started: they expire, so they don't count as dismissed.
 Cards that someone started keep their issue and their follow-up. See
-[One Problem, One Item](design/009-loops.md#one-problem-one-item).
+[One Problem, One Item](inbox.md#one-problem-one-item).
 
 ## History and ownership
 
@@ -362,6 +362,6 @@ removed only when none of those runs has it, so one pull request that deletes a 
 hide it while other refs still run it. Without a complete run, no check counts as removed. Fuzz
 and mutation batch jobs never count as removed because their runs list only scheduled targets.
 
-**Done** in [the inbox](design/009-loops.md#the-inbox) lists the resolved, expired and dismissed cards,
+**Done** in [the inbox](inbox.md#the-inbox) lists the resolved, expired and dismissed cards,
 with the reason and the original evidence. Explicit dismissal keeps suppressing the same problem.
 Manual insights and suggestions linked to GitHub issues never expire, but they can be resolved.

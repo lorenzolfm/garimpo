@@ -31,6 +31,7 @@ export const HEADING_CLASSES = {
 } as const;
 
 export type ExtraLifecycleState =
+  | "in-progress"
   | "done"
   | "failed"
   | "running"
@@ -80,7 +81,6 @@ function visual(family: LifecycleFamily, tone: StatusTone, label: string): Lifec
 export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>> = {
   suggested: visual("suggested", "warning", "Suggested"),
   held: visual("suggested", "warning", "Held"),
-  reflect: visual("suggested", "warning", "Did it work?"),
   "cant-tell": visual("suggested", "warning", "Can't tell if it's fixed"),
   queued: visual("suggested", "warning", "Queued"),
   pending: visual("suggested", "warning", "Pending"),
@@ -96,7 +96,6 @@ export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>
   stopping: visual("in-progress", "info", "Stopping"),
   active: visual("in-progress", "info", "Active"),
 
-  "ready-for-review": visual("ready-for-review", "ok", "Ready for review"),
   fixed: visual("ready-for-review", "ok", "Fixed"),
   succeeded: visual("ready-for-review", "ok", "Succeeded"),
   online: visual("ready-for-review", "ok", "Online"),

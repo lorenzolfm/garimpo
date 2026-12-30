@@ -192,29 +192,30 @@ columns = ["state"]
         }
     }
 
-    impl features::loops::IssueTracker for World {
+    impl features::fixes::tracking::IssueTracker for World {
         fn track_issue<'a>(
             &'a self,
             _: &'a database::types::GithubLogin,
             _: &'a database::types::GithubRepoName,
             _: Option<database::types::PositiveBigint>,
             issue_number: database::types::PositiveInteger,
-        ) -> features::loops::Tracking<'a> {
+        ) -> features::fixes::tracking::Tracking<'a> {
             assert_eq!(*issue_number, 7);
             let seen = self.now();
             let closed_by = seen
                 .merged_at
-                .map(|at| features::loops::ClosingPullRequest {
+                .map(|at| features::fixes::tracking::ClosingPullRequest {
                     number: 8.try_into().unwrap(),
-                    state: features::loops::PullRequestState::Merged,
-                    merge: Some(features::loops::Merge {
+                    state: features::fixes::tracking::PullRequestState::Merged,
+                    merge: Some(features::fixes::tracking::Merge {
                         at,
                         commit: Some("a".repeat(40).parse().unwrap()),
                     }),
                 })
                 .into_iter()
                 .collect();
-            let issue = features::loops::TrackedIssue { is_open: seen.is_open, closed_by };
+            let issue =
+                features::fixes::tracking::TrackedIssue { is_open: seen.is_open, closed_by };
             Box::pin(std::future::ready(Ok(issue)))
         }
     }
@@ -736,7 +737,7 @@ columns = ["state"]
         let prepared = bench.prepare().await;
         assert!(prepared.is_again);
         let pool = bench.pool();
-        let draft = features::loops::brief::Draft::parse("Errors", "Try the other way.").unwrap();
+        let draft = features::brief::Draft::parse("Errors", "Try the other way.").unwrap();
         let again = features::fixes::acts::again(
             &pool,
             Some(&bench.world),

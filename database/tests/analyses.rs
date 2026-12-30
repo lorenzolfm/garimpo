@@ -46,8 +46,8 @@ mod tests {
     fn ask(project: &str, kind: &str, trigger: &str) -> String {
         format!(
             "INSERT INTO analyses (public_id, project_id, kind, trigger, state, attempts,
-                 input_tokens, output_tokens, requested_at, tour_json)
-             SELECT uuidv7(), id, '{kind}', '{trigger}', 'queued', 0, 0, 0, now(), '[]'
+                 input_tokens, output_tokens, requested_at)
+             SELECT uuidv7(), id, '{kind}', '{trigger}', 'queued', 0, 0, 0, now()
                FROM projects WHERE slug = '{project}'"
         )
     }
@@ -71,6 +71,26 @@ mod tests {
     const LEASE: &str = "state = 'leased', attempts = attempts + 1,
         analyst_id = (SELECT id FROM analysts), lease_expires_at = now() + INTERVAL '1 minute',
         deadline_at = now() + INTERVAL '20 minutes'";
+
+    #[tokio::test]
+    async fn retiring_loops_preserves_issue_tracking_and_rolls_back_with_new_analyses() {
+        let (database, client) = setup().await;
+        let switches = database::testing::Switcher::new(database.url()).await.unwrap();
+        switches.switch("track-suggestions", true).await.unwrap();
+        client.batch_execute(&ask("elo", "investigate", "manual")).await.unwrap();
+        let down = include_str!("../../migrations/2026-12-30-194113-0000_retire_loops/down.sql");
+        let up = include_str!("../../migrations/2026-12-30-194113-0000_retire_loops/up.sql");
+        client.batch_execute(down).await.unwrap();
+        let old = client.query_one("SELECT tour_json = '[]' FROM analyses", &[]).await.unwrap();
+        assert!(old.get::<_, bool>(0));
+        client.batch_execute(up).await.unwrap();
+        let select = "SELECT enabled FROM crons WHERE key = 'follow-issues'";
+        assert!(client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+        switches.switch("follow-issues", false).await.unwrap();
+        client.batch_execute(down).await.unwrap();
+        client.batch_execute(up).await.unwrap();
+        assert!(!client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+    }
 
     #[tokio::test]
     async fn an_analysis_moves_only_through_its_states() {
@@ -536,59 +556,59 @@ mod tests {
                  INSERT INTO analyses (
                      public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
                      analyst_id, harness, input_tokens, output_tokens, summary,
-                     requested_at, finished_at, tour_json
+                     requested_at, finished_at
                  )
                  SELECT uuidv7(), p.id, 'investigate', 'finding', 'aaaaaaaaaaaaaaaa',
                      'completed', 1, a.id, 'claude', 1, 1, 'older summary',
                      TIMESTAMPTZ '2026-12-28 00:00:00+00',
-                     TIMESTAMPTZ '2026-12-28 01:00:00+00', '[]'
+                     TIMESTAMPTZ '2026-12-28 01:00:00+00'
                    FROM projects p, analysts a WHERE p.slug = 'elo';
                  INSERT INTO analyses (
                      public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
                      analyst_id, harness, input_tokens, output_tokens, summary,
-                     requested_at, finished_at, tour_json
+                     requested_at, finished_at
                  )
                  SELECT uuidv7(), p.id, 'investigate', 'finding', 'aaaaaaaaaaaaaaaa',
                      'completed', 1, a.id, 'claude', 1, 1, 'newer summary',
                      TIMESTAMPTZ '2026-12-28 02:00:00+00',
-                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00'
                    FROM projects p, analysts a WHERE p.slug = 'elo';
                  INSERT INTO analyses (
                      public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
-                     input_tokens, output_tokens, requested_at, tour_json
+                     input_tokens, output_tokens, requested_at
                  )
                  SELECT uuidv7(), p.id, 'investigate', 'finding', 'aaaaaaaaaaaaaaaa',
-                     'queued', 0, 0, 0, TIMESTAMPTZ '2026-12-28 04:00:00+00', '[]'
+                     'queued', 0, 0, 0, TIMESTAMPTZ '2026-12-28 04:00:00+00'
                    FROM projects p WHERE p.slug = 'elo';
                  INSERT INTO analyses (
                      public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
                      analyst_id, harness, input_tokens, output_tokens, last_failure,
-                     requested_at, finished_at, tour_json
+                     requested_at, finished_at
                  )
                  SELECT uuidv7(), p.id, 'investigate', 'finding', 'bbbbbbbbbbbbbbbb',
                      'failed', 3, a.id, 'claude', 1, 1, 'timeout',
                      TIMESTAMPTZ '2026-12-28 02:00:00+00',
-                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00'
                    FROM projects p, analysts a WHERE p.slug = 'elo';
                  INSERT INTO analyses (
                      public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
                      analyst_id, harness, input_tokens, output_tokens, summary,
-                     requested_at, finished_at, tour_json
+                     requested_at, finished_at
                  )
                  SELECT uuidv7(), p.id, 'investigate', 'finding', 'cccccccccccccccc',
                      'completed', 1, a.id, 'claude', 1, 1, 'tie loser',
                      TIMESTAMPTZ '2026-12-28 02:00:00+00',
-                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00'
                    FROM projects p, analysts a WHERE p.slug = 'elo';
                  INSERT INTO analyses (
                      public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
                      analyst_id, harness, input_tokens, output_tokens, summary,
-                     requested_at, finished_at, tour_json
+                     requested_at, finished_at
                  )
                  SELECT uuidv7(), p.id, 'investigate', 'finding', 'cccccccccccccccc',
                      'completed', 1, a.id, 'claude', 1, 1, 'tie winner',
                      TIMESTAMPTZ '2026-12-28 02:00:00+00',
-                     TIMESTAMPTZ '2026-12-28 03:00:00+00', '[]'
+                     TIMESTAMPTZ '2026-12-28 03:00:00+00'
                    FROM projects p, analysts a WHERE p.slug = 'elo';",
             )
             .await

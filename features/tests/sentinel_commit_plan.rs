@@ -1146,12 +1146,12 @@ async fn commit_plan_enriches_new_and_refreshed_suggestions_in_batch() {
                 "INSERT INTO analyses (
                      public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
                      analyst_id, harness, input_tokens, output_tokens, summary,
-                     requested_at, finished_at, tour_json
+                     requested_at, finished_at
                  )
                  SELECT uuidv7(), p.id, 'investigate', 'finding', '{fp}', 'completed', 1, a.id,
                      'claude', 1, 1, '{summary}',
                      TIMESTAMPTZ '2026-12-28 00:00:00+00',
-                     TIMESTAMPTZ '2026-12-28 01:00:00+00', '[]'
+                     TIMESTAMPTZ '2026-12-28 01:00:00+00'
                    FROM projects p, analysts a WHERE p.slug = 'ops';
                  INSERT INTO analyst_insights (
                      public_id, analysis_id, project_id, severity, title, summary, action,

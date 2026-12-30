@@ -2,8 +2,8 @@
   import { enhance } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
-  import OptionCards from "$lib/components/loops/OptionCards.svelte";
-  import SignalChart from "$lib/components/loops/SignalChart.svelte";
+  import OptionCards from "$lib/components/analyses/OptionCards.svelte";
+  import SignalChart from "$lib/components/analyses/SignalChart.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
@@ -21,7 +21,7 @@
     insightNextStep,
     type InsightDetailView,
   } from "$lib/analyses";
-  import { ISSUE_TITLE_MAX_LENGTH, PROSE_MAX_LENGTH, formatPoint, labelOf } from "$lib/loops";
+  import { ISSUE_TITLE_MAX_LENGTH, PROSE_MAX_LENGTH, formatPoint, labelOf } from "$lib/solutions";
   import { untrack } from "svelte";
 
   interface Props {
