@@ -711,7 +711,7 @@ The worker reads these signals every 5 seconds:
 | `diskUsedPercent` | 80 | 85 | 78 | The fuller disk of the store and the state directory |
 | `cpuStallPercent` | 50 | 80 | 40 | `some avg10` of the slices that hold no CI (Linux) |
 | `memoryStallPercent` | 5 | 10 | 4 | `full avg10` of `/proc/pressure/memory`; the kernel's level on macOS |
-| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of `/proc/pressure/io` (Linux) |
+| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of CI cgroups, else `/proc/pressure/io` (Linux) |
 | `loadPercent` | 150 | 250 | 120 | Load of 1 minute as a percent of the cores (macOS) |
 
 1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. Each signal has a

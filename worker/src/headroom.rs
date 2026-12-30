@@ -73,6 +73,9 @@ impl HeadroomSampler {
         owner_active_cmd: Option<std::path::PathBuf>,
     ) -> Self {
         assert!(host_cores > 0, "host_cores must be positive");
+        if let Some(path) = nix_daemon_cgroup.as_deref() {
+            assert!(path.is_absolute(), "nix_daemon_cgroup must be absolute");
+        }
         let resolved_nix_cgroup = nix_daemon_cgroup.or_else(|| {
             if cfg!(target_os = "linux") && has_nix {
                 let candidate = std::path::PathBuf::from(DEFAULT_NIX_DAEMON_CGROUP);
@@ -326,8 +329,7 @@ fn sample_linux_with_roots(
     now: std::time::Instant,
 ) -> crate::proto::WorkerHeadroomReport {
     assert!(host_cores > 0, "host_cores must be positive");
-    let self_cgroup_dir =
-        read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
+    let self_cgroup_dir = resolve_own_cgroup(proc_root, cgroup_root);
 
     let host_mem_bytes = read_mem_available_bytes(proc_root);
     let self_mem_bytes = self_cgroup_dir
@@ -488,7 +490,8 @@ fn read_cpu_psi_some_avg10(proc_root: &std::path::Path) -> Option<f64> {
 }
 
 fn whole_percent(value: f64, max: u32) -> u32 {
-    assert!(value.is_finite() && value >= 0.0);
+    assert!(value.is_finite());
+    assert!(value >= 0.0);
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
@@ -496,6 +499,7 @@ fn whole_percent(value: f64, max: u32) -> u32 {
         reason = "value is finite and non-negative and clamped to max"
     )]
     let percent = value.min(f64::from(max)).round() as u32;
+    assert!(percent <= max);
     percent
 }
 
@@ -511,10 +515,51 @@ pub(crate) fn linux_pressure(proc_root: &std::path::Path) -> crate::pressure::Re
     ];
     percents
         .into_iter()
-        .filter_map(|(signal, value)| Some((signal, whole_percent(value?, 100))))
+        .filter_map(|(signal, value)| {
+            Some((signal, whole_percent(value?, crate::pressure::PERCENT_MAX)))
+        })
         .chain(memory_available_mib.map(|mib| (crate::pressure::Signal::MemoryAvailable, mib)))
         .map(|(signal, value)| (signal, value.into()))
         .collect()
+}
+
+fn resolve_own_cgroup(
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    assert!(proc_root.is_absolute());
+    assert!(cgroup_root.is_absolute());
+    let own =
+        read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
+    if let Some(path) = own.as_deref() {
+        assert!(path.starts_with(cgroup_root));
+    }
+    own
+}
+
+fn ci_slice_cgroups(
+    own_cgroup: Option<&std::path::Path>,
+    cgroup_root: &std::path::Path,
+) -> [Option<std::path::PathBuf>; 3] {
+    assert!(cgroup_root.is_absolute());
+    let Some(parent) = own_cgroup.and_then(std::path::Path::parent) else {
+        return [None, None, None];
+    };
+    if parent == cgroup_root || !parent.starts_with(cgroup_root) {
+        return [None, None, None];
+    }
+    let is_garimpo_slice = parent
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name == "garimpo-worker.slice" || name == "garimpo.slice");
+    if !is_garimpo_slice {
+        return [None, None, None];
+    }
+    [
+        Some(parent.to_path_buf()),
+        Some(parent.join("garimpo-batch.service")),
+        Some(parent.join("garimpo-batch-images.service")),
+    ]
 }
 
 fn apply_linux_cgroup_stalls(
@@ -523,38 +568,64 @@ fn apply_linux_cgroup_stalls(
     cgroup_root: &std::path::Path,
     nix_daemon_cgroup: Option<&std::path::Path>,
 ) {
-    if let Some(percent) = linux_owner_cpu_stall(proc_root, cgroup_root, nix_daemon_cgroup) {
+    assert!(proc_root.is_absolute());
+    assert!(cgroup_root.is_absolute());
+    if let Some(path) = nix_daemon_cgroup {
+        assert!(path.is_absolute());
+    }
+    let own_cgroup = resolve_own_cgroup(proc_root, cgroup_root);
+    if let Some(percent) =
+        linux_owner_cpu_stall(own_cgroup.as_deref(), cgroup_root, nix_daemon_cgroup)
+    {
+        assert!(percent <= crate::pressure::PERCENT_MAX);
         readings.insert(crate::pressure::Signal::CpuStall, percent.into());
     }
-    if let Some(percent) = linux_ci_io_stall(proc_root, cgroup_root, nix_daemon_cgroup) {
+    if let Some(percent) = linux_ci_io_stall(own_cgroup.as_deref(), cgroup_root, nix_daemon_cgroup)
+    {
+        assert!(percent <= crate::pressure::PERCENT_MAX);
         readings.insert(crate::pressure::Signal::IoStall, percent.into());
     }
 }
 
 fn linux_ci_io_stall(
-    proc_root: &std::path::Path,
+    own_cgroup: Option<&std::path::Path>,
     cgroup_root: &std::path::Path,
     nix_daemon_cgroup: Option<&std::path::Path>,
 ) -> Option<u32> {
-    let own_cgroup =
-        read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
-    [own_cgroup.as_deref(), nix_daemon_cgroup]
-        .into_iter()
-        .flatten()
-        .filter_map(|cgroup| read_psi_avg10(&cgroup.join("io.pressure"), StallOf::EveryTask))
-        .max_by(f64::total_cmp)
-        .map(|percent| whole_percent(percent, 100))
+    assert!(cgroup_root.is_absolute());
+    if let Some(path) = own_cgroup {
+        assert!(path.starts_with(cgroup_root));
+    }
+    if let Some(path) = nix_daemon_cgroup {
+        assert!(path.is_absolute());
+    }
+    let [slice_cg, batch_cg, batch_images_cg] = ci_slice_cgroups(own_cgroup, cgroup_root);
+    let percent = [
+        own_cgroup,
+        nix_daemon_cgroup,
+        slice_cg.as_deref(),
+        batch_cg.as_deref(),
+        batch_images_cg.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|cgroup| read_psi_avg10(&cgroup.join("io.pressure"), StallOf::EveryTask))
+    .max_by(f64::total_cmp)
+    .map(|percent| whole_percent(percent, crate::pressure::PERCENT_MAX));
+    if let Some(value) = percent {
+        assert!(value <= crate::pressure::PERCENT_MAX);
+    }
+    percent
 }
 
 fn linux_owner_cpu_stall(
-    proc_root: &std::path::Path,
+    own_cgroup: Option<&std::path::Path>,
     cgroup_root: &std::path::Path,
     nix_daemon_cgroup: Option<&std::path::Path>,
 ) -> Option<u32> {
-    let own_cgroup =
-        read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
+    assert!(cgroup_root.is_absolute());
     let holds_ci = |slice: &std::path::Path| {
-        [own_cgroup.as_deref(), nix_daemon_cgroup]
+        [own_cgroup, nix_daemon_cgroup]
             .into_iter()
             .flatten()
             .any(|cgroup| cgroup.starts_with(slice))
@@ -565,7 +636,7 @@ fn linux_owner_cpu_stall(
         .filter(|slice| !holds_ci(slice))
         .filter_map(|slice| read_psi_avg10(&slice.join("cpu.pressure"), StallOf::SomeTask))
         .max_by(f64::total_cmp)
-        .map(|percent| whole_percent(percent, 100))
+        .map(|percent| whole_percent(percent, crate::pressure::PERCENT_MAX))
 }
 
 fn compute_linux_host_cores_free(
@@ -1435,7 +1506,8 @@ Pages speculative:                         2768.
         assert_eq!(node[&crate::pressure::Signal::IoStall].value, 25);
         assert_eq!(node[&crate::pressure::Signal::MemoryAvailable].value, 4_096);
         let owner = |cgroup_root: &std::path::Path, daemon: Option<&std::path::Path>| {
-            crate::headroom::linux_owner_cpu_stall(&proc_root, cgroup_root, daemon)
+            let own = crate::headroom::resolve_own_cgroup(&proc_root, cgroup_root);
+            crate::headroom::linux_owner_cpu_stall(own.as_deref(), cgroup_root, daemon)
         };
         assert_eq!(owner(&cgroup_root, None), Some(70));
         let host_daemon = cgroup_root.join("system.slice/nix-daemon.service");
@@ -1562,6 +1634,85 @@ Pages speculative:                         2768.
         );
         assert_eq!(fallback_no_cg[&crate::pressure::Signal::IoStall].value, 88);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workstation_io_stall_tracks_garimpo_worker_slice_and_batch_units_but_not_user_slice() {
+        let dir = unique_temp_dir("ci-slice-io-stall");
+        let (proc_root, cgroup_root) = (dir.join("proc"), dir.join("cgroup"));
+        let slice_cg = cgroup_root.join("garimpo.slice/garimpo-worker.slice");
+        let worker_cg = slice_cg.join("garimpo-worker.service");
+        let nix_cg = slice_cg.join("garimpo-nix-daemon.service");
+        let batch_cg = slice_cg.join("garimpo-batch.service");
+        let batch_images_cg = slice_cg.join("garimpo-batch-images.service");
+        let user_parent = cgroup_root.join("user.slice/user-1000.slice");
+        let user_scope = user_parent.join("session-1.scope");
+        for path in [
+            proc_root.join("pressure"),
+            proc_root.join("self"),
+            worker_cg.clone(),
+            nix_cg.clone(),
+            batch_cg.clone(),
+            batch_images_cg.clone(),
+            user_scope.clone(),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+
+        let psi = |some: u32, full: u32| {
+            format!(
+                "some avg10={some}.00 avg60=0.00 avg300=0.00 total=1\n\
+                 full avg10={full}.00 avg60=0.00 avg300=0.00 total=1\n"
+            )
+        };
+        std::fs::write(
+            proc_root.join("self/cgroup"),
+            "0::/garimpo.slice/garimpo-worker.slice/garimpo-worker.service\n",
+        )
+        .unwrap();
+        std::fs::write(proc_root.join("pressure/io"), psi(90, 88)).unwrap();
+        std::fs::write(user_parent.join("io.pressure"), psi(90, 88)).unwrap();
+        std::fs::write(slice_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(worker_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(nix_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(batch_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(batch_images_cg.join("io.pressure"), psi(0, 0)).unwrap();
+
+        let sample = || {
+            let mut readings = super::linux_pressure(&proc_root);
+            super::apply_linux_cgroup_stalls(
+                &mut readings,
+                &proc_root,
+                &cgroup_root,
+                Some(&nix_cg),
+            );
+            readings[&crate::pressure::Signal::IoStall].value
+        };
+
+        assert_eq!(sample(), 0);
+
+        std::fs::write(batch_cg.join("io.pressure"), psi(55, 45)).unwrap();
+        assert_eq!(sample(), 45);
+
+        std::fs::write(batch_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(batch_images_cg.join("io.pressure"), psi(35, 30)).unwrap();
+        assert_eq!(sample(), 30);
+
+        std::fs::write(batch_images_cg.join("io.pressure"), psi(0, 0)).unwrap();
+        std::fs::write(slice_cg.join("io.pressure"), psi(30, 25)).unwrap();
+        assert_eq!(sample(), 25);
+
+        std::fs::write(
+            proc_root.join("self/cgroup"),
+            "0::/user.slice/user-1000.slice/session-1.scope\n",
+        )
+        .unwrap();
+        std::fs::write(user_scope.join("io.pressure"), psi(0, 0)).unwrap();
+        let mut user_readings = super::linux_pressure(&proc_root);
+        super::apply_linux_cgroup_stalls(&mut user_readings, &proc_root, &cgroup_root, None);
+        assert_eq!(user_readings[&crate::pressure::Signal::IoStall].value, 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
