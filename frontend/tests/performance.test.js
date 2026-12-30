@@ -683,6 +683,15 @@ describe("performance page", () => {
     assert.match(body, /IMP #74/);
     assert.match(body, /IMP improved/);
     assert.match(body, /stroke-dasharray="6 2"/);
+    assert.match(body, /aria-label="Track homelab-2"/);
+    assert.match(
+      body.replace(/<!--[\s\S]*?-->/g, ""),
+      new RegExp(
+        '<a[^>]*href="https://github\\.com/lorenzolfm/garimpo/issues/74"[^>]*' +
+          "min-h-11[^>]*sm:min-h-9[^>]*>[\\s\\S]*?#74[\\s\\S]*?↗[\\s\\S]*?" +
+          "\\(opens in a new tab\\)[\\s\\S]*?</a>",
+      ),
+    );
   });
 
   it("renders distinct non-color annotation encodings for multiple insight states", () => {
@@ -1690,22 +1699,19 @@ describe("project observability route and layout", () => {
       "../src/lib/components/performance/PerformanceDashboard.svelte",
       import.meta.url,
     );
-    assert.doesNotMatch(readFileSync(dashboard, "utf8"), /<tr\b[^>]*\bonclick\s*=/);
-    assert.match(
-      markup,
-      new RegExp(
-        '<button[^>]*aria-pressed="true"[^>]*' +
-          'aria-label="Inspect clippy"[^>]*>\\s*Inspect\\s*</button>',
-      ),
-    );
-    assert.match(
-      markup,
-      new RegExp(
-        '<button[^>]*aria-pressed="false"[^>]*' +
-          'aria-label="Inspect nextest"[^>]*>\\s*Inspect\\s*</button>',
-      ),
-    );
+    const dashboardSource = readFileSync(dashboard, "utf8");
+    assert.doesNotMatch(dashboardSource, /<tr\b[^>]*\bonclick\s*=/);
+    assert.doesNotMatch(dashboardSource, /text-\[10px\]/);
+    assert.match(markup, /<button[^>]*aria-pressed="true"[^>]*>\s*clippy\s*<\/button>/);
+    assert.match(markup, /<button[^>]*aria-pressed="false"[^>]*>\s*nextest\s*<\/button>/);
+    assert.doesNotMatch(markup, /aria-label="Inspect /);
+    const checkRows = markup.match(/<tr[^>]*data-check-row="[^"]+"[\s\S]*?<\/tr>/g) ?? [];
+    assert.equal(checkRows.length, 2);
+    for (const row of checkRows) {
+      assert.equal((row.match(/aria-pressed="/g) ?? []).length, 1);
+    }
     assert.match(markup, /<button[^>]*aria-label="Track clippy"[^>]*>\s*Track\s*<\/button>/);
+    assert.doesNotMatch(markup, /text-\[10px\]/);
 
     const { body: chartBody } = render(trendChart, {
       props: {
@@ -1742,11 +1748,22 @@ describe("project observability route and layout", () => {
     const chartHtml = stripComments(chartBody);
     assert.match(chartHtml, /surface-card rounded-card border border-border-subtle/);
     assert.doesNotMatch(chartHtml, /min-h-6/);
-    assert.match(chartHtml, /min-h-9[^>]*>\s*Table\s*<\/button>/);
-    assert.match(chartHtml, /min-h-9[^>]*>\s*Track\s*<\/button>/);
-    assert.match(chartHtml, /data-annotation="1"[^>]*min-h-9/);
+    assert.match(chartHtml, /min-h-11[^>]*sm:min-h-9[^>]*>\s*Table\s*<\/button>/);
+    assert.match(chartHtml, /min-h-11[^>]*sm:min-h-9[^>]*>\s*Track\s*<\/button>/);
+    assert.match(chartHtml, /data-annotation="1"[^>]*min-h-11[^>]*sm:min-h-9/);
+    assert.match(chartHtml, /data-annotation="1"[^>]*border-status-ok-border/);
+    assert.match(chartHtml, /data-annotation="2"[^>]*border-status-info-border/);
+    assert.doesNotMatch(chartHtml, /style="[^"]*var\(--color-status-/);
     assert.match(chartHtml, /grid-cols-1 gap-y-1[^>]*data-annotation-rail/);
     assert.match(chartHtml, /grid-row:\s*1[^>]*>\s*<button[^>]*data-annotation="1"/);
     assert.match(chartHtml, /grid-row:\s*2[^>]*>\s*<button[^>]*data-annotation="2"/);
+
+    const chartSource = readFileSync(
+      new URL("../src/lib/components/performance/TrendChart.svelte", import.meta.url),
+      "utf8",
+    );
+    assert.match(chartSource, /<DataTable[\s\S]*variant="embedded"[\s\S]*stickyHeader/);
+    assert.doesNotMatch(chartSource, /<table\b/);
+    assert.doesNotMatch(chartSource, /style=\{`[^`]*encoding\.stroke/);
   });
 });

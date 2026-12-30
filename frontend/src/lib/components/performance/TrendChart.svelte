@@ -1,6 +1,7 @@
 <script lang="ts">
   import Button from "$lib/components/ui/Button.svelte";
-  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     INSIGHT_STATES,
@@ -200,6 +201,28 @@
       { index: len - 1, label: dates[len - 1].slice(5), compactOnly: false },
     ];
   });
+
+  const STATUS_TEXT_CLASSES: Readonly<Record<StatusTone, string>> = {
+    ok: "text-status-ok-text",
+    error: "text-status-error-text",
+    warning: "text-status-warning-text",
+    info: "text-status-info-text",
+    neutral: "text-status-neutral-text",
+  };
+
+  const STATUS_PILL_CLASSES: Readonly<Record<StatusTone, string>> = {
+    ok: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
+    error: "border-status-error-border bg-status-error-bg text-status-error-text",
+    warning: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
+    info: "border-status-info-border bg-status-info-bg text-status-info-text",
+    neutral: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
+  };
+
+  const tableColumns: DataTableColumns = $derived([
+    { label: "Date" },
+    ...series.map((item) => ({ label: item.label, align: "right" as const })),
+    { label: "Tracked change" },
+  ]);
 
   const tableRows = $derived.by(() => {
     const rows: {
@@ -435,8 +458,8 @@
             aria-expanded={view.kind === "table"}
             aria-controls={view.kind === "table" ? tableId : undefined}
             class={[
-              "inline-flex min-h-9 min-w-12 items-center justify-center rounded-control border",
-              "px-3 py-1.5 font-mono text-[11px]",
+              "inline-flex min-h-11 min-w-12 items-center justify-center rounded-control border",
+              "px-3 py-1.5 font-mono text-xs sm:min-h-9",
               view.kind === "table"
                 ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
                 : [
@@ -456,7 +479,7 @@
             size="sm"
             onclick={onTrack}
             aria-label={`Track insight for ${title}`}
-            class="min-h-9 font-mono"
+            class="font-mono"
           >
             Track
           </Button>
@@ -467,56 +490,53 @@
     <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
 
     {#if view.kind === "table" && dates.length > 0}
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll the table here.) -->
-      <div
-        id={tableId}
-        role="region"
-        aria-labelledby={headingId}
-        tabindex="0"
-        class="max-h-64 overflow-auto rounded-lg border border-border-subtle bg-canvas/60"
-      >
-        <table class="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
-          <caption class="sr-only">{title} daily values</caption>
-          <thead
-            class="sticky top-0 border-b border-border-subtle bg-surface-elevated text-fg-secondary"
-          >
-            <tr>
-              <th scope="col" class="px-3 py-2 font-medium">Date</th>
-              {#each series as item (item.key ?? item.label)}
-                <th scope="col" class="px-3 py-2 font-medium">{item.label}</th>
-              {/each}
-              <th scope="col" class="px-3 py-2 font-medium">Tracked change</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border-subtle text-fg-primary">
-            {#each tableRows as row (row.date)}
-              <tr class="hover:bg-surface-elevated/60">
-                <th scope="row" class="whitespace-nowrap px-3 py-2 font-normal text-fg-secondary">
-                  {row.date}
-                </th>
-                {#each row.values as formatted, idx (idx)}
-                  <td class="whitespace-nowrap px-3 py-2">{formatted}</td>
-                {/each}
-                <td class="px-3 py-2">
-                  {#if row.annotations.length === 0}
-                    <span class="text-fg-muted">—</span>
-                  {:else}
-                    <div class="flex flex-wrap gap-1.5">
-                      {#each row.annotations as ann (ann.insightId)}
-                        {@const encoding = annotationEncoding(ann.state)}
-                        <span style={`color:${encoding.stroke}`}>
-                          {encoding.prefix}
-                          {ann.label}
-                          {encoding.label}
-                        </span>
-                      {/each}
-                    </div>
-                  {/if}
+      <div id={tableId}>
+        <DataTable
+          caption={`${title} daily values`}
+          variant="embedded"
+          density="compact"
+          maxHeight="sm"
+          stickyHeader
+          columns={tableColumns}
+          class="rounded-lg border border-border-subtle bg-canvas/60"
+        >
+          {#each tableRows as row (row.date)}
+            <tr class="hover:bg-surface-elevated/60">
+              <th
+                scope="row"
+                class="whitespace-nowrap px-4 py-2 font-mono text-xs font-normal
+                     text-fg-secondary tabular-nums"
+              >
+                {row.date}
+              </th>
+              {#each row.values as formatted, idx (idx)}
+                <td
+                  class="whitespace-nowrap px-4 py-2 text-right font-mono text-xs
+                       text-fg-primary tabular-nums"
+                >
+                  {formatted}
                 </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+              {/each}
+              <td class="px-4 py-2 font-mono text-xs">
+                {#if row.annotations.length === 0}
+                  <span class="text-fg-muted">—</span>
+                {:else}
+                  <div class="flex flex-wrap gap-1.5">
+                    {#each row.annotations as ann (ann.insightId)}
+                      {@const encoding = annotationEncoding(ann.state)}
+                      <StatusBadge
+                        tone={insightStateTone(ann.state)}
+                        label={`${encoding.prefix} ${ann.label} ${encoding.label}`}
+                        size="sm"
+                        live={false}
+                      />
+                    {/each}
+                  </div>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </DataTable>
       </div>
     {:else if !hasData || dates.length === 0}
       <div
@@ -546,7 +566,7 @@
         {#each readoutAnnotations as ann (ann.insightId)}
           {@const encoding = annotationEncoding(ann.state)}
           <span class="text-fg-muted" aria-hidden="true">·</span>
-          <span style={`color:${encoding.stroke}`}>
+          <span class={STATUS_TEXT_CLASSES[insightStateTone(ann.state)]}>
             {encoding.prefix}
             {ann.label}
             {encoding.label}
@@ -585,12 +605,13 @@
                   aria-expanded={isOpen}
                   aria-controls={isOpen ? popoverId : undefined}
                   onclick={() => toggleAnnotation(item)}
-                  style={`border-color:${encoding.stroke};color:${encoding.stroke}`}
-                  class={`flex max-w-full min-h-9 min-w-9 items-center gap-1 rounded border
-                        bg-surface-elevated px-2.5 py-1 font-mono text-[11px] font-medium
-                        leading-none whitespace-nowrap ${
-                          isOpen ? "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface" : ""
-                        }`}
+                  class={[
+                    "flex max-w-full min-h-11 min-w-11 items-center gap-1 rounded border",
+                    "px-2.5 py-1 font-mono text-[11px] font-medium leading-none",
+                    "whitespace-nowrap sm:min-h-9 sm:min-w-9",
+                    STATUS_PILL_CLASSES[insightStateTone(anchor.state)],
+                    isOpen && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
+                  ]}
                 >
                   <span class="truncate">{encoding.prefix} {anchor.label}</span>
                   <span class="sr-only">({encoding.label})</span>
@@ -624,7 +645,8 @@
                     </div>
                     <p class="font-medium text-fg-primary">{ann.title}</p>
                     <div
-                      class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-fg-secondary"
+                      class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-fg-secondary
+                           tabular-nums"
                     >
                       <span>Before: <strong class="text-fg-primary">{ann.before}</strong></span>
                       {#if ann.evaluation}
@@ -647,9 +669,9 @@
                 variant="plain"
                 onclick={closeDetails}
                 aria-label="Close insight details"
-                class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center
+                class="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center
                      rounded-control border border-border-control bg-surface px-2 font-mono
-                     text-xs text-fg-secondary hover:text-fg-primary"
+                     text-xs text-fg-secondary hover:text-fg-primary sm:min-h-9 sm:min-w-9"
               >
                 ×
               </Button>
