@@ -47,6 +47,19 @@ pub(super) struct PlacementJob {
         ),
     )]
     pub(super) slot_worker: Option<String>,
+    #[diesel(
+        select_expression = diesel::dsl::exists(
+            crate::schema::job_daemon_leases::table
+                .filter(crate::schema::job_daemon_leases::project_id
+                    .eq(crate::schema::runs::project_id))
+                .filter(crate::schema::job_daemon_leases::job_name
+                    .eq(crate::schema::jobs::name))
+                .filter(crate::schema::job_daemon_leases::required_arch
+                    .eq(crate::schema::jobs::required_arch))
+                .filter(crate::schema::job_daemon_leases::killed_at.is_not_null())
+        )
+    )]
+    has_daemon_kill: bool,
     pub(super) reuse_key: Option<crate::types::Sha256Digest>,
 }
 
@@ -95,8 +108,28 @@ struct CommitOrigin {
     vouched_by_person: Option<crate::types::Tautology>,
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_daemon_leases)]
+struct DaemonKill {
+    #[diesel(select_expression = crate::schema::jobs::id)]
+    job_id: crate::types::JobId,
+    worker_name: crate::types::WorkerName,
+    limit_mib: crate::types::PositiveInteger,
+}
+
+impl DaemonKill {
+    fn reason(&self) -> String {
+        format!(
+            "killed for memory on {} before (Nix daemon limit {} MiB)",
+            self.worker_name.as_str(),
+            *self.limit_mib
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct JobSizes {
+    kills: std::collections::BTreeMap<crate::types::JobId, DaemonKill>,
     expected: crate::queries::job_resources::MultiProjectExpectedSizes,
     prior_peaks: crate::queries::job_resources::JobPriorAttemptPeaks,
 }
@@ -129,13 +162,70 @@ impl JobSizes {
                 sizes.prior_peaks.insert(id, loaded.get(&id).copied().unwrap_or((None, None)));
             }
         }
+        let possible_kills: Vec<_> =
+            jobs.iter().filter(|job| job.has_daemon_kill).map(|job| job.id).collect();
+        for chunk in possible_kills.chunks(FACT_JOBS_MAX) {
+            sizes.load_daemon_kills(connection, chunk).await?;
+        }
         Ok(sizes)
     }
 
+    async fn load_daemon_kills(
+        &mut self,
+        connection: &mut crate::ReadConnection<'_>,
+        ids: &[crate::types::JobId],
+    ) -> Result<(), crate::Error> {
+        let limit = u16::try_from(ids.len())
+            .unwrap_or_else(|_| unreachable!("a chunk holds at most FACT_JOBS_MAX jobs"));
+        let cutoff = connection.now().get()
+            - time::Duration::days(crate::queries::job_resources::EXPECTED_SIZE_LOOKBACK_DAYS);
+        let kills: Vec<DaemonKill> = crate::schema::jobs::table
+            .inner_join(crate::schema::runs::table)
+            .inner_join(
+                crate::schema::job_daemon_leases::table.on(
+                    crate::schema::job_daemon_leases::project_id
+                        .eq(crate::schema::runs::project_id)
+                        .and(
+                            crate::schema::job_daemon_leases::job_name
+                                .eq(crate::schema::jobs::name),
+                        )
+                        .and(
+                            crate::schema::job_daemon_leases::required_arch
+                                .eq(crate::schema::jobs::required_arch),
+                        ),
+                ),
+            )
+            .filter(crate::schema::jobs::id.eq_any(ids))
+            .filter(crate::schema::job_daemon_leases::killed_at.ge(cutoff))
+            .filter(
+                crate::schema::job_daemon_leases::shared
+                    .eq(false)
+                    .or(crate::schema::job_daemon_leases::job_id.eq(crate::schema::jobs::id)),
+            )
+            .distinct_on(crate::schema::jobs::id)
+            .order((
+                crate::schema::jobs::id,
+                crate::schema::job_daemon_leases::limit_mib.desc(),
+                crate::schema::job_daemon_leases::killed_at.desc(),
+                crate::schema::job_daemon_leases::job_id.desc(),
+            ))
+            .select(DaemonKill::as_select())
+            .load_at_most(connection, limit)
+            .await?;
+        for kill in kills {
+            self.kills.insert(kill.job_id, kill);
+        }
+        Ok(())
+    }
+
     fn expected(&self, job: &PlacementJob) -> crate::queries::job_resources::JobExpectedSize {
-        self.expected.get(&job.key()).copied().unwrap_or_else(|| {
+        let expected = self.expected.get(&job.key()).copied().unwrap_or_else(|| {
             unreachable!("job {} is sized, so its expected size is loaded", *job.id)
-        })
+        });
+        let limit = self.kills.get(&job.id).map(|kill| {
+            u32::try_from(*kill.limit_mib).unwrap_or_else(|_| unreachable!("positive daemon limit"))
+        });
+        expected.apply_outgrowth(limit, None)
     }
 
     fn prior_peak(&self, job: &PlacementJob) -> (Option<u32>, Option<u32>) {
@@ -992,10 +1082,12 @@ impl Round {
             recorded_offers: 0,
             now,
         };
-        let limits_builds = round.asker.worker.nix_daemon_memory.is_some()
-            && jobs.iter().any(|job| lane.of(job.kind) == crate::types::JobLeaseLane::Build);
+        let needs_build_sizes = jobs.iter().any(|job| {
+            lane.of(job.kind) == crate::types::JobLeaseLane::Build
+                && (round.asker.worker.nix_daemon_memory.is_some() || job.has_daemon_kill)
+        });
         if lane.reserves_cores()
-            || limits_builds
+            || needs_build_sizes
             || jobs.iter().any(|job| round.peers.iter().any(|seat| round.is_able_peer(seat, job)))
         {
             round.sizes = JobSizes::load(connection, jobs).await?;
@@ -1062,10 +1154,18 @@ impl Round {
         let has_open_slot =
             !self.lane.waits_for_cores() && !self.is_limited_by_daemon(self.lane.of(job.kind));
         let has_able_peer = self.peers.iter().any(|seat| self.is_able_peer(seat, job));
-        if !has_able_peer && has_open_slot {
-            return Verdict::Take(note("only able worker online".to_owned()));
+        let verdict = if !has_able_peer && has_open_slot {
+            Verdict::Take(note("only able worker online".to_owned()))
+        } else {
+            self.decide(job, queued_at, position, has_able_peer)
+        };
+        if let Verdict::Take(reason) = &verdict
+            && self.lane.of(job.kind) == crate::types::JobLeaseLane::Build
+            && let Some(kill) = self.sizes.kills.get(&job.id)
+        {
+            return Verdict::Take(note(format!("{}, {}", &**reason, kill.reason())));
         }
-        self.decide(job, queued_at, position, has_able_peer)
+        verdict
     }
 
     fn decide(
@@ -1557,7 +1657,14 @@ impl WaitingJob<'_> {
             seat.has_open_room(self.job, lease_lane, size)
         });
         if !has_room {
-            return Some(with_refusals(self.no_room(&running, sizes)));
+            let mut reason = self.no_room(&running, sizes);
+            if lease_lane == crate::types::JobLeaseLane::Build
+                && let Some(kill) = sizes.kills.get(&self.job.id)
+            {
+                reason.push_str(", ");
+                reason.push_str(&kill.reason());
+            }
+            return Some(with_refusals(reason));
         }
         if !self.job.offer_is_open(now) {
             return None;
@@ -1682,6 +1789,7 @@ mod tests {
             offered_at: None,
             offered_to_worker_id: None,
             slot_worker: None,
+            has_daemon_kill: false,
             reuse_key: None,
         }
     }

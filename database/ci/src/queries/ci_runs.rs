@@ -4371,6 +4371,7 @@ impl WorkerLeaseEligibilityRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs)]
 pub(super) struct ActiveJobRow {
+    id: crate::types::JobId,
     pub(super) worker_id: Option<crate::types::WorkerId>,
     kind: crate::types::JobKind,
     lease_lane: Option<crate::types::JobLeaseLane>,
@@ -6342,6 +6343,47 @@ async fn lease_job_inner(
     if lane == LeaseRequestLane::CachedBuild {
         assert_eq!(assigned_lane, crate::types::JobLeaseLane::CachedBuild);
     }
+    if assigned_lane == crate::types::JobLeaseLane::Build {
+        let neighbours: Vec<_> = active
+            .iter()
+            .filter(|row| row.effective_lane() == crate::types::JobLeaseLane::Build)
+            .map(|row| row.id)
+            .collect();
+        if !neighbours.is_empty() {
+            let still_active = crate::schema::jobs::table
+                .filter(crate::schema::jobs::id.eq(crate::schema::job_daemon_leases::job_id))
+                .filter(
+                    crate::schema::jobs::lease_id.eq(crate::schema::job_daemon_leases::lease_id),
+                )
+                .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+                .filter(crate::schema::jobs::state.eq_any(LEASED_JOB_STATES));
+            diesel::update(
+                crate::schema::job_daemon_leases::table
+                    .filter(crate::schema::job_daemon_leases::job_id.eq_any(&neighbours))
+                    .filter(diesel::dsl::exists(still_active))
+                    .filter(crate::schema::job_daemon_leases::killed_at.is_null())
+                    .filter(crate::schema::job_daemon_leases::shared.eq(false)),
+            )
+            .set(crate::schema::job_daemon_leases::shared.eq(true))
+            .execute_at_most(connection, neighbours.len())
+            .await?;
+        }
+        if let Some(limit) = worker.nix_daemon_memory_limit_mib {
+            diesel::insert_into(crate::schema::job_daemon_leases::table)
+                .values((
+                    crate::schema::job_daemon_leases::job_id.eq(job.id),
+                    crate::schema::job_daemon_leases::lease_id.eq(next_lease_stored),
+                    crate::schema::job_daemon_leases::project_id.eq(run_row.project_id),
+                    crate::schema::job_daemon_leases::job_name.eq(&job.name),
+                    crate::schema::job_daemon_leases::required_arch.eq(job.required_arch),
+                    crate::schema::job_daemon_leases::worker_name.eq(&worker.name),
+                    crate::schema::job_daemon_leases::limit_mib.eq(limit),
+                    crate::schema::job_daemon_leases::shared.eq(!neighbours.is_empty()),
+                ))
+                .execute_exact(connection, 1)
+                .await?;
+        }
+    }
     record_lease_promotion(connection, worker_id, &worker, assigned_lane, promoted).await?;
     let run_started = run_row.state == crate::types::RunState::Pending;
     let updated_run_row = if run_started {
@@ -6852,6 +6894,9 @@ pub enum JobCompletion {
     TimedOut {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+    OutOfMemory {
+        summary_markdown: Option<crate::types::SummaryMarkdown>,
+    },
     InfraFailed {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
@@ -6868,8 +6913,26 @@ pub enum JobCompletion {
 }
 
 impl JobCompletion {
+    async fn record_daemon_kill(
+        &self,
+        connection: &mut crate::WriteConnection<'_>,
+        job_id: crate::types::JobId,
+        lease_id: crate::types::LeaseId,
+    ) -> Result<(), crate::Error> {
+        if matches!(self, Self::OutOfMemory { .. }) {
+            diesel::update(crate::schema::job_daemon_leases::table.find((job_id, lease_id)))
+                .set(crate::schema::job_daemon_leases::killed_at.eq(Some(connection.now().get())))
+                .execute_at_most(connection, 1)
+                .await?;
+        }
+        Ok(())
+    }
+
     const fn is_infrastructure(&self) -> bool {
-        matches!(self, Self::InfraFailed { .. } | Self::NetworkFailed { .. })
+        matches!(
+            self,
+            Self::OutOfMemory { .. } | Self::InfraFailed { .. } | Self::NetworkFailed { .. }
+        )
     }
 
     const fn summary_markdown(&self) -> Option<&crate::types::SummaryMarkdown> {
@@ -6878,6 +6941,7 @@ impl JobCompletion {
             | Self::Failed { summary_markdown, .. }
             | Self::Cancelled { summary_markdown }
             | Self::TimedOut { summary_markdown }
+            | Self::OutOfMemory { summary_markdown }
             | Self::InfraFailed { summary_markdown }
             | Self::Incomplete { summary_markdown }
             | Self::Crashed { summary_markdown, .. } => summary_markdown.as_ref(),
@@ -6889,7 +6953,7 @@ impl JobCompletion {
         match self {
             Self::Failed { .. } => Some(crate::types::TerminalJobState::Failed),
             Self::TimedOut { .. } => Some(crate::types::TerminalJobState::TimedOut),
-            Self::InfraFailed { .. } | Self::NetworkFailed { .. } => {
+            Self::OutOfMemory { .. } | Self::InfraFailed { .. } | Self::NetworkFailed { .. } => {
                 Some(crate::types::TerminalJobState::WorkerLost)
             },
             Self::Succeeded { .. }
@@ -6901,7 +6965,9 @@ impl JobCompletion {
 
     const fn known_cause(&self) -> Option<crate::types::FailureCause> {
         match self {
-            Self::InfraFailed { .. } => Some(crate::types::FailureCause::Infrastructure),
+            Self::OutOfMemory { .. } | Self::InfraFailed { .. } => {
+                Some(crate::types::FailureCause::Infrastructure)
+            },
             Self::NetworkFailed { .. } => Some(crate::types::FailureCause::Network),
             Self::TimedOut { .. } => Some(crate::types::FailureCause::Timeout),
             Self::Crashed { .. } => Some(crate::types::FailureCause::Code),
@@ -7339,7 +7405,10 @@ pub async fn complete_job_with_summary(
     )
     .await?
     {
-        RequeueDecision::Requeued(outcome) => return Ok(outcome),
+        RequeueDecision::Requeued(outcome) => {
+            completion.record_daemon_kill(connection, job_id, lease_id).await?;
+            return Ok(outcome);
+        },
         RequeueDecision::Final(refusal) => refusal,
     };
     let (summary_json, root_flake_has_x86_64_linux_checks) = if completion.is_infrastructure() {
@@ -7357,7 +7426,8 @@ pub async fn complete_job_with_summary(
         &[crate::types::JobState],
         Option<crate::types::JobKind>,
     ) = match completion {
-        JobCompletion::InfraFailed { summary_markdown } => {
+        JobCompletion::OutOfMemory { summary_markdown }
+        | JobCompletion::InfraFailed { summary_markdown } => {
             infra_summary = summary_markdown.clone().unwrap_or_else(|| {
                 crate::types::SummaryMarkdown::try_from(DEFAULT_INFRA_FAILURE_SUMMARY.to_owned())
                     .unwrap_or_else(|_| unreachable!("static infra failure summary is valid"))
@@ -7494,6 +7564,7 @@ pub async fn complete_job_with_summary(
         }
         return Ok(CompleteJobOutcome::StaleLease);
     };
+    completion.record_daemon_kill(connection, job_id, lease_id).await?;
     let job_started_at = row.started_at;
     let job = JobRecord::from_row(row)?;
     assert_eq!(job.lifecycle.state(), target_state);
