@@ -711,6 +711,7 @@ pub struct LogChunk {
     pub complete: bool,
 }
 
+#[cfg(feature = "testing")]
 impl LogChunk {
     #[must_use]
     pub fn text_lossy(&self) -> std::borrow::Cow<'_, str> {

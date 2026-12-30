@@ -16,13 +16,13 @@
 </script>
 
 {#if resolved.hasWrapper}
-  <div class={["space-y-1.5", resolved.wrapperClass]}>
-    {#if label !== undefined}
-      <label for={id} class={resolved.labelClass}>
-        {#if typeof label === "string"}
-          {label}
+  <div class={["group space-y-1.5", resolved.wrapperClass]}>
+    {#if resolved.label !== null}
+      <label for={id} class={resolved.label.className}>
+        {#if typeof resolved.label.content === "string"}
+          {resolved.label.content}
         {:else}
-          {@render label()}
+          {@render resolved.label.content()}
         {/if}
       </label>
     {/if}

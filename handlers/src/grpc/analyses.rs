@@ -407,7 +407,7 @@ impl Analyst {
 #[tonic::async_trait]
 impl crate::grpc::whole::public::AnalystService for Analyst {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const RENEW_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_TRANSACTIONS: database::Budget =
         database::Budget::of(4 + QUOTES_READS_MAX + VERIFY_READS_MAX);
@@ -447,9 +447,14 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             (true, false) => database::queries::analyses::Renders::Pages,
             (false, false) => database::queries::analyses::Renders::Nothing,
         };
-        let leased = features::analyses::lease(&self.state.database, analyst_id, renders)
-            .await
-            .map_err(|error| token_status(&error))?;
+        let leased = features::analyses::lease(
+            &self.state.database,
+            analyst_id,
+            renders,
+            self.state.context_file_reader.as_deref(),
+        )
+        .await
+        .map_err(|error| token_status(&error))?;
         let assignment = match leased {
             features::analyses::LeaseOutcome::QueueEmpty => None,
             features::analyses::LeaseOutcome::Leased(assignment) => {

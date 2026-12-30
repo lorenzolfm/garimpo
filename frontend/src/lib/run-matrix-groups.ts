@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { jobStateLabel } from "$lib/labels";
 import { isFailingJobState, isRunningJobState } from "$lib/run-job-selection";
 import { stateTone, type JobView } from "$lib/runs";

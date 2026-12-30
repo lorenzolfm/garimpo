@@ -485,8 +485,12 @@ describe("MutationReport and project mutants page SSR", () => {
     const detailsOpenCount = (body.match(/<details\b/g) ?? []).length;
     assert.equal(detailsOpenCount, 2, "expected exactly one <details> per cluster with no nesting");
 
-    const copyTomlButtons = (body.match(/Copy \.cargo\/mutants\.toml/g) ?? []).length;
-    const copySkipButtons = (body.match(/Copy #\[mutants::skip\]/g) ?? []).length;
+    const copyTomlButtons = (
+      body.match(/>(?:<!---->)?Copy \.cargo\/mutants\.toml(?:<!---->)?<\/button>/g) ?? []
+    ).length;
+    const copySkipButtons = (
+      body.match(/>(?:<!---->)?Copy #\[mutants::skip\](?:<!---->)?<\/button>/g) ?? []
+    ).length;
     assert.equal(copyTomlButtons, 2);
     assert.equal(copySkipButtons, 2);
 
@@ -579,9 +583,61 @@ describe("MutationReport and project mutants page SSR", () => {
 
     assert.match(body, /href="\/inbox\?project=garimpo&amp;kind=insight"/);
     assert.match(body, /CI insights in the inbox →/);
+    assert.match(
+      body,
+      /href="\/schedule\?project=garimpo&amp;kind=mutation"[^>]*>[\s\S]*?Book a mutation slot/,
+    );
     assert.match(body, /Insight added/);
     assert.match(body, /href="\/inbox\/insight\/501"[^>]*>[\s\S]*?Open the insight →/);
     assert.match(body, /Create insight/);
+  });
+
+  it("renders item-specific aria-labels and dynamic heading levels", () => {
+    const report = sampleReportView();
+
+    const projectBody = render(mutationReportComponent, {
+      props: {
+        report,
+        projectPage: true,
+        onCreateInsight: () => {},
+      },
+    }).body;
+    assert.match(projectBody, /<h3[^>]*>\s*mutants-workspace\s*(?:<!---->)?<\/h3>/);
+    assert.match(projectBody, /<h4[^>]*>\s*Surviving mutant clusters\s*(?:<!---->)?<\/h4>/);
+    assert.match(
+      projectBody,
+      /<h5[^>]*>\s*Likely cosmetic \/ review for exclusion \(1\)\s*(?:<!---->)?<\/h5>/,
+    );
+    assert.match(
+      projectBody,
+      /aria-label="Copy \.cargo\/mutants\.toml exclusion for auth\/src\/verify\.rs::verify_token"/,
+    );
+    assert.match(
+      projectBody,
+      /aria-label="Copy #\[mutants::skip\] attribute for auth\/src\/verify\.rs::verify_token"/,
+    );
+    assert.match(
+      projectBody,
+      /aria-label="Create insight for auth\/src\/verify\.rs::verify_token"/,
+    );
+    assert.match(projectBody, /aria-label="Copy mutant exclude_re for auth\/src\/verify\.rs:42:8"/);
+    assert.match(
+      projectBody,
+      /aria-label="Copy mutant exclude_re for telemetry\/src\/fmt\.rs:12:5"/,
+    );
+
+    const runBody = render(mutationReportComponent, {
+      props: {
+        report,
+        projectPage: false,
+      },
+    }).body;
+    assert.match(runBody, /<h2[^>]*>\s*mutants-workspace\s*(?:<!---->)?<\/h2>/);
+    assert.match(runBody, /<h3[^>]*>\s*Surviving mutant clusters\s*(?:<!---->)?<\/h3>/);
+    assert.match(
+      runBody,
+      /<h4[^>]*>\s*Likely cosmetic \/ review for exclusion \(1\)\s*(?:<!---->)?<\/h4>/,
+    );
   });
 
   it("pre-fills /schedule links with project and kind=mutation on project mutants page", () => {
@@ -1512,5 +1568,78 @@ describe("/runs/[id] server load concurrency", () => {
     assert.equal(consoleError.mock.callCount(), 2);
     assert.equal(consoleError.mock.calls[0].arguments[0], "ListMutationJobs failed");
     assert.equal(consoleError.mock.calls[1].arguments[0], "ListArtifacts(step_artifact) failed:");
+  });
+});
+
+describe("Stryker mutation report rendering", () => {
+  it("shows stryker badge and hides cargo-mutants exclusion helpers", () => {
+    const report = {
+      jobId: "77",
+      runId: "105",
+      target: "frontend-stryker",
+      tool: /** @type {const} */ ("stryker"),
+      incomplete: false,
+      offset: 0,
+      shardIndex: null,
+      shardCount: null,
+      details: {
+        tool: runsProto.MutationTool.STRYKER,
+        caught: 18n,
+        missed: 2n,
+        timeout: 0n,
+        unviable: 1n,
+        total: 21n,
+        newlyMissed: 1n,
+        actionableSurvivors: 2n,
+        cosmeticSurvivors: 0n,
+        survivors: [],
+        actionableClusters: [
+          {
+            package: "frontend",
+            file: "frontend/src/lib/mutants.ts",
+            survivorCount: 2,
+            newlyMissedCount: 1,
+            priorityTier: 2,
+            priorityScore: 16,
+            cosmetic: false,
+            cosmeticReasons: [],
+            mutantKinds: [{ kind: "ArithmeticOperator", count: 2 }],
+            sampleDiffs: ["-a + b\n+a - b"],
+            mutants: [
+              {
+                file: "frontend/src/lib/mutants.ts",
+                line: 12,
+                column: 5,
+                replacement: "ArithmeticOperator: replace with -",
+                diff: "-a + b\n+a - b",
+                newlyMissed: true,
+                package: "frontend",
+                kind: "ArithmeticOperator",
+              },
+            ],
+          },
+        ],
+        cosmeticClusters: [],
+      },
+    };
+
+    const resolved = mutantsLib.resolveMutationClusters(report.details, report.tool);
+    assert.equal(resolved.actionable.length, 1);
+    assert.equal(resolved.actionable[0].exclusion, null);
+    assert.equal(resolved.actionable[0].mutants[0].excludeRe, null);
+    assert.equal(resolved.actionable[0].mutants[0].mutantsTomlSnippet, null);
+
+    const unspecifiedDetails = {
+      ...report.details,
+      tool: runsProto.MutationTool.UNSPECIFIED,
+    };
+    const resolvedFallback = mutantsLib.resolveMutationClusters(unspecifiedDetails, "stryker");
+    assert.equal(resolvedFallback.actionable[0].exclusion, null);
+
+    const { body } = render(mutationReportComponent, { props: { report } });
+    assert.match(body, /stryker/);
+    assert.doesNotMatch(body, /\.cargo\/mutants\.toml/);
+    assert.doesNotMatch(body, /#\[mutants::skip\]/);
+    assert.doesNotMatch(body, /Copy mutant exclude_re/);
   });
 });

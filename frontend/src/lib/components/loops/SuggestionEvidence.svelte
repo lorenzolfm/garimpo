@@ -2,7 +2,8 @@
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import PageEvidence from "$lib/components/loops/PageEvidence.svelte";
   import SignalChart from "$lib/components/loops/SignalChart.svelte";
-  import { DataTable, SectionHeading } from "$lib/components/ui";
+  import DataTable from "$lib/components/ui/DataTable.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import type { SuggestionDetailView } from "$lib/loops";
 
   let { detail }: { detail: SuggestionDetailView } = $props();

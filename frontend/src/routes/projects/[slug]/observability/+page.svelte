@@ -3,21 +3,18 @@
   import { afterNavigate, goto } from "$app/navigation";
   import AnalysisPanel from "$lib/components/analyses/AnalysisPanel.svelte";
   import DashboardHost from "$lib/components/performance/PerformanceDashboardHost.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    DataTable,
-    FormField,
-    HiddenInput,
-    SectionHeading,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    TextareaInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     COMPARATOR_OPTIONS,
     OBSERVABILITY_WINDOW_SECONDS_DEFAULT,

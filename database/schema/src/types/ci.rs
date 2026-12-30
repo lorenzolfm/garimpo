@@ -10,10 +10,12 @@ pub const JOB_MAX_ATTEMPTS_MAX: i16 = 100;
 pub const LOST_LEASE_REQUEUES_MAX: usize = 2;
 pub const LOST_WORKERS_MAX: usize = LOST_LEASE_REQUEUES_MAX + 1;
 
+const _: () = assert!(LABEL_SIZE_MAX == 64);
 const _: () = assert!(LOST_LEASE_REQUEUES_MAX > 0);
 const _: () = assert!(LOST_WORKERS_MAX == LOST_LEASE_REQUEUES_MAX + 1);
 const _: () = assert!(JOB_MAX_ATTEMPTS_MAX == 100 && LOST_WORKERS_MAX <= 100);
 pub const JOB_LOG_CHUNK_BYTES_MAX: usize = 65_536;
+const _: () = assert!(JOB_LOG_CHUNK_BYTES_MAX == 65_536);
 pub const JOB_LOG_TOTAL_BYTES_MAX: i32 = 16_777_216;
 pub const JOB_SPEC_JSON_BYTES_MAX: usize = 65_536;
 pub const RUN_INPUTS_COUNT_MAX: usize = 32;
@@ -405,24 +407,6 @@ impl std::fmt::Display for InvalidValue {
 
 impl std::error::Error for InvalidValue {}
 
-pub(crate) const fn is_label(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > LABEL_SIZE_MAX {
-        return false;
-    }
-    let mut word_starts = true;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
-            b'.' | b'_' | b'-' if !word_starts => word_starts = true,
-            _ => return false,
-        }
-        index += 1;
-    }
-    !word_starts
-}
-
 const fn has_double(bytes: &[u8], target: u8) -> bool {
     let mut index = 1;
     while index < bytes.len() {
@@ -579,7 +563,7 @@ pub struct Label(String);
 impl Label {
     pub fn parse(text: impl Into<String>) -> Result<Self, InvalidValue> {
         let text = text.into();
-        if !is_label(&text) {
+        if !crate::types::diesel_macros::is_lowercase_word_identifier::<LABEL_SIZE_MAX>(&text) {
             return Err(InvalidValue(
                 "must be lowercase alphanumeric words joined by '.', '_' or '-', at most 64 bytes",
             ));
@@ -664,22 +648,6 @@ macro_rules! text_array_sql {
                 }
                 ($parse)(strings)
                     .map_err(|error| format!(concat!("invalid ", $column, ": {}"), error).into())
-            }
-        }
-    };
-}
-
-macro_rules! binary_to_sql {
-    ($name:ident as $sql:ty) => {
-        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-                    self.0.as_slice(),
-                    &mut out.reborrow(),
-                )
             }
         }
     };
@@ -1230,7 +1198,11 @@ impl TryFrom<Vec<u8>> for JobLogChunkData {
     }
 }
 
-binary_to_sql!(JobLogChunkData as crate::schema::sql_types::JobLogChunkData);
+crate::types::diesel_macros::binary_to_sql!(
+    JobLogChunkData as crate::schema::sql_types::JobLogChunkData,
+    bytes_min: 1,
+    bytes_max: JOB_LOG_CHUNK_BYTES_MAX
+);
 
 impl diesel::deserialize::FromSql<crate::schema::sql_types::JobLogChunkData, diesel::pg::Pg>
     for JobLogChunkData
@@ -1479,7 +1451,10 @@ impl CiTokenDigest {
     }
 }
 
-binary_to_sql!(CiTokenDigest as crate::schema::sql_types::Sha256);
+crate::types::diesel_macros::binary_to_sql!(
+    CiTokenDigest as crate::schema::sql_types::Sha256,
+    bytes: CI_TOKEN_DIGEST_BYTES
+);
 
 #[cfg(test)]
 mod tests {

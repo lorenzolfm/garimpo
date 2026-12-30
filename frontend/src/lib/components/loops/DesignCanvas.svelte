@@ -2,18 +2,16 @@
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    SectionHeading,
-    SegmentedToggle,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import { failureText, isOpen } from "$lib/analyses";
   import {
     BOARD_HEADER,

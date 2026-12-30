@@ -2,7 +2,8 @@
   import { afterNavigate, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
-  import { AlertBanner, Button } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
   import {
     resolveActiveCheck,
     runRetryInvalidation,

@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { assertInvariant, assertNever } from "$lib/invariant";
 
 export const DATA_SOURCES_MAX = 16;

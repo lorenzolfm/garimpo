@@ -1594,7 +1594,11 @@ struct RawBatchJobSpec {
     image: Option<String>,
     #[serde(default)]
     binary: Option<String>,
+    #[serde(default)]
+    tool: Option<project_config::MutationTool>,
     package: Option<String>,
+    #[serde(default)]
+    directory: Option<String>,
     #[serde(default)]
     scope: Vec<String>,
     #[serde(default)]
@@ -1805,10 +1809,41 @@ fn parse_batch_job_spec(
     };
     let mut raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
         .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
-    if kind != runner::RunKind::Mutation && raw.mode.is_some() {
-        return Err("mode is only supported for mutation jobs".to_owned());
+    if raw.env.contains_key("GARIMPO_MUTATION_TOOL") || raw.env.contains_key("GARIMPO_MUTATION_DIR")
+    {
+        return Err(
+            "GARIMPO_MUTATION_TOOL and GARIMPO_MUTATION_DIR are managed by the worker".to_owned()
+        );
     }
+    if kind != runner::RunKind::Mutation
+        && (raw.mode.is_some() || raw.tool.is_some() || raw.directory.is_some())
+    {
+        return Err("mode, tool, and directory are only supported for mutation jobs".to_owned());
+    }
+    let mutation_tool = raw.tool.unwrap_or(project_config::MutationTool::CargoMutants);
     let is_mutation_diff = raw.mode == Some(MutationJobMode::Diff);
+    if kind == runner::RunKind::Mutation {
+        if is_mutation_diff && mutation_tool != project_config::MutationTool::CargoMutants {
+            return Err("mutation-diff is only supported for cargo_mutants targets".to_owned());
+        }
+        match mutation_tool {
+            project_config::MutationTool::CargoMutants => {
+                if raw.directory.is_some() {
+                    return Err(
+                        "directory is not supported for cargo_mutants mutation jobs".to_owned()
+                    );
+                }
+            },
+            project_config::MutationTool::Stryker => {
+                if raw.package.is_some() {
+                    return Err("package is not supported for stryker mutation jobs".to_owned());
+                }
+                if raw.shard_index.is_some() || raw.shard_count.is_some() {
+                    return Err("sharding is not supported for stryker mutation jobs".to_owned());
+                }
+            },
+        }
+    }
     let diff_request = if is_mutation_diff {
         if !crate::mutation_diff::is_nonzero_commit(&run.head_sha) {
             return Err(format!("`{}` is not a full commit SHA.", run.head_sha));
@@ -1841,22 +1876,67 @@ fn parse_batch_job_spec(
         job.name.strip_prefix(&format!("{kind}:")).unwrap_or(&job.name).to_owned()
     });
     if kind == runner::RunKind::Mutation {
-        raw.env.insert("CARGO_NET_OFFLINE".to_owned(), "true".to_owned());
+        match mutation_tool {
+            project_config::MutationTool::CargoMutants => {
+                raw.env.insert("CARGO_NET_OFFLINE".to_owned(), "true".to_owned());
+            },
+            project_config::MutationTool::Stryker => {
+                raw.env.insert("GARIMPO_MUTATION_TOOL".to_owned(), "stryker".to_owned());
+                if let Some(directory) = raw.directory.as_deref() {
+                    let normalized = project_config::normalize_priority_path_prefix(directory)
+                        .ok_or_else(|| {
+                            format!("invalid stryker mutation directory `{directory}`")
+                        })?;
+                    raw.env.insert("GARIMPO_MUTATION_DIR".to_owned(), normalized);
+                }
+            },
+        }
     }
     let (command, args) = if let Some(command) = raw.command.filter(|cmd| !cmd.is_empty()) {
         (command, raw.args)
     } else if kind == runner::RunKind::Mutation {
-        let mut args = Vec::new();
-        if let Some(package) = raw.package {
-            args.extend(["--package".to_owned(), package]);
+        match mutation_tool {
+            project_config::MutationTool::CargoMutants => {
+                let mut args = Vec::new();
+                if let Some(package) = raw.package {
+                    args.extend(["--package".to_owned(), package]);
+                }
+                if let Some(shard) = parse_mutation_shard(raw.shard_index, raw.shard_count)?
+                    && !scope_has_shard_flag(&raw.scope)
+                {
+                    args.extend(["--shard".to_owned(), format!("{}/{}", shard.index, shard.count)]);
+                }
+                args.extend(raw.scope);
+                (vec!["garimpo-job-run".to_owned(), "cargo".to_owned(), "mutants".to_owned()], args)
+            },
+            project_config::MutationTool::Stryker => {
+                if raw.scope.len() > project_config::SCOPE_ARGS_MAX {
+                    return Err(format!(
+                        "stryker scope has {} args, exceeding maximum {}",
+                        raw.scope.len(),
+                        project_config::SCOPE_ARGS_MAX,
+                    ));
+                }
+                for (index, arg) in raw.scope.iter().enumerate() {
+                    let leading_positional = index == 0 && !arg.starts_with('-');
+                    if arg.len() > project_config::SCOPE_ARG_MAX_LEN
+                        || arg.trim().is_empty()
+                        || arg.chars().any(char::is_control)
+                        || leading_positional
+                        || project_config::is_forbidden_mutation_scope_arg(
+                            project_config::MutationTool::Stryker,
+                            arg,
+                        )
+                    {
+                        return Err(format!("invalid stryker scope argument `{arg}`"));
+                    }
+                }
+                (
+                    vec!["garimpo-job-run".to_owned(), "stryker".to_owned(), "run".to_owned()],
+                    raw.scope,
+                )
+            },
         }
-        if let Some(shard) = parse_mutation_shard(raw.shard_index, raw.shard_count)?
-            && !scope_has_shard_flag(&raw.scope)
-        {
-            args.extend(["--shard".to_owned(), format!("{}/{}", shard.index, shard.count)]);
-        }
-        args.extend(raw.scope);
-        (vec!["garimpo-job-run".to_owned(), "cargo".to_owned(), "mutants".to_owned()], args)
     } else if let Some(binary) = raw.binary.filter(|bin| !bin.is_empty()) {
         let mut args = Vec::new();
         if let Some(max_len) = raw.max_len {
@@ -2460,15 +2540,27 @@ async fn finish_mutation(
                 | runner::JobState::Cancelled
                 | runner::JobState::Failed { exit_code: Some(130 | 143), .. }
         );
-    let is_partial = interrupted || crate::batch::died_early(&batch.state);
+    let mutation_tool = match crate::batch::mutation_tool_for_spec(spec) {
+        Ok(tool) => tool,
+        Err(error) => {
+            return (failed(None, format!("Mutation spec: {error}")), ExecutionStats::default());
+        },
+    };
+    let is_partial = interrupted || crate::batch::died_early_for_tool(mutation_tool, &batch.state);
     let allow_missing_outcomes =
         diff_policy.is_some() && !interrupted && matches!(batch.state, runner::JobState::Succeeded);
+    let raw_report_file = match mutation_tool {
+        project_config::MutationTool::CargoMutants => "outcomes.json",
+        project_config::MutationTool::Stryker => "mutation-report.json",
+    };
     let runtime = context.batch.as_ref().unwrap_or_else(|| unreachable!("batch runtime started"));
     let root = runtime.data_dir.clone();
     let owned = spec.clone();
     if interrupted && matches!(runtime.runner, crate::batch::BatchRunner::Kubernetes(_)) {
-        let path = root
-            .join(format!("projects/{}/reports/{}/outcomes.json", spec.project_slug, spec.run_id));
+        let path = root.join(format!(
+            "projects/{}/reports/{}/{raw_report_file}",
+            spec.project_slug, spec.run_id
+        ));
         let grace_seconds = runner::k8s_manifest::DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS;
         for _ in 0..grace_seconds * 10 {
             match tokio::fs::try_exists(&path).await {
@@ -2512,6 +2604,7 @@ async fn finish_mutation(
     }
     let mut meta = serde_json::Map::new();
     meta.insert("target".to_owned(), serde_json::json!(spec.target_name));
+    meta.insert("tool".to_owned(), serde_json::json!(mutation_tool.as_str()));
     meta.insert("tested".to_owned(), serde_json::json!(tested));
     meta.insert("total".to_owned(), serde_json::json!(artifacts.total));
     meta.insert(
@@ -2532,7 +2625,7 @@ async fn finish_mutation(
         Err(error) => return (failed(None, error.to_string()), ExecutionStats::default()),
     };
     for (name, payload) in [
-        ("outcomes.json", artifacts.outcomes.as_deref()),
+        (raw_report_file, artifacts.outcomes.as_deref()),
         ("report.json", Some(serialized.as_slice())),
     ] {
         let Some(payload) = payload else {
@@ -2563,7 +2656,8 @@ async fn finish_mutation(
     let ending = if crate::batch::ran_out_of_memory(&batch.state) {
         out_of_memory_ending(spec, &summary)
     } else {
-        crate::mutation_diff::classify_mutation_outcome(
+        crate::mutation_diff::classify_mutation_outcome_for_tool(
+            mutation_tool,
             report,
             artifacts.total,
             &batch.state,
@@ -15566,5 +15660,115 @@ image = "alpine:3.21"
                  Tested 3 of 9."
             ),
         );
+    }
+
+    #[test]
+    fn parse_batch_job_spec_dispatches_stryker_and_preserves_cargo_mutants() {
+        let project = crate::proto::Project {
+            id: 1,
+            slug: "garimpo".to_owned(),
+            default_branch: "main".to_owned(),
+            ..Default::default()
+        };
+        let run = crate::proto::Run {
+            id: 10,
+            head_sha: "1111111111111111111111111111111111111111".to_owned(),
+            ..Default::default()
+        };
+        let stryker_job = crate::proto::Job {
+            id: 42,
+            kind: crate::proto::JobKind::Mutation.into(),
+            name: "mutation:frontend".to_owned(),
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "directory": "frontend/",
+                "scope": ["--concurrency", "2"],
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let stryker_spec =
+            crate::job::build_batch_run_spec(&stryker_job, &run, &project, 1).unwrap();
+        assert_eq!(stryker_spec.command, vec!["garimpo-job-run", "stryker", "run"]);
+        assert_eq!(stryker_spec.args, vec!["--concurrency", "2"]);
+        assert_eq!(
+            stryker_spec.env.get("GARIMPO_MUTATION_TOOL").map(String::as_str),
+            Some("stryker")
+        );
+        assert_eq!(
+            stryker_spec.env.get("GARIMPO_MUTATION_DIR").map(String::as_str),
+            Some("frontend")
+        );
+        assert!(!stryker_spec.env.contains_key("CARGO_NET_OFFLINE"));
+
+        let cargo_job = crate::proto::Job {
+            id: 43,
+            kind: crate::proto::JobKind::Mutation.into(),
+            name: "mutation:core".to_owned(),
+            spec_json: serde_json::json!({
+                "target": "core",
+                "image": "ghcr.io/lorenzolfm/garimpo-mutants:main",
+                "package": "artifacts",
+                "scope": ["--in-place-is-not-here"],
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let cargo_spec = crate::job::build_batch_run_spec(&cargo_job, &run, &project, 1).unwrap();
+        assert_eq!(cargo_spec.command, vec!["garimpo-job-run", "cargo", "mutants"]);
+        assert_eq!(cargo_spec.args, vec!["--package", "artifacts", "--in-place-is-not-here"]);
+        assert_eq!(cargo_spec.env.get("CARGO_NET_OFFLINE").map(String::as_str), Some("true"));
+        assert!(!cargo_spec.env.contains_key("GARIMPO_MUTATION_TOOL"));
+        assert!(!cargo_spec.env.contains_key("GARIMPO_MUTATION_DIR"));
+
+        let forbidden_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "scope": ["--reporters=html"],
+            })
+            .to_string(),
+            ..stryker_job.clone()
+        };
+        assert!(crate::job::build_batch_run_spec(&forbidden_stryker, &run, &project, 1).is_err());
+
+        let sharded_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "shard_index": 0,
+                "shard_count": 4,
+            })
+            .to_string(),
+            ..stryker_job.clone()
+        };
+        assert!(crate::job::build_batch_run_spec(&sharded_stryker, &run, &project, 1).is_err());
+
+        let smuggled_env = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "core",
+                "image": "ghcr.io/lorenzolfm/garimpo-mutants:main",
+                "env": { "GARIMPO_MUTATION_TOOL": "stryker" },
+            })
+            .to_string(),
+            ..cargo_job
+        };
+        assert!(crate::job::build_batch_run_spec(&smuggled_env, &run, &project, 1).is_err());
+
+        let positional_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "scope": ["evil.config.mjs"],
+            })
+            .to_string(),
+            ..stryker_job
+        };
+        assert!(crate::job::build_batch_run_spec(&positional_stryker, &run, &project, 1).is_err());
     }
 }

@@ -2,7 +2,11 @@
   import { goto } from "$app/navigation";
   import FailureCauseChart from "$lib/components/performance/FailureCauseChart.svelte";
   import DashboardHost from "$lib/components/performance/PerformanceDashboardHost.svelte";
-  import { AlertBanner, Button, PageHeader, SelectInput, SurfaceCard } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { writeFailureTrendFilter, type FailureTrendFilter } from "$lib/failures";
   import { PERFORMANCE_DEPENDENCY, type WindowDays } from "$lib/performance";
   import type { PageData } from "./$types";

@@ -5,7 +5,8 @@
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
   import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
-  import { AlertBanner, Button } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
   import { itemHref, kindHref } from "$lib/inbox";
   import {
     buildClusterInsightDraft,
@@ -51,14 +52,20 @@
   </ScheduledRunsSection>
 
   <div class="space-y-4">
-    <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <div class="flex flex-wrap items-center justify-between gap-3">
       <h2 class="text-lg font-semibold">Latest mutation results by target</h2>
-      <a
-        href={kindHref("insight", data.project.slug)}
-        class="font-mono text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
-      >
-        CI insights in the inbox →
-      </a>
+      <div class="flex flex-wrap items-center gap-3">
+        <a
+          href={kindHref("insight", data.project.slug)}
+          class="font-mono text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
+        >
+          CI insights in the inbox →
+        </a>
+        <Button href={bookMutationSlotHref} variant="primary" size="sm" class="min-h-9 gap-1.5">
+          <span aria-hidden="true">+</span>
+          <span>Book a mutation slot</span>
+        </Button>
+      </div>
     </div>
 
     {#if createdInsight}

@@ -3,15 +3,13 @@
   import { invalidate } from "$app/navigation";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import LoopForm from "$lib/components/loops/LoopForm.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    TabList,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TabList from "$lib/components/ui/TabList.svelte";
   import {
     buildSuggestionTabs,
     defaultSuggestionTab,
@@ -22,12 +20,16 @@
   import {
     LOOP_CADENCES,
     boardOf,
+    contextFileStatusBadge,
+    contextFileWarning,
+    formatBytesKiB,
     formatCost,
     formatTokens,
     impactText,
     isRunOpen,
     labelOf,
     runBlocker,
+    shortSha,
     suggestionBadge,
     usageText,
   } from "$lib/loops";
@@ -260,6 +262,43 @@
               <p class="text-sm text-status-error-text">
                 Attempt {run.attempts}: {failureText(run.lastFailure)}.
               </p>
+            {/if}
+            {#if run.contextFiles.length > 0}
+              <div class="space-y-1.5 pt-1">
+                <p class="text-xs font-medium text-fg-secondary">Context files</p>
+                <ul class="space-y-1 text-xs">
+                  {#each run.contextFiles as file, index (`${index}-${file.filePath}`)}
+                    {@const fileBadge = contextFileStatusBadge(file.status)}
+                    <li class="flex flex-wrap items-center gap-2">
+                      <StatusBadge
+                        tone={fileBadge.tone}
+                        label={fileBadge.label}
+                        size="sm"
+                        live={false}
+                      />
+                      {#if file.status === "loaded"}
+                        <code class="font-mono text-fg-primary wrap-anywhere">{file.filePath}</code>
+                        {#if file.commitSha}
+                          <code
+                            class="rounded border border-border-subtle bg-surface-subtle px-1.5
+                                   py-0.5 font-mono text-fg-secondary"
+                            title={`Loaded at commit ${file.commitSha}`}
+                          >
+                            {shortSha(file.commitSha)}
+                          </code>
+                        {/if}
+                        {#if file.byteLen !== null}
+                          <span class="text-fg-secondary">{formatBytesKiB(file.byteLen)}</span>
+                        {/if}
+                      {:else}
+                        <span class="text-status-warning-text wrap-anywhere">
+                          {contextFileWarning(file)}
+                        </span>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              </div>
             {/if}
             {#if run.rejections.length > 0}
               <details class="text-sm text-fg-secondary">

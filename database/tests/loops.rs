@@ -614,4 +614,78 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn repo_file_context_and_analysis_context_files_enforce_schema_invariants() {
+        let (_test_database, client) = setup().await;
+        client.batch_execute(&new_loop("Tests", true, 2, 100_000)).await.unwrap();
+        client
+            .batch_execute(&ask("elo", "suggest", "manual", "(SELECT id FROM loops)"))
+            .await
+            .unwrap();
+
+        let insert_context = |kind: &str, url: &str, body: &str, path: &str, instruction: &str| {
+            format!(
+                "INSERT INTO project_context_items (public_id, project_id, kind, title, url, body,
+                     file_path, as_instruction, created_at)
+                 SELECT uuidv7(), id, '{kind}', 'Doc', {url}, {body}, {path}, {instruction}, now()
+                   FROM projects WHERE slug = 'elo'"
+            )
+        };
+        let by_kind = Some("project_context_items_fields_by_kind");
+        for (sql, expected) in [
+            (insert_context("repo_file", "NULL", "NULL", "NULL", "NULL"), by_kind),
+            (
+                insert_context("repo_file", "'https://a.example'", "NULL", "'AGENTS.md'", "NULL"),
+                by_kind,
+            ),
+            (insert_context("note", "NULL", "'x'", "'AGENTS.md'", "NULL"), by_kind),
+            (insert_context("note", "NULL", "'x'", "NULL", "TRUE"), by_kind),
+            (
+                insert_context("repo_file", "NULL", "NULL", "'AGENTS.md'", "FALSE"),
+                Some("tautology_true"),
+            ),
+            (
+                insert_context("repo_file", "NULL", "NULL", "'../secret.md'", "NULL"),
+                Some("context_file_path_valid"),
+            ),
+            (insert_context("repo_file", "NULL", "NULL", "'AGENTS.md'", "NULL"), None),
+            (insert_context("repo_file", "NULL", "'Rules'", "'.claude/skill.md'", "TRUE"), None),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+
+        let sha = "'8eb6fc8c243a142cb9cff81b559ad4b6ab2140a5'";
+        let insert_file = |pos: i16, status: &str, commit: &str, byte_len: &str| {
+            format!(
+                "INSERT INTO analysis_context_files (analysis_id, position, title, file_path,
+                     commit_sha, byte_len, status)
+                 SELECT id, {pos}, 'Doc', 'AGENTS.md', {commit}, {byte_len}, '{status}'
+                   FROM analyses WHERE loop_id IS NOT NULL"
+            )
+        };
+        let by_status = Some("analysis_context_files_fields_by_status");
+        for (sql, expected) in [
+            (
+                insert_file(20, "unreadable", "NULL", "NULL"),
+                Some("analysis_context_files_position_bounded"),
+            ),
+            (insert_file(0, "loaded", "NULL", "10"), by_status),
+            (insert_file(0, "loaded", sha, "NULL"), by_status),
+            (insert_file(0, "loaded", sha, "32769"), by_status),
+            (insert_file(0, "missing", "NULL", "NULL"), by_status),
+            (insert_file(0, "missing", sha, "10"), by_status),
+            (insert_file(0, "oversized", "NULL", "40000"), by_status),
+            (insert_file(0, "oversized", sha, "32768"), by_status),
+            (insert_file(0, "unreadable", "NULL", "10"), by_status),
+            (insert_file(0, "loaded", sha, "32768"), None),
+            (insert_file(1, "missing", sha, "NULL"), None),
+            (insert_file(2, "oversized", sha, "NULL"), None),
+            (insert_file(3, "oversized", sha, "32769"), None),
+            (insert_file(4, "unreadable", "NULL", "NULL"), None),
+            (insert_file(5, "unreadable", sha, "NULL"), None),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
 }

@@ -54,8 +54,8 @@ Every lifecycle state maps to one semantic color family and one icon from `State
 ## 2. Shared Visual Primitives
 
 Typed constants and helpers live in `frontend/src/lib/visual-system.ts`. Shared Svelte components
-live in `frontend/src/lib/components/ui/` and are re-exported from
-`frontend/src/lib/components/ui/index.ts`.
+live in `frontend/src/lib/components/ui/` and are imported directly from their component modules
+(for example, `$lib/components/ui/Button.svelte`) rather than through a barrel file.
 
 ### `StateIcon.svelte`
 

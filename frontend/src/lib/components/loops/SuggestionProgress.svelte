@@ -1,13 +1,11 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import {
-    Button,
-    CopyButton,
-    SectionHeading,
-    SelectInput,
-    SurfaceCard,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     PROSE_MAX_LENGTH,
     SUGGESTION_OUTCOMES,

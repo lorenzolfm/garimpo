@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { SectionHeading, SurfaceCard } from "$lib/components/ui";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { swatch, type DesignSystemView } from "$lib/design-canvas";
 
   interface Props {

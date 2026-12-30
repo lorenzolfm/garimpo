@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { formatDuration } from "$lib/format";
 import { assertInvariant } from "$lib/invariant";
 import { isFailingJobState } from "$lib/run-job-selection";

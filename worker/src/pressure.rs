@@ -2,7 +2,7 @@ pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 pub const RESUME_AFTER: std::time::Duration = std::time::Duration::from_mins(1);
 pub const SETTLE_AFTER_SHED: std::time::Duration = std::time::Duration::from_secs(20);
 pub const SHED_AFTER_CHECKS: u8 = 2;
-const PERCENT_MAX: u32 = 100;
+pub(crate) const PERCENT_MAX: u32 = 100;
 pub(crate) const LOAD_PERCENT_MAX: u32 = 10_000;
 
 const _: () = assert!(!CHECK_EVERY.is_zero());

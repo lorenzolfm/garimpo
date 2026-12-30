@@ -6,20 +6,18 @@
   import DispatchRunModal, {
     type DispatchRunProject,
   } from "$lib/components/DispatchRunModal.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    ChoiceInput,
-    CopyButton,
-    LiveRefreshControl,
-    PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { runStateLabel } from "$lib/labels";
   import {
     GITHUB_APP_SETTINGS_URL,
@@ -31,8 +29,8 @@
     starterCiTemplate,
     type StarterCiTemplateId,
   } from "$lib/projects";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
-  import { startVisibilityPoll } from "$lib/visibility-poll";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -77,8 +75,6 @@
 
   type ResolvedUndeclaredState = Awaited<PageData["undeclaredState"]>;
 
-  let paused = $state(false);
-  let refreshing = false;
   let settledUndeclared = $state<ResolvedUndeclaredState | null>(null);
   let undeclaredEpoch = 0;
   let starterTemplateId = $state<StarterCiTemplateId>("nix");
@@ -208,38 +204,13 @@
     );
   });
 
-  async function refresh() {
-    if (refreshing || pollingPausedByForm) {
-      return;
-    }
-    refreshing = true;
-    try {
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
       await invalidate("garimpo:projects");
-    } catch (caught) {
-      console.error("Refreshing projects failed:", caught);
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function togglePause() {
-    if (pollingPausedByForm) {
-      return;
-    }
-    paused = !paused;
-    if (!paused) {
-      void refresh();
-    }
-  }
-
-  $effect(() => {
-    if (paused || pollingPausedByForm) {
-      return;
-    }
-    return startVisibilityPoll({
-      intervalMs: REFRESH_MS,
-      tick: refresh,
-    });
+    },
+    errorMessage: "Refreshing projects failed:",
+    enabled: () => !pollingPausedByForm,
   });
 
   function openDispatchModal(project: DispatchRunProject) {
@@ -286,10 +257,12 @@
     inputs for that branch, across free workers.
     {#snippet status()}
       <LiveRefreshControl
-        paused={paused || pollingPausedByForm}
+        paused={poll.effectivePaused}
         disabled={pollingPausedByForm}
-        onToggle={togglePause}
-        onRefresh={pollingPausedByForm ? undefined : () => void refresh()}
+        status={poll.status}
+        refreshing={poll.refreshing}
+        onToggle={poll.togglePause}
+        onRefresh={pollingPausedByForm ? undefined : () => void poll.refresh()}
       />
     {/snippet}
   </PageHeader>

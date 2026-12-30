@@ -1,6 +1,6 @@
 <script lang="ts">
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import { StatusBadge } from "$lib/components/ui";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     measureText,
     redesignHref,

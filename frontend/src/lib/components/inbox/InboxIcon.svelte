@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { StateIcon } from "$lib/components/ui";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
   import type { InboxGradeName, InboxStateName } from "$lib/inbox";
   import { assertInvariant } from "$lib/invariant";
   import { isLifecycleState } from "$lib/visual-system";
