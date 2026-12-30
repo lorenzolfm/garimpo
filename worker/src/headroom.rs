@@ -168,6 +168,7 @@ impl HeadroomSampler {
     }
 
     pub async fn pressure(&self, state_dir: &std::path::Path) -> crate::pressure::Readings {
+        assert!(state_dir.is_absolute(), "state_dir must be absolute");
         if cfg!(target_os = "macos") {
             let mut readings = macos_pressure(self.host_cores).await;
             let state_dir = state_dir.to_owned();
@@ -175,8 +176,10 @@ impl HeadroomSampler {
                 fuller_disk(&state_dir, crate::nix_gc::DiskUsage::for_path)
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "macos disk pressure sampler task failed");
+                None
+            });
             readings.extend(disk_used.map(|disk| (crate::pressure::Signal::DiskUsed, disk)));
             readings
         } else {
@@ -956,6 +959,7 @@ async fn sample_macos(
     owner_override: OwnerPresenceOverride,
     gate_idle: bool,
 ) -> crate::proto::WorkerHeadroomReport {
+    assert!(host_cores > 0, "host_cores must be positive");
     let memory_available_mib = macos_memory_available_mib().await;
     let cores_free_millicores = macos_cores_free_millicores(host_cores).await;
     let (root_disk_free_mib, nix_store_disk_free_mib) = tokio::task::spawn_blocking(|| {
@@ -965,7 +969,10 @@ async fn sample_macos(
         )
     })
     .await
-    .unwrap_or((None, None));
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "macos disk headroom sampler task failed");
+        (None, None)
+    });
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
         OwnerPresenceOverride::Auto if gate_idle => Some(true),

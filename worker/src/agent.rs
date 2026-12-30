@@ -540,6 +540,7 @@ async fn hardware(
     probe: Probe,
     state_dir: &std::path::Path,
 ) -> Result<crate::proto::WorkerHardware, Error> {
+    assert!(state_dir.is_absolute(), "state_dir must be absolute");
     let dir = state_dir.to_owned();
     let disk_free_mib = tokio::task::spawn_blocking(move || disk_free_mib(&dir))
         .await
@@ -742,6 +743,12 @@ pub(crate) fn bearer(token: &Token) -> Bearer {
 }
 
 fn read_saved_credential(path: &std::path::Path) -> Result<Option<Token>, Error> {
+    assert!(path.is_absolute(), "credential path must be absolute");
+    assert_eq!(
+        path.file_name(),
+        Some(std::ffi::OsStr::new(CREDENTIAL_FILE)),
+        "credential path must name the credential file",
+    );
     match std::fs::metadata(path) {
         Ok(metadata) => {
             if metadata.permissions().mode() & 0o077 != 0 {
@@ -1806,6 +1813,36 @@ mod tests {
         let again = crate::agent::Token::parse("again").unwrap();
         crate::agent::write_credential(&path, &again).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_saved_credential_tightening_loose_mode_and_failing_closed_on_bad_token() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "garimpo-worker-read-cred-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::agent::CREDENTIAL_FILE);
+
+        assert!(crate::agent::read_saved_credential(&path).unwrap().is_none());
+
+        std::fs::write(&path, "saved-secret\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let token = crate::agent::read_saved_credential(&path).unwrap().unwrap();
+        assert_eq!(token.as_str(), "saved-secret");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::write(&path, "   \n").unwrap();
+        assert!(matches!(
+            crate::agent::read_saved_credential(&path),
+            Err(crate::agent::Error::BadToken(bad_path)) if bad_path == path
+        ));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

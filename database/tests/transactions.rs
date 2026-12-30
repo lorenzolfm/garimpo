@@ -2451,21 +2451,22 @@ async fn an_idle_in_transaction_timeout_ends_the_transaction_and_replaces_the_co
 
     let failed = database
         .read(async |connection| {
-            let _: String =
+            let applied: String =
                 diesel::select(set_config("idle_in_transaction_session_timeout", "50ms", true))
                     .load_one(connection)
                     .await?;
+            assert_eq!(applied, "50ms");
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
         })
         .await;
 
     let error = failed.unwrap_err();
+    assert!(matches!(error, database::Error::Query(_)), "{error:?}");
     let message = error.to_string();
     assert!(
-        matches!(error, database::Error::Query(_))
-            && (message == "connection closed"
-                || message.contains("terminating connection due to idle-in-transaction timeout")),
+        message == "connection closed"
+            || message.contains("terminating connection due to idle-in-transaction timeout"),
         "{error:?}"
     );
 
