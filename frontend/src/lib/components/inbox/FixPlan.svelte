@@ -149,7 +149,6 @@
       bind:element={editToggleButton}
       variant="secondary"
       size="sm"
-      class="min-h-11 sm:min-h-9"
       aria-expanded={isEditing}
       onclick={() => (isEditing = !isEditing)}
     >
@@ -175,7 +174,6 @@
               <Button
                 variant="secondary"
                 size="sm"
-                class="min-h-11 sm:min-h-9"
                 aria-label={`${current ? "Leave out" : "Take back"}: ${check.title}`}
                 onclick={() => toggle(position)}
               >
@@ -227,7 +225,6 @@
             bind:element={removeButtons[at]}
             variant="secondary"
             size="sm"
-            class="min-h-11 sm:min-h-9"
             aria-label={`Remove: ${check.title}`}
             onclick={() => drop(at)}
           >
@@ -290,8 +287,7 @@
             value={draft.threshold}
             oncommit={(threshold) => (draft.threshold = threshold)}
           />
-          <Button size="sm" class="min-h-11 sm:min-h-9" disabled={!canAdd} onclick={add}>Add</Button
-          >
+          <Button size="sm" disabled={!canAdd} onclick={add}>Add</Button>
         </div>
       </fieldset>
     {/if}

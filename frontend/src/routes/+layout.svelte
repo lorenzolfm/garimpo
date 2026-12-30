@@ -52,7 +52,7 @@
       buttonClass: "min-h-9 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "top-bar": {
-      buttonClass: "min-h-11 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
+      buttonClass: "whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "mobile-drawer": {
       formClass: "w-full",
@@ -894,7 +894,7 @@
               size="sm"
               aria-label="Close navigation menu"
               onclick={() => closeMobileMenu(true)}
-              class="min-h-11 px-3 text-fg-secondary hover:text-fg-primary sm:min-h-9"
+              class="px-3 text-fg-secondary hover:text-fg-primary"
             >
               Close
             </Button>
