@@ -11,6 +11,7 @@
   import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
   import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
   import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
@@ -37,6 +38,7 @@
   const SHADOW_MODE_HINT =
     "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
     "projects.";
+  const BOT_PRS_HELD_HINT = "Bot pull requests are held until an operator releases them manually.";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
@@ -238,6 +240,21 @@
   }
 </script>
 
+{#snippet disclosureChevron()}
+  <svg
+    class="h-4 w-4 shrink-0 text-fg-secondary transition-transform group-open:rotate-180"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.75"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M6 9l6 6 6-6" />
+  </svg>
+{/snippet}
+
 <div class="space-y-6">
   <PageHeader title="Projects">
     "Run…" opens manual dispatch to queue
@@ -305,7 +322,7 @@
           class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
                  hover:decoration-2"
         >
-          Open GitHub App settings
+          Open GitHub App settings<span class="sr-only">{" (opens in new tab)"}</span>
         </a>
       </p>
     </AlertBanner>
@@ -357,14 +374,20 @@
           {@const syncErrorPreview = project.enabled
             ? formatConfigSyncErrorPreview(project.configSyncError)
             : null}
+          {@const fullSyncError = project.enabled ? (project.configSyncError?.trim() ?? "") : ""}
+          {@const hasTruncatedSyncError =
+            syncErrorPreview !== null &&
+            fullSyncError.length > 0 &&
+            fullSyncError.replace(/\s+/g, " ") !== syncErrorPreview}
           <li class="space-y-3 px-6 py-5">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="min-w-0 space-y-1.5">
                 <div class="flex flex-wrap items-center gap-2">
                   <a
                     href={`/projects/${project.slug}`}
-                    class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
-                         transition-colors hover:underline"
+                    class="inline-flex min-h-11 sm:min-h-9 items-center font-mono text-sm
+                           font-semibold text-fg-primary underline-offset-2 transition-colors
+                           hover:underline"
                   >
                     {project.slug}
                   </a>
@@ -397,17 +420,10 @@
                     </a>
                   {/if}
                   {#if project.mode === "shadow"}
-                    <span title={SHADOW_MODE_HINT} class="inline-flex">
-                      <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
-                    </span>
+                    <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
                   {/if}
                   {#if project.holdBotPullRequests}
-                    <span
-                      title="Bot pull requests are held until an operator releases them manually."
-                      class="inline-flex"
-                    >
-                      <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
-                    </span>
+                    <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
                   {/if}
                   {#if project.heldRuns && project.heldRuns.count > 0}
                     {@const heldCount = heldRunCountLabel(project.heldRuns)}
@@ -423,11 +439,13 @@
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
                   <a
                     href={`https://github.com/${project.repository}`}
-                    class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
-                         transition-colors hover:text-fg-primary"
+                    class="inline-flex min-h-11 sm:min-h-9 items-center py-1 font-mono
+                           text-fg-secondary transition-colors hover:text-fg-primary"
                     rel="noreferrer"
-                    target="_blank">{project.repository}</a
+                    target="_blank"
                   >
+                    {project.repository}<span class="sr-only">{" (opens in new tab)"}</span>
+                  </a>
                   <span aria-hidden="true" class="text-fg-muted">·</span>
                   <span>{project.visibility}</span>
                   {#if project.managedInGit}
@@ -435,6 +453,16 @@
                     <span>managed in git</span>
                   {/if}
                 </div>
+                {#if project.mode === "shadow" || project.holdBotPullRequests}
+                  <div class="space-y-1 text-xs text-fg-secondary">
+                    {#if project.mode === "shadow"}
+                      <p>{SHADOW_MODE_HINT}</p>
+                    {/if}
+                    {#if project.holdBotPullRequests}
+                      <p>{BOT_PRS_HELD_HINT}</p>
+                    {/if}
+                  </div>
+                {/if}
                 {#if status.kind === "app_access_needed"}
                   <p class="text-xs text-status-error-text">
                     Install the GitHub App on
@@ -450,7 +478,7 @@
                       class="ml-1 font-medium text-fg-primary underline underline-offset-2
                              transition-colors hover:decoration-2"
                     >
-                      GitHub App settings
+                      GitHub App settings<span class="sr-only">{" (opens in new tab)"}</span>
                     </a>
                   </p>
                 {:else if status.kind === "no_linux_checks"}
@@ -469,20 +497,37 @@
                   </p>
                 {/if}
                 {#if syncErrorPreview}
-                  <div class="flex min-w-0 items-baseline gap-2 text-xs">
-                    <p
-                      title={project.configSyncError ?? undefined}
-                      class="min-w-0 truncate font-mono text-status-error-text"
-                    >
-                      {syncErrorPreview}
-                    </p>
-                    <a
-                      href={`/projects/${project.slug}`}
-                      class="shrink-0 font-medium text-fg-primary underline underline-offset-2
-                             transition-colors hover:decoration-2"
-                    >
-                      View details
-                    </a>
+                  <div class="space-y-1.5 text-xs">
+                    <div class="flex min-w-0 items-baseline gap-2">
+                      <p class="min-w-0 truncate font-mono text-status-error-text">
+                        {syncErrorPreview}
+                      </p>
+                      <a
+                        href={`/projects/${project.slug}`}
+                        class="shrink-0 font-medium text-fg-primary underline underline-offset-2
+                               transition-colors hover:decoration-2"
+                      >
+                        View details
+                      </a>
+                    </div>
+                    {#if hasTruncatedSyncError}
+                      <details class="group">
+                        <summary
+                          class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center
+                                 justify-between gap-2 font-medium text-fg-secondary
+                                 transition-colors hover:text-fg-primary
+                                 [&::-webkit-details-marker]:hidden"
+                        >
+                          <span>Show full sync error</span>
+                          {@render disclosureChevron()}
+                        </summary>
+                        <pre
+                          class="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words
+                                 rounded-control border border-status-error-border
+                                 bg-status-error-bg px-3 py-2 font-mono text-xs
+                                 text-status-error-text">{fullSyncError}</pre>
+                      </details>
+                    {/if}
                   </div>
                 {/if}
               </div>
@@ -533,7 +578,7 @@
               class="font-medium text-fg-primary underline underline-offset-2 transition-colors
                      hover:decoration-2"
             >
-              GitHub App settings
+              GitHub App settings<span class="sr-only">{" (opens in new tab)"}</span>
             </a>.
           </li>
           <li>
@@ -549,15 +594,24 @@
       </SurfaceCard>
 
       <SurfaceCard as="div" padding="sm">
-        <details id="starter-ci-config" bind:this={starterCiDetails} bind:open={starterCiOpen}>
+        <details
+          id="starter-ci-config"
+          class="group"
+          bind:this={starterCiDetails}
+          bind:open={starterCiOpen}
+        >
           <summary
-            class="cursor-pointer font-mono text-[11px] font-semibold uppercase tracking-wider
-                   text-fg-secondary"
+            class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center justify-between
+                   gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider
+                   text-fg-secondary [&::-webkit-details-marker]:hidden"
           >
-            Starter ci.toml snippet
-            <span class="ml-1.5 font-normal normal-case tracking-normal text-fg-muted">
-              (or run garimpo-worker init)
+            <span>
+              Starter ci.toml snippet
+              <span class="ml-1.5 font-normal normal-case tracking-normal text-fg-muted">
+                (or run garimpo-worker init)
+              </span>
             </span>
+            {@render disclosureChevron()}
           </summary>
           <div class="mt-3 space-y-3">
             <SegmentedToggle
@@ -641,11 +695,13 @@
                   <div class="flex flex-wrap items-center gap-2">
                     <a
                       href={`https://github.com/${repo.repository}`}
-                      class="font-mono text-sm font-medium text-fg-primary underline-offset-2
-                             hover:underline"
+                      class="inline-flex min-h-11 sm:min-h-9 items-center font-mono text-sm
+                             font-medium text-fg-primary underline-offset-2 hover:underline"
                       rel="noreferrer"
-                      target="_blank">{repo.repository}</a
+                      target="_blank"
                     >
+                      {repo.repository}<span class="sr-only">{" (opens in new tab)"}</span>
+                    </a>
                     <StatusBadge tone="neutral" label={repo.visibility} size="sm" live={false} />
                     {#if repo.archived}
                       <StatusBadge tone="neutral" label="archived" size="sm" live={false} />
@@ -710,22 +766,25 @@
   </div>
 
   <SurfaceCard as="section" padding="sm">
-    <details bind:this={localFormDetails} bind:open={localFormOpen}>
-      <summary class="cursor-pointer text-sm font-medium text-fg-primary">
-        Add or update a local project
-        <span class="ml-1.5 font-mono text-xs font-normal text-fg-muted">
-          (local development / non-GitOps only)
-        </span>
-      </summary>
-      <div
-        class="mt-3 rounded-control border border-status-warning-border bg-status-warning-bg
-               px-3 py-2 text-xs text-status-warning-text"
+    <details class="group" bind:this={localFormDetails} bind:open={localFormOpen}>
+      <summary
+        class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center justify-between
+               gap-2 text-sm font-medium text-fg-primary [&::-webkit-details-marker]:hidden"
       >
+        <span>
+          Add or update a local project
+          <span class="ml-1.5 font-mono text-xs font-normal text-fg-muted">
+            (local development / non-GitOps only)
+          </span>
+        </span>
+        {@render disclosureChevron()}
+      </summary>
+      <AlertBanner tone="warning" class="mt-3 px-3 py-2 text-xs">
         For local development or non-GitOps environments only. Records saved here write directly to
         the local database and bypass
         <code class="font-mono text-fg-primary">projects.toml</code>. Projects marked
         <span class="font-mono text-status-info-text">managed in git</span> are read-only.
-      </div>
+      </AlertBanner>
       <form
         method="POST"
         action="?/upsert"
@@ -733,7 +792,7 @@
         use:enhance={submit({ action: "upsert" })}
       >
         {#if createOnly}
-          <input type="hidden" name="createOnly" value="on" />
+          <HiddenInput name="createOnly" value="on" />
           <p class="text-xs text-fg-secondary">
             Creating a new project. Choose an unused slug.
             <a class="underline" href="/projects" data-sveltekit-reload>Clear form</a>
@@ -836,11 +895,14 @@
           trust policy "trusted authors only: the owner, no forks".
         </p>
 
-        <details class="border-t border-border-subtle pt-3" bind:open={advancedOpen}>
+        <details class="group border-t border-border-subtle pt-3" bind:open={advancedOpen}>
           <summary
-            class="cursor-pointer text-xs font-medium text-fg-secondary hover:text-fg-primary"
+            class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center justify-between
+                   gap-2 text-xs font-medium text-fg-secondary hover:text-fg-primary
+                   [&::-webkit-details-marker]:hidden"
           >
-            Advanced: enter repository and installation IDs manually
+            <span>Advanced: enter repository and installation IDs manually</span>
+            {@render disclosureChevron()}
           </summary>
           <div class="mt-3 grid gap-3 sm:grid-cols-2">
             <TextInput

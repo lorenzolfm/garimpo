@@ -1150,8 +1150,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.doesNotMatch(body, /href="\/projects\/garimpo\/fuzzing"/);
     assert.doesNotMatch(body, /trusted:/);
     assert.doesNotMatch(body, /labels:/);
-    assert.doesNotMatch(body, /<p[^>]*>[^<]*Shadow mode:/);
-    assert.match(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.doesNotMatch(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.match(body, /<p[^>]*>[^<]*Shadow mode: posts neutral GitHub checks immediately/);
     assert.match(body, />Shadow</);
     assert.match(body, /aria-label="Run garimpo"/);
     assert.match(body, /<button[^>]*disabled[^>]*aria-label="Run elo"/);
